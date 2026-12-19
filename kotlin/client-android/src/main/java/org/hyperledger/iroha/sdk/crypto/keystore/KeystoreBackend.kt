@@ -7,10 +7,8 @@ import org.hyperledger.iroha.sdk.crypto.KeyProviderMetadata
 /**
  * Facade over the Android Keystore (and StrongBox) primitives.
  *
- * This abstraction allows the desktop JVM build to compile without depending on the Android SDK
- * while enabling platform-specific backends in instrumentation builds. The default implementation
- * will land alongside the Android integration and will delegate to `android.security.keystore`
- * APIs.
+ * This abstraction keeps key-provider logic testable while `SystemAndroidKeystoreBackend`
+ * delegates to `android.security.keystore` APIs on Android runtimes.
  */
 interface KeystoreBackend {
 
@@ -29,6 +27,17 @@ interface KeystoreBackend {
     /** Metadata describing the backing store/hardware. */
     fun metadata(): KeyProviderMetadata
 
+    /**
+     * Metadata describing the security level of this specific key.
+     *
+     * Backends whose keys can use different security levels must override this method. The
+     * conservative default treats unproven per-key provenance as software-backed so strict
+     * hardware policies fail closed.
+     */
+    @Throws(KeyManagementException::class)
+    fun keyMetadata(alias: String, keyPair: KeyPair): KeyProviderMetadata =
+        KeyProviderMetadata.software(name())
+
     /** Human readable backend name (e.g., `android-keystore`). */
     fun name(): String
 
@@ -39,11 +48,14 @@ interface KeystoreBackend {
      * recorded certificates. The Android implementation will populate this with the StrongBox/TEE
      * attestation chain.
      */
+    @Throws(KeyManagementException::class)
     fun attestation(alias: String): KeyAttestation? = null
 
     /**
-     * Generates fresh attestation material for `alias` using the provided challenge. Providers
-     * that do not support attestation should return null.
+     * Requests backend-generated attestation material for `alias` using the provided challenge.
+     * Providers that do not support challenge-bound generation must fail explicitly for a
+     * non-empty challenge. Android Keystore can bind a challenge only while creating a key and
+     * cannot re-attest an existing alias.
      */
     @Throws(KeyManagementException::class)
     fun generateAttestation(alias: String, challenge: ByteArray): KeyAttestation? = null

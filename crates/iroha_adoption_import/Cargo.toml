@@ -1,0 +1,25 @@
+[package]
+name = "iroha_adoption_import"
+description = "Minamoto's foundation adoption import: the predecessor account ID decoder, the re-keying function and the SORA 2 claim mapping. Deleted after Minamoto's adoption."
+publish = false
+
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
+iroha_crypto = { workspace = true, default-features = false }
+iroha_primitives = { workspace = true }
+hex = { workspace = true }
+sha2 = { version = "0.11.1", default-features = false }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "test-fixtures"] }
+norito = { workspace = true, default-features = false, features = ["json"] }

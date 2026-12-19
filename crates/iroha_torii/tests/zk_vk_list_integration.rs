@@ -1,9 +1,5 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Integration tests for GET /v1/zk/vk (list with filters).
 #![cfg(feature = "app_api")]
-
-use std::sync::Arc;
-
 use axum::{Router, routing::get};
 use http_body_util::BodyExt as _;
 use iroha_core::{
@@ -16,35 +12,18 @@ use iroha_data_model::{
     proof::{VerifyingKeyBox, VerifyingKeyId, VerifyingKeyRecord},
     zk::BackendTag,
 };
+use std::sync::Arc;
 use tower::ServiceExt as _;
-
-#[tokio::test]
-async fn vk_list_filters_by_backend_and_status() {
-    // Build minimal state
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::new(), kura, query);
-    let mut state = state;
-
-    // Insert 3 records: 2 active + 1 proposed
-    // Insert via test helper
-    let backend = "halo2/ipa";
-    for (i, status) in [
-        ConfidentialStatus::Active,
-        ConfidentialStatus::Active,
-        ConfidentialStatus::Proposed,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let name = format!("vk_{i}");
+fn vk_router<'a>(rows: impl IntoIterator<Item = (&'a str, String, ConfidentialStatus)>) -> Router {
+    let mut world = World::new();
+    for (i, (backend, name, status)) in rows.into_iter().enumerate() {
         let vk = VerifyingKeyBox::new(backend.into(), vec![u8::try_from(i).unwrap()]);
-        let commitment = iroha_core::zk::hash_vk(&vk);
+        let commitment = iroha_core_zk::hash_vk(&vk);
         let mut rec = VerifyingKeyRecord::new(
             1,
             format!("{backend}:{name}"),
-            BackendTag::Halo2IpaPasta,
-            "pallas",
+            BackendTag::NativePipaRPasta,
+            "vesta",
             [u8::try_from(i + 1).unwrap_or(1); 32],
             commitment,
         );
@@ -53,11 +32,13 @@ async fn vk_list_filters_by_backend_and_status() {
         rec.status = status;
         rec.gas_schedule_id = Some("test_schedule".into());
         let id = VerifyingKeyId::new(backend, name);
-        iroha_core::query::insert_verifying_key_record_for_test(&mut state, id, rec);
+        world.verifying_keys_mut_for_testing().insert(id, rec);
     }
-
+    let kura = Kura::blank_kura_for_testing();
+    let query = LiveQueryStore::start_test();
+    let state = State::new_for_testing(world, kura, query);
     let state = Arc::new(state);
-    let app = Router::new().route(
+    Router::new().route(
         "/v1/zk/vk",
         get({
             let state = state.clone();
@@ -65,8 +46,23 @@ async fn vk_list_filters_by_backend_and_status() {
                 iroha_torii::handle_list_vk(state, q).await
             }
         }),
-    );
+    )
+}
 
+#[tokio::test]
+async fn vk_list_filters_by_backend_and_status() {
+    let backend = "pipa-r/pasta";
+    let neighbor = "pipa-r/pasta2";
+    let app = vk_router(
+        [
+            (backend, "vk_0", ConfidentialStatus::Active),
+            (backend, "vk_1", ConfidentialStatus::Active),
+            (backend, "vk_2", ConfidentialStatus::Proposed),
+            (neighbor, "vk_0", ConfidentialStatus::Active),
+            (neighbor, "vk_1", ConfidentialStatus::Active),
+        ]
+        .map(|(backend, name, status)| (backend, name.to_owned(), status)),
+    );
     // List all
     let req_all = http::Request::builder()
         .method("GET")
@@ -79,8 +75,7 @@ async fn vk_list_filters_by_backend_and_status() {
         norito::json::from_slice(&resp_all.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
     let arr_all = v_all.as_array().unwrap();
-    assert_eq!(arr_all.len(), 3);
-
+    assert_eq!(arr_all.len(), 5);
     // Filter Proposed
     let req_prop = http::Request::builder()
         .method("GET")
@@ -94,4 +89,99 @@ async fn vk_list_filters_by_backend_and_status() {
             .unwrap();
     let arr_prop = v_prop.as_array().unwrap();
     assert_eq!(arr_prop.len(), 1);
+
+    for (query, expected) in [
+        (
+            "offset=1&limit=3&order=asc",
+            vec![(neighbor, "vk_0"), (backend, "vk_1"), (neighbor, "vk_1")],
+        ),
+        (
+            "offset=1&limit=3&order=desc",
+            vec![(neighbor, "vk_1"), (backend, "vk_1"), (neighbor, "vk_0")],
+        ),
+        (
+            "backend=pipa-r%2Fpasta&offset=1&limit=1&order=asc",
+            vec![(backend, "vk_1")],
+        ),
+        (
+            "backend=pipa-r%2Fpasta&status=Active&name_contains=vk_&order=desc",
+            vec![(backend, "vk_1"), (backend, "vk_0")],
+        ),
+        ("backend=pipa-r%2Fpasta&name_contains=vk_2&offset=1", vec![]),
+        ("backend=pipa-r", vec![]),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri(format!("/v1/zk/vk?ids_only=true&{query}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK, "{query}");
+        let rows: norito::json::Value =
+            norito::json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let actual: Vec<_> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert_eq!(row.as_object().unwrap().len(), 2);
+                (
+                    row.get("backend").unwrap().as_str().unwrap(),
+                    row.get("name").unwrap().as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(actual, expected, "{query}");
+    }
+
+    for uri in [
+        "/v1/zk/vk?status=Unknown",
+        "/v1/zk/vk?order=sideways",
+        "/v1/zk/vk?limit=0",
+        "/v1/zk/vk?limit=1001",
+        "/v1/zk/vk?offset=4294967295",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn vk_list_stops_at_backend_boundaries_across_tree_leaves() {
+    let app = vk_router(["p0", "p1", "p2"].into_iter().flat_map(|backend| {
+        (0..7).map(move |i| (backend, format!("key-{i:04}"), ConfidentialStatus::Active))
+    }));
+    for order in ["asc", "desc"] {
+        let uri = format!("/v1/zk/vk?backend=p1&order={order}&offset=7&limit=1");
+        let response = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let rows: norito::json::Value =
+            norito::json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(rows.as_array().unwrap().is_empty(), "{order}");
+    }
 }

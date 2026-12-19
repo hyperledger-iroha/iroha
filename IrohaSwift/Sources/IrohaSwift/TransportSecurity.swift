@@ -9,7 +9,8 @@ enum IrohaTransportSecurity {
         "x-iroha-account",
         "x-iroha-signature",
         "x-iroha-timestamp-ms",
-        "x-iroha-nonce"
+        "x-iroha-nonce",
+        "x-iroha-public-key"
     ]
     private static let sensitiveBodyFields: [String] = [
         "\"private_key\"",

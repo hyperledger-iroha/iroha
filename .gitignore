@@ -15,6 +15,18 @@ build_torii_shared.log
 build_integration.log
 build_all.log
 artifacts/*
+!artifacts/openapi/
+artifacts/openapi/*
+!artifacts/openapi/allowed_signers.json
+!artifacts/openapi/manifest.json
+!artifacts/openapi/torii.json
+!artifacts/openapi/versions.json
+!artifacts/openapi/versions/
+artifacts/openapi/versions/*
+!artifacts/openapi/versions/current/
+artifacts/openapi/versions/current/*
+!artifacts/openapi/versions/current/manifest.json
+!artifacts/openapi/versions/current/torii.json
 !artifacts/poseidon/
 !artifacts/poseidon/constants.ron
 fake_home/*
@@ -25,6 +37,7 @@ artifact/*
 artifacts/nsc/*
 objective-1-fast/*
 fixtures/taikai/segments/*
+!fixtures/taikai/segments/smoke_video.json
 benchmarks/nsc/clips/*
 netflix/*
 target_migrate/*
@@ -51,8 +64,6 @@ artifacts/android/attestation/*.srl
 !artifacts/offline_poseidon/**
 !artifacts/sorafs_gateway_dns/
 !artifacts/sorafs_gateway_dns/**
-!artifacts/docs_portal_preview/
-!artifacts/docs_portal_preview/**
 !artifacts/council_minutes/
 !artifacts/council_minutes/**
 traces/*
@@ -62,7 +73,8 @@ traces/*
 npm-iroha-js.log
 javascript/npm-iroha-js.log
 javascript/iroha_js/**/*.log
-javascript/iroha_js/native/*.node
+javascript/iroha_js/.build-dist.lock
+javascript/iroha_js/native/
 javascript/iroha_js/scripts/release_matrix.targets.json
 build/*
 dist/*
@@ -95,13 +107,47 @@ IrohaSwift/.swift-cache*
 IrohaSwift/.build*
 IrohaSwift/build/
 IrohaSwift/.codex-build/
-docs/portal/node_modules/
-docs/portal/build/
-docs/portal/.docusaurus/
-docs/source/da/_generated/threat_model_report.json
+tools/openapi/node_modules/
+specs/da/_generated/threat_model_report.json
 
 # Developer-local caches and sandboxes
+/.local/state/sccp-validation-evidence/
 .cargo-temp/
+/.cargo-target/
+# Swift Package Manager also writes scratch trees at the root and in examples.
+.build/
+# Nested agent worktrees are generated checkouts, not this workspace source.
+/.claude/worktrees/
+# Public docs live in the sibling `../iroha-docs` repository; a nested copy
+# must never be committed here as a gitlink.
+/iroha-docs/
+# Personal agent permissions and settings are local to each checkout.
+**/.claude/settings.local.json
+/.codex_artifacts/
+/.codex-*/
+/.codex-target/
+/crates/irohad/.tmp*/
+# irohad_lib unit tests create owner-only custody roots in the crate directory:
+# the code under test checks every ancestor of the root, so the shared system
+# temporary directory cannot hold them. A test process that is killed leaves
+# them behind; they are never source.
+/crates/irohad/.retained-attempt-*/
+/crates/irohad/.beacon-attempt-*/
+/crates/irohad/.beacon-phase-*/
+/crates/irohad/.beacon-export-*/
+/crates/irohad/.beacon-config-test-*/
+/crates/irohad/.final-promotion-account-key-*/
+/crates/irohad/.irohad-profile-node-*/
+/crates/irohad/.native-sorafs-credential-*/
+/crates/irohad/.node-secrets-test-*/
+/crates/irohad/.portable-signer-journal-*/
+/crates/irohad/.runtime-credential-test-*/
+/crates/irohad/.soracloud-relative-state-*/
+/crates/irohad/.sorafs-repair-credential-*/
+/crates/irohad/.stock-publication-*/
+/.codex/*
+!/.codex/.gitkeep
+.venv-*/
 .cache/
 .swift_test_home/
 .swift_test_home/*
@@ -115,6 +161,30 @@ local.properties
 **/local.properties
 gradle-app.setting
 java/iroha_android/.gradle-home/
+
+# Root-level Taira source-certification scratch trees.
+/.taira-certified-parent/
+/.taira-index.*/
+/.taira-source-*/
+/.taira-verify-index.*/
+
+# Runtime environment files may contain signing keys and access tokens.
+*.env
+*.env.*
+!*.env.example
+!*.env.sample
+!*.env.template
+!*.env.*.example
+!*.env.*.sample
+!*.env.*.template
+
+# Taira operator-local runtime inputs; keep populated copies out of public repos.
+configs/soranexus/taira/validator_roster.local.toml
+configs/soranexus/taira/validator_secrets.local.toml
+# Runtime signing inputs stay private regardless of their workspace location.
+validator_secrets.local.toml
+runtime*.key
+
 .target_small/
 target-sm/
 /Library/
@@ -132,20 +202,31 @@ java/iroha_android/.gradle/
 # JavaScript package artifacts
 javascript/iroha_js/node_modules/
 javascript/iroha_js/dist/
-!javascript/iroha_js/dist/
-!javascript/iroha_js/dist/connect.browser.js
-!javascript/iroha_js/dist/curveRegistry.js
-!javascript/iroha_js/dist/sccp.js
 javascript/iroha_js/target-cargo/
+
+# Developer portal build artifacts
+docs/portal/.docusaurus/
+docs/portal/node_modules/
 
 # Python build artifacts
 *.pyc
+*.egg-info/
 python/norito_py/build/
 python/iroha_python/dist/
 python/iroha_python/src/iroha_python/*.so
+python/iroha_python/src/iroha_python/*.so.*
+python/iroha_python/src/iroha_python/*.dylib
+python/iroha_python/src/iroha_python/*.pyd
+python/iroha_python/src/iroha_python/*.dll
+python/iroha_native/src/iroha_native/*.so
+python/iroha_native/src/iroha_native/*.so.*
+python/iroha_native/src/iroha_native/*.dylib
+python/iroha_native/src/iroha_native/*.pyd
+python/iroha_native/src/iroha_native/*.dll
 scripts/__pycache__/
 
 # Swift Package Manager scratch artefacts
+.swiftpm-build/
 IrohaSwift/.cache/
 IrohaSwift/.home/
 IrohaSwift/.swift-home/
@@ -158,6 +239,7 @@ IrohaSwift/(A\ Document\ Being\ Saved\ By\ swift-test*/
 
 .*.log
 **/*.log
+!fixtures/android/device_lab/slot-sample/logs/runtime.log
 # Keep CBDC rollout fixture logs tracked for validation fixtures.
 !fixtures/nexus/cbdc_rollouts/**/tests/*.log
 .*.out
@@ -167,54 +249,75 @@ IrohaSwift/(A\ Document\ Being\ Saved\ By\ swift-test*/
 .iroha-test-logs/*
 .clean_copy/*
 clean_copy/*
-test_*
-!python/iroha_torii_client/tests/test_client.py
-!python/iroha_python/tests/test_address_format.py
-!python/iroha_python/tests/test_governance_zk_ballot.py
-!python/norito_py/tests/test_header_padding.py
-!crates/iroha_torii/src/test_utils.rs
-!crates/iroha_core/tests/test_world.rs
-!scripts/tests/test_check_slot_duration.py
-!scripts/tests/test_iroha_monitor_screenshots.py
-!scripts/fastpq/tests/test_*.py
-!scripts/fastpq/tests/test_metal_capture_summary.py
-!scripts/fastpq/tests/test_profile_queue.py
-!scripts/telemetry/tests/test_generate_and7_quiz_summary.py
-!scripts/tests/test_export_red_team_evidence.py
-!ci/tests/test_check_tests_guard.py
+# Scratch test output at the repository root (source files named test_* are tracked normally).
+/test_*
+# Kotodama test-source directories: track only the `.ko` fixtures referenced by `include_str!`.
+!crates/kotodama_lang/src/semantic/test_sources/
+crates/kotodama_lang/src/semantic/test_sources/*
+!crates/kotodama_lang/src/semantic/test_sources/*.ko
+!crates/kotodama_lang/src/ir/test_sources/
+crates/kotodama_lang/src/ir/test_sources/*
+!crates/kotodama_lang/src/ir/test_sources/*.ko
 
 integration_tests/integration_tests/.tmp-tests*
+/integration_tests/artifacts/
+/integration_tests/integration_tests/artifacts/
+# iroha_test_network run directories and Kura stores created with the crate as cwd.
+/integration_tests/tmp/
+/integration_tests/blocks/
 target-codex/*
 target-codex-*/
 target-codex-run*/
 /tmp*
 tmp/*
 *.tmp
-security_*
+/security_*
 _apalache-out*
+.tlacache/
+# TLC's default metadata directories contain generated states and checkpoints.
+/formal/**/states/
 
 # Root-level scratch artifacts from ad-hoc experiments or local builds
+/output/
 /localnet-*/
+/.boi-sdk-scratch.*/
 /*.exit
 /*.out
 /*.bin
 /*.der
 /*.pem
-/irohad
+/iroha3d
 /closure_clone
+/dead_code_probe
+/lifetime_path
+/lifetime_scratch
+/unreach
+/unreach_async
+/variant
+/flamegraph.svg
+/*.patch
 /rust_out
 /test
 /test_set_var
 /foo_test
+/borrow_test
 /sm2_pub.pem
 /fastpq_row_usage_summary.json
 /sora-single/
 /storage/
-/crates/iroha_torii/storage/torii/contract_deploy_bundles/
+# Runtime state written by tests that run with a crate directory as cwd and use
+# default relative Kura, SoraNet and SoraFS storage paths.
+/crates/*/storage/
+/crates/*/blocks/
+/crates/*/blocks.data
+/crates/*/blocks.hashes
+/crates/*/blocks.index
 /sora-one/
 /bench_trace.json
 /fastpq_*.json
 /libtest.rlib
+/librust_out.rlib
+/libverus_macro_*.rlib
 /clippy_errors.txt
 /.playwright-cli*
 /*.log
@@ -239,11 +342,19 @@ integration_tests/fixtures/sumeragi_da*
 
 *.DS_Store
 
+# Native crash dumps
+/core
+/core.[0-9]*
+*.core
+
 # These are backup files generated by rustfmt
 **/*.rs.bk
 
 # Ad-hoc backup files from local editing sessions
 *.bak-*
+
+# Vim swap files
+.*.sw[a-p]
 
 # MSVC Windows builds of rustc generate these, which store debugging information
 *.pdb
@@ -259,12 +370,15 @@ integration_tests/fixtures/sumeragi_da*
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
-# Ignore lock files
-Cargo.lock
+# Keep transient nested lockfiles ignored. The root workspace lock is an
+# authenticated release input and must be committed with the source tree.
+**/Cargo.lock
+!/Cargo.lock
 # Ignore local JSON corpora and generated tapes used in tests
 crates/norito/tests/corpora/*.json
 crates/norito/tests/corpora/*.tape
 crates/iroha_test_network/.iroha_test_network_run.json
+crates/iroha_test_network/.iroha_test_network_run.json.lock
 
 # Dashboard telemetry outputs (real data)
 dashboards/data/*.json
@@ -275,3 +389,34 @@ artifacts/*.json
 
 # Local executable (repo root)
 /priv
+
+# Deployment manifests are signed with runtime-only operator material and must
+# be regenerated for the exact deployable artifact rather than checked in.
+/demo/*.deploy.manifest.json
+
+# Runtime output from the interactive setup wizard (may contain private keys).
+/wizard-output/
+
+# Mochi sandbox state and generated bootstrap material are runtime-only.
+.mochi/
+
+# Relay tests and local runs create tempfile-backed replay stores and links in
+# either the repository root or the relay crate, depending on the test cwd.
+/.tmp*
+tools/soranet-relay/.tmp*
+
+# sorafs_cli writes deploy run outputs to .sorafs/deploy relative to its working
+# directory; they are operational outputs, never source or seal inputs.
+.sorafs/
+
+# Retained B6 evidence snapshots and test logs are source artifacts.
+!/docs/validation/parliament_ballot_content_lifetime/source/target/
+!/docs/validation/parliament_ballot_family_domains/source/target/
+!/docs/validation/parliament_ballot_sequence_composition/capture/source/target/
+!/docs/validation/parliament_ballot_component_families/record/capture/source/target/
+!/docs/validation/parliament_ballot_sequence_composition/review/pytest.log
+!/docs/validation/parliament_ballot_component_families/record/pytest.log
+!/docs/validation/parliament_ballot_request_machine/capture/source/target/
+!/docs/validation/parliament_ballot_request_machine/components/response-l0/source/target/
+!/docs/validation/parliament_ballot_request_machine/reviews/generator/check.log
+!/docs/validation/parliament_ballot_lifetime_ledger/capture/source-snapshots/target/

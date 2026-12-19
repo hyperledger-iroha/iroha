@@ -1,0 +1,270 @@
+//! Stack bounds and apply/discard semantics for the owned transaction journal.
+
+use super::*;
+
+#[test]
+fn state_transaction_keeps_world_journal_off_the_stack() {
+    // Ordinary output execution moves this handle through several nested frames.
+    // Growing it with every World store previously exhausted a 2 MiB test stack.
+    assert!(
+        size_of::<StateTransaction<'_, '_>>() <= 32 * 1024,
+        "StateTransaction must remain a compact owner, got {} bytes",
+        size_of::<StateTransaction<'_, '_>>(),
+    );
+}
+
+#[test]
+fn world_transaction_apply_discard_and_unwind_on_bounded_stack() {
+    std::thread::Builder::new()
+        .name("world-transaction-stack".into())
+        // Pin the ordinary libtest budget even if the caller sets RUST_MIN_STACK.
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let world = World::default();
+            let mut block = world.block();
+            block.tx_sequences.insert(ALICE_ID.clone(), 7);
+            *block.soradns_last_publish_ms.get_mut() = Some(11);
+            let initial_catalog = block.dataspace_catalog.clone();
+            let changed_catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
+                description: Some("transaction-local catalog".into()),
+                ..DataSpaceMetadata::default()
+            }])
+            .expect("valid catalog");
+            let event = EventBox::Time(TimeEvent::new(
+                iroha_data_model::events::time::TimeInterval {
+                    since_ms: 11,
+                    length_ms: 1,
+                },
+            ));
+
+            // Both an ordinary discard and unwinding must restore the original
+            // map/cell checkpoints and leave the parent event/catalog sinks alone.
+            for unwind in [false, true] {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut transaction =
+                        block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+                    transaction.tx_sequences.insert(ALICE_ID.clone(), 8);
+                    *transaction.soradns_last_publish_ms.get_mut() = Some(12);
+                    *transaction.dataspace_catalog = changed_catalog.clone();
+                    transaction.external_event_buf.push(event.clone());
+                    assert!(!unwind, "discard the original journal during unwinding")
+                }));
+                assert_eq!(result.is_err(), unwind);
+                assert_eq!(block.tx_sequences.get(&ALICE_ID), Some(&7));
+                assert_eq!(*block.soradns_last_publish_ms.get(), Some(11));
+                assert_eq!(block.dataspace_catalog, initial_catalog);
+                assert!(block.external_event_buf.is_empty());
+            }
+
+            let mut transaction =
+                block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+            transaction.tx_sequences.insert(ALICE_ID.clone(), 9);
+            *transaction.soradns_last_publish_ms.get_mut() = Some(13);
+            *transaction.dataspace_catalog = changed_catalog.clone();
+            transaction.external_event_buf.push(event.clone());
+            transaction.apply();
+            assert_eq!(block.tx_sequences.get(&ALICE_ID), Some(&9));
+            assert_eq!(*block.soradns_last_publish_ms.get(), Some(13));
+            assert_eq!(block.dataspace_catalog, changed_catalog);
+            assert_eq!(block.external_event_buf, vec![event]);
+        })
+        .expect("spawn with the ordinary stack budget")
+        .join()
+        .expect("transaction apply and discard stay within the stack budget");
+}
+
+#[test]
+fn world_sparse_map_children_retain_parent_application_counts() {
+    let world = World::default();
+    let mut block = world.block();
+    let initial = block.tx_sequences.write_observation();
+    let untouched = block.account_aliases.write_observation();
+    let mut child = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    child.tx_sequences.insert(ALICE_ID.clone(), 1);
+    child.apply();
+
+    let reader = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    assert_eq!(reader.tx_sequences.get(&*ALICE_ID), Some(&1));
+    reader.apply();
+    let mut discarded = block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    discarded.tx_sequences.insert(ALICE_ID.clone(), 2);
+    drop(discarded);
+    assert_eq!(block.tx_sequences.get(&*ALICE_ID), Some(&1));
+    assert_eq!(
+        block.tx_sequences.write_observation(),
+        (initial.0, initial.1 + 2)
+    );
+    assert_eq!(
+        block.account_aliases.write_observation(),
+        (untouched.0, untouched.1 + 2)
+    );
+}
+
+#[test]
+fn state_child_uses_effective_catalog_without_publishing_on_discard() {
+    let state = blank_test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+    let original = block.world.dataspace_catalog.clone();
+    let effective = DataSpaceCatalog::new(vec![DataSpaceMetadata {
+        description: Some("effective State projection".into()),
+        ..DataSpaceMetadata::default()
+    }])
+    .expect("effective catalog");
+    block.nexus.dataspace_catalog = effective.clone();
+    assert_ne!(original, effective);
+    let discarded = block.transaction();
+    assert_eq!(*discarded.world.dataspace_catalog, effective);
+    assert_eq!(discarded.nexus.dataspace_catalog, effective);
+    drop(discarded);
+    assert_eq!(block.world.dataspace_catalog, original);
+
+    // A direct World child continues to see the World projection.
+    let direct = block
+        .world
+        .transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
+    assert_eq!(*direct.dataspace_catalog, original);
+    drop(direct);
+    block.transaction().apply();
+    assert_eq!(block.world.dataspace_catalog, effective);
+}
+
+#[test]
+fn single_lane_projection_matches_active_map_and_survives_repeated_refresh() {
+    let mut nexus = iroha_config::parameters::actual::Nexus::default();
+    let expected = axt_active_lane_map_at_height(&nexus, 1);
+    assert_eq!(expected.len(), 1);
+    let mut projection = TransactionLaneMap::active(&nexus, 1);
+    assert!(matches!(projection, TransactionLaneMap::Single(..)));
+    assert_eq!(*projection.materialize(), expected);
+    assert_eq!(*projection.materialize(), expected);
+
+    // The original projection stays frozen if the next child sees a new catalog.
+    nexus.dataspace_catalog = DataSpaceCatalog::new(Vec::new()).expect("empty catalog");
+    let mut replaced = TransactionLaneMap::active(&nexus, 1);
+    assert_eq!(
+        *replaced.materialize(),
+        axt_active_lane_map_at_height(&nexus, 1)
+    );
+    assert_eq!(*projection.materialize(), expected);
+}
+
+#[test]
+fn directory_refresh_and_expiry_use_the_original_lane_projection() {
+    let world = World::default();
+    let mut block = world.block();
+    let uaid = UniversalAccountId::from_hash(Hash::new(b"transaction-lane-projection"));
+    let dataspace = DataSpaceId::new(73);
+    let lane = LaneId::new(19);
+    let mut record = SpaceDirectoryManifestRecord::new(AssetPermissionManifest {
+        version: ManifestVersion::default(),
+        uaid,
+        dataspace,
+        issued_ms: 0,
+        activation_epoch: 1,
+        expiry_epoch: Some(8),
+        entries: Vec::new(),
+    });
+    record.lifecycle.mark_activated(1);
+    let mut manifests = SpaceDirectoryManifestSet::default();
+    manifests.upsert(record);
+    block.space_directory_manifests.insert(uaid, manifests);
+
+    let mut child = block
+        .try_transaction_with_axt_lane_map(
+            #[cfg(feature = "telemetry")]
+            None,
+            None,
+            5,
+            BTreeMap::from([(dataspace, lane)]),
+        )
+        .expect("World admission");
+    child.refresh_axt_policies_from_directory();
+    let policy = child
+        .axt_policies
+        .get(&dataspace)
+        .expect("projected policy");
+    assert_eq!(policy.target_lane, lane);
+    assert_eq!(policy.current_slot, 5);
+    assert_eq!(child.expire_due_space_directory_manifests(8, 9), 1);
+    assert_eq!(child.axt_current_slot, 9);
+    assert_eq!(
+        child.axt_lane_map.materialize().get(&dataspace),
+        Some(&lane)
+    );
+    assert!(child.axt_policies.get(&dataspace).is_none());
+    drop(child);
+    assert!(
+        block
+            .space_directory_manifests
+            .get(&uaid)
+            .unwrap()
+            .get(&dataspace)
+            .unwrap()
+            .is_active()
+    );
+}
+
+#[test]
+fn transaction_configuration_borrows_until_write_and_respects_publication_rules() {
+    let state = blank_test_state();
+    let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+    let settlement = std::ptr::from_ref(&block.settlement_engine);
+    let fraud = std::ptr::from_ref(&block.fraud_monitoring);
+    let compliance = block.lane_compliance.as_deref().map(std::ptr::from_ref);
+    let pipeline = std::ptr::from_ref(&block.pipeline);
+    let nexus = std::ptr::from_ref(&block.nexus);
+    let zk = std::ptr::from_ref(&block.zk);
+    let lanes = std::ptr::from_ref(&block.lane_incarnations);
+    let lineage = std::ptr::from_ref(&block.lane_incarnation_lineage);
+    let activations = std::ptr::from_ref(&block.lane_incarnation_activation_heights);
+    let workers = block.pipeline.workers;
+    let slot = block.nexus.axt.slot_length_ms;
+    let limit = block.zk.max_verify_batch;
+    let lane = LaneId::new(49);
+
+    for commit in [false, true] {
+        let mut tx = block.transaction();
+        assert!(std::ptr::eq(settlement, tx.settlement_engine()));
+        assert!(std::ptr::eq(fraud, tx.fraud_monitoring));
+        assert_eq!(compliance, tx.lane_compliance.map(std::ptr::from_ref));
+        assert!(std::ptr::eq(pipeline, &*tx.pipeline));
+        assert!(std::ptr::eq(nexus, &*tx.nexus));
+        assert!(std::ptr::eq(zk, &*tx.zk));
+        assert!(std::ptr::eq(lanes, &*tx.lane_incarnations));
+        assert!(std::ptr::eq(lineage, &*tx.lane_incarnation_lineage));
+        assert!(std::ptr::eq(
+            activations,
+            &*tx.lane_incarnation_activation_heights
+        ));
+        tx.pipeline.workers = workers ^ 1;
+        tx.nexus.axt.slot_length_ms = nonzero!(9999_u64);
+        tx.lane_incarnations.insert(lane, Hash::new(b"child"));
+        tx.lane_incarnation_activation_heights.insert(lane, 11);
+        tx.zk.max_verify_batch = limit ^ 1;
+        let private = std::ptr::from_ref(&*tx.zk);
+        assert_ne!(private, zk);
+        tx.zk.max_verify_batch = limit ^ 2;
+        assert!(std::ptr::eq(private, &*tx.zk));
+        if commit {
+            tx.apply();
+        } else {
+            drop(tx);
+        }
+        // Pipeline edits are local. Only a lifecycle transition can promote
+        // the catalog and lane maps. ZK edits follow ordinary application.
+        assert_eq!(block.pipeline.workers, workers);
+        assert_eq!(block.nexus.axt.slot_length_ms, slot);
+        assert!(!block.lane_incarnations.contains_key(&lane));
+        assert!(
+            !block
+                .lane_incarnation_activation_heights
+                .contains_key(&lane)
+        );
+        assert_eq!(
+            block.zk.max_verify_batch,
+            if commit { limit ^ 2 } else { limit }
+        );
+    }
+    block.transaction().apply();
+    assert_eq!(block.zk.max_verify_batch, limit ^ 2);
+}

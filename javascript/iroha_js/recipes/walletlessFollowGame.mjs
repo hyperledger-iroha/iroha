@@ -2,12 +2,13 @@
 
 import {
   AccountAddress,
+  NetworkId,
   ToriiClient,
   buildClaimTwitterFollowRewardInstruction,
   buildSendToTwitterInstruction,
-  buildTransaction,
   generateKeyPair,
   publicKeyFromPrivate,
+  quoteAndSignTransaction,
   submitSignedTransaction,
 } from "../src/index.js";
 
@@ -75,7 +76,9 @@ function normalizeBinding(raw) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const toriiUrl = requireValue(args, "--torii", process.env.TORII_URL ?? "http://localhost:8080");
-  const chainId = requireValue(args, "--chain-id", process.env.CHAIN_ID ?? "dev-chain");
+  const networkId = NetworkId.parse(
+    requireValue(args, "--network-id", process.env.NETWORK_ID),
+  );
   const bindingRaw = requireValue(args, "--binding", process.env.BINDING_HASH);
   const amount = requireValue(args, "--amount", process.env.SEND_AMOUNT ?? "10");
   const sessionAccount = requireValue(
@@ -94,7 +97,7 @@ async function main() {
       asBuffer(requireValue(args, "--session-key", process.env.SESSION_KEY_HEX), "session key"),
     );
   } else {
-    const generated = generateKeyPair();
+    const generated = generateKeyPair({ algorithm: "ed25519" });
     sessionPrivate = normalizePrivateKeySeed(generated.privateKey);
     sessionPublicHex = generated.publicKey.toString("hex");
   }
@@ -102,7 +105,8 @@ async function main() {
   const sponsorId =
     trimToNull(args.get("--sponsor")) ??
     trimToNull(process.env.SPONSOR_ID) ??
-    AccountAddress.fromAccount({ publicKey: publicKeyFromPrivate(sessionPrivate),
+    AccountAddress.fromAccount({
+      publicKey: publicKeyFromPrivate(sessionPrivate, { algorithm: "ed25519" }),
     }).toI105();
 
   const instructions = [
@@ -115,13 +119,19 @@ async function main() {
     metadata.walletless_session_pubkey_hex = sessionPublicHex;
   }
 
-  const tx = buildTransaction({
-    chainId,
-    authority: sponsorId,
-    instructions,
-    metadata,
-    privateKey: sessionPrivate,
-  });
+  const client = new ToriiClient(toriiUrl);
+  const tx = await quoteAndSignTransaction(
+    client,
+    {
+      networkId,
+      authority: sponsorId,
+      instructions,
+      feePayment: { payer: "authority", chargeLimits: [] },
+      metadata,
+      privateKey: sessionPrivate,
+    },
+    { canonicalAuth: { accountId: sponsorId, privateKey: sessionPrivate } },
+  );
 
   console.log(`Walletless flow built for ${bindingRaw}`);
   console.log(`Transaction hash: ${tx.hash.toString("hex")}`);
@@ -131,7 +141,6 @@ async function main() {
     return;
   }
 
-  const client = new ToriiClient(toriiUrl);
   const result = await submitSignedTransaction(client, tx.signedTransaction, {
     waitForCommit: true,
   });

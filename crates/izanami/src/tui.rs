@@ -1,3 +1,4 @@
+use crate::config::{ChaosConfig, IzanamiArgs, MIN_PIPELINE_TIME, WorkloadProfile};
 use color_eyre::Result;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -12,11 +13,8 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
-
-use crate::config::{ChaosConfig, IzanamiArgs, MIN_PIPELINE_TIME, WorkloadProfile};
-
-const HELP_TEXT: &str = "↑/↓ or Tab/Shift+Tab move  •  Enter edit/run  •  Esc/q exit";
-
+const HELP_TEXT: &str = "↑/↓ or Tab/Shift+Tab move  •  Enter select  •  r run  •  Esc/q exit";
+const EDIT_HELP_TEXT: &str = "Enter save  •  Tab save & move  •  Ctrl+u clear  •  Esc cancel";
 pub fn launch(args: IzanamiArgs) -> Result<Option<(ChaosConfig, IzanamiArgs)>> {
     let mut stdout = std::io::stdout();
     enable_raw_mode()?;
@@ -28,18 +26,19 @@ pub fn launch(args: IzanamiArgs) -> Result<Option<(ChaosConfig, IzanamiArgs)>> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
-
     let final_args = app.args.clone();
     match outcome? {
-        Outcome::Run(config) => Ok(Some((config, final_args))),
+        Outcome::Run(config) => Ok(Some((*config, final_args))),
         Outcome::Exit => Ok(None),
     }
 }
-
 fn run_app<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     app: &mut App,
-) -> Result<Outcome> {
+) -> Result<Outcome>
+where
+    B::Error: Send + Sync + 'static,
+{
     loop {
         terminal.draw(|f| app.draw(f))?;
         let evt = event::read()?;
@@ -53,7 +52,6 @@ fn run_app<B: ratatui::backend::Backend>(
         }
     }
 }
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Field {
     AllowNet,
@@ -83,7 +81,6 @@ enum Field {
     Run,
     Quit,
 }
-
 impl Field {
     fn label(self) -> &'static str {
         match self {
@@ -115,7 +112,6 @@ impl Field {
             Field::Quit => "Quit",
         }
     }
-
     fn all() -> &'static [Field] {
         const FIELDS: &[Field] = &[
             Field::AllowNet,
@@ -147,29 +143,24 @@ impl Field {
         ];
         FIELDS
     }
-
     fn editable(self) -> bool {
         !matches!(self, Field::Run | Field::Quit)
     }
 }
-
 struct InputState {
     field: Field,
     buffer: String,
 }
-
 struct Message {
     text: String,
     is_error: bool,
 }
-
 struct App {
     args: IzanamiArgs,
     list_state: ListState,
     input: Option<InputState>,
     message: Option<Message>,
 }
-
 fn parse_bool_input(buffer: &str, label: &str) -> Result<bool, String> {
     let normalized = buffer.trim().to_ascii_lowercase();
     match normalized.as_str() {
@@ -178,13 +169,8 @@ fn parse_bool_input(buffer: &str, label: &str) -> Result<bool, String> {
         other => Err(format!("{label} must be true/false (received `{other}`)")),
     }
 }
-
 impl App {
-    fn new(mut args: IzanamiArgs) -> Self {
-        // ensure seed default display is empty rather than zero
-        if args.seed == Some(0) && std::env::var("IZANAMI_TUI_ALLOW_ZERO_SEED").is_err() {
-            args.seed = None;
-        }
+    fn new(args: IzanamiArgs) -> Self {
         let mut list_state = ListState::default();
         list_state.select(Some(0));
         Self {
@@ -194,7 +180,6 @@ impl App {
             message: None,
         }
     }
-
     fn draw(&mut self, f: &mut Frame<'_>) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -205,7 +190,6 @@ impl App {
                 Constraint::Length(3),
             ])
             .split(f.area());
-
         let title = Paragraph::new("Izanami Chaosnet Configuration")
             .style(
                 Style::default()
@@ -214,7 +198,6 @@ impl App {
             )
             .alignment(ratatui::layout::Alignment::Center);
         f.render_widget(title, chunks[0]);
-
         let items: Vec<ListItem> = Field::all()
             .iter()
             .map(|field| {
@@ -228,7 +211,6 @@ impl App {
                 ListItem::new(line)
             })
             .collect();
-
         let list = List::new(items)
             .block(Block::default().borders(Borders::ALL).title("Fields"))
             .highlight_style(
@@ -238,19 +220,24 @@ impl App {
             )
             .highlight_symbol("→ ");
         f.render_stateful_widget(list, chunks[1], &mut self.list_state);
-
         let info = self.message.as_ref().map_or_else(
-            || Paragraph::new(HELP_TEXT.to_string()).style(Style::default().fg(Color::DarkGray)),
+            || {
+                Paragraph::new(if self.input.is_some() {
+                    EDIT_HELP_TEXT
+                } else {
+                    HELP_TEXT
+                })
+                .style(Style::default().fg(Color::Gray))
+            },
             |msg| {
-                Paragraph::new(msg.text.clone()).style(if msg.is_error {
+                Paragraph::new(msg.text.as_str()).style(if msg.is_error {
                     Style::default().fg(Color::Red)
                 } else {
                     Style::default().fg(Color::Green)
                 })
             },
         );
-        f.render_widget(info, chunks[2]);
-
+        f.render_widget(info.wrap(Wrap { trim: true }), chunks[2]);
         let editing = self.input.as_ref().map_or_else(
             || {
                 Paragraph::new("Press Enter on a field to edit.")
@@ -267,7 +254,6 @@ impl App {
         );
         f.render_widget(editing, chunks[3]);
     }
-
     #[allow(clippy::too_many_lines, clippy::unnecessary_wraps)]
     fn handle_key(&mut self, key: KeyEvent) -> Result<Option<Outcome>> {
         if let Some(mut input) = self.input.take() {
@@ -369,7 +355,6 @@ impl App {
             }
             return Ok(None);
         }
-
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return Ok(Some(Outcome::Exit)),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
@@ -398,10 +383,8 @@ impl App {
             }
             _ => {}
         }
-
         Ok(None)
     }
-
     fn start_edit(&mut self, field: Field) {
         if let Some(value) = self.string_for(field) {
             self.input = Some(InputState {
@@ -411,7 +394,6 @@ impl App {
             self.clear_message();
         }
     }
-
     fn apply_input(&mut self, field: Field, buffer: &str) -> Result<(), String> {
         match field {
             Field::Peers => {
@@ -605,7 +587,6 @@ impl App {
         }
         Ok(())
     }
-
     fn try_run_selected(&mut self) -> Option<Outcome> {
         match ChaosConfig::try_from(self.args.clone()) {
             Ok(config) => {
@@ -613,7 +594,7 @@ impl App {
                     text: "Starting Izanami...".into(),
                     is_error: false,
                 });
-                Some(Outcome::Run(config))
+                Some(Outcome::Run(Box::new(config)))
             }
             Err(e) => {
                 self.message = Some(Message {
@@ -624,14 +605,12 @@ impl App {
             }
         }
     }
-
     fn selected_field(&self) -> Option<Field> {
         self.list_state
             .selected()
             .and_then(|idx| Field::all().get(idx))
             .copied()
     }
-
     fn move_selection(&mut self, forward: bool) -> Field {
         if forward {
             self.next_field()
@@ -639,7 +618,6 @@ impl App {
             self.prev_field()
         }
     }
-
     fn next_field(&mut self) -> Field {
         let len = Field::all().len();
         let current = self.list_state.selected().unwrap_or(0);
@@ -647,7 +625,6 @@ impl App {
         self.list_state.select(Some(next));
         self.selected_field().unwrap()
     }
-
     fn prev_field(&mut self) -> Field {
         let len = Field::all().len();
         let current = self.list_state.selected().unwrap_or(0);
@@ -655,7 +632,6 @@ impl App {
         self.list_state.select(Some(prev));
         self.selected_field().unwrap()
     }
-
     fn value_for(&self, field: Field) -> String {
         match field {
             Field::AllowNet => {
@@ -712,7 +688,6 @@ impl App {
             Field::Quit => "(exit)".into(),
         }
     }
-
     fn string_for(&self, field: Field) -> Option<String> {
         Some(match field {
             Field::Peers => self.args.peers.to_string(),
@@ -757,21 +732,45 @@ impl App {
             Field::Run | Field::Quit => return None,
         })
     }
-
     fn clear_message(&mut self) {
         self.message = None;
     }
 }
-
 enum Outcome {
-    Run(ChaosConfig),
+    Run(Box<ChaosConfig>),
     Exit,
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    #[test]
+    fn help_tracks_edit_mode_without_starting_a_terminal() {
+        let mut app = App::new(IzanamiArgs::defaults());
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        for (editing, expected) in [(false, HELP_TEXT), (true, EDIT_HELP_TEXT)] {
+            if editing {
+                app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                    .unwrap();
+            }
+            let frame = terminal.draw(|frame| app.draw(frame)).unwrap();
+            let found = frame.buffer.content.chunks(80).any(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .contains(expected)
+            });
+            assert!(found, "missing shortcuts: {expected}");
+        }
+    }
+    #[test]
+    fn opening_form_preserves_explicit_zero_seed() {
+        let mut args = IzanamiArgs::defaults();
+        args.seed = Some(0);
+        let app = App::new(args);
+        assert_eq!(app.value_for(Field::Seed), "0");
+        assert_eq!(app.args.seed, Some(0));
+    }
     #[test]
     fn apply_input_rejects_non_finite_tps() {
         let args = IzanamiArgs::defaults();
@@ -784,7 +783,6 @@ mod tests {
             "unexpected error: {err}"
         );
     }
-
     #[test]
     fn apply_input_rejects_pipeline_time_under_minimum() {
         let args = IzanamiArgs::defaults();
@@ -797,7 +795,6 @@ mod tests {
             "unexpected error: {err}"
         );
     }
-
     #[test]
     fn apply_input_accepts_contract_deploy_toggle() {
         let args = IzanamiArgs::defaults();

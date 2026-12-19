@@ -1,0 +1,17 @@
+manifest-version = 1
+
+[package]
+namespace = "demo"
+name = "coffee-club"
+version = "0.1.0"
+edition = "1"
+abi-version = 1
+description = "Coffee rewards calculator in Kotodama"
+
+[[contract]]
+name = "coffee-club"
+path = "contracts/coffee-club.ko"
+
+[[test]]
+name = "quote"
+path = "tests/coffee-club.test.ko"

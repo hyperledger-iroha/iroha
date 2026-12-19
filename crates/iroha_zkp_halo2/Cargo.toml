@@ -1,5 +1,6 @@
 [package]
 name = "iroha_zkp_halo2"
+autotests = false
 version.workspace = true
 edition = "2024"
 license = "Apache-2.0"
@@ -12,29 +13,70 @@ name = "iroha_zkp_halo2"
 path = "src/lib.rs"
 
 [dependencies]
-tiny-keccak = { workspace = true }
-thiserror = { workspace = true, default-features = false }
-norito = {workspace = true}
+fastpq_isi = { path = "../fastpq_isi", optional = true }
+iroha_fhe = { path = "../iroha_fhe", default-features = false, optional = true }
+zeroize = { workspace = true, optional = true }
+iroha_crypto = { workspace = true, default-features = false, optional = true }
+tiny-keccak = { workspace = true, optional = true }
+thiserror = { workspace = true, default-features = false, optional = true }
+norito = { workspace = true, default-features = false, features = ["base-codec"], optional = true }
 iroha_schema = { workspace = true, optional = true }
-halo2curves = { workspace = true }
-hex = { workspace = true, features = ["alloc"] }
+halo2curves = { workspace = true, optional = true }
+hex = { workspace = true, features = ["alloc"], optional = true }
 rayon = { workspace = true, optional = true }
-once_cell = { workspace = true }
-parking_lot = { workspace = true }
-poseidon-primitives = "0.2.0"
+parking_lot = { workspace = true, optional = true }
+iroha_zkp_poseidon = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
 hex-literal = { workspace = true }
 
 [features]
-default = []
-bench = []
+default = ["full", "parallel"]
+# Lightweight, consensus-visible primitives (re-exported from `iroha_zkp_poseidon`).
+model-primitives = ["dep:iroha_zkp_poseidon"]
+# Complete proof engine used by node, CLI, and direct crate consumers.
+full = [
+    "model-primitives",
+    "dep:halo2curves",
+    "dep:fastpq_isi",
+    "dep:iroha_fhe",
+    "dep:zeroize",
+    "dep:iroha_crypto",
+    "dep:tiny-keccak",
+    "dep:thiserror",
+    "dep:norito",
+    "dep:hex",
+    "dep:parking_lot",
+]
+bench = ["full"]
 # Mirror Norito derive cfgs so the derive macro can see destination-crate features
-schema-structural = ["dep:iroha_schema"]
-parallel = ["dep:rayon"]
-goldilocks_backend = []
+schema-structural = ["full", "dep:iroha_schema", "norito/schema-structural"]
+parallel = ["full", "dep:rayon"]
 
 [[bench]]
 name = "bench_ipa"
 harness = false
+required-features = ["full"]
+
+[[test]]
+name = "vega_engine_reachability"
+path = "tests/vega_engine_reachability.rs"
+required-features = ["full"]
+
+[[test]]
+name = "ipa_minimum_dimension"
+path = "tests/ipa_minimum_dimension.rs"
+required-features = ["full"]
+
+[[bench]]
+name = "vega_secret_msm_timing"
+harness = false
+required-features = ["bench"]
+
+[lints.clippy]
+# Reported by the Rust 1.99.1 clippy at the toolchain bump. TODO: fix the
+# flagged sites and remove each allow.
+chunks_exact_to_as_chunks = "allow"
+manual_clear = "allow"
+useless_conversion = "allow"

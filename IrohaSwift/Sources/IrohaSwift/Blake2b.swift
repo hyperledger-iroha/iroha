@@ -166,4 +166,11 @@ public enum Blake2b {
     public static func hash512(_ data: Data, personal: Data? = nil) -> Data {
         hash(data: data, outputLength: 64, personal: personal)
     }
+
+    /// Unkeyed BLAKE2b with a 48-byte output and an optional personalization of up to 16 bytes
+    /// (zero-padded). The output length is a BLAKE2b parameter: this is not a prefix of
+    /// `hash512`. Account ID commitments use it with `iroha:acct:id:v1`.
+    public static func hash384(_ data: Data, personal: Data? = nil) -> Data {
+        hash(data: data, outputLength: 48, personal: personal)
+    }
 }

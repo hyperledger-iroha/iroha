@@ -10,6 +10,7 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -19,7 +20,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BiConsumer;
-import org.hyperledger.iroha.android.offline.OfflineJournalKey;
+import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.android.telemetry.TelemetryOptions;
 
 /**
@@ -27,8 +28,18 @@ import org.hyperledger.iroha.android.telemetry.TelemetryOptions;
  *
  * <p>The loader keeps the manifest structure available via {@link ManifestContext} so callers can
  * inspect the inputs alongside the built {@link ClientConfig}.
+ *
+ * <p>Genesis {@code confidential_features} and {@code zk_policy_hash} values are consensus
+ * fingerprints, not client proof policy. They are rejected at any depth so a customizer cannot
+ * accidentally treat them as authoritative; proof capabilities must come from committed Torii
+ * state and the on-chain verifying-key registry.
  */
 public final class ClientConfigManifestLoader {
+
+  private static final List<String> NON_AUTHORITATIVE_PRIVACY_POLICY_FIELDS =
+      Collections.unmodifiableList(
+          Arrays.asList(
+              "confidential_features", "confidentialFeatures", "zk_policy_hash", "zkPolicyHash"));
 
   private ClientConfigManifestLoader() {}
 
@@ -58,7 +69,22 @@ public final class ClientConfigManifestLoader {
       final String digest,
       final Customizer customizer) {
     final Map<String, Object> root = parseRoot(payload);
+    rejectNonAuthoritativePrivacyPolicyFields(root, "manifest");
+    rejectLegacyTransactionIdentityFields(root);
     final ClientConfig.Builder builder = ClientConfig.builder();
+    final String networkId = optionalString(root.get("network_id"), "network_id");
+    if (networkId != null) {
+      if (networkId.isEmpty()) {
+        throw new IllegalStateException("network_id must be a non-empty string");
+      }
+      try {
+        builder.setLocalSigningContext(
+            new LocalSigningContext(NetworkId.parse(networkId)));
+      } catch (final IllegalArgumentException ex) {
+        throw new IllegalStateException(
+            "network_id must be an exact canonical network identity", ex);
+      }
+    }
     applyTorii(manifestPath, builder, root);
     applyRetry(builder, root);
     applyPendingQueue(manifestPath, builder, root);
@@ -70,6 +96,18 @@ public final class ClientConfigManifestLoader {
     }
     final ClientConfig config = builder.build();
     return new LoadedClientConfig(config, context, Instant.now());
+  }
+
+  private static void rejectLegacyTransactionIdentityFields(
+      final Map<String, Object> root) {
+    for (final String field : Arrays.asList("chain", "chainId", "chain_id")) {
+      if (root.containsKey(field)) {
+        throw new IllegalStateException(
+            "client config manifest contains retired transaction identity field `"
+                + field
+                + "`");
+      }
+    }
   }
 
   private static Map<String, Object> parseRoot(final byte[] payload) {
@@ -88,12 +126,19 @@ public final class ClientConfigManifestLoader {
     final Map<String, Object> torii = expectObject(root.get("torii"), "torii");
     final String baseUri = requireString(torii, "base_uri");
     builder.setBaseUri(parseUri(baseUri, "torii.base_uri"));
-    final String gateway = optionalString(torii.get("sorafs_gateway_uri"));
-    if (gateway != null && !gateway.isEmpty()) {
+    final String gateway =
+        optionalString(torii.get("sorafs_gateway_uri"), "torii.sorafs_gateway_uri");
+    if (gateway != null) {
+      if (gateway.isEmpty()) {
+        throw new IllegalStateException("torii.sorafs_gateway_uri must be a non-empty string");
+      }
       builder.setSorafsGatewayUri(parseUri(gateway, "torii.sorafs_gateway_uri"));
     }
-    final Long timeoutMs = optionalLong(torii.get("timeout_ms"));
-    if (timeoutMs != null && timeoutMs >= 0) {
+    final Long timeoutMs = optionalLong(torii.get("timeout_ms"), "torii.timeout_ms");
+    if (timeoutMs != null) {
+      if (timeoutMs < 0) {
+        throw new IllegalStateException("torii.timeout_ms must be >= 0");
+      }
       builder.setRequestTimeout(Duration.ofMillis(timeoutMs));
     }
     final Map<String, Object> headers =
@@ -101,10 +146,9 @@ public final class ClientConfigManifestLoader {
     if (headers != null) {
       for (final Map.Entry<String, Object> entry : headers.entrySet()) {
         final String name = Objects.requireNonNull(entry.getKey(), "header name");
-        final String value = optionalString(entry.getValue());
-        if (value != null) {
-          builder.putDefaultHeader(name, value);
-        }
+        final String value =
+            requireStringValue(entry.getValue(), "torii.default_headers." + name);
+        builder.putDefaultHeader(name, value);
       }
     }
   }
@@ -115,37 +159,53 @@ public final class ClientConfigManifestLoader {
       return;
     }
     final RetryPolicy.Builder policy = RetryPolicy.builder();
-    final Integer attempts = optionalInt(retry.get("max_attempts"));
-    if (attempts != null && attempts >= 1) {
+    final Integer attempts = optionalInt(retry.get("max_attempts"), "retry.max_attempts");
+    if (attempts != null) {
+      if (attempts < 1) {
+        throw new IllegalStateException("retry.max_attempts must be >= 1");
+      }
       policy.setMaxAttempts(attempts);
     }
-    final Long baseDelayMs = optionalLong(retry.get("base_delay_ms"));
-    if (baseDelayMs != null && baseDelayMs >= 0) {
+    final Long baseDelayMs = optionalLong(retry.get("base_delay_ms"), "retry.base_delay_ms");
+    if (baseDelayMs != null) {
+      if (baseDelayMs < 0) {
+        throw new IllegalStateException("retry.base_delay_ms must be >= 0");
+      }
       policy.setBaseDelay(Duration.ofMillis(baseDelayMs));
     }
-    final Long maxDelayMs = optionalLong(retry.get("max_delay_ms"));
-    if (maxDelayMs != null && maxDelayMs >= 0) {
+    final Long maxDelayMs = optionalLong(retry.get("max_delay_ms"), "retry.max_delay_ms");
+    if (maxDelayMs != null) {
+      if (maxDelayMs < 0) {
+        throw new IllegalStateException("retry.max_delay_ms must be >= 0");
+      }
       policy.setMaxDelay(Duration.ofMillis(maxDelayMs));
     }
-    final Boolean retryServer = optionalBoolean(retry.get("retry_on_server_error"));
+    final Boolean retryServer =
+        optionalBoolean(retry.get("retry_on_server_error"), "retry.retry_on_server_error");
     if (retryServer != null) {
       policy.setRetryOnServerError(retryServer);
     }
-    final Boolean retryTooMany = optionalBoolean(retry.get("retry_on_too_many_requests"));
+    final Boolean retryTooMany =
+        optionalBoolean(
+            retry.get("retry_on_too_many_requests"), "retry.retry_on_too_many_requests");
     if (retryTooMany != null) {
       policy.setRetryOnTooManyRequests(retryTooMany);
     }
-    final Boolean retryNetwork = optionalBoolean(retry.get("retry_on_network_error"));
+    final Boolean retryNetwork =
+        optionalBoolean(retry.get("retry_on_network_error"), "retry.retry_on_network_error");
     if (retryNetwork != null) {
       policy.setRetryOnNetworkError(retryNetwork);
     }
     final List<Object> codes = optionalArray(retry.get("retry_status_codes"), "retry.retry_status_codes");
     if (codes != null) {
-      for (final Object value : codes) {
-        final Integer status = optionalInt(value);
-        if (status != null) {
-          policy.addRetryStatusCode(status);
+      for (int index = 0; index < codes.size(); index++) {
+        final Integer status =
+            optionalInt(codes.get(index), "retry.retry_status_codes[" + index + "]");
+        if (status == null) {
+          throw new IllegalStateException(
+              "retry.retry_status_codes[" + index + "] must be an integer");
         }
+        policy.addRetryStatusCode(status);
       }
     }
     builder.setRetryPolicy(policy.build());
@@ -160,21 +220,9 @@ public final class ClientConfigManifestLoader {
     if (pending == null) {
       return;
     }
-    final String kind = optionalString(pending.get("kind"));
+    final String kind = optionalString(pending.get("kind"), "pending_queue.kind");
     if (kind == null || "memory".equalsIgnoreCase(kind)) {
       builder.setPendingQueue(null);
-      return;
-    }
-    if ("offline_journal".equalsIgnoreCase(kind)) {
-      final String pathRaw = requireString(pending, "path");
-      final Path resolved =
-          resolveRelative(manifestPath, pathRaw);
-      final Optional<OfflineJournalKey> key = deriveJournalKey(pending);
-      if (key.isEmpty()) {
-        throw new IllegalStateException(
-            "pending_queue.kind=offline_journal requires either key_seed_b64 or passphrase");
-      }
-      builder.enableOfflineJournalQueue(resolved, key.get());
       return;
     }
     if ("file".equalsIgnoreCase(kind)) {
@@ -186,27 +234,6 @@ public final class ClientConfigManifestLoader {
     throw new IllegalStateException("Unsupported pending queue kind: " + kind);
   }
 
-  private static Optional<OfflineJournalKey> deriveJournalKey(final Map<String, Object> pending) {
-    final String seedB64 = optionalString(pending.get("key_seed_b64"));
-    if (seedB64 != null && !seedB64.isEmpty()) {
-      final byte[] seed = Base64.getDecoder().decode(seedB64);
-      if (seed.length == 0) {
-        throw new IllegalStateException("pending_queue.key_seed_b64 cannot decode to an empty seed");
-      }
-      return Optional.of(OfflineJournalKey.derive(seed));
-    }
-    final String seedHex = optionalString(pending.get("key_seed_hex"));
-    if (seedHex != null && !seedHex.trim().isEmpty()) {
-      final byte[] seed = hexToBytes(seedHex.trim());
-      return Optional.of(OfflineJournalKey.derive(seed));
-    }
-    final String passphrase = optionalString(pending.get("passphrase"));
-    if (passphrase != null && !passphrase.isEmpty()) {
-      return Optional.of(OfflineJournalKey.deriveFromPassphrase(passphrase.toCharArray()));
-    }
-    return Optional.empty();
-  }
-
   private static void applyTelemetry(
       final ClientConfig.Builder builder, final Map<String, Object> root) {
     final Map<String, Object> telemetry =
@@ -215,7 +242,7 @@ public final class ClientConfigManifestLoader {
       builder.setTelemetryOptions(TelemetryOptions.disabled());
       return;
     }
-    final Boolean enabledFlag = optionalBoolean(telemetry.get("enabled"));
+    final Boolean enabledFlag = optionalBoolean(telemetry.get("enabled"), "telemetry.enabled");
     final boolean enabled = enabledFlag == null || enabledFlag;
     final TelemetryOptions.Builder telemetryBuilder = TelemetryOptions.builder().setEnabled(enabled);
     if (enabled) {
@@ -230,7 +257,8 @@ public final class ClientConfigManifestLoader {
       telemetryBuilder.setTelemetryRedaction(TelemetryOptions.Redaction.disabled());
     }
     builder.setTelemetryOptions(telemetryBuilder.build());
-    final String exporterName = optionalString(telemetry.get("exporter_name"));
+    final String exporterName =
+        optionalString(telemetry.get("exporter_name"), "telemetry.exporter_name");
     if (exporterName != null) {
       builder.setTelemetryExporterName(exporterName);
     }
@@ -238,8 +266,10 @@ public final class ClientConfigManifestLoader {
 
   private static TelemetryOptions.Redaction parseRedaction(final Map<String, Object> redaction) {
     final TelemetryOptions.Redaction.Builder builder = TelemetryOptions.Redaction.builder();
-    final String saltB64 = optionalString(redaction.get("salt_b64"));
-    final String saltHex = optionalString(redaction.get("salt_hex"));
+    final String saltB64 =
+        optionalString(redaction.get("salt_b64"), "telemetry.redaction.salt_b64");
+    final String saltHex =
+        optionalString(redaction.get("salt_hex"), "telemetry.redaction.salt_hex");
     if (saltB64 != null && !saltB64.isEmpty()) {
       builder.setSalt(Base64.getDecoder().decode(saltB64));
     } else if (saltHex != null && !saltHex.trim().isEmpty()) {
@@ -247,13 +277,15 @@ public final class ClientConfigManifestLoader {
     }
     final String saltVersion = requireString(redaction, "salt_version");
     builder.setSaltVersion(saltVersion);
-    final String rotation = optionalString(redaction.get("rotation_id"));
+    final String rotation =
+        optionalString(redaction.get("rotation_id"), "telemetry.redaction.rotation_id");
     if (rotation != null && !rotation.isEmpty()) {
       builder.setRotationId(rotation);
     } else {
       builder.setRotationId(saltVersion);
     }
-    final String algorithm = optionalString(redaction.get("algorithm"));
+    final String algorithm =
+        optionalString(redaction.get("algorithm"), "telemetry.redaction.algorithm");
     if (algorithm != null && !algorithm.isEmpty()) {
       builder.setAlgorithm(algorithm);
     }
@@ -288,6 +320,29 @@ public final class ClientConfigManifestLoader {
       return Collections.unmodifiableList(copy);
     }
     return value;
+  }
+
+  private static void rejectNonAuthoritativePrivacyPolicyFields(
+      final Object value, final String path) {
+    if (value instanceof Map<?, ?> map) {
+      for (final Map.Entry<?, ?> entry : map.entrySet()) {
+        if (!(entry.getKey() instanceof String key)) {
+          continue;
+        }
+        final String fieldPath = path + "." + key;
+        if (NON_AUTHORITATIVE_PRIVACY_POLICY_FIELDS.contains(key)) {
+          throw new IllegalStateException(
+              fieldPath
+                  + " is not authoritative client proof policy; use committed "
+                  + "/v1/privacy/capabilities and the on-chain verifying-key registry");
+        }
+        rejectNonAuthoritativePrivacyPolicyFields(entry.getValue(), fieldPath);
+      }
+    } else if (value instanceof List<?> list) {
+      for (int index = 0; index < list.size(); index++) {
+        rejectNonAuthoritativePrivacyPolicyFields(list.get(index), path + "[" + index + "]");
+      }
+    }
   }
 
   private static Map<String, Object> expectObject(final Object value, final String path) {
@@ -340,71 +395,76 @@ public final class ClientConfigManifestLoader {
     if (value == null) {
       throw new IllegalStateException("Missing required field: " + key);
     }
-    final String normalized = optionalString(value);
-    if (normalized == null || normalized.isEmpty()) {
+    final String normalized = requireStringValue(value, key);
+    if (normalized.isEmpty()) {
       throw new IllegalStateException("Field " + key + " must be a non-empty string");
     }
     return normalized;
   }
 
-  private static String optionalString(final Object value) {
+  private static String requireStringValue(final Object value, final String path) {
+    if (!(value instanceof String string)) {
+      throw new IllegalStateException(path + " must be a string");
+    }
+    return string;
+  }
+
+  private static String optionalString(final Object value, final String path) {
     if (value == null) {
       return null;
     }
-    if (value instanceof String string) {
-      return string;
-    }
-    return String.valueOf(value);
+    return requireStringValue(value, path);
   }
 
-  private static Integer optionalInt(final Object value) {
+  private static Integer optionalInt(final Object value, final String path) {
     if (value == null) {
       return null;
     }
     if (value instanceof Number number) {
-      if (number instanceof Float || number instanceof Double) {
-        throw new IllegalStateException("Fractional numbers are not supported: " + value);
-      }
-      final long longValue = number.longValue();
+      final long longValue = JsonNumbers.asLong(number, path);
       if (longValue < Integer.MIN_VALUE || longValue > Integer.MAX_VALUE) {
         throw new IllegalStateException("Integer value out of range: " + value);
       }
       return (int) longValue;
     }
-    final String normalized = optionalString(value);
-    if (normalized == null) {
-      return null;
+    if (!(value instanceof String normalized)) {
+      throw new IllegalStateException(path + " must be an integer or decimal integer string");
     }
-    return Integer.parseInt(normalized);
+    try {
+      return Integer.parseInt(normalized);
+    } catch (final NumberFormatException ex) {
+      throw new IllegalStateException(
+          path + " must be an integer or decimal integer string", ex);
+    }
   }
 
-  private static Long optionalLong(final Object value) {
+  private static Long optionalLong(final Object value, final String path) {
     if (value == null) {
       return null;
     }
     if (value instanceof Number number) {
-      if (number instanceof Float || number instanceof Double) {
-        throw new IllegalStateException("Fractional numbers are not supported: " + value);
-      }
-      return number.longValue();
+      return JsonNumbers.asLong(number, path);
     }
-    final String normalized = optionalString(value);
-    if (normalized == null || normalized.isEmpty()) {
-      return null;
+    if (!(value instanceof String normalized)) {
+      throw new IllegalStateException(path + " must be an integer or decimal integer string");
     }
-    return Long.parseLong(normalized);
+    try {
+      return Long.parseLong(normalized);
+    } catch (final NumberFormatException ex) {
+      throw new IllegalStateException(
+          path + " must be an integer or decimal integer string", ex);
+    }
   }
 
-  private static Boolean optionalBoolean(final Object value) {
+  private static Boolean optionalBoolean(final Object value, final String path) {
     if (value == null) {
       return null;
     }
     if (value instanceof Boolean bool) {
       return bool;
     }
-    final String normalized = optionalString(value);
-    if (normalized == null) {
-      return null;
+    if (!(value instanceof String normalized)) {
+      throw new IllegalStateException(path + " must be a boolean or boolean string");
     }
     final String lower = normalized.trim().toLowerCase(Locale.ROOT);
     if ("true".equals(lower) || "1".equals(lower) || "yes".equals(lower)) {
@@ -413,7 +473,7 @@ public final class ClientConfigManifestLoader {
     if ("false".equals(lower) || "0".equals(lower) || "no".equals(lower)) {
       return false;
     }
-    throw new IllegalStateException("Unsupported boolean value: " + value);
+    throw new IllegalStateException("Unsupported boolean value for " + path + ": " + value);
   }
 
   private static URI parseUri(final String value, final String field) {

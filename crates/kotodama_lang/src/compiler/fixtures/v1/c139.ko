@@ -1,0 +1,22 @@
+
+seiyaku BoundedHints {
+  state StateMap<Name, int> Names;
+  state StateMap<quantity, int> Quantities;
+
+  view fn scan() authorize(anyone) -> int {
+    var int total = 0;
+    for (name1, value1) in Names.take(2) {
+      total = total + value1;
+    }
+    for (name2, value2) in Names.take(5) {
+      total = total + value2;
+    }
+    for (name3, value3) in Names.page(after: Option::none, limit: 4).items {
+      total = total + value3;
+    }
+    for (quantity_key, quantity_value) in Quantities.page(after: Option::none, limit: 1).items {
+      total = total + quantity_value;
+    }
+    return total;
+  }
+}

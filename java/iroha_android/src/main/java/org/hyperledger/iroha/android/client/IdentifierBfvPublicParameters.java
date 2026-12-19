@@ -1,5 +1,7 @@
 package org.hyperledger.iroha.android.client;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -8,12 +10,22 @@ public final class IdentifierBfvPublicParameters {
   private final Parameters parameters;
   private final PublicKey publicKey;
   private final int maxInputBytes;
+  private final String noritoLengthEncoding;
 
   public IdentifierBfvPublicParameters(
       final Parameters parameters, final PublicKey publicKey, final int maxInputBytes) {
+    this(parameters, publicKey, maxInputBytes, null);
+  }
+
+  public IdentifierBfvPublicParameters(
+      final Parameters parameters,
+      final PublicKey publicKey,
+      final int maxInputBytes,
+      final String noritoLengthEncoding) {
     this.parameters = Objects.requireNonNull(parameters, "parameters");
     this.publicKey = Objects.requireNonNull(publicKey, "publicKey");
     this.maxInputBytes = maxInputBytes;
+    this.noritoLengthEncoding = noritoLengthEncoding;
   }
 
   public Parameters parameters() {
@@ -26,6 +38,10 @@ public final class IdentifierBfvPublicParameters {
 
   public int maxInputBytes() {
     return maxInputBytes;
+  }
+
+  public String noritoLengthEncoding() {
+    return noritoLengthEncoding;
   }
 
   /** Scalar BFV parameter set. */
@@ -69,8 +85,8 @@ public final class IdentifierBfvPublicParameters {
     private final List<Long> a;
 
     public PublicKey(final List<Long> b, final List<Long> a) {
-      this.b = List.copyOf(Objects.requireNonNull(b, "b"));
-      this.a = List.copyOf(Objects.requireNonNull(a, "a"));
+      this.b = Collections.unmodifiableList(new ArrayList<>(Objects.requireNonNull(b, "b")));
+      this.a = Collections.unmodifiableList(new ArrayList<>(Objects.requireNonNull(a, "a")));
     }
 
     public List<Long> b() {

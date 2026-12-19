@@ -1,6 +1,7 @@
 package org.hyperledger.iroha.sdk.crypto.keystore
 
 import java.security.KeyPair
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import org.hyperledger.iroha.sdk.crypto.KeyGenerationOutcome
 import org.hyperledger.iroha.sdk.crypto.KeyManagementException
@@ -9,6 +10,20 @@ import org.hyperledger.iroha.sdk.crypto.KeyProviderMetadata
 import org.hyperledger.iroha.sdk.crypto.keystore.attestation.AttestationResult
 import org.hyperledger.iroha.sdk.crypto.keystore.attestation.AttestationVerificationException
 import org.hyperledger.iroha.sdk.crypto.keystore.attestation.AttestationVerifier
+
+private const val ANDROID_STRONGBOX_UNAVAILABLE_EXCEPTION =
+    "android.security.keystore.StrongBoxUnavailableException"
+
+internal class StrongBoxUnavailableFailure(
+    message: String,
+    cause: Throwable? = null,
+) : Exception(message, cause)
+
+private fun Throwable.isStrongBoxUnavailableFailure(): Boolean =
+    generateSequence(this) { it.cause }.any {
+        it is StrongBoxUnavailableFailure ||
+            it.javaClass.name == ANDROID_STRONGBOX_UNAVAILABLE_EXCEPTION
+    }
 
 /**
  * `KeyProvider` backed by an Android Keystore backend.
@@ -19,9 +34,10 @@ import org.hyperledger.iroha.sdk.crypto.keystore.attestation.AttestationVerifier
  * and discrete secure elements will land by swapping the backend at runtime depending on device
  * capabilities.
  */
-class KeystoreKeyProvider(
+class KeystoreKeyProvider @JvmOverloads constructor(
     private val backend: KeystoreBackend,
     private val parameters: KeyGenParameters,
+    private val defaultPreference: KeySecurityPreference? = null,
 ) : KeyProvider {
 
     private val attestationCache = ConcurrentHashMap<CacheKey, KeyAttestation>()
@@ -31,31 +47,26 @@ class KeystoreKeyProvider(
 
     @Throws(KeyManagementException::class)
     override fun generate(alias: String): KeyPair {
+        if (defaultPreference != null) {
+            return generateWithOutcome(alias, defaultPreference).keyPair
+        }
         evictAttestations(alias)
-        val result = backend.generate(alias, parameters)
-        if (parameters.requireStrongBox
-            && !result.strongBoxBacked
-            && !backend.metadata().strongBoxBacked
-        ) {
+        if (parameters.requireStrongBox && !backend.metadata().strongBoxBacked) {
             throw KeyManagementException("StrongBox required but backend is not StrongBox-capable")
         }
-        return result.keyPair
+        val result = generateWithPreferredStrongBoxFallback(alias, parameters)
+        val outcome = outcomeFor(alias, result.keyPair)
+        if (parameters.requireStrongBox && outcome.route != KeyGenerationOutcome.Route.STRONGBOX) {
+            throw KeyManagementException(
+                "StrongBox required but backend produced a weaker security level"
+            )
+        }
+        return outcome.keyPair
     }
 
     @Throws(KeyManagementException::class)
     fun generate(alias: String, preference: KeySecurityPreference): KeyPair {
-        evictAttestations(alias)
-        val effective = parametersFor(preference)
-        if (effective.requireStrongBox && !backend.metadata().strongBoxBacked) {
-            throw KeyManagementException("StrongBox required but backend is not StrongBox-capable")
-        }
-        val result = backend.generate(alias, effective)
-        if (preference == KeySecurityPreference.STRONGBOX_REQUIRED && !result.strongBoxBacked) {
-            throw KeyManagementException(
-                "StrongBox required but backend fell back to a weaker security level"
-            )
-        }
-        return result.keyPair
+        return generateWithOutcome(alias, preference).keyPair
     }
 
     @Throws(KeyManagementException::class)
@@ -65,20 +76,50 @@ class KeystoreKeyProvider(
     ): KeyGenerationOutcome {
         evictAttestations(alias)
         val effective = parametersFor(preference)
-        val result = backend.generate(alias, effective)
+        if (effective.requireStrongBox && !backend.metadata().strongBoxBacked) {
+            throw KeyManagementException("StrongBox required but backend is not StrongBox-capable")
+        }
+        val result = generateWithPreferredStrongBoxFallback(alias, effective)
+        val outcome = outcomeFor(alias, result.keyPair)
+        enforcePreference(preference, outcome)
+        return outcome
+    }
+
+    private fun generateWithPreferredStrongBoxFallback(
+        alias: String,
+        effective: KeyGenParameters,
+    ): KeyGenerationResult =
+        try {
+            backend.generate(alias, effective)
+        } catch (strongBoxFailure: KeyManagementException) {
+            if (!effective.preferStrongBox ||
+                effective.requireStrongBox ||
+                !strongBoxFailure.isStrongBoxUnavailableFailure()
+            ) {
+                throw strongBoxFailure
+            }
+            val fallback = effective.toBuilder()
+                .setRequireStrongBox(false)
+                .setPreferStrongBox(false)
+                .build()
+            try {
+                backend.generate(alias, fallback)
+            } catch (fallbackFailure: KeyManagementException) {
+                fallbackFailure.addSuppressed(strongBoxFailure)
+                throw fallbackFailure
+            }
+        }
+
+    /** Returns the measured security route for an existing or newly generated key. */
+    @Throws(KeyManagementException::class)
+    override fun outcomeFor(alias: String, keyPair: KeyPair): KeyGenerationOutcome {
+        val metadata = backend.keyMetadata(alias, keyPair)
         val route = when {
-            result.strongBoxBacked -> KeyGenerationOutcome.Route.STRONGBOX
-            backend.metadata().hardwareBacked -> KeyGenerationOutcome.Route.HARDWARE
+            metadata.strongBoxBacked -> KeyGenerationOutcome.Route.STRONGBOX
+            metadata.hardwareBacked -> KeyGenerationOutcome.Route.HARDWARE
             else -> KeyGenerationOutcome.Route.SOFTWARE
         }
-        if (preference == KeySecurityPreference.STRONGBOX_REQUIRED
-            && route != KeyGenerationOutcome.Route.STRONGBOX
-        ) {
-            throw KeyManagementException(
-                "StrongBox required but backend fell back to a weaker security level"
-            )
-        }
-        return KeyGenerationOutcome(result.keyPair, route)
+        return KeyGenerationOutcome(keyPair, route)
     }
 
     @Throws(KeyManagementException::class)
@@ -90,6 +131,26 @@ class KeystoreKeyProvider(
 
     override fun name(): String = backend.name()
 
+    private fun enforcePreference(
+        preference: KeySecurityPreference,
+        outcome: KeyGenerationOutcome,
+    ) {
+        if (preference == KeySecurityPreference.STRONGBOX_REQUIRED &&
+            outcome.route != KeyGenerationOutcome.Route.STRONGBOX
+        ) {
+            throw KeyManagementException(
+                "StrongBox required but backend produced a weaker security level"
+            )
+        }
+        if (preference == KeySecurityPreference.HARDWARE_REQUIRED &&
+            outcome.route == KeyGenerationOutcome.Route.SOFTWARE
+        ) {
+            throw KeyManagementException(
+                "Hardware-backed key required but backend produced a software key"
+            )
+        }
+    }
+
     /** Returns attestation material recorded for `alias`, when available. */
     fun attestation(alias: String): KeyAttestation? =
         try {
@@ -99,8 +160,9 @@ class KeystoreKeyProvider(
         }
 
     /**
-     * Requests fresh attestation for `alias`. Providers that do not support attestation return
-     * null.
+     * Requests backend-generated attestation for `alias`. Android Keystore cannot re-attest an
+     * existing alias with a new challenge; callers must provision a new alias with the challenge
+     * in [KeyGenParameters] when fresh evidence is required.
      */
     @Throws(KeyManagementException::class)
     fun generateAttestation(alias: String, challenge: ByteArray?): KeyAttestation? {
@@ -119,7 +181,7 @@ class KeystoreKeyProvider(
             ?: throw KeyManagementException(
                 "Attestation challenge is not supported by backend ${backend.name()}"
             )
-        return cacheAttestation(alias, normalizedChallenge, attestation)
+        return attestation
     }
 
     /**
@@ -133,38 +195,66 @@ class KeystoreKeyProvider(
         verifier: AttestationVerifier,
         expectedChallenge: ByteArray?,
     ): AttestationResult? {
-        val challenge = expectedChallenge?.copyOf() ?: NO_CHALLENGE
+        if (expectedChallenge == null || expectedChallenge.isEmpty()) {
+            throw AttestationVerificationException(
+                "Expected attestation challenge must be non-empty"
+            )
+        }
+        val challenge = expectedChallenge.copyOf()
         val attestation = try {
-            fetchAttestation(alias, challenge)
-        } catch (_: KeyManagementException) {
-            return null
+            fetchRecordedAttestation(alias)
+        } catch (ex: KeyManagementException) {
+            throw AttestationVerificationException(
+                "Failed to obtain challenge-bound attestation material",
+                ex,
+            )
+        } catch (ex: RuntimeException) {
+            throw AttestationVerificationException(
+                "Failed to obtain challenge-bound attestation material",
+                ex,
+            )
         } ?: return null
         try {
-            return if (expectedChallenge == null) {
-                verifier.verify(attestation)
-            } else {
-                verifier.verify(attestation, expectedChallenge.copyOf())
+            val result = verifier.verify(attestation, challenge)
+            val loadedKey = try {
+                backend.load(alias)
+            } catch (ex: KeyManagementException) {
+                throw AttestationVerificationException(
+                    "Failed to load the attested alias key",
+                    ex,
+                )
+            } catch (ex: RuntimeException) {
+                throw AttestationVerificationException(
+                    "Failed to load the attested alias key",
+                    ex,
+                )
             }
+            val aliasPublicKey = loadedKey?.public?.encoded
+            val attestedPublicKey = result.leafCertificate.publicKey?.encoded
+            if (aliasPublicKey == null) {
+                throw AttestationVerificationException("Attested alias key is unavailable")
+            }
+            if (attestedPublicKey == null ||
+                !MessageDigest.isEqual(aliasPublicKey, attestedPublicKey)
+            ) {
+                throw AttestationVerificationException(
+                    "Attested leaf public key does not match the alias key"
+                )
+            }
+            return result
         } catch (ex: AttestationVerificationException) {
             evictAttestations(alias)
             throw ex
         }
     }
 
-    /** Verifies attestation without enforcing a challenge match. */
-    @Throws(AttestationVerificationException::class)
-    fun verifyAttestation(
-        alias: String,
-        verifier: AttestationVerifier,
-    ): AttestationResult? = verifyAttestation(alias, verifier, null)
-
     /** Returns a copy of this provider with adjusted generation parameters. */
     fun withParameters(parameters: KeyGenParameters): KeystoreKeyProvider =
-        KeystoreKeyProvider(backend, parameters)
+        KeystoreKeyProvider(backend, parameters, defaultPreference)
 
     /** Returns a copy of this provider tuned for the requested security preference. */
     fun withPreference(preference: KeySecurityPreference): KeystoreKeyProvider =
-        KeystoreKeyProvider(backend, parametersFor(preference))
+        KeystoreKeyProvider(backend, parametersFor(preference), preference)
 
     private fun parametersFor(preference: KeySecurityPreference?): KeyGenParameters {
         if (preference == null) return parameters
@@ -212,12 +302,13 @@ class KeystoreKeyProvider(
         val normalized = challenge?.copyOf() ?: NO_CHALLENGE
         val cached = lookupCachedAttestation(alias, normalized)
         if (cached != null) return cached
-        if (normalized.isNotEmpty()) {
-            val generated = backend.generateAttestation(alias, normalized)
-            if (generated != null) return cacheAttestation(alias, normalized, generated)
-        }
         return backend.attestation(alias)?.let { cacheAttestation(alias, normalized, it) }
     }
+
+    private fun fetchRecordedAttestation(alias: String): KeyAttestation? =
+        // Challenge-bound Android certificates are minted at key provisioning time. Always reread
+        // the recorded chain so verification cannot consume stale in-memory evidence.
+        backend.attestation(alias)
 
     private class CacheKey(val alias: String, challengeFingerprint: ByteArray) {
         private val _challengeFingerprint: ByteArray

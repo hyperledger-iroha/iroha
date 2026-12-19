@@ -1,0 +1,136 @@
+2026-12-03T22:22:31+00:00
+filter: rs16_compact_simd/reconstruct_funded/1MiB
+load averages (1, 5, 15 min): (291.55419921875, 217.7236328125, 208.5654296875)
+Benchmarking rs16_compact_simd/reconstruct_funded/1MiB
+Benchmarking rs16_compact_simd/reconstruct_funded/1MiB: Warming up for 1.0000 s
+Benchmarking rs16_compact_simd/reconstruct_funded/1MiB: Collecting 20 samples in estimated 5.9469 s (630 iterations)
+Benchmarking rs16_compact_simd/reconstruct_funded/1MiB: Analyzing
+rs16_compact_simd/reconstruct_funded/1MiB
+                        time:   [9.7194 ms 10.592 ms 11.692 ms]
+                        thrpt:  [85.529 MiB/s 94.409 MiB/s 102.89 MiB/s]
+Found 5 outliers among 20 measurements (25.00%)
+  3 (15.00%) low mild
+  2 (10.00%) high mild
+
+       13.34 real         0.67 user         0.12 sys
+           110592000  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                8171  page reclaims
+                 453  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                 199  voluntary context switches
+                4654  involuntary context switches
+          3685361537  instructions retired
+          1392922797  cycles elapsed
+           108380640  peak memory footprint
+2026-12-03T22:22:44+00:00
+exit status: 0
+
+2026-12-03T22:22:44+00:00
+filter: rs16_compact_simd/reconstruct_funded/16MiB
+load averages (1, 5, 15 min): (286.06201171875, 219.0087890625, 209.1298828125)
+Benchmarking rs16_compact_simd/reconstruct_funded/16MiB
+Benchmarking rs16_compact_simd/reconstruct_funded/16MiB: Warming up for 1.0000 s
+Benchmarking rs16_compact_simd/reconstruct_funded/16MiB: Collecting 20 samples in estimated 5.4689 s (40 iterations)
+Benchmarking rs16_compact_simd/reconstruct_funded/16MiB: Analyzing
+rs16_compact_simd/reconstruct_funded/16MiB
+                        time:   [139.25 ms 156.95 ms 174.24 ms]
+                        thrpt:  [91.829 MiB/s 101.94 MiB/s 114.90 MiB/s]
+
+       12.48 real         0.68 user         0.10 sys
+           149061632  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               10535  page reclaims
+                 451  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   2  voluntary context switches
+                3557  involuntary context switches
+          3881450742  instructions retired
+          1453794914  cycles elapsed
+           146899472  peak memory footprint
+2026-12-03T22:22:57+00:00
+exit status: 0
+
+2026-12-03T22:22:57+00:00
+filter: rs16_compact_scalar/reconstruct_funded/1MiB
+load averages (1, 5, 15 min): (290.51708984375, 223.1923828125, 210.7900390625)
+Benchmarking rs16_compact_scalar/reconstruct_funded/1MiB
+Benchmarking rs16_compact_scalar/reconstruct_funded/1MiB: Warming up for 1.0000 s
+
+Warning: Unable to complete 20 samples in 4.0s. You may wish to increase target time to 4.9s, enable flat sampling, or reduce sample count to 10.
+Benchmarking rs16_compact_scalar/reconstruct_funded/1MiB: Collecting 20 samples in estimated 4.9121 s (210 iterations)
+Benchmarking rs16_compact_scalar/reconstruct_funded/1MiB: Analyzing
+rs16_compact_scalar/reconstruct_funded/1MiB
+                        time:   [21.394 ms 24.580 ms 28.336 ms]
+                        thrpt:  [35.291 MiB/s 40.683 MiB/s 46.742 MiB/s]
+Found 3 outliers among 20 measurements (15.00%)
+  3 (15.00%) low mild
+
+       10.56 real         0.71 user         0.08 sys
+           110575616  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+                8549  page reclaims
+                  66  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   1  voluntary context switches
+                3912  involuntary context switches
+          4806292998  instructions retired
+          1510858491  cycles elapsed
+           108364256  peak memory footprint
+2026-12-03T22:23:07+00:00
+exit status: 0
+
+2026-12-03T22:23:07+00:00
+filter: rs16_compact_scalar/reconstruct_funded/16MiB
+load averages (1, 5, 15 min): (307.67919921875, 229.0673828125, 213.0185546875)
+Benchmarking rs16_compact_scalar/reconstruct_funded/16MiB
+Benchmarking rs16_compact_scalar/reconstruct_funded/16MiB: Warming up for 1.0000 s
+
+Warning: Unable to complete 20 samples in 4.0s. You may wish to increase target time to 6.4s, or reduce sample count to 10.
+Benchmarking rs16_compact_scalar/reconstruct_funded/16MiB: Collecting 20 samples in estimated 6.4386 s (20 iterations)
+Benchmarking rs16_compact_scalar/reconstruct_funded/16MiB: Analyzing
+rs16_compact_scalar/reconstruct_funded/16MiB
+                        time:   [345.71 ms 385.51 ms 425.30 ms]
+                        thrpt:  [37.621 MiB/s 41.503 MiB/s 46.282 MiB/s]
+
+       13.94 real         0.93 user         0.08 sys
+           146145280  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               10742  page reclaims
+                  66  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                4009  involuntary context switches
+          6555723767  instructions retired
+          1969471638  cycles elapsed
+           143966712  peak memory footprint
+2026-12-03T22:23:21+00:00
+exit status: 0

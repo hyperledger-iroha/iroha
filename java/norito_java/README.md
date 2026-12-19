@@ -1,21 +1,23 @@
 # norito-java
 
-`norito-java` is a pure-Java (JDK 21-ready) reference implementation of the
+`norito-java` is a JDK 21 reference implementation of the
 Norito serialization codec. It mirrors the behaviour of the Rust and Python
 implementations so tooling can construct and inspect deterministic payloads
-without native dependencies.
+with one explicit Zstandard JNI runtime dependency.
 
 ## Features
 - Header parsing/serialization (`NRT0`, major 0 with fixed v1 minor `0x00`) with CRC64-XZ validation
-- Flag support: packed sequences, compact lengths, packed structs, field bitset
+- Layout flags: `0x00` (fixed-width u64 length prefixes) and `0x02`
+  (`COMPACT_LEN`, varint length prefixes); every other flag bit is rejected
 - Adapters for signed/unsigned integers, booleans, UTF-8 strings, byte arrays,
-  options (`Optional`), results (`Result.Ok`/`Result.Err`), sequences, maps, and
-  packed structs with hybrid bitset layout
-- Schema hashing (type-name and structural descriptors using Norito's canonical JSON rules)
+  options (`Optional`), sequences, maps, and structs
+- Canonical type-name schema hashing
 - Columnar helpers and adaptive AoS layouts for `(u64, String, boolean)`,
-  `(u64, bytes)` (including optional bytes), and `(u64, enum(Name|Code), boolean)` rows
-- Compression profiles (`CompressionConfig.zstdProfile`) that choose Zstandard levels
-  automatically for `"fast"`, `"balanced"`, or `"compact"` workloads.
+  `(u64, Optional<String>, boolean)`, `(u64, Optional<u32>, boolean)`,
+  `(u64, bytes)`, `(u64, bytes, boolean)` (including optional bytes), and
+  `(u64, enum(Name|Code), boolean)` rows
+- Typed compression profiles (`FAST`, `BALANCED`, and `COMPACT`) that choose
+  Zstandard levels automatically for the encoded payload size.
 - CLI inspector `NoritoDump` for quick header introspection
 - Streaming resume helpers (`KeyUpdateState`/`ContentKeyState`) plus baseline RLE
   block decoding with explicit end-of-block validation.
@@ -29,24 +31,23 @@ contracts and the ergonomics exposed through `norito::codec::Encode`/`Decode`.
 the trait guidance refreshed in `norito.md`, keeping high-level callers in sync
 across Rust, Python, and Java.
 
-### Limitations (v0.1.0)
-- Optional Zstandard compression requires `com.github.luben:zstd-jni` on the classpath; when
-  absent, compression requests raise a clear `UnsupportedOperationException`.
-- Columnar helpers currently cover the `(u64, String, boolean)`, `(u64, bytes)` (optional bytes),
-  and `(u64, enum(Name|Code), boolean)` shapes; optional string/u32 and bytes+bool combos remain
-  to be implemented in the Java binding.
+### Runtime dependency (v0.1.0)
+- Zstandard support is part of the release codec, so the published artifact depends directly on
+  `com.github.luben:zstd-jni:1.5.7-25` and fails at linkage time if that dependency is broken.
 
-## Build & Test
-This module avoids external build tools. Compile with `javac` and run the
-assert-based test harness:
+## Runtime qualification
+
+The canonical JVM codec and its Java-source runtime consumers live in
+[`kotlin/core-jvm`](../../kotlin/core-jvm). Run from the repository root:
 
 ```bash
-cd java/norito_java
-./run_tests.sh
+cd kotlin
+./gradlew :core-jvm:test --tests 'org.hyperledger.iroha.sdk.norito.*' --console=plain
 ```
 
-The script targets `javac --release 21` (JDK 21+) to keep the artifact Android
-friendly. Enable assertions (`-ea`) to ensure test checks run.
+The JDK 21 toolchain enforces JDK 8 APIs for both Java and Kotlin sources.
+Gradle enables test assertions. The duplicate implementation and publication in
+this directory remain pending the complete JVM consumer migration.
 
 ## Usage Example
 ```java
@@ -95,13 +96,14 @@ dependencies {
 
 ### Bundling `zstd-jni`
 `CompressionConfig.zstdProfile` and `CompressionConfig.zstd(level)` call into
-`com.github.luben:zstd-jni` when Zstandard compression is requested. Add the
-dependency to your build so the native library is on the classpath:
+`com.github.luben:zstd-jni` directly. Gradle and Maven consumers receive version
+`1.5.7-25` transitively from `norito-java`; do not add a second optional backend or probe for one.
+If dependency constraints are managed centrally, keep the resolved version aligned:
 
 ```kotlin
 // build.gradle.kts
 dependencies {
-    implementation("com.github.luben:zstd-jni:1.5.6-9")
+    implementation("com.github.luben:zstd-jni:1.5.7-25")
 }
 ```
 
@@ -120,17 +122,17 @@ android {
 }
 ```
 
-Server-side or desktop JVM deployments only need the dependency on the classpath; no additional
-steps are required. `NoritoCompression.hasZstd()` returns `true` when the native library is
-available and can be used for smoke tests or feature gating.
+Server-side or desktop JVM deployments need no additional setup beyond the transitive runtime
+dependency. Compression is not feature-gated and there is no optional-backend probe.
 
 ## Maintenance & Sync
 Changes to the Rust Norito crate require corresponding updates in both
-`python/norito_py` and `java/norito_java`. CI and `cargo build -p norito` run
-`scripts/check_norito_bindings_sync.sh` (which forwards to a cross-platform Python helper) to enforce this by executing schema-hash
-and columnar parity checks across bindings. Trimmed source distributions that
-omit the sync script automatically skip the guard; no manual override is
-available.
+`python/norito_py`, `java/norito_java`, and `kotlin/core-jvm`. CI should run
+`scripts/check_norito_bindings_sync.sh` (which forwards to a cross-platform
+Python helper) to enforce this by executing schema-hash and columnar parity
+checks across bindings. Ordinary Cargo builds do not run the multi-SDK parity
+suite; set `NORITO_CHECK_BINDINGS_SYNC=1` for a local opt-in Cargo build guard
+or run the script directly.
 
 > Streaming manifests, control frames, and telemetry adapters now ship under
 > `NoritoStreaming`, while baseline RLE decoding and resume state helpers live
@@ -144,11 +146,11 @@ available.
 
 ### December 2026
 
-- Rust Norito restricted debug-only environment toggles (`NORITO_TRACE`,
-  `NORITO_DISABLE_PACKED_STRUCT`, GPU/parallel stage1 transition hooks) to
-  debug/test builds and now uses fixed defaults in release mode. The Java
-  binding exposes no environment overrides, so behaviour remains aligned; this
-  note records the parity check for the release-mode change.
+- Rust Norito restricted debug-only environment toggles (`NORITO_TRACE` and
+  GPU/parallel stage1 transition hooks) to debug/test builds and now uses fixed
+  defaults in release mode. The Java binding exposes no environment overrides,
+  so behaviour remains aligned; this note records the parity check for the
+  release-mode change.
 
 ### December 2027
 

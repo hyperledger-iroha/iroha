@@ -1,18 +1,14 @@
 //! Social incentive helpers (viral follow rewards and escrows).
-
-use std::{fs, path::Path};
-
+use crate::{Run, RunContext};
 use clap::{Args, Subcommand};
 use eyre::{Result, WrapErr, eyre};
 use iroha::data_model::{
     isi::social::{CancelTwitterEscrow, ClaimTwitterFollowReward, SendToTwitter},
     oracle::KeyedHash,
 };
-use iroha_primitives::numeric::Numeric;
+use iroha_primitives::numeric::Quantity;
 use norito::json;
-
-use crate::{Run, RunContext};
-
+use std::{fs, path::Path};
 #[derive(Subcommand, Debug)]
 pub enum Command {
     /// Claim a promotional reward for a verified Twitter follow binding.
@@ -25,7 +21,6 @@ pub enum Command {
     #[command(name = "cancel-twitter-escrow")]
     CancelTwitterEscrow(CancelArgs),
 }
-
 /// Claim a follow reward using a keyed binding hash JSON payload.
 #[derive(Args, Debug)]
 pub struct ClaimArgs {
@@ -35,7 +30,6 @@ pub struct ClaimArgs {
     #[arg(long, value_name = "PATH")]
     pub binding_hash_json: String,
 }
-
 /// Send funds to a Twitter handle using a keyed binding hash JSON payload.
 #[derive(Args, Debug)]
 pub struct SendArgs {
@@ -46,11 +40,10 @@ pub struct SendArgs {
     pub binding_hash_json: String,
     /// Amount to escrow or deliver immediately when the binding is already active.
     ///
-    /// Parsed as `Numeric` (mantissa/scale) using the standard string format.
+    /// Parsed as a canonical non-negative `Quantity` using the standard string format.
     #[arg(long, value_name = "AMOUNT")]
     pub amount: String,
 }
-
 /// Cancel an existing Twitter escrow using a keyed binding hash JSON payload.
 #[derive(Args, Debug)]
 pub struct CancelArgs {
@@ -60,7 +53,6 @@ pub struct CancelArgs {
     #[arg(long, value_name = "PATH")]
     pub binding_hash_json: String,
 }
-
 fn load_binding_hash(path: &Path) -> Result<KeyedHash> {
     let bytes = fs::read(path)
         .wrap_err_with(|| format!("failed to read binding-hash JSON from {}", path.display()))?;
@@ -72,13 +64,11 @@ fn load_binding_hash(path: &Path) -> Result<KeyedHash> {
     })?;
     Ok(value)
 }
-
-fn parse_numeric(value: &str, flag: &str) -> Result<Numeric> {
+fn parse_quantity(value: &str, flag: &str) -> Result<Quantity> {
     value
-        .parse::<Numeric>()
-        .wrap_err_with(|| format!("{flag} must be a valid Numeric"))
+        .parse::<Quantity>()
+        .wrap_err_with(|| format!("{flag} must be a valid non-negative quantity"))
 }
-
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -89,7 +79,7 @@ impl Run for Command {
             }
             Command::SendToTwitter(args) => {
                 let binding_hash = load_binding_hash(Path::new(&args.binding_hash_json))?;
-                let amount = parse_numeric(&args.amount, "--amount")?;
+                let amount = parse_quantity(&args.amount, "--amount")?;
                 if amount.is_zero() {
                     return Err(eyre!("--amount must be non-zero"));
                 }
@@ -107,7 +97,6 @@ impl Run for Command {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,7 +104,6 @@ mod tests {
     use iroha_data_model::oracle::KeyedHash as ModelKeyedHash;
     use norito::json;
     use tempfile::tempdir;
-
     #[test]
     fn load_binding_hash_roundtrips_json() {
         let tmp = tempdir().expect("tempdir");
@@ -127,18 +115,17 @@ mod tests {
         let bytes =
             json::to_vec_pretty(&value).expect("serialize KeyedHash JSON for social helper test");
         fs::write(&path, bytes).expect("write binding.json");
-
         let loaded = load_binding_hash(&path).expect("load binding hash");
         assert_eq!(loaded.pepper_id, value.pepper_id);
         assert_eq!(loaded.digest, value.digest);
     }
-
     #[test]
-    fn parse_numeric_rejects_invalid_values() {
-        let err = parse_numeric("not-a-number", "--amount").unwrap_err();
+    fn parse_quantity_rejects_invalid_and_negative_values() {
+        let err = parse_quantity("not-a-number", "--amount").unwrap_err();
         assert!(
-            format!("{err:?}").contains("must be a valid Numeric"),
-            "error should mention invalid Numeric"
+            format!("{err:?}").contains("valid non-negative quantity"),
+            "error should mention invalid quantity"
         );
+        assert!(parse_quantity("-1", "--amount").is_err());
     }
 }

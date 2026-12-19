@@ -2,13 +2,82 @@
 filter = "package(integration_tests) & test(/^extra_functional/)"
 retries = { count = 3, backoff = "exponential", delay = "5s", max-delay = "30s" }
 
-# FIXME: flaky, should be fixed
-[[profile.default.overrides]]
-filter = "package(iroha_p2p) & test(/two_networks$/)"
-retries = 3
-
 [profile.ci]
 fail-fast = false
 failure-output = "immediate-final"
 slow-timeout = { period = "30s", terminate-after = 4 }
 
+# Optional release diagnostics. The independent `release-diagnostics` job of
+# `.github/workflows/workspace_release.yml` runs this profile only on nightly
+# runs or with `run_diagnostics: true`; it never precedes or gates the release
+# build or deployment. It replaces the hand-listed census in
+# `scripts/taira_release_check.py` for developer diagnostics.
+#
+# Selection is by package, target kind and module path only (`test(/^path::/)`),
+# never by individual test names, so renaming a test does not break the gate: a
+# renamed test inside a selected module stays selected, a new test there joins the
+# gate, and a test harness file can be split, merged or renamed. Test binaries are
+# deliberately not named, because nextest rejects a `binary()` matcher that
+# matches nothing. A renamed package is rejected the same way and must be updated
+# here. Nextest does not reject a module path that matches nothing, so
+# `pytests/scripts/workspace_release_gate_test.py` requires every module named
+# below to exist in its package; a renamed or removed module fails that PR check.
+#
+# TODO(P8): until the census is deleted, the same pytest also requires every test
+# of its basic scope (except the four-peer fixture below) to be selected here.
+#
+# Small packages run whole. Large harnesses are narrowed to the module groups that
+# carry the release contracts: ownership and storage custody, consensus, Kura,
+# state publication, admission, startup, beacon custody, KAGEMUSHA key and mint
+# custody, fee sponsorship and reward accounting, telemetry backpressure, public
+# Torii routes and the SDK. The optional `test` job still runs every test.
+#
+# The workflow passes the package set explicitly so that unrelated test targets
+# are not compiled; `pytests/scripts/workspace_release_gate_test.py` keeps that
+# `-p` list equal to the packages named here.
+#
+# TODO(P4): the live four-peer fixtures (`four_peer_*`) need prebuilt daemons and
+# an owner-only fixture root. The engine self-test (`iroha network up networks/ci.toml`
+# plus `verify --full`) replaces them in the signed release pipeline.
+[profile.release-gate]
+default-filter = '''
+    package(mv)
+    | package(iroha_allocation)
+    | package(iroha_genesis)
+    | package(iroha_schema_gen)
+    | package(iroha_sumeragi)
+    | package(iroha_deploy)
+    | package(iroha_managed_ipc)
+    | package(iroha_config)
+    | package(iroha_torii_shared)
+    | package(iroha_wallet)
+    | (package(iroha) & kind(lib))
+    | (package(concread) & kind(lib) & test(/^(bptree|ebrcell|internals)::/))
+    | (package(norito) & kind(test) & test(/^prepared_sequence::/))
+    | (package(iroha_primitives) & kind(lib) & test(/^numeric::prepared_quantity::/))
+    | (package(iroha_primitives) & kind(test))
+    | (package(iroha_data_model) & kind(lib) & test(/^(account::controller::borrowed_validation_tests|amx_prepare_streaming_allocations|asset::id|block|concrete_identity_tests|consensus::parent_service::prepared|events::data::kagemusha|isi::amx_owner|kagemusha::kagemusha_wallet_v1|nexus|query|sumeragi|sumeragi_amx|sumeragi_finality)::/))
+    | (package(iroha_crypto) & kind(lib) & test(/^(prepared_decode|signature::bls|soranet::puzzle)::/))
+    | (package(iroha_p2p) & kind(lib) & test(/^(network|peer)::/))
+    | (package(fastpq_prover) & kind(lib) & test(/^(axt_binding|backend::compact_quantity_producer|proof)::tests::/))
+    | (package(iroha_core) & kind(lib)
+        & test(/^(beacon|block|execution_attempt|executor|fastpq::source_reservation::admission|governance::manifest|kagemusha_wallet_v1::tests::wsv_tests|kura|query::archive_finality|query::native_context_archive|query::native_receipts|query::provider_ingest_finalized|query::reputation_finalized|pipeline::access::dynamic_execution|publication_lock|publication_rwlock|queue|receiver_snapshot::native_fee_evidence_tests|retail_fee::native_maintenance|retail_fee::reward_history|retail_fee_tests|sns|snapshot|state|sumeragi|telemetry|validation_fee::policy_history|validation_fee::tests::runtime_wrapper_tests::reward_tests|validation_fee_rewards)::/))
+    | (package(iroha_core) & kind(lib)
+        & test(/^smartcontracts::isi::(domain|kaigi|multisig|retail_daily_limit::finality_tests|sns::rekey_auto_renew_tests|staking|triggers::set::detachment|world)::/))
+    | (package(iroha_core_zk) & kind(lib)
+        & test(/^(debug_backend_tests|native_parameter_source_tests|native_pipa_r::tests|preverify_tests)::/))
+    | (package(iroha_torii) & kind(lib)
+        & test(/^(app_api|app_routed_read_http_admission_tests|canonical_history|connect|da::commitments|da::pin_intents|finality_interval|history_producer|mcp|native_projection_response|openapi|push|response_memory_custody|routing|sns|sorafs::gateway::rate_limit|tests|tests_queue_metadata|tests_runtime_handlers|torii_routed_read_tests)::/))
+    | (package(iroha_torii) & kind(test)
+        & test(/^(accounts_faucet|accounts_onboard|contracts_call_integration|nexus_lifecycle_endpoint)::/))
+    | (package(irohad_lib) & kind(lib)
+        & test(/^(beacon_bootstrap|configured_genesis_tests|runtime_provider_broker|snapshot_restore_policy|startup_[a-z_]+|taira_runtime_signer|tests)::/))
+    | (package(iroha_cli_lib) & kind(lib)
+        & test(/^(address|client_config|operator_key|soracloud|taira[a-z_]*|tests)::/))
+    | (package(iroha_kagami) & kind(bin) & test(/^(genesis::generate::consensus_manifest_tests|genesis::sign|kura|localnet|verify|tests)::/))
+    | (package(iroha_test_network) & kind(lib) & test(/^(config|disposable_runtime_provider_broker|tests)::/))
+    | (package(iroha_test_network) & kind(test) & not test(/four_peer/))
+'''
+fail-fast = false
+failure-output = "immediate-final"
+slow-timeout = { period = "30s", terminate-after = 4 }

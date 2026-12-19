@@ -2,10 +2,41 @@
 set -euo pipefail
 
 # Bare-metal 4-node swarm (no Docker). Run from repo root.
+# Prerequisites: Bash, Python 3, Cargo or existing target/release binaries.
+# Required existing paired GENESIS_PUBLIC_KEY_FILE / GENESIS_PRIVATE_KEY_FILE and
+# GENESIS_CREATION_TIME_MS pin the operator-admitted signed network. No fresh
+# genesis signer or implicit wall-clock network identity is generated.
+# See scripts/README.run-local-swarm.md for node configuration and launch prerequisites.
+
+usage() {
+  cat <<'HELP'
+Usage: scripts/run_local_swarm.sh [--help]
+
+Start four bare-metal local Iroha peers from the repository root.
+Required: existing paired GENESIS_PUBLIC_KEY_FILE / GENESIS_PRIVATE_KEY_FILE
+and GENESIS_CREATION_TIME_MS (canonical u64 Unix milliseconds).
+Wallet loads use ordinary transaction validation and finalized blocks.
+Other inputs: BASE, BASE_API_PORT, BASE_P2P_PORT, SKIP_BUILD, RESET_STORAGE.
+RESET_STORAGE defaults to 0; explicitly set it to 1 to delete prior storage.
+HELP
+}
+if [[ $# -ne 0 ]]; then
+  if [[ $# -eq 1 && ( "$1" == "--help" || "$1" == "-h" ) ]]; then
+    usage
+    exit 0
+  fi
+  usage >&2
+  exit 2
+fi
+
+# Generated node and client configs contain existing private demo identities.
+umask 077
+RESET_STORAGE="${RESET_STORAGE-0}"
 
 BASE="${BASE:-/tmp/iroha-bare}"
-GEN_PUB_OVERRIDE="${GEN_PUB_OVERRIDE:-}"
-GENESIS_PRIVATE_KEY="${GENESIS_PRIVATE_KEY:-82B3BDE54AEBECA4146257DA0DE8D59D8E46D5FE34887DCD8072866792FCB3AD}"
+GENESIS_PUBLIC_KEY_FILE="${GENESIS_PUBLIC_KEY_FILE:-}"
+GENESIS_PRIVATE_KEY_FILE="${GENESIS_PRIVATE_KEY_FILE:-}"
+GENESIS_CREATION_TIME_MS="${GENESIS_CREATION_TIME_MS:-}"
 
 PKS=(
   "ea01308A230D5DA9DE92163DDE5F662CD859985ADC53040D9BFE1FA4A091CA7E1D8E88914535FC790CACC077DCC2F2D06FE106"
@@ -37,6 +68,20 @@ STREAM_SKS=(
   "8026207B1C78F733EDAFD6AF9BAC3A0D6C5A494557DD031609A4FDD9796EEF471D928C"
   "8026206C7FF4CA09D395C7B7332C654099406E929C6238942E3CE85155CC1A5E2CF519"
 )
+# Dedicated Ed25519 SoraNet transport identities derived from the SHA-256 seeds
+# `iroha-run-local-swarm-soranet-transport-v1-peer-{0,1,2,3}`.
+SORANET_TRANSPORT_PKS=(
+  "ed01208FB5364C3275F840CFF3DA7B2585D0EF5DA34E6EA47D742A9F2AF0ACAE90D51E"
+  "ed012006DA31B9676E61B33B8160415145CC28943ED419402F7412FBF9D7D1E7EDF56E"
+  "ed01208F6F75539C6420238C08C07311C3BF594866B8F867E9FA032C533F9603134DE7"
+  "ed01206CBFE275EB73969EB8A7C5842E1CB89AC6D2DEE9C6AB2E71B7A42D6E5938A3A2"
+)
+SORANET_TRANSPORT_SKS=(
+  "802620A64266B9BC7DFA8DB70EAB99A1C9E7470858A87D850CF48F5A1F81950ADBF36C"
+  "802620A1D97AD9C6106A50E82BED39CF0A4CD1AEF6DAF5AE3299E09D3D9EBB387522D5"
+  "802620FFBF7F577A39A1ADB7E043EE9B7D24C2158F8E4FACEB432A76011B01959C2E01"
+  "8026200177E60BE138D5F97520629FCF270EE9B4C9EB69870B1F67A5DC86C8E8E6FC41"
+)
 BASE_API_PORT="${BASE_API_PORT:-8080}"
 BASE_P2P_PORT="${BASE_P2P_PORT:-1337}"
 APIS=(
@@ -51,6 +96,130 @@ P2PS=(
   "$((BASE_P2P_PORT + 2))"
   "$((BASE_P2P_PORT + 3))"
 )
+
+pid_matches_local_swarm_peer() {
+  local pid="$1"
+  local config_path="$2"
+  local command_line
+
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  command -v ps >/dev/null 2>&1 || return 1
+  command_line="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  [[ -n "$command_line" ]] || return 1
+  printf '%s' "$command_line" | grep -F -- "--config $config_path" >/dev/null \
+    || printf '%s' "$command_line" | grep -F -- "--config=$config_path" >/dev/null
+}
+
+pid_is_running() {
+  local pid="$1"
+
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  command -v ps >/dev/null 2>&1 || return 0
+  ps -p "$pid" -o pid= >/dev/null 2>&1
+}
+
+write_stop_script() {
+  write_private_config "$BASE/stop.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+
+pid_matches_peer() {
+  local pid="$1"
+  local config="$2"
+  local command_line
+
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  command -v ps >/dev/null 2>&1 || return 1
+  command_line="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  [[ -n "$command_line" ]] || return 1
+  printf '%s' "$command_line" | grep -F -- "--config $config" >/dev/null \
+    || printf '%s' "$command_line" | grep -F -- "--config=$config" >/dev/null
+}
+
+pid_is_running() {
+  local pid="$1"
+
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  command -v ps >/dev/null 2>&1 || return 0
+  ps -p "$pid" -o pid= >/dev/null 2>&1
+}
+
+for pidfile in "$DIR"/peer*.pid; do
+  [[ -f "$pidfile" ]] || continue
+  pid="$(cat "$pidfile" 2>/dev/null || true)"
+  if [[ -z "$pid" ]]; then
+    rm -f "$pidfile"
+    continue
+  fi
+  if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+    echo "removing malformed pidfile $pidfile (pid=$pid)" >&2
+    rm -f "$pidfile"
+    continue
+  fi
+  if ! pid_is_running "$pid"; then
+    rm -f "$pidfile"
+    continue
+  fi
+  peer_name="$(basename "$pidfile" .pid)"
+  config="$DIR/${peer_name}.toml"
+  if ! pid_matches_peer "$pid" "$config"; then
+    echo "leaving $pidfile in place: live pid $pid does not match $config" >&2
+    continue
+  fi
+  kill "$pid" 2>/dev/null || true
+  for _ in {1..40}; do
+    if pid_is_running "$pid"; then
+      sleep 0.25
+    else
+      break
+    fi
+  done
+  if pid_is_running "$pid"; then
+    echo "leaving $pidfile in place: local-swarm peer $peer_name pid $pid is still running" >&2
+    continue
+  fi
+  rm -f "$pidfile"
+done
+EOF
+  chmod 700 "$BASE/stop.sh"
+}
+
+preflight_existing_pidfiles() {
+  local found_live=0
+  local pidfile pid peer_name config_path
+
+  for pidfile in "$BASE"/peer*.pid; do
+    [[ -f "$pidfile" ]] || continue
+    pid="$(cat "$pidfile" 2>/dev/null || true)"
+    if [[ -z "$pid" ]]; then
+      rm -f "$pidfile"
+      continue
+    fi
+    if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+      echo "Removing malformed pidfile $pidfile (pid=$pid)" >&2
+      rm -f "$pidfile"
+      continue
+    fi
+    if ! pid_is_running "$pid"; then
+      rm -f "$pidfile"
+      continue
+    fi
+    peer_name="$(basename "$pidfile" .pid)"
+    config_path="$BASE/${peer_name}.toml"
+    if pid_matches_local_swarm_peer "$pid" "$config_path"; then
+      echo "Refusing to overwrite live local-swarm peer $peer_name pid $pid; run $BASE/stop.sh first." >&2
+    else
+      echo "Leaving $pidfile in place: live pid $pid does not match $config_path." >&2
+    fi
+    found_live=1
+  done
+
+  if [[ "$found_live" -ne 0 ]]; then
+    exit 1
+  fi
+}
 
 addr_literal() {
   python3 - <<'PY' "$1"
@@ -97,40 +266,179 @@ with open(path, "w") as fh:
 PY
 }
 
+validate_genesis_inputs() {
+  if ! python3 - "$GENESIS_CREATION_TIME_MS" <<'PY_TIME'
+import re
+import sys
+
+value = sys.argv[1]
+if (re.fullmatch(r"0|[1-9][0-9]{0,19}", value) is None
+        or int(value) > 2**64 - 1):
+    raise SystemExit("GENESIS_CREATION_TIME_MS must be explicit canonical u64 Unix milliseconds")
+PY_TIME
+  then
+    return 1
+  fi
+  if [[ -z "$GENESIS_PUBLIC_KEY_FILE" || -z "$GENESIS_PRIVATE_KEY_FILE" ]]; then
+    echo "Both existing GENESIS_PUBLIC_KEY_FILE and GENESIS_PRIVATE_KEY_FILE are required for the admitted network." >&2
+    return 1
+  fi
+  [[ -s "$GENESIS_PUBLIC_KEY_FILE" && -s "$GENESIS_PRIVATE_KEY_FILE" ]] || {
+    echo "Both genesis signing input files must already exist and be nonempty." >&2
+    return 1
+  }
+}
+
+validate_storage_reset() {
+  case "$RESET_STORAGE" in
+    0|1) ;;
+    *) echo "RESET_STORAGE must be exactly 0 or 1; deletion requires explicit 1." >&2; return 1 ;;
+  esac
+}
+
+validate_local_swarm_output_targets() {
+  python3 - "$BASE" <<'PY_OUTPUTS'
+import os
+import stat
+import sys
+
+try:
+    directory = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        protected = os.fstat(directory)
+        if (not stat.S_ISDIR(protected.st_mode) or protected.st_uid != os.geteuid()
+                or protected.st_mode & 0o077 or protected.st_mode & 0o700 != 0o700):
+            raise ValueError("BASE must be an owner-only readable, writable, searchable directory")
+        names = ["stop.sh", "client.toml", "genesis.json", "genesis.signed.nrt",
+                 "genesis.expected_hash", "gen.sign.log"]
+        names += [f"peer{index}.{suffix}" for index in range(4)
+                  for suffix in ("toml", "log", "pid", "check-config.log")]
+        for name in names:
+            try:
+                protected = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if (not stat.S_ISREG(protected.st_mode) or protected.st_uid != os.geteuid()
+                    or protected.st_nlink != 1 or protected.st_mode & 0o022):
+                raise ValueError("existing local-swarm output must be an owner-held single-link regular file without group/other writes")
+            if name in ("client.toml", "stop.sh") or name.endswith(".toml"):
+                if protected.st_mode & 0o077:
+                    raise ValueError("existing local-swarm private config/script must be owner-only")
+    finally:
+        os.close(directory)
+except (OSError, ValueError) as error:
+    raise SystemExit(f"local-swarm output custody is unsafe: {error}") from None
+PY_OUTPUTS
+}
+
+write_private_config() {
+  # Open without truncation and refuse aliases/public files before writing bytes.
+  # BASE preflight separately protects all log, PID and genesis output targets.
+  python3 -c '
+import os
+import shutil
+import stat
+import sys
+
+try:
+    descriptor = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        protected = os.fstat(descriptor)
+        if (not stat.S_ISREG(protected.st_mode) or protected.st_uid != os.geteuid()
+                or protected.st_nlink != 1 or protected.st_mode & 0o077):
+            raise ValueError("private output must be an owner-only single-link regular file")
+        os.ftruncate(descriptor, 0)
+        with os.fdopen(descriptor, "wb", closefd=False) as output:
+            shutil.copyfileobj(sys.stdin.buffer, output)
+            output.flush()
+            os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+except (OSError, ValueError) as error:
+    raise SystemExit(f"private local-swarm output refused: {error}") from None
+' "$1"
+}
+
+validate_transport_identities() {
+  local i j
+  for i in 0 1 2 3; do
+    if [[ "${SORANET_TRANSPORT_PKS[$i]}" == "${PKS[$i]}" ]] \
+      || [[ "${SORANET_TRANSPORT_PKS[$i]}" == "${STREAM_PKS[$i]}" ]] \
+      || [[ "${SORANET_TRANSPORT_SKS[$i]}" == "${SKS[$i]}" ]] \
+      || [[ "${SORANET_TRANSPORT_SKS[$i]}" == "${STREAM_SKS[$i]}" ]]; then
+      echo "Peer $i reuses a node or streaming key for SoraNet transport." >&2
+      exit 1
+    fi
+    for ((j = 0; j < i; j++)); do
+      if [[ "${SORANET_TRANSPORT_PKS[$i]}" == "${SORANET_TRANSPORT_PKS[$j]}" ]] \
+        || [[ "${SORANET_TRANSPORT_SKS[$i]}" == "${SORANET_TRANSPORT_SKS[$j]}" ]]; then
+        echo "Peers $j and $i share a SoraNet transport identity." >&2
+        exit 1
+      fi
+    done
+  done
+}
+
+validate_storage_reset
+validate_genesis_inputs
+validate_transport_identities
 mkdir -p "$BASE"
-rm -f "$BASE"/peer*.pid
-if [ "${RESET_STORAGE:-1}" -ne 0 ]; then
+BASE="$(cd "$BASE" && pwd -P)"
+validate_local_swarm_output_targets
+write_stop_script
+preflight_existing_pidfiles
+if [[ "$RESET_STORAGE" == 1 ]]; then
   rm -rf "$BASE/storage"
 fi
 
 export NORITO_SKIP_BINDINGS_SYNC=1
-export IROHA_BUILD_LINE=iroha3
 if [ "${SKIP_BUILD:-0}" -ne 1 ]; then
-  cargo build --release --bin irohad --bin iroha --bin kagami
+  cargo build --release --bin iroha3d --bin iroha --bin kagami
 fi
-IROHAD=target/release/irohad
+IROHAD=target/release/iroha3d
 IROHA=target/release/iroha
 KAGAMI=target/release/kagami
 
+
+if [[ "$(wc -l < "$GENESIS_PUBLIC_KEY_FILE" | tr -d ' ')" -ne 1 ]] \
+  || [[ -n "$(tail -c 1 < "$GENESIS_PUBLIC_KEY_FILE")" ]]; then
+  echo "Genesis public-key file must contain exactly one newline-terminated record." >&2
+  exit 1
+fi
+GEN_PUB="$(cat "$GENESIS_PUBLIC_KEY_FILE")"
+[[ -n "$GEN_PUB" ]] || {
+  echo "Genesis public-key file is empty." >&2
+  exit 1
+}
+
 echo "[1/6] Generate genesis"
-$KAGAMI genesis generate --ivm-dir . --genesis-public-key ed01204164BF554923ECE1FD412D241036D863A6AE430476C898248B8237D77534CFC4 default > "$BASE/genesis.json"
+
+$KAGAMI genesis generate --ivm-dir . --genesis-public-key "$GEN_PUB" \
+  --allowed-signing ed25519 --allowed-signing secp256k1 --allowed-signing bls_normal --allowed-signing ml-dsa \
+  default | write_private_config "$BASE/genesis.json"
 
 echo "[2/6] Inject topology"
 inject_topology
 
 echo "[3/6] Sign genesis"
-GEN_LOG=$(
-  $KAGAMI genesis sign "$BASE/genesis.json" \
-    -o "$BASE/genesis.signed.nrt" \
-    --private-key "$GENESIS_PRIVATE_KEY" \
-    2>&1 | tee "$BASE/gen.sign.log"
-)
-GEN_PUB=${GEN_PUB_OVERRIDE:-$(echo "$GEN_LOG" | awk '/Genesis public key:/ {print $4; exit}')}
-if [ -z "$GEN_PUB" ]; then
-  echo "Failed to capture genesis public key; check $BASE/gen.sign.log" >&2
+$KAGAMI genesis sign "$BASE/genesis.json" \
+  -o "$BASE/genesis.signed.nrt" \
+  --expected-hash-out "$BASE/genesis.expected_hash" \
+  --private-key-file "$GENESIS_PRIVATE_KEY_FILE" \
+  --expected-public-key "$GEN_PUB" \
+  --creation-time-ms "$GENESIS_CREATION_TIME_MS" \
+  2>&1 | tee "$BASE/gen.sign.log"
+echo "Genesis public key: $GEN_PUB"
+if [[ "$(wc -l < "$BASE/genesis.expected_hash" | tr -d ' ')" -ne 1 ]] \
+  || [[ -n "$(tail -c 1 < "$BASE/genesis.expected_hash")" ]]; then
+  echo "Genesis expected-hash file must contain exactly one newline-terminated record." >&2
   exit 1
 fi
-echo "Genesis public key: $GEN_PUB"
+GENESIS_NETWORK_ID="$(cat "$BASE/genesis.expected_hash")"
+if [[ ! "$GENESIS_NETWORK_ID" =~ ^hash:[0-9A-F]{63}[13579BDF]#[0-9A-F]{4}$ ]]; then
+  echo "Genesis network identity is not one canonical checked NetworkId literal." >&2
+  exit 1
+fi
 
 trusted_peers_literal() {
   printf '["%s@%s","%s@%s","%s@%s","%s@%s"]' \
@@ -144,10 +452,12 @@ write_config() {
   local idx=$1
   local store_dir="$BASE/storage/peer${idx}"
   mkdir -p "$store_dir"
-  cat > "$BASE/peer${idx}.toml" <<EOF
+  write_private_config "$BASE/peer${idx}.toml" <<EOF
 chain = "00000000-0000-0000-0000-000000000000"
 public_key = "${PKS[$idx]}"
 private_key = "${SKS[$idx]}"
+soranet_transport_public_key = "${SORANET_TRANSPORT_PKS[$idx]}"
+soranet_transport_private_key = "${SORANET_TRANSPORT_SKS[$idx]}"
 trusted_peers = $(trusted_peers_literal)
 [[trusted_peers_pop]]
 public_key = "${PKS[0]}"
@@ -180,19 +490,15 @@ identity_private_key = "${STREAM_SKS[$idx]}"
 [genesis]
 public_key = "$GEN_PUB"
 file = "$BASE/genesis.signed.nrt"
+expected_hash_file = "$BASE/genesis.expected_hash"
 [kura]
 init_mode = "fast"
 store_dir = "$store_dir"
 [snapshot]
 store_dir = "$store_dir/snapshot"
-[nexus]
-enabled = false
 [confidential]
 enabled = true
-[sumeragi]
-consensus_mode = "npos"
-enable_bls = true
-da_enabled = true
+# Consensus mode, validator set, and DA geometry come from the signed genesis.
 [logger]
 format = "compact"
 level = "info"
@@ -200,8 +506,9 @@ EOF
 }
 
 write_client_config() {
-  cat > "$BASE/client.toml" <<EOF
+  write_private_config "$BASE/client.toml" <<EOF
 chain = "00000000-0000-0000-0000-000000000000"
+network_id_file = "$BASE/genesis.expected_hash"
 torii_url = "http://127.0.0.1:${APIS[0]}/"
 
 [basic_auth]
@@ -209,7 +516,8 @@ web_login = "mad_hatter"
 password = "ilovetea"
 
 [account]
-domain = "wonderland"
+# The default genesis and peer configuration use I105 chain discriminant 753.
+chain_discriminant = 753
 public_key = "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
 private_key = "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
 
@@ -223,6 +531,11 @@ echo "[4/6] Write configs"
 for i in 0 1 2 3; do write_config "$i"; done
 write_client_config
 
+# Admit every generated node configuration before starting any peer.
+for i in 0 1 2 3; do
+  "$IROHAD" --config "$BASE/peer${i}.toml" --check-config > "$BASE/peer${i}.check-config.log" 2>&1
+done
+
 echo "[5/6] Start peers"
 for i in 0 1 2 3; do
   RUST_LOG=info "$IROHAD" --config "$BASE/peer${i}.toml" > "$BASE/peer${i}.log" 2>&1 &
@@ -235,7 +548,7 @@ sleep 5
 
 echo "[6/6] Asset flow (transfer, query)"
 ASSET="rose#wonderland"
-SENDER="sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB"
+SENDER="sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
 RECIP="34mSYmj74pAZ6nNwwEsmGKGrHErCPMWtqeBwWhHkT9WcsndXbe2FjCNWFYCn5FiW5fdUcsbQD"
 
 CLIENT_CONFIG="$BASE/client.toml"
@@ -244,4 +557,4 @@ $IROHA --config "$CLIENT_CONFIG" asset transfer --id "$ASSET#$SENDER" --to "$REC
 $IROHA --config "$CLIENT_CONFIG" asset get --id "$ASSET#$RECIP"
 
 echo "Logs: $BASE/peer*.log  PIDs: $BASE/peer*.pid"
-echo "To stop: xargs kill < $BASE/peer0.pid $BASE/peer1.pid $BASE/peer2.pid $BASE/peer3.pid 2>/dev/null || true"
+echo "To stop safely: cd $BASE && ./stop.sh"

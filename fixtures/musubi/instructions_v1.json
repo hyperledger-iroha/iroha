@@ -1,0 +1,3283 @@
+{
+  "cases": [
+    {
+      "bare_payload_hex": "1c0908070000000000000004000000000c0b0a6d6174682d7574696c732120111111111111111111111111111111111111111111111111111111111111111108ffffffffffffffff",
+      "concrete_frame_hex": "4e52543000004877dfaa0e9dd868a218202fcafb7937004800000000000000366c24c079320c18021c0908070000000000000004000000000c0b0a6d6174682d7574696c732120111111111111111111111111111111111111111111111111111111111111111108ffffffffffffffff",
+      "concrete_schema_hash": "4877dfaa0e9dd868a218202fcafb7937",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::AcceptMusubiPackageMaintainerV1",
+      "header_flags": 2,
+      "id": "accept-root-max-revision",
+      "instruction_box_pair_hex": "262569726f68612e6d75737562692e76312e7061636b6167655f6d656d6265722e6163636570747870000000000000004e52543000004877dfaa0e9dd868a218202fcafb7937004800000000000000366c24c079320c18021c0908070000000000000004000000000c0b0a6d6174682d7574696c732120111111111111111111111111111111111111111111111111111111111111111108ffffffffffffffff",
+      "semantic": {
+        "expected_governance_revision": 18446744073709551615,
+        "invite_id": [
+          [
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17,
+            17
+          ]
+        ],
+        "package": {
+          "home_dataspace": 7,
+          "name": [
+            "math-utils"
+          ],
+          "scope": {
+            "kind": "DataspaceRoot",
+            "value": null
+          }
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db02781100a000000000000000787acd263756bab202262569726f68612e6d75737562692e76312e7061636b6167655f6d656d6265722e6163636570747870000000000000004e52543000004877dfaa0e9dd868a218202fcafb7937004800000000000000366c24c079320c18021c0908070000000000000004000000000c0b0a6d6174682d7574696c732120111111111111111111111111111111111111111111111111111111111111111108ffffffffffffffff",
+      "wire_id": "iroha.musubi.v1.package_member.accept"
+    },
+    {
+      "bare_payload_hex": "2509082a000000000000000d01000000080766696e616e63650c0b0a6f7261636c652d6b697421202222222222222222222222222222222222222222222222222222222222222222080900000000000000",
+      "concrete_frame_hex": "4e5254300000046b9737a22100554092d8ce7e2b1b9f0051000000000000001840b570490a07e7022509082a000000000000000d01000000080766696e616e63650c0b0a6f7261636c652d6b697421202222222222222222222222222222222222222222222222222222222222222222080900000000000000",
+      "concrete_schema_hash": "046b9737a22100554092d8ce7e2b1b9f",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::RevokeMusubiPackageMaintainerInvitationV1",
+      "header_flags": 2,
+      "id": "revoke-domain-invitation",
+      "instruction_box_pair_hex": "313069726f68612e6d75737562692e76312e7061636b6167655f6d656d6265722e696e7669746174696f6e2e7265766f6b65810179000000000000004e5254300000046b9737a22100554092d8ce7e2b1b9f0051000000000000001840b570490a07e7022509082a000000000000000d01000000080766696e616e63650c0b0a6f7261636c652d6b697421202222222222222222222222222222222222222222222222222222222222222222080900000000000000",
+      "semantic": {
+        "expected_governance_revision": 9,
+        "invite_id": [
+          [
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34,
+            34
+          ]
+        ],
+        "package": {
+          "home_dataspace": 42,
+          "name": [
+            "oracle-kit"
+          ],
+          "scope": {
+            "kind": "Domain",
+            "value": "finance"
+          }
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db02781100b500000000000000257b36fcf2a39a2802313069726f68612e6d75737562692e76312e7061636b6167655f6d656d6265722e696e7669746174696f6e2e7265766f6b65810179000000000000004e5254300000046b9737a22100554092d8ce7e2b1b9f0051000000000000001840b570490a07e7022509082a000000000000000d01000000080766696e616e63650c0b0a6f7261636c652d6b697421202222222222222222222222222222222222222222222222222222222222222222080900000000000000",
+      "wire_id": "iroha.musubi.v1.package_member.invitation.revoke"
+    },
+    {
+      "bare_payload_hex": "0e0d0c6f7261636c652d746f6f6c73220908ffffffffffffffff0a010000000504646566690c0b0a70726963652d66656564081100000000000000",
+      "concrete_frame_hex": "4e5254300000bcef8c5209d0cf35101de6f5c96736f6003b0000000000000032f56707339e1e35020e0d0c6f7261636c652d746f6f6c73220908ffffffffffffffff0a010000000504646566690c0b0a70726963652d66656564081100000000000000",
+      "concrete_schema_hash": "bcef8c5209d0cf35101de6f5c96736f6",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::RegisterMusubiAliasV1",
+      "header_flags": 2,
+      "id": "register-alias-domain-target",
+      "instruction_box_pair_hex": "1f1e69726f68612e6d75737562692e76312e616c6961732e72656769737465726b63000000000000004e5254300000bcef8c5209d0cf35101de6f5c96736f6003b0000000000000032f56707339e1e35020e0d0c6f7261636c652d746f6f6c73220908ffffffffffffffff0a010000000504646566690c0b0a70726963652d66656564081100000000000000",
+      "semantic": {
+        "alias": [
+          "oracle-tools"
+        ],
+        "expected_pricing_revision": 17,
+        "target": {
+          "home_dataspace": 18446744073709551615,
+          "name": [
+            "price-feed"
+          ],
+          "scope": {
+            "kind": "Domain",
+            "value": "defi"
+          }
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db027811008c000000000000003743dd1d1bc94086021f1e69726f68612e6d75737562692e76312e616c6961732e72656769737465726b63000000000000004e5254300000bcef8c5209d0cf35101de6f5c96736f6003b0000000000000032f56707339e1e35020e0d0c6f7261636c652d746f6f6c73220908ffffffffffffffff0a010000000504646566690c0b0a70726963652d66656564081100000000000000",
+      "wire_id": "iroha.musubi.v1.alias.register"
+    },
+    {
+      "bare_payload_hex": "5c1f0908630000000000000004000000000f0e0d636f6d70696c65722d636f72653b0801000000000000000802000000000000000803000000000000001f02000000000000000801000000030272630d0000000008070000000000000021203333333333333333333333333333333333333333333333333333333333333333",
+      "concrete_frame_hex": "4e5254300000189e3a0abf158c5698cc8b048cd62615007f00000000000000d0d6dd9b9958b601025c1f0908630000000000000004000000000f0e0d636f6d70696c65722d636f72653b0801000000000000000802000000000000000803000000000000001f02000000000000000801000000030272630d0000000008070000000000000021203333333333333333333333333333333333333333333333333333333333333333",
+      "concrete_schema_hash": "189e3a0abf158c5698cc8b048cd62615",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::AssertMusubiReleaseDigestV1",
+      "header_flags": 2,
+      "id": "assert-prerelease-digest",
+      "instruction_box_pair_hex": "262569726f68612e6d75737562692e76312e72656c656173655f6469676573742e617373657274af01a7000000000000004e5254300000189e3a0abf158c5698cc8b048cd62615007f00000000000000d0d6dd9b9958b601025c1f0908630000000000000004000000000f0e0d636f6d70696c65722d636f72653b0801000000000000000802000000000000000803000000000000001f02000000000000000801000000030272630d0000000008070000000000000021203333333333333333333333333333333333333333333333333333333333333333",
+      "semantic": {
+        "expected_digest": [
+          [
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51,
+            51
+          ]
+        ],
+        "release": {
+          "package": {
+            "home_dataspace": 99,
+            "name": [
+              "compiler-core"
+            ],
+            "scope": {
+              "kind": "DataspaceRoot",
+              "value": null
+            }
+          },
+          "version": {
+            "major": 1,
+            "minor": 2,
+            "patch": 3,
+            "prerelease": [
+              {
+                "kind": "AlphaNumeric",
+                "value": "rc"
+              },
+              {
+                "kind": "Numeric",
+                "value": 7
+              }
+            ]
+          }
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db02781100d800000000000000ac9208c0891a7eef02262569726f68612e6d75737562692e76312e72656c656173655f6469676573742e617373657274af01a7000000000000004e5254300000189e3a0abf158c5698cc8b048cd62615007f00000000000000d0d6dd9b9958b601025c1f0908630000000000000004000000000f0e0d636f6d70696c65722d636f72653b0801000000000000000802000000000000000803000000000000001f02000000000000000801000000030272630d0000000008070000000000000021203333333333333333333333333333333333333333333333333333333333333333",
+      "wire_id": "iroha.musubi.v1.release_digest.assert"
+    },
+    {
+      "bare_payload_hex": "2120a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a521205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a08ffffffffffffffff49484750726f7669646572206c6561736520726574697265642061667465722063726f73732d70726f766964657220726561646261636b206661696c65642061742065706f636820392e",
+      "concrete_frame_hex": "4e52543000008cfbf3548d2a915c41ea3d5cd8bf85d9009700000000000000bf64f6574b7cc0a9022120a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a521205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a08ffffffffffffffff49484750726f7669646572206c6561736520726574697265642061667465722063726f73732d70726f766964657220726561646261636b206661696c65642061742065706f636820392e",
+      "concrete_schema_hash": "8cfbf3548d2a915c41ea3d5cd8bf85d9",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::RetireMusubiArchiveLocationV1",
+      "header_flags": 2,
+      "id": "retire-location-max-revision",
+      "instruction_box_pair_hex": "282769726f68612e6d75737562692e76312e617263686976655f6c6f636174696f6e2e726574697265c701bf000000000000004e52543000008cfbf3548d2a915c41ea3d5cd8bf85d9009700000000000000bf64f6574b7cc0a9022120a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a521205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a08ffffffffffffffff49484750726f7669646572206c6561736520726574697265642061667465722063726f73732d70726f766964657220726561646261636b206661696c65642061742065706f636820392e",
+      "semantic": {
+        "archive_id": [
+          [
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165,
+            165
+          ]
+        ],
+        "expected_location_revision": 18446744073709551615,
+        "location_id": [
+          [
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90,
+            90
+          ]
+        ],
+        "reason": [
+          "Provider lease retired after cross-provider readback failed at epoch 9."
+        ]
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db02781100f20000000000000023ee4f24aaa2323802282769726f68612e6d75737562692e76312e617263686976655f6c6f636174696f6e2e726574697265c701bf000000000000004e52543000008cfbf3548d2a915c41ea3d5cd8bf85d9009700000000000000bf64f6574b7cc0a9022120a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a521205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a08ffffffffffffffff49484750726f7669646572206c6561736520726574697265642061667465722063726f73732d70726f766964657220726561646261636b206661696c65642061742065706f636820392e",
+      "wire_id": "iroha.musubi.v1.archive_location.retire"
+    },
+    {
+      "bare_payload_hex": "6a2a0908feffffffffffffff10010000000b0a6f7065726174696f6e730e0d0c6c65646765722d70726f6f663e0800000000000000000800000000000000000801000000000000002202000000000000000b010000000605616c7068610d000000000800000000000000000100403f3e5265706c6963612071756f72756d20726573746f72656420616674657220696e646570656e64656e742062756e646c6520766572696669636174696f6e2e08feffffffffffffff",
+      "concrete_frame_hex": "4e525430000094bdc8fb981e2acb4b7f931cce7ab5d200b700000000000000a4d03c2b33545c73026a2a0908feffffffffffffff10010000000b0a6f7065726174696f6e730e0d0c6c65646765722d70726f6f663e0800000000000000000800000000000000000801000000000000002202000000000000000b010000000605616c7068610d000000000800000000000000000100403f3e5265706c6963612071756f72756d20726573746f72656420616674657220696e646570656e64656e742062756e646c6520766572696669636174696f6e2e08feffffffffffffff",
+      "concrete_schema_hash": "94bdc8fb981e2acb4b7f931cce7ab5d2",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::SetMusubiReleaseYankV1",
+      "header_flags": 2,
+      "id": "unyank-domain-release-high-revision",
+      "instruction_box_pair_hex": "212069726f68612e6d75737562692e76312e72656c656173655f79616e6b2e736574e701df000000000000004e525430000094bdc8fb981e2acb4b7f931cce7ab5d200b700000000000000a4d03c2b33545c73026a2a0908feffffffffffffff10010000000b0a6f7065726174696f6e730e0d0c6c65646765722d70726f6f663e0800000000000000000800000000000000000801000000000000002202000000000000000b010000000605616c7068610d000000000800000000000000000100403f3e5265706c6963612071756f72756d20726573746f72656420616674657220696e646570656e64656e742062756e646c6520766572696669636174696f6e2e08feffffffffffffff",
+      "semantic": {
+        "expected_yank_revision": 18446744073709551614,
+        "reason": [
+          "Replica quorum restored after independent bundle verification."
+        ],
+        "release": {
+          "package": {
+            "home_dataspace": 18446744073709551614,
+            "name": [
+              "ledger-proof"
+            ],
+            "scope": {
+              "kind": "Domain",
+              "value": "operations"
+            }
+          },
+          "version": {
+            "major": 0,
+            "minor": 0,
+            "patch": 1,
+            "prerelease": [
+              {
+                "kind": "AlphaNumeric",
+                "value": "alpha"
+              },
+              {
+                "kind": "Numeric",
+                "value": 0
+              }
+            ]
+          }
+        },
+        "yanked": false
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db027811000b010000000000000e6d8896166644d402212069726f68612e6d75737562692e76312e72656c656173655f79616e6b2e736574e701df000000000000004e525430000094bdc8fb981e2acb4b7f931cce7ab5d200b700000000000000a4d03c2b33545c73026a2a0908feffffffffffffff10010000000b0a6f7065726174696f6e730e0d0c6c65646765722d70726f6f663e0800000000000000000800000000000000000801000000000000002202000000000000000b010000000605616c7068610d000000000800000000000000000100403f3e5265706c6963612071756f72756d20726573746f72656420616674657220696e646570656e64656e742062756e646c6520766572696669636174696f6e2e08feffffffffffffff",
+      "wire_id": "iroha.musubi.v1.release_yank.set"
+    },
+    {
+      "bare_payload_hex": "20090800000000000000000400000000100f0e6163636573732d636f6e74726f6c3a3200000000000000040159da60869c8882d11ac252b740355f967ba766c448ba73a375a89f41304bc0aad2aaacee90b8f69d15a2dcc8b931db5808fdffffffffffffff",
+      "concrete_frame_hex": "4e52543000002f493a2adc004b41b11ad789ab116cbf006500000000000000dafbb5c6569ef3d70220090800000000000000000400000000100f0e6163636573732d636f6e74726f6c3a3200000000000000040159da60869c8882d11ac252b740355f967ba766c448ba73a375a89f41304bc0aad2aaacee90b8f69d15a2dcc8b931db5808fdffffffffffffff",
+      "concrete_schema_hash": "2f493a2adc004b41b11ad789ab116cbf",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::RemoveMusubiPackageMaintainerV1",
+      "header_flags": 2,
+      "id": "remove-root-maintainer-high-revision",
+      "instruction_box_pair_hex": "262569726f68612e6d75737562692e76312e7061636b6167655f6d656d6265722e72656d6f766595018d000000000000004e52543000002f493a2adc004b41b11ad789ab116cbf006500000000000000dafbb5c6569ef3d70220090800000000000000000400000000100f0e6163636573732d636f6e74726f6c3a3200000000000000040159da60869c8882d11ac252b740355f967ba766c448ba73a375a89f41304bc0aad2aaacee90b8f69d15a2dcc8b931db5808fdffffffffffffff",
+      "semantic": {
+        "account": "soraQｹｵﾂﾈoGｿAKPLﾀ5PRﾌｽtﾜsﾋtSRBNkhcrｹXzBﾄｽﾌﾍﾇﾋﾚMﾗｲﾋﾑﾉEｱbZｲYﾒﾊe1ﾉE12ES9",
+        "expected_governance_revision": 18446744073709551613,
+        "package": {
+          "home_dataspace": 0,
+          "name": [
+            "access-control"
+          ],
+          "scope": {
+            "kind": "DataspaceRoot",
+            "value": null
+          }
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db02781100be0000000000000057c1a09de0c18da002262569726f68612e6d75737562692e76312e7061636b6167655f6d656d6265722e72656d6f766595018d000000000000004e52543000002f493a2adc004b41b11ad789ab116cbf006500000000000000dafbb5c6569ef3d70220090800000000000000000400000000100f0e6163636573732d636f6e74726f6c3a3200000000000000040159da60869c8882d11ac252b740355f967ba766c448ba73a375a89f41304bc0aad2aaacee90b8f69d15a2dcc8b931db5808fdffffffffffffff",
+      "wire_id": "iroha.musubi.v1.package_member.remove"
+    },
+    {
+      "bare_payload_hex": "3b161514676f7665726e616e63652e756e6976657273616c0908f9ffffffffffffff10010000000b0a676f7665726e616e636508ffffffffffffffff08faffffffffffffff",
+      "concrete_frame_hex": "4e525430000081d58cdceeeb9bf7f59d711ceb786cc20045000000000000006e86979672f2c170023b161514676f7665726e616e63652e756e6976657273616c0908f9ffffffffffffff10010000000b0a676f7665726e616e636508ffffffffffffffff08faffffffffffffff",
+      "concrete_schema_hash": "81d58cdceeeb9bf7f59d711ceb786cc2",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::RegisterMusubiNamespaceBindingV1",
+      "header_flags": 2,
+      "id": "register-domain-namespace-max-generation",
+      "instruction_box_pair_hex": "2b2a69726f68612e6d75737562692e76312e6e616d6573706163655f62696e64696e672e7265676973746572756d000000000000004e525430000081d58cdceeeb9bf7f59d711ceb786cc20045000000000000006e86979672f2c170023b161514676f7665726e616e63652e756e6976657273616c0908f9ffffffffffffff10010000000b0a676f7665726e616e636508ffffffffffffffff08faffffffffffffff",
+      "semantic": {
+        "binding": {
+          "generation": 18446744073709551615,
+          "home_dataspace": 18446744073709551609,
+          "namespace": [
+            "governance.universal"
+          ],
+          "scope": {
+            "kind": "Domain",
+            "value": "governance"
+          }
+        },
+        "expected_policy_revision": 18446744073709551610
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db02781100a200000000000000fdaad0cbba9f057a022b2a69726f68612e6d75737562692e76312e6e616d6573706163655f62696e64696e672e7265676973746572756d000000000000004e525430000081d58cdceeeb9bf7f59d711ceb786cc20045000000000000006e86979672f2c170023b161514676f7665726e616e63652e756e6976657273616c0908f9ffffffffffffff10010000000b0a676f7665726e616e636508ffffffffffffffff08faffffffffffffff",
+      "wire_id": "iroha.musubi.v1.namespace_binding.register"
+    },
+    {
+      "bare_payload_hex": "280908debc9a78563412000e01000000090873656375726974790e0d0c6b65792d726f746174696f6e2120000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f3a32000000000000000401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c37450d0100000008010101000101010008ffffffffffffffff08fcffffffffffffff",
+      "concrete_frame_hex": "4e5254300000914df2329a7b26558d48cccbdd6b777c00a60000000000000088d92eb6ac10bc2302280908debc9a78563412000e01000000090873656375726974790e0d0c6b65792d726f746174696f6e2120000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f3a32000000000000000401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c37450d0100000008010101000101010008ffffffffffffffff08fcffffffffffffff",
+      "concrete_schema_hash": "914df2329a7b26558d48cccbdd6b777c",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::InviteMusubiPackageMaintainerV1",
+      "header_flags": 2,
+      "id": "invite-domain-maintainer-max-expiry",
+      "instruction_box_pair_hex": "262569726f68612e6d75737562692e76312e7061636b6167655f6d656d6265722e696e76697465d601ce000000000000004e5254300000914df2329a7b26558d48cccbdd6b777c00a60000000000000088d92eb6ac10bc2302280908debc9a78563412000e01000000090873656375726974790e0d0c6b65792d726f746174696f6e2120000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f3a32000000000000000401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c37450d0100000008010101000101010008ffffffffffffffff08fcffffffffffffff",
+      "semantic": {
+        "expected_governance_revision": 18446744073709551612,
+        "expires_at_height": 18446744073709551615,
+        "invite_id": [
+          [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+          ]
+        ],
+        "invited_account": "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ",
+        "package": {
+          "home_dataspace": 5124095576030430,
+          "name": [
+            "key-rotation"
+          ],
+          "scope": {
+            "kind": "Domain",
+            "value": "security"
+          }
+        },
+        "role": {
+          "kind": "Maintainer",
+          "value": {
+            "archive_locations": false,
+            "metadata": true,
+            "publish": true,
+            "yank": false
+          }
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db02781100ff00000000000000f25191314129fcf802262569726f68612e6d75737562692e76312e7061636b6167655f6d656d6265722e696e76697465d601ce000000000000004e5254300000914df2329a7b26558d48cccbdd6b777c00a60000000000000088d92eb6ac10bc2302280908debc9a78563412000e01000000090873656375726974790e0d0c6b65792d726f746174696f6e2120000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f3a32000000000000000401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c37450d0100000008010101000101010008ffffffffffffffff08fcffffffffffffff",
+      "wire_id": "iroha.musubi.v1.package_member.invite"
+    },
+    {
+      "bare_payload_hex": "2109080100000000000000040000000011100f636f6e73656e7375732d746f6f6c733a320000000000000004016f2ee5f6fe55e00ba730beb434627b366d48cbde9a19720c7f1e724732e51fe1f5eba6c8b7c253e189de3b1f2083317e040000000008fbffffffffffffff",
+      "concrete_frame_hex": "4e525430000002d45358b7b252bb4db8bcae369e76fe006b00000000000000eb4bde012eba3091022109080100000000000000040000000011100f636f6e73656e7375732d746f6f6c733a320000000000000004016f2ee5f6fe55e00ba730beb434627b366d48cbde9a19720c7f1e724732e51fe1f5eba6c8b7c253e189de3b1f2083317e040000000008fbffffffffffffff",
+      "concrete_schema_hash": "02d45358b7b252bb4db8bcae369e76fe",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::SetMusubiPackageMaintainerRoleV1",
+      "header_flags": 2,
+      "id": "promote-root-member-to-owner-high-revision",
+      "instruction_box_pair_hex": "282769726f68612e6d75737562692e76312e7061636b6167655f6d656d6265722e7365745f726f6c659b0193000000000000004e525430000002d45358b7b252bb4db8bcae369e76fe006b00000000000000eb4bde012eba3091022109080100000000000000040000000011100f636f6e73656e7375732d746f6f6c733a320000000000000004016f2ee5f6fe55e00ba730beb434627b366d48cbde9a19720c7f1e724732e51fe1f5eba6c8b7c253e189de3b1f2083317e040000000008fbffffffffffffff",
+      "semantic": {
+        "account": "soraQﾌ2AｻﾜﾓHﾀｻMVi2XﾕﾕﾄﾀｸQﾐmﾔLmkkﾋR21ARヱPﾀﾜｳヱﾔ4ﾇﾍ3ｶ8poKﾓ7hﾗoWCﾜﾗQ8TKVC",
+        "expected_governance_revision": 18446744073709551611,
+        "package": {
+          "home_dataspace": 1,
+          "name": [
+            "consensus-tools"
+          ],
+          "scope": {
+            "kind": "DataspaceRoot",
+            "value": null
+          }
+        },
+        "role": {
+          "kind": "Owner",
+          "value": null
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db02781100c600000000000000b8f824427d0eabc702282769726f68612e6d75737562692e76312e7061636b6167655f6d656d6265722e7365745f726f6c659b0193000000000000004e525430000002d45358b7b252bb4db8bcae369e76fe006b00000000000000eb4bde012eba3091022109080100000000000000040000000011100f636f6e73656e7375732d746f6f6c733a320000000000000004016f2ee5f6fe55e00ba730beb434627b366d48cbde9a19720c7f1e724732e51fe1f5eba6c8b7c253e189de3b1f2083317e040000000008fbffffffffffffff",
+      "wire_id": "iroha.musubi.v1.package_member.set_role"
+    },
+    {
+      "bare_payload_hex": "5520c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c12120cce0f99e3a911bb430c34104d7699dd5df48131bd0ff68ee01c31cfa3a949bf10801000000000000000802000000000000002a0908ffffffffffffffff0e0100000009087265636f76657279100f0e72656769737472792d6775617264b90103000000000000003a320000000000000004016f2ee5f6fe55e00ba730beb434627b366d48cbde9a19720c7f1e724732e51fe1f5eba6c8b7c253e189de3b1f2083317e3a320000000000000004018f3254c9ee0cc6432fad3085555d1fc4a539d6520450821964d49b964a0c8a2c9a59a502be9c2596ea8145402972ed9f3a32000000000000000401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c374508f9ffffffffffffff",
+      "concrete_frame_hex": "4e5254300000d69bf8ddd672d2f3a4b9ea0036dcc4e20045010000000000004e3fb7094e14773d025520c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c12120cce0f99e3a911bb430c34104d7699dd5df48131bd0ff68ee01c31cfa3a949bf10801000000000000000802000000000000002a0908ffffffffffffffff0e0100000009087265636f76657279100f0e72656769737472792d6775617264b90103000000000000003a320000000000000004016f2ee5f6fe55e00ba730beb434627b366d48cbde9a19720c7f1e724732e51fe1f5eba6c8b7c253e189de3b1f2083317e3a320000000000000004018f3254c9ee0cc6432fad3085555d1fc4a539d6520450821964d49b964a0c8a2c9a59a502be9c2596ea8145402972ed9f3a32000000000000000401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c374508f9ffffffffffffff",
+      "concrete_schema_hash": "d69bf8ddd672d2f3a4b9ea0036dcc4e2",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::RecoverMusubiPackageV1",
+      "header_flags": 2,
+      "id": "recover-domain-package-three-owners",
+      "instruction_box_pair_hex": "2b2a69726f68612e6d75737562692e76312e7061726c69616d656e742e7061636b6167655f7265636f766572f5026d010000000000004e5254300000d69bf8ddd672d2f3a4b9ea0036dcc4e20045010000000000004e3fb7094e14773d025520c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c12120cce0f99e3a911bb430c34104d7699dd5df48131bd0ff68ee01c31cfa3a949bf10801000000000000000802000000000000002a0908ffffffffffffffff0e0100000009087265636f76657279100f0e72656769737472792d6775617264b90103000000000000003a320000000000000004016f2ee5f6fe55e00ba730beb434627b366d48cbde9a19720c7f1e724732e51fe1f5eba6c8b7c253e189de3b1f2083317e3a320000000000000004018f3254c9ee0cc6432fad3085555d1fc4a539d6520450821964d49b964a0c8a2c9a59a502be9c2596ea8145402972ed9f3a32000000000000000401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c374508f9ffffffffffffff",
+      "semantic": {
+        "decision": {
+          "action_digest": [
+            [
+              204,
+              224,
+              249,
+              158,
+              58,
+              145,
+              27,
+              180,
+              48,
+              195,
+              65,
+              4,
+              215,
+              105,
+              157,
+              213,
+              223,
+              72,
+              19,
+              27,
+              208,
+              255,
+              104,
+              238,
+              1,
+              195,
+              28,
+              250,
+              58,
+              148,
+              155,
+              241
+            ]
+          ],
+          "decision_id": [
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193
+          ],
+          "enacted_at_height": 1,
+          "execute_after_height": 2
+        },
+        "expected_governance_revision": 18446744073709551609,
+        "owners": [
+          "soraQﾌ2AｻﾜﾓHﾀｻMVi2XﾕﾕﾄﾀｸQﾐmﾔLmkkﾋR21ARヱPﾀﾜｳヱﾔ4ﾇﾍ3ｶ8poKﾓ7hﾗoWCﾜﾗQ8TKVC",
+          "soraQﾌaHｲﾇｷﾀZQMｻDA6aﾔｸ7ｹｾBCBwL87ﾂﾋyﾙ8vDﾚAmrbXP4QﾙｻSｹｦﾗxﾅS56rVb7KCP25P",
+          "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ"
+        ],
+        "package": {
+          "home_dataspace": 18446744073709551615,
+          "name": [
+            "registry-guard"
+          ],
+          "scope": {
+            "kind": "Domain",
+            "value": "recovery"
+          }
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db02781100a301000000000000c68bc8633efaf83d022b2a69726f68612e6d75737562692e76312e7061726c69616d656e742e7061636b6167655f7265636f766572f5026d010000000000004e5254300000d69bf8ddd672d2f3a4b9ea0036dcc4e20045010000000000004e3fb7094e14773d025520c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c12120cce0f99e3a911bb430c34104d7699dd5df48131bd0ff68ee01c31cfa3a949bf10801000000000000000802000000000000002a0908ffffffffffffffff0e0100000009087265636f76657279100f0e72656769737472792d6775617264b90103000000000000003a320000000000000004016f2ee5f6fe55e00ba730beb434627b366d48cbde9a19720c7f1e724732e51fe1f5eba6c8b7c253e189de3b1f2083317e3a320000000000000004018f3254c9ee0cc6432fad3085555d1fc4a539d6520450821964d49b964a0c8a2c9a59a502be9c2596ea8145402972ed9f3a32000000000000000401f21f6f4663a7d5537360bbdab215f74258c9461b7ed284a678cf12e5f953624d128951abaa77e534eafebe148a5c374508f9ffffffffffffff",
+      "wire_id": "iroha.musubi.v1.parliament.package_recover"
+    },
+    {
+      "bare_payload_hex": "5520404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f2120ed0c4c6b1213b8f1885cb965a1e4f0eec849d8d560cd1f98156d37704517d11908fdffffffffffffff08feffffffffffffff030201782e0908000000000000000010010000000b0a7061726c69616d656e74121110656d657267656e63792d74617267657408f8ffffffffffffff",
+      "concrete_frame_hex": "4e5254300000c5c2225d74774abbb8235bc36044ecdf00920000000000000042107854f0f69401025520404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f2120ed0c4c6b1213b8f1885cb965a1e4f0eec849d8d560cd1f98156d37704517d11908fdffffffffffffff08feffffffffffffff030201782e0908000000000000000010010000000b0a7061726c69616d656e74121110656d657267656e63792d74617267657408f8ffffffffffffff",
+      "concrete_schema_hash": "c5c2225d74774abbb8235bc36044ecdf",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::RetargetMusubiAliasV1",
+      "header_flags": 2,
+      "id": "retarget-one-character-alias-high-revision",
+      "instruction_box_pair_hex": "2a2969726f68612e6d75737562692e76312e7061726c69616d656e742e616c6961735f7265746172676574c201ba000000000000004e5254300000c5c2225d74774abbb8235bc36044ecdf00920000000000000042107854f0f69401025520404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f2120ed0c4c6b1213b8f1885cb965a1e4f0eec849d8d560cd1f98156d37704517d11908fdffffffffffffff08feffffffffffffff030201782e0908000000000000000010010000000b0a7061726c69616d656e74121110656d657267656e63792d74617267657408f8ffffffffffffff",
+      "semantic": {
+        "alias": [
+          "x"
+        ],
+        "decision": {
+          "action_digest": [
+            [
+              237,
+              12,
+              76,
+              107,
+              18,
+              19,
+              184,
+              241,
+              136,
+              92,
+              185,
+              101,
+              161,
+              228,
+              240,
+              238,
+              200,
+              73,
+              216,
+              213,
+              96,
+              205,
+              31,
+              152,
+              21,
+              109,
+              55,
+              112,
+              69,
+              23,
+              209,
+              25
+            ]
+          ],
+          "decision_id": [
+            64,
+            65,
+            66,
+            67,
+            68,
+            69,
+            70,
+            71,
+            72,
+            73,
+            74,
+            75,
+            76,
+            77,
+            78,
+            79,
+            80,
+            81,
+            82,
+            83,
+            84,
+            85,
+            86,
+            87,
+            88,
+            89,
+            90,
+            91,
+            92,
+            93,
+            94,
+            95
+          ],
+          "enacted_at_height": 18446744073709551613,
+          "execute_after_height": 18446744073709551614
+        },
+        "expected_history_revision": 18446744073709551608,
+        "target": {
+          "home_dataspace": 0,
+          "name": [
+            "emergency-target"
+          ],
+          "scope": {
+            "kind": "Domain",
+            "value": "parliament"
+          }
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db02781100ef00000000000000393c435aae24d618022a2969726f68612e6d75737562692e76312e7061726c69616d656e742e616c6961735f7265746172676574c201ba000000000000004e5254300000c5c2225d74774abbb8235bc36044ecdf00920000000000000042107854f0f69401025520404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f2120ed0c4c6b1213b8f1885cb965a1e4f0eec849d8d560cd1f98156d37704517d11908fdffffffffffffff08feffffffffffffff030201782e0908000000000000000010010000000b0a7061726c69616d656e74121110656d657267656e63792d74617267657408f8ffffffffffffff",
+      "wire_id": "iroha.musubi.v1.parliament.alias_retarget"
+    },
+    {
+      "bare_payload_hex": "5520fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe212050b68fa7ae9e8c5e90d99b0d7a3477f71d46012dea11d31f08c29b0daffe2d6e08feffffffffffffff08ffffffffffffffff611e0908f6ffffffffffffff04000000000e0d0c737570706c792d636861696e4108ffffffffffffffff0800000000000000000800000000000000002502000000000000000e010000000908696e636964656e740d000000000801000000000000004c4b4a5061726c69616d656e74206f7264657265642074616b65646f776e20616674657220726570726f64756369626c65207369676e61747572652d666f72676572792065766964656e63652e08f7ffffffffffffff",
+      "concrete_frame_hex": "4e5254300000dcad6af3c23116d6e03437a1de05cbe6000e010000000000009f60cbbeeebb73e9025520fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe212050b68fa7ae9e8c5e90d99b0d7a3477f71d46012dea11d31f08c29b0daffe2d6e08feffffffffffffff08ffffffffffffffff611e0908f6ffffffffffffff04000000000e0d0c737570706c792d636861696e4108ffffffffffffffff0800000000000000000800000000000000002502000000000000000e010000000908696e636964656e740d000000000801000000000000004c4b4a5061726c69616d656e74206f7264657265642074616b65646f776e20616674657220726570726f64756369626c65207369676e61747572652d666f72676572792065766964656e63652e08f7ffffffffffffff",
+      "concrete_schema_hash": "dcad6af3c23116d6e03437a1de05cbe6",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::SetMusubiArtifactTakedownV1",
+      "header_flags": 2,
+      "id": "takedown-max-major-prerelease",
+      "instruction_box_pair_hex": "2d2c69726f68612e6d75737562692e76312e7061726c69616d656e742e61727469666163745f74616b65646f776ebe0236010000000000004e5254300000dcad6af3c23116d6e03437a1de05cbe6000e010000000000009f60cbbeeebb73e9025520fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe212050b68fa7ae9e8c5e90d99b0d7a3477f71d46012dea11d31f08c29b0daffe2d6e08feffffffffffffff08ffffffffffffffff611e0908f6ffffffffffffff04000000000e0d0c737570706c792d636861696e4108ffffffffffffffff0800000000000000000800000000000000002502000000000000000e010000000908696e636964656e740d000000000801000000000000004c4b4a5061726c69616d656e74206f7264657265642074616b65646f776e20616674657220726570726f64756369626c65207369676e61747572652d666f72676572792065766964656e63652e08f7ffffffffffffff",
+      "semantic": {
+        "decision": {
+          "action_digest": [
+            [
+              80,
+              182,
+              143,
+              167,
+              174,
+              158,
+              140,
+              94,
+              144,
+              217,
+              155,
+              13,
+              122,
+              52,
+              119,
+              247,
+              29,
+              70,
+              1,
+              45,
+              234,
+              17,
+              211,
+              31,
+              8,
+              194,
+              155,
+              13,
+              175,
+              254,
+              45,
+              110
+            ]
+          ],
+          "decision_id": [
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254,
+            254
+          ],
+          "enacted_at_height": 18446744073709551614,
+          "execute_after_height": 18446744073709551615
+        },
+        "expected_artifact_governance_revision": 18446744073709551607,
+        "reason": [
+          "Parliament ordered takedown after reproducible signature-forgery evidence."
+        ],
+        "release": {
+          "package": {
+            "home_dataspace": 18446744073709551606,
+            "name": [
+              "supply-chain"
+            ],
+            "scope": {
+              "kind": "DataspaceRoot",
+              "value": null
+            }
+          },
+          "version": {
+            "major": 18446744073709551615,
+            "minor": 0,
+            "patch": 0,
+            "prerelease": [
+              {
+                "kind": "AlphaNumeric",
+                "value": "incident"
+              },
+              {
+                "kind": "Numeric",
+                "value": 1
+              }
+            ]
+          }
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db027811006e0100000000000047f3471dbf88ef21022d2c69726f68612e6d75737562692e76312e7061726c69616d656e742e61727469666163745f74616b65646f776ebe0236010000000000004e5254300000dcad6af3c23116d6e03437a1de05cbe6000e010000000000009f60cbbeeebb73e9025520fefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefe212050b68fa7ae9e8c5e90d99b0d7a3477f71d46012dea11d31f08c29b0daffe2d6e08feffffffffffffff08ffffffffffffffff611e0908f6ffffffffffffff04000000000e0d0c737570706c792d636861696e4108ffffffffffffffff0800000000000000000800000000000000002502000000000000000e010000000908696e636964656e740d000000000801000000000000004c4b4a5061726c69616d656e74206f7264657265642074616b65646f776e20616674657220726570726f64756369626c65207369676e61747572652d666f72676572792065766964656e63652e08f7ffffffffffffff",
+      "wire_id": "iroha.musubi.v1.parliament.artifact_takedown"
+    },
+    {
+      "bare_payload_hex": "da024801010171011f0120016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101612804ffffffff0706736f726166730a096d75737562692d76310605312e302e30081f0000000000000021206262626262626262626262626262626262626262626262626262626262626262212063636363636363636363636363636363636363636363636363636363636363630800000004000000002120646464646464646464646464646464646464646464646464646464646464646408000000060000000021206565656565656565656565656565656565656565656565656565656565656565212066666666666666666666666666666666666666666666666666666666666666662120676767676767676767676767676767676767676767676767676767676767676704001000000400400000c404df020101c90220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd236583a32000000000000000401da887e633c6c7045bedf35f9a6f8f90cdf96a1134ea84d620b4b364889c0e3ee79d917fbe6b18f71be25b4588ce452982120b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b22120c6621dfebc044c23b91624ae12a9ae333f3e3d86e307aa3c56a9a4d01260e8522120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120646464646464646464646464646464646464646464646464646464646464646408000000060000000020c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf080068e5cf8b0100000800c40bd58b010000df010100000000000000d5014a2100000000000000010001fa01010134017a0199011e010401ae010f011a016d018101db012901a501ea014e01eb0159016501f5017701ac019e01fb014401e701b101f201fb01b001288801400000000000000001ed01e8010e0133012401be01a30195011f010c01e2014401b5010701ce01ea011301a60167015b0186018d014a01f5017801db015c0163012a011d0105019401ff017a011401be01ae010901c701ba01cb015c010801bd01b101d80143013e019401a70185012c01200140017e019401d501320113012401a0012e01790109010008e1ffffffffffffff",
+      "concrete_frame_hex": "4e52543000004b10f333dc0e3fe46b2516f2f7f228aa00ab03000000000000ff52bd5b4a85377102da024801010171011f0120016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101612804ffffffff0706736f726166730a096d75737562692d76310605312e302e30081f0000000000000021206262626262626262626262626262626262626262626262626262626262626262212063636363636363636363636363636363636363636363636363636363636363630800000004000000002120646464646464646464646464646464646464646464646464646464646464646408000000060000000021206565656565656565656565656565656565656565656565656565656565656565212066666666666666666666666666666666666666666666666666666666666666662120676767676767676767676767676767676767676767676767676767676767676704001000000400400000c404df020101c90220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd236583a32000000000000000401da887e633c6c7045bedf35f9a6f8f90cdf96a1134ea84d620b4b364889c0e3ee79d917fbe6b18f71be25b4588ce452982120b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b22120c6621dfebc044c23b91624ae12a9ae333f3e3d86e307aa3c56a9a4d01260e8522120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120646464646464646464646464646464646464646464646464646464646464646408000000060000000020c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf080068e5cf8b0100000800c40bd58b010000df010100000000000000d5014a2100000000000000010001fa01010134017a0199011e010401ae010f011a016d018101db012901a501ea014e01eb0159016501f5017701ac019e01fb014401e701b101f201fb01b001288801400000000000000001ed01e8010e0133012401be01a30195011f010c01e2014401b5010701ce01ea011301a60167015b0186018d014a01f5017801db015c0163012a011d0105019401ff017a011401be01ae010901c701ba01cb015c010801bd01b101d80143013e019401a70185012c01200140017e019401d501320113012401a0012e01790109010008e1ffffffffffffff",
+      "concrete_schema_hash": "4b10f333dc0e3fe46b2516f2f7f228aa",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::RegisterMusubiArchiveV1",
+      "header_flags": 2,
+      "id": "register-archive-max-bounds-signed-receipt",
+      "instruction_box_pair_hex": "212069726f68612e6d75737562692e76312e617263686976652e7265676973746572db07d3030000000000004e52543000004b10f333dc0e3fe46b2516f2f7f228aa00ab03000000000000ff52bd5b4a85377102da024801010171011f0120016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101612804ffffffff0706736f726166730a096d75737562692d76310605312e302e30081f0000000000000021206262626262626262626262626262626262626262626262626262626262626262212063636363636363636363636363636363636363636363636363636363636363630800000004000000002120646464646464646464646464646464646464646464646464646464646464646408000000060000000021206565656565656565656565656565656565656565656565656565656565656565212066666666666666666666666666666666666666666666666666666666666666662120676767676767676767676767676767676767676767676767676767676767676704001000000400400000c404df020101c90220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd236583a32000000000000000401da887e633c6c7045bedf35f9a6f8f90cdf96a1134ea84d620b4b364889c0e3ee79d917fbe6b18f71be25b4588ce452982120b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b22120c6621dfebc044c23b91624ae12a9ae333f3e3d86e307aa3c56a9a4d01260e8522120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120646464646464646464646464646464646464646464646464646464646464646408000000060000000020c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf080068e5cf8b0100000800c40bd58b010000df010100000000000000d5014a2100000000000000010001fa01010134017a0199011e010401ae010f011a016d018101db012901a501ea014e01eb0159016501f5017701ac019e01fb014401e701b101f201fb01b001288801400000000000000001ed01e8010e0133012401be01a30195011f010c01e2014401b5010701ce01ea011301a60167015b0186018d014a01f5017801db015c0163012a011d0105019401ff017a011401be01ae010901c701ba01cb015c010801bd01b101d80143013e019401a70185012c01200140017e019401d501320113012401a0012e01790109010008e1ffffffffffffff",
+      "semantic": {
+        "commitment": {
+          "bundle_digest": [
+            [
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101,
+              101
+            ]
+          ],
+          "car_digest": [
+            [
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100,
+              100
+            ]
+          ],
+          "car_size": 100663296,
+          "chunk_count": 16384,
+          "chunk_plan_digest": [
+            [
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98,
+              98
+            ]
+          ],
+          "chunker": {
+            "multihash_code": 31,
+            "name": "musubi-v1",
+            "namespace": "sorafs",
+            "profile_id": 4294967295,
+            "semver": "1.0.0"
+          },
+          "content_length": 67108864,
+          "descriptor_digest": [
+            [
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103,
+              103
+            ]
+          ],
+          "file_count": 4096,
+          "por_root": [
+            [
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99,
+              99
+            ]
+          ],
+          "root_cid": [
+            1,
+            113,
+            31,
+            32,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97,
+            97
+          ],
+          "source_tree_digest": [
+            [
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102,
+              102
+            ]
+          ]
+        },
+        "expected_policy_revision": 18446744073709551585,
+        "staging_receipt": {
+          "approvals": [
+            {
+              "public_key": "ed0120FA01347A991E04AE0F1A6D81DB29A5EA4EEB5965F577AC9EFB44E7B1F2FBB028",
+              "signature": "EDE80E3324BEA3951F0CE244B507CEEA13A6675B868D4AF578DB5C632A1D0594FF7A14BEAE09C7BACB5C08BDB1D8433E94A7852C20407E94D5321324A02E7909"
+            }
+          ],
+          "payload": {
+            "binding": {
+              "archive_id": [
+                [
+                  161,
+                  219,
+                  103,
+                  17,
+                  211,
+                  196,
+                  55,
+                  73,
+                  144,
+                  201,
+                  99,
+                  47,
+                  163,
+                  182,
+                  47,
+                  187,
+                  55,
+                  61,
+                  7,
+                  12,
+                  102,
+                  164,
+                  130,
+                  113,
+                  123,
+                  29,
+                  235,
+                  149,
+                  219,
+                  192,
+                  187,
+                  216
+                ]
+              ],
+              "car_body_digest": [
+                [
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100,
+                  100
+                ]
+              ],
+              "car_body_length": 100663296,
+              "ingress_broker": "soraQｺ4ﾄTa9tcQoヱ2xｳYｲNﾐﾗﾔﾊﾂvｼnｳcﾖﾚauhaﾊowﾘｶsKﾆﾆﾘgWVb2ﾗﾄsJﾗ1UZxﾊE1QP9T",
+              "network_id": "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7",
+              "nonce": [
+                192,
+                193,
+                194,
+                195,
+                196,
+                197,
+                198,
+                199,
+                200,
+                201,
+                202,
+                203,
+                204,
+                205,
+                206,
+                207,
+                208,
+                209,
+                210,
+                211,
+                212,
+                213,
+                214,
+                215,
+                216,
+                217,
+                218,
+                219,
+                220,
+                221,
+                222,
+                223
+              ],
+              "publisher": "soraQｹLirBﾜyｲDmｿ2ｴoT4WﾌﾉｦyVｵﾘﾂoﾓﾃﾏELｹｺcBﾛﾚiﾅczﾂymhSVHﾓﾈﾌﾖNﾁfAｶﾌ4XQDSA",
+              "seed_provider": [
+                "B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2B2"
+              ],
+              "semantic_release_manifest_digest": [
+                [
+                  198,
+                  98,
+                  29,
+                  254,
+                  188,
+                  4,
+                  76,
+                  35,
+                  185,
+                  22,
+                  36,
+                  174,
+                  18,
+                  169,
+                  174,
+                  51,
+                  63,
+                  62,
+                  61,
+                  134,
+                  227,
+                  7,
+                  170,
+                  60,
+                  86,
+                  169,
+                  164,
+                  208,
+                  18,
+                  96,
+                  232,
+                  82
+                ]
+              ]
+            },
+            "expires_at_ms": 1700086400000,
+            "issued_at_ms": 1700000000000,
+            "version": 1
+          },
+          "signer_policy": null
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db02781100ff03000000000000ab32cd684edc872a02212069726f68612e6d75737562692e76312e617263686976652e7265676973746572db07d3030000000000004e52543000004b10f333dc0e3fe46b2516f2f7f228aa00ab03000000000000ff52bd5b4a85377102da024801010171011f0120016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101610161016101612804ffffffff0706736f726166730a096d75737562692d76310605312e302e30081f0000000000000021206262626262626262626262626262626262626262626262626262626262626262212063636363636363636363636363636363636363636363636363636363636363630800000004000000002120646464646464646464646464646464646464646464646464646464646464646408000000060000000021206565656565656565656565656565656565656565656565656565656565656565212066666666666666666666666666666666666666666666666666666666666666662120676767676767676767676767676767676767676767676767676767676767676704001000000400400000c404df020101c90220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd236583a32000000000000000401da887e633c6c7045bedf35f9a6f8f90cdf96a1134ea84d620b4b364889c0e3ee79d917fbe6b18f71be25b4588ce452982120b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b22120c6621dfebc044c23b91624ae12a9ae333f3e3d86e307aa3c56a9a4d01260e8522120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120646464646464646464646464646464646464646464646464646464646464646408000000060000000020c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf080068e5cf8b0100000800c40bd58b010000df010100000000000000d5014a2100000000000000010001fa01010134017a0199011e010401ae010f011a016d018101db012901a501ea014e01eb0159016501f5017701ac019e01fb014401e701b101f201fb01b001288801400000000000000001ed01e8010e0133012401be01a30195011f010c01e2014401b5010701ce01ea011301a60167015b0186018d014a01f5017801db015c0163012a011d0105019401ff017a011401be01ae010901c701ba01cb015c010801bd01b101d80143013e019401a70185012c01200140017e019401d501320113012401a0012e01790109010008e1ffffffffffffff",
+      "wire_id": "iroha.musubi.v1.archive.register"
+    },
+    {
+      "bare_payload_hex": "20a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b708000000000000000020000000000000000000000000000000000000000000000000000000000000000020b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8",
+      "concrete_frame_hex": "4e52543000001893a09ca99cc2829a0da3822d80bf6b00c80000000000000039f192b6813cb9590220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b708000000000000000020000000000000000000000000000000000000000000000000000000000000000020b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8",
+      "concrete_schema_hash": "1893a09ca99cc2829a0da3822d80bf6b",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::AdvanceMusubiPinOutboxV1",
+      "header_flags": 2,
+      "id": "advance-signed-pin-outbox-inventory",
+      "instruction_box_pair_hex": "232269726f68612e6d75737562692e76312e70696e5f6f7574626f782e616476616e6365f801f0000000000000004e52543000001893a09ca99cc2829a0da3822d80bf6b00c80000000000000039f192b6813cb9590220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b708000000000000000020000000000000000000000000000000000000000000000000000000000000000020b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8",
+      "semantic": {
+        "expected_inventory_digest": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "expected_revision": 0,
+        "inventory_digest": [
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184
+        ],
+        "network_id": "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7",
+        "pin_authority": "soraQｹLirBﾜyｲDmｿ2ｴoT4WﾌﾉｦyVｵﾘﾂoﾓﾃﾏELｹｺcBﾛﾚiﾅczﾂymhSVHﾓﾈﾌﾖNﾁfAｶﾌ4XQDSA",
+        "session_id": [
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183
+        ]
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db027811001e01000000000000987bdfc8335ffaa702232269726f68612e6d75737562692e76312e70696e5f6f7574626f782e616476616e6365f801f0000000000000004e52543000001893a09ca99cc2829a0da3822d80bf6b00c80000000000000039f192b6813cb9590220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b708000000000000000020000000000000000000000000000000000000000000000000000000000000000020b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8",
+      "wire_id": "iroha.musubi.v1.pin_outbox.advance"
+    },
+    {
+      "bare_payload_hex": "20a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b720b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b820b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b94c085d0000000000000020babababababababababababababababababababababababababababababababa2120515078a83ea92fd647bfa7731b5efd3bbbdc2eaf809284523e50df80e6ae5ef30400000000",
+      "concrete_frame_hex": "4e5254300000f68def11ad2678a8fee06f39ed2e48d9001101000000000000d6b458512ace99fd0220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b720b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b820b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b94c085d0000000000000020babababababababababababababababababababababababababababababababa2120515078a83ea92fd647bfa7731b5efd3bbbdc2eaf809284523e50df80e6ae5ef30400000000",
+      "concrete_schema_hash": "f68def11ad2678a8fee06f39ed2e48d9",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::CheckMusubiPinOutboxV1",
+      "header_flags": 2,
+      "id": "check-authority-wide-pin-outbox-absent",
+      "instruction_box_pair_hex": "212069726f68612e6d75737562692e76312e70696e5f6f7574626f782e636865636bc10239010000000000004e5254300000f68def11ad2678a8fee06f39ed2e48d9001101000000000000d6b458512ace99fd0220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b720b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b820b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b94c085d0000000000000020babababababababababababababababababababababababababababababababa2120515078a83ea92fd647bfa7731b5efd3bbbdc2eaf809284523e50df80e6ae5ef30400000000",
+      "semantic": {
+        "challenge": [
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185,
+          185
+        ],
+        "expected": {
+          "kind": "Absent",
+          "value": null
+        },
+        "floor": {
+          "block_hash": [
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186
+          ],
+          "context_id": [
+            "hash:515078A83EA92FD647BFA7731B5EFD3BBBDC2EAF809284523E50DF80E6AE5EF3#6478"
+          ],
+          "height": 93
+        },
+        "inventory_digest": [
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184
+        ],
+        "network_id": "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7",
+        "pin_authority": "soraQｹLirBﾜyｲDmｿ2ｴoT4WﾌﾉｦyVｵﾘﾂoﾓﾃﾏELｹｺcBﾛﾚiﾅczﾂymhSVHﾓﾈﾌﾖNﾁfAｶﾌ4XQDSA",
+        "session_id": [
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183
+        ]
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db027811006501000000000000f8bf1cda5b806ba402212069726f68612e6d75737562692e76312e70696e5f6f7574626f782e636865636bc10239010000000000004e5254300000f68def11ad2678a8fee06f39ed2e48d9001101000000000000d6b458512ace99fd0220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b720b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b820b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b94c085d0000000000000020babababababababababababababababababababababababababababababababa2120515078a83ea92fd647bfa7731b5efd3bbbdc2eaf809284523e50df80e6ae5ef30400000000",
+      "wire_id": "iroha.musubi.v1.pin_outbox.check"
+    },
+    {
+      "bare_payload_hex": "20a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b720b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b820bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc4c085d0000000000000020babababababababababababababababababababababababababababababababa2120515078a83ea92fd647bfa7731b5efd3bbbdc2eaf809284523e50df80e6ae5ef3d90101000000d301010120a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b708110000000000000020b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b808510000000000000020bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd",
+      "concrete_frame_hex": "4e5254300000f68def11ad2678a8fee06f39ed2e48d900e70100000000000020887295c8d1d8110220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b720b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b820bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc4c085d0000000000000020babababababababababababababababababababababababababababababababa2120515078a83ea92fd647bfa7731b5efd3bbbdc2eaf809284523e50df80e6ae5ef3d90101000000d301010120a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b708110000000000000020b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b808510000000000000020bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd",
+      "concrete_schema_hash": "f68def11ad2678a8fee06f39ed2e48d9",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::CheckMusubiPinOutboxV1",
+      "header_flags": 2,
+      "id": "check-complete-pin-outbox-present",
+      "instruction_box_pair_hex": "212069726f68612e6d75737562692e76312e70696e5f6f7574626f782e636865636b97040f020000000000004e5254300000f68def11ad2678a8fee06f39ed2e48d900e70100000000000020887295c8d1d8110220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b720b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b820bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc4c085d0000000000000020babababababababababababababababababababababababababababababababa2120515078a83ea92fd647bfa7731b5efd3bbbdc2eaf809284523e50df80e6ae5ef3d90101000000d301010120a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b708110000000000000020b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b808510000000000000020bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd",
+      "semantic": {
+        "challenge": [
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188,
+          188
+        ],
+        "expected": {
+          "kind": "Present",
+          "value": {
+            "inventory_digest": [
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184,
+              184
+            ],
+            "network_id": "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7",
+            "pin_authority": "soraQｹLirBﾜyｲDmｿ2ｴoT4WﾌﾉｦyVｵﾘﾂoﾓﾃﾏELｹｺcBﾛﾚiﾅczﾂymhSVHﾓﾈﾌﾖNﾁfAｶﾌ4XQDSA",
+            "recorded_at_height": 81,
+            "revision": 17,
+            "session_id": [
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183,
+              183
+            ],
+            "transaction_hash": [
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189,
+              189
+            ],
+            "version": 1
+          }
+        },
+        "floor": {
+          "block_hash": [
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186,
+            186
+          ],
+          "context_id": [
+            "hash:515078A83EA92FD647BFA7731B5EFD3BBBDC2EAF809284523E50DF80E6AE5EF3#6478"
+          ],
+          "height": 93
+        },
+        "inventory_digest": [
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184,
+          184
+        ],
+        "network_id": "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7",
+        "pin_authority": "soraQｹLirBﾜyｲDmｿ2ｴoT4WﾌﾉｦyVｵﾘﾂoﾓﾃﾏELｹｺcBﾛﾚiﾅczﾂymhSVHﾓﾈﾌﾖNﾁfAｶﾌ4XQDSA",
+        "session_id": [
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183,
+          183
+        ]
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db027811003b0200000000000086eab91cd2a1042e02212069726f68612e6d75737562692e76312e70696e5f6f7574626f782e636865636b97040f020000000000004e5254300000f68def11ad2678a8fee06f39ed2e48d900e70100000000000020887295c8d1d8110220a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b720b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b820bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc4c085d0000000000000020babababababababababababababababababababababababababababababababa2120515078a83ea92fd647bfa7731b5efd3bbbdc2eaf809284523e50df80e6ae5ef3d90101000000d301010120a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a53a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365820b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b708110000000000000020b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b808510000000000000020bdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbdbd",
+      "wire_id": "iroha.musubi.v1.pin_outbox.check"
+    },
+    {
+      "bare_payload_hex": "9a07b5050101b10520a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52120d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f86023a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f3a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f8e0120e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e108020000000000000042014001e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e920f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f12120424242424242424242424242424242424242424242424242424242424242424208d7ffffffffffffff0858020000000000002a08bc020000000000002071717171717171717171717171717171717171717171717171717171717171712120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd821206565656565656565656565656565656565656565656565656565656565656565212067676767676767676767676767676767676767676767676767676767676767672120c6621dfebc044c23b91624ae12a9ae333f3e3d86e307aa3c56a9a4d01260e8522120f8b83d18afb0e7ff5b6255c4b5c5dbf1f9efde3698ed2ebe7a61551a44f393d521206666666666666666666666666666666666666666666666666666666666666666df010100000000000000d5014a21000000000000000100011a01380118017901f801a801dc01970136011d0101012e013b01470122010701cc0173011301ed011a018101c9011801ee01bf01a8017201b90134011401d988014000000000000000018f019801ca011c0129015901a7016b01af011001ac016001b3012c01ac01f50144015b01ad0117018f018b01ad010c01750191016801d401e501f7011701b50135014201a901fb0165013401e901f7019301ab01b10131010001c001aa01ef01c6010b01ba01e701ec01f201b201c7014f01ff011d01a60132011e01e60104010008e0ffffffffffffff",
+      "concrete_frame_hex": "4e5254300000bd9765f6aea728a3069034e11cdb8a5400a5030000000000008eeb2dd94f79ee97029a07b5050101b10520a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52120d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f86023a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f3a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f8e0120e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e108020000000000000042014001e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e920f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f12120424242424242424242424242424242424242424242424242424242424242424208d7ffffffffffffff0858020000000000002a08bc020000000000002071717171717171717171717171717171717171717171717171717171717171712120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd821206565656565656565656565656565656565656565656565656565656565656565212067676767676767676767676767676767676767676767676767676767676767672120c6621dfebc044c23b91624ae12a9ae333f3e3d86e307aa3c56a9a4d01260e8522120f8b83d18afb0e7ff5b6255c4b5c5dbf1f9efde3698ed2ebe7a61551a44f393d521206666666666666666666666666666666666666666666666666666666666666666df010100000000000000d5014a21000000000000000100011a01380118017901f801a801dc01970136011d0101012e013b01470122010701cc0173011301ed011a018101c9011801ee01bf01a8017201b90134011401d988014000000000000000018f019801ca011c0129015901a7016b01af011001ac016001b3012c01ac01f50144015b01ad0117018f018b01ad010c01750191016801d401e501f7011701b50135014201a901fb0165013401e901f7019301ab01b10131010001c001aa01ef01c6010b01ba01e701ec01f201b201c7014f01ff011d01a60132011e01e60104010008e0ffffffffffffff",
+      "concrete_schema_hash": "bd9765f6aea728a3069034e11cdb8a54",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::RegisterMusubiProviderBundleAttestationV1",
+      "header_flags": 2,
+      "id": "register-provider-bundle-attestation",
+      "instruction_box_pair_hex": "353469726f68612e6d75737562692e76312e70726f76696465725f62756e646c655f6174746573746174696f6e2e7265676973746572d507cd030000000000004e5254300000bd9765f6aea728a3069034e11cdb8a5400a5030000000000008eeb2dd94f79ee97029a07b5050101b10520a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52120d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f86023a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f3a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f8e0120e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e108020000000000000042014001e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e920f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f12120424242424242424242424242424242424242424242424242424242424242424208d7ffffffffffffff0858020000000000002a08bc020000000000002071717171717171717171717171717171717171717171717171717171717171712120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd821206565656565656565656565656565656565656565656565656565656565656565212067676767676767676767676767676767676767676767676767676767676767672120c6621dfebc044c23b91624ae12a9ae333f3e3d86e307aa3c56a9a4d01260e8522120f8b83d18afb0e7ff5b6255c4b5c5dbf1f9efde3698ed2ebe7a61551a44f393d521206666666666666666666666666666666666666666666666666666666666666666df010100000000000000d5014a21000000000000000100011a01380118017901f801a801dc01970136011d0101012e013b01470122010701cc0173011301ed011a018101c9011801ee01bf01a8017201b90134011401d988014000000000000000018f019801ca011c0129015901a7016b01af011001ac016001b3012c01ac01f50144015b01ad0117018f018b01ad010c01750191016801d401e501f7011701b50135014201a901fb0165013401e901f7019301ab01b10131010001c001aa01ef01c6010b01ba01e701ec01f201b201c7014f01ff011d01a60132011e01e60104010008e0ffffffffffffff",
+      "semantic": {
+        "attestation": {
+          "approvals": [
+            {
+              "public_key": "ed01201A381879F8A8DC97361D012E3B472207CC7313ED1A81C918EEBFA872B93414D9",
+              "signature": "8F98CA1C2959A76BAF10AC60B32CACF5445BAD178F8BAD0C759168D4E5F717B53542A9FB6534E9F793ABB13100C0AAEFC60BBAE7ECF2B2C74FFF1DA6321EE604"
+            }
+          ],
+          "payload": {
+            "binding": {
+              "archive_id": [
+                [
+                  161,
+                  219,
+                  103,
+                  17,
+                  211,
+                  196,
+                  55,
+                  73,
+                  144,
+                  201,
+                  99,
+                  47,
+                  163,
+                  182,
+                  47,
+                  187,
+                  55,
+                  61,
+                  7,
+                  12,
+                  102,
+                  164,
+                  130,
+                  113,
+                  123,
+                  29,
+                  235,
+                  149,
+                  219,
+                  192,
+                  187,
+                  216
+                ]
+              ],
+              "assignment_revision": 18446744073709551575,
+              "bundle_digest": [
+                [
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101,
+                  101
+                ]
+              ],
+              "completed_by": "soraQｹｵﾚｵSgﾓﾛﾚnﾙｺ9DﾖﾌxﾀﾆﾘdｿMｦWMWﾋｵｱﾂﾏyNJﾛｴﾌXYHﾂvﾀYHﾆaDzﾃﾃｲMJﾒHGGVK8MR",
+              "completion_authority": {
+                "completion_signer": "soraQｹｵﾚｵSgﾓﾛﾚnﾙｺ9DﾖﾌxﾀﾆﾘdｿMｦWMWﾋｵｱﾂﾏyNJﾛｴﾌXYHﾂvﾀYHﾆaDzﾃﾃｲMJﾒHGGVK8MR",
+                "provider_owner": "soraQｹｵﾚｵSgﾓﾛﾚnﾙｺ9DﾖﾌxﾀﾆﾘdｿMｦWMWﾋｵｱﾂﾏyNJﾛｴﾌXYHﾂvﾀYHﾆaDzﾃﾃｲMJﾒHGGVK8MR",
+                "signer_policy": {
+                  "policy_digest": [
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241,
+                    241
+                  ],
+                  "policy_id": [
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225,
+                    225
+                  ],
+                  "predecessor_digest": [
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233,
+                    233
+                  ],
+                  "revision": 2
+                }
+              },
+              "completion_epoch": 600,
+              "descriptor_digest": [
+                [
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103,
+                  103
+                ]
+              ],
+              "finalized_anchor": {
+                "block_hash": [
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113,
+                  113
+                ],
+                "height": 700
+              },
+              "network_id": "hash:A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5#95D7",
+              "provider_id": [
+                "D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1D1"
+              ],
+              "replication_order": [
+                [
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66,
+                  66
+                ]
+              ],
+              "semantic_release_manifest_digest": [
+                [
+                  198,
+                  98,
+                  29,
+                  254,
+                  188,
+                  4,
+                  76,
+                  35,
+                  185,
+                  22,
+                  36,
+                  174,
+                  18,
+                  169,
+                  174,
+                  51,
+                  63,
+                  62,
+                  61,
+                  134,
+                  227,
+                  7,
+                  170,
+                  60,
+                  86,
+                  169,
+                  164,
+                  208,
+                  18,
+                  96,
+                  232,
+                  82
+                ]
+              ],
+              "source_tree_digest": [
+                [
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102,
+                  102
+                ]
+              ],
+              "verification_lock_digest": [
+                [
+                  248,
+                  184,
+                  61,
+                  24,
+                  175,
+                  176,
+                  231,
+                  255,
+                  91,
+                  98,
+                  85,
+                  196,
+                  181,
+                  197,
+                  219,
+                  241,
+                  249,
+                  239,
+                  222,
+                  54,
+                  152,
+                  237,
+                  46,
+                  190,
+                  122,
+                  97,
+                  85,
+                  26,
+                  68,
+                  243,
+                  147,
+                  213
+                ]
+              ]
+            },
+            "version": 1
+          },
+          "signer_policy": null
+        },
+        "expected_location_revision": 18446744073709551584
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db027811000d040000000000004dc6ca8006e8054f02353469726f68612e6d75737562692e76312e70726f76696465725f62756e646c655f6174746573746174696f6e2e7265676973746572d507cd030000000000004e5254300000bd9765f6aea728a3069034e11cdb8a5400a5030000000000008eeb2dd94f79ee97029a07b5050101b10520a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a52120d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d13a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f86023a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f3a3200000000000000040159d5aa89e116c576b414e3dbad65d0f36bc5bdd439ee8b4b9c5890f9a64d11f13cb672172653eba67421e7ea7d0e476f8e0120e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e108020000000000000042014001e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e901e920f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f12120424242424242424242424242424242424242424242424242424242424242424208d7ffffffffffffff0858020000000000002a08bc020000000000002071717171717171717171717171717171717171717171717171717171717171712120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd821206565656565656565656565656565656565656565656565656565656565656565212067676767676767676767676767676767676767676767676767676767676767672120c6621dfebc044c23b91624ae12a9ae333f3e3d86e307aa3c56a9a4d01260e8522120f8b83d18afb0e7ff5b6255c4b5c5dbf1f9efde3698ed2ebe7a61551a44f393d521206666666666666666666666666666666666666666666666666666666666666666df010100000000000000d5014a21000000000000000100011a01380118017901f801a801dc01970136011d0101012e013b01470122010701cc0173011301ed011a018101c9011801ee01bf01a8017201b90134011401d988014000000000000000018f019801ca011c0129015901a7016b01af011001ac016001b3012c01ac01f50144015b01ad0117018f018b01ad010c01750191016801d401e501f7011701b50135014201a901fb0165013401e901f7019301ab01b10131010001c001aa01ef01c6010b01ba01e701ec01f201b201c7014f01ff011d01a60132011e01e60104010008e0ffffffffffffff",
+      "wire_id": "iroha.musubi.v1.provider_bundle_attestation.register"
+    },
+    {
+      "bare_payload_hex": "2120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c32120c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1212042424242424242424242424242424242424242424242424242424242424242422120ee426749a13f15bb92f820c620241a6bcdf38fd3be355cc1d195b2fce6c2dcdf08e80300000000000008d00700000000000008e0ffffffffffffff",
+      "concrete_frame_hex": "4e52543000004d5c93ca3f66fea7869fe5f49c47407400c5000000000000009e8faea12ce6e77d022120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c32120c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1212042424242424242424242424242424242424242424242424242424242424242422120ee426749a13f15bb92f820c620241a6bcdf38fd3be355cc1d195b2fce6c2dcdf08e80300000000000008d00700000000000008e0ffffffffffffff",
+      "concrete_schema_hash": "4d5c93ca3f66fea7869fe5f49c474074",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::AddMusubiArchiveLocationV1",
+      "header_flags": 2,
+      "id": "add-location-three-signed-providers",
+      "instruction_box_pair_hex": "252469726f68612e6d75737562692e76312e617263686976655f6c6f636174696f6e2e616464f501ed000000000000004e52543000004d5c93ca3f66fea7869fe5f49c47407400c5000000000000009e8faea12ce6e77d022120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c32120c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1212042424242424242424242424242424242424242424242424242424242424242422120ee426749a13f15bb92f820c620241a6bcdf38fd3be355cc1d195b2fce6c2dcdf08e80300000000000008d00700000000000008e0ffffffffffffff",
+      "semantic": {
+        "archive_id": [
+          [
+            161,
+            219,
+            103,
+            17,
+            211,
+            196,
+            55,
+            73,
+            144,
+            201,
+            99,
+            47,
+            163,
+            182,
+            47,
+            187,
+            55,
+            61,
+            7,
+            12,
+            102,
+            164,
+            130,
+            113,
+            123,
+            29,
+            235,
+            149,
+            219,
+            192,
+            187,
+            216
+          ]
+        ],
+        "expected_location_revision": 18446744073709551584,
+        "expires_at_epoch": 2000,
+        "location_id": [
+          [
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195,
+            195
+          ]
+        ],
+        "pin_manifest": [
+          [
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193,
+            193
+          ]
+        ],
+        "provider_attestation_set_digest": [
+          [
+            238,
+            66,
+            103,
+            73,
+            161,
+            63,
+            21,
+            187,
+            146,
+            248,
+            32,
+            198,
+            32,
+            36,
+            26,
+            107,
+            205,
+            243,
+            143,
+            211,
+            190,
+            53,
+            92,
+            193,
+            209,
+            149,
+            178,
+            252,
+            230,
+            194,
+            220,
+            223
+          ]
+        ],
+        "renew_after_epoch": 1000,
+        "replication_order": [
+          [
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66,
+            66
+          ]
+        ]
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db027811001d01000000000000cb09f95092797b6202252469726f68612e6d75737562692e76312e617263686976655f6c6f636174696f6e2e616464f501ed000000000000004e52543000004d5c93ca3f66fea7869fe5f49c47407400c5000000000000009e8faea12ce6e77d022120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c32120c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1212042424242424242424242424242424242424242424242424242424242424242422120ee426749a13f15bb92f820c620241a6bcdf38fd3be355cc1d195b2fce6c2dcdf08e80300000000000008d00700000000000008e0ffffffffffffff",
+      "wire_id": "iroha.musubi.v1.archive_location.add"
+    },
+    {
+      "bare_payload_hex": "131211666978747572652e756e6976657273616cae0a830571320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c69736865723d0802000000000000000805000000000000000808000000000000002102000000000000000a010000000504626574610d00000000080d0000000000000004000000002402010020a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a192010100000000000000880105046d6174681d0908110000000000000004000000000d0c0b766563746f722d6d61746863060000005e02000000000000002a0401000000240801000000000000000802000000000000000800000000000000000800000000000000002a0402000000240802000000000000000800000000000000000800000000000000000800000000000000001902000000000000000807636f6d70696c6507067665726966792120a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2d101490147464544657465726d696e6973746963207075626c69636174696f6e206669787475726520776974682061207369676e6564206e616d6573706163652064656c65676174696f6e2e0d010b0a09524541444d452e6d640e010c0b0a4170616368652d322e303a0138373668747470733a2f2f6578616d706c652e696e76616c69642f6d75737562692f64657465726d696e69737469632d7075626c69736865722e03000000000000000f0e0d64657465726d696e69737469630a09086b6f746f64616d610a090872656769737472792120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120f8b83d18afb0e7ff5b6255c4b5c5dbf1f9efde3698ed2ebe7a61551a44f393d5a7053308ebffffffffffffff20a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a308eafffffffffffffff10419186d75737562692d766572696669636174696f6e2d6c6f636b010171320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c69736865723d0802000000000000000805000000000000000808000000000000002102000000000000000a010000000504626574610d00000000080d00000000000000db010100000000000000d10105046d61746804000000001d0908110000000000000004000000000d0c0b766563746f722d6d61746863060000005e02000000000000002a0401000000240801000000000000000802000000000000000800000000000000000800000000000000002a040200000024080200000000000000080000000000000000080000000000000000080000000000000000431d0908110000000000000004000000000d0c0b766563746f722d6d6174682408010000000000000008040000000000000008020000000000000008000000000000000084020100000000000000fa01431d0908110000000000000004000000000d0c0b766563746f722d6d6174682408010000000000000008040000000000000008020000000000000008000000000000000021209191919191919191919191919191919191919191919191919191919191919191212092929292929292929292929292929292929292929292929292929292929292922120939393939393939393939393939393939393939393939393939393939393939321209494949494949494949494949494949494949494949494949494949494949494240201002095959595959595959595959595959595959595959595959595959595959595950800000000000000009403019103ac0101012120c47e8bacd84e0a584c15ecb2d63291337393e71181081a50b90d52380f1d429e08cdffffffffffffff3a3200000000000000040151538f9d1fe45149ff4175114a0218644ad0cc1c711f6727c5e5f61297cf0533fddc3435e01953123a03c65b610418dd3a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365808feffffffffffffffdf010100000000000000d5014a2100000000000000010001e50168017b016d011101cc01fb0163012a01bb01af01e8014401f801f10169013d0116010a01a501820115016e01d6016e01ea013801ab015e017d011e0112880140000000000000000106012301ec01df01af01b3014801140134018a015601d701820137016b01fb01f0015b01f801710136010001020162010d0133018c0175012b01dd01da014c018001d501580146013c015701fa01500152010601a1015901c7019b017b016f01170114011d012b01aa01d301c9014801c601f1015b014c0153016e01370101010008e2ffffffffffffff0100",
+      "concrete_frame_hex": "4e5254300000e39137afa1a7f1be934fef26c7e4173000e5060000000000001ba8147abcd74cc902131211666978747572652e756e6976657273616cae0a830571320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c69736865723d0802000000000000000805000000000000000808000000000000002102000000000000000a010000000504626574610d00000000080d0000000000000004000000002402010020a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a192010100000000000000880105046d6174681d0908110000000000000004000000000d0c0b766563746f722d6d61746863060000005e02000000000000002a0401000000240801000000000000000802000000000000000800000000000000000800000000000000002a0402000000240802000000000000000800000000000000000800000000000000000800000000000000001902000000000000000807636f6d70696c6507067665726966792120a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2d101490147464544657465726d696e6973746963207075626c69636174696f6e206669787475726520776974682061207369676e6564206e616d6573706163652064656c65676174696f6e2e0d010b0a09524541444d452e6d640e010c0b0a4170616368652d322e303a0138373668747470733a2f2f6578616d706c652e696e76616c69642f6d75737562692f64657465726d696e69737469632d7075626c69736865722e03000000000000000f0e0d64657465726d696e69737469630a09086b6f746f64616d610a090872656769737472792120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120f8b83d18afb0e7ff5b6255c4b5c5dbf1f9efde3698ed2ebe7a61551a44f393d5a7053308ebffffffffffffff20a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a308eafffffffffffffff10419186d75737562692d766572696669636174696f6e2d6c6f636b010171320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c69736865723d0802000000000000000805000000000000000808000000000000002102000000000000000a010000000504626574610d00000000080d00000000000000db010100000000000000d10105046d61746804000000001d0908110000000000000004000000000d0c0b766563746f722d6d61746863060000005e02000000000000002a0401000000240801000000000000000802000000000000000800000000000000000800000000000000002a040200000024080200000000000000080000000000000000080000000000000000080000000000000000431d0908110000000000000004000000000d0c0b766563746f722d6d6174682408010000000000000008040000000000000008020000000000000008000000000000000084020100000000000000fa01431d0908110000000000000004000000000d0c0b766563746f722d6d6174682408010000000000000008040000000000000008020000000000000008000000000000000021209191919191919191919191919191919191919191919191919191919191919191212092929292929292929292929292929292929292929292929292929292929292922120939393939393939393939393939393939393939393939393939393939393939321209494949494949494949494949494949494949494949494949494949494949494240201002095959595959595959595959595959595959595959595959595959595959595950800000000000000009403019103ac0101012120c47e8bacd84e0a584c15ecb2d63291337393e71181081a50b90d52380f1d429e08cdffffffffffffff3a3200000000000000040151538f9d1fe45149ff4175114a0218644ad0cc1c711f6727c5e5f61297cf0533fddc3435e01953123a03c65b610418dd3a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365808feffffffffffffffdf010100000000000000d5014a2100000000000000010001e50168017b016d011101cc01fb0163012a01bb01af01e8014401f801f10169013d0116010a01a501820115016e01d6016e01ea013801ab015e017d011e0112880140000000000000000106012301ec01df01af01b3014801140134018a015601d701820137016b01fb01f0015b01f801710136010001020162010d0133018c0175012b01dd01da014c018001d501580146013c015701fa01500152010601a1015901c7019b017b016f01170114011d012b01aa01d301c9014801c601f1015b014c0153016e01370101010008e2ffffffffffffff0100",
+      "concrete_schema_hash": "e39137afa1a7f1be934fef26c7e41730",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::PublishMusubiReleaseV1",
+      "header_flags": 2,
+      "id": "publish-delegated-domain-release",
+      "instruction_box_pair_hex": "201f69726f68612e6d75737562692e76312e72656c656173652e7075626c697368950e0d070000000000004e5254300000e39137afa1a7f1be934fef26c7e4173000e5060000000000001ba8147abcd74cc902131211666978747572652e756e6976657273616cae0a830571320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c69736865723d0802000000000000000805000000000000000808000000000000002102000000000000000a010000000504626574610d00000000080d0000000000000004000000002402010020a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a192010100000000000000880105046d6174681d0908110000000000000004000000000d0c0b766563746f722d6d61746863060000005e02000000000000002a0401000000240801000000000000000802000000000000000800000000000000000800000000000000002a0402000000240802000000000000000800000000000000000800000000000000000800000000000000001902000000000000000807636f6d70696c6507067665726966792120a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2d101490147464544657465726d696e6973746963207075626c69636174696f6e206669787475726520776974682061207369676e6564206e616d6573706163652064656c65676174696f6e2e0d010b0a09524541444d452e6d640e010c0b0a4170616368652d322e303a0138373668747470733a2f2f6578616d706c652e696e76616c69642f6d75737562692f64657465726d696e69737469632d7075626c69736865722e03000000000000000f0e0d64657465726d696e69737469630a09086b6f746f64616d610a090872656769737472792120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120f8b83d18afb0e7ff5b6255c4b5c5dbf1f9efde3698ed2ebe7a61551a44f393d5a7053308ebffffffffffffff20a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a308eafffffffffffffff10419186d75737562692d766572696669636174696f6e2d6c6f636b010171320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c69736865723d0802000000000000000805000000000000000808000000000000002102000000000000000a010000000504626574610d00000000080d00000000000000db010100000000000000d10105046d61746804000000001d0908110000000000000004000000000d0c0b766563746f722d6d61746863060000005e02000000000000002a0401000000240801000000000000000802000000000000000800000000000000000800000000000000002a040200000024080200000000000000080000000000000000080000000000000000080000000000000000431d0908110000000000000004000000000d0c0b766563746f722d6d6174682408010000000000000008040000000000000008020000000000000008000000000000000084020100000000000000fa01431d0908110000000000000004000000000d0c0b766563746f722d6d6174682408010000000000000008040000000000000008020000000000000008000000000000000021209191919191919191919191919191919191919191919191919191919191919191212092929292929292929292929292929292929292929292929292929292929292922120939393939393939393939393939393939393939393939393939393939393939321209494949494949494949494949494949494949494949494949494949494949494240201002095959595959595959595959595959595959595959595959595959595959595950800000000000000009403019103ac0101012120c47e8bacd84e0a584c15ecb2d63291337393e71181081a50b90d52380f1d429e08cdffffffffffffff3a3200000000000000040151538f9d1fe45149ff4175114a0218644ad0cc1c711f6727c5e5f61297cf0533fddc3435e01953123a03c65b610418dd3a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365808feffffffffffffffdf010100000000000000d5014a2100000000000000010001e50168017b016d011101cc01fb0163012a01bb01af01e8014401f801f10169013d0116010a01a501820115016e01d6016e01ea013801ab015e017d011e0112880140000000000000000106012301ec01df01af01b3014801140134018a015601d701820137016b01fb01f0015b01f801710136010001020162010d0133018c0175012b01dd01da014c018001d501580146013c015701fa01500152010601a1015901c7019b017b016f01170114011d012b01aa01d301c9014801c601f1015b014c0153016e01370101010008e2ffffffffffffff0100",
+      "semantic": {
+        "expected_governance_revision": null,
+        "expected_policy_revision": 18446744073709551586,
+        "namespace": [
+          "fixture.universal"
+        ],
+        "namespace_delegation": {
+          "approvals": [
+            {
+              "public_key": "ed0120E5687B6D11CCFB632ABBAFE844F8F1693D160AA582156ED66EEA38AB5E7D1E12",
+              "signature": "0623ECDFAFB34814348A56D782376BFBF05BF871360002620D338C752BDDDA4C80D558463C57FA505206A159C79B7B6F17141D2BAAD3C948C6F15B4C536E3701"
+            }
+          ],
+          "payload": {
+            "delegate": "soraQｹLirBﾜyｲDmｿ2ｴoT4WﾌﾉｦyVｵﾘﾂoﾓﾃﾏELｹｺcBﾛﾚiﾅczﾂymhSVHﾓﾈﾌﾖNﾁfAｶﾌ4XQDSA",
+            "expires_at_height": 18446744073709551614,
+            "namespace_binding": [
+              [
+                196,
+                126,
+                139,
+                172,
+                216,
+                78,
+                10,
+                88,
+                76,
+                21,
+                236,
+                178,
+                214,
+                50,
+                145,
+                51,
+                115,
+                147,
+                231,
+                17,
+                129,
+                8,
+                26,
+                80,
+                185,
+                13,
+                82,
+                56,
+                15,
+                29,
+                66,
+                158
+              ]
+            ],
+            "owner": "soraQｹﾂM5ﾍﾍｻﾄ6ﾓGynﾉ42ｼvﾒSﾆMﾐMﾜｷCqｽYｷDjｿｱヰs8WedﾚvﾜMfVﾃseｼｿヱﾇﾓUggUGCUAG",
+            "owner_generation": 18446744073709551565,
+            "version": 1
+          },
+          "signer_policy": null
+        },
+        "publication": {
+          "manifest": {
+            "abi": {
+              "abi_hash": [
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161,
+                161
+              ],
+              "abi_version": 1
+            },
+            "archive_id": [
+              [
+                161,
+                219,
+                103,
+                17,
+                211,
+                196,
+                55,
+                73,
+                144,
+                201,
+                99,
+                47,
+                163,
+                182,
+                47,
+                187,
+                55,
+                61,
+                7,
+                12,
+                102,
+                164,
+                130,
+                113,
+                123,
+                29,
+                235,
+                149,
+                219,
+                192,
+                187,
+                216
+              ]
+            ],
+            "dependencies": [
+              {
+                "alias": "math",
+                "package": {
+                  "home_dataspace": 17,
+                  "name": [
+                    "vector-math"
+                  ],
+                  "scope": {
+                    "kind": "DataspaceRoot",
+                    "value": null
+                  }
+                },
+                "requirement": {
+                  "kind": "Comparators",
+                  "value": [
+                    {
+                      "op": {
+                        "kind": "GreaterOrEqual",
+                        "value": null
+                      },
+                      "version": {
+                        "major": 1,
+                        "minor": 2,
+                        "patch": 0,
+                        "prerelease": []
+                      }
+                    },
+                    {
+                      "op": {
+                        "kind": "Less",
+                        "value": null
+                      },
+                      "version": {
+                        "major": 2,
+                        "minor": 0,
+                        "patch": 0,
+                        "prerelease": []
+                      }
+                    }
+                  ]
+                }
+              }
+            ],
+            "edition": {
+              "kind": "V1",
+              "value": null
+            },
+            "exports": [
+              "compile",
+              "verify"
+            ],
+            "interface_digest": [
+              [
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162,
+                162
+              ]
+            ],
+            "metadata": {
+              "description": [
+                "Deterministic publication fixture with a signed namespace delegation."
+              ],
+              "keywords": [
+                [
+                  "deterministic"
+                ],
+                [
+                  "kotodama"
+                ],
+                [
+                  "registry"
+                ]
+              ],
+              "license": [
+                "Apache-2.0"
+              ],
+              "readme": [
+                "README.md"
+              ],
+              "repository": [
+                "https://example.invalid/musubi/deterministic-publisher"
+              ]
+            },
+            "release": {
+              "package": {
+                "home_dataspace": 81985529216486895,
+                "name": [
+                  "deterministic-publisher"
+                ],
+                "scope": {
+                  "kind": "Domain",
+                  "value": "fixture"
+                }
+              },
+              "version": {
+                "major": 2,
+                "minor": 5,
+                "patch": 8,
+                "prerelease": [
+                  {
+                    "kind": "AlphaNumeric",
+                    "value": "beta"
+                  },
+                  {
+                    "kind": "Numeric",
+                    "value": 13
+                  }
+                ]
+              }
+            },
+            "verification_lock_digest": [
+              [
+                248,
+                184,
+                61,
+                24,
+                175,
+                176,
+                231,
+                255,
+                91,
+                98,
+                85,
+                196,
+                181,
+                197,
+                219,
+                241,
+                249,
+                239,
+                222,
+                54,
+                152,
+                237,
+                46,
+                190,
+                122,
+                97,
+                85,
+                26,
+                68,
+                243,
+                147,
+                213
+              ]
+            ]
+          },
+          "resolution": {
+            "lock": {
+              "nodes": [
+                {
+                  "abi": {
+                    "abi_hash": [
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149,
+                      149
+                    ],
+                    "abi_version": 1
+                  },
+                  "archive_id": [
+                    [
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146,
+                      146
+                    ]
+                  ],
+                  "dependencies": [],
+                  "interface_digest": [
+                    [
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148,
+                      148
+                    ]
+                  ],
+                  "release": {
+                    "package": {
+                      "home_dataspace": 17,
+                      "name": [
+                        "vector-math"
+                      ],
+                      "scope": {
+                        "kind": "DataspaceRoot",
+                        "value": null
+                      }
+                    },
+                    "version": {
+                      "major": 1,
+                      "minor": 4,
+                      "patch": 2,
+                      "prerelease": []
+                    }
+                  },
+                  "release_digest": [
+                    [
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145,
+                      145
+                    ]
+                  ],
+                  "source_digest": [
+                    [
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147,
+                      147
+                    ]
+                  ]
+                }
+              ],
+              "root": {
+                "package": {
+                  "home_dataspace": 81985529216486895,
+                  "name": [
+                    "deterministic-publisher"
+                  ],
+                  "scope": {
+                    "kind": "Domain",
+                    "value": "fixture"
+                  }
+                },
+                "version": {
+                  "major": 2,
+                  "minor": 5,
+                  "patch": 8,
+                  "prerelease": [
+                    {
+                      "kind": "AlphaNumeric",
+                      "value": "beta"
+                    },
+                    {
+                      "kind": "Numeric",
+                      "value": 13
+                    }
+                  ]
+                }
+              },
+              "root_dependencies": [
+                {
+                  "alias": "math",
+                  "kind": {
+                    "kind": "Normal",
+                    "value": null
+                  },
+                  "package": {
+                    "home_dataspace": 17,
+                    "name": [
+                      "vector-math"
+                    ],
+                    "scope": {
+                      "kind": "DataspaceRoot",
+                      "value": null
+                    }
+                  },
+                  "requirement": {
+                    "kind": "Comparators",
+                    "value": [
+                      {
+                        "op": {
+                          "kind": "GreaterOrEqual",
+                          "value": null
+                        },
+                        "version": {
+                          "major": 1,
+                          "minor": 2,
+                          "patch": 0,
+                          "prerelease": []
+                        }
+                      },
+                      {
+                        "op": {
+                          "kind": "Less",
+                          "value": null
+                        },
+                        "version": {
+                          "major": 2,
+                          "minor": 0,
+                          "patch": 0,
+                          "prerelease": []
+                        }
+                      }
+                    ]
+                  },
+                  "selected": {
+                    "package": {
+                      "home_dataspace": 17,
+                      "name": [
+                        "vector-math"
+                      ],
+                      "scope": {
+                        "kind": "DataspaceRoot",
+                        "value": null
+                      }
+                    },
+                    "version": {
+                      "major": 1,
+                      "minor": 4,
+                      "patch": 2,
+                      "prerelease": []
+                    }
+                  }
+                }
+              ],
+              "schema": "musubi-verification-lock",
+              "version": 1
+            },
+            "snapshot": {
+              "finalized_block_hash": [
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163,
+                163
+              ],
+              "finalized_height": 18446744073709551595,
+              "index_revision": 18446744073709551594
+            }
+          }
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db027811003807000000000000c74b21a77574e54a02201f69726f68612e6d75737562692e76312e72656c656173652e7075626c697368950e0d070000000000004e5254300000e39137afa1a7f1be934fef26c7e4173000e5060000000000001ba8147abcd74cc902131211666978747572652e756e6976657273616cae0a830571320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c69736865723d0802000000000000000805000000000000000808000000000000002102000000000000000a010000000504626574610d00000000080d0000000000000004000000002402010020a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a192010100000000000000880105046d6174681d0908110000000000000004000000000d0c0b766563746f722d6d61746863060000005e02000000000000002a0401000000240801000000000000000802000000000000000800000000000000000800000000000000002a0402000000240802000000000000000800000000000000000800000000000000000800000000000000001902000000000000000807636f6d70696c6507067665726966792120a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2d101490147464544657465726d696e6973746963207075626c69636174696f6e206669787475726520776974682061207369676e6564206e616d6573706163652064656c65676174696f6e2e0d010b0a09524541444d452e6d640e010c0b0a4170616368652d322e303a0138373668747470733a2f2f6578616d706c652e696e76616c69642f6d75737562692f64657465726d696e69737469632d7075626c69736865722e03000000000000000f0e0d64657465726d696e69737469630a09086b6f746f64616d610a090872656769737472792120a1db6711d3c4374990c9632fa3b62fbb373d070c66a482717b1deb95dbc0bbd82120f8b83d18afb0e7ff5b6255c4b5c5dbf1f9efde3698ed2ebe7a61551a44f393d5a7053308ebffffffffffffff20a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a308eafffffffffffffff10419186d75737562692d766572696669636174696f6e2d6c6f636b010171320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c69736865723d0802000000000000000805000000000000000808000000000000002102000000000000000a010000000504626574610d00000000080d00000000000000db010100000000000000d10105046d61746804000000001d0908110000000000000004000000000d0c0b766563746f722d6d61746863060000005e02000000000000002a0401000000240801000000000000000802000000000000000800000000000000000800000000000000002a040200000024080200000000000000080000000000000000080000000000000000080000000000000000431d0908110000000000000004000000000d0c0b766563746f722d6d6174682408010000000000000008040000000000000008020000000000000008000000000000000084020100000000000000fa01431d0908110000000000000004000000000d0c0b766563746f722d6d6174682408010000000000000008040000000000000008020000000000000008000000000000000021209191919191919191919191919191919191919191919191919191919191919191212092929292929292929292929292929292929292929292929292929292929292922120939393939393939393939393939393939393939393939393939393939393939321209494949494949494949494949494949494949494949494949494949494949494240201002095959595959595959595959595959595959595959595959595959595959595950800000000000000009403019103ac0101012120c47e8bacd84e0a584c15ecb2d63291337393e71181081a50b90d52380f1d429e08cdffffffffffffff3a3200000000000000040151538f9d1fe45149ff4175114a0218644ad0cc1c711f6727c5e5f61297cf0533fddc3435e01953123a03c65b610418dd3a32000000000000000401189e766ea57d120c9d075b29dd2f04f3bd3f24b754fbd598846e464284ce78db5baab938f8e926cf8576069afbd2365808feffffffffffffffdf010100000000000000d5014a2100000000000000010001e50168017b016d011101cc01fb0163012a01bb01af01e8014401f801f10169013d0116010a01a501820115016e01d6016e01ea013801ab015e017d011e0112880140000000000000000106012301ec01df01af01b3014801140134018a015601d701820137016b01fb01f0015b01f801710136010001020162010d0133018c0175012b01dd01da014c018001d501580146013c015701fa01500152010601a1015901c7019b017b016f01170114011d012b01aa01d301c9014801c601f1015b014c0153016e01370101010008e2ffffffffffffff0100",
+      "wire_id": "iroha.musubi.v1.release.publish"
+    },
+    {
+      "bare_payload_hex": "320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c6973686572e1014c014a49485061636b616765206d65746164617461207265706c6163656420616674657220696e646570656e64656e7420736f7572636520616e6420696e74657266616365207265766965772e1401121110646f63732f6f766572766965772e6d641b011918174c4943454e5345532f4170616368652d322e302e747874330131302f68747470733a2f2f6578616d706c652e696e76616c69642f6d75737562692f72657669657765642d7061636b6167652e03000000000000000d0c0b61756469742d7265616479080706736f726166730e0d0c737570706c792d636861696e08e3ffffffffffffff",
+      "concrete_frame_hex": "4e5254300000d80072f4cee7de79252edc64c1b999d6001f01000000000000c196c5838106f56502320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c6973686572e1014c014a49485061636b616765206d65746164617461207265706c6163656420616674657220696e646570656e64656e7420736f7572636520616e6420696e74657266616365207265766965772e1401121110646f63732f6f766572766965772e6d641b011918174c4943454e5345532f4170616368652d322e302e747874330131302f68747470733a2f2f6578616d706c652e696e76616c69642f6d75737562692f72657669657765642d7061636b6167652e03000000000000000d0c0b61756469742d7265616479080706736f726166730e0d0c737570706c792d636861696e08e3ffffffffffffff",
+      "concrete_schema_hash": "d80072f4cee7de79252edc64c1b999d6",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::SetMusubiPackageMetadataV1",
+      "header_flags": 2,
+      "id": "replace-domain-metadata-high-revision",
+      "instruction_box_pair_hex": "252469726f68612e6d75737562692e76312e7061636b6167655f6d657461646174612e736574cf0247010000000000004e5254300000d80072f4cee7de79252edc64c1b999d6001f01000000000000c196c5838106f56502320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c6973686572e1014c014a49485061636b616765206d65746164617461207265706c6163656420616674657220696e646570656e64656e7420736f7572636520616e6420696e74657266616365207265766965772e1401121110646f63732f6f766572766965772e6d641b011918174c4943454e5345532f4170616368652d322e302e747874330131302f68747470733a2f2f6578616d706c652e696e76616c69642f6d75737562692f72657669657765642d7061636b6167652e03000000000000000d0c0b61756469742d7265616479080706736f726166730e0d0c737570706c792d636861696e08e3ffffffffffffff",
+      "semantic": {
+        "expected_metadata_revision": 18446744073709551587,
+        "metadata": {
+          "description": [
+            "Package metadata replaced after independent source and interface review."
+          ],
+          "keywords": [
+            [
+              "audit-ready"
+            ],
+            [
+              "sorafs"
+            ],
+            [
+              "supply-chain"
+            ]
+          ],
+          "license": [
+            "LICENSES/Apache-2.0.txt"
+          ],
+          "readme": [
+            "docs/overview.md"
+          ],
+          "repository": [
+            "https://example.invalid/musubi/reviewed-package"
+          ]
+        },
+        "package": {
+          "home_dataspace": 81985529216486895,
+          "name": [
+            "deterministic-publisher"
+          ],
+          "scope": {
+            "kind": "Domain",
+            "value": "fixture"
+          }
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db027811007701000000000000dc076253de1437fe02252469726f68612e6d75737562692e76312e7061636b6167655f6d657461646174612e736574cf0247010000000000004e5254300000d80072f4cee7de79252edc64c1b999d6001f01000000000000c196c5838106f56502320908efcdab89674523010d0100000008076669787475726519181764657465726d696e69737469632d7075626c6973686572e1014c014a49485061636b616765206d65746164617461207265706c6163656420616674657220696e646570656e64656e7420736f7572636520616e6420696e74657266616365207265766965772e1401121110646f63732f6f766572766965772e6d641b011918174c4943454e5345532f4170616368652d322e302e747874330131302f68747470733a2f2f6578616d706c652e696e76616c69642f6d75737562692f72657669657765642d7061636b6167652e03000000000000000d0c0b61756469742d7265616479080706736f726166730e0d0c737570706c792d636861696e08e3ffffffffffffff",
+      "wire_id": "iroha.musubi.v1.package_metadata.set"
+    },
+    {
+      "bare_payload_hex": "5520f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f721201c4a3b552d8ce571d6c49f8f211c6173494d48440b78d5a648e78af5f5edda8108feffffffffffffff08ffffffffffffffff6e01010802000000000000000401000000260300000000000000090800000000000000000908efcdab89674523010908ffffffffffffffff3608020000000000000008d007000000000000089001000000000000085000000000000000081000000000000000080200000000000000080100000000000000",
+      "concrete_frame_hex": "4e5254300000fc4290eeadad885fc4f1d8aa8a0cdc3300ce000000000000006b27c1a2dcf6b9ef025520f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f721201c4a3b552d8ce571d6c49f8f211c6173494d48440b78d5a648e78af5f5edda8108feffffffffffffff08ffffffffffffffff6e01010802000000000000000401000000260300000000000000090800000000000000000908efcdab89674523010908ffffffffffffffff3608020000000000000008d007000000000000089001000000000000085000000000000000081000000000000000080200000000000000080100000000000000",
+      "concrete_schema_hash": "fc4290eeadad885fc4f1d8aa8a0cdc33",
+      "concrete_schema_name": "iroha_data_model::isi::musubi::SetMusubiRegistryPolicyV1",
+      "header_flags": 2,
+      "id": "set-allowlisted-policy-repriced-aliases",
+      "instruction_box_pair_hex": "2f2e69726f68612e6d75737562692e76312e7061726c69616d656e742e72656769737472795f706f6c6963792e736574fe01f6000000000000004e5254300000fc4290eeadad885fc4f1d8aa8a0cdc3300ce000000000000006b27c1a2dcf6b9ef025520f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f721201c4a3b552d8ce571d6c49f8f211c6173494d48440b78d5a648e78af5f5edda8108feffffffffffffff08ffffffffffffffff6e01010802000000000000000401000000260300000000000000090800000000000000000908efcdab89674523010908ffffffffffffffff3608020000000000000008d007000000000000089001000000000000085000000000000000081000000000000000080200000000000000080100000000000000",
+      "semantic": {
+        "decision": {
+          "action_digest": [
+            [
+              28,
+              74,
+              59,
+              85,
+              45,
+              140,
+              229,
+              113,
+              214,
+              196,
+              159,
+              143,
+              33,
+              28,
+              97,
+              115,
+              73,
+              77,
+              72,
+              68,
+              11,
+              120,
+              213,
+              166,
+              72,
+              231,
+              138,
+              245,
+              245,
+              237,
+              218,
+              129
+            ]
+          ],
+          "decision_id": [
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247,
+            247
+          ],
+          "enacted_at_height": 18446744073709551614,
+          "execute_after_height": 18446744073709551615
+        },
+        "expected_policy_revision": 1,
+        "policy": {
+          "alias_pricing": {
+            "length_1_xor": 2000,
+            "length_2_xor": 400,
+            "length_3_xor": 80,
+            "length_4_xor": 16,
+            "length_5_to_32_xor": 2,
+            "revision": 2
+          },
+          "allowlisted_dataspaces": [
+            0,
+            81985529216486895,
+            18446744073709551615
+          ],
+          "mode": {
+            "kind": "Allowlisted",
+            "value": null
+          },
+          "revision": 2,
+          "version": 1
+        }
+      },
+      "standalone_instruction_box_frame_hex": "4e5254300000862a7d77075d4d23ff6c1261db0278110030010000000000009328e808719548f5022f2e69726f68612e6d75737562692e76312e7061726c69616d656e742e72656769737472795f706f6c6963792e736574fe01f6000000000000004e5254300000fc4290eeadad885fc4f1d8aa8a0cdc3300ce000000000000006b27c1a2dcf6b9ef025520f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f721201c4a3b552d8ce571d6c49f8f211c6173494d48440b78d5a648e78af5f5edda8108feffffffffffffff08ffffffffffffffff6e01010802000000000000000401000000260300000000000000090800000000000000000908efcdab89674523010908ffffffffffffffff3608020000000000000008d007000000000000089001000000000000085000000000000000081000000000000000080200000000000000080100000000000000",
+      "wire_id": "iroha.musubi.v1.parliament.registry_policy.set"
+    }
+  ],
+  "fixture_version": 1,
+  "format": "iroha-musubi-instructions-v1",
+  "instruction_box_schema_hash": "862a7d77075d4d23ff6c1261db027811",
+  "instruction_box_schema_name": "(alloc::string::String, alloc::vec::Vec<u8>)",
+  "rust_owner": "iroha_data_model::isi::musubi"
+}

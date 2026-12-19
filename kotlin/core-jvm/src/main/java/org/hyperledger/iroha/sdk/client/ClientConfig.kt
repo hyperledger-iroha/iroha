@@ -10,19 +10,19 @@ import java.util.Optional
 import org.hyperledger.iroha.sdk.crypto.KeyProvider
 import org.hyperledger.iroha.sdk.client.queue.DirectoryPendingTransactionQueue
 import org.hyperledger.iroha.sdk.client.queue.FilePendingTransactionQueue
-import org.hyperledger.iroha.sdk.client.queue.OfflineJournalPendingTransactionQueue
 import org.hyperledger.iroha.sdk.client.queue.PendingTransactionQueue
-import org.hyperledger.iroha.sdk.offline.OfflineJournal
-import org.hyperledger.iroha.sdk.offline.OfflineJournalException
-import org.hyperledger.iroha.sdk.offline.OfflineJournalKey
 import org.hyperledger.iroha.sdk.telemetry.*
 
 /** Configuration options for [IrohaClient] implementations. */
 class ClientConfig private constructor(builder: Builder) {
+    private val localSigningContext: LocalSigningContext? = builder.localSigningContext
+    private val operatorSigningContext: OperatorSigningContext? = builder.operatorSigningContext
+    private val canonicalAuth: ToriiCanonicalRequestAuth? = builder.canonicalAuth
     private val baseUri: URI = builder.baseUri
     private val sorafsGatewayUri: URI = builder.sorafsGatewayUri ?: builder.baseUri
     private val requestTimeout: Duration = builder.requestTimeout
     private val defaultHeaders: Map<String, String> = Collections.unmodifiableMap(LinkedHashMap(builder.defaultHeaders))
+    private val wireFormatPreference: WireFormatPreference = builder.wireFormatPreference
     private val observers: List<ClientObserver>
     private val retryPolicy: RetryPolicy = builder.retryPolicy
     private val pendingQueue: PendingTransactionQueue? = builder.pendingQueue
@@ -36,8 +36,14 @@ class ClientConfig private constructor(builder: Builder) {
     private val crashTelemetryEnabled: Boolean = builder.crashTelemetryEnabled
     private val crashMetadataProvider: MetadataProvider = builder.crashMetadataProvider
     private val crashTelemetryHandler: CrashTelemetryHandler?
+    private val allowLocalDevelopmentHttp: Boolean = builder.allowLocalDevelopmentHttp
 
     init {
+        if (canonicalAuth != null) {
+            checkNotNull(localSigningContext) {
+                "canonicalAuth requires a localSigningContext carrying the exact NetworkId"
+            }
+        }
         val resolvedExporterName = builder.resolveTelemetryExporterName()
         val instrumentedSink = if (builder.telemetrySink == null) null else TelemetryExportStatusSink.wrap(builder.telemetrySink, resolvedExporterName)
         val observerList = ArrayList(builder.observers)
@@ -50,15 +56,46 @@ class ClientConfig private constructor(builder: Builder) {
         crashTelemetryHandler = maybeInstallCrashTelemetryHandler(builder, instrumentedSink)
     }
 
+    /** Local context used to validate server-prepared drafts before signing, when configured. */
+    fun localSigningContext(): Optional<LocalSigningContext> =
+        Optional.ofNullable(localSigningContext)
+
+    internal fun requireLocalSigningContext(): LocalSigningContext =
+        checkNotNull(localSigningContext) {
+            "localSigningContext must be configured before signing a request or requesting a signing draft"
+        }
+
+    /** Immutable exact-network signer used only by operator-only Torii APIs. */
+    fun operatorSigningContext(): Optional<OperatorSigningContext> =
+        Optional.ofNullable(operatorSigningContext)
+
+    internal fun requireOperatorSigningContext(): OperatorSigningContext =
+        checkNotNull(operatorSigningContext) {
+            "operatorSigningContext must be configured before an operator request"
+        }
+
+    /**
+     * Default account identity for requests where a signature is optional, such as collection
+     * queries (a signature only widens visibility into restricted dataspaces). `null` sends them
+     * anonymously.
+     */
+    fun canonicalAuth(): ToriiCanonicalRequestAuth? = canonicalAuth
+
     fun baseUri(): URI = baseUri
     /** Base URI used for SoraFS gateway requests. Defaults to [baseUri] when unset. */
     fun sorafsGatewayUri(): URI = sorafsGatewayUri
     fun requestTimeout(): Duration = requestTimeout
     /** Headers that will be applied to every Torii request. */
     fun defaultHeaders(): Map<String, String> = defaultHeaders
+    /** Wire-format preference used for dual-format Torii routes. */
+    fun wireFormatPreference(): WireFormatPreference = wireFormatPreference
+    /** Whether Torii HTTP requests may use the local transport exception described by [Builder.setAllowLocalDevelopmentHttp]. */
+    fun allowLocalDevelopmentHttp(): Boolean = allowLocalDevelopmentHttp
     /** Registered observers that receive request lifecycle callbacks. */
     fun observers(): List<ClientObserver> = observers
+    /** Policy available to caller-managed replay-safe reads; signed submissions ignore it. */
     fun retryPolicy(): RetryPolicy = retryPolicy
+    /** Explicit local staging queue; [HttpClientTransport] never drains or fills it automatically. */
     fun pendingQueue(): PendingTransactionQueue? = pendingQueue
     fun exportOptions(): ExportOptions? = exportOptions
     fun noritoRpcFlowController(): NoritoRpcFlowController = noritoRpcFlowController
@@ -76,14 +113,20 @@ class ClientConfig private constructor(builder: Builder) {
 
     fun toBuilder(): Builder {
         val nonTelemetryObservers = observers.filter { it !is TelemetryObserver }
-        return Builder()
+        val builder = Builder()
             .setBaseUri(baseUri).setSorafsGatewayUri(sorafsGatewayUri).setRequestTimeout(requestTimeout)
-            .setDefaultHeaders(defaultHeaders).setObservers(nonTelemetryObservers).setRetryPolicy(retryPolicy)
+            .setDefaultHeaders(defaultHeaders).setWireFormatPreference(wireFormatPreference)
+            .setObservers(nonTelemetryObservers).setRetryPolicy(retryPolicy)
             .setPendingQueue(pendingQueue).setExportOptions(exportOptions).setNoritoRpcFlowController(noritoRpcFlowController)
             .setTelemetryOptions(telemetryOptions).setTelemetrySink(TelemetryExportStatusSink.unwrap(telemetrySink))
             .setTelemetryExporterName(telemetryExporterName).setNetworkContextProvider(networkContextProvider)
             .setDeviceProfileProvider(deviceProfileProvider).setCrashTelemetryMetadataProvider(crashMetadataProvider)
             .setCrashTelemetryEnabled(crashTelemetryEnabled)
+            .setAllowLocalDevelopmentHttp(allowLocalDevelopmentHttp)
+        localSigningContext?.let(builder::setLocalSigningContext)
+        operatorSigningContext?.let(builder::setOperatorSigningContext)
+        canonicalAuth?.let(builder::setCanonicalAuth)
+        return builder
     }
 
     fun toNoritoRpcClient(executor: HttpTransportExecutor?): NoritoRpcClient {
@@ -92,21 +135,29 @@ class ClientConfig private constructor(builder: Builder) {
         return b.build()
     }
 
-    fun toNoritoRpcClient(): NoritoRpcClient = toNoritoRpcClient(PlatformHttpTransportExecutor.createDefault())
+    fun toNoritoRpcClient(): NoritoRpcClient = toNoritoRpcClient(null)
 
     private fun toNoritoRpcClientBuilder(): NoritoRpcClient.Builder =
         NoritoRpcClient.builder().setBaseUri(baseUri).setTimeout(requestTimeout).defaultHeaders(defaultHeaders)
             .observers(observers).setTelemetryOptions(telemetryOptions).setTelemetrySink(telemetrySink)
             .setNetworkContextProvider(networkContextProvider).setDeviceProfileProvider(deviceProfileProvider)
-            .setFlowController(noritoRpcFlowController)
+            .setFlowController(noritoRpcFlowController).setWireFormatPreference(wireFormatPreference)
+            .setAllowLocalDevelopmentHttp(allowLocalDevelopmentHttp)
 
-    fun toOfflineToriiClient(executor: HttpTransportExecutor): OfflineToriiClient =
-        OfflineToriiClient.builder().executor(executor).baseUri(baseUri).timeout(requestTimeout).defaultHeaders(defaultHeaders).observers(observers).build()
+    fun toConfidentialAssetToriiClient(executor: HttpTransportExecutor): ConfidentialAssetToriiClient =
+        ConfidentialAssetToriiClient.builder().executor(executor).baseUri(baseUri)
+            .localSigningContext(requireLocalSigningContext()).timeout(requestTimeout)
+            .defaultHeaders(defaultHeaders).observers(observers)
+            .setAllowLocalDevelopmentHttp(allowLocalDevelopmentHttp).build()
 
     fun toSubscriptionToriiClient(executor: HttpTransportExecutor): SubscriptionToriiClient =
-        SubscriptionToriiClient.builder().executor(executor).baseUri(baseUri).timeout(requestTimeout).defaultHeaders(defaultHeaders).observers(observers).build()
+        SubscriptionToriiClient.builder().executor(executor).baseUri(baseUri).timeout(requestTimeout)
+            .defaultHeaders(defaultHeaders).observers(observers)
+            .setAllowLocalDevelopmentHttp(allowLocalDevelopmentHttp).build()
 
-    fun toSubscriptionToriiClient(): SubscriptionToriiClient = toSubscriptionToriiClient(PlatformHttpTransportExecutor.createDefault())
+    fun toSubscriptionToriiClient(): SubscriptionToriiClient = SubscriptionToriiClient.builder()
+        .baseUri(baseUri).timeout(requestTimeout).defaultHeaders(defaultHeaders).observers(observers)
+        .setAllowLocalDevelopmentHttp(allowLocalDevelopmentHttp).build()
 
     private fun maybeInstallCrashTelemetryHandler(builder: Builder, sink: TelemetrySink?): CrashTelemetryHandler? {
         if (!builder.crashTelemetryEnabled) return null
@@ -115,10 +166,14 @@ class ClientConfig private constructor(builder: Builder) {
     }
 
     class Builder {
+        internal var localSigningContext: LocalSigningContext? = null
+        internal var operatorSigningContext: OperatorSigningContext? = null
+        internal var canonicalAuth: ToriiCanonicalRequestAuth? = null
         internal var baseUri: URI = URI.create("http://localhost:8080")
         internal var sorafsGatewayUri: URI? = null
         internal var requestTimeout: Duration = Duration.ofSeconds(10)
         internal val defaultHeaders = LinkedHashMap<String, String>()
+        internal var wireFormatPreference: WireFormatPreference = WireFormatPreference.NORITO_PREFERRED
         internal val observers = ArrayList<ClientObserver>()
         internal var retryPolicy: RetryPolicy = RetryPolicy.none()
         internal var pendingQueue: PendingTransactionQueue? = null
@@ -131,6 +186,29 @@ class ClientConfig private constructor(builder: Builder) {
         internal var deviceProfileProvider: DeviceProfileProvider = DeviceProfileProvider.disabled()
         internal var crashTelemetryEnabled: Boolean = false
         internal var crashMetadataProvider: MetadataProvider = CrashTelemetryHandler.defaultMetadataProvider()
+        internal var allowLocalDevelopmentHttp: Boolean = false
+
+        /** Enables local draft signing with one immutable, caller-owned network context. */
+        fun setLocalSigningContext(context: LocalSigningContext): Builder {
+            this.localSigningContext = context
+            return this
+        }
+        /** Enables fresh exact-network signing for operator-only Torii APIs. */
+        fun setOperatorSigningContext(context: OperatorSigningContext): Builder {
+            this.operatorSigningContext = context
+            return this
+        }
+        /**
+         * Sign requests whose signature is optional (collection queries) with [auth]. Requires a
+         * [LocalSigningContext]; [auth] must use per-request freshness (no explicit nonce).
+         */
+        fun setCanonicalAuth(auth: ToriiCanonicalRequestAuth?): Builder {
+            require(auth == null || !auth.hasExplicitFreshness) {
+                "a client-wide canonicalAuth signs many requests; omit timestampMs/nonce"
+            }
+            this.canonicalAuth = auth
+            return this
+        }
 
         fun setBaseUri(baseUri: URI): Builder { this.baseUri = baseUri; return this }
         fun setSorafsGatewayUri(sorafsGatewayUri: URI): Builder { this.sorafsGatewayUri = sorafsGatewayUri; return this }
@@ -138,26 +216,33 @@ class ClientConfig private constructor(builder: Builder) {
         fun putDefaultHeader(name: String, value: String): Builder { defaultHeaders[name] = value; return this }
         fun clearDefaultHeaders(): Builder { defaultHeaders.clear(); return this }
         fun setDefaultHeaders(headers: Map<String, String>?): Builder { clearDefaultHeaders(); headers?.forEach { (k, v) -> putDefaultHeader(k, v) }; return this }
+        fun setWireFormatPreference(preference: WireFormatPreference): Builder { this.wireFormatPreference = preference; return this }
+        /**
+         * Allows Torii HTTP requests carrying signatures or credentials over plain HTTP to
+         * `localhost` (including `*.localhost`), loopback literals (`127.0.0.0/8`, `::1`), and private IPv4 literals
+         * (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, including emulator host `10.0.2.2`).
+         * The request must retain the configured HTTP scheme, host, and effective port.
+         * Enable only in development builds. This option is off by default and inherited by HTTP clients from this config
+         * or [HttpClientTransport], including event streams. WebSockets and SoraFS gateways keep
+         * their separate secure-transport requirements.
+         */
+        fun setAllowLocalDevelopmentHttp(allow: Boolean): Builder { this.allowLocalDevelopmentHttp = allow; return this }
         fun addObserver(observer: ClientObserver): Builder { observers.add(observer); return this }
         fun clearObservers(): Builder { observers.clear(); return this }
         fun setObservers(observers: List<ClientObserver>?): Builder { clearObservers(); observers?.forEach { addObserver(it) }; return this }
+        /** Configures caller-managed replay-safe read retries; one-shot requests ignore it. */
         fun setRetryPolicy(retryPolicy: RetryPolicy): Builder { this.retryPolicy = retryPolicy; return this }
+        /** Configures explicit local staging only; submission never drains or fills this queue. */
         fun setPendingQueue(pendingQueue: PendingTransactionQueue?): Builder { this.pendingQueue = pendingQueue; return this }
 
-        fun enableOfflineJournalQueue(journalPath: Path, key: OfflineJournalKey): Builder {
-            try { pendingQueue = OfflineJournalPendingTransactionQueue(OfflineJournal(journalPath, key)) }
-            catch (ex: OfflineJournalException) { throw IllegalStateException("Failed to initialize offline journal queue", ex) }
-            return this
-        }
-        fun enableOfflineJournalQueue(journalPath: Path, seed: ByteArray): Builder = enableOfflineJournalQueue(journalPath, OfflineJournalKey.derive(seed))
-        fun enableOfflineJournalQueue(journalPath: Path, passphrase: CharArray): Builder = enableOfflineJournalQueue(journalPath, OfflineJournalKey.deriveFromPassphrase(passphrase))
-
+        /** Enables an explicit directory-backed staging queue; submission never replays it. */
         fun enableDirectoryPendingQueue(rootDir: Path): Builder {
             try { pendingQueue = DirectoryPendingTransactionQueue(rootDir) }
             catch (ex: IOException) { throw IllegalStateException("Failed to initialise directory pending queue", ex) }
             return this
         }
 
+        /** Enables an explicit file-backed staging queue; submission never replays it. */
         fun enableFilePendingQueue(queueFile: Path): Builder {
             try { pendingQueue = FilePendingTransactionQueue(queueFile) }
             catch (ex: IOException) { throw IllegalStateException("Failed to initialise file pending queue", ex) }

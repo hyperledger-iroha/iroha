@@ -1,0 +1,420 @@
+//! The public capsule class and both predecessor refusals move together. No public
+//! projection can reconstruct the class of a retained digest-only policy.
+
+use super::*;
+use crate::state::WorldReadOnly;
+use additions::PRIVATE_SETTLEMENT_PADDING as ADDITION;
+use mv::storage::StorageReadOnly as _;
+
+fn failure(reason: &'static str) -> CatalogError {
+    CatalogError::Addition {
+        module: ADDITION.module.into(),
+        reason: reason.into(),
+    }
+}
+
+impl ReleaseCatalog {
+    /// Compile before and after services composition. Each predecessor supplies its own
+    /// immutable event interfaces and access declarations, including on Ironwood.
+    pub(super) fn compile_private_settlement_padding(&mut self) -> Result<(), CatalogError> {
+        let Some(base) = self
+            .additions
+            .iter()
+            .find(|a| a.module == ADDITION.module)
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let DefinitionDescriptorV1::Implementation(template) =
+            &self.definitions[&base.implementation]
+        else {
+            return Err(failure("missing pool policy successor"));
+        };
+        let code = template.code.clone();
+        let owners: Vec<_> = self
+            .definitions
+            .keys()
+            .copied()
+            .filter(|id| {
+                !self.padding_compositions.contains_key(id)
+                    && matches!(
+                        self.native_module(id),
+                        Some(BASELINE_MODULE | LIFECYCLE_MODULE | "iroha.ironwood.v1")
+                    )
+            })
+            .collect();
+        'owners: for id in owners {
+            let DefinitionDescriptorV1::Implementation(mut successor) =
+                self.definitions[&id].clone()
+            else {
+                continue;
+            };
+            let EntrypointV1::Instructions(interfaces) = &successor.entrypoint else {
+                continue;
+            };
+            let mut addition = base.clone();
+            for (wire, binding) in &mut addition.rebinds {
+                let Some(predecessor) = interfaces.iter().copied().find(|interface| {
+                    matches!(
+                        self.definitions.get(interface),
+                        Some(DefinitionDescriptorV1::Interface(value)) if value.wire_id == *wire
+                    )
+                }) else {
+                    continue 'owners;
+                };
+                *binding = predecessor;
+            }
+            for interface in addition.interfaces.values_mut() {
+                let Some(DefinitionDescriptorV1::Interface(mut descriptor)) =
+                    self.definitions.get(interface).cloned()
+                else {
+                    return Err(failure("missing public capsule class interface"));
+                };
+                descriptor.events.clone_from(&successor.events);
+                *interface = self.publish(DefinitionDescriptorV1::Interface(descriptor))?;
+            }
+            successor.code = code.clone();
+            successor.entrypoint = EntrypointV1::Instructions(sorted(
+                addition
+                    .interfaces
+                    .values()
+                    .chain(addition.rebinds.values())
+                    .copied()
+                    .collect(),
+            ));
+            successor
+                .invokes
+                .extend(addition.interfaces.values().copied());
+            successor.invokes = sorted(core::mem::take(&mut successor.invokes));
+            for access in [
+                &mut successor.reads,
+                &mut successor.writes,
+                &mut successor.scans,
+            ] {
+                access.extend(addition.storage.values().copied());
+                *access = sorted(core::mem::take(access));
+            }
+            addition.implementation =
+                self.publish(DefinitionDescriptorV1::Implementation(successor))?;
+            self.padding_compositions.insert(id, addition);
+        }
+        Ok(())
+    }
+
+    /// A new selection must replace both actual bindings of the same native owner.
+    pub(super) fn padding_for(
+        &self,
+        current: &RootSelectionV1,
+    ) -> Result<&AdditionDefinitions, CatalogError> {
+        let owner = current
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == ADDITION.rebinds[0])
+            .ok_or_else(|| failure("missing pool policy predecessor"))?
+            .implementation;
+        let addition = self
+            .padding_compositions
+            .get(&owner)
+            .ok_or_else(|| failure("unrecognized or already replaced pool policy owner"))?;
+        if !addition.rebinds.iter().all(|(wire, interface)| {
+            current.bindings.iter().any(|b| {
+                b.wire_id == *wire && b.interface == *interface && b.implementation == owner
+            })
+        }) {
+            return Err(failure("mixed pool policy predecessors"));
+        }
+        Ok(addition)
+    }
+}
+
+/// Whether the selected root requires public capsule classes. Refuse a partial
+/// installation even if the particular instruction being executed is bound.
+pub(crate) fn private_settlement_padding_enabled(
+    selection: &RootSelectionV1,
+) -> Result<bool, CatalogError> {
+    let catalog = release_catalog()?;
+    if !catalog
+        .additions
+        .iter()
+        .any(|a| a.module == ADDITION.module)
+    {
+        return Ok(false);
+    }
+    let installed = catalog
+        .world_storage
+        .get(ADDITION.storage[0].field())
+        .is_some_and(|id| selection.installed_storage.binary_search(id).is_ok());
+    let binding = |wire: &str| {
+        selection
+            .bindings
+            .binary_search_by(|b| b.wire_id.as_str().cmp(wire))
+            .ok()
+            .map(|i| &selection.bindings[i])
+    };
+    if !installed
+        && ADDITION
+            .instructions
+            .iter()
+            .all(|wire| binding(wire).is_none())
+        && ADDITION.rebinds.iter().all(|wire| {
+            binding(wire)
+                .is_none_or(|b| catalog.native_module(&b.implementation) != Some(ADDITION.module))
+        })
+    {
+        return Ok(false);
+    }
+    let owner = binding(ADDITION.instructions[0])
+        .ok_or_else(|| failure("missing public capsule class binding"))?
+        .implementation;
+    let addition = catalog
+        .padding_compositions
+        .values()
+        .find(|a| a.implementation == owner)
+        .ok_or_else(|| failure("unrecognized public capsule class owner"))?;
+    if !installed
+        || selection.active.binary_search(&owner).is_err()
+        || !matches!(catalog.definitions.get(&owner), Some(DefinitionDescriptorV1::Implementation(native))
+            if native.services_profile == selection.services_profile)
+        || !addition
+            .interfaces
+            .iter()
+            .chain(&addition.rebinds)
+            .all(|(wire, interface)| {
+                selection.active.binary_search(interface).is_ok()
+                    && binding(wire)
+                        .is_some_and(|b| b.implementation == owner && b.interface == *interface)
+            })
+    {
+        return Err(failure("incomplete public capsule class selection"));
+    }
+    Ok(true)
+}
+
+/// Check again at block start. A registration or policy may have landed after the
+/// draft. No local sidecar, external key or unverified digest opening is consulted.
+pub(crate) fn check_transition(
+    world: &impl WorldReadOnly,
+    current: &RootSelectionV1,
+    next: &RootSelectionV1,
+) -> Result<(), CatalogError> {
+    let before = private_settlement_padding_enabled(current)?;
+    let after = private_settlement_padding_enabled(next)?;
+    if before && !after {
+        return Err(failure(
+            "cannot remove public capsule classes without a governed successor",
+        ));
+    }
+    if !before && after {
+        release_catalog()?.padding_for(current)?;
+        if !world.private_settlement_staged_locks().is_empty()
+            || !world.private_settlement_governance().is_empty()
+            || !world.private_settlement_padding().is_empty()
+        {
+            return Err(failure(
+                "pool policy activation requires an empty predecessor or a verified continuity transition",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{activate_additions_for_testing, draft_addition};
+    use crate::state::World;
+    use iroha_crypto::{Hash, HashOf};
+
+    fn network() -> NetworkId {
+        NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x37; 32])))
+    }
+
+    #[test]
+    fn private_settlement_padding_moves_both_policy_writers_and_storage_together() {
+        let catalog = release_catalog().unwrap();
+        let mut families = vec![catalog.baseline.clone(), catalog.lifecycle.clone()];
+        if let Some(ironwood) = &catalog.ironwood {
+            let predecessor = ironwood.selection.clone();
+            // The combined profile has Ironwood's event family and Time's service
+            // dependency. It must already exist in the immutable release catalog.
+            families.push(catalog.clone().lifecycle_successor(&predecessor).unwrap());
+            families.push(predecessor);
+        }
+        let activate = |before: &RootSelectionV1, module: &str| {
+            catalog
+                .activation(module, before, &catalog.definitions, network(), 50, [1; 32])
+                .unwrap()
+                .apply(before, &catalog.definitions)
+                .unwrap()
+                .selection
+        };
+        for before in &families {
+            assert!(!private_settlement_padding_enabled(before).unwrap());
+            let addition = catalog.padding_for(before).unwrap();
+            let after = activate(before, ADDITION.module);
+            assert!(private_settlement_padding_enabled(&after).unwrap());
+            assert_eq!(catalog.unsupported(&after), None);
+            assert_eq!(after.services_profile, before.services_profile);
+            assert_eq!(after.kernel, before.kernel);
+            assert_eq!(after.commitment_profile, before.commitment_profile);
+            assert_eq!(
+                after.installed_storage,
+                sorted(
+                    before
+                        .installed_storage
+                        .iter()
+                        .chain(addition.storage.values())
+                        .copied()
+                        .collect()
+                )
+            );
+            for original in &before.bindings {
+                if !ADDITION.rebinds.contains(&original.wire_id.as_str()) {
+                    assert!(after.bindings.contains(original), "{}", original.wire_id);
+                }
+            }
+            assert!(catalog.padding_for(&after).is_err());
+            assert!(check_transition(&World::default().view(), &after, before).is_err());
+            for wire in ADDITION.rebinds.iter().chain(ADDITION.instructions) {
+                let mut partial = after.clone();
+                if let Some(old) = before.bindings.iter().find(|b| b.wire_id == *wire) {
+                    let binding = partial
+                        .bindings
+                        .iter_mut()
+                        .find(|b| b.wire_id == *wire)
+                        .unwrap();
+                    assert_eq!(old.interface, binding.interface);
+                    *binding = old.clone();
+                } else {
+                    partial.bindings.retain(|b| b.wire_id != *wire);
+                }
+                assert!(
+                    private_settlement_padding_enabled(&partial).is_err(),
+                    "{wire}"
+                );
+            }
+            let mut partial = after.clone();
+            partial
+                .installed_storage
+                .clone_from(&before.installed_storage);
+            assert!(private_settlement_padding_enabled(&partial).is_err());
+            let mut storage_only = before.clone();
+            storage_only
+                .installed_storage
+                .clone_from(&after.installed_storage);
+            storage_only.check_closure(&catalog.definitions).unwrap();
+            assert!(
+                check_transition(&World::default().view(), before, &storage_only).is_err(),
+                "storage installation alone is a closed but incomplete transition"
+            );
+            let mut swapped = after.clone();
+            swapped
+                .bindings
+                .iter_mut()
+                .find(|b| b.wire_id == ADDITION.instructions[0])
+                .unwrap()
+                .interface = addition.interfaces[ADDITION.instructions[1]];
+            assert!(private_settlement_padding_enabled(&swapped).is_err());
+            let mut mixed = before.clone();
+            mixed
+                .bindings
+                .iter_mut()
+                .find(|b| b.wire_id == ADDITION.rebinds[1])
+                .unwrap()
+                .implementation = addition.implementation;
+            assert!(catalog.padding_for(&mixed).is_err());
+            assert!(private_settlement_padding_enabled(&mixed).is_err());
+            let services = additions::DEFERRED_CONSENT.module;
+            let combined = activate(&after, services);
+            assert_eq!(
+                combined,
+                activate(&activate(before, services), ADDITION.module)
+            );
+            assert!(private_settlement_padding_enabled(&combined).unwrap());
+            for selection in [&after, &combined] {
+                for wire in ADDITION.rebinds.iter().chain(ADDITION.instructions) {
+                    let binding = selection
+                        .bindings
+                        .iter()
+                        .find(|b| b.wire_id == *wire)
+                        .unwrap();
+                    assert_eq!(
+                        catalog.native_module(&binding.implementation),
+                        Some(ADDITION.module)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn private_settlement_padding_inherits_the_replaced_owners_restriction() {
+        use iroha_data_model::runtime::definition::RestrictionV1;
+
+        let catalog = release_catalog().unwrap();
+        let mut before = catalog.baseline.clone();
+        let previous = before
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == ADDITION.rebinds[0])
+            .unwrap()
+            .implementation;
+        before.restrictions.push(RestrictionEntryV1 {
+            definition: previous,
+            restriction: RestrictionV1::AdmissionClosed(20),
+        });
+        let draft = |height| {
+            catalog.activation(
+                ADDITION.module,
+                &before,
+                &catalog.definitions,
+                network(),
+                height,
+                [1; 32],
+            )
+        };
+        assert!(draft(19).is_err());
+        let after = draft(50)
+            .unwrap()
+            .apply(&before, &catalog.definitions)
+            .unwrap()
+            .selection;
+        assert!(after.restrictions.contains(&RestrictionEntryV1 {
+            definition: catalog.padding_for(&before).unwrap().implementation,
+            restriction: RestrictionV1::AdmissionClosed(50),
+        }));
+    }
+
+    #[test]
+    fn private_settlement_padding_refuses_retained_policies_and_outstanding_registration() {
+        use crate::private_settlement::global_state::tests::{
+            finalized_world_fixture, prepared_world_fixture,
+        };
+        for fixture in [prepared_world_fixture, finalized_world_fixture] {
+            let world = fixture();
+            let before = world.runtime_selection.view().get().clone();
+            assert!(
+                draft_addition(&world.view(), network(), ADDITION.module, 150, [1; 32]).is_err()
+            );
+            assert!(activate_additions_for_testing(&world, ADDITION.module).is_err());
+            assert_eq!(world.runtime_selection.view().get(), &before);
+            assert!(world.private_settlement_padding.view().is_empty());
+        }
+        // A prepared fixture also has governance. Isolate its outstanding
+        // registration so the retained-policy refusal cannot mask this check.
+        let mut locks = prepared_world_fixture();
+        locks.private_settlement_governance = Default::default();
+        assert!(!locks.private_settlement_staged_locks.view().is_empty());
+        assert!(draft_addition(&locks.view(), network(), ADDITION.module, 150, [1; 32]).is_err());
+        let world = World::default();
+        let change =
+            draft_addition(&world.view(), network(), ADDITION.module, 150, [1; 32]).unwrap();
+        for _ in 0..2 {
+            activate_additions_for_testing(&world, ADDITION.module).unwrap();
+            assert_eq!(
+                world.runtime_selection.view().get().id().unwrap(),
+                change.successor
+            );
+        }
+    }
+}

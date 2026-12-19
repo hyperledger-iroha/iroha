@@ -1,23 +1,52 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RULES_FILE="${1:-docs/source/references/prometheus.rules.sumeragi_vrf.yml}"
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")"/.. && pwd)"
-RULES_PATH="${PROJECT_ROOT}/${RULES_FILE}"
 
-if [[ ! -f "${RULES_PATH}" ]]; then
-  printf 'Rules file not found: %s\n' "${RULES_PATH}" >&2
-  exit 1
+MODE="check"
+if [[ "$#" -gt 0 ]]; then
+  case "$1" in
+    --check)
+      shift
+      ;;
+    --test)
+      MODE="test"
+      shift
+      ;;
+    --*)
+      printf 'Unknown option: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
 fi
 
+if [[ "$#" -eq 0 ]]; then
+  printf 'Usage: %s <rules-file> [<rules-file> ...]\n' "$0" >&2
+  printf '       %s --test <rule-test-file> [<rule-test-file> ...]\n' "$0" >&2
+  exit 2
+fi
+
+RULES_FILES=("$@")
+RULES_PATHS=()
+for rules_file in "${RULES_FILES[@]}"; do
+  rules_path="${PROJECT_ROOT}/${rules_file}"
+  if [[ ! -f "${rules_path}" ]]; then
+    printf 'Rules file not found: %s\n' "${rules_path}" >&2
+    exit 1
+  fi
+  RULES_PATHS+=("${rules_path}")
+done
+
 if command -v promtool >/dev/null 2>&1; then
-  promtool check rules "${RULES_PATH}"
+  promtool "${MODE}" rules "${RULES_PATHS[@]}"
   exit 0
 fi
 
 if command -v docker >/dev/null 2>&1; then
-  docker run --rm -v "${PROJECT_ROOT}:/workspace" prom/prometheus promtool check rules \
-    "${RULES_FILE}"
+  docker run --rm --entrypoint /bin/promtool \
+    -v "${PROJECT_ROOT}:/workspace:ro" \
+    --workdir /workspace \
+    prom/prometheus "${MODE}" rules "${RULES_FILES[@]}"
   exit 0
 fi
 

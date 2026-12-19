@@ -1,9 +1,11 @@
 package org.hyperledger.iroha.android.client.websocket;
 
+import java.io.UnsupportedEncodingException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,8 +20,10 @@ import org.hyperledger.iroha.android.client.transport.TransportWebSocket;
 /**
  * WebSocket client built on the transport abstractions shared between JVM and Android targets.
  *
- * <p>By default the platform connector is used (OkHttp on Android, JDK connector on JVM). Android
- * callers can still inject an explicit OkHttp connector to reuse a shared client instance.
+ * <p>Callers must inject the platform connector explicitly with {@link
+ * Builder#setWebSocketConnector(WebSocketConnector)}. Keeping runtime selection outside the core
+ * client avoids reflective platform discovery and lets Android callers reuse an application-owned
+ * HTTP client.
  */
 public final class ToriiWebSocketClient {
 
@@ -40,12 +44,13 @@ public final class ToriiWebSocketClient {
 
   private ToriiWebSocketClient(final Builder builder) {
     this.baseUri = builder.baseUri;
-    this.defaultHeaders = Map.copyOf(builder.defaultHeaders);
-    this.observers = List.copyOf(builder.observers);
-    this.connector =
-        builder.connector != null
-            ? builder.connector
-            : PlatformWebSocketConnector.createDefault();
+    this.defaultHeaders = Collections.unmodifiableMap(new LinkedHashMap<>(builder.defaultHeaders));
+    this.observers = Collections.unmodifiableList(new ArrayList<>(builder.observers));
+    if (builder.connector == null) {
+      throw new IllegalArgumentException(
+          "WebSocket connector is required; call setWebSocketConnector(...)");
+    }
+    this.connector = builder.connector;
   }
 
   public static Builder builder() {
@@ -100,7 +105,7 @@ public final class ToriiWebSocketClient {
   }
 
   private URI resolvePath(final String path) {
-    if (path == null || path.isBlank()) {
+    if (path == null || path.trim().isEmpty()) {
       return baseUri;
     }
     if (path.startsWith("http://") || path.startsWith("https://") || path.startsWith("ws://") || path.startsWith("wss://")) {
@@ -116,14 +121,19 @@ public final class ToriiWebSocketClient {
     if (params.isEmpty()) {
       return target;
     }
-    final StringBuilder builder = new StringBuilder(target.toString());
+    final String targetText = target.toString();
+    final int rawFragmentIndex = targetText.indexOf('#');
+    final int fragmentIndex = rawFragmentIndex >= 0 ? rawFragmentIndex : targetText.length();
+    final StringBuilder builder = new StringBuilder(targetText.length() + 1);
+    builder.append(targetText, 0, fragmentIndex);
     final String query = encodeQuery(params);
     if (target.getQuery() == null || target.getQuery().isEmpty()) {
-      builder.append(target.toString().contains("?") ? "&" : "?");
+      builder.append(builder.indexOf("?") >= 0 ? "&" : "?");
     } else {
       builder.append("&");
     }
     builder.append(query);
+    builder.append(targetText, fragmentIndex, targetText.length());
     return URI.create(builder.toString());
   }
 
@@ -135,12 +145,20 @@ public final class ToriiWebSocketClient {
         builder.append('&');
       }
       builder
-          .append(URLEncoder.encode(entry.getKey(), StandardCharsets.UTF_8))
+          .append(urlEncode(entry.getKey()))
           .append('=')
-          .append(URLEncoder.encode(entry.getValue(), StandardCharsets.UTF_8));
+          .append(urlEncode(entry.getValue()));
       first = false;
     }
     return builder.toString();
+  }
+
+  private static String urlEncode(final String value) {
+    try {
+      return URLEncoder.encode(value, StandardCharsets.UTF_8.name());
+    } catch (final UnsupportedEncodingException ex) {
+      throw new IllegalStateException("UTF-8 not supported", ex);
+    }
   }
 
   private static URI toWebSocketUri(final URI httpUri) {

@@ -11,61 +11,59 @@ object Varint {
     @JvmStatic
     fun encode(value: Long): ByteArray {
         require(value >= 0) { "Varint cannot encode negative values" }
-        val out = ByteArrayOutputStream()
+        val out = ByteArrayOutputStream(unsignedLength(value))
+        writeUnsigned(out, value)
+        return out.toByteArray()
+    }
+
+    /** Count seven-bit groups in a u64 bit pattern, including one byte for zero. */
+    internal fun unsignedLength(value: Long): Int {
+        val bits = Long.SIZE_BITS - value.countLeadingZeroBits()
+        return maxOf(1, (bits + 6) / 7)
+    }
+
+    /** Write all 64 bits of a ZigZag value, including a possible tenth byte. */
+    internal fun writeUnsigned(out: ByteArrayOutputStream, value: Long) {
         var remaining = value
-        while (true) {
+        do {
             val bits = (remaining and 0x7F).toInt()
             remaining = remaining ushr 7
-            if (remaining != 0L) {
-                out.write(bits or 0x80)
-            } else {
-                out.write(bits)
-                break
-            }
-        }
-        return out.toByteArray()
+            out.write(if (remaining == 0L) bits else bits or 0x80)
+        } while (remaining != 0L)
     }
 
     @JvmStatic
     fun decode(data: ByteArray, offset: Int): DecodeResult {
-        var result = 0L
-        var shift = 0
         var index = offset
-        while (true) {
-            require(index < data.size) { "Unexpected end of data while decoding varint" }
-            val b = data[index++].toInt() and 0xFF
-            val chunk = b and 0x7F
-            require(!(shift == 63 && chunk > 1)) { "Varint exceeds 64 bits" }
-            result = result or (chunk.toLong() shl shift)
-            if (b and 0x80 == 0) {
-                require(!(shift > 0 && chunk == 0)) { "Varint is not canonically encoded" }
-                break
-            }
-            shift += 7
-            require(shift < 64) { "Varint exceeds 64 bits" }
+        val value = readUnsigned {
+            require(index in data.indices) { "Unexpected end of data while decoding varint" }
+            data[index++]
         }
-        return DecodeResult(result, index)
+        return DecodeResult(value, index)
     }
 
     @JvmStatic
     fun decode(buffer: ByteBuffer): DecodeResult {
-        var result = 0L
-        var shift = 0
-        val start = buffer.position()
-        while (true) {
+        val value = readUnsigned {
             require(buffer.hasRemaining()) { "Unexpected end of data while decoding varint" }
-            val b = buffer.get().toInt() and 0xFF
-            val chunk = b and 0x7F
-            require(!(shift == 63 && chunk > 1)) { "Varint exceeds 64 bits" }
-            result = result or (chunk.toLong() shl shift)
-            if (b and 0x80 == 0) {
-                require(!(shift > 0 && chunk == 0)) { "Varint is not canonically encoded" }
-                break
-            }
-            shift += 7
-            require(shift < 64) { "Varint exceeds 64 bits" }
+            buffer.get()
         }
-        return DecodeResult(result, start + (buffer.position() - start))
+        return DecodeResult(value, buffer.position())
+    }
+
+    private inline fun readUnsigned(next: () -> Byte): Long {
+        var result = 0L
+        for (shift in 0..63 step 7) {
+            val byte = next().toInt()
+            val chunk = byte and 0x7F
+            require(shift != 63 || chunk <= 1) { "Varint exceeds 64 bits" }
+            result = result or (chunk.toLong() shl shift)
+            if (byte and 0x80 == 0) {
+                require(shift == 0 || chunk != 0) { "Varint is not canonically encoded" }
+                return result
+            }
+        }
+        throw IllegalArgumentException("Varint exceeds 64 bits")
     }
 
     data class DecodeResult(

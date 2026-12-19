@@ -1,0 +1,17 @@
+
+seiyaku CompilerFixture {
+    view fn compute(
+        int a,
+        int b,
+        decimal x,
+        decimal y,
+        quantity q,
+        quantity r,
+    ) authorize(anyone) -> (int, decimal, quantity, decimal) {
+        return (a + b, x * y, q - r, q / r);
+    }
+
+    view fn compare(quantity left, quantity right) authorize(anyone) -> bool {
+        return left >= right;
+    }
+}

@@ -1,211 +1,324 @@
+//! Closed native/SCCP audit DATA display; transport decoding grants no authority.
 #![allow(clippy::redundant_pub_crate, clippy::needless_pass_by_value)]
+use std::fmt::Write as _;
 
-use std::fs;
-
-use eyre::{Result, eyre};
-use norito::json::Value;
-
+use super::commands::{EvidenceCountArgs, EvidenceKindArg, EvidenceListArgs};
 use crate::{CliOutputFormat, RunContext};
-
-use super::commands::{EvidenceCountArgs, EvidenceKindArg, EvidenceListArgs, EvidenceSubmitArgs};
+use eyre::Result;
+use iroha::client::{
+    SccpForgeryEvidenceAuditRecord, SumeragiEvidenceAuditRecord, SumeragiEvidencePenaltyStatus,
+    SumeragiNativeEvidenceAuditRecord,
+};
 
 pub(crate) fn list<C: RunContext>(context: &mut C, args: EvidenceListArgs) -> Result<()> {
-    let client = context.client_from_config();
-    let kind = args.kind.map(EvidenceKindArg::as_str);
+    let client = context.client_from_config()?;
     let filter = iroha::client::SumeragiEvidenceListFilter {
         limit: args.limit,
         offset: args.offset,
-        kind,
+        kind: args.kind.map(EvidenceKindArg::into_client),
     };
-    let value = client.get_sumeragi_evidence_list_json(&filter)?;
+    let response = client.get_sumeragi_evidence_list(filter)?;
     if matches!(context.output_format(), CliOutputFormat::Text) {
-        let total = value
-            .get("total")
-            .and_then(Value::as_u64)
-            .unwrap_or_default();
-        context.println(format!("total={total}"))?;
-        if let Some(items) = value.get("items").and_then(Value::as_array) {
-            for (idx, item) in items.iter().enumerate() {
-                context.println(format_evidence_summary(idx, item))?;
-            }
+        context.println(format!("total={}", response.total))?;
+        for (idx, item) in response.items.iter().enumerate() {
+            context.println(format_evidence_summary(idx, item))?;
         }
     } else {
-        context.print_data(&value)?;
+        context.print_data(&response)?;
     }
     Ok(())
 }
 
 pub(crate) fn count<C: RunContext>(context: &mut C, _args: EvidenceCountArgs) -> Result<()> {
-    let client = context.client_from_config();
-    let value = client.get_sumeragi_evidence_count_json()?;
+    let client = context.client_from_config()?;
+    let response = client.get_sumeragi_evidence_count()?;
     if matches!(context.output_format(), CliOutputFormat::Text) {
-        let count = value
-            .get("count")
-            .and_then(Value::as_u64)
-            .unwrap_or_default();
-        context.println(format!("count={count}"))?;
+        context.println(format!("count={}", response.count))?;
     } else {
-        context.print_data(&value)?;
+        context.print_data(&response)?;
     }
     Ok(())
 }
 
-pub(crate) fn submit<C: RunContext>(context: &mut C, args: EvidenceSubmitArgs) -> Result<()> {
-    let hex = load_evidence_hex(&args)?;
-    let client = context.client_from_config();
-    let value = client.post_sumeragi_evidence_hex(&hex)?;
-    if matches!(context.output_format(), CliOutputFormat::Text) {
-        let status = value
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("accepted");
-        let kind = value.get("kind").and_then(Value::as_str).unwrap_or("-");
-        context.println(format!("submitted kind={kind} status={status}"))?;
-    } else {
-        context.print_data(&value)?;
+fn format_evidence_summary(idx: usize, item: &SumeragiEvidenceAuditRecord) -> String {
+    match item {
+        SumeragiEvidenceAuditRecord::NativeSumeragiEvidence(native) => {
+            format_native_evidence_summary(idx, native)
+        }
+        SumeragiEvidenceAuditRecord::SccpForgeryEvidence(forgery) => {
+            format_sccp_evidence_summary(idx, forgery)
+        }
     }
-    Ok(())
 }
 
-fn format_evidence_summary(idx: usize, item: &Value) -> String {
-    let mut parts = Vec::new();
+fn format_native_evidence_summary(idx: usize, item: &SumeragiNativeEvidenceAuditRecord) -> String {
     let ordinal = idx + 1;
-    let kind = item.get("kind").and_then(Value::as_str).unwrap_or("-");
-    parts.push(format!("{ordinal}: kind={kind}"));
-
-    for key in [
-        "phase",
-        "height",
-        "view",
-        "epoch",
-        "signer",
-        "block_hash",
-        "block_hash_1",
-        "block_hash_2",
-        "subject_block_hash",
-        "payload_hash",
-        "parent_state_root",
-        "post_state_root_1",
-        "post_state_root_2",
-        "recorded_height",
-        "recorded_view",
-    ] {
-        if let Some(value) = item.get(key)
-            && let Some(rendered) = value_to_string(value)
-        {
-            parts.push(format!("{key}={rendered}"));
-        }
+    let (penalty_status, penalty_height) = match item.penalty_status {
+        SumeragiEvidencePenaltyStatus::Pending => ("pending", None),
+        SumeragiEvidencePenaltyStatus::Applied { height } => ("applied", Some(height)),
+    };
+    let offenders = item
+        .offenders
+        .iter()
+        .map(|offender| format!("{}:{}", offender.signer, offender.peer_id))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut summary = format!(
+        "{ordinal}: kind=NativeSumeragiEvidence scope={:?} class={} instance={} height={} epoch={} context_id={} authority_generation={} offenders=[{offenders}] safety_violation={} native_frame_hash={} recorded_height={} recorded_view={} recorded_ms={} consensus_admitted_height={} penalty_status={penalty_status}",
+        item.scope,
+        item.class,
+        item.instance,
+        item.height,
+        item.epoch,
+        item.context_id,
+        item.authority_generation,
+        item.safety_violation,
+        item.native_frame_hash,
+        item.recorded_height,
+        item.recorded_view,
+        item.recorded_ms,
+        item.consensus_admitted_height,
+    );
+    if let Some(height) = penalty_height {
+        let _ = write!(summary, " penalty_height={height}");
     }
-    if let Some(reason) = item.get("reason").and_then(Value::as_str) {
-        parts.push(format!("reason={reason}"));
-    }
-    if let Some(ms) = item.get("recorded_ms").and_then(Value::as_u64) {
-        parts.push(format!("recorded_ms={ms}"));
-    }
-    parts.join(" ")
+    summary
 }
 
-fn value_to_string(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(ToString::to_string)
-        .or_else(|| value.as_u64().map(|n| n.to_string()))
-        .or_else(|| value.as_i64().map(|n| n.to_string()))
-        .or_else(|| value.as_bool().map(|b| b.to_string()))
-}
-
-fn normalize_hex_input(raw: &str) -> String {
-    raw.chars().filter(|c| !c.is_whitespace()).collect()
-}
-
-fn load_evidence_hex(args: &EvidenceSubmitArgs) -> Result<String> {
-    match (&args.evidence_hex, &args.evidence_hex_file) {
-        (Some(inline), None) => {
-            let cleaned = normalize_hex_input(inline);
-            if cleaned.is_empty() {
-                Err(eyre!("--evidence-hex cannot be empty"))
-            } else {
-                Ok(cleaned)
-            }
-        }
-        (None, Some(path)) => {
-            let contents = fs::read_to_string(path).map_err(|err| {
-                eyre!("failed to read evidence hex from {}: {err}", path.display())
-            })?;
-            let cleaned = normalize_hex_input(&contents);
-            if cleaned.is_empty() {
-                Err(eyre!(
-                    "evidence hex file {} contains no data",
-                    path.display()
-                ))
-            } else {
-                Ok(cleaned)
-            }
-        }
-        (Some(_), Some(_)) => Err(eyre!(
-            "provide either --evidence-hex or --evidence-hex-file (not both)"
-        )),
-        (None, None) => Err(eyre!(
-            "provide --evidence-hex or --evidence-hex-file with the Norito payload"
-        )),
+fn format_sccp_evidence_summary(idx: usize, item: &SccpForgeryEvidenceAuditRecord) -> String {
+    let record = &item.record;
+    let offenders = record
+        .offenders
+        .iter()
+        .map(|offender| {
+            format!(
+                "{}:{}:{}:{}",
+                offender.signer,
+                offender.lane_id.as_u32(),
+                offender.validator,
+                offender.activation_height
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let (status, applied) = match item.penalty_status {
+        SumeragiEvidencePenaltyStatus::Pending => ("pending", None),
+        SumeragiEvidencePenaltyStatus::Applied { height } => ("applied", Some(height)),
+    };
+    let mut text = format!(
+        "{}: kind=SccpForgeryEvidence data_only=true scope={:?} rule={:?} generation={} liability_start_height={} offenders=[{}] qc={} header={} aggregate_signature={} recorded_height={} recorded_view={} recorded_ms={} consensus_admitted_height={} penalty_status={}",
+        idx + 1,
+        item.attribution.scope,
+        record.rule,
+        record.generation,
+        record.start_height,
+        offenders,
+        hex::encode(record.evidence.qc),
+        hex::encode(record.evidence.header),
+        hex::encode(record.evidence.aggregate_signature),
+        item.recorded_height,
+        item.recorded_view,
+        item.recorded_ms,
+        item.consensus_admitted_height,
+        status
+    );
+    if let Some(anchor) = &record.evidence.anchor {
+        write!(
+            text,
+            " anchor_core_hash={} anchor_raw_result={} anchor_path=[{}]",
+            hex::encode(anchor.core_hash),
+            hex::encode(anchor.result),
+            anchor
+                .path
+                .iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+        .expect("writing to a String cannot fail");
+    } else {
+        text.push_str(" anchor=none");
     }
+    if let Some(height) = applied {
+        write!(text, " penalty_height={height}").expect("writing to a String cannot fail");
+    }
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn load_evidence_hex_prefers_inline() {
-        let args = EvidenceSubmitArgs {
-            evidence_hex: Some(" 0xABCDEF ".to_string()),
-            evidence_hex_file: None,
-        };
-        let loaded = load_evidence_hex(&args).expect("inline hex");
-        assert_eq!(loaded, "0xABCDEF");
+    fn record(penalty_status: SumeragiEvidencePenaltyStatus) -> SumeragiEvidenceAuditRecord {
+        SumeragiEvidenceAuditRecord::NativeSumeragiEvidence(SumeragiNativeEvidenceAuditRecord {
+            scope: iroha::data_model::block::consensus::EvidenceScope::Root,
+            class: iroha::client::SumeragiEvidenceClass::PhaseVote,
+            height: 42,
+            epoch: 1,
+            context_id: iroha::client::SumeragiEvidenceHash::from_bytes([0xAA; 32]),
+            instance: iroha::client::SumeragiEvidenceHash::from_bytes([0xBB; 32]),
+            authority_generation: iroha::client::SumeragiEvidenceHash::from_bytes([0xCC; 32]),
+            native_frame_hash: iroha::client::SumeragiEvidenceHash::from_bytes([0xDD; 32]),
+            offenders: vec![iroha::client::SumeragiEvidenceOffender {
+                signer: 3,
+                peer_id: iroha_model_base::peer::PeerId::new(
+                    iroha_crypto::KeyPair::try_from_seed(
+                        vec![0x31; 32],
+                        iroha_crypto::Algorithm::BlsNormal,
+                    )
+                    .expect("evidence offender key")
+                    .public_key()
+                    .clone(),
+                ),
+            }],
+            safety_violation: false,
+            recorded_height: 43,
+            recorded_view: 8,
+            recorded_ms: 1234,
+            consensus_admitted_height: 43,
+            penalty_status,
+        })
     }
 
-    #[test]
-    fn load_evidence_hex_reads_file() {
-        let path = std::env::temp_dir().join("iroha_cli_evidence_test.hex");
-        fs::write(&path, "aa bb cc").expect("write temp hex file");
-        let args = EvidenceSubmitArgs {
-            evidence_hex: None,
-            evidence_hex_file: Some(path.clone()),
+    // Syntax-only transport DATA: no signature or historical-authority acceptance is asserted.
+    fn sccp_data_record() -> iroha::data_model::block::consensus::EvidenceRecord {
+        use iroha::data_model::{
+            account::AccountId,
+            block::consensus::{
+                EvidenceAttribution, EvidenceOffender, EvidencePenaltyStatus, EvidenceRecord,
+                EvidenceScope, RecordedEvidenceV1,
+            },
+            isi::sccp::SubmitSccpForgeryEvidenceV1,
+            sccp::native::{
+                SccpAnchorWitnessV1, SccpForgeryOffenderV1, SccpForgeryRecordV1, SccpForgeryRuleV1,
+            },
         };
-        let loaded = load_evidence_hex(&args).expect("file hex");
-        assert_eq!(loaded, "aabbcc");
-        let _ = fs::remove_file(path);
+        let key =
+            iroha_crypto::KeyPair::try_from_seed(vec![43; 32], iroha_crypto::Algorithm::Ed25519)
+                .unwrap();
+        let peer =
+            iroha_crypto::KeyPair::try_from_seed(vec![44; 32], iroha_crypto::Algorithm::BlsNormal)
+                .unwrap();
+        EvidenceRecord {
+            evidence: RecordedEvidenceV1::SccpForgery(Box::new(SccpForgeryRecordV1 {
+                evidence: SubmitSccpForgeryEvidenceV1 {
+                    qc: [0xa1; 116],
+                    header: [0xb2; 221],
+                    aggregate_signature: [0xc3; 96],
+                    anchor: Some(SccpAnchorWitnessV1 {
+                        core_hash: [0; 32],
+                        result: [0; 32],
+                        path: [[7; 32]; 12],
+                    }),
+                },
+                rule: SccpForgeryRuleV1::E4,
+                generation: 7,
+                start_height: 23,
+                offenders: vec![SccpForgeryOffenderV1 {
+                    signer: 0,
+                    lane_id: iroha_model_base::topology::LaneId::new(1),
+                    validator: AccountId::new(key.public_key().clone()),
+                    activation_height: 19,
+                }],
+            })),
+            attribution: EvidenceAttribution {
+                scope: EvidenceScope::SccpGeneration { generation: 7 },
+                instance: [1; 32],
+                height: 23,
+                epoch: 99,
+                context_id: [2; 32],
+                authority_generation: [3; 32],
+                offenders: vec![EvidenceOffender {
+                    signer: 0,
+                    peer_id: iroha_model_base::peer::PeerId::new(peer.public_key().clone()),
+                    lane_stake: None,
+                }],
+                safety_violation: false,
+            },
+            recorded_at_height: 42,
+            recorded_at_view: 5,
+            recorded_at_ms: 1234,
+            penalty_status: EvidencePenaltyStatus::Pending,
+        }
     }
-
     #[test]
-    fn format_evidence_summary_includes_core_fields() {
-        let mut map = norito::json::Map::new();
-        map.insert("kind".to_owned(), Value::from("InvalidQc"));
-        map.insert("height".to_owned(), Value::from(42u64));
-        map.insert("view".to_owned(), Value::from(7u64));
-        map.insert("epoch".to_owned(), Value::from(1u64));
-        map.insert("reason".to_owned(), Value::from("shape mismatch"));
-        map.insert("recorded_ms".to_owned(), Value::from(1234u64));
-        map.insert("signer".to_owned(), Value::from(3u64));
-        let summary = format_evidence_summary(0, &Value::from(map));
-        assert!(summary.contains("1: kind=InvalidQc"));
+    fn sccp_summary_retains_raw_certificate_and_liability_scope_without_claiming_verification() {
+        let record = sccp_data_record();
+        let iroha::data_model::block::consensus::RecordedEvidenceV1::SccpForgery(forgery) =
+            record.evidence
+        else {
+            panic!("SCCP DATA")
+        };
+        let mut audit = SccpForgeryEvidenceAuditRecord {
+            record: forgery,
+            attribution: record.attribution,
+            recorded_height: 42,
+            recorded_view: 5,
+            recorded_ms: 1234,
+            consensus_admitted_height: 42,
+            penalty_status: record.penalty_status,
+        };
+        let text = format_evidence_summary(
+            2,
+            &SumeragiEvidenceAuditRecord::SccpForgeryEvidence(audit.clone()),
+        );
+        for expected in [
+            "3: kind=SccpForgeryEvidence",
+            "data_only=true",
+            "SccpGeneration",
+            "generation=7",
+            "liability_start_height=23",
+            "rule=E4",
+            "recorded_height=42",
+            "penalty_status=pending",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
+        assert!(text.contains(&format!("qc={}", "a1".repeat(116))));
+        assert!(text.contains(&format!("header={}", "b2".repeat(221))));
+        assert!(text.contains(&format!("aggregate_signature={}", "c3".repeat(96))));
+        assert!(text.contains(&format!("anchor_raw_result={}", "00".repeat(32))));
+        assert!(!text.contains("native_frame_hash="));
+        audit.record.evidence.anchor = None;
+        audit.penalty_status = SumeragiEvidencePenaltyStatus::Applied { height: 50 };
+        let text =
+            format_evidence_summary(0, &SumeragiEvidenceAuditRecord::SccpForgeryEvidence(audit));
+        assert!(text.contains("anchor=none"));
+        assert!(text.contains("penalty_status=applied"));
+        assert!(text.contains("penalty_height=50"));
+    }
+    #[test]
+    fn format_evidence_summary_includes_every_typed_field_and_pending_status() {
+        let summary = format_evidence_summary(0, &record(SumeragiEvidencePenaltyStatus::Pending));
+        assert!(summary.contains("1: kind=NativeSumeragiEvidence"));
+        assert!(summary.contains("scope=Root"));
         assert!(summary.contains("height=42"));
-        assert!(summary.contains("view=7"));
+        assert!(summary.contains("recorded_view=8"));
         assert!(summary.contains("epoch=1"));
-        assert!(summary.contains("signer=3"));
+        assert!(summary.contains("offenders=[3:ea0130"));
+        assert!(summary.contains("instance="));
+        assert!(summary.contains("authority_generation="));
+        assert!(summary.contains("safety_violation=false"));
+        assert!(summary.contains("native_frame_hash="));
+        assert!(summary.contains("class=phase_vote"));
+        assert!(summary.contains("context_id="));
+        assert!(summary.contains("consensus_admitted_height=43"));
         assert!(summary.contains("recorded_ms=1234"));
-        assert!(summary.contains("reason=shape mismatch"));
+        assert!(summary.contains("penalty_status=pending"));
+        assert!(!summary.contains("penalty_height="));
     }
 
     #[test]
-    fn format_evidence_summary_uses_index_offset() {
-        let mut map = norito::json::Map::new();
-        map.insert("kind".to_owned(), Value::from("DoublePrepare"));
-        let summary = format_evidence_summary(5, &Value::from(map));
+    fn format_evidence_summary_uses_index_offset_and_terminal_penalty_height() {
+        let summary = format_evidence_summary(
+            5,
+            &record(SumeragiEvidencePenaltyStatus::Applied { height: 44 }),
+        );
         assert!(
-            summary.starts_with("6: kind=DoublePrepare"),
+            summary.starts_with("6: kind=NativeSumeragiEvidence"),
             "unexpected summary: {summary}"
         );
+        assert!(summary.contains("penalty_status=applied"));
+        assert!(summary.contains("penalty_height=44"));
     }
 }

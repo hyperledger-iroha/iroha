@@ -1,62 +1,50 @@
-//! Unified XOR settlement helpers used by block production.
+//! Deterministic settlement pricing helpers.
 //!
 //! The implementation here wraps the primitives provided by the
 //! `settlement_router` crate so the rest of `iroha_core` interacts with a
 //! single façade.  The façade keeps the logic deterministic and hides
-//! serialization details (Norito receipts, decimal arithmetic) from the rest of
-//! the code base.  Integration with Kura buffers and swap execution will be
-//! layered on top in follow-up patches.
-
-use std::collections::BTreeMap;
-
+//! decimal arithmetic from the rest of the code base. Pricing results are not
+//! execution receipts and never authorize an XOR balance or reserve change.
 use iroha_config::parameters::actual as config;
-use iroha_crypto::HashOf;
-use iroha_data_model::{
-    asset::AssetDefinitionId, block::consensus::LaneSettlementReceipt,
-    transaction::SignedTransaction,
-};
-use rust_decimal::{Decimal, prelude::FromPrimitive};
+use iroha_primitives::numeric::{Numeric, Quantity};
 pub use settlement_router::VolatilityBucket;
 use settlement_router::{
-    MicroXor, ShadowPriceCalculator,
+    BufferPolicyError, SettlementReceiptError, ShadowPriceCalculator, ShadowPriceError,
+    XorQuantity,
     config::SettlementConfig,
     haircut::{HaircutTier, LiquidityProfile},
     policy::{BufferPolicy, BufferStatus},
     receipt::SettlementReceipt,
 };
 use time::Duration as TimeDuration;
-
 /// Error returned when quoting settlement amounts fails.
-#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum QuoteError {
-    /// Local token amounts exceeded the Decimal range.
-    #[error("local amount {0} cannot be represented as Decimal")]
-    LocalAmountOverflow(u128),
-    /// TWAP was zero, producing an undefined price.
-    #[error("twap price must be non-zero")]
-    ZeroTwap,
+    /// Shadow-price calculation failed.
+    #[error(transparent)]
+    Price(#[from] ShadowPriceError),
+    /// Receipt construction failed.
+    #[error(transparent)]
+    Receipt(#[from] SettlementReceiptError),
 }
-
 /// Result of a settlement quote.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub struct SettlementQuote {
     /// Shadow price output used for buffer debits.
     pub receipt: SettlementReceipt,
-    /// XOR due immediately after the inclusion (micro units).
-    pub xor_due: Decimal,
-    /// XOR expected after haircuts (micro units).
-    pub xor_after_haircut: Decimal,
+    /// Exact XOR due immediately after inclusion.
+    pub xor_due: XorQuantity,
+    /// Exact XOR expected after haircuts.
+    pub xor_after_haircut: XorQuantity,
     /// Effective safety margin (base + volatility) in basis points.
     pub effective_epsilon_bps: u16,
 }
-
 /// Deterministic XOR settlement engine.
 #[derive(Debug, Clone)]
 pub struct SettlementEngine {
     calculator: ShadowPriceCalculator,
     buffer_policy: BufferPolicy,
 }
-
 fn duration_from_std(duration: std::time::Duration) -> TimeDuration {
     let secs = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
     let mut converted = TimeDuration::seconds(secs);
@@ -65,7 +53,6 @@ fn duration_from_std(duration: std::time::Duration) -> TimeDuration {
     }
     converted
 }
-
 impl SettlementEngine {
     /// Create an engine using roadmap defaults (60s TWAP, 25 bps margin,
     /// 72 h buffer horizon).  Used primarily in tests.
@@ -73,7 +60,6 @@ impl SettlementEngine {
     pub fn new_roadmap_default() -> Self {
         Self::from_router_config(&config::Router::default())
     }
-
     /// Create an engine from configuration provided via `iroha_config`.
     #[must_use]
     pub fn from_router_config(router: &config::Router) -> Self {
@@ -93,258 +79,141 @@ impl SettlementEngine {
             buffer_policy,
         }
     }
-
     /// Access the current buffer policy thresholds.
     #[must_use]
     pub const fn buffer_policy(&self) -> &BufferPolicy {
         &self.buffer_policy
     }
-
     /// Evaluate the remaining buffer against the configured guard rails.
-    #[must_use]
-    pub fn evaluate_buffer(&self, remaining: &MicroXor, capacity: &MicroXor) -> BufferStatus {
+    ///
+    /// # Errors
+    /// Returns a buffer-policy error if configured thresholds are invalid or exact
+    /// threshold arithmetic fails. Zero capacity instead returns `Ok(Halt)`.
+    pub fn evaluate_buffer(
+        &self,
+        remaining: &XorQuantity,
+        capacity: &XorQuantity,
+    ) -> Result<BufferStatus, BufferPolicyError> {
         self.buffer_policy.evaluate(remaining, capacity)
     }
-
     /// Access the current settlement configuration used by this engine.
     #[must_use]
     pub const fn config(&self) -> &SettlementConfig {
         self.calculator.config()
     }
-
-    /// Quote a settlement given the local gas amount (micro units), a TWAP
-    /// price, and the liquidity profile of the conversion path.
+    /// Check that this retained engine is exactly the deterministic derivative
+    /// of the State-owned router configuration.
+    ///
+    /// The complete State commitment owner can use this check before omitting
+    /// the engine's duplicate derived fields from its canonical row set.
+    #[must_use]
+    pub fn matches_router_config(&self, router: &config::Router) -> bool {
+        let expected = Self::from_router_config(router);
+        self.config() == expected.config() && self.buffer_policy() == expected.buffer_policy()
+    }
+    /// Quote a settlement from an exact local gas-token amount, a positive
+    /// local-token-per-XOR TWAP, and the conversion path's liquidity profile.
     ///
     /// # Errors
     ///
-    /// Returns [`QuoteError::LocalAmountOverflow`] if the provided micro amount
-    /// does not fit into the internal decimal representation, or
-    /// [`QuoteError::ZeroTwap`] when the time-weighted price is zero.
+    /// Returns a stable error when price arithmetic or timestamp validation fails. No implicit
+    /// fixed-unit conversion, rounding, or saturation is performed at this consensus boundary.
     pub fn quote(
         &self,
         source_id: [u8; 32],
-        local_amount_micro: u128,
-        twap_local_per_xor: Decimal,
+        local_amount: Quantity,
+        twap_local_per_xor: &Numeric,
         liquidity: LiquidityProfile,
         volatility: VolatilityBucket,
         timestamp_ms: u64,
     ) -> Result<SettlementQuote, QuoteError> {
-        let local_decimal = Decimal::from_u128(local_amount_micro)
-            .ok_or(QuoteError::LocalAmountOverflow(local_amount_micro))?;
-
-        if twap_local_per_xor.is_zero() {
-            return Err(QuoteError::ZeroTwap);
-        }
-
         let shadow = self.calculator.compute(
-            local_decimal,
+            &local_amount,
             twap_local_per_xor,
             HaircutTier::new(liquidity),
             volatility,
-        );
+        )?;
         let effective_epsilon_bps = self.calculator.effective_epsilon_bps(volatility);
-
         let receipt = SettlementReceipt::new_with_timestamp_ms(
             source_id,
-            local_amount_micro,
+            local_amount,
             &shadow,
             timestamp_ms,
-        );
-
+        )?;
         Ok(SettlementQuote {
-            xor_due: Decimal::from(shadow.xor_due),
-            xor_after_haircut: Decimal::from(shadow.xor_with_haircut),
+            xor_due: shadow.xor_due,
+            xor_after_haircut: shadow.xor_with_haircut,
             effective_epsilon_bps,
             receipt,
         })
     }
 }
-
-/// Pending settlement record keyed by transaction hash.
-#[derive(Debug, Clone)]
-pub struct PendingSettlement {
-    /// Caller-specified source identifier (typically transaction hash bytes).
-    pub source_id: [u8; 32],
-    /// Asset definition backing the local gas token.
-    pub asset_definition_id: AssetDefinitionId,
-    /// Local gas-token amount debited (micro units).
-    pub local_amount_micro: u128,
-    /// XOR amount booked immediately (micro units).
-    pub xor_due_micro: u128,
-    /// XOR amount expected after haircuts (micro units).
-    pub xor_after_haircut_micro: u128,
-    /// Variance between due and post-haircut XOR (micro units).
-    pub xor_variance_micro: u128,
-    /// UTC timestamp associated with the transaction (milliseconds).
-    pub timestamp_ms: u64,
-    /// Liquidity profile applied during settlement.
-    pub liquidity_profile: LiquidityProfile,
-    /// Volatility bucket applied when computing the safety margin.
-    pub volatility_bucket: VolatilityBucket,
-    /// TWAP value used when quoting the settlement.
-    pub twap_local_per_xor: Decimal,
-    /// Basis-point safety margin applied when quoting.
-    pub epsilon_bps: u16,
-    /// TWAP window length (seconds) used when computing the quote.
-    pub twap_window_seconds: u32,
-    /// UTC timestamp for the oracle price sample used during quoting (milliseconds).
-    pub oracle_timestamp_ms: u64,
-}
-
-impl PendingSettlement {
-    /// Convert the pending record into a lane-level settlement receipt.
-    #[must_use]
-    pub fn into_lane_receipt(self) -> LaneSettlementReceipt {
-        LaneSettlementReceipt {
-            source_id: self.source_id,
-            local_amount_micro: self.local_amount_micro,
-            xor_due_micro: self.xor_due_micro,
-            xor_after_haircut_micro: self.xor_after_haircut_micro,
-            xor_variance_micro: self.xor_variance_micro,
-            timestamp_ms: self.timestamp_ms,
-        }
-    }
-}
-
-/// Accumulates settlement receipts for transactions processed in the current block.
-#[derive(Debug, Default, Clone)]
-pub struct SettlementAccumulator {
-    records: BTreeMap<HashOf<SignedTransaction>, PendingSettlement>,
-}
-
-impl SettlementAccumulator {
-    /// Record a settlement receipt for the given transaction hash.
-    pub fn record(&mut self, tx_hash: HashOf<SignedTransaction>, record: PendingSettlement) {
-        self.records.insert(tx_hash, record);
-    }
-
-    /// Drain the accumulated receipts, returning ownership of the internal map.
-    pub fn drain(&mut self) -> BTreeMap<HashOf<SignedTransaction>, PendingSettlement> {
-        core::mem::take(&mut self.records)
-    }
-
-    /// Whether the accumulator currently stores no receipts.
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use iroha_crypto::Hash;
-    use iroha_data_model::domain::DomainId;
-    use settlement_router::MicroXor;
-
     use super::*;
-
-    fn micro(value: i64) -> MicroXor {
-        MicroXor::new(Decimal::from(value))
+    fn xor(value: &str) -> XorQuantity {
+        value.parse().expect("canonical XOR quantity")
     }
-
     #[test]
     fn quote_roadmap_defaults() {
         let engine = SettlementEngine::new_roadmap_default();
         let quote = engine
             .quote(
                 [0x11; 32],
-                2_000_000, // local micro units
-                Decimal::new(50, 0),
+                Quantity::from(2_000_000_u64),
+                &(Numeric::from(50_u32)),
                 LiquidityProfile::Tier2,
                 VolatilityBucket::Stable,
                 1,
             )
             .expect("quote must succeed");
-
-        assert!(quote.xor_due > Decimal::ZERO);
+        assert!(quote.xor_due > XorQuantity::zero());
         assert!(quote.xor_after_haircut <= quote.xor_due);
-        assert_eq!(quote.receipt.local_amount_micro, 2_000_000);
+        assert_eq!(quote.receipt.local_amount, Quantity::from(2_000_000_u64));
         assert_eq!(quote.effective_epsilon_bps, 25);
     }
-
     #[test]
-    fn zero_twap_errors() {
+    fn non_positive_twap_errors() {
         let engine = SettlementEngine::new_roadmap_default();
-        let err = engine
-            .quote(
-                [0xFF; 32],
-                1_000,
-                Decimal::ZERO,
-                LiquidityProfile::Tier1,
-                VolatilityBucket::Stable,
-                1,
-            )
-            .expect_err("zero twap should fail");
-        matches!(err, QuoteError::ZeroTwap);
+        for twap in [Numeric::zero(), "-1".parse().expect("negative numeric")] {
+            assert_eq!(
+                engine.quote(
+                    [0xFF; 32],
+                    Quantity::from(1_000_u32),
+                    &twap,
+                    LiquidityProfile::Tier1,
+                    VolatilityBucket::Stable,
+                    1,
+                ),
+                Err(QuoteError::Price(ShadowPriceError::NonPositiveTwap))
+            );
+        }
     }
-
-    #[test]
-    fn accumulator_records_and_drains() {
-        let mut accumulator = SettlementAccumulator::default();
-        let tx_hash: HashOf<SignedTransaction> =
-            HashOf::from_untyped_unchecked(Hash::prehashed([0x11; Hash::LENGTH]));
-        let record = PendingSettlement {
-            source_id: [0x22; 32],
-            asset_definition_id: iroha_data_model::asset::AssetDefinitionId::new(
-                DomainId::try_new("sora", "universal").unwrap(),
-                "xor".parse().unwrap(),
-            ),
-            local_amount_micro: 10,
-            xor_due_micro: 7,
-            xor_after_haircut_micro: 6,
-            xor_variance_micro: 1,
-            timestamp_ms: 42,
-            liquidity_profile: LiquidityProfile::Tier1,
-            volatility_bucket: VolatilityBucket::Stable,
-            twap_local_per_xor: Decimal::ONE,
-            epsilon_bps: 25,
-            twap_window_seconds: 60,
-            oracle_timestamp_ms: 40,
-        };
-        let record_copy = record.clone();
-        accumulator.record(tx_hash, record);
-        let drained = accumulator.drain();
-        assert!(accumulator.is_empty());
-        let entry = drained.get(&tx_hash).expect("record present");
-        assert_eq!(entry.local_amount_micro, record_copy.local_amount_micro);
-        assert_eq!(entry.xor_due_micro, record_copy.xor_due_micro);
-        assert_eq!(
-            entry.xor_after_haircut_micro,
-            record_copy.xor_after_haircut_micro
-        );
-        assert_eq!(entry.xor_variance_micro, record_copy.xor_variance_micro);
-        assert_eq!(entry.timestamp_ms, record_copy.timestamp_ms);
-        let receipt = entry.clone().into_lane_receipt();
-        assert_eq!(receipt.source_id, record_copy.source_id);
-        assert_eq!(receipt.xor_variance_micro, record_copy.xor_variance_micro);
-    }
-
     #[test]
     fn evaluate_buffer_matches_policy_thresholds() {
         let engine = SettlementEngine::new_roadmap_default();
-        let capacity = micro(1_000_000);
-
+        let capacity = xor("1000000");
         assert_eq!(
-            engine.evaluate_buffer(&micro(2_000_000), &capacity),
-            BufferStatus::Normal
+            engine.evaluate_buffer(&xor("2000000"), &capacity),
+            Ok(BufferStatus::Normal)
         );
         assert_eq!(
-            engine.evaluate_buffer(&micro(700_000), &capacity),
-            BufferStatus::Alert
+            engine.evaluate_buffer(&xor("700000"), &capacity),
+            Ok(BufferStatus::Alert)
         );
         assert_eq!(
-            engine.evaluate_buffer(&micro(200_000), &capacity),
-            BufferStatus::Throttle
+            engine.evaluate_buffer(&xor("200000"), &capacity),
+            Ok(BufferStatus::Throttle)
         );
         assert_eq!(
-            engine.evaluate_buffer(&micro(50_000), &capacity),
-            BufferStatus::XorOnly
+            engine.evaluate_buffer(&xor("50000"), &capacity),
+            Ok(BufferStatus::XorOnly)
         );
         assert_eq!(
-            engine.evaluate_buffer(&micro(10_000), &capacity),
-            BufferStatus::Halt
+            engine.evaluate_buffer(&xor("10000"), &capacity),
+            Ok(BufferStatus::Halt)
         );
     }
-
     #[test]
     fn engine_from_router_config_applies_knobs() {
         let router = config::Router {
@@ -356,7 +225,6 @@ mod tests {
             twap_window: std::time::Duration::from_secs(90),
             buffer_horizon_hours: 96,
         };
-
         let engine = SettlementEngine::from_router_config(&router);
         assert_eq!(engine.config().epsilon.as_u16(), 75);
         assert_eq!(
@@ -368,5 +236,37 @@ mod tests {
         assert_eq!(engine.buffer_policy().throttle, 60);
         assert_eq!(engine.buffer_policy().xor_only, 40);
         assert_eq!(engine.buffer_policy().halt, 5);
+    }
+    #[test]
+    fn engine_derivation_check_covers_every_router_input() {
+        type RouterMutation = (&'static str, fn(&mut config::Router));
+        let baseline = config::Router::default();
+        let engine = SettlementEngine::from_router_config(&baseline);
+        assert!(engine.matches_router_config(&baseline));
+        let changes: [RouterMutation; 7] = [
+            ("twap_window", |config| {
+                config.twap_window += std::time::Duration::from_secs(1)
+            }),
+            ("epsilon_bps", |config| config.epsilon_bps += 1),
+            ("buffer_alert_pct", |config| config.buffer_alert_pct += 1),
+            ("buffer_throttle_pct", |config| {
+                config.buffer_throttle_pct += 1
+            }),
+            ("buffer_xor_only_pct", |config| {
+                config.buffer_xor_only_pct += 1
+            }),
+            ("buffer_halt_pct", |config| config.buffer_halt_pct += 1),
+            ("buffer_horizon_hours", |config| {
+                config.buffer_horizon_hours += 1
+            }),
+        ];
+        for (name, change) in changes {
+            let mut altered = baseline;
+            change(&mut altered);
+            assert!(
+                !engine.matches_router_config(&altered),
+                "{name} must change the derived engine"
+            );
+        }
     }
 }

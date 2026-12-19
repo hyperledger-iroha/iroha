@@ -1,14 +1,10 @@
 //! Proof verification events (ZK) for the data event stream.
-
-use iroha_data_model_derive::model;
-
 pub use self::model::*;
 use super::*;
-
+use iroha_data_model_derive::model;
 #[model]
 mod model {
     use super::*;
-
     /// Proof verification outcome events.
     #[derive(
         Debug,
@@ -22,7 +18,9 @@ mod model {
         Encode,
         iroha_schema::IntoSchema,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[event_set(schema_name = "iroha_data_model::events::data::proof::model::ProofEventSet")]
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::events::data::proof::model::ProofEvent")]
     pub enum ProofEvent {
         /// Proof verified successfully.
         Verified(ProofVerified),
@@ -31,11 +29,20 @@ mod model {
         /// Proof records were pruned due to retention policy.
         Pruned(ProofPruned),
     }
-
     /// A proof verification success event payload.
     #[derive(
-        Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, iroha_schema::IntoSchema,
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Decode,
+        Encode,
+        iroha_schema::IntoSchema,
+        norito::NoritoSchema,
     )]
+    #[norito_schema(name = "iroha_data_model::events::data::proof::model::ProofVerified")]
     pub struct ProofVerified {
         /// Proof identifier (backend + proof hash).
         pub id: crate::proof::ProofId,
@@ -49,11 +56,20 @@ mod model {
         /// Bound to the transaction `call_hash` via audit fields and used for operator correlation.
         pub envelope_hash: Option<[u8; 32]>,
     }
-
     /// A proof verification failure event payload.
     #[derive(
-        Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, iroha_schema::IntoSchema,
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Decode,
+        Encode,
+        iroha_schema::IntoSchema,
+        norito::NoritoSchema,
     )]
+    #[norito_schema(name = "iroha_data_model::events::data::proof::model::ProofRejected")]
     pub struct ProofRejected {
         /// Proof identifier (backend + proof hash).
         pub id: crate::proof::ProofId,
@@ -66,11 +82,20 @@ mod model {
         /// Hash of the verification envelope payload (e.g., Norito TLV body) when available.
         pub envelope_hash: Option<[u8; 32]>,
     }
-
     /// A proof retention event payload.
     #[derive(
-        Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, iroha_schema::IntoSchema,
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Decode,
+        Encode,
+        iroha_schema::IntoSchema,
+        norito::NoritoSchema,
     )]
+    #[norito_schema(name = "iroha_data_model::events::data::proof::model::ProofPruned")]
     pub struct ProofPruned {
         /// Backend identifier whose registry entries were pruned.
         pub backend: String,
@@ -91,12 +116,21 @@ mod model {
         /// Origin of the pruning run.
         pub origin: ProofPruneOrigin,
     }
-
     /// Source of a proof pruning pass.
     #[derive(
-        Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, iroha_schema::IntoSchema,
+        Debug,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Decode,
+        Encode,
+        iroha_schema::IntoSchema,
+        norito::NoritoSchema,
     )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[norito_schema(name = "iroha_data_model::events::data::proof::model::ProofPruneOrigin")]
     pub enum ProofPruneOrigin {
         /// Retention enforcement triggered while inserting a new proof record.
         Insert,
@@ -105,7 +139,6 @@ mod model {
     }
 }
 
-#[cfg(feature = "json")]
 impl_json_via_norito_bytes!(
     ProofEvent,
     ProofVerified,
@@ -113,12 +146,10 @@ impl_json_via_norito_bytes!(
     ProofPruned,
     ProofPruneOrigin
 );
-
 /// Prelude exports for proof events
 pub mod prelude {
     pub use super::{ProofEvent, ProofPruneOrigin, ProofPruned, ProofRejected, ProofVerified};
 }
-
 // Convenience constructors for common event-set presets
 impl ProofEventSet {
     /// A set that matches only `Verified` events.
@@ -130,3 +161,6 @@ impl ProofEventSet {
         Self::Rejected
     }
 }
+
+#[cfg(test)]
+mod captured_event_boundary_identity_tests;

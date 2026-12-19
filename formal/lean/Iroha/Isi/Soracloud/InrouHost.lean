@@ -1,0 +1,249 @@
+import Iroha.Isi.Soracloud.ReconcileFacts
+
+/-!
+# Inrou hosts
+
+`AdvertiseSoracloudInrouHost`, `WithdrawSoracloudInrouHost` and `ReconcileSoracloudInrouPlacements`.
+-/
+
+namespace Iroha.Isi.Soracloud.InrouHost
+
+/-- `require_soracloud_runtime_authority`. -/
+def runtimeAuthority (a : AccountId) : Prog State Unit := do
+  let w ← view
+  require (w.authz.holds a manage || w.fam.env.activeValidator a) .unauthorized
+
+theorem runtimeAuthority_ok (a) (w w' : W) {u : Unit} : (runtimeAuthority a).run w = .ok (u, w') ↔
+    (w.authz.holds a manage = true ∨ w.fam.env.activeValidator a = true) ∧ w' = w := by
+  isi_ok [runtimeAuthority]
+
+theorem runtimeAuthority_within (a) : (runtimeAuthority a).Within Effects.tables := by
+  unfold runtimeAuthority; effects
+
+def withHosts (s : State) (hs : List Host) : State := { s with inrou := { s.inrou with hosts := hs } }
+
+def putHost (s : State) (h : Host) : State :=
+  withHosts s (h :: s.inrou.hosts.filter (·.validator != h.validator))
+def dropHost (s : State) (a : AccountId) : State :=
+  withHosts s (s.inrou.hosts.filter (·.validator != a))
+
+namespace Advertise
+structure Args where
+  host : Host
+  signed : AccountId → Bool
+
+/-- A live, nonregressing heartbeat with the exact same host descriptor. -/
+def refreshOnly (s : State) (h : Host) : Bool :=
+  match s.inrou.hosts.find? (·.validator == h.validator) with
+  | none => false
+  | some prev =>
+    prev.canHost s.env.nowMs && h.canHost s.env.nowMs &&
+      decide (prev.advertisedAt ≤ h.advertisedAt) &&
+      decide (prev.heartbeatExpires ≤ h.heartbeatExpires) &&
+      h == { prev with advertisedAt := h.advertisedAt, heartbeatExpires := h.heartbeatExpires }
+
+def after (s : State) (h : Host) : Option State :=
+  if refreshOnly s h then some (putHost s h) else (putHost s h).reconcile
+
+theorem frame {s s' : State} {h : Host} (hs : after s h = some s') :
+    s'.env = s.env ∧ s'.seq = s.seq ∧ s'.svc = s.svc ∧ s'.hf = s.hf ∧
+      s'.agents = s.agents ∧ s'.models = s.models := by
+  unfold after at hs
+  split at hs
+  · cases hs; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+  · exact reconcile_frame (s := putHost s h) hs
+
+def exec (a : AccountId) (x : Args) : Prog State Unit := do
+  runtimeAuthority a
+  let w ← view
+  require (w.fam.env.activeValidator a) .unauthorized
+  require (x.host.validator == a) .malformed
+  require x.host.valid .malformed
+  require (w.fam.env.peerBound a x.host.peer) .policy
+  require (x.signed a) .verification
+  let s ← expect (after w.fam x.host) .policy
+  setFam s
+
+def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
+  (w.authz.holds a manage = true ∨ w.fam.env.activeValidator a = true) ∧
+  w.fam.env.activeValidator a = true ∧ x.host.validator = a ∧ x.host.valid = true ∧
+  w.fam.env.peerBound a x.host.peer = true ∧ x.signed a = true ∧
+  ∃ s, after w.fam x.host = some s ∧ w' = { w with fam := s }
+
+theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔ Step a x w w' := by
+  isi_ok [exec, Step, runtimeAuthority_ok]
+theorem within (a x) : (exec a x).Within Effects.tables := by
+  unfold exec; effects [runtimeAuthority_within]
+
+/-- Only an active validator, only for itself, only with its bound peer. -/
+theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
+    w.fam.env.activeValidator a = true ∧ x.host.validator = a ∧
+      w.fam.env.peerBound a x.host.peer = true ∧ x.signed a = true := by
+  obtain ⟨_, h1, h2, _, h3, h4, _⟩ := (ok ..).1 h
+  exact ⟨h1, h2, h3, h4⟩
+
+/-- A heartbeat changes only the advertising host. No stale sweep runs in this branch. -/
+theorem refresh_keeps {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w'))
+    (hh : refreshOnly w.fam x.host = true) :
+    w'.fam = putHost w.fam x.host ∧ (PlacementsCurrent w.fam → PlacementsCurrent w'.fam) := by
+  obtain ⟨_, _, _, _, _, _, s, hs, rfl⟩ := (ok ..).1 h
+  unfold after at hs
+  rw [if_pos hh] at hs
+  cases hs
+  exact ⟨rfl, fun hc => hc⟩
+
+/-- A full reconciliation sweeps stale adverts, former revisions and expired leases. -/
+theorem reconciled {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
+    refreshOnly w.fam x.host = false →
+    PlacementsCurrent w'.fam ∧ w'.fam.svc = w.fam.svc ∧ w'.fam.seq = w.fam.seq ∧
+      ∀ y ∈ w'.fam.inrou.hosts, w.fam.env.peerBound y.validator y.peer = true ∧
+        y.canHost w.fam.env.nowMs = true := by
+  intro hh
+  obtain ⟨_, _, _, _, _, _, s, hs, rfl⟩ := (ok ..).1 h
+  simp only [after, hh, Bool.false_eq_true, if_false] at hs
+  obtain ⟨_, e2, e3, _⟩ := reconcile_frame hs
+  exact ⟨reconcile_current hs, e3, e2, fun y hy => ⟨(reconcile_hosts hs y hy).2.2,
+    (reconcile_hosts hs y hy).2.1⟩⟩
+end Advertise
+
+namespace Withdraw
+structure Args where
+  validator : AccountId
+  signed : AccountId → Bool
+
+def exec (a : AccountId) (x : Args) : Prog State Unit := do
+  runtimeAuthority a
+  let w ← view
+  require (w.fam.env.activeValidator a) .unauthorized
+  require (x.validator == a) .malformed
+  require (x.signed a) .verification
+  let s ← expect (dropHost w.fam x.validator).reconcile .policy
+  setFam s
+
+def Step (a : AccountId) (x : Args) (w w' : W) : Prop :=
+  (w.authz.holds a manage = true ∨ w.fam.env.activeValidator a = true) ∧
+  w.fam.env.activeValidator a = true ∧ x.validator = a ∧ x.signed a = true ∧
+  ∃ s, (dropHost w.fam x.validator).reconcile = some s ∧ w' = { w with fam := s }
+
+theorem ok (a x) (w w' : W) : (exec a x).run w = .ok ((), w') ↔ Step a x w w' := by
+  isi_ok [exec, Step, runtimeAuthority_ok]
+theorem within (a x) : (exec a x).Within Effects.tables := by
+  unfold exec; effects [runtimeAuthority_within]
+theorem authority {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
+    w.fam.env.activeValidator a = true ∧ x.validator = a ∧ x.signed a = true := by
+  obtain ⟨_, h1, h2, h3, _⟩ := (ok ..).1 h
+  exact ⟨h1, h2, h3⟩
+
+/-- The advert is gone and the placements are reconciled. -/
+theorem removed {a x} {w w' : W} (h : (exec a x).run w = .ok ((), w')) :
+    (∀ y ∈ w'.fam.inrou.hosts, y.validator ≠ a) ∧ PlacementsCurrent w'.fam ∧
+      w'.fam.seq = w.fam.seq := by
+  obtain ⟨_, _, e, _, s, hs, rfl⟩ := (ok ..).1 h
+  refine ⟨fun y hy => ?_, reconcile_current hs, (reconcile_frame hs).2.1⟩
+  have := (reconcile_hosts hs y hy).1
+  have := (List.mem_filter.1 (show y ∈ w.fam.inrou.hosts.filter (·.validator != x.validator) from
+    this)).2
+  rw [bne_iff_ne, e] at this
+  exact this
+end Withdraw
+
+namespace Reconcile
+def exec (a : AccountId) : Prog State Unit := do
+  runtimeAuthority a
+  let w ← view
+  let s ← expect w.fam.reconcile .policy
+  setFam s
+
+theorem ok (a) (w w' : W) : (exec a).run w = .ok ((), w') ↔
+    (w.authz.holds a manage = true ∨ w.fam.env.activeValidator a = true) ∧
+    ∃ s, w.fam.reconcile = some s ∧ w' = { w with fam := s } := by
+  isi_ok [exec, runtimeAuthority_ok]
+theorem within (a) : (exec a).Within Effects.tables := by
+  unfold exec; effects [runtimeAuthority_within]
+theorem authority {a} {w w' : W} (h : (exec a).run w = .ok ((), w')) :
+    w.authz.holds a manage = true ∨ w.fam.env.activeValidator a = true := ((ok ..).1 h).1
+theorem reconciled {a} {w w' : W} (h : (exec a).run w = .ok ((), w')) :
+    PlacementsCurrent w'.fam ∧ w'.fam.svc = w.fam.svc ∧ w'.fam.seq = w.fam.seq := by
+  obtain ⟨_, s, hs, rfl⟩ := (ok ..).1 h
+  exact ⟨reconcile_current hs, (reconcile_frame hs).2.2.1, (reconcile_frame hs).2.1⟩
+
+/-- All retained replicas count against capacity before new selection. Each keeps its
+validator, peer, ISA and incarnation, even while the service is unavailable. -/
+theorem keeps_hosts {a} {w w' : W} (h : (exec a).run w = .ok ((), w')) :
+    ∃ cs reserved, w.fam.contexts = some cs ∧ reserveAll cs (fun _ => {}) = some reserved ∧
+      (∀ v, (reserved v).replicas =
+        ((cs.flatMap Ctx.retained).filter (·.validator == v)).length) ∧
+      ∀ c ∈ cs, ∀ slot p, 1 ≤ slot → slot ≤ c.bundle.replicas →
+      c.previous slot = some p → ∃ m m' rec, w.fam.placeService reserved m c = some (m', rec) ∧
+        ∃ q ∈ rec.placements, q.validator = p.validator ∧ q.peer = p.peer ∧
+          q.incarnation = p.incarnation ∧ q.isa = p.isa ∧ q.slot = p.slot ∧
+          (c.serving = false → q.available = false) := by
+  obtain ⟨_, s, hs, rfl⟩ := (ok ..).1 h
+  obtain ⟨cs, reserved, rs, hc, hr, hp, _, _⟩ := reconcile_spec hs
+  refine ⟨cs, reserved, hc, hr, ?_, ?_⟩
+  · intro v
+    simpa using reserveAll_count v hr
+  intro c hcm slot p h1 h2 hprev
+  suffices hh : ∀ (cs : List Ctx) (m : UsageMap) (rs : List PlacementRecord),
+      w.fam.placeAll reserved cs m = some rs → c ∈ cs →
+      ∃ m₀ m' rec, w.fam.placeService reserved m₀ c = some (m', rec) by
+    obtain ⟨m, m', rec, hrec⟩ := hh cs reserved rs hp hcm
+    refine ⟨m, m', rec, hrec, _, placeService_retains hrec h1 h2 hprev,
+      rfl, rfl, rfl, rfl, rfl, ?_⟩
+    intro hstop
+    simp [hstop]
+  intro cs
+  induction cs with
+  | nil => intro _ _ _ hm; cases hm
+  | cons c' cs ih =>
+    intro m rs hpa hm
+    unfold State.placeAll at hpa
+    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at hpa
+    obtain ⟨⟨m', rec⟩, h0, rest, hrest, _⟩ := hpa
+    rcases List.mem_cons.1 hm with rfl | hm
+    · exact ⟨m, m', rec, h0⟩
+    · exact ih _ _ hrest hm
+end Reconcile
+
+isi "soracloud::AdvertiseSoracloudInrouHost" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::AdvertiseSoracloudInrouHost {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn require_soracloud_runtime_authority(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn is_active_public_lane_validator(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn soracloud_validator_has_active_peer_binding(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_inrou_host_capability(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn inrou_host_heartbeat_only(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
+    "crates/iroha_data_model/src/soracloud/hosting.rs::impl SoraInrouHostCapabilityRecordV1 {"]
+  model := Advertise.exec
+  characterization := [Advertise.ok]
+  effects := [Advertise.within]
+  authority := [Advertise.authority]
+  invariant := [Advertise.reconciled, Advertise.refresh_keeps]
+
+isi "soracloud::WithdrawSoracloudInrouHost" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::WithdrawSoracloudInrouHost {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn verify_inrou_host_withdraw_provenance(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements("]
+  model := Withdraw.exec
+  characterization := [Withdraw.ok]
+  effects := [Withdraw.within]
+  authority := [Withdraw.authority]
+  invariant := [Withdraw.removed]
+
+isi "soracloud::ReconcileSoracloudInrouPlacements" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/soracloud.rs::impl Execute for isi::ReconcileSoracloudInrouPlacements {",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn record_inrou_service_placement(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn reconcile_inrou_service_placements(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn retain_inrou_replica_placement_for_lease(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn select_inrou_replica_placement(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_replica_selection_digest(",
+    "crates/iroha_core/src/soracloud_runtime.rs::pub fn inrou_bundle_per_replica_storage_bytes(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn exact_inrou_placement_host_is_eligible(",
+    "crates/iroha_core/src/smartcontracts/isi/soracloud.rs::fn active_inrou_service_versions("]
+  model := Reconcile.exec
+  characterization := [Reconcile.ok]
+  effects := [Reconcile.within]
+  authority := [Reconcile.authority]
+  invariant := [Reconcile.reconciled, Reconcile.keeps_hosts]
+
+end Iroha.Isi.Soracloud.InrouHost

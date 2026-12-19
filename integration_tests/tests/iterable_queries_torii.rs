@@ -1,18 +1,16 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Additional Torii iterable query checks exercising server-side batching and
 //! multiple item types (blocks, transactions).
-
-use std::{thread::sleep, time::Duration};
-
 use eyre::{Result, WrapErr};
 use integration_tests::sandbox;
-use iroha::data_model::prelude::*;
-// use iroha_data_model::query::builder::QueryBuilderExt as _; // trait extension not needed in this test
-use iroha_data_model::query::dsl::SelectorTuple;
+use iroha::{
+    collections::{Collection, ListQuery},
+    data_model::prelude::*,
+};
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::name::Name;
 use iroha_test_network::NetworkBuilder;
-use nonzero_ext::nonzero;
 use sandbox::start_network_blocking_or_skip as start_network_or_skip;
-
+use std::{thread::sleep, time::Duration};
 fn is_permission_grant_repetition(
     err: &eyre::Report,
     expected: &iroha::data_model::permission::Permission,
@@ -21,13 +19,11 @@ fn is_permission_grant_repetition(
         IdBox, ValidationFail,
         isi::{InstructionType, error::InstructionExecutionError},
     };
-
     err.chain().any(|cause| {
         let matches = |repetition: &iroha::data_model::isi::error::RepetitionError| {
             *repetition.instruction() == InstructionType::Grant
                 && matches!(&repetition.id, IdBox::Permission(permission) if permission == expected)
         };
-
         if let Some(InstructionExecutionError::Repetition(repetition)) =
             cause.downcast_ref::<InstructionExecutionError>()
         {
@@ -42,16 +38,8 @@ fn is_permission_grant_repetition(
         false
     })
 }
-
 #[test]
 fn blocks_iterable_start_and_continue() -> Result<()> {
-    use iroha::data_model::query::{
-        QueryBox, QueryOutputBatchBox, QueryWithFilter, QueryWithParams,
-        builder::QueryExecutor as _,
-        dsl::CompoundPredicate,
-        parameters::{FetchSize, QueryParams, Sorting},
-    };
-
     let Some((network, rt)) = start_network_or_skip(
         NetworkBuilder::new(),
         stringify!(blocks_iterable_start_and_continue),
@@ -60,61 +48,57 @@ fn blocks_iterable_start_and_continue() -> Result<()> {
         return Ok(());
     };
     let client = network.client();
-
-    // Submit a small transaction to produce at least one more non-empty block.
-    client.submit_blocking(Register::asset_definition({
-        let __asset_definition_id = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal")?,
-            "blkcheck".parse()?,
-        );
-        AssetDefinition::numeric(__asset_definition_id.clone())
-            .with_name(__asset_definition_id.name().to_string())
-    }))?;
-    rt.block_on(async { network.ensure_blocks(2).await })?;
-
-    // Build an iterable query over block headers with fetch_size = 1
-    let with_filter: QueryWithFilter<BlockHeader> =
-        QueryWithFilter::new_with_query((), CompoundPredicate::PASS, SelectorTuple::default());
-    let boxed: QueryBox<QueryOutputBatchBox> = with_filter.into();
-    let qwp = QueryWithParams::new(
-        &boxed,
-        QueryParams::new(
-            Pagination::default(),
-            Sorting::default(),
-            FetchSize::new(Some(nonzero!(1_u64))),
-        ),
-    );
-
-    let (first_batch, remaining, cursor) = client.start_query(qwp)?;
-    let v = match first_batch.into_iter().next().expect("slice") {
-        QueryOutputBatchBox::BlockHeader(v) => v,
-        other => panic!("unexpected batch variant: {other:?}"),
-    };
-    assert_eq!(v.len(), 1, "expected single header in first batch");
-    // We should have at least one remaining header to fetch (genesis + new block)
-    assert!(remaining >= 1);
-
-    if let Some(cur) = cursor {
-        let (next_batch, _rem2, _next) = <iroha::client::Client as iroha::data_model::query::builder::QueryExecutor>::continue_query(cur)?;
-        let v2 = match next_batch.into_iter().next().expect("slice") {
-            QueryOutputBatchBox::BlockHeader(v) => v,
-            other => panic!("unexpected batch variant: {other:?}"),
-        };
-        assert!(!v2.is_empty(), "expected another header in second batch");
+    // Submit two transactions so the first fetch-size=1 page has a real
+    // continuation even if genesis is not included in the block-header query.
+    for name in ["blkcheck_a", "blkcheck_b"] {
+        client.submit(
+            Register::asset_definition({
+                let __asset_definition_id = AssetDefinitionId::derive_from_components(
+                    DomainId::try_new("wonderland", "universal")?,
+                    name.parse()?,
+                );
+                AssetDefinition::numeric(
+                    __asset_definition_id.clone(),
+                    name.to_owned(),
+                    iroha_data_model::asset::AssetBalancePolicy::Global,
+                    Some(DomainId::try_new("wonderland", "universal")?),
+                )
+            }),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )?;
     }
-
+    rt.block_on(async { network.ensure_blocks(3).await })?;
+    let headers = retry_block_headers(&client)?;
+    assert!(
+        headers.len() >= 2,
+        "expected at least two block headers before testing cursor continuation"
+    );
+    // The native block collection binds continuation to one committed snapshot.
+    let query = ListQuery::new().limit(1);
+    let first = client.list_page(&Collection::ExplorerBlocks, &query)?;
+    assert_eq!(first.items.len(), 1, "expected single header in first page");
+    let next = query
+        .next_page(&first)
+        .expect("expected continuation cursor");
+    let second = client.list_page(&Collection::ExplorerBlocks, &next)?;
+    assert!(
+        !second.items.is_empty(),
+        "expected another header in second page"
+    );
+    let first_height = block_height(&first.items[0])?;
+    let second_height = block_height(&second.items[0])?;
+    assert!(
+        first_height > second_height,
+        "continuation must advance in descending height order"
+    );
     Ok(())
 }
-
 #[test]
 fn transactions_iterable_non_empty() -> Result<()> {
     use std::{
         thread,
         time::{Duration, Instant},
     };
-
-    use iroha::data_model::query::transaction::prelude::FindTransactions;
-
     let Some((network, _rt)) = start_network_or_skip(
         NetworkBuilder::new(),
         stringify!(transactions_iterable_non_empty),
@@ -123,19 +107,17 @@ fn transactions_iterable_non_empty() -> Result<()> {
         return Ok(());
     };
     let client = network.client();
-
     // At minimum, genesis should exist. Poll briefly to allow any background commits
     // to surface before asserting on the iterable query results.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let snapshot = client
-            .query(FindTransactions)
-            .execute_all()
-            .expect("query transactions");
-        if !snapshot.is_empty() {
+            .list(Collection::Transactions, ListQuery::new().limit(1))
+            .next()
+            .transpose()?;
+        if snapshot.is_some() {
             break;
         }
-
         assert!(
             Instant::now() <= deadline,
             "expected at least one committed transaction, found none"
@@ -144,7 +126,6 @@ fn transactions_iterable_non_empty() -> Result<()> {
     }
     Ok(())
 }
-
 #[test]
 fn find_block_headers_descending() -> Result<()> {
     let Some((network, rt)) = start_network_or_skip(
@@ -155,58 +136,71 @@ fn find_block_headers_descending() -> Result<()> {
         return Ok(());
     };
     let client = network.client();
-
     // Submit a couple of extra transactions so we have more than one header
     // even if the block builder batches them together.
-    client.submit_blocking(Register::asset_definition({
-        let __asset_definition_id = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal")?,
-            "blkcheck2".parse()?,
-        );
-        AssetDefinition::numeric(__asset_definition_id.clone())
-            .with_name(__asset_definition_id.name().to_string())
-    }))?;
-    client.submit_blocking(Register::asset_definition({
-        let __asset_definition_id = AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal")?,
-            "blkcheck3".parse()?,
-        );
-        AssetDefinition::numeric(__asset_definition_id.clone())
-            .with_name(__asset_definition_id.name().to_string())
-    }))?;
+    client.submit(
+        Register::asset_definition({
+            let __asset_definition_id = AssetDefinitionId::derive_from_components(
+                DomainId::try_new("wonderland", "universal")?,
+                "blkcheck2".parse()?,
+            );
+            AssetDefinition::numeric(
+                __asset_definition_id.clone(),
+                "blkcheck2".to_owned(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                Some(DomainId::try_new("wonderland", "universal")?),
+            )
+        }),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    client.submit(
+        Register::asset_definition({
+            let __asset_definition_id = AssetDefinitionId::derive_from_components(
+                DomainId::try_new("wonderland", "universal")?,
+                "blkcheck3".parse()?,
+            );
+            AssetDefinition::numeric(
+                __asset_definition_id.clone(),
+                "blkcheck3".to_owned(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                Some(DomainId::try_new("wonderland", "universal")?),
+            )
+        }),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     rt.block_on(async { network.ensure_blocks(3).await })?;
-
     let headers = retry_block_headers(&client)?;
     assert!(headers.len() >= 2, "expected multiple block headers");
-    assert!(headers.windows(2).all(|w| {
-        // Compare block heights explicitly; derived ordering for `BlockHeader`
-        // includes additional fields that do not mirror ledger height.
-        let left_height = w[0].height().get();
-        let right_height = w[1].height().get();
-        left_height >= right_height
-    }));
+    assert!(headers.windows(2).all(|w| w[0] >= w[1]));
     Ok(())
 }
-
-fn retry_block_headers(client: &iroha::client::Client) -> Result<Vec<BlockHeader>> {
+fn block_height(row: &norito::json::Value) -> Result<u64> {
+    row.get("height")
+        .and_then(norito::json::Value::as_u64)
+        .ok_or_else(|| eyre::eyre!("block collection row is missing its numeric height"))
+}
+fn retry_block_headers(client: &iroha::blocking::Client) -> Result<Vec<u64>> {
     const RETRIES: usize = 5;
     const DELAY: Duration = Duration::from_millis(200);
-
     for attempt in 0..RETRIES {
-        match client.query(FindBlockHeaders).execute_all() {
-            Ok(headers) => return Ok(headers),
+        match client.list_page(&Collection::ExplorerBlocks, &ListQuery::new().limit(8)) {
+            Ok(page) => {
+                eyre::ensure!(
+                    page.next_cursor.is_none(),
+                    "bounded fixture block set exceeds eight rows"
+                );
+                return page.items.iter().map(block_height).collect();
+            }
             Err(_err) if attempt + 1 < RETRIES => sleep(DELAY),
             Err(err) => return Err(err.into()),
         }
     }
     unreachable!()
 }
-
 #[test]
 fn find_triggers_includes_registered() -> Result<()> {
     use iroha::data_model::events::time::{ExecutionTime, TimeEventFilter};
     use iroha_test_samples::ALICE_ID;
-
     let Some((network, rt)) = start_network_or_skip(
         NetworkBuilder::new(),
         stringify!(find_triggers_includes_registered),
@@ -215,7 +209,6 @@ fn find_triggers_includes_registered() -> Result<()> {
         return Ok(());
     };
     let client = network.client();
-
     // Register a simple pre-commit time trigger
     let trig_id: TriggerId = "qtrig_iterable".parse()?;
     let key: Name = "iterable_flag".parse()?;
@@ -227,15 +220,19 @@ fn find_triggers_includes_registered() -> Result<()> {
             Repeats::Exactly(1),
             ALICE_ID.clone(),
             TimeEventFilter::new(ExecutionTime::PreCommit),
-        ),
+        )
+        .expect("trigger action fixture satisfies validation invariants"),
     );
-    client.submit_blocking(Register::trigger(trig))?;
+    client.submit(
+        Register::trigger(trig),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     rt.block_on(async { network.ensure_blocks(2).await })?;
-
     // Query triggers and ensure the registered one is present
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let snapshot = loop {
         let snapshot = client
+            .client()
             .query(FindTriggers)
             .execute_all()
             .expect("query triggers");
@@ -255,11 +252,9 @@ fn find_triggers_includes_registered() -> Result<()> {
     );
     Ok(())
 }
-
 #[test]
 fn find_active_trigger_ids_includes_registered() -> Result<()> {
     use iroha_test_samples::ALICE_ID;
-
     let Some((network, rt)) = start_network_or_skip(
         NetworkBuilder::new(),
         stringify!(find_active_trigger_ids_includes_registered),
@@ -273,14 +268,13 @@ fn find_active_trigger_ids_includes_registered() -> Result<()> {
         authority: ALICE_ID.clone(),
     };
     let expected_permission: iroha::data_model::permission::Permission = permission.clone().into();
-    if let Err(err) =
-        client.submit_blocking(Grant::account_permission(permission, ALICE_ID.clone()))
+    if let Err(err) = client.submit(
+        Grant::account_permission(permission, ALICE_ID.clone()),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    ) && !is_permission_grant_repetition(&err, &expected_permission)
     {
-        if !is_permission_grant_repetition(&err, &expected_permission) {
-            return Err(err);
-        }
+        return Err(err);
     }
-
     // Register a by-call trigger that won't fire automatically; keep it active.
     let trig_id: TriggerId = "qtrig_active_ids".parse()?;
     let trig = Trigger::new(
@@ -290,15 +284,19 @@ fn find_active_trigger_ids_includes_registered() -> Result<()> {
             Repeats::Indefinitely,
             ALICE_ID.clone(),
             ExecuteTriggerEventFilter::new().for_trigger(trig_id.clone()),
-        ),
+        )
+        .expect("trigger action fixture satisfies validation invariants"),
     );
-    client.submit_blocking(Register::trigger(trig))?;
+    client.submit(
+        Register::trigger(trig),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     rt.block_on(async { network.ensure_blocks(2).await })?;
-
     // Query active trigger IDs and ensure the one we registered is present.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let snapshot = client
+            .client()
             .query(FindActiveTriggerIds)
             .execute_all()
             .expect("query active trigger ids");
@@ -313,11 +311,9 @@ fn find_active_trigger_ids_includes_registered() -> Result<()> {
     }
     Ok(())
 }
-
 #[test]
 fn burn_trigger_repetitions_removes_from_active_ids() -> Result<()> {
     use iroha_test_samples::ALICE_ID;
-
     let Some((network, rt)) = start_network_or_skip(
         NetworkBuilder::new(),
         stringify!(burn_trigger_repetitions_removes_from_active_ids),
@@ -326,7 +322,6 @@ fn burn_trigger_repetitions_removes_from_active_ids() -> Result<()> {
         return Ok(());
     };
     let client = network.client();
-
     // Register a by-call trigger with Exactly(1) repeat so it stays active until we burn it.
     let trig_id: TriggerId = "qtrig_disable_via_burn".parse()?;
     let trig = Trigger::new(
@@ -336,24 +331,28 @@ fn burn_trigger_repetitions_removes_from_active_ids() -> Result<()> {
             Repeats::Exactly(1),
             ALICE_ID.clone(),
             ExecuteTriggerEventFilter::new().for_trigger(trig_id.clone()),
-        ),
+        )
+        .expect("trigger action fixture satisfies validation invariants"),
     );
-    client.submit_blocking(Register::trigger(trig))?;
+    client.submit(
+        Register::trigger(trig),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     rt.block_on(async { network.ensure_blocks(2).await })?;
-
     // Sanity: trigger id is present among active trigger IDs
-    let ids = client.query(FindActiveTriggerIds).execute_all()?;
+    let ids = client.client().query(FindActiveTriggerIds).execute_all()?;
     assert!(ids.iter().any(|id| id == &trig_id));
-
     // Burn 1 repetition -> reaches zero, core prunes trigger immediately in the burn executor
-    client.submit_blocking(Burn::trigger_repetitions(1, trig_id.clone()))?;
+    client.submit(
+        Burn::trigger_repetitions(1, trig_id.clone()),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     rt.block_on(async { network.ensure_blocks(3).await })?;
-
     // Poll until the trigger is removed from the active set; on slower environments
     // the removal happens asynchronously.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let snapshot = client.query(FindActiveTriggerIds).execute_all()?;
+        let snapshot = client.client().query(FindActiveTriggerIds).execute_all()?;
         if snapshot.iter().all(|id| id != &trig_id) {
             break;
         }
@@ -363,14 +362,11 @@ fn burn_trigger_repetitions_removes_from_active_ids() -> Result<()> {
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-
     Ok(())
 }
-
 #[test]
 fn burn_then_execute_trigger_is_rejected() -> Result<()> {
     use iroha_test_samples::ALICE_ID;
-
     let Some((network, rt)) = start_network_or_skip(
         NetworkBuilder::new(),
         stringify!(burn_then_execute_trigger_is_rejected),
@@ -379,9 +375,8 @@ fn burn_then_execute_trigger_is_rejected() -> Result<()> {
         return Ok(());
     };
     let client = network.client();
-    let torii = client.torii_url.clone();
+    let torii = client.client().endpoint().clone();
     let env_dir = network.env_dir().to_path_buf();
-
     // Register a by-call trigger with Exactly(1) repeat
     let trig_id: TriggerId = "qtrig_burn_then_exec".parse()?;
     let trig = Trigger::new(
@@ -391,10 +386,14 @@ fn burn_then_execute_trigger_is_rejected() -> Result<()> {
             Repeats::Exactly(1),
             ALICE_ID.clone(),
             ExecuteTriggerEventFilter::new().for_trigger(trig_id.clone()),
-        ),
+        )
+        .expect("trigger action fixture satisfies validation invariants"),
     );
     client
-        .submit_blocking(Register::trigger(trig))
+        .submit(
+            Register::trigger(trig),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .wrap_err(format!(
             "register trigger; torii={torii}, env_dir={}",
             env_dir.display()
@@ -404,10 +403,12 @@ fn burn_then_execute_trigger_is_rejected() -> Result<()> {
             "ensure_blocks(2) after trigger registration; torii={torii}, env_dir={}",
             env_dir.display()
         ))?;
-
     // Burn to zero
     client
-        .submit_blocking(Burn::trigger_repetitions(1, trig_id.clone()))
+        .submit(
+            Burn::trigger_repetitions(1, trig_id.clone()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .wrap_err(format!(
             "burn trigger repetitions; torii={torii}, env_dir={}",
             env_dir.display()
@@ -422,12 +423,12 @@ fn burn_then_execute_trigger_is_rejected() -> Result<()> {
         "ensure_blocks_with(total>=3) after burn; torii={torii}, env_dir={}",
         env_dir.display()
     ))?;
-
     // Wait until the trigger disappears from the active set; on slower CI
     // pipelines the removal is observed asynchronously.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let snapshot = client
+            .client()
             .query(FindActiveTriggerIds)
             .execute_all()
             .wrap_err(format!(
@@ -443,26 +444,26 @@ fn burn_then_execute_trigger_is_rejected() -> Result<()> {
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-
-    // Attempt to execute; expect rejection referencing FindError::Trigger(trig_id)
+    // Attempt to execute; expect rejection naming the depleted trigger.
     let err = client
-        .submit_blocking(Instruction::into_instruction_box(Box::new(
-            ExecuteTrigger::new(trig_id.clone()),
-        )))
+        .submit(
+            Instruction::into_instruction_box(Box::new(ExecuteTrigger::new(trig_id.clone()))),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .expect_err("execute should be rejected for depleted trigger");
-    // Inspect deepest cause for FindError::Trigger
-    let downcasted = err
-        .chain()
-        .last()
-        .expect("At least two error causes expected")
-        .downcast_ref::<iroha::data_model::query::error::FindError>();
+    // Admission resolves trigger permissions before execution and rejects the
+    // exact absent trigger without allowing a different validation failure.
+    let expected = format!("permission references unknown trigger `{trig_id}`");
     assert!(
-        matches!(downcasted, Some(iroha::data_model::query::error::FindError::Trigger(id)) if *id == trig_id),
+        err.chain().any(|cause| matches!(
+            cause.downcast_ref::<iroha::data_model::ValidationFail>(),
+            Some(iroha::data_model::ValidationFail::NotPermitted(message)) if message == &expected
+        )),
         "Unexpected error: {err:?}"
     );
-
     // And confirm it's not among active IDs
     let snapshot = client
+        .client()
         .query(FindActiveTriggerIds)
         .execute_all()
         .wrap_err(format!(
@@ -470,6 +471,5 @@ fn burn_then_execute_trigger_is_rejected() -> Result<()> {
             env_dir.display()
         ))?;
     assert!(snapshot.iter().all(|id| id != &trig_id));
-
     Ok(())
 }

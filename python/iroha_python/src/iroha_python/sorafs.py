@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
     Dict,
-    Iterable,
     Mapping,
     MutableMapping,
     Optional,
@@ -21,7 +22,9 @@ from typing import (
     Union,
 )
 
-from ._native import load_crypto_extension
+from iroha_native import load_crypto_extension
+
+from .numeric_v1 import NumericV1Codec
 
 try:
     _crypto: Any = load_crypto_extension()
@@ -29,25 +32,19 @@ try:
 except RuntimeError as err:  # pragma: no cover - optional dependency
     _CRYPTO_IMPORT_ERROR = err
 
-    class _MissingCrypto:
-        """Proxy that raises a stable error when native bindings are unavailable."""
+    class _UnavailableCrypto:
+        """Fail-closed proxy for an unavailable native release dependency."""
 
         def __getattr__(self, name: str) -> Any:
             raise RuntimeError(
-                f"{name} requires the compiled iroha_python._crypto extension module. "
+                f"{name} requires the compiled iroha_native._crypto extension module. "
                 "Run `maturin develop --release` inside `python/iroha_python` (or install the wheel)."
             ) from _CRYPTO_IMPORT_ERROR
 
-    _crypto = _MissingCrypto()
+    _crypto = _UnavailableCrypto()
 
 if TYPE_CHECKING:
-    from .client import (
-        SorafsPorIngestionProviderStatus,
-        SorafsPorIngestionStatus,
-        SorafsPorObservationResponse,
-        SorafsPorSubmissionResponse,
-        SorafsPorVerdictResponse,
-    )
+    pass
 
 __all__ = [
     "SorafsAliasPolicy",
@@ -62,6 +59,32 @@ __all__ = [
     "SorafsReplicationMetadataEntry",
     "SorafsReplicationOrder",
     "decode_replication_order",
+    "ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1",
+    "SORAFS_ORDERBOOK_PAYLOAD_KINDS",
+    "SORAFS_PDP_PAYLOAD_KINDS",
+    "SORAFS_FIXTURE_BUNDLE_PAYLOAD_KINDS",
+    "SORAFS_FIXTURE_BUNDLE_MAX_PAYLOADS_V1",
+    "SORAFS_GOVERNANCE_DAG_CID_BYTES_V1",
+    "SORAFS_GOVERNANCE_DAG_MAX_BLOCKS_V1",
+    "SORAFS_REFERENCE_MAX_INPUT_BYTES_V1",
+    "SORAFS_REFERENCE_MAX_LABEL_BYTES_V1",
+    "SorafsGovernanceDagBlockInput",
+    "SorafsFixtureBundlePayloadInput",
+    "validate_appeal_finance_cancel_asset_lock",
+    "validate_orderbook_payload",
+    "sign_orderbook_payload",
+    "derive_orderbook_order_id",
+    "build_signed_orderbook_order_request",
+    "build_signed_orderbook_order_cancel",
+    "build_signed_orderbook_settlement_receipt",
+    "validate_pdp_payload",
+    "validate_pdp_commitment_challenge",
+    "validate_pdp_challenge_proof",
+    "validate_pdp_bundle",
+    "validate_fixture_bundle",
+    "validate_governance_log_node",
+    "validate_governance_dag_block",
+    "validate_governance_dag_head_chain",
     "SorafsRangeCapability",
     "SorafsStreamBudget",
     "SorafsTransportHint",
@@ -82,74 +105,58 @@ _LOGGER = logging.getLogger("iroha_python.sorafs")
 _HEADER_SORA_NAME = "Sora-Name"
 _HEADER_SORA_PROOF = "Sora-Proof"
 _HEADER_SORA_PROOF_STATUS = "Sora-Proof-Status"
-_FALLBACK_ALIAS_POLICY_DEFAULTS: Mapping[str, int] = {
-    "positive_ttl_secs": 10 * 60,
-    "refresh_window_secs": 2 * 60,
-    "hard_expiry_secs": 15 * 60,
-    "negative_ttl_secs": 60,
-    "revocation_ttl_secs": 5 * 60,
-    "rotation_max_age_secs": 6 * 60 * 60,
-    "successor_grace_secs": 5 * 60,
-    "governance_grace_secs": 0,
-}
+_ALIAS_POLICY_DEFAULT_FIELDS = frozenset(
+    {
+        "positive_ttl_secs",
+        "refresh_window_secs",
+        "hard_expiry_secs",
+        "negative_ttl_secs",
+        "revocation_ttl_secs",
+        "rotation_max_age_secs",
+        "successor_grace_secs",
+        "governance_grace_secs",
+    }
+)
 
-if TYPE_CHECKING:
-    class SorafsMultiFetchError(RuntimeError):
-        """Raised when multi-source fetch fails in the native extension."""
 
-        pass
-else:
-    try:
-        class SorafsMultiFetchError(_crypto.SorafsMultiFetchError):
-            """Raised when multi-source fetch fails in the native extension."""
-
-            pass
-    except (AttributeError, RuntimeError):  # pragma: no cover - optional dependency
-        class SorafsMultiFetchError(RuntimeError):
-            """Stub used when the native extension is unavailable in dev environments."""
-
-            pass
+class SorafsMultiFetchError(RuntimeError):
+    """Stable SDK error raised when the native multi-source fetch fails."""
 
 
 def _coerce_positive_int(value: Any, field: str) -> int:
-    try:
-        integer = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field} must be a positive integer") from exc
-    if integer <= 0:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field} must be a positive integer")
+    if value <= 0:
         raise ValueError(f"{field} must be greater than zero")
-    return integer
+    if value > (1 << 64) - 1:
+        raise ValueError(f"{field} must fit an unsigned 64-bit integer")
+    return value
 
 
 def _coerce_non_negative_int(value: Any, field: str) -> int:
-    try:
-        integer = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"{field} must be a non-negative integer") from exc
-    if integer < 0:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field} must be a non-negative integer")
+    if value < 0:
         raise ValueError(f"{field} must be non-negative")
-    return integer
-
-
-def _first_present(mapping: Mapping[str, Any], *keys: str) -> Optional[Any]:
-    for key in keys:
-        if key in mapping:
-            return mapping[key]
-    return None
+    if value > (1 << 64) - 1:
+        raise ValueError(f"{field} must fit an unsigned 64-bit integer")
+    return value
 
 
 def _default_policy_payload() -> Mapping[str, Any]:
-    if _CRYPTO_IMPORT_ERROR is not None:
-        return dict(_FALLBACK_ALIAS_POLICY_DEFAULTS)
     payload = _crypto.sorafs_alias_policy_defaults()
     if not isinstance(payload, Mapping):
         raise TypeError("alias policy defaults returned an unexpected payload")
-    # Older `_crypto` wheels (pre successor/governance grace) omit the newer fields.
-    if "successor_grace_secs" not in payload or "governance_grace_secs" not in payload:
-        merged = dict(payload)
-        merged.setdefault("successor_grace_secs", 0)
-        merged.setdefault("governance_grace_secs", 0)
-        return merged
+    if not all(isinstance(field, str) for field in payload):
+        raise TypeError("alias policy defaults returned non-string field names")
+    fields = frozenset(payload)
+    if fields != _ALIAS_POLICY_DEFAULT_FIELDS:
+        missing = sorted(_ALIAS_POLICY_DEFAULT_FIELDS - fields)
+        unexpected = sorted(fields - _ALIAS_POLICY_DEFAULT_FIELDS)
+        raise RuntimeError(
+            "native SoraFS alias policy surface is incompatible with this SDK "
+            f"(missing={missing}, unexpected={unexpected})"
+        )
     return payload
 
 
@@ -167,14 +174,29 @@ class SorafsAliasPolicy:
     governance_grace_secs: int
 
     def __post_init__(self) -> None:
+        for field in (
+            "positive_ttl_secs",
+            "refresh_window_secs",
+            "hard_expiry_secs",
+            "negative_ttl_secs",
+            "revocation_ttl_secs",
+            "rotation_max_age_secs",
+        ):
+            object.__setattr__(
+                self,
+                field,
+                _coerce_positive_int(getattr(self, field), field),
+            )
+        for field in ("successor_grace_secs", "governance_grace_secs"):
+            object.__setattr__(
+                self,
+                field,
+                _coerce_non_negative_int(getattr(self, field), field),
+            )
         if self.refresh_window_secs > self.positive_ttl_secs:
             raise ValueError("refresh_window_secs must not exceed positive_ttl_secs")
         if self.hard_expiry_secs < self.positive_ttl_secs:
             raise ValueError("hard_expiry_secs must be greater than or equal to positive_ttl_secs")
-        if self.successor_grace_secs < 0:
-            raise ValueError("successor_grace_secs must be non-negative")
-        if self.governance_grace_secs < 0:
-            raise ValueError("governance_grace_secs must be non-negative")
 
     @classmethod
     def defaults(cls) -> "SorafsAliasPolicy":
@@ -182,80 +204,40 @@ class SorafsAliasPolicy:
 
         defaults = _default_policy_payload()
         return cls(
-            positive_ttl_secs=_coerce_positive_int(
-                defaults.get("positive_ttl_secs"), "positive_ttl_secs"
-            ),
-            refresh_window_secs=_coerce_positive_int(
-                defaults.get("refresh_window_secs"), "refresh_window_secs"
-            ),
-            hard_expiry_secs=_coerce_positive_int(
-                defaults.get("hard_expiry_secs"), "hard_expiry_secs"
-            ),
-            negative_ttl_secs=_coerce_positive_int(
-                defaults.get("negative_ttl_secs"), "negative_ttl_secs"
-            ),
-            revocation_ttl_secs=_coerce_positive_int(
-                defaults.get("revocation_ttl_secs"), "revocation_ttl_secs"
-            ),
-            rotation_max_age_secs=_coerce_positive_int(
-                defaults.get("rotation_max_age_secs"), "rotation_max_age_secs"
-            ),
-            successor_grace_secs=_coerce_non_negative_int(
-                defaults.get("successor_grace_secs"), "successor_grace_secs"
-            ),
-            governance_grace_secs=_coerce_non_negative_int(
-                defaults.get("governance_grace_secs"), "governance_grace_secs"
-            ),
+            positive_ttl_secs=defaults["positive_ttl_secs"],
+            refresh_window_secs=defaults["refresh_window_secs"],
+            hard_expiry_secs=defaults["hard_expiry_secs"],
+            negative_ttl_secs=defaults["negative_ttl_secs"],
+            revocation_ttl_secs=defaults["revocation_ttl_secs"],
+            rotation_max_age_secs=defaults["rotation_max_age_secs"],
+            successor_grace_secs=defaults["successor_grace_secs"],
+            governance_grace_secs=defaults["governance_grace_secs"],
         )
 
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, Any]) -> "SorafsAliasPolicy":
-        """Construct a policy from a mapping, accepting snake_case and camelCase keys."""
+        """Construct a policy from exact snake-case first-release fields."""
 
-        if isinstance(mapping, SorafsAliasPolicy):
-            return mapping
-        positive = _first_present(mapping, "positive_ttl_secs", "positiveTtlSecs")
-        refresh = _first_present(mapping, "refresh_window_secs", "refreshWindowSecs")
-        hard = _first_present(mapping, "hard_expiry_secs", "hardExpirySecs")
-        negative = _first_present(mapping, "negative_ttl_secs", "negativeTtlSecs")
-        revocation = _first_present(mapping, "revocation_ttl_secs", "revocationTtlSecs")
-        rotation = _first_present(mapping, "rotation_max_age_secs", "rotationMaxAgeSecs")
-        successor = _first_present(mapping, "successor_grace_secs", "successorGraceSecs")
-        governance = _first_present(mapping, "governance_grace_secs", "governanceGraceSecs")
+        if not isinstance(mapping, Mapping):
+            raise TypeError("SoraFS alias policy must be a mapping")
+        unknown = set(mapping).difference(_ALIAS_POLICY_DEFAULT_FIELDS)
+        if unknown:
+            names = ", ".join(sorted(str(name) for name in unknown))
+            raise ValueError(f"SoraFS alias policy contains unsupported fields: {names}")
         defaults_payload = _default_policy_payload()
+
+        def configured(field: str) -> Any:
+            return mapping[field] if field in mapping else defaults_payload[field]
+
         return cls(
-            positive_ttl_secs=_coerce_positive_int(
-                positive if positive is not None else defaults_payload.get("positive_ttl_secs"),
-                "positive_ttl_secs",
-            ),
-            refresh_window_secs=_coerce_positive_int(
-                refresh if refresh is not None else defaults_payload.get("refresh_window_secs"),
-                "refresh_window_secs",
-            ),
-            hard_expiry_secs=_coerce_positive_int(
-                hard if hard is not None else defaults_payload.get("hard_expiry_secs"),
-                "hard_expiry_secs",
-            ),
-            negative_ttl_secs=_coerce_positive_int(
-                negative if negative is not None else defaults_payload.get("negative_ttl_secs"),
-                "negative_ttl_secs",
-            ),
-            revocation_ttl_secs=_coerce_positive_int(
-                revocation if revocation is not None else defaults_payload.get("revocation_ttl_secs"),
-                "revocation_ttl_secs",
-            ),
-            rotation_max_age_secs=_coerce_positive_int(
-                rotation if rotation is not None else defaults_payload.get("rotation_max_age_secs"),
-                "rotation_max_age_secs",
-            ),
-            successor_grace_secs=_coerce_non_negative_int(
-                successor if successor is not None else defaults_payload.get("successor_grace_secs"),
-                "successor_grace_secs",
-            ),
-            governance_grace_secs=_coerce_non_negative_int(
-                governance if governance is not None else defaults_payload.get("governance_grace_secs"),
-                "governance_grace_secs",
-            ),
+            positive_ttl_secs=configured("positive_ttl_secs"),
+            refresh_window_secs=configured("refresh_window_secs"),
+            hard_expiry_secs=configured("hard_expiry_secs"),
+            negative_ttl_secs=configured("negative_ttl_secs"),
+            revocation_ttl_secs=configured("revocation_ttl_secs"),
+            rotation_max_age_secs=configured("rotation_max_age_secs"),
+            successor_grace_secs=configured("successor_grace_secs"),
+            governance_grace_secs=configured("governance_grace_secs"),
         )
 
     def to_mapping(self) -> Dict[str, int]:
@@ -369,11 +351,21 @@ def evaluate_alias_proof(
 ) -> SorafsAliasEvaluation:
     """Validate a base64-encoded alias proof bundle."""
 
-    policy_value = policy or SorafsAliasPolicy.defaults()
+    if policy is None:
+        policy_value = SorafsAliasPolicy.defaults()
+    elif isinstance(policy, SorafsAliasPolicy):
+        policy_value = policy
+    else:
+        raise TypeError("policy must be a SorafsAliasPolicy or None")
+    evaluated_at = (
+        None
+        if now_secs is None
+        else _coerce_non_negative_int(now_secs, "now_secs")
+    )
     result = _crypto.sorafs_evaluate_alias_proof(
         proof_b64,
         policy_value.to_mapping(),
-        now_secs,
+        evaluated_at,
     )
     if not isinstance(result, Mapping):
         raise TypeError("alias proof evaluation returned unexpected payload")
@@ -519,6 +511,889 @@ def decode_replication_order(norito_bytes: bytes | bytearray | memoryview) -> So
     )
 
 
+ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1 = 256
+SORAFS_ORDERBOOK_PAYLOAD_KINDS: Mapping[str, str] = MappingProxyType(
+    {
+        "ORDER_REQUEST": "order-request",
+        "ORDER_CANCEL": "order-cancel",
+        "TRADE_EVENT": "trade-event",
+        "SETTLEMENT_CHANNEL": "settlement-channel",
+        "SETTLEMENT_RECEIPT": "settlement-receipt",
+    }
+)
+SORAFS_PDP_PAYLOAD_KINDS: Mapping[str, str] = MappingProxyType(
+    {
+        "COMMITMENT": "commitment",
+        "CHALLENGE": "challenge",
+        "PROOF": "proof",
+    }
+)
+SORAFS_FIXTURE_BUNDLE_PAYLOAD_KINDS: Mapping[str, str] = MappingProxyType(
+    {
+        "PROVIDER_ADVERT": "provider-advert",
+        "PROVIDER_ADMISSION_ENVELOPE": "provider-admission-envelope",
+        "REPLICATION_ORDER": "replication-order",
+        "POR_CHALLENGE": "por-challenge",
+        "POR_PROOF": "por-proof",
+        "POTR_RECEIPT": "potr-receipt",
+        "REPAIR_EVIDENCE": "repair-evidence",
+        "REPAIR_REPORT": "repair-report",
+        "REPAIR_TASK_RECORD": "repair-task-record",
+        "REPAIR_SLASH_PROPOSAL": "repair-slash-proposal",
+        "REPAIR_TASK_EVENT": "repair-task-event",
+        "ORDERBOOK_ORDER_REQUEST": "orderbook-order-request",
+        "ORDERBOOK_ORDER_CANCEL": "orderbook-order-cancel",
+        "ORDERBOOK_TRADE_EVENT": "orderbook-trade-event",
+        "ORDERBOOK_SETTLEMENT_CHANNEL": "orderbook-settlement-channel",
+        "ORDERBOOK_SETTLEMENT_RECEIPT": "orderbook-settlement-receipt",
+        "PDP_COMMITMENT": "pdp-commitment",
+        "PDP_CHALLENGE": "pdp-challenge",
+        "PDP_PROOF": "pdp-proof",
+    }
+)
+SORAFS_FIXTURE_BUNDLE_MAX_PAYLOADS_V1 = 64
+SORAFS_GOVERNANCE_DAG_CID_BYTES_V1 = 32
+SORAFS_GOVERNANCE_DAG_MAX_BLOCKS_V1 = 64
+SORAFS_REFERENCE_MAX_INPUT_BYTES_V1 = 67_108_864
+SORAFS_REFERENCE_MAX_LABEL_BYTES_V1 = 1_024
+
+_ORDERBOOK_PAYLOAD_KIND_VALUES = frozenset(SORAFS_ORDERBOOK_PAYLOAD_KINDS.values())
+_PDP_PAYLOAD_KIND_VALUES = frozenset(SORAFS_PDP_PAYLOAD_KINDS.values())
+_FIXTURE_BUNDLE_PAYLOAD_KIND_VALUES = frozenset(
+    SORAFS_FIXTURE_BUNDLE_PAYLOAD_KINDS.values()
+)
+_ORDERBOOK_SIDE_VALUES = frozenset(("bid", "ask"))
+_ORDERBOOK_TIER_VALUES = frozenset(("hot", "warm", "archive"))
+_ORDERBOOK_CANCEL_REASON_VALUES = frozenset(
+    ("owner_requested", "expired", "governance", "replaced")
+)
+_U64_MAX = (1 << 64) - 1
+_XOR_QUANTITY_MAX_TEXT_LENGTH = 155
+_MISSING = object()
+
+
+def _bytes_payload(value: bytes | bytearray | memoryview, field: str) -> bytes:
+    if isinstance(value, memoryview):
+        return value.tobytes()
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    raise TypeError(f"{field} must be bytes-like")
+
+
+@dataclass(frozen=True)
+class SorafsGovernanceDagBlockInput:
+    """One ordered governance DAG block used for signed-head-chain validation."""
+
+    payload: bytes | bytearray | memoryview
+    label: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "payload", _bytes_payload(self.payload, "payload"))
+        if self.label is not None:
+            _governance_reference_label(self.label, "", "label")
+
+
+@dataclass(frozen=True)
+class SorafsFixtureBundlePayloadInput:
+    """One typed canonical payload supplied to fixture-bundle validation."""
+
+    kind: str
+    payload: bytes | bytearray | memoryview
+    label: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "kind",
+            _normalize_reference_kind(
+                self.kind,
+                _FIXTURE_BUNDLE_PAYLOAD_KIND_VALUES,
+                "fixture-bundle",
+            ),
+        )
+        object.__setattr__(self, "payload", _bytes_payload(self.payload, "payload"))
+        object.__setattr__(
+            self,
+            "label",
+            _governance_reference_label(
+                self.label,
+                f"{self.kind}.to",
+                "label",
+            ),
+        )
+
+
+def _orderbook_owner_account(value: bytes | bytearray | memoryview, field: str) -> bytes:
+    payload = _bytes_payload(value, field)
+    if not payload:
+        raise ValueError(f"{field} must not be empty")
+    if len(payload) > ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1:
+        raise ValueError(
+            f"{field} must be at most {ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1} bytes"
+        )
+    return payload
+
+
+def _required_field(mapping: Mapping[str, Any], field: str, *keys: str) -> Any:
+    for key in keys:
+        if key in mapping:
+            value = mapping[key]
+            if value is None:
+                break
+            return value
+    raise TypeError(f"{field} is required")
+
+
+def _optional_field(mapping: Mapping[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in mapping:
+            value = mapping[key]
+            return _MISSING if value is None else value
+    return _MISSING
+
+
+def _decimal_integer_text(value: Any, field: str, *, positive: bool = False) -> str:
+    if isinstance(value, bool):
+        raise TypeError(f"{field} must be an unsigned decimal integer")
+    if isinstance(value, int):
+        if value < 0 or (positive and value <= 0):
+            qualifier = "greater than zero" if positive else "non-negative"
+            raise ValueError(f"{field} must be {qualifier}")
+        return str(value)
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped.isdecimal():
+            raise ValueError(f"{field} must be an unsigned decimal integer")
+        if positive and int(stripped) <= 0:
+            raise ValueError(f"{field} must be greater than zero")
+        return stripped
+    raise TypeError(f"{field} must be an unsigned decimal integer")
+
+
+def _xor_quantity_text(value: Any, field: str, *, positive: bool = False) -> str:
+    if type(value) is not str:
+        raise TypeError(f"{field} must be a canonical XOR quantity string")
+    if len(value) > _XOR_QUANTITY_MAX_TEXT_LENGTH:
+        raise ValueError(f"{field} exceeds the bounded XOR quantity text length")
+    quantity = NumericV1Codec.decode_quantity_json(value)
+    if quantity.scale > 9:
+        raise ValueError(f"{field} must have at most 9 fractional decimal places")
+    if positive and quantity.mantissa <= 0:
+        raise ValueError(f"{field} must be greater than zero")
+    return str(quantity)
+
+
+def _reject_retired_orderbook_fields(fields: Mapping[str, Any], names: Sequence[str]) -> None:
+    for name in names:
+        if name in fields:
+            raise TypeError(f"{name} is retired from the canonical V1 SDK surface")
+
+
+def _fixed32_field(mapping: Mapping[str, Any], field: str, *keys: str) -> bytes:
+    payload = _bytes_payload(_required_field(mapping, field, *keys), field)
+    if len(payload) != 32:
+        raise ValueError(f"{field} must be exactly 32 bytes")
+    return payload
+
+
+def _bytes_field(mapping: Mapping[str, Any], field: str, *keys: str) -> bytes:
+    return _orderbook_owner_account(_required_field(mapping, field, *keys), field)
+
+
+def _orderbook_fee_bps(value: Any, field: str) -> int:
+    text = _decimal_integer_text(value, field)
+    fee = int(text)
+    if fee > 0xFFFF:
+        raise ValueError(f"{field} must fit within a 16-bit unsigned integer")
+    return fee
+
+
+def _normalize_reference_kind(kind: str, canonical: frozenset[str], label: str) -> str:
+    if not isinstance(kind, str):
+        raise TypeError("kind must be a string")
+    if kind not in canonical:
+        raise ValueError(f"unsupported SoraFS {label} payload kind: {kind}")
+    return kind
+
+
+def _normalize_orderbook_payload_kind(kind: str) -> str:
+    return _normalize_reference_kind(kind, _ORDERBOOK_PAYLOAD_KIND_VALUES, "orderbook")
+
+
+def _normalize_pdp_payload_kind(kind: str) -> str:
+    return _normalize_reference_kind(kind, _PDP_PAYLOAD_KIND_VALUES, "PDP")
+
+
+def _canonical_orderbook_selector(value: Any, allowed: frozenset[str], field: str) -> str:
+    if type(value) is not str or value not in allowed:
+        raise ValueError(f"{field} is not a canonical V1 selector")
+    return value
+
+
+def _normalize_reference_unix(
+    value: Optional[int],
+    field: str,
+    *,
+    default_now: bool,
+) -> int:
+    raw = int(time.time()) if value is None and default_now else value
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise TypeError(f"{field} must be a non-negative integer")
+    if raw < 0:
+        raise ValueError(f"{field} must be a non-negative integer")
+    if raw > _U64_MAX:
+        raise ValueError(f"{field} must fit in u64")
+    return raw
+
+
+def _normalize_generated_at_unix(value: Optional[int]) -> int:
+    return _normalize_reference_unix(
+        value,
+        "generated_at_unix",
+        default_now=True,
+    )
+
+
+def _reference_label(value: Optional[str], fallback: str, field: str) -> str:
+    if value is None:
+        return fallback
+    if not isinstance(value, str):
+        raise TypeError(f"{field} must be a string")
+    stripped = value.strip()
+    return stripped if stripped else fallback
+
+
+def _governance_reference_label(value: Optional[str], fallback: str, field: str) -> str:
+    label = fallback if value is None else value
+    if not isinstance(label, str):
+        raise TypeError(f"{field} must be a string")
+    if not label or not label.strip():
+        raise ValueError(f"{field} must not be blank")
+    if label.strip() != label:
+        raise ValueError(f"{field} must not contain surrounding whitespace")
+    if any(0xD800 <= ord(character) <= 0xDFFF for character in label):
+        raise ValueError(f"{field} must be valid Unicode text")
+    if any(
+        ord(character) <= 0x1F or 0x7F <= ord(character) <= 0x9F
+        for character in label
+    ):
+        raise ValueError(f"{field} must not contain control characters")
+    if len(label.encode("utf-8")) > SORAFS_REFERENCE_MAX_LABEL_BYTES_V1:
+        raise ValueError(
+            f"{field} must be at most {SORAFS_REFERENCE_MAX_LABEL_BYTES_V1} UTF-8 bytes"
+        )
+    return label
+
+
+def _governance_reference_aggregate_bytes(context: str, *sizes: int) -> None:
+    total = 0
+    for size in sizes:
+        total += size
+        if total > SORAFS_REFERENCE_MAX_INPUT_BYTES_V1:
+            raise ValueError(
+                f"{context} inputs exceed "
+                f"{SORAFS_REFERENCE_MAX_INPUT_BYTES_V1} aggregate bytes"
+            )
+
+
+def _reference_outcome_from_json(payload: Any, capability: str) -> Dict[str, Any]:
+    if not isinstance(payload, str):
+        raise TypeError(f"native {capability} returned a non-string payload")
+    outcome = json.loads(payload)
+    if not isinstance(outcome, dict):
+        raise TypeError(f"native {capability} returned an invalid outcome")
+    return outcome
+
+
+def _require_sorafs_native_function(
+    function_name: str,
+    capability: str,
+) -> Callable[..., Any]:
+    try:
+        function = getattr(_crypto, function_name)
+    except (AttributeError, RuntimeError) as error:
+        raise RuntimeError(
+            f"SoraFS {capability} requires native function `{function_name}`. "
+            "Install or rebuild the iroha_native._crypto extension."
+        ) from error
+    if not callable(function):
+        raise RuntimeError(
+            f"SoraFS {capability} requires callable native function `{function_name}`. "
+            "Install or rebuild the iroha_native._crypto extension."
+        )
+    return function
+
+
+def validate_orderbook_payload(
+    kind: str,
+    norito_bytes: bytes | bytearray | memoryview,
+    *,
+    label: Optional[str] = None,
+    generated_at_unix: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Validate a Norito-encoded orderbook payload with the Rust reference validator."""
+
+    canonical_kind = _normalize_orderbook_payload_kind(kind)
+    payload = _crypto.sorafs_validate_orderbook_payload_json(
+        canonical_kind,
+        _bytes_payload(norito_bytes, "norito_bytes"),
+        _reference_label(label, f"sdk:sorafs.orderbook.{canonical_kind}", "label"),
+        _normalize_generated_at_unix(generated_at_unix),
+    )
+    return _reference_outcome_from_json(payload, "orderbook validation")
+
+
+def validate_appeal_finance_cancel_asset_lock(
+    norito_bytes: bytes | bytearray | memoryview,
+    *,
+    label: Optional[str] = None,
+    generated_at_unix: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Diagnose one bare appeal-finance ``CancelAssetLock`` V1 archive."""
+
+    payload_bytes = _bytes_payload(norito_bytes, "norito_bytes")
+    resolved_label = _reference_label(
+        label,
+        "sdk:sorafs.appeal_finance.cancel_asset_lock",
+        "label",
+    )
+    generated_at = _normalize_generated_at_unix(generated_at_unix)
+    native = _require_sorafs_native_function(
+        "sorafs_validate_appeal_finance_cancel_asset_lock_json",
+        "appeal-finance CancelAssetLock validation",
+    )
+    payload = native(
+        payload_bytes,
+        resolved_label,
+        generated_at,
+    )
+    return _reference_outcome_from_json(
+        payload,
+        "appeal-finance CancelAssetLock validation",
+    )
+
+
+def sign_orderbook_payload(
+    kind: str,
+    norito_bytes: bytes | bytearray | memoryview,
+    private_key: bytes | bytearray | memoryview,
+) -> bytes:
+    """Sign a Norito-encoded mutable orderbook payload with an Ed25519 private key."""
+
+    canonical_kind = _normalize_orderbook_payload_kind(kind)
+    return bytes(
+        _crypto.sorafs_sign_orderbook_payload(
+            canonical_kind,
+            _bytes_payload(norito_bytes, "norito_bytes"),
+            _bytes_payload(private_key, "private_key"),
+        )
+    )
+
+
+def derive_orderbook_order_id(
+    owner_account: bytes | bytearray | memoryview,
+    nonce: int | str,
+) -> bytes:
+    """Derive the canonical V1 order id from owner-account bytes and nonce."""
+
+    owner = _orderbook_owner_account(owner_account, "owner_account")
+    canonical_nonce = _decimal_integer_text(nonce, "nonce", positive=True)
+    order_id = bytes(_crypto.sorafs_derive_orderbook_order_id(owner, canonical_nonce))
+    if len(order_id) != 32:
+        raise RuntimeError("native binding returned a non-32-byte orderbook order id")
+    return order_id
+
+
+def build_signed_orderbook_order_request(
+    fields: Mapping[str, Any],
+    private_key: bytes | bytearray | memoryview,
+) -> bytes:
+    """Build and sign canonical Norito `OrderRequestV1` bytes from field values."""
+
+    if not isinstance(fields, Mapping):
+        raise TypeError("fields must be a mapping")
+    _reject_retired_orderbook_fields(
+        fields,
+        (
+            "orderId",
+            "pricePerGib",
+            "quantityGib",
+            "remainingGib",
+            "ownerAccount",
+            "providerId",
+            "expiryUnix",
+            "makerFeeBps",
+            "takerFeeBps",
+            "price_per_gib_micro_xor",
+            "pricePerGibMicroXor",
+            "price_per_gib_micro",
+            "pricePerGibMicro",
+        ),
+    )
+    side = _canonical_orderbook_selector(
+        _required_field(fields, "side", "side"), _ORDERBOOK_SIDE_VALUES, "side"
+    )
+    tier = _canonical_orderbook_selector(
+        _required_field(fields, "tier", "tier"), _ORDERBOOK_TIER_VALUES, "tier"
+    )
+    quantity_gib = _decimal_integer_text(
+        _required_field(fields, "quantity_gib", "quantity_gib"),
+        "quantity_gib",
+        positive=True,
+    )
+    remaining_gib = _optional_field(fields, "remaining_gib")
+    owner_account = _bytes_field(fields, "owner_account", "owner_account")
+    provider_value = _optional_field(fields, "provider_id")
+    provider_id = (
+        b""
+        if provider_value is _MISSING
+        else _bytes_payload(provider_value, "provider_id")
+    )
+    if side == "bid":
+        if provider_id:
+            raise ValueError("provider_id must be absent or empty for bid orders")
+    else:
+        if len(provider_id) != 32:
+            raise ValueError("provider_id must be exactly 32 bytes for ask orders")
+        if provider_id == bytes(32):
+            raise ValueError("provider_id must not be all zero")
+    nonce = _decimal_integer_text(
+        _required_field(fields, "nonce", "nonce"),
+        "nonce",
+        positive=True,
+    )
+    price_per_gib = _xor_quantity_text(
+        _required_field(fields, "price_per_gib", "price_per_gib"),
+        "price_per_gib",
+        positive=True,
+    )
+    order_id = derive_orderbook_order_id(owner_account, nonce)
+    supplied_order_id = _optional_field(fields, "order_id")
+    if supplied_order_id is not _MISSING:
+        supplied = _bytes_payload(supplied_order_id, "order_id")
+        if len(supplied) != 32 or supplied != order_id:
+            raise ValueError(
+                "order_id must equal the canonical owner-and-nonce derivation "
+                f"{order_id.hex()}"
+            )
+    return bytes(
+        _crypto.sorafs_build_signed_orderbook_order_request(
+            order_id,
+            side,
+            tier,
+            price_per_gib,
+            quantity_gib,
+            None
+            if remaining_gib is _MISSING
+            else _decimal_integer_text(remaining_gib, "remaining_gib", positive=True),
+            owner_account,
+            provider_id,
+            _decimal_integer_text(
+                _required_field(fields, "expiry_unix", "expiry_unix"),
+                "expiry_unix",
+                positive=True,
+            ),
+            nonce,
+            _orderbook_fee_bps(
+                _required_field(fields, "maker_fee_bps", "maker_fee_bps"),
+                "maker_fee_bps",
+            ),
+            _orderbook_fee_bps(
+                _required_field(fields, "taker_fee_bps", "taker_fee_bps"),
+                "taker_fee_bps",
+            ),
+            _bytes_payload(private_key, "private_key"),
+        )
+    )
+
+
+def build_signed_orderbook_order_cancel(
+    fields: Mapping[str, Any],
+    private_key: bytes | bytearray | memoryview,
+) -> bytes:
+    """Build and sign canonical Norito `OrderCancelV1` bytes from field values."""
+
+    if not isinstance(fields, Mapping):
+        raise TypeError("fields must be a mapping")
+    _reject_retired_orderbook_fields(fields, ("orderId", "ownerAccount"))
+    reason = _canonical_orderbook_selector(
+        _required_field(fields, "reason", "reason"),
+        _ORDERBOOK_CANCEL_REASON_VALUES,
+        "reason",
+    )
+    return bytes(
+        _crypto.sorafs_build_signed_orderbook_order_cancel(
+            _fixed32_field(fields, "order_id", "order_id"),
+            _bytes_field(fields, "owner_account", "owner_account"),
+            reason,
+            _decimal_integer_text(
+                _required_field(fields, "nonce", "nonce"),
+                "nonce",
+                positive=True,
+            ),
+            _bytes_payload(private_key, "private_key"),
+        )
+    )
+
+
+def build_signed_orderbook_settlement_receipt(
+    fields: Mapping[str, Any],
+    private_key: bytes | bytearray | memoryview,
+) -> bytes:
+    """Build and sign canonical Norito `SettlementReceiptV1` bytes from field values."""
+
+    if not isinstance(fields, Mapping):
+        raise TypeError("fields must be a mapping")
+    _reject_retired_orderbook_fields(
+        fields,
+        (
+            "receiptId",
+            "channelId",
+            "tradeId",
+            "rangeStart",
+            "rangeEnd",
+            "chunkHash",
+            "bytesDelivered",
+            "xorDebited",
+            "providerCredit",
+            "feeAmount",
+            "issuedAtUnix",
+            "xor_debited_micro_xor",
+            "xorDebitedMicroXor",
+            "xor_debited_micro",
+            "xorDebitedMicro",
+            "provider_credit_micro_xor",
+            "providerCreditMicroXor",
+            "provider_credit_micro",
+            "providerCreditMicro",
+            "fee_amount_micro_xor",
+            "feeAmountMicroXor",
+            "fee_amount_micro",
+            "feeAmountMicro",
+        ),
+    )
+    xor_debited = _xor_quantity_text(
+        _required_field(fields, "xor_debited", "xor_debited"),
+        "xor_debited",
+        positive=True,
+    )
+    provider_credit = _xor_quantity_text(
+        _required_field(fields, "provider_credit", "provider_credit"),
+        "provider_credit",
+    )
+    fee_amount = _xor_quantity_text(
+        _required_field(fields, "fee_amount", "fee_amount"),
+        "fee_amount",
+    )
+    return bytes(
+        _crypto.sorafs_build_signed_orderbook_settlement_receipt(
+            _fixed32_field(fields, "receipt_id", "receipt_id"),
+            _fixed32_field(fields, "channel_id", "channel_id"),
+            _fixed32_field(fields, "trade_id", "trade_id"),
+            _decimal_integer_text(
+                _required_field(fields, "range_start", "range_start"),
+                "range_start",
+            ),
+            _decimal_integer_text(
+                _required_field(fields, "range_end", "range_end"),
+                "range_end",
+                positive=True,
+            ),
+            _fixed32_field(fields, "chunk_hash", "chunk_hash"),
+            _decimal_integer_text(
+                _required_field(fields, "bytes_delivered", "bytes_delivered"),
+                "bytes_delivered",
+                positive=True,
+            ),
+            xor_debited,
+            provider_credit,
+            fee_amount,
+            _decimal_integer_text(
+                _required_field(fields, "issued_at_unix", "issued_at_unix"),
+                "issued_at_unix",
+                positive=True,
+            ),
+            _bytes_payload(private_key, "private_key"),
+        )
+    )
+
+
+def validate_pdp_payload(
+    kind: str,
+    norito_bytes: bytes | bytearray | memoryview,
+    *,
+    label: Optional[str] = None,
+    generated_at_unix: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Diagnose one PDP payload; success never authorizes production acceptance."""
+
+    canonical_kind = _normalize_pdp_payload_kind(kind)
+    payload = _crypto.sorafs_validate_pdp_payload_json(
+        canonical_kind,
+        _bytes_payload(norito_bytes, "norito_bytes"),
+        _reference_label(label, f"sdk:sorafs.pdp.{canonical_kind}", "label"),
+        _normalize_generated_at_unix(generated_at_unix),
+    )
+    return _reference_outcome_from_json(payload, "PDP validation")
+
+
+def validate_pdp_commitment_challenge(
+    commitment_bytes: bytes | bytearray | memoryview,
+    challenge_bytes: bytes | bytearray | memoryview,
+    *,
+    commitment_label: Optional[str] = None,
+    challenge_label: Optional[str] = None,
+    generated_at_unix: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Diagnose commitment/challenge binding without admission or Merkle witnesses."""
+
+    payload = _crypto.sorafs_validate_pdp_commitment_challenge_json(
+        _bytes_payload(commitment_bytes, "commitment_bytes"),
+        _reference_label(commitment_label, "sdk:sorafs.pdp.commitment", "commitment_label"),
+        _bytes_payload(challenge_bytes, "challenge_bytes"),
+        _reference_label(challenge_label, "sdk:sorafs.pdp.challenge", "challenge_label"),
+        _normalize_generated_at_unix(generated_at_unix),
+    )
+    return _reference_outcome_from_json(payload, "PDP commitment/challenge validation")
+
+
+def validate_pdp_challenge_proof(
+    challenge_bytes: bytes | bytearray | memoryview,
+    proof_bytes: bytes | bytearray | memoryview,
+    *,
+    challenge_label: Optional[str] = None,
+    proof_label: Optional[str] = None,
+    generated_at_unix: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Diagnose challenge/proof binding without admission or commitment roots."""
+
+    payload = _crypto.sorafs_validate_pdp_challenge_proof_json(
+        _bytes_payload(challenge_bytes, "challenge_bytes"),
+        _reference_label(challenge_label, "sdk:sorafs.pdp.challenge", "challenge_label"),
+        _bytes_payload(proof_bytes, "proof_bytes"),
+        _reference_label(proof_label, "sdk:sorafs.pdp.proof", "proof_label"),
+        _normalize_generated_at_unix(generated_at_unix),
+    )
+    return _reference_outcome_from_json(payload, "PDP challenge/proof validation")
+
+
+def validate_pdp_bundle(
+    commitment_bytes: bytes | bytearray | memoryview,
+    challenge_bytes: bytes | bytearray | memoryview,
+    proof_bytes: bytes | bytearray | memoryview,
+    *,
+    commitment_label: Optional[str] = None,
+    challenge_label: Optional[str] = None,
+    proof_label: Optional[str] = None,
+    generated_at_unix: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Diagnose PDP bytes and both roots without evaluating governed admission.
+
+    Success returns ``SFS-PDP-DIAG-000`` with
+    ``production_acceptance=false`` and must not be used as production proof
+    acceptance.
+    """
+
+    payload = _crypto.sorafs_validate_pdp_bundle_json(
+        _bytes_payload(commitment_bytes, "commitment_bytes"),
+        _reference_label(commitment_label, "sdk:sorafs.pdp.commitment", "commitment_label"),
+        _bytes_payload(challenge_bytes, "challenge_bytes"),
+        _reference_label(challenge_label, "sdk:sorafs.pdp.challenge", "challenge_label"),
+        _bytes_payload(proof_bytes, "proof_bytes"),
+        _reference_label(proof_label, "sdk:sorafs.pdp.proof", "proof_label"),
+        _normalize_generated_at_unix(generated_at_unix),
+    )
+    return _reference_outcome_from_json(payload, "PDP bundle validation")
+
+
+def validate_fixture_bundle(
+    payloads: Sequence[SorafsFixtureBundlePayloadInput],
+    *,
+    now_unix: Optional[int] = None,
+    generated_at_unix: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Validate a bounded heterogeneous fixture bundle and canonical cross-links."""
+
+    if isinstance(payloads, (str, bytes, bytearray, memoryview)) or not isinstance(
+        payloads,
+        Sequence,
+    ):
+        raise TypeError(
+            "payloads must be a sequence of SorafsFixtureBundlePayloadInput"
+        )
+    if not 1 <= len(payloads) <= SORAFS_FIXTURE_BUNDLE_MAX_PAYLOADS_V1:
+        raise ValueError(
+            "payloads must contain "
+            f"1..={SORAFS_FIXTURE_BUNDLE_MAX_PAYLOADS_V1} entries"
+        )
+    native_payloads: list[tuple[str, bytes, str]] = []
+    aggregate_bytes = 0
+    for index, payload in enumerate(payloads):
+        if not isinstance(payload, SorafsFixtureBundlePayloadInput):
+            raise TypeError(
+                f"payloads[{index}] must be a SorafsFixtureBundlePayloadInput"
+            )
+        label = payload.label
+        if label is None:  # Frozen input normalization makes this unreachable.
+            raise ValueError(f"payloads[{index}].label must be present")
+        aggregate_bytes += len(payload.payload) + len(label.encode("utf-8"))
+        if aggregate_bytes > SORAFS_REFERENCE_MAX_INPUT_BYTES_V1:
+            raise ValueError(
+                "fixture-bundle inputs exceed "
+                f"{SORAFS_REFERENCE_MAX_INPUT_BYTES_V1} aggregate bytes"
+            )
+        native_payloads.append((payload.kind, bytes(payload.payload), label))
+    generated_at = _normalize_generated_at_unix(generated_at_unix)
+    resolved_now = _normalize_reference_unix(
+        generated_at if now_unix is None else now_unix,
+        "now_unix",
+        default_now=False,
+    )
+    outcome = _crypto.sorafs_validate_fixture_bundle_json(
+        native_payloads,
+        resolved_now,
+        generated_at,
+    )
+    return _reference_outcome_from_json(outcome, "fixture-bundle validation")
+
+
+def validate_governance_log_node(
+    norito_bytes: bytes | bytearray | memoryview,
+    *,
+    expected_node_cid: bytes | bytearray | memoryview,
+    label: Optional[str] = None,
+    generated_at_unix: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Validate a canonical governance log node bound to its expected CID."""
+
+    payload_bytes = _bytes_payload(norito_bytes, "norito_bytes")
+    resolved_label = _governance_reference_label(
+        label,
+        "governance.to",
+        "label",
+    )
+    expected_cid = _bytes_payload(expected_node_cid, "expected_node_cid")
+    if len(expected_cid) != SORAFS_GOVERNANCE_DAG_CID_BYTES_V1:
+        raise ValueError(
+            "expected_node_cid must contain exactly "
+            f"{SORAFS_GOVERNANCE_DAG_CID_BYTES_V1} bytes"
+        )
+    _governance_reference_aggregate_bytes(
+        "governance log-node validation",
+        len(payload_bytes),
+        len(resolved_label.encode("utf-8")),
+        len(expected_cid),
+    )
+    native_validator = _require_sorafs_native_function(
+        "sorafs_validate_governance_log_node_json",
+        "governance log-node validation",
+    )
+    outcome = native_validator(
+        payload_bytes,
+        resolved_label,
+        expected_cid,
+        _normalize_generated_at_unix(generated_at_unix),
+    )
+    return _reference_outcome_from_json(outcome, "governance log-node validation")
+
+
+def validate_governance_dag_block(
+    norito_bytes: bytes | bytearray | memoryview,
+    *,
+    label: Optional[str] = None,
+    expected_block_cid: Optional[bytes | bytearray | memoryview] = None,
+    generated_at_unix: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Validate one canonical governance DAG block with the Rust reference validator."""
+
+    payload_bytes = _bytes_payload(norito_bytes, "norito_bytes")
+    resolved_label = _governance_reference_label(
+        label,
+        "governance-dag-block.to",
+        "label",
+    )
+    expected_cid = (
+        None
+        if expected_block_cid is None
+        else _bytes_payload(expected_block_cid, "expected_block_cid")
+    )
+    if (
+        expected_cid is not None
+        and len(expected_cid) != SORAFS_GOVERNANCE_DAG_CID_BYTES_V1
+    ):
+        raise ValueError(
+            "expected_block_cid must contain exactly "
+            f"{SORAFS_GOVERNANCE_DAG_CID_BYTES_V1} bytes"
+        )
+    _governance_reference_aggregate_bytes(
+        "governance DAG block validation",
+        len(payload_bytes),
+        len(resolved_label.encode("utf-8")),
+        0 if expected_cid is None else len(expected_cid),
+    )
+    outcome = _crypto.sorafs_validate_governance_dag_block_json(
+        payload_bytes,
+        resolved_label,
+        expected_cid,
+        _normalize_generated_at_unix(generated_at_unix),
+    )
+    return _reference_outcome_from_json(outcome, "governance DAG block validation")
+
+
+def validate_governance_dag_head_chain(
+    head_bytes: bytes | bytearray | memoryview,
+    blocks: Sequence[SorafsGovernanceDagBlockInput],
+    *,
+    head_label: Optional[str] = None,
+    generated_at_unix: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Validate a signed head against a bounded, ordered contiguous DAG block tail."""
+
+    if isinstance(blocks, (str, bytes, bytearray, memoryview)) or not isinstance(
+        blocks, Sequence
+    ):
+        raise TypeError("blocks must be a sequence of SorafsGovernanceDagBlockInput")
+    if not 1 <= len(blocks) <= SORAFS_GOVERNANCE_DAG_MAX_BLOCKS_V1:
+        raise ValueError(
+            f"blocks must contain 1..={SORAFS_GOVERNANCE_DAG_MAX_BLOCKS_V1} entries"
+        )
+    head = _bytes_payload(head_bytes, "head_bytes")
+    resolved_head_label = _governance_reference_label(
+        head_label,
+        "governance-dag-head.to",
+        "head_label",
+    )
+    block_payloads: list[bytes] = []
+    block_labels: list[str] = []
+    aggregate_sizes = [len(head), len(resolved_head_label.encode("utf-8"))]
+    for index, block in enumerate(blocks):
+        if not isinstance(block, SorafsGovernanceDagBlockInput):
+            raise TypeError(
+                f"blocks[{index}] must be a SorafsGovernanceDagBlockInput"
+            )
+        payload = _bytes_payload(block.payload, f"blocks[{index}].payload")
+        label = _governance_reference_label(
+            block.label,
+            f"governance-dag-block-{index}.to",
+            f"blocks[{index}].label",
+        )
+        block_payloads.append(payload)
+        block_labels.append(label)
+        aggregate_sizes.extend([len(payload), len(label.encode("utf-8"))])
+    _governance_reference_aggregate_bytes(
+        "governance DAG head-chain validation",
+        *aggregate_sizes,
+    )
+    outcome = _crypto.sorafs_validate_governance_dag_head_chain_json(
+        head,
+        resolved_head_label,
+        block_payloads,
+        block_labels,
+        _normalize_generated_at_unix(generated_at_unix),
+    )
+    return _reference_outcome_from_json(outcome, "governance DAG head-chain validation")
+
+
 # -- Multi-source orchestrator bindings ---------------------------------------------------------
 
 
@@ -552,12 +1427,6 @@ def _normalize_path(path: Union[str, os.PathLike[str]]) -> str:
     if not isinstance(value, str) or not value:
         raise TypeError("provider path must be a non-empty string or path-like object")
     return value
-
-
-def _maybe_tuple(value: Optional[Iterable[str]]) -> Optional[Tuple[str, ...]]:
-    if value is None:
-        return None
-    return tuple(str(entry) for entry in value)
 
 
 @dataclass(frozen=True)
@@ -706,6 +1575,7 @@ class SorafsTelemetryEntry:
     failure_rate_ewma: Optional[float] = None
     token_health: Optional[float] = None
     staking_weight: Optional[float] = None
+    reputation_score_bps: Optional[int] = None
     penalty: Optional[bool] = None
     last_updated_unix: Optional[int] = None
 
@@ -721,6 +1591,11 @@ class SorafsTelemetryEntry:
             payload["token_health"] = float(self.token_health)
         if self.staking_weight is not None:
             payload["staking_weight"] = float(self.staking_weight)
+        if self.reputation_score_bps is not None:
+            score = int(self.reputation_score_bps)
+            if score < 0 or score > 10000:
+                raise ValueError("reputation_score_bps must be in 0..=10000")
+            payload["reputation_score_bps"] = score
         if self.penalty is not None:
             payload["penalty"] = bool(self.penalty)
         if self.last_updated_unix is not None:
@@ -927,8 +1802,9 @@ def multi_fetch_local(
     Parameters
     ----------
     plan:
-        JSON string (or mapping/path) describing the chunk fetch plan emitted by
-        `sorafs_manifest_stub`.
+        JSON string (or mapping/path) containing the payload-bound
+        ``sorafs.chunk_fetch_plan.v1`` envelope emitted by
+        ``sorafs_manifest_builder``. Retired bare-array plans are rejected.
     providers:
         Iterable of :class:`SorafsLocalProviderSpec` definitions. Each entry points at a local
         payload file (tests reuse the shared fixture bundle).
@@ -948,7 +1824,19 @@ def multi_fetch_local(
         else:
             raise TypeError("providers must be SorafsLocalProviderSpec or mapping entries")
     options_payload = options.to_mapping() if options else None
-    result = _crypto.sorafs_multi_fetch_local(plan_json, provider_payloads, options=options_payload)
+    try:
+        result = _crypto.sorafs_multi_fetch_local(
+            plan_json,
+            provider_payloads,
+            options=options_payload,
+        )
+    except Exception as exc:
+        if _CRYPTO_IMPORT_ERROR is None and isinstance(
+            exc,
+            _crypto.SorafsMultiFetchError,
+        ):
+            raise SorafsMultiFetchError(str(exc)) from exc
+        raise
     if not isinstance(result, Mapping):
         raise TypeError("multi-fetch returned an unexpected payload")
     return SorafsMultiFetchResult.from_mapping(result)

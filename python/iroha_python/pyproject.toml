@@ -1,23 +1,26 @@
 [build-system]
-requires = ["maturin>=1.5,<2"]
-build-backend = "maturin"
+requires = ["setuptools>=84.2.1", "wheel>=0.48.0"]
+build-backend = "setuptools.build_meta"
 
 [project]
 name = "iroha-python"
 version = "0.0.1"
-description = "Python SDK for interacting with Hyperledger Iroha v2 nodes."
+description = "Python SDK for interacting with Hyperledger Iroha 3 nodes."
 readme = "README.md"
 authors = [{name = "Hyperledger Iroha Contributors"}]
 license = {text = "Apache-2.0"}
 requires-python = ">=3.10"
 dependencies = [
+  "blake3>=1.0.10",
+  "iroha-native==0.0.1",
   "iroha-norito>=0.1.0",
-  "requests>=2.31",
-  "urllib3<2",
+  "iroha-torii-client>=0.0.1",
+  "requests>=2.34.2",
+  "certifi>=2026.10.19",
+  "urllib3>=2.8.0",
 ]
 keywords = ["iroha", "sdk", "blockchain", "norito"]
 classifiers = [
-  "Development Status :: 2 - Pre-Alpha",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: Apache Software License",
   "Programming Language :: Python",
@@ -30,22 +33,28 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+ws = [
+  "websocket-client>=1.9.2",
+]
 dev = [
-  "pytest>=8.0",
-  "mypy>=1.8.0",
-  "ruff>=0.1.9",
+  "pytest>=9.2.0",
+  "mypy>=2.4.0,<3.0",
+  "ruff>=0.17.2",
+  "types-requests>=2.33.0.20261006,<3",
 ]
 
 [project.urls]
 Homepage = "https://github.com/hyperledger/iroha"
 Repository = "https://github.com/hyperledger/iroha"
 
-[tool.maturin]
-python-source = "src"
-manifest-path = "iroha_python_rs/Cargo.toml"
-include = [
-  "src/iroha_python/examples/connect_app_metadata.json",
-]
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+iroha_python = ["py.typed", "examples/connect_app_metadata.json"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["*.so", "*.dylib", "*.pyd", "*.pyc", "*.pyo"]
 
 [tool.ruff]
 line-length = 100
@@ -62,4 +71,4 @@ strict = false
 warn_unused_ignores = true
 show_error_codes = true
 ignore_missing_imports = true
-files = ["src/iroha_python", "tests"]
+files = ["src/iroha_python"]

@@ -1,47 +1,29 @@
 //! Tests for automatic ReferendumOpened/ReferendumClosed events via height triggers.
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
+
 #![allow(
     clippy::doc_markdown,
     clippy::too_many_lines,
     clippy::items_after_statements
 )]
-
 use iroha_core::{
     kura::Kura,
     query::store::LiveQueryStore,
     state::{
-        GovernancePipeline, GovernanceProposalRecord, GovernanceProposalStatus,
-        GovernanceReferendumMode, GovernanceReferendumRecord, GovernanceReferendumStatus,
-        GovernanceStageApproval, GovernanceStageApprovals, State, World, WorldReadOnly,
+        GovernanceLockCustody, GovernanceLockRecord, GovernanceLocksForReferendum,
+        GovernanceReferendumRecord, GovernanceReferendumStatus, State, World, WorldReadOnly,
     },
 };
 use iroha_data_model::{
     Registrable,
     block::BlockHeader,
-    domain::DomainId,
     events::data::governance::GovernanceEvent,
-    governance::types::{
-        AbiVersion, ContractAbiHash, ContractCodeHash, DeployContractProposal, ParliamentBody,
-        ProposalKind,
-    },
     prelude::{Account, Domain},
 };
+use iroha_model_base::domain::DomainId;
 use mv::storage::StorageReadOnly;
-
-fn deploy_contract_address() -> iroha_data_model::smart_contract::ContractAddress {
-    iroha_data_model::smart_contract::ContractAddress::derive(
-        iroha_config::parameters::defaults::common::chain_discriminant(),
-        &iroha_test_samples::ALICE_ID,
-        0,
-        iroha_data_model::nexus::DataSpaceId::UNIVERSAL,
-    )
-    .expect("deploy contract address")
-}
-
 #[test]
 fn referendum_open_and_close_by_height() {
-    use nonzero_ext::nonzero;
-
+    use iroha_primitives::nonzero;
     // Build minimal state.
     let kura = Kura::blank_kura_for_testing();
     let query_handle = LiveQueryStore::start_test();
@@ -49,73 +31,57 @@ fn referendum_open_and_close_by_height() {
     let domain: Domain = Domain::new(domain_id.clone()).build(&iroha_test_samples::ALICE_ID);
     let account: Account =
         Account::new(iroha_test_samples::ALICE_ID.clone()).build(&iroha_test_samples::ALICE_ID);
-    let world = World::with([domain], [account], []);
+    let mut world = World::with([domain], [account], []);
+    // An explicit isolated component prerequisite, not signed-genesis authority.
+    // Keep fund_voter strict: ordinary account ISIs require this original policy.
+    let policy = iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+        iroha_crypto::Algorithm::Ed25519,
+    ])
+    .expect("explicit governance component signing algorithm");
+    world
+        .set_parameter_for_testing(
+            policy
+                .into_parameter()
+                .expect("canonical component signing policy"),
+        )
+        .expect("admit the governance component's original policy");
     let mut state = State::new_for_testing(world, kura, query_handle);
-    let mut cfg = state.gov.clone();
-    cfg.parliament_term_blocks = 100;
-    state.set_gov(cfg);
-
+    assert_eq!(state.committed_height(), 0, "isolated component fixture");
+    let mut governance = state.gov.clone();
+    // This lifecycle projection deliberately retains a zero-weight position.
+    governance.min_bond_amount = 0_u64.into();
+    governance.bond_escrow_account = iroha_test_samples::CARPENTER_ID.clone();
+    governance.slash_receiver_account = iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_ID.clone();
+    state.set_gov(governance);
     // Block H=1: create a proposed referendum with explicit [2,3] window.
-    let header1 = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-    let pid = [0xAB; 32];
-    let rid = hex::encode(pid);
+    let header1 = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
+    let rid = "standalone-window".to_owned();
     {
         let mut sblock1 = state.block(header1);
         let mut stx1 = sblock1.transaction();
+        iroha_core::query::standalone_plain_test_fixture::fund_voter(
+            &mut stx1,
+            &iroha_test_samples::ALICE_ID,
+            1_000_000_u64.into(),
+            0,
+        );
+        let static_policy = stx1.static_execution_policy();
         stx1.world.governance_referenda_mut().insert(
             rid.clone(),
             GovernanceReferendumRecord {
                 h_start: 2,
                 h_end: 3,
                 status: GovernanceReferendumStatus::Proposed,
-                mode: GovernanceReferendumMode::Plain,
+                mode: iroha_core::state::GovernanceReferendumMode::Plain,
+                plain_context: iroha_core::query::standalone_plain_test_fixture::context(
+                    &static_policy.gov,
+                    0,
+                ),
+                plain_result:
+                    iroha_data_model::governance::conviction::PlainVotingResultV1::Pending,
             },
         );
-        let proposal = GovernanceProposalRecord {
-            proposer: iroha_test_samples::ALICE_ID.clone(),
-            kind: ProposalKind::DeployContract(DeployContractProposal {
-                contract_address: deploy_contract_address(),
-                code_hash_hex: ContractCodeHash::from_hex_str(&hex::encode([0x11; 32]))
-                    .expect("code hash"),
-                abi_hash_hex: ContractAbiHash::from_hex_str(&hex::encode([0x22; 32]))
-                    .expect("abi hash"),
-                abi_version: AbiVersion::new(1),
-                manifest_provenance: None,
-            }),
-            created_height: header1.height().get(),
-            status: GovernanceProposalStatus::Proposed,
-            pipeline: GovernancePipeline::seeded(
-                header1.height().get(),
-                stx1.world.governance_referenda().get(&rid),
-                &stx1.gov,
-            ),
-            parliament_snapshot: None,
-        };
-        stx1.world.governance_proposals_mut().insert(pid, proposal);
-        let mut approvals = GovernanceStageApprovals::default();
-        approvals.stages.insert(
-            ParliamentBody::RulesCommittee,
-            GovernanceStageApproval {
-                epoch: 0,
-                approvers: Default::default(),
-                required: 0,
-                quorum_bps: 0,
-            },
-        );
-        approvals.stages.insert(
-            ParliamentBody::AgendaCouncil,
-            GovernanceStageApproval {
-                epoch: 0,
-                approvers: Default::default(),
-                required: 0,
-                quorum_bps: 0,
-            },
-        );
-        stx1.world
-            .governance_stage_approvals_mut()
-            .insert(rid.clone(), approvals);
         stx1.apply();
-
         let has_opened_at_h1 = sblock1.world.take_external_events().iter().any(|event| {
             matches!(
                 event,
@@ -129,29 +95,28 @@ fn referendum_open_and_close_by_height() {
             )
         });
         assert!(!has_opened_at_h1);
-        sblock1.commit().expect("commit block at H=1");
+        sblock1
+            .commit_empty_block_for_testing()
+            .expect("commit block at H=1");
     }
-
     {
         let view = state.view();
         let referendum = view
             .world()
             .governance_referenda()
             .get(&rid)
-            .copied()
+            .cloned()
             .expect("referendum should persist after H=1");
         assert_eq!(referendum.status, GovernanceReferendumStatus::Proposed);
-        let approvals = view
-            .world()
-            .governance_stage_approvals()
-            .get(&rid)
-            .expect("stage approvals should persist after H=1");
-        assert!(approvals.quorum_met(ParliamentBody::RulesCommittee, 0));
-        assert!(approvals.quorum_met(ParliamentBody::AgendaCouncil, 0));
     }
-
     // Block H=2: opens.
-    let header2 = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
+    let header2 = BlockHeader::new(nonzero!(2_u64), None, None, 0, 0);
+    let custody = GovernanceLockCustody {
+        escrowed: true,
+        asset_definition_id: state.gov.voting_asset_id.clone(),
+        bond_escrow_account: state.gov.bond_escrow_account.clone(),
+        slash_receiver_account: state.gov.slash_receiver_account.clone(),
+    };
     {
         let mut sblock2 = state.block(header2);
         let has_opened_event_at_h2 = sblock2.world.take_external_events().iter().any(|event| {
@@ -163,10 +128,31 @@ fn referendum_open_and_close_by_height() {
                         iroha_data_model::events::data::DataEvent::Governance(
                             GovernanceEvent::ReferendumOpened(_)
                         )
-                    )
+                )
             )
         });
-        sblock2.commit().expect("commit block at H=2");
+        let mut transaction = sblock2.transaction();
+        let mut locks = GovernanceLocksForReferendum::default();
+        locks.locks.insert(
+            iroha_test_samples::ALICE_ID.clone(),
+            GovernanceLockRecord {
+                owner: iroha_test_samples::ALICE_ID.clone(),
+                amount: 0_u64.into(),
+                slashed: 0_u64.into(),
+                expiry_height: 102,
+                direction: 0,
+                duration_blocks: 100,
+                custody,
+            },
+        );
+        transaction
+            .world
+            .governance_locks_mut()
+            .insert(rid.clone(), locks);
+        transaction.apply();
+        sblock2
+            .commit_empty_block_for_testing()
+            .expect("commit block at H=2");
         let status_open_at_h2 = state
             .view()
             .world()
@@ -176,11 +162,37 @@ fn referendum_open_and_close_by_height() {
         assert!(status_open_at_h2);
         assert!(has_opened_event_at_h2 || status_open_at_h2);
     }
-
-    // Block H=3: closes.
-    let header3 = BlockHeader::new(nonzero!(3_u64), None, None, None, 0, 0);
+    // Block H=3: the inclusive end height remains open.
+    let header3 = BlockHeader::new(nonzero!(3_u64), None, None, 0, 0);
     let mut sblock3 = state.block(header3);
     let has_closed_event_at_h3 = sblock3.world.take_external_events().iter().any(|event| {
+        matches!(
+            event,
+            iroha_data_model::events::EventBox::Data(payload)
+                if matches!(
+                    payload.as_ref(),
+                    iroha_data_model::events::data::DataEvent::Governance(
+                        GovernanceEvent::ReferendumClosed(_)
+                    )
+            )
+        )
+    });
+    sblock3
+        .commit_empty_block_for_testing()
+        .expect("commit block at H=3");
+    let status_open_at_h3 = state
+        .view()
+        .world()
+        .governance_referenda()
+        .get(&rid)
+        .is_some_and(|record| record.status == GovernanceReferendumStatus::Open);
+    assert!(status_open_at_h3);
+    assert!(!has_closed_event_at_h3);
+    // Block H=4: closes at h_end + 1.
+    let header4 = BlockHeader::new(nonzero!(4_u64), None, None, 0, 0);
+    let mut sblock4 = state.block(header4);
+    let events_at_h4 = sblock4.world.take_external_events();
+    let has_closed_event_at_h4 = events_at_h4.iter().any(|event| {
         matches!(
             event,
             iroha_data_model::events::EventBox::Data(payload)
@@ -192,13 +204,63 @@ fn referendum_open_and_close_by_height() {
                 )
         )
     });
-    sblock3.commit().expect("commit block at H=3");
-    let status_closed_at_h3 = state
-        .view()
+    let decision = events_at_h4
+        .iter()
+        .find_map(|event| match event.as_data_event() {
+            Some(iroha_data_model::events::data::DataEvent::Governance(
+                GovernanceEvent::ReferendumDecided(decision),
+            )) => Some(decision),
+            _ => None,
+        });
+    let decision = decision.expect("standalone close must emit its exact referendum decision");
+    assert_eq!(decision.referendum_id, rid);
+    assert_eq!(
+        (decision.approve, decision.reject, decision.abstain),
+        (0, 0, 0)
+    );
+    assert!(
+        !decision.approved,
+        "a nonzero approval threshold cannot approve an empty decisive tally"
+    );
+    assert!(
+        !events_at_h4.iter().any(|event| matches!(
+            event.as_data_event(),
+            Some(iroha_data_model::events::data::DataEvent::Governance(
+                GovernanceEvent::ProposalRejected(_)
+            ))
+        )),
+        "standalone closure must never masquerade as a typed proposal decision"
+    );
+    sblock4
+        .commit_empty_block_for_testing()
+        .expect("commit block at H=4");
+    assert!(has_closed_event_at_h4);
+    let view = state.view();
+    let closed = view
         .world()
         .governance_referenda()
         .get(&rid)
-        .is_some_and(|record| record.status == GovernanceReferendumStatus::Closed);
-    assert!(status_closed_at_h3);
-    assert!(has_closed_event_at_h3 || status_closed_at_h3);
+        .cloned()
+        .expect("the outstanding lock must retain the closed referendum");
+    assert_eq!(closed.status, GovernanceReferendumStatus::Closed);
+    assert_eq!(
+        closed.mode,
+        iroha_core::state::GovernanceReferendumMode::Plain
+    );
+    drop(view);
+    // The canonical decision is emitted at closure. Its retained Closed state must prevent
+    // subsequent heights from recalculating or emitting another decision for this referendum.
+    let mut next = state.block(BlockHeader::new(nonzero!(5_u64), None, None, 0, 0));
+    assert!(
+        !next
+            .world
+            .take_external_events()
+            .iter()
+            .any(|event| matches!(
+                event.as_data_event(),
+                Some(iroha_data_model::events::data::DataEvent::Governance(
+                    GovernanceEvent::ReferendumDecided(decision)
+                )) if decision.referendum_id == rid
+            ))
+    );
 }

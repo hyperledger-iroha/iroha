@@ -1,0 +1,15 @@
+# Example arguments for the SFM-4c transparency rollout evidence gate.
+# Use runtime artifact locations; do not store signing keys, bearer tokens,
+# raw source-entry payloads, proof-token frames, response bodies, or private
+# digest keys.
+--evidence-dir
+artifacts/sorafs/transparency/production
+--summary-out
+artifacts/sorafs/transparency/production/rollout-summary.json
+--require-kind
+source_entry,publication,privacy_aggregate,proof_token_issuance,explorer
+--now-unix
+1800400000
+--max-evidence-age-secs
+604800
+--topology-qualification-summary artifacts/sorafs/production-readiness/l1-topology-qualification.json

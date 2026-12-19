@@ -1,0 +1,2676 @@
+{
+  "constants": {
+    "network_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "revision_map": [
+      {
+        "revision": 1,
+        "subject": {
+          "kind": "route",
+          "network": "ethereum-mainnet"
+        }
+      },
+      {
+        "revision": 2,
+        "subject": {
+          "kind": "route",
+          "network": "bsc-mainnet"
+        }
+      },
+      {
+        "revision": 3,
+        "subject": {
+          "kind": "route",
+          "network": "ton-mainnet"
+        }
+      },
+      {
+        "revision": 4,
+        "subject": {
+          "kind": "route",
+          "network": "ton-testnet"
+        }
+      },
+      {
+        "revision": 5,
+        "subject": {
+          "kind": "route_control",
+          "network": "ethereum-mainnet"
+        }
+      },
+      {
+        "revision": 6,
+        "subject": {
+          "kind": "route_control",
+          "network": "bsc-mainnet"
+        }
+      },
+      {
+        "revision": 7,
+        "subject": {
+          "kind": "route_control",
+          "network": "ton-mainnet"
+        }
+      },
+      {
+        "revision": 8,
+        "subject": {
+          "kind": "route_control",
+          "network": "ton-testnet"
+        }
+      },
+      {
+        "revision": 9,
+        "subject": {
+          "kind": "light_client",
+          "network": "ethereum-mainnet"
+        }
+      },
+      {
+        "revision": 10,
+        "subject": {
+          "kind": "light_client",
+          "network": "bsc-mainnet"
+        }
+      },
+      {
+        "revision": 11,
+        "subject": {
+          "kind": "light_client",
+          "network": "ton-mainnet"
+        }
+      },
+      {
+        "revision": 12,
+        "subject": {
+          "kind": "light_client",
+          "network": "ton-testnet"
+        }
+      },
+      {
+        "revision": 13,
+        "subject": {
+          "kind": "parameters",
+          "network": null
+        }
+      },
+      {
+        "revision": 14,
+        "subject": {
+          "kind": "forgery_hold",
+          "network": "ethereum-mainnet"
+        }
+      },
+      {
+        "revision": 15,
+        "subject": {
+          "kind": "forgery_hold",
+          "network": "bsc-mainnet"
+        }
+      },
+      {
+        "revision": 16,
+        "subject": {
+          "kind": "forgery_hold",
+          "network": "ton-mainnet"
+        }
+      },
+      {
+        "revision": 17,
+        "subject": {
+          "kind": "forgery_hold",
+          "network": "ton-testnet"
+        }
+      },
+      {
+        "revision": 18,
+        "subject": {
+          "kind": "fast_hold",
+          "network": "ethereum-mainnet"
+        }
+      },
+      {
+        "revision": 19,
+        "subject": {
+          "kind": "fast_hold",
+          "network": "bsc-mainnet"
+        }
+      },
+      {
+        "revision": 20,
+        "subject": {
+          "kind": "fast_hold",
+          "network": "ton-mainnet"
+        }
+      },
+      {
+        "revision": 21,
+        "subject": {
+          "kind": "fast_hold",
+          "network": "ton-testnet"
+        }
+      },
+      {
+        "revision": 22,
+        "subject": {
+          "kind": "fast_pause_control",
+          "network": "ethereum-mainnet"
+        }
+      },
+      {
+        "revision": 23,
+        "subject": {
+          "kind": "fast_pause_control",
+          "network": "bsc-mainnet"
+        }
+      },
+      {
+        "revision": 24,
+        "subject": {
+          "kind": "fast_pause_control",
+          "network": "ton-mainnet"
+        }
+      },
+      {
+        "revision": 25,
+        "subject": {
+          "kind": "fast_pause_control",
+          "network": "ton-testnet"
+        }
+      }
+    ]
+  },
+  "conventions": {
+    "authority": "Proposal/head computation does not authenticate a ballot or enact an effect. Both launch gates remain false.",
+    "encoding": "Norito v1, uncompressed, COMPACT_LEN field lengths, flags 2; hex is 0x-prefixed.",
+    "fast_hold": "FastHold is automatic state; it has head snapshots but no Parliament action. An extra FastHold base revision is refused."
+  },
+  "generator": "scripts/sccp_reference/vectors_governance.py and crates/iroha_core/src/smartcontracts/isi/sccp/governance/reference_fixtures.rs",
+  "head_snapshots": [
+    {
+      "expected": {
+        "head_root": "0xcb8ad78ced98aa4d061cbebbbd7519fcfa66b09b9a8ffca5526ce581bc135fc7",
+        "heads": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 2,
+            "subject": {
+              "kind": "route",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 3,
+            "subject": {
+              "kind": "route",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 4,
+            "subject": {
+              "kind": "route",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 5,
+            "subject": {
+              "kind": "route_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 6,
+            "subject": {
+              "kind": "route_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 7,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 8,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 9,
+            "subject": {
+              "kind": "light_client",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 10,
+            "subject": {
+              "kind": "light_client",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 11,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 12,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 13,
+            "subject": {
+              "kind": "parameters",
+              "network": null
+            }
+          },
+          {
+            "revision": 14,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 15,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 16,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 17,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 18,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 19,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 20,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 21,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 22,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 23,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 24,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 25,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-testnet"
+            }
+          }
+        ],
+        "outcome": "Present",
+        "version": 326
+      },
+      "label": "all_subjects_including_automatic_fast_hold",
+      "subjects": [
+        {
+          "kind": "route",
+          "network": "ethereum-mainnet"
+        },
+        {
+          "kind": "route",
+          "network": "bsc-mainnet"
+        },
+        {
+          "kind": "route",
+          "network": "ton-mainnet"
+        },
+        {
+          "kind": "route",
+          "network": "ton-testnet"
+        },
+        {
+          "kind": "route_control",
+          "network": "ethereum-mainnet"
+        },
+        {
+          "kind": "route_control",
+          "network": "bsc-mainnet"
+        },
+        {
+          "kind": "route_control",
+          "network": "ton-mainnet"
+        },
+        {
+          "kind": "route_control",
+          "network": "ton-testnet"
+        },
+        {
+          "kind": "light_client",
+          "network": "ethereum-mainnet"
+        },
+        {
+          "kind": "light_client",
+          "network": "bsc-mainnet"
+        },
+        {
+          "kind": "light_client",
+          "network": "ton-mainnet"
+        },
+        {
+          "kind": "light_client",
+          "network": "ton-testnet"
+        },
+        {
+          "kind": "parameters",
+          "network": null
+        },
+        {
+          "kind": "forgery_hold",
+          "network": "ethereum-mainnet"
+        },
+        {
+          "kind": "forgery_hold",
+          "network": "bsc-mainnet"
+        },
+        {
+          "kind": "forgery_hold",
+          "network": "ton-mainnet"
+        },
+        {
+          "kind": "forgery_hold",
+          "network": "ton-testnet"
+        },
+        {
+          "kind": "fast_hold",
+          "network": "ethereum-mainnet"
+        },
+        {
+          "kind": "fast_hold",
+          "network": "bsc-mainnet"
+        },
+        {
+          "kind": "fast_hold",
+          "network": "ton-mainnet"
+        },
+        {
+          "kind": "fast_hold",
+          "network": "ton-testnet"
+        },
+        {
+          "kind": "fast_pause_control",
+          "network": "ethereum-mainnet"
+        },
+        {
+          "kind": "fast_pause_control",
+          "network": "bsc-mainnet"
+        },
+        {
+          "kind": "fast_pause_control",
+          "network": "ton-mainnet"
+        },
+        {
+          "kind": "fast_pause_control",
+          "network": "ton-testnet"
+        }
+      ]
+    }
+  ],
+  "rows": [
+    {
+      "expected": {
+        "attempt_outcome": "Accepted",
+        "effect_hash": "0xd16f883cc7ff40a2cfba92ae53d7cdc0429902e5027e22adc14961c5ca57d822",
+        "frame": "0x4e52543000006b4a0bc0f1fbcc7d935fd560ad7b09fa00540000000000000098ba7128d50541f5022011111111111111111111111111111111111111111111111111111111111111111c010000000000000013090000000004410000000800000000000000001501000000000000000c070000000704410000000101",
+        "head": {
+          "head_root": "0xced3a1a8a2af8819a10eaba9e459d59262c3ee89ef7f8a18fcaf5cb21388a69c",
+          "heads": [
+            {
+              "revision": 0,
+              "subject": {
+                "kind": "route",
+                "network": "ethereum-mainnet"
+              }
+            }
+          ],
+          "outcome": "Present",
+          "subject_id": "0xd2993d349dc0ae2834151610e9af8930e38ea0643bba00a162467442f6637591",
+          "version": 1
+        },
+        "proposal_id": "0x6f7b240fd29ebff6747ce40208838325dd71f84d6255cb9e72df1e37430bc6c6",
+        "static_outcome": "Accepted",
+        "subjects": [
+          {
+            "kind": "route",
+            "network": "ethereum-mainnet"
+          }
+        ]
+      },
+      "input": {
+        "actions": [
+          {
+            "kind": "set_taira_paused",
+            "network": "ethereum-mainnet",
+            "paused": true
+          }
+        ],
+        "base_revisions": [
+          {
+            "revision": 0,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          }
+        ],
+        "network_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "revision_map": []
+      },
+      "label": "absent_route_head"
+    },
+    {
+      "expected": {
+        "attempt_outcome": "Accepted",
+        "effect_hash": "0x952630e525dcd4e2c7c0a8df2d7cc8124883773034f288e411faca1b06c8b1a6",
+        "frame": "0x4e52543000006b4a0bc0f1fbcc7d935fd560ad7b09fa005400000000000000000c18d5bc12b7d8022011111111111111111111111111111111111111111111111111111111111111111c010000000000000013090000000004410000000801000000000000001501000000000000000c070000000704410000000101",
+        "head": {
+          "head_root": "0x1de1e595b1ff32e3d1e045d66df0d29aa1952f2794cd42ec9ea685879388631c",
+          "heads": [
+            {
+              "revision": 1,
+              "subject": {
+                "kind": "route",
+                "network": "ethereum-mainnet"
+              }
+            }
+          ],
+          "outcome": "Present",
+          "subject_id": "0xd2993d349dc0ae2834151610e9af8930e38ea0643bba00a162467442f6637591",
+          "version": 2
+        },
+        "proposal_id": "0x1f5e87e54937382db8dfb8fb7c1d6c0f3be8115a9f39f36a07c03362361edac0",
+        "static_outcome": "Accepted",
+        "subjects": [
+          {
+            "kind": "route",
+            "network": "ethereum-mainnet"
+          }
+        ]
+      },
+      "input": {
+        "actions": [
+          {
+            "kind": "set_taira_paused",
+            "network": "ethereum-mainnet",
+            "paused": true
+          }
+        ],
+        "base_revisions": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          }
+        ],
+        "network_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "revision_map": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 2,
+            "subject": {
+              "kind": "route",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 3,
+            "subject": {
+              "kind": "route",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 4,
+            "subject": {
+              "kind": "route",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 5,
+            "subject": {
+              "kind": "route_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 6,
+            "subject": {
+              "kind": "route_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 7,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 8,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 9,
+            "subject": {
+              "kind": "light_client",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 10,
+            "subject": {
+              "kind": "light_client",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 11,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 12,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 13,
+            "subject": {
+              "kind": "parameters",
+              "network": null
+            }
+          },
+          {
+            "revision": 14,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 15,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 16,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 17,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 18,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 19,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 20,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 21,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 22,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 23,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 24,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 25,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-testnet"
+            }
+          }
+        ]
+      },
+      "label": "fixed_route_head"
+    },
+    {
+      "expected": {
+        "attempt_outcome": "Accepted",
+        "effect_hash": "0x6a9e1e68db89a9ad4dc7a19c15c8fd534955b6fce9aba999713e95664c8212a4",
+        "frame": "0x4e52543000006b4a0bc0f1fbcc7d935fd560ad7b09fa0054000000000000006f53bfd6025e996b022011111111111111111111111111111111111111111111111111111111111111111c010000000000000013090000000004410000000801000000000000001501000000000000000c070000000704410000000100",
+        "head": {
+          "head_root": "0x1de1e595b1ff32e3d1e045d66df0d29aa1952f2794cd42ec9ea685879388631c",
+          "heads": [
+            {
+              "revision": 1,
+              "subject": {
+                "kind": "route",
+                "network": "ethereum-mainnet"
+              }
+            }
+          ],
+          "outcome": "Present",
+          "subject_id": "0xd2993d349dc0ae2834151610e9af8930e38ea0643bba00a162467442f6637591",
+          "version": 2
+        },
+        "proposal_id": "0xfc94566ef9e81d73aad8c04316ebfde998da9eb81ca00a32eb43e5b22cc836cd",
+        "static_outcome": "Accepted",
+        "subjects": [
+          {
+            "kind": "route",
+            "network": "ethereum-mainnet"
+          }
+        ]
+      },
+      "input": {
+        "actions": [
+          {
+            "kind": "set_taira_paused",
+            "network": "ethereum-mainnet",
+            "paused": false
+          }
+        ],
+        "base_revisions": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          }
+        ],
+        "network_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "revision_map": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 2,
+            "subject": {
+              "kind": "route",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 3,
+            "subject": {
+              "kind": "route",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 4,
+            "subject": {
+              "kind": "route",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 5,
+            "subject": {
+              "kind": "route_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 6,
+            "subject": {
+              "kind": "route_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 7,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 8,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 9,
+            "subject": {
+              "kind": "light_client",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 10,
+            "subject": {
+              "kind": "light_client",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 11,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 12,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 13,
+            "subject": {
+              "kind": "parameters",
+              "network": null
+            }
+          },
+          {
+            "revision": 14,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 15,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 16,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 17,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 18,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 19,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 20,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 21,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 22,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 23,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 24,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 25,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-testnet"
+            }
+          }
+        ]
+      },
+      "label": "different_effect_same_subject"
+    },
+    {
+      "expected": {
+        "attempt_outcome": "Accepted",
+        "effect_hash": "0xed3c3c9d245bd04047cf5fbc82d2607abe2ce82916889731456ab0248554e280",
+        "frame": "0x4e52543000006b4a0bc0f1fbcc7d935fd560ad7b09fa005900000000000000d04ab49d5fae93af022011111111111111111111111111111111111111111111111111111111111111111c010000000000000013090100000004410000000805000000000000001a010000000000000011080000000c044100000004010000000100",
+        "head": {
+          "head_root": "0x72489f016a9f6e2d44df711f6e01f43845fd9ec94b48f63b0d5c8f37954eb097",
+          "heads": [
+            {
+              "revision": 5,
+              "subject": {
+                "kind": "route_control",
+                "network": "ethereum-mainnet"
+              }
+            }
+          ],
+          "outcome": "Present",
+          "subject_id": "0x8abe2fd65ab83acc97394fa8ede74e518b5171cccf144d613cd36446f4855941",
+          "version": 6
+        },
+        "proposal_id": "0x796c090611d0b6f87a47358a8063f976e53631d4f2ee019d04e372c3aefcb15c",
+        "static_outcome": "Accepted",
+        "subjects": [
+          {
+            "kind": "route_control",
+            "network": "ethereum-mainnet"
+          }
+        ]
+      },
+      "input": {
+        "actions": [
+          {
+            "kind": "set_destination_paused",
+            "network": "ethereum-mainnet",
+            "paused": false,
+            "revision": 1
+          }
+        ],
+        "base_revisions": [
+          {
+            "revision": 5,
+            "subject": {
+              "kind": "route_control",
+              "network": "ethereum-mainnet"
+            }
+          }
+        ],
+        "network_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "revision_map": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 2,
+            "subject": {
+              "kind": "route",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 3,
+            "subject": {
+              "kind": "route",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 4,
+            "subject": {
+              "kind": "route",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 5,
+            "subject": {
+              "kind": "route_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 6,
+            "subject": {
+              "kind": "route_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 7,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 8,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 9,
+            "subject": {
+              "kind": "light_client",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 10,
+            "subject": {
+              "kind": "light_client",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 11,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 12,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 13,
+            "subject": {
+              "kind": "parameters",
+              "network": null
+            }
+          },
+          {
+            "revision": 14,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 15,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 16,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 17,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 18,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 19,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 20,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 21,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 22,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 23,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 24,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 25,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-testnet"
+            }
+          }
+        ]
+      },
+      "label": "control_head"
+    },
+    {
+      "expected": {
+        "attempt_outcome": "Accepted",
+        "effect_hash": "0xa847ae94c929c239817aaee80e00f6d6713d118774fc9ba44b59d0dd744264f6",
+        "frame": "0x4e52543000006b4a0bc0f1fbcc7d935fd560ad7b09fa005700000000000000b35e9fd7bc89c057022011111111111111111111111111111111111111111111111111111111111111111c01000000000000001309050000000442000000080f000000000000001801000000000000000f100000000a04420000000402000000",
+        "head": {
+          "head_root": "0xcf92d50be6169da5a4d873c06974151d11e12eeb2b7f81a021367987e624ae3e",
+          "heads": [
+            {
+              "revision": 15,
+              "subject": {
+                "kind": "forgery_hold",
+                "network": "bsc-mainnet"
+              }
+            }
+          ],
+          "outcome": "Present",
+          "subject_id": "0xade8b67c399c54eb3728d2f42d7bcd1d62e4ac2e9cf4614e1ec20728da980dc4",
+          "version": 16
+        },
+        "proposal_id": "0x7b342bca70b779849b64c97d0e199396da642b8cda8dfbe08077d08c4e1b0faf",
+        "static_outcome": "Accepted",
+        "subjects": [
+          {
+            "kind": "forgery_hold",
+            "network": "bsc-mainnet"
+          }
+        ]
+      },
+      "input": {
+        "actions": [
+          {
+            "kind": "quarantine_revision",
+            "network": "bsc-mainnet",
+            "revision": 2
+          }
+        ],
+        "base_revisions": [
+          {
+            "revision": 15,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "bsc-mainnet"
+            }
+          }
+        ],
+        "network_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "revision_map": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 2,
+            "subject": {
+              "kind": "route",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 3,
+            "subject": {
+              "kind": "route",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 4,
+            "subject": {
+              "kind": "route",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 5,
+            "subject": {
+              "kind": "route_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 6,
+            "subject": {
+              "kind": "route_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 7,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 8,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 9,
+            "subject": {
+              "kind": "light_client",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 10,
+            "subject": {
+              "kind": "light_client",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 11,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 12,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 13,
+            "subject": {
+              "kind": "parameters",
+              "network": null
+            }
+          },
+          {
+            "revision": 14,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 15,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 16,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 17,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 18,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 19,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 20,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 21,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 22,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 23,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 24,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 25,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-testnet"
+            }
+          }
+        ]
+      },
+      "label": "forgery_hold_head"
+    },
+    {
+      "expected": {
+        "attempt_outcome": "Accepted",
+        "effect_hash": "0x145a3a2f3b0969857a9fab11dce41706d30ab1a7601bd3a79e7378b26d11f5e8",
+        "frame": "0x4e52543000006b4a0bc0f1fbcc7d935fd560ad7b09fa005b0000000000000007904cc23565d467022011111111111111111111111111111111111111111111111111111111111111111c010000000000000013090700000004440000000818000000000000001c010000000000000013120000000e04440000000860ea000000000000",
+        "head": {
+          "head_root": "0xff4ac7c14e5c5c58df9193adad7732c506f9c4c67193949375914901a09c4517",
+          "heads": [
+            {
+              "revision": 24,
+              "subject": {
+                "kind": "fast_pause_control",
+                "network": "ton-mainnet"
+              }
+            }
+          ],
+          "outcome": "Present",
+          "subject_id": "0xa1932419b1626ddae9da31cc0dae2cf63b0c22b326d54e23f1402c5421a9dbed",
+          "version": 25
+        },
+        "proposal_id": "0x4bcf87d2c30a2f335014a1f587e2a070f41d1e0918a4a2ab4c7f7d01a7abe4a2",
+        "static_outcome": "Accepted",
+        "subjects": [
+          {
+            "kind": "fast_pause_control",
+            "network": "ton-mainnet"
+          }
+        ]
+      },
+      "input": {
+        "actions": [
+          {
+            "duration_ms": 60000,
+            "kind": "set_fast_pause_suspended",
+            "network": "ton-mainnet"
+          }
+        ],
+        "base_revisions": [
+          {
+            "revision": 24,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-mainnet"
+            }
+          }
+        ],
+        "network_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "revision_map": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 2,
+            "subject": {
+              "kind": "route",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 3,
+            "subject": {
+              "kind": "route",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 4,
+            "subject": {
+              "kind": "route",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 5,
+            "subject": {
+              "kind": "route_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 6,
+            "subject": {
+              "kind": "route_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 7,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 8,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 9,
+            "subject": {
+              "kind": "light_client",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 10,
+            "subject": {
+              "kind": "light_client",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 11,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 12,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 13,
+            "subject": {
+              "kind": "parameters",
+              "network": null
+            }
+          },
+          {
+            "revision": 14,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 15,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 16,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 17,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 18,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 19,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 20,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 21,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 22,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 23,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 24,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 25,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-testnet"
+            }
+          }
+        ]
+      },
+      "label": "fast_pause_control_head"
+    },
+    {
+      "expected": {
+        "attempt_outcome": "Accepted",
+        "effect_hash": "0x6affa35ba2f49b98799326a8008e301a0ea34fee01a5ecb17d1b1d3ea7de259d",
+        "frame": "0x4e52543000006b4a0bc0f1fbcc7d935fd560ad7b09fa00f200000000000000c5b76c16b9455fd5022011111111111111111111111111111111111111111111111111111111111111116c0500000000000000130900000000044100000008010000000000000013090100000004410000000805000000000000001309020000000442000000080a000000000000001309050000000442000000080f00000000000000130907000000044400000008180000000000000063060000000000000013120000000e04440000000860ea00000000000011080000000c0441000000040100000001000f100000000a044200000004020000000c0700000007044100000001010a0b0000000504420000000c070000000704410000000101",
+        "head": {
+          "head_root": "0xab2df877478b94e97007bf14266da339825d313e383e056b1244e96e1f0b3264",
+          "heads": [
+            {
+              "revision": 1,
+              "subject": {
+                "kind": "route",
+                "network": "ethereum-mainnet"
+              }
+            },
+            {
+              "revision": 5,
+              "subject": {
+                "kind": "route_control",
+                "network": "ethereum-mainnet"
+              }
+            },
+            {
+              "revision": 10,
+              "subject": {
+                "kind": "light_client",
+                "network": "bsc-mainnet"
+              }
+            },
+            {
+              "revision": 15,
+              "subject": {
+                "kind": "forgery_hold",
+                "network": "bsc-mainnet"
+              }
+            },
+            {
+              "revision": 24,
+              "subject": {
+                "kind": "fast_pause_control",
+                "network": "ton-mainnet"
+              }
+            }
+          ],
+          "outcome": "Present",
+          "subject_id": "0x5d1346e2d9e03c8195f12871c53023d204a650d5ff6d7ffedf24dd5a50c6efdc",
+          "version": 56
+        },
+        "proposal_id": "0x3758d51fe5eac25ad257e61445adceaad50fadf58525276435e28766a271ae6f",
+        "static_outcome": "Accepted",
+        "subjects": [
+          {
+            "kind": "route",
+            "network": "ethereum-mainnet"
+          },
+          {
+            "kind": "route_control",
+            "network": "ethereum-mainnet"
+          },
+          {
+            "kind": "light_client",
+            "network": "bsc-mainnet"
+          },
+          {
+            "kind": "forgery_hold",
+            "network": "bsc-mainnet"
+          },
+          {
+            "kind": "fast_pause_control",
+            "network": "ton-mainnet"
+          }
+        ]
+      },
+      "input": {
+        "actions": [
+          {
+            "duration_ms": 60000,
+            "kind": "set_fast_pause_suspended",
+            "network": "ton-mainnet"
+          },
+          {
+            "kind": "set_destination_paused",
+            "network": "ethereum-mainnet",
+            "paused": false,
+            "revision": 1
+          },
+          {
+            "kind": "quarantine_revision",
+            "network": "bsc-mainnet",
+            "revision": 2
+          },
+          {
+            "kind": "set_taira_paused",
+            "network": "ethereum-mainnet",
+            "paused": true
+          },
+          {
+            "kind": "freeze_light_client",
+            "network": "bsc-mainnet"
+          },
+          {
+            "kind": "set_taira_paused",
+            "network": "ethereum-mainnet",
+            "paused": true
+          }
+        ],
+        "base_revisions": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 5,
+            "subject": {
+              "kind": "route_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 10,
+            "subject": {
+              "kind": "light_client",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 15,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 24,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-mainnet"
+            }
+          }
+        ],
+        "network_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "revision_map": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 2,
+            "subject": {
+              "kind": "route",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 3,
+            "subject": {
+              "kind": "route",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 4,
+            "subject": {
+              "kind": "route",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 5,
+            "subject": {
+              "kind": "route_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 6,
+            "subject": {
+              "kind": "route_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 7,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 8,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 9,
+            "subject": {
+              "kind": "light_client",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 10,
+            "subject": {
+              "kind": "light_client",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 11,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 12,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 13,
+            "subject": {
+              "kind": "parameters",
+              "network": null
+            }
+          },
+          {
+            "revision": 14,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 15,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 16,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 17,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 18,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 19,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 20,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 21,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 22,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 23,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 24,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 25,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-testnet"
+            }
+          }
+        ]
+      },
+      "label": "sorted_deduplicated_subjects"
+    },
+    {
+      "expected": {
+        "attempt_outcome": "Stale",
+        "effect_hash": "0xb7a458090b304f12be177f77d366d2d7aeb845480df4e7fe4707ebea91157d20",
+        "frame": "0x4e52543000006b4a0bc0f1fbcc7d935fd560ad7b09fa005400000000000000a8d7a2d2062badae022011111111111111111111111111111111111111111111111111111111111111111c010000000000000013090000000004410000000802000000000000001501000000000000000c070000000704410000000101",
+        "head": {
+          "head_root": "0x1de1e595b1ff32e3d1e045d66df0d29aa1952f2794cd42ec9ea685879388631c",
+          "heads": [
+            {
+              "revision": 1,
+              "subject": {
+                "kind": "route",
+                "network": "ethereum-mainnet"
+              }
+            }
+          ],
+          "outcome": "Present",
+          "subject_id": "0xd2993d349dc0ae2834151610e9af8930e38ea0643bba00a162467442f6637591",
+          "version": 2
+        },
+        "proposal_id": "0x0b5cd03bbbf879c0bf142ac1e5478084b157c83a59ebf5396f4d012372ce876b",
+        "static_outcome": "Accepted",
+        "subjects": [
+          {
+            "kind": "route",
+            "network": "ethereum-mainnet"
+          }
+        ]
+      },
+      "input": {
+        "actions": [
+          {
+            "kind": "set_taira_paused",
+            "network": "ethereum-mainnet",
+            "paused": true
+          }
+        ],
+        "base_revisions": [
+          {
+            "revision": 2,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          }
+        ],
+        "network_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "revision_map": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 2,
+            "subject": {
+              "kind": "route",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 3,
+            "subject": {
+              "kind": "route",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 4,
+            "subject": {
+              "kind": "route",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 5,
+            "subject": {
+              "kind": "route_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 6,
+            "subject": {
+              "kind": "route_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 7,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 8,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 9,
+            "subject": {
+              "kind": "light_client",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 10,
+            "subject": {
+              "kind": "light_client",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 11,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 12,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 13,
+            "subject": {
+              "kind": "parameters",
+              "network": null
+            }
+          },
+          {
+            "revision": 14,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 15,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 16,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 17,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 18,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 19,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 20,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 21,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 22,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 23,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 24,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 25,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-testnet"
+            }
+          }
+        ]
+      },
+      "label": "stale_base_revision"
+    },
+    {
+      "expected": {
+        "attempt_outcome": "NotAttempted",
+        "effect_hash": "0xc8c7c163a7ea63fb532a91c98fdcc6a2be4fd136d870ff55f6e0ba5d4a7f3f7d",
+        "frame": "0x4e52543000006b4a0bc0f1fbcc7d935fd560ad7b09fa006800000000000000b221fec2154d2e6402201111111111111111111111111111111111111111111111111111111111111111300200000000000000130900000000044100000008010000000000000013090600000004410000000800000000000000001501000000000000000c070000000704410000000101",
+        "head": {
+          "head_root": "0x1de1e595b1ff32e3d1e045d66df0d29aa1952f2794cd42ec9ea685879388631c",
+          "heads": [
+            {
+              "revision": 1,
+              "subject": {
+                "kind": "route",
+                "network": "ethereum-mainnet"
+              }
+            }
+          ],
+          "outcome": "Present",
+          "subject_id": "0xd2993d349dc0ae2834151610e9af8930e38ea0643bba00a162467442f6637591",
+          "version": 2
+        },
+        "proposal_id": "0x71b5a1082387c7c7e90f7d1fe0c7cd428ac3c54981aff46531ba45b4ede173e9",
+        "static_outcome": "BaseRevisionsMismatch",
+        "subjects": [
+          {
+            "kind": "route",
+            "network": "ethereum-mainnet"
+          }
+        ]
+      },
+      "input": {
+        "actions": [
+          {
+            "kind": "set_taira_paused",
+            "network": "ethereum-mainnet",
+            "paused": true
+          }
+        ],
+        "base_revisions": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 0,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ethereum-mainnet"
+            }
+          }
+        ],
+        "network_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "revision_map": [
+          {
+            "revision": 1,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 2,
+            "subject": {
+              "kind": "route",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 3,
+            "subject": {
+              "kind": "route",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 4,
+            "subject": {
+              "kind": "route",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 5,
+            "subject": {
+              "kind": "route_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 6,
+            "subject": {
+              "kind": "route_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 7,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 8,
+            "subject": {
+              "kind": "route_control",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 9,
+            "subject": {
+              "kind": "light_client",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 10,
+            "subject": {
+              "kind": "light_client",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 11,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 12,
+            "subject": {
+              "kind": "light_client",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 13,
+            "subject": {
+              "kind": "parameters",
+              "network": null
+            }
+          },
+          {
+            "revision": 14,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 15,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 16,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 17,
+            "subject": {
+              "kind": "forgery_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 18,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 19,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 20,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 21,
+            "subject": {
+              "kind": "fast_hold",
+              "network": "ton-testnet"
+            }
+          },
+          {
+            "revision": 22,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ethereum-mainnet"
+            }
+          },
+          {
+            "revision": 23,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "bsc-mainnet"
+            }
+          },
+          {
+            "revision": 24,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-mainnet"
+            }
+          },
+          {
+            "revision": 25,
+            "subject": {
+              "kind": "fast_pause_control",
+              "network": "ton-testnet"
+            }
+          }
+        ]
+      },
+      "label": "fast_hold_is_not_a_parliament_action"
+    },
+    {
+      "expected": {
+        "attempt_outcome": "NotAttempted",
+        "effect_hash": "0x4ec2809eef7081e512db48cef4534a5527a517b3aacb5ff3709d2659836e085d",
+        "frame": "0x4e52543000006b4a0bc0f1fbcc7d935fd560ad7b09fa00540000000000000017a219fc2fd01e5b022011111111111111111111111111111111111111111111111111111111111111111c0100000000000000130900000000044100000008ffffffffffffffff1501000000000000000c070000000704410000000101",
+        "head": {
+          "outcome": "VersionOverflow"
+        },
+        "proposal_id": "0x6b552942d6962c6043bf7e6fdb10ba22ee76b78b98cedbfb4634bb68d017b8ae",
+        "static_outcome": "ExceedsJsonSafeInteger",
+        "subjects": [
+          {
+            "kind": "route",
+            "network": "ethereum-mainnet"
+          }
+        ]
+      },
+      "input": {
+        "actions": [
+          {
+            "kind": "set_taira_paused",
+            "network": "ethereum-mainnet",
+            "paused": true
+          }
+        ],
+        "base_revisions": [
+          {
+            "revision": 18446744073709551615,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          }
+        ],
+        "network_id": "0x1111111111111111111111111111111111111111111111111111111111111111",
+        "revision_map": [
+          {
+            "revision": 18446744073709551615,
+            "subject": {
+              "kind": "route",
+              "network": "ethereum-mainnet"
+            }
+          }
+        ]
+      },
+      "label": "head_version_overflow"
+    }
+  ],
+  "schema": "iroha.sccp.governance.v1",
+  "subject_encodings": [
+    {
+      "bytes": "0x000000000441000000",
+      "subject": {
+        "kind": "route",
+        "network": "ethereum-mainnet"
+      }
+    },
+    {
+      "bytes": "0x000000000442000000",
+      "subject": {
+        "kind": "route",
+        "network": "bsc-mainnet"
+      }
+    },
+    {
+      "bytes": "0x000000000444000000",
+      "subject": {
+        "kind": "route",
+        "network": "ton-mainnet"
+      }
+    },
+    {
+      "bytes": "0x000000000445000000",
+      "subject": {
+        "kind": "route",
+        "network": "ton-testnet"
+      }
+    },
+    {
+      "bytes": "0x010000000441000000",
+      "subject": {
+        "kind": "route_control",
+        "network": "ethereum-mainnet"
+      }
+    },
+    {
+      "bytes": "0x010000000442000000",
+      "subject": {
+        "kind": "route_control",
+        "network": "bsc-mainnet"
+      }
+    },
+    {
+      "bytes": "0x010000000444000000",
+      "subject": {
+        "kind": "route_control",
+        "network": "ton-mainnet"
+      }
+    },
+    {
+      "bytes": "0x010000000445000000",
+      "subject": {
+        "kind": "route_control",
+        "network": "ton-testnet"
+      }
+    },
+    {
+      "bytes": "0x020000000441000000",
+      "subject": {
+        "kind": "light_client",
+        "network": "ethereum-mainnet"
+      }
+    },
+    {
+      "bytes": "0x020000000442000000",
+      "subject": {
+        "kind": "light_client",
+        "network": "bsc-mainnet"
+      }
+    },
+    {
+      "bytes": "0x020000000444000000",
+      "subject": {
+        "kind": "light_client",
+        "network": "ton-mainnet"
+      }
+    },
+    {
+      "bytes": "0x020000000445000000",
+      "subject": {
+        "kind": "light_client",
+        "network": "ton-testnet"
+      }
+    },
+    {
+      "bytes": "0x03000000",
+      "subject": {
+        "kind": "parameters",
+        "network": null
+      }
+    },
+    {
+      "bytes": "0x050000000441000000",
+      "subject": {
+        "kind": "forgery_hold",
+        "network": "ethereum-mainnet"
+      }
+    },
+    {
+      "bytes": "0x050000000442000000",
+      "subject": {
+        "kind": "forgery_hold",
+        "network": "bsc-mainnet"
+      }
+    },
+    {
+      "bytes": "0x050000000444000000",
+      "subject": {
+        "kind": "forgery_hold",
+        "network": "ton-mainnet"
+      }
+    },
+    {
+      "bytes": "0x050000000445000000",
+      "subject": {
+        "kind": "forgery_hold",
+        "network": "ton-testnet"
+      }
+    },
+    {
+      "bytes": "0x060000000441000000",
+      "subject": {
+        "kind": "fast_hold",
+        "network": "ethereum-mainnet"
+      }
+    },
+    {
+      "bytes": "0x060000000442000000",
+      "subject": {
+        "kind": "fast_hold",
+        "network": "bsc-mainnet"
+      }
+    },
+    {
+      "bytes": "0x060000000444000000",
+      "subject": {
+        "kind": "fast_hold",
+        "network": "ton-mainnet"
+      }
+    },
+    {
+      "bytes": "0x060000000445000000",
+      "subject": {
+        "kind": "fast_hold",
+        "network": "ton-testnet"
+      }
+    },
+    {
+      "bytes": "0x070000000441000000",
+      "subject": {
+        "kind": "fast_pause_control",
+        "network": "ethereum-mainnet"
+      }
+    },
+    {
+      "bytes": "0x070000000442000000",
+      "subject": {
+        "kind": "fast_pause_control",
+        "network": "bsc-mainnet"
+      }
+    },
+    {
+      "bytes": "0x070000000444000000",
+      "subject": {
+        "kind": "fast_pause_control",
+        "network": "ton-mainnet"
+      }
+    },
+    {
+      "bytes": "0x070000000445000000",
+      "subject": {
+        "kind": "fast_pause_control",
+        "network": "ton-testnet"
+      }
+    }
+  ]
+}

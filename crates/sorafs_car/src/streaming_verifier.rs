@@ -1,26 +1,29 @@
 //! Streaming verifier for CARv2 archives.
 //!
-//! This module provides a state-machine based verifier that can process CAR bytes incrementally.
-//! It validates the CAR header, section headers, and payload chunks against a trusted root CID/Manifest.
-//! It is designed to be used in network streams where backpressure is required.
-
-use std::convert::TryInto;
-
-use blake3::Hasher;
-use sorafs_manifest::ManifestV1;
-
+//! This module provides a state-machine based verifier that can process CAR bytes incrementally. It
+//! validates the CAR header, section headers, and payload chunks against a trusted manifest. It is
+//! designed to be used in network streams where backpressure is required. This state machine is an
+//! integrity and resource-bounding preflight: callers making an admission decision must still run
+//! [`crate::verifier::CarVerifier`] on the completed archive (or compare against a canonical
+//! writer) so DAG and index canonicality are enforced rather than inferred from a signed digest.
 use crate::{
     BLAKE3_256_MULTIHASH_CODE, DAG_CBOR_CODEC, HEADER_LEN, PRAGMA, RAW_CODEC,
     verifier::CarVerifyError,
 };
-
+use blake3::Hasher;
+use sorafs_manifest::ManifestV1;
+/// Maximum CID prefix retained while waiting for a complete section CID.
+///
+/// SoraFS v1 CIDs use two short varints, a BLAKE3 multihash prefix, and a
+/// 32-byte digest. This defensive ceiling prevents a forged section length
+/// from turning an incomplete CID into an unbounded buffer.
+const MAX_STREAMING_CID_SIZE: usize = 128;
 /// Configuration for the streaming verifier.
 #[derive(Debug, Clone)]
 pub struct StreamingVerifierConfig {
-    /// Maximum allowed size for a single chunk.
+    /// Maximum allowed payload size for any raw chunk or DAG-CBOR section.
     pub max_chunk_size: usize,
 }
-
 impl Default for StreamingVerifierConfig {
     fn default() -> Self {
         Self {
@@ -28,7 +31,6 @@ impl Default for StreamingVerifierConfig {
         }
     }
 }
-
 /// State of the streaming verifier.
 #[derive(Debug)]
 enum State {
@@ -57,7 +59,6 @@ enum State {
     /// Error state.
     Error(CarVerifyError),
 }
-
 /// A streaming verifier for CARv2 archives.
 pub struct StreamingCarVerifier {
     config: StreamingVerifierConfig,
@@ -74,9 +75,6 @@ pub struct StreamingCarVerifier {
     data_offset: u64,
     data_size: u64,
     index_offset: u64,
-    /// Current cursor position relative to the start of the current state's data.
-    #[allow(dead_code)] // Used in future optimizations
-    cursor: usize,
     /// Track current section index for error reporting.
     section_index: usize,
     /// Track current chunk index (raw sections only) for chunk-specific errors.
@@ -88,13 +86,12 @@ pub struct StreamingCarVerifier {
     /// Whether roots have been validated against the manifest.
     roots_validated: bool,
 }
-
 impl StreamingCarVerifier {
     /// Create a new streaming verifier for the given manifest.
     pub fn new(manifest: ManifestV1, config: StreamingVerifierConfig) -> Self {
         Self {
             config,
-            manifest, // Stored for future manifest checks (e.g. root CID)
+            manifest,
             state: State::Pragma { buffered: 0 },
             buffer: Vec::with_capacity(1024), // Initial buffer
             processed_bytes: 0,
@@ -103,7 +100,6 @@ impl StreamingCarVerifier {
             data_offset: 0,
             data_size: 0,
             index_offset: 0,
-            cursor: 0,
             section_index: 0,
             chunk_index: 0,
             current_data_read: 0,
@@ -111,10 +107,8 @@ impl StreamingCarVerifier {
             roots_validated: false,
         }
     }
-
-    /// Process a chunk of bytes.
-    /// Returns the number of bytes consumed. If less than `bytes.len()`, the caller should
-    /// handle backpressure or store the remainder.
+    /// Process a chunk of bytes. Returns the number of bytes consumed. If less than `bytes.len()`,
+    /// the caller should handle backpressure or store the remainder.
     ///
     /// If an error occurs, the verifier enters the `Error` state and returns `Err`.
     pub fn update(&mut self, bytes: &[u8]) -> Result<usize, CarVerifyError> {
@@ -123,23 +117,36 @@ impl StreamingCarVerifier {
                 "verifier is in error state",
             ));
         }
+        let remaining = self.manifest.car_size.saturating_sub(self.processed_bytes);
+        let allowed = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        let bytes = &bytes[..allowed];
+        if bytes.is_empty() {
+            return Ok(0);
+        }
         if let State::Complete = &self.state {
-            // Consume remainder without error if complete
+            // Consume trailing index bytes while preserving the archive digest.
             self.archive_hasher.update(bytes);
-            self.processed_bytes = self.processed_bytes.saturating_add(bytes.len() as u64);
+            self.processed_bytes = self
+                .processed_bytes
+                .checked_add(u64::try_from(bytes.len()).map_err(|_| {
+                    CarVerifyError::InternalInvariant("stream input length exceeded u64")
+                })?)
+                .ok_or(CarVerifyError::InternalInvariant(
+                    "processed CAR byte count overflowed u64",
+                ))?;
             return Ok(bytes.len());
         }
-
         let mut consumed = 0;
         while consumed < bytes.len() {
-            // If complete, drain remaining without hashing (or hash if checking archive digest,
-            // but here we assume payload focus). Archive digest checks would need to process everything.
+            // If completion happens mid-update, hash the remaining index bytes and count the
+            // whole input slice because the earlier consumed bytes have not yet been added.
             if matches!(self.state, State::Complete) {
                 self.archive_hasher.update(&bytes[consumed..]);
                 self.processed_bytes = self.processed_bytes.saturating_add(bytes.len() as u64);
                 return Ok(bytes.len());
             }
-
             // The CARv2 index lives after the CARv1 data region. Once we've consumed the full
             // data region, we stop parsing sections and switch to `State::Complete` so the
             // remaining bytes are simply hashed and consumed.
@@ -153,18 +160,15 @@ impl StreamingCarVerifier {
                 self.transition(State::Complete);
                 continue;
             }
-
             let b = bytes[consumed];
             // We hash byte by byte for simplicity in this loop structure,
             // optimization would block-hash.
             self.archive_hasher.update(&[b]);
-
             match &mut self.state {
                 State::Pragma { buffered } => {
                     self.buffer.push(b);
                     *buffered += 1;
                     consumed += 1;
-
                     if *buffered == PRAGMA.len() {
                         if self.buffer != PRAGMA {
                             self.transition(State::Error(CarVerifyError::InvalidPragma));
@@ -178,17 +182,17 @@ impl StreamingCarVerifier {
                     self.buffer.push(b);
                     *buffered += 1;
                     consumed += 1;
-
                     if *buffered == HEADER_LEN {
                         // Parse offsets
-                        let data_offset_bytes: [u8; 8] = self.buffer[16..24].try_into().unwrap();
-                        let data_size_bytes: [u8; 8] = self.buffer[24..32].try_into().unwrap();
-                        let index_offset_bytes: [u8; 8] = self.buffer[32..40].try_into().unwrap();
-
+                        let mut data_offset_bytes = [0u8; 8];
+                        data_offset_bytes.copy_from_slice(&self.buffer[16..24]);
+                        let mut data_size_bytes = [0u8; 8];
+                        data_size_bytes.copy_from_slice(&self.buffer[24..32]);
+                        let mut index_offset_bytes = [0u8; 8];
+                        index_offset_bytes.copy_from_slice(&self.buffer[32..40]);
                         self.data_offset = u64::from_le_bytes(data_offset_bytes);
                         self.data_size = u64::from_le_bytes(data_size_bytes);
                         self.index_offset = u64::from_le_bytes(index_offset_bytes);
-
                         // Validation
                         let header_start = (PRAGMA.len() + HEADER_LEN) as u64;
                         if self.data_offset != header_start {
@@ -203,7 +207,10 @@ impl StreamingCarVerifier {
                             self.transition(State::Error(CarVerifyError::InvalidIndexOffset));
                             return Err(CarVerifyError::InvalidIndexOffset);
                         }
-
+                        if self.index_offset > self.manifest.car_size {
+                            self.transition(State::Error(CarVerifyError::InvalidIndexOffset));
+                            return Err(CarVerifyError::InvalidIndexOffset);
+                        }
                         self.buffer.clear();
                         self.transition(State::HeaderLen { buffered: 0 });
                     }
@@ -212,25 +219,50 @@ impl StreamingCarVerifier {
                     self.buffer.push(b);
                     *buffered += 1;
                     consumed += 1;
-                    self.current_data_read += 1;
-
-                    if let Ok((len, _)) = crate::verifier::decode_uleb128(&self.buffer) {
-                        self.buffer.clear();
-                        self.transition(State::HeaderBody {
-                            len: len as usize,
-                            buffered: 0,
-                        });
-                    } else if *buffered > 10 {
-                        self.transition(State::Error(CarVerifyError::VarintOverflow));
-                        return Err(CarVerifyError::VarintOverflow);
+                    if !record_data_byte(&mut self.current_data_read, self.data_size) {
+                        self.transition(State::Error(CarVerifyError::HeaderTruncated));
+                        return Err(CarVerifyError::HeaderTruncated);
+                    }
+                    match crate::verifier::decode_uleb128(&self.buffer) {
+                        Ok((len, _)) => {
+                            let len = match usize::try_from(len) {
+                                Ok(len) => len,
+                                Err(_) => {
+                                    self.transition(State::Error(CarVerifyError::HeaderTruncated));
+                                    return Err(CarVerifyError::HeaderTruncated);
+                                }
+                            };
+                            if len > crate::verifier::MAX_CARV1_HEADER_SIZE {
+                                let err = CarVerifyError::InvalidCarv1Header(
+                                    "header exceeds maximum size",
+                                );
+                                self.transition(State::Error(err));
+                                return Err(CarVerifyError::InvalidCarv1Header(
+                                    "header exceeds maximum size",
+                                ));
+                            }
+                            self.buffer.clear();
+                            self.transition(State::HeaderBody { len, buffered: 0 });
+                        }
+                        Err(crate::verifier::Uleb128Error::Truncated) => {}
+                        Err(crate::verifier::Uleb128Error::Overflow) => {
+                            self.transition(State::Error(CarVerifyError::VarintOverflow));
+                            return Err(CarVerifyError::VarintOverflow);
+                        }
+                        Err(crate::verifier::Uleb128Error::NonCanonical) => {
+                            self.transition(State::Error(CarVerifyError::NonCanonicalVarint));
+                            return Err(CarVerifyError::NonCanonicalVarint);
+                        }
                     }
                 }
                 State::HeaderBody { len, buffered } => {
                     self.buffer.push(b);
                     *buffered += 1;
                     consumed += 1;
-                    self.current_data_read += 1;
-
+                    if !record_data_byte(&mut self.current_data_read, self.data_size) {
+                        self.transition(State::Error(CarVerifyError::HeaderTruncated));
+                        return Err(CarVerifyError::HeaderTruncated);
+                    }
                     if *buffered == *len {
                         match crate::verifier::parse_carv1_header(&self.buffer) {
                             Ok(roots) => {
@@ -255,32 +287,57 @@ impl StreamingCarVerifier {
                     self.buffer.push(b);
                     *buffered += 1;
                     consumed += 1;
-                    self.current_data_read += 1;
-
-                    if let Ok((len, _)) = crate::verifier::decode_uleb128(&self.buffer) {
-                        if len == 0 {
-                            // Zero length section - usually padding or error?
-                            // Treat as empty section, go back to len.
+                    if !record_data_byte(&mut self.current_data_read, self.data_size) {
+                        let section_index = self.section_index;
+                        self.transition(State::Error(CarVerifyError::TruncatedSection {
+                            section_index,
+                        }));
+                        return Err(CarVerifyError::TruncatedSection { section_index });
+                    }
+                    match crate::verifier::decode_uleb128(&self.buffer) {
+                        Ok((len, _)) => {
+                            if len == 0 {
+                                let section_index = self.section_index;
+                                self.transition(State::Error(CarVerifyError::TruncatedSection {
+                                    section_index,
+                                }));
+                                return Err(CarVerifyError::TruncatedSection { section_index });
+                            }
+                            let len = match usize::try_from(len) {
+                                Ok(len) => len,
+                                Err(_) => {
+                                    let section_index = self.section_index;
+                                    self.transition(State::Error(
+                                        CarVerifyError::TruncatedSection { section_index },
+                                    ));
+                                    return Err(CarVerifyError::TruncatedSection { section_index });
+                                }
+                            };
                             self.buffer.clear();
-                            self.transition(State::SectionLen { buffered: 0 });
-                        } else {
-                            self.buffer.clear();
-                            self.transition(State::SectionCid {
-                                len: len as usize,
-                                buffered: 0,
-                            });
+                            self.transition(State::SectionCid { len, buffered: 0 });
                         }
-                    } else if *buffered > 10 {
-                        self.transition(State::Error(CarVerifyError::VarintOverflow));
-                        return Err(CarVerifyError::VarintOverflow);
+                        Err(crate::verifier::Uleb128Error::Truncated) => {}
+                        Err(crate::verifier::Uleb128Error::Overflow) => {
+                            self.transition(State::Error(CarVerifyError::VarintOverflow));
+                            return Err(CarVerifyError::VarintOverflow);
+                        }
+                        Err(crate::verifier::Uleb128Error::NonCanonical) => {
+                            self.transition(State::Error(CarVerifyError::NonCanonicalVarint));
+                            return Err(CarVerifyError::NonCanonicalVarint);
+                        }
                     }
                 }
                 State::SectionCid { len, buffered } => {
                     self.buffer.push(b);
                     *buffered += 1;
                     consumed += 1;
-                    self.current_data_read += 1;
-
+                    if !record_data_byte(&mut self.current_data_read, self.data_size) {
+                        let section_index = self.section_index;
+                        self.transition(State::Error(CarVerifyError::TruncatedSection {
+                            section_index,
+                        }));
+                        return Err(CarVerifyError::TruncatedSection { section_index });
+                    }
                     match crate::verifier::decode_cid(&self.buffer, self.section_index) {
                         Ok((info, cid_len)) => {
                             if info.digest.len() != 32 {
@@ -319,13 +376,38 @@ impl StreamingCarVerifier {
                                     codec: info.codec,
                                 });
                             }
-
                             let digest = info.digest;
-                            let payload_len = *len - cid_len;
-                            if info.codec == RAW_CODEC && payload_len > self.config.max_chunk_size {
+                            let Some(payload_len) = len.checked_sub(cid_len) else {
+                                let section_index = self.section_index;
+                                self.transition(State::Error(CarVerifyError::TruncatedSection {
+                                    section_index,
+                                }));
+                                return Err(CarVerifyError::TruncatedSection { section_index });
+                            };
+                            let max_payload_size = if info.codec == RAW_CODEC {
+                                self.config
+                                    .max_chunk_size
+                                    .min(self.manifest.chunking.max_size as usize)
+                            } else {
+                                self.config.max_chunk_size
+                            };
+                            if info.codec == RAW_CODEC && payload_len == 0 {
+                                let err = CarVerifyError::InvalidPlanChunkLength {
+                                    chunk_index: self.chunk_index,
+                                    length: 0,
+                                    max: max_payload_size,
+                                };
+                                self.transition(State::Error(err));
+                                return Err(CarVerifyError::InvalidPlanChunkLength {
+                                    chunk_index: self.chunk_index,
+                                    length: 0,
+                                    max: max_payload_size,
+                                });
+                            }
+                            if payload_len > max_payload_size {
                                 let section_index = self.section_index;
                                 let len = payload_len as u64;
-                                let max = self.config.max_chunk_size as u64;
+                                let max = max_payload_size as u64;
                                 self.transition(State::Error(CarVerifyError::ChunkSizeExceeded {
                                     section_index,
                                     len,
@@ -337,7 +419,6 @@ impl StreamingCarVerifier {
                                     max,
                                 });
                             }
-
                             self.buffer.clear();
                             self.transition(State::SectionPayload {
                                 len: payload_len,
@@ -347,7 +428,7 @@ impl StreamingCarVerifier {
                                 buffered: 0,
                             });
                         }
-                        Err(_) if *buffered >= *len => {
+                        Err(_) if *buffered >= *len || *buffered >= MAX_STREAMING_CID_SIZE => {
                             self.transition(State::Error(CarVerifyError::TruncatedCid {
                                 section_index: self.section_index,
                             }));
@@ -369,13 +450,25 @@ impl StreamingCarVerifier {
                     if *is_raw_chunk {
                         // Only raw chunks contribute to payload digest/length.
                         self.payload_hasher.update(&[b]);
-                        self.payload_bytes = self.payload_bytes.saturating_add(1);
+                        let Some(next_payload_bytes) = self.payload_bytes.checked_add(1) else {
+                            self.transition(State::Error(CarVerifyError::InternalInvariant(
+                                "streamed payload byte count overflowed u64",
+                            )));
+                            return Err(CarVerifyError::InternalInvariant(
+                                "streamed payload byte count overflowed u64",
+                            ));
+                        };
+                        self.payload_bytes = next_payload_bytes;
                     }
-
                     *buffered += 1;
                     consumed += 1;
-                    self.current_data_read += 1;
-
+                    if !record_data_byte(&mut self.current_data_read, self.data_size) {
+                        let section_index = self.section_index;
+                        self.transition(State::Error(CarVerifyError::TruncatedSection {
+                            section_index,
+                        }));
+                        return Err(CarVerifyError::TruncatedSection { section_index });
+                    }
                     if *buffered == *len {
                         let hash = blake3::hash(&self.buffer);
                         if hash.as_bytes() != cid_digest {
@@ -397,7 +490,6 @@ impl StreamingCarVerifier {
                                 });
                             }
                         }
-
                         if *is_raw_chunk {
                             if self.payload_bytes > self.manifest.content_length {
                                 let err = CarVerifyError::ManifestContentLengthMismatch {
@@ -410,9 +502,25 @@ impl StreamingCarVerifier {
                                     actual: self.payload_bytes,
                                 });
                             }
-                            self.chunk_index += 1;
+                            let Some(next_chunk_index) = self.chunk_index.checked_add(1) else {
+                                self.transition(State::Error(CarVerifyError::InternalInvariant(
+                                    "streamed chunk count overflowed usize",
+                                )));
+                                return Err(CarVerifyError::InternalInvariant(
+                                    "streamed chunk count overflowed usize",
+                                ));
+                            };
+                            self.chunk_index = next_chunk_index;
                         }
-                        self.section_index += 1;
+                        let Some(next_section_index) = self.section_index.checked_add(1) else {
+                            self.transition(State::Error(CarVerifyError::InternalInvariant(
+                                "streamed section count overflowed usize",
+                            )));
+                            return Err(CarVerifyError::InternalInvariant(
+                                "streamed section count overflowed usize",
+                            ));
+                        };
+                        self.section_index = next_section_index;
                         self.buffer.clear();
                         self.transition(State::SectionLen { buffered: 0 });
                     }
@@ -427,11 +535,16 @@ impl StreamingCarVerifier {
                 }
             }
         }
-
-        self.processed_bytes += consumed as u64;
+        self.processed_bytes = self
+            .processed_bytes
+            .checked_add(u64::try_from(consumed).map_err(|_| {
+                CarVerifyError::InternalInvariant("stream input length exceeded u64")
+            })?)
+            .ok_or(CarVerifyError::InternalInvariant(
+                "processed CAR byte count overflowed u64",
+            ))?;
         Ok(consumed)
     }
-
     /// Finalize verification.
     pub fn finalize(self) -> Result<(), CarVerifyError> {
         if let State::Error(e) = self.state {
@@ -440,56 +553,59 @@ impl StreamingCarVerifier {
         // Check if we are in a clean state
         match self.state {
             State::SectionLen { buffered: 0 } => {
-                if self.current_data_read >= self.data_size {
+                if self.current_data_read == self.data_size {
                     // ok
                 } else {
                     return Err(CarVerifyError::Truncated);
                 }
             }
-            State::Complete => {}
+            State::Complete if self.current_data_read == self.data_size => {}
+            State::Complete => return Err(CarVerifyError::InvalidHeader),
             _ => return Err(CarVerifyError::Truncated),
         }
-
         if !self.roots_validated {
             return Err(CarVerifyError::InvalidCarv1Header("missing roots"));
         }
-
         if self.manifest.chunking.multihash_code != BLAKE3_256_MULTIHASH_CODE {
             return Err(CarVerifyError::ManifestMultihashMismatch(
                 self.manifest.chunking.multihash_code,
             ));
         }
-
         if self.payload_bytes != self.manifest.content_length {
             return Err(CarVerifyError::ManifestContentLengthMismatch {
                 expected: self.manifest.content_length,
                 actual: self.payload_bytes,
             });
         }
-
         if self.processed_bytes != self.manifest.car_size {
             return Err(CarVerifyError::ManifestCarSizeMismatch {
                 expected: self.manifest.car_size,
                 actual: self.processed_bytes,
             });
         }
-
         let archive_digest = self.archive_hasher.finalize();
         if archive_digest.as_bytes() != &self.manifest.car_digest {
             return Err(CarVerifyError::ManifestCarDigestMismatch);
         }
-
         Ok(())
     }
-
     fn transition(&mut self, new_state: State) {
         self.state = new_state;
     }
-
     fn validate_roots(&self, roots: &[Vec<u8>]) -> Result<(), CarVerifyError> {
         if roots.len() != 1 || roots[0] != self.manifest.root_cid {
             return Err(CarVerifyError::ManifestRootMismatch);
         }
         Ok(())
     }
+}
+fn record_data_byte(current_data_read: &mut u64, data_size: u64) -> bool {
+    let Some(next) = current_data_read.checked_add(1) else {
+        return false;
+    };
+    if next > data_size {
+        return false;
+    }
+    *current_data_read = next;
+    true
 }

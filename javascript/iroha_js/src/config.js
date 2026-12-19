@@ -1,4 +1,4 @@
-import { normalizeAccountId } from "./instructionBuilders.js";
+import { normalizeAccountId } from "./normalizers.js";
 
 const DEFAULT_TORII_CLIENT_CONFIG = Object.freeze({
   timeoutMs: 30_000,
@@ -11,8 +11,6 @@ const DEFAULT_TORII_CLIENT_CONFIG = Object.freeze({
   defaultHeaders: Object.freeze({ Accept: "application/json" }),
   authToken: null,
   apiToken: null,
-  transactionStatusScope: "auto",
-  statusEndpoints: Object.freeze([]),
   retryTelemetryHook: null,
   insecureTransportTelemetryHook: null,
 });
@@ -45,14 +43,7 @@ const ENV_KEYS = Object.freeze({
   retryMethods: "IROHA_TORII_RETRY_METHODS",
   apiToken: "IROHA_TORII_API_TOKEN",
   authToken: "IROHA_TORII_AUTH_TOKEN",
-  transactionStatusScope: "IROHA_TORII_TX_STATUS_SCOPE",
-  statusEndpoints: "IROHA_TORII_STATUS_ENDPOINTS",
 });
-
-const defaultEnv =
-  typeof process !== "undefined" && process && typeof process.env === "object"
-    ? process.env
-    : {};
 
 function coerceNumber(value, name) {
   if (value === null || value === undefined || value === "") {
@@ -133,28 +124,6 @@ function normalizeHeaders(headers) {
     normalized.Accept = "application/json";
   }
   return normalized;
-}
-
-function normalizeTransactionStatusScope(value, name) {
-  if (value === null || value === undefined || value === "") {
-    return null;
-  }
-  const normalized = String(value).trim().toLowerCase();
-  if (!normalized) {
-    return null;
-  }
-  if (normalized === "local" || normalized === "auto" || normalized === "global") {
-    return normalized;
-  }
-  throw new TypeError(`${name} must be one of: local, auto, global`);
-}
-
-function normalizeStatusEndpointList(value) {
-  const parsed = parseList(value, (entry) => {
-    const normalized = String(entry ?? "").trim();
-    return normalized ? normalized : null;
-  });
-  return [...new Set(parsed)];
 }
 
 function extractToriiClientSource(config) {
@@ -248,8 +217,9 @@ function applyRetryProfilePatch(target, patch) {
 }
 
 /**
- * Resolve Torii client configuration by merging defaults, a config object,
- * environment overrides, and explicit options.
+ * Resolve Torii client configuration by merging defaults, an optional
+ * environment fallback, a config object, and explicit options. Environment
+ * values are opt-in and never override config or explicit options.
  * @param {{
  *   config?: Record<string, unknown>;
  *   env?: Record<string, string | undefined>;
@@ -266,8 +236,6 @@ function applyRetryProfilePatch(target, patch) {
  *   defaultHeaders: Record<string, string>;
  *   authToken: string | null;
  *   apiToken: string | null;
- *   transactionStatusScope: "local" | "auto" | "global";
- *   statusEndpoints: Array<string>;
  *   retryProfiles: Record<string, {
  *     maxRetries: number;
  *     backoffInitialMs: number;
@@ -279,7 +247,7 @@ function applyRetryProfilePatch(target, patch) {
  * }}
  */
 export function resolveToriiClientConfig(input = {}) {
-  const { config, env = defaultEnv, overrides = {} } = input;
+  const { config, env = {}, overrides = {} } = input;
   const result = {
     timeoutMs: DEFAULT_TORII_CLIENT_CONFIG.timeoutMs,
     maxRetries: DEFAULT_TORII_CLIENT_CONFIG.maxRetries,
@@ -291,13 +259,18 @@ export function resolveToriiClientConfig(input = {}) {
     defaultHeaders: { ...DEFAULT_TORII_CLIENT_CONFIG.defaultHeaders },
     authToken: DEFAULT_TORII_CLIENT_CONFIG.authToken,
     apiToken: pickApiToken(config),
-    transactionStatusScope: DEFAULT_TORII_CLIENT_CONFIG.transactionStatusScope,
-    statusEndpoints: [...DEFAULT_TORII_CLIENT_CONFIG.statusEndpoints],
     retryTelemetryHook: DEFAULT_TORII_CLIENT_CONFIG.retryTelemetryHook,
     insecureTransportTelemetryHook: DEFAULT_TORII_CLIENT_CONFIG.insecureTransportTelemetryHook,
   };
 
   const sources = [extractToriiClientSource(config), overrides];
+  const hasSourceOption = (name) =>
+    sources.some(
+      (source) =>
+        source &&
+        typeof source === "object" &&
+        Object.prototype.hasOwnProperty.call(source, name),
+    );
   const profileOverrides = new Map();
 
   const collectProfileOverrides = (container) => {
@@ -320,6 +293,11 @@ export function resolveToriiClientConfig(input = {}) {
   for (const source of sources) {
     if (!source || typeof source !== "object") {
       continue;
+    }
+    for (const removedOption of ["transactionStatusScope", "statusEndpoints"]) {
+      if (Object.prototype.hasOwnProperty.call(source, removedOption)) {
+        throw new TypeError(`${removedOption} is no longer supported`);
+      }
     }
     collectProfileOverrides(source);
     const timeout = coercePositiveInt(
@@ -350,7 +328,10 @@ export function resolveToriiClientConfig(input = {}) {
       source.backoffMultiplier,
       "backoffMultiplier",
     );
-    if (backoffMultiplier !== null && backoffMultiplier >= 1) {
+    if (backoffMultiplier !== null) {
+      if (backoffMultiplier < 1) {
+        throw new RangeError("backoffMultiplier must be at least 1");
+      }
       result.backoffMultiplier = backoffMultiplier;
     }
     const maxBackoff = coercePositiveInt(
@@ -385,18 +366,6 @@ export function resolveToriiClientConfig(input = {}) {
     if (source.apiToken) {
       result.apiToken = String(source.apiToken);
     }
-    if (source.transactionStatusScope !== undefined) {
-      const normalizedScope = normalizeTransactionStatusScope(
-        source.transactionStatusScope,
-        "transactionStatusScope",
-      );
-      if (normalizedScope) {
-        result.transactionStatusScope = normalizedScope;
-      }
-    }
-    if (source.statusEndpoints !== undefined) {
-      result.statusEndpoints = normalizeStatusEndpointList(source.statusEndpoints);
-    }
     if (typeof source.retryTelemetryHook === "function") {
       result.retryTelemetryHook = source.retryTelemetryHook;
     }
@@ -405,19 +374,19 @@ export function resolveToriiClientConfig(input = {}) {
     }
   }
 
-  if (ENV_KEYS.timeoutMs in env && env[ENV_KEYS.timeoutMs]) {
+  if (!hasSourceOption("timeoutMs") && ENV_KEYS.timeoutMs in env && env[ENV_KEYS.timeoutMs]) {
     const timeout = coercePositiveInt(env[ENV_KEYS.timeoutMs], "IROHA_TORII_TIMEOUT_MS", true);
     if (timeout !== null) {
       result.timeoutMs = timeout;
     }
   }
-  if (ENV_KEYS.maxRetries in env && env[ENV_KEYS.maxRetries]) {
+  if (!hasSourceOption("maxRetries") && ENV_KEYS.maxRetries in env && env[ENV_KEYS.maxRetries]) {
     const retries = coercePositiveInt(env[ENV_KEYS.maxRetries], "IROHA_TORII_MAX_RETRIES", true);
     if (retries !== null) {
       result.maxRetries = retries;
     }
   }
-  if (ENV_KEYS.backoffInitialMs in env && env[ENV_KEYS.backoffInitialMs]) {
+  if (!hasSourceOption("backoffInitialMs") && ENV_KEYS.backoffInitialMs in env && env[ENV_KEYS.backoffInitialMs]) {
     const backoffInitial = coercePositiveInt(
       env[ENV_KEYS.backoffInitialMs],
       "IROHA_TORII_BACKOFF_INITIAL_MS",
@@ -427,16 +396,19 @@ export function resolveToriiClientConfig(input = {}) {
       result.backoffInitialMs = backoffInitial;
     }
   }
-  if (ENV_KEYS.backoffMultiplier in env && env[ENV_KEYS.backoffMultiplier]) {
+  if (!hasSourceOption("backoffMultiplier") && ENV_KEYS.backoffMultiplier in env && env[ENV_KEYS.backoffMultiplier]) {
     const backoffMultiplier = coerceNumber(
       env[ENV_KEYS.backoffMultiplier],
       "IROHA_TORII_BACKOFF_MULTIPLIER",
     );
-    if (backoffMultiplier !== null && backoffMultiplier >= 1) {
+    if (backoffMultiplier !== null) {
+      if (backoffMultiplier < 1) {
+        throw new RangeError("IROHA_TORII_BACKOFF_MULTIPLIER must be at least 1");
+      }
       result.backoffMultiplier = backoffMultiplier;
     }
   }
-  if (ENV_KEYS.maxBackoffMs in env && env[ENV_KEYS.maxBackoffMs]) {
+  if (!hasSourceOption("maxBackoffMs") && ENV_KEYS.maxBackoffMs in env && env[ENV_KEYS.maxBackoffMs]) {
     const maxBackoff = coercePositiveInt(
       env[ENV_KEYS.maxBackoffMs],
       "IROHA_TORII_MAX_BACKOFF_MS",
@@ -446,7 +418,7 @@ export function resolveToriiClientConfig(input = {}) {
       result.maxBackoffMs = maxBackoff;
     }
   }
-  if (ENV_KEYS.retryStatuses in env && env[ENV_KEYS.retryStatuses]) {
+  if (!hasSourceOption("retryStatuses") && ENV_KEYS.retryStatuses in env && env[ENV_KEYS.retryStatuses]) {
     result.retryStatuses = toSetFromIterable(
       parseList(env[ENV_KEYS.retryStatuses], (value) =>
         coercePositiveInt(value, "IROHA_TORII_RETRY_STATUSES", true),
@@ -454,7 +426,7 @@ export function resolveToriiClientConfig(input = {}) {
       (entry) => entry,
     );
   }
-  if (ENV_KEYS.retryMethods in env && env[ENV_KEYS.retryMethods]) {
+  if (!hasSourceOption("retryMethods") && ENV_KEYS.retryMethods in env && env[ENV_KEYS.retryMethods]) {
     result.retryMethods = toSetFromIterable(
       parseList(env[ENV_KEYS.retryMethods], (value) =>
         value ? String(value).toUpperCase() : null,
@@ -462,25 +434,17 @@ export function resolveToriiClientConfig(input = {}) {
       (entry) => entry,
     );
   }
-  if (ENV_KEYS.apiToken in env && env[ENV_KEYS.apiToken]) {
+  if (
+    !hasSourceOption("apiToken") &&
+    pickApiToken(config) === null &&
+    ENV_KEYS.apiToken in env &&
+    env[ENV_KEYS.apiToken]
+  ) {
     result.apiToken = env[ENV_KEYS.apiToken] || null;
   }
-  if (ENV_KEYS.authToken in env && env[ENV_KEYS.authToken]) {
+  if (!hasSourceOption("authToken") && ENV_KEYS.authToken in env && env[ENV_KEYS.authToken]) {
     result.authToken = env[ENV_KEYS.authToken] || null;
   }
-  if (ENV_KEYS.transactionStatusScope in env && env[ENV_KEYS.transactionStatusScope]) {
-    const normalizedScope = normalizeTransactionStatusScope(
-      env[ENV_KEYS.transactionStatusScope],
-      "IROHA_TORII_TX_STATUS_SCOPE",
-    );
-    if (normalizedScope) {
-      result.transactionStatusScope = normalizedScope;
-    }
-  }
-  if (ENV_KEYS.statusEndpoints in env && env[ENV_KEYS.statusEndpoints]) {
-    result.statusEndpoints = normalizeStatusEndpointList(env[ENV_KEYS.statusEndpoints]);
-  }
-
   const defaultOverride = profileOverrides.get("default");
   if (defaultOverride) {
     profileOverrides.delete("default");
@@ -524,23 +488,20 @@ export {
 };
 
 /**
- * Extract feature configuration snapshots (ISO bridge, RBC sampling, Connect)
+ * Extract feature configuration snapshots (ISO bridge and Connect)
  * from an `iroha_config`-like object.
  * @param {{ config?: Record<string, unknown> } & Record<string, unknown>} [input]
  * @returns {{
  *   isoBridge: {
  *     enabled: boolean;
  *     dedupeTtlSecs: number;
+ *     defaultProfile: string | null;
+ *     profiles: Array<Record<string, unknown>>;
+ *     storeDir: string | null;
+ *     embeddedSignaturePolicy: string | null;
  *     signer: { accountId: string; privateKey?: string | null } | null;
  *     accountAliases: Array<{ iban: string; accountId: string }>;
- *     currencyAssets: Array<{ currency: string; assetDefinition: string }>;
- *   } | null;
- *   rbcSampling: {
- *     enabled: boolean;
- *     maxSamplesPerRequest: number;
- *     maxBytesPerRequest: number;
- *     dailyByteBudget: number;
- *     ratePerMinute: number | null;
+ *     currencyAssets: Array<{ currency: string; assetDefinition: string; maxAmount: string }>;
  *   } | null;
  *   connect: {
  *     enabled: boolean;
@@ -565,9 +526,6 @@ export function extractToriiFeatureConfig(input = {}) {
   return {
     isoBridge: normalizeIsoBridgeConfig(
       getObject(toriiSource?.iso_bridge),
-    ),
-    rbcSampling: normalizeRbcSamplingConfig(
-      getObject(toriiSource?.rbc_sampling),
     ),
     connect: normalizeConnectConfig(connectSource),
   };
@@ -667,10 +625,11 @@ function normalizeIsoBridgeConfig(section) {
           }
           const currency = requireString(obj.currency);
           const assetDefinition = requireString(obj.asset_definition);
-          if (!currency || !assetDefinition) {
+          const maxAmount = requireString(obj.max_amount);
+          if (!currency || !assetDefinition || !maxAmount) {
             return null;
           }
-          return { currency, assetDefinition };
+          return { currency, assetDefinition, maxAmount };
         })
         .filter(Boolean)
     : [];
@@ -681,6 +640,12 @@ function normalizeIsoBridgeConfig(section) {
       "IsoBridge.dedupe_ttl_secs",
       0,
     ),
+    defaultProfile: requireString(section.default_profile),
+    profiles: Array.isArray(section.profiles)
+      ? section.profiles.filter((entry) => getObject(entry)).map((entry) => ({ ...entry }))
+      : [],
+    storeDir: requireString(section.store_dir),
+    embeddedSignaturePolicy: requireString(section.embedded_signature_policy),
     signer: normalizeIsoBridgeSigner(section.signer),
     accountAliases,
     currencyAssets,
@@ -705,34 +670,6 @@ function normalizeIsoBridgeSigner(raw) {
     snapshot.privateKey = String(signer.private_key);
   }
   return snapshot;
-}
-
-function normalizeRbcSamplingConfig(section) {
-  if (!section) {
-    return null;
-  }
-  return {
-    enabled: Boolean(section.enabled),
-    maxSamplesPerRequest: coerceNumberWithDefault(
-      section.max_samples_per_request,
-      "RbcSampling.max_samples_per_request",
-      0,
-    ),
-    maxBytesPerRequest: coerceNumberWithDefault(
-      section.max_bytes_per_request,
-      "RbcSampling.max_bytes_per_request",
-      0,
-    ),
-    dailyByteBudget: coerceNumberWithDefault(
-      section.daily_byte_budget,
-      "RbcSampling.daily_byte_budget",
-      0,
-    ),
-    ratePerMinute: coerceOptionalNumber(
-      section.rate_per_minute,
-      "RbcSampling.rate_per_minute",
-    ),
-  };
 }
 
 function normalizeConnectConfig(section) {

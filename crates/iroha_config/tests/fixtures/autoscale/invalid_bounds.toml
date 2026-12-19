@@ -1,0 +1,4 @@
+
+[nexus.autoscale]
+min_lane_id = 6
+max_lane_id_exclusive = 5

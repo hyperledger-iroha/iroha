@@ -1,58 +1,175 @@
 # Hyperledger Iroha
 
-[![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+[![GitHub License](https://img.shields.io/github/license/hyperledger-iroha/iroha)](./LICENSE)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/960/badge)](https://www.bestpractices.dev/projects/960)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/hyperledger/iroha/badge)](https://scorecard.dev/viewer/?uri=github.com/hyperledger/iroha)
 
-Hyperledger Iroha is a deterministic blockchain platform for permissioned and consortium deployments. It provides account/asset management, on-chain permissions, and smart contracts through the Iroha Virtual Machine (IVM).
+Hyperledger Iroha 3 is a deterministic blockchain platform for public,
+permissioned, and consortium deployments. It provides account and asset
+management, on-chain permissions, and smart contracts through the Iroha
+Virtual Machine (IVM).
 
 > Workspace status and recent changes are tracked in [`status.md`](./status.md).
 
-## Release Tracks
+## First-release Scope
 
-This repository ships two deployment tracks from the same codebase:
-
-- **Iroha 2**: self-hosted permissioned/consortium networks.
-- **Iroha 3 (SORA Nexus)**: the Nexus-oriented deployment track using the same core crates.
-
-Both tracks share the same core components, including Norito serialization, Sumeragi consensus, and the Kotodama -> IVM toolchain.
+Iroha 3 is the first public release described by this repository. Workspace
+defaults, quickstarts, SDK guidance, and operator documentation target Iroha 3,
+where signed payload availability is a consensus requirement.
+Public and in-depth guidance is maintained in the sibling `iroha-docs`
+repository; this repository retains only concise contributor notes and
+code-adjacent specifications.
 
 ## Repository Layout
 
 - [`crates/`](./crates): core Rust crates (`iroha`, `irohad`, `iroha_cli`, `iroha_core`, `ivm`, `norito`, etc.).
 - [`integration_tests/`](./integration_tests): cross-component network/integration tests.
 - [`IrohaSwift/`](./IrohaSwift): Swift SDK package.
-- [`java/iroha_android/`](./java/iroha_android): Android SDK package.
-- [`docs/`](./docs): user/operator/developer documentation.
+- [`kotlin/`](./kotlin): Kotlin/JVM SDK for Kotlin and Java consumers, with separate Android client and wallet modules.
+- [`javascript/iroha_js/`](./javascript/iroha_js), [`python/`](./python), and [`csharp/`](./csharp): JavaScript, Python, and .NET SDKs.
+- [`docs/`](./docs): concise repository-local and code-adjacent documentation;
+  public Iroha 3 documentation is maintained in
+  [`iroha-docs`](https://github.com/hyperledger-iroha/iroha-docs).
+
+Use the [dependency and ownership map](./docs/repository_map.md) to locate
+implementation boundaries, SDK modules, and validation owners.
 
 ## Quickstart
 
 ### Prerequisites
 
-- [Rust stable](https://www.rust-lang.org/tools/install)
+- Rust, pinned by [`rust-toolchain.toml`](./rust-toolchain.toml); `rustup` installs
+  the right version on the first build
+- For the contributor checks: [ripgrep](https://github.com/BurntSushi/ripgrep) and
+  Python 3.11 or newer, with `python3 -m pip install -r scripts/requirements.txt`
 - Optional: Docker + Docker Compose for local multi-peer runs
+
+Run `make doctor` to check all of this and get the command that fixes anything missing.
 
 ### Build and Test (Workspace)
 
+Everyday commands:
+
 ```bash
-cargo test
+cargo build                # The daemon, CLI, Kagami and the crates they use
+cargo test -p <crate>      # One crate's tests
+make dev-workflow          # Format check, then lint, build and test what your branch changed
+```
+
+Full workspace runs, which take far longer:
+
+```bash
 cargo build --workspace
-cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --features iroha_torii/test-fixtures
 cargo fmt --all
 ```
 
 Notes:
 
-- Plain `cargo test` from the repository root runs every workspace member.
-  `cargo test --workspace` is kept in examples when an explicit full-workspace
-  command is clearer. Use `cargo test -p <crate>` for a focused crate suite.
+- Plain `cargo test` from the repository root runs the default workspace
+  members. For an explicit full-workspace run including all Torii integration
+  targets, use `cargo test --workspace --features iroha_torii/test-fixtures`.
+  A full Torii run uses `cargo test -p iroha_torii --features test-fixtures`;
+  owning unit-test mutation checks use `--lib` without that feature.
+  Use `cargo test -p <crate>` for other focused crate suites.
+- Ordinary builds use Cargo's native jobserver and libtest's normal thread
+  selection. Memory-constrained evidence, packaging, and network lanes set
+  explicit local limits in their own scripts instead of serializing every
+  developer build. `cargo build --workspace` builds libraries and the shipping
+  executables; generators, probes, benchmarks, and evidence programs require
+  their explicit target feature, normally `--features dev-tools`.
 - Full workspace build can take about 20 minutes.
 - Full workspace tests can take multiple hours.
-- The workspace targets `std` (WASM/no-std builds are not supported).
+- On WSL, make sure the Windows-side `.wslconfig` gives the VM enough memory,
+  swap, and host disk headroom for a large Rust workspace. Plain `cargo test`
+  is now conservative by default; if the VM is still constrained, use
+  `scripts/run_full_tests.sh --wsl-safe --target-dir /tmp/iroha-wsl-tests` to
+  also serialize libtest execution.
+- The workspace targets `std`; IVM is the sole Iroha VM. Wasm, WASI, and no-std implementations, SDK adapters, build targets, and release artifacts are prohibited.
 - Heavier local UI/media helpers are explicit features in default builds:
   `cargo run -p mochi-ui --features gui` for the egui desktop shell and
-  `cargo run -p iroha_cli --features offline-visual-codecs -- ...` for Petal
-  visual-codec commands. The SoraFS browser/SDK local QUIC proxy is available
+  `cargo run -p iroha_cli --features offline-visual-codecs -- offline petal
+  encode --format gif ...` for Petal Stream animated GIF output. The SoraFS browser/SDK local QUIC proxy is available
   with `cargo build -p sorafs_orchestrator --features local-quic-proxy`.
+
+### AArch64 Linux cross builds
+
+Use the corrected Zig driver for GNU/Linux release builds; it preserves static
+crypto libraries and the assembly features already requested by their sources:
+
+```sh
+scripts/cargo_zigbuild_linux.sh --jobs 6 -- zigbuild --locked --profile release \
+  --target aarch64-unknown-linux-gnu -p irohad --bin iroha3d_taira
+```
+
+Prerequisites are Python 3.10+, Cargo with `cargo-zigbuild`, Zig, and the Rust
+Linux target. Set `IROHA_ZIG_BINARY` to an absolute Zig executable when pinning a
+release toolchain. Reuse the same Cargo target directory. A release still needs
+its clean signed source, recorded tool identities and runtime qualification.
+
+### Fast Local Rust Loops
+
+Keep Cargo's default target directory warm and scope the command to the crate
+or binary being changed. The helper keeps the system linker by default,
+enables `sccache` when installed, and exposes opt-in modes for repeated local
+work:
+
+```bash
+# Fast source-check loop; Git commits do not invalidate status-only build metadata.
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- check -p iroha_core --lib
+
+# Iterate on the node leaves together (irohad, iroha_cli, iroha_torii and
+# iroha_kagami in one invocation) so they share one feature-unified iroha_core
+# artifact per edit. Per-crate checks still catch crate-specific feature gates.
+scripts/cargo_fast.sh --stable-local-metadata --incremental --node-set
+
+# Repeated tests reuse the same warm target as ordinary local builds.
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
+  test -p iroha_core --lib <test_name>
+
+# Runnable optimized binaries without paying the production release-profile cost.
+scripts/cargo_fast.sh --stable-local-metadata --incremental -- \
+  build --profile local-release -p irohad --bin iroha3d
+```
+
+Omit `--jobs` to let Cargo use its native jobserver; use `--jobs N` only to cap
+memory-heavy local builds. Use a small number of
+stable `--target-slot` names only when concurrent tasks need isolated Cargo
+locks; creating a fresh dated or temporary target for every build defeats
+incremental reuse. Dev and test profiles both enable incremental compilation;
+the contributor `scripts/dev_workflow.sh` runs its affected checks through the
+same wrapper with stable local metadata and the existing target. Existing target
+overrides remain explicit; the workflow never creates a dated build directory.
+For intentionally cold, memory-constrained or isolated lanes, use
+`--no-incremental` to improve `sccache` reuse across targets. Incremental mode
+(`--incremental` or inherited `CARGO_INCREMENTAL=1`) explicitly disables
+config-selected compiler wrappers so a configured `sccache` cannot reactivate.
+To retain compiler instrumentation, set `RUSTC_WRAPPER` or
+`CARGO_BUILD_RUSTC_WRAPPER` explicitly to its executable; `RUSTC_WRAPPER` takes
+precedence, including an explicit empty value. The
+wrapper clears the exact single-worker Cargo/CMake fingerprint inherited from
+local automation so its fast defaults can take effect; pass
+`--preserve-build-limits` when those inherited limits are intentional. Explicit
+test-runner limits such as `RUST_TEST_THREADS` are preserved. The
+`local-release` profile and `--stable-local-metadata` are local-development
+tools only; release, packaging, and evidence workflows must keep using the
+unchanged `release` or `deploy` profiles and exact source metadata. Linker
+selection is explicit (`--linker auto` or `--linker <path>`) because a linker
+that is faster on one platform can be slower on another.
+
+`--parallel-frontend N` runs rustc's parallel front end (`-Zthreads=N`) for the
+repository's own crates under `crates/`, whose single-threaded type and borrow
+checking dominate local builds (about 25–35% faster for `iroha_torii` with
+`N = 8` on a busy machine). Dependencies and build-script probes compile
+unchanged, and Cargo reuses the same artifacts with or without it. It relies on
+an unstable rustc option enabled only for those rustc processes, so it is a
+local-development accelerator: the helper refuses it for `--release` and the
+`release`, `deploy` and `apple-release` profiles.
+
+```bash
+scripts/cargo_fast.sh --parallel-frontend 8 --stable-local-metadata --incremental -- build -p irohad
+```
 
 ### Targeted Test Commands
 
@@ -63,32 +180,63 @@ cargo test -p <crate> <test_name> -- --nocapture
 
 ### SDK Test Commands
 
-```bash
-cd IrohaSwift
-swift test
-```
+Swift, from the repository root. This builds the native bridge first; plain
+`swift test` needs an already authenticated matching native artifact:
 
 ```bash
-cd java/iroha_android
-JAVA_HOME=$(/usr/libexec/java_home -v 21) \
-ANDROID_HOME=~/Library/Android/sdk \
-ANDROID_SDK_ROOT=~/Library/Android/sdk \
-./gradlew test
+python3.12 scripts/test_swift_local.py
+```
+
+Kotlin and Java consumers, from `kotlin/`. The Android modules also need JDK 21 and
+the Android SDK:
+
+```bash
+cd kotlin
+./gradlew :core-jvm:test --console=plain
+./gradlew :client-android:testDebugUnitTest :kagemusha-wallet-android:testDebugUnitTest --console=plain
 ```
 
 ## Run a Local Network
 
-Start the provided Docker Compose network:
+Build the tools from one checkout, then start a four-validator network without
+supplying configuration files:
 
 ```bash
-docker compose -f defaults/docker-compose.yml up
+cargo build -p iroha_kagami -p irohad -p iroha_cli
+export PATH="$PWD/target/debug:$PATH"
+
+kagami localnet up
+kagami contract deploy examples/hello/hello.ko
+kagami contract call Hello::universal --entrypoint hajimari
+kagami contract call Hello::universal --entrypoint greet --readback count
+kagami contract view Hello::universal --entrypoint count
+kagami localnet down
 ```
 
-Use the CLI against the default client config:
+`kagami` and `iroha3d` must come from the same build. `up` checks this before starting
+anything. After a rebuild it keeps a stopped network's ledger when the new binaries can
+still open it, and tells you to run `kagami localnet reset local` when they cannot.
 
-```bash
-cargo run --bin iroha -- --config ./defaults/client.toml --help
-```
+State and credentials are retained in a private store for the enclosing git repository
+or Musubi workspace, so every subdirectory uses the same network. `down` stops the owned
+validators and preserves the ledger. Deployment accepts a `.ko` source, `.to` bytecode,
+or Musubi package directory; it starts the default localnet automatically when no context
+is selected.
+
+`kagami localnet up` prints the network's `client config` path. Pass it to the `iroha`
+CLI to work with the same network, for example
+`iroha --config <client config> ledger domain list`.
+
+For a network of separate machines, `kagami node init --dir ./node` creates each
+validator's keys and starter config on its own host, and `kagami network create` signs
+genesis for the collected roster and writes the files every node shares; see
+[the daemon guide](./crates/irohad/README.md#configuration).
+
+See [Kagami](./crates/iroha_kagami/README.md) for native package builds, context
+selection and private dataspace commands. Explicit artifact generation uses
+`kagami localnet generate`; the [swarm guide](./crates/iroha_kagami/docs/swarm.md)
+covers generated bundles and Docker Compose. Current runtime and release gates
+remain tracked in the [developer goals](./specs/kagami_mochi_devex_goals.md).
 
 For daemon-specific native deployment steps, see [`crates/irohad/README.md`](./crates/irohad/README.md).
 
@@ -97,38 +245,54 @@ For daemon-specific native deployment steps, see [`crates/irohad/README.md`](./c
 Torii exposes both Norito and JSON APIs. Common operator endpoints:
 
 - `GET /status`
+- `GET /v1/pipeline/preflight`
 - `GET /metrics`
 - `GET /v1/parameters`
 - `GET /v1/events/sse`
 
-See the full endpoint reference in:
+Node-local reads that expose peer addresses, clock state, pipeline load or
+policy, and recovery/retention internals are not public projections. In the
+first release, `GET /v1/peers`, `/v1/time/status`,
+`/v1/pipeline/preflight`, `/v1/pipeline/recovery/{height}`, `/v1/policy`, and
+`/v1/proofs/retention` require a fresh `OperatorSignature` bound to the exact
+genesis `NetworkId`, method, substituted path, query, and empty body. Operator
+clients dispatch each read once with redirects and retries disabled; bearer or
+API-token fallback is not accepted. The peer diagnostic response is bounded by
+the resolved P2P total-connection ceiling, and proof-retention status aggregates
+counts in one pass without materializing proof identifiers.
 
-- [`docs/source/telemetry.md`](./docs/source/telemetry.md)
-- [`docs/portal/docs/reference/README.md`](./docs/portal/docs/reference/README.md)
+For liveness checks, prefer the queue-aware fields in `/status`: use
+`queue_size` as the gate and compare `time_since_last_block_ms` against your
+alert threshold; `/v1/pipeline/preflight` reports the chain
+`sumeragi.block_cadence_ms`. An old block
+timestamp alone is not a stall when the queue is empty.
 
-For contract apps, Torii now exposes both single-contract deploy and bundle
-deploy surfaces. The maintained public path is:
+See the full endpoint reference in the
+[public Iroha documentation](https://docs.iroha.tech/reference/torii-endpoints.html).
 
-- `iroha contract app build|plan|deploy|resume` for `iroha.app.toml` bundles
-- `POST /v1/contracts/deploy-bundle` for compiled bundle deploys (`?dry_run=true`
-  for deterministic planning)
-- `GET /v1/contracts/deploy-bundles/{bundle_digest}` for receipt/status lookup
-- `POST /v1/contracts/deploy` for the single-contract path, implemented through
-  the same planner/executor as a one-contract bundle
+Contract deployment is a locally signed consensus transaction flow. Clients
+upload and finalize bytecode, register the locally signed manifest, then submit
+`CommitContractDeployment` with the exact expected authority nonce and previous
+alias target. Torii never accepts deployment private keys and does not expose a
+server-side deploy or deploy-bundle route. The maintained public HTTP paths are:
+
+- `GET /v1/contracts/artifacts/{dataspace_id}/{code_hash}` and
+  `GET /v1/contracts/artifacts/{dataspace_id}/{code_hash}/bytes` for registered artifacts
+- `POST /v1/contracts/aliases/resolve` for the current signed alias binding
 - `POST /v1/contracts/view/batch` for batched read-only contract queries in one
   round-trip
 
-For the public-safe Torii posture, contract deploy/call/view/status routes stay
-public, while higher-risk app-facing surfaces are opt-in:
+For the public-safe Torii posture, contract call/view/status routes stay public.
+The bounded app surfaces ship enabled so a default node exposes its complete
+production API:
 
-- `torii.webhooks_enabled = false` by default
-- `torii.zk_attachments_enabled = false` by default
-- `torii.deploy_rate_per_origin_per_sec = 4` plus
-  `torii.deploy_burst_per_origin = 8` are the public deploy baseline
+- `torii.webhooks_enabled = true` by default, with destination guard rails
+- `torii.zk_attachments_enabled = true` by default, with quotas and sanitization
 - trader/app rollups such as `/v1/contracts/rollups/swaps/fills` and
   `/v1/contracts/rollups/trader/account` remain app-facing surfaces rather than
   part of the public-safe baseline
-- enable them explicitly when the node is meant to expose those app features
+- deployments may explicitly disable either subsystem when policy requires a
+  reduced surface
 
 ## Codex Integration
 
@@ -156,14 +320,22 @@ python3 "${CODEX_HOME:-$HOME/.codex}"/skills/.system/skill-installer/scripts/ins
 Restart Codex after installation so the selected skill appears in the Skills
 tab.
 
-If you are operating the public Taira deployment itself, render per-validator
-configs from `configs/soranexus/taira/validator_roster.example.toml` plus
-`configs/soranexus/taira/validator_secrets.example.toml` with
-`python3 scripts/render_taira_validator_bundle.py --roster ... --secrets ... --output-dir ...`
-instead of cloning the checked-in peer-1 `config.toml` by hand. The secrets
-template now also carries the shared onboarding/faucet authority and streaming
-identity material, so the checked-in Taira config remains a template rather
-than a secret-bearing runtime profile.
+Start a disposable four-validator Taira network with
+`python3 scripts/taira_devnet.py up --inrou-canary-dir <owner-only-workspace>`;
+inspect it with `check` and stop it with `down`. `up` is a
+Linux/AArch64/root/KVM and mandatory guest-workload qualification run bound to
+the current `optimizations` worktree and freshly built target-specific
+binaries. Taira peer lifecycle state is recorded only in owner-only
+`peerN.process.json` V1 identities and is controlled through held Linux pidfds;
+legacy PID files and non-Linux process-control fallbacks are rejected. `check`
+is read-only and requires the exact owner-only V1 guest
+qualification record produced by `up`; it revalidates the retained input,
+stage, CLI/source/target identities, and fresh four-route live evidence without
+repeating the mutating canary or signed ping.
+The command
+delegates config/genesis generation to the current Kagami binary and
+transaction/API checks to the current daemon and CLI. See
+[`configs/soranexus/taira/README.md`](./configs/soranexus/taira/README.md).
 
 ## Core Crates
 
@@ -178,31 +350,38 @@ than a secret-bearing runtime profile.
 - [`crates/ivm`](./crates/ivm): Iroha Virtual Machine.
 - [`crates/iroha_kagami`](./crates/iroha_kagami): key/genesis/config tooling.
 
-## Documentation Map
+## Documentation
 
-- Main docs index: [`docs/README.md`](./docs/README.md)
-- Genesis: [`docs/genesis.md`](./docs/genesis.md)
-- Consensus (Sumeragi): [`docs/source/sumeragi.md`](./docs/source/sumeragi.md)
-- Transaction pipeline: [`docs/source/pipeline.md`](./docs/source/pipeline.md)
-- P2P internals: [`docs/source/p2p.md`](./docs/source/p2p.md)
-- IVM syscalls: [`docs/source/ivm_syscalls.md`](./docs/source/ivm_syscalls.md)
-- Kotodama grammar: [`docs/source/kotodama_grammar.md`](./docs/source/kotodama_grammar.md)
-- Norito wire format: [`norito.md`](./norito.md)
-- Current work tracking: [`status.md`](./status.md), [`roadmap.md`](./roadmap.md)
+Public and in-depth Iroha 3 documentation is published at
+[docs.iroha.tech](https://docs.iroha.tech/) from the
+[`hyperledger-iroha/iroha-docs`](https://github.com/hyperledger-iroha/iroha-docs)
+repository.
+
+This repository keeps concise contributor guidance and documentation coupled to
+the implementation, including the [`docs/` index](./docs/README.md), the
+[Norito wire-format specification](./norito.md), crate and SDK READMEs, formal
+artifacts, and the current [`status.md`](./status.md) and
+[`roadmap.md`](./roadmap.md). Building or testing Iroha does not require a
+sibling `iroha-docs` checkout.
+
+Consensus is the sans-IO Sumeragi core in
+[`crates/iroha_sumeragi`](./crates/iroha_sumeragi), specified with its safety
+and liveness argument in [`specs/sumeragi.md`](./specs/sumeragi.md). Its
+deterministic simulator tests run with `cargo test -p iroha_sumeragi`, and
+`scripts/sumeragi_mutation_gate.py` checks that every protocol mutation listed
+in the spec is killed by a named test.
 
 ## Translations
 
-Japanese overview: [`README.ja.md`](./README.ja.md)
-
-Other overviews:
-[`README.he.md`](./README.he.md), [`README.es.md`](./README.es.md), [`README.pt.md`](./README.pt.md), [`README.fr.md`](./README.fr.md), [`README.ru.md`](./README.ru.md), [`README.ar.md`](./README.ar.md), [`README.ur.md`](./README.ur.md)
-
-Translation workflow: [`docs/i18n/README.md`](./docs/i18n/README.md)
+Localized public documentation is published at
+[docs.iroha.tech](https://docs.iroha.tech/) and maintained in
+[`iroha-docs`](https://github.com/hyperledger-iroha/iroha-docs).
 
 ## Contributing and Help
 
 - Contribution guide: [`CONTRIBUTING.md`](./CONTRIBUTING.md)
-- Community/support channels: [`CONTRIBUTING.md#contact`](./CONTRIBUTING.md#contact)
+- Community/support information: [public Iroha documentation](https://docs.iroha.tech/)
+- Security policy: [`SECURITY.md`](./SECURITY.md)
 
 ## License
 

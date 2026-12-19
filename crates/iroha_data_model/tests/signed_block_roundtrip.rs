@@ -1,46 +1,45 @@
 //! Verify that Norito roundtrips for `SignedBlock` even when signatures carry
 //! packed `ConstVec<u8>` payloads. Reproduces the regression reported for
 //! `SignedBlock` decoding failing on transaction signatures.
-
 use iroha_crypto::{KeyPair, MerkleTree};
 use iroha_data_model::{
-    ChainId,
     account::AccountId,
     block::{SignedBlock, decode_framed_signed_block},
-    domain::DomainId,
     isi::InstructionBox,
     transaction::signed::{SignedTransaction, TransactionBuilder},
 };
-
+use iroha_model_base::domain::DomainId;
+fn checked_random_keypair() -> KeyPair {
+    KeyPair::try_random().expect("generate checked signed-block roundtrip keypair")
+}
 fn sample_signed_block_with_empty_instructions() -> (SignedBlock, Vec<SignedTransaction>) {
-    let keypair = KeyPair::random();
-    let chain: ChainId = "constvec-roundtrip-chain"
-        .parse()
-        .expect("chain id for sample block");
+    let keypair = checked_random_keypair();
     let _domain: DomainId =
         DomainId::try_new("wonderland", "universal").expect("domain for sample block");
     let authority: AccountId = AccountId::new(keypair.public_key().clone());
-
     let txs = vec![
-        TransactionBuilder::new(chain.clone(), authority.clone())
-            .with_instructions(core::iter::empty::<InstructionBox>())
-            .sign(keypair.private_key()),
-        TransactionBuilder::new(chain, authority)
-            .with_instructions(core::iter::empty::<InstructionBox>())
-            .sign(keypair.private_key()),
+        TransactionBuilder::new_genesis(
+            authority.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions(core::iter::empty::<InstructionBox>())
+        .sign(keypair.private_key()),
+        TransactionBuilder::new_genesis(
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions(core::iter::empty::<InstructionBox>())
+        .sign(keypair.private_key()),
     ];
     let block = SignedBlock::genesis(txs.clone(), keypair.private_key(), None, None);
     (block, txs)
 }
-
 #[test]
 fn signed_block_roundtrip_via_norito() {
     let (block, txs) = sample_signed_block_with_empty_instructions();
-
     for (idx, tx) in txs.iter().enumerate() {
         let mut buf = Vec::new();
-        norito::core::NoritoSerialize::serialize(tx, &mut buf)
-            .expect("serialize signed transaction");
+        norito::core::serialize_to_buffer(tx, &mut buf).expect("serialize signed transaction");
         println!(
             "tx {} encoded len {} first bytes {:?}",
             idx,
@@ -57,7 +56,6 @@ fn signed_block_roundtrip_via_norito() {
             .expect("codec decode signed tx");
         assert_eq!(codec_decoded, *tx);
     }
-
     // Audit the constructed block structure before serialization.
     assert_eq!(
         block.signatures().count(),
@@ -65,15 +63,14 @@ fn signed_block_roundtrip_via_norito() {
         "genesis must have one signature"
     );
     assert_eq!(
-        block.transactions_vec().len(),
+        block.external_transactions().len(),
         txs.len(),
         "payload should retain all genesis transactions"
     );
     assert!(
-        block.has_results(),
-        "genesis blocks now carry an empty results envelope for deterministic hashing"
+        block.is_resultless_proposal(),
+        "the raw genesis constructor must not invent execution results"
     );
-
     let expected_hashes: Vec<_> = txs
         .iter()
         .map(SignedTransaction::hash_as_entrypoint)
@@ -88,29 +85,24 @@ fn signed_block_roundtrip_via_norito() {
         "header merkle root must match recomputed transaction merkle tree"
     );
     assert!(
-        block.header().result_merkle_root().is_none(),
-        "result merkle root remains unset for empty results"
+        block.output_merkle_commitment().is_none(),
+        "proposal carries no output commitment"
     );
-
     let tx_sig_len = {
-        let tx = block.transactions_vec().first().expect("tx");
+        let tx = block.external_transactions().next().expect("tx");
         let mut buf = Vec::new();
-        norito::core::NoritoSerialize::serialize(tx.signature(), &mut buf)
-            .expect("serialize signature");
+        norito::core::serialize_to_buffer(tx.signature(), &mut buf).expect("serialize signature");
         buf.len()
     };
     println!("transaction signature serialized len {tx_sig_len}");
-
     let bytes = norito::codec::Encode::encode(&block);
     let mut cursor = bytes.as_slice();
     println!("signed block encoded len {}", bytes.len());
     println!("first 64 bytes {:?}", &bytes[..64.min(bytes.len())]);
     let decoded =
         <SignedBlock as norito::codec::Decode>::decode(&mut cursor).expect("decode block");
-
     assert_eq!(decoded, block);
 }
-
 #[test]
 fn canonical_signed_block_wire_roundtrip_uses_default_layout_flags() {
     let (block, _) = sample_signed_block_with_empty_instructions();

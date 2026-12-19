@@ -1,0 +1,842 @@
+{
+ "cases": [
+  {
+   "authority": 0,
+   "block_time_ms": 10,
+   "call": {
+    "set_nft_metadata": {
+     "key": "memo",
+     "nft": 9,
+     "value": "\"new\""
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Nft.Set.exec",
+   "name": "nft-metadata/set-domain-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     9
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [],
+     "controls": [],
+     "definition_owners": [],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [
+      {
+       "key": "memo",
+       "nft": 9,
+       "value": "\"new\""
+      },
+      {
+       "key": "note",
+       "nft": 9,
+       "value": "\"old\""
+      }
+     ],
+     "nfts": [
+      {
+       "id": 9,
+       "owner": 1
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": []
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [],
+    "grants": [],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "note",
+      "nft": 9,
+      "value": "\"old\""
+     }
+    ],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 0,
+   "block_time_ms": 10,
+   "call": {
+    "set_nft_metadata": {
+     "key": "note",
+     "nft": 9,
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Nft.Set.exec",
+   "name": "nft-metadata/set-replaces",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     9
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [],
+     "controls": [],
+     "definition_owners": [],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [
+      {
+       "key": "note",
+       "nft": 9,
+       "value": "1"
+      }
+     ],
+     "nfts": [
+      {
+       "id": 9,
+       "owner": 1
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": []
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [],
+    "grants": [],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "note",
+      "nft": 9,
+      "value": "\"old\""
+     }
+    ],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 1,
+   "block_time_ms": 10,
+   "call": {
+    "set_nft_metadata": {
+     "key": "memo",
+     "nft": 9,
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Nft.Set.exec",
+   "name": "nft-metadata/set-holder",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     9
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [],
+    "grants": [],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "note",
+      "nft": 9,
+      "value": "\"old\""
+     }
+    ],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "set_nft_metadata": {
+     "key": "memo",
+     "nft": 9,
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Nft.Set.exec",
+   "name": "nft-metadata/set-grant",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     9
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [],
+     "controls": [],
+     "definition_owners": [],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [
+      {
+       "key": "memo",
+       "nft": 9,
+       "value": "1"
+      },
+      {
+       "key": "note",
+       "nft": 9,
+       "value": "\"old\""
+      }
+     ],
+     "nfts": [
+      {
+       "id": 9,
+       "owner": 1
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [
+      {
+       "account": 2,
+       "permission": "CanModifyNftMetadata",
+       "scope": [
+        0,
+        9
+       ]
+      }
+     ],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": []
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [],
+    "grants": [
+     {
+      "account": 2,
+      "permission": "CanModifyNftMetadata",
+      "scope": [
+       0,
+       9
+      ]
+     }
+    ],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "note",
+      "nft": 9,
+      "value": "\"old\""
+     }
+    ],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "set_nft_metadata": {
+     "key": "memo",
+     "nft": 9,
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Nft.Set.exec",
+   "name": "nft-metadata/set-not-permitted",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     9
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [],
+    "grants": [],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "note",
+      "nft": 9,
+      "value": "\"old\""
+     }
+    ],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 3,
+   "block_time_ms": 10,
+   "call": {
+    "set_nft_metadata": {
+     "key": "memo",
+     "nft": 9,
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Nft.Set.exec",
+   "name": "nft-metadata/set-unregistered-authority",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "definitions": [],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     9
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [],
+    "grants": [],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "note",
+      "nft": 9,
+      "value": "\"old\""
+     }
+    ],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 0,
+   "block_time_ms": 10,
+   "call": {
+    "set_nft_metadata": {
+     "key": "memo",
+     "nft": 77,
+     "value": "1"
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Nft.Set.exec",
+   "name": "nft-metadata/set-unknown-nft",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     9,
+     77
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [],
+    "grants": [],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "note",
+      "nft": 9,
+      "value": "\"old\""
+     }
+    ],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.set_key_value"
+  },
+  {
+   "authority": 0,
+   "block_time_ms": 10,
+   "call": {
+    "remove_nft_metadata": {
+     "key": "note",
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Nft.Remove.exec",
+   "name": "nft-metadata/remove-domain-owner",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     9
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "ok": {
+     "accounts": [
+      0,
+      1,
+      2
+     ],
+     "active_triggers": [],
+     "balances": [],
+     "controls": [],
+     "definition_owners": [],
+     "domains": [
+      "0:0"
+     ],
+     "metadata": [],
+     "nft_metadata": [],
+     "nfts": [
+      {
+       "id": 9,
+       "owner": 1
+      }
+     ],
+     "ownership_rows": [],
+     "permissions": [],
+     "registry_entities": [],
+     "registry_metadata": [],
+     "role_definitions": [],
+     "roles": [],
+     "supplies": []
+    }
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [],
+    "grants": [],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "note",
+      "nft": 9,
+      "value": "\"old\""
+     }
+    ],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 0,
+   "block_time_ms": 10,
+   "call": {
+    "remove_nft_metadata": {
+     "key": "memo",
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Nft.Remove.exec",
+   "name": "nft-metadata/remove-missing-key",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     9
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "not_found"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [],
+    "grants": [],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "note",
+      "nft": 9,
+      "value": "\"old\""
+     }
+    ],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.remove_key_value"
+  },
+  {
+   "authority": 2,
+   "block_time_ms": 10,
+   "call": {
+    "remove_nft_metadata": {
+     "key": "note",
+     "nft": 9
+    }
+   },
+   "model": "Iroha.Isi.Registry.Metadata.Nft.Remove.exec",
+   "name": "nft-metadata/remove-not-permitted",
+   "observed": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "definitions": [],
+    "domains": [
+     0
+    ],
+    "nfts": [
+     9
+    ],
+    "ownership": false,
+    "registry_call": null,
+    "registry_targets": [],
+    "roles": [],
+    "triggers": []
+   },
+   "outcome": {
+    "err": "unauthorized"
+   },
+   "setup": {
+    "accounts": [
+     0,
+     1,
+     2
+    ],
+    "balances": [],
+    "contract": null,
+    "daily_aliases": [],
+    "definitions": [],
+    "grants": [],
+    "metadata": [],
+    "metadata_limit": null,
+    "nft_metadata": [
+     {
+      "key": "note",
+      "nft": 9,
+      "value": "\"old\""
+     }
+    ],
+    "nfts": [
+     {
+      "id": 9,
+      "owner": 1
+     }
+    ],
+    "ownership_generations": [],
+    "registry_metadata": [],
+    "roles": [],
+    "triggers": []
+   },
+   "variant": "Nft",
+   "wire": "iroha.remove_key_value"
+  }
+ ],
+ "schema": "iroha.isi_conformance.v1"
+}

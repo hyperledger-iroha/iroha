@@ -1,8 +1,5 @@
-//! This is analogue of `secrecy` crate,
-//! but it requires `ZeroizeOnDrop` trait instead of `Zeroize`.
-
+//! This is analogue of `secrecy` crate, but it requires `ZeroizeOnDrop` trait instead of `Zeroize`.
 use zeroize::ZeroizeOnDrop;
-
 #[derive(Clone)]
 pub struct Secret<S>
 where
@@ -10,7 +7,6 @@ where
 {
     inner_secret: S,
 }
-
 impl<S> Secret<S>
 where
     S: ZeroizeOnDrop + Clone,
@@ -21,11 +17,9 @@ where
         }
     }
 }
-
 pub trait ExposeSecret<S> {
     fn expose_secret(&self) -> &S;
 }
-
 impl<S> ExposeSecret<S> for Secret<S>
 where
     S: ZeroizeOnDrop + Clone,

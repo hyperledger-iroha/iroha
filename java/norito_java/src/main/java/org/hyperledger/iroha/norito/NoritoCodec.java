@@ -7,7 +7,6 @@ import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
-import java.util.Locale;
 import java.util.Objects;
 
 /** High-level helpers for Norito encoding/decoding. */
@@ -17,12 +16,9 @@ public final class NoritoCodec {
 
   private static final ThreadLocal<Deque<Integer>> DECODE_FLAGS_STACK =
       ThreadLocal.withInitial(ArrayDeque::new);
-  private static final ThreadLocal<Deque<Integer>> DECODE_FLAGS_HINT_STACK =
-      ThreadLocal.withInitial(ArrayDeque::new);
-  private static final ThreadLocal<Deque<ContextFlags>> ACTIVE_DECODE_CONTEXTS =
+  private static final ThreadLocal<Deque<Integer>> ACTIVE_DECODE_CONTEXTS =
       ThreadLocal.withInitial(ArrayDeque::new);
 
-  private static final ThreadLocal<Integer> LAST_ENCODE_FLAGS = new ThreadLocal<>();
   private static final ThreadLocal<byte[]> DECODE_ROOT_PAYLOAD = new ThreadLocal<>();
 
   private NoritoCodec() {}
@@ -55,9 +51,6 @@ public final class NoritoCodec {
     byte[] payloadBytes = payload;
     int compressionTag = NoritoHeader.COMPRESSION_NONE;
     if (compression.mode == NoritoHeader.COMPRESSION_ZSTD) {
-      if (!NoritoCompression.hasZstd()) {
-        throw new UnsupportedOperationException("Zstd compression requested but backend unavailable");
-      }
       payloadBytes = NoritoCompression.compressZstd(payload, compression.level);
       compressionTag = NoritoHeader.COMPRESSION_ZSTD;
     } else if (compression.mode != NoritoHeader.COMPRESSION_NONE) {
@@ -71,7 +64,6 @@ public final class NoritoCodec {
     byte[] out = new byte[headerBytes.length + payloadBytes.length];
     System.arraycopy(headerBytes, 0, out, 0, headerBytes.length);
     System.arraycopy(payloadBytes, 0, out, headerBytes.length, payloadBytes.length);
-    LAST_ENCODE_FLAGS.set(flags & 0xFF);
     return out;
   }
 
@@ -81,6 +73,7 @@ public final class NoritoCodec {
 
   public static <T> AdaptiveEncoding encodeAdaptive(
       T value, TypeAdapter<T> adapter, int flags) {
+    NoritoHeader.validateFlags(flags);
     Objects.requireNonNull(adapter);
     NoritoEncoder encoder = new NoritoEncoder(flags);
     adapter.encode(encoder, value);
@@ -91,23 +84,11 @@ public final class NoritoCodec {
       adapter.encode(encoder, value);
       payload = encoder.toByteArray();
     }
-    LAST_ENCODE_FLAGS.set(finalFlags & 0xFF);
     return new AdaptiveEncoding(payload, finalFlags & 0xFF);
   }
 
   public static <T> AdaptiveEncoding encodeWithHeaderFlags(T value, TypeAdapter<T> adapter) {
     return encodeAdaptive(value, adapter, DEFAULT_FLAGS);
-  }
-
-  public static Integer takeLastEncodeFlags() {
-    Integer current = LAST_ENCODE_FLAGS.get();
-    LAST_ENCODE_FLAGS.remove();
-    return current;
-  }
-
-  private static int combineFlags(int flags, int hint) {
-    int normalizedFlags = flags & 0xFF;
-    return normalizedFlags;
   }
 
   public static <T> T decodeAdaptive(byte[] payload, TypeAdapter<T> adapter) {
@@ -116,9 +97,9 @@ public final class NoritoCodec {
     Deque<Integer> stack = DECODE_FLAGS_STACK.get();
     int flags = stack.isEmpty() ? applyAdaptiveFlags(DEFAULT_FLAGS, payload.length) : stack.peekLast();
     T value;
-    try (RootGuard guard = new RootGuard(payload, flags, NoritoHeader.MINOR_VERSION)) {
+    try (RootGuard guard = new RootGuard(payload, flags)) {
       guard.keepAlive();
-      NoritoDecoder decoder = new NoritoDecoder(payload, flags, NoritoHeader.MINOR_VERSION);
+      NoritoDecoder decoder = new NoritoDecoder(payload, flags);
       value = adapter.decode(decoder);
       if (decoder.remaining() != 0) {
         throw new IllegalArgumentException("Trailing bytes after Norito decode");
@@ -129,23 +110,18 @@ public final class NoritoCodec {
 
   public static void resetDecodeState() {
     DECODE_FLAGS_STACK.get().clear();
-    DECODE_FLAGS_HINT_STACK.get().clear();
     ACTIVE_DECODE_CONTEXTS.get().clear();
-    LAST_ENCODE_FLAGS.remove();
     DECODE_ROOT_PAYLOAD.remove();
   }
 
   public static Integer effectiveDecodeFlags() {
-    Deque<ContextFlags> contexts = ACTIVE_DECODE_CONTEXTS.get();
+    Deque<Integer> contexts = ACTIVE_DECODE_CONTEXTS.get();
     if (!contexts.isEmpty()) {
-      ContextFlags ctx = contexts.peekLast();
-      return combineFlags(ctx.flags(), ctx.hint());
+      return contexts.peekLast();
     }
     Deque<Integer> stack = DECODE_FLAGS_STACK.get();
     if (!stack.isEmpty()) {
-      Deque<Integer> hints = DECODE_FLAGS_HINT_STACK.get();
-      int hint = hints.isEmpty() ? NoritoHeader.MINOR_VERSION : hints.peekLast();
-      return combineFlags(stack.peekLast(), hint);
+      return stack.peekLast();
     }
     return null;
   }
@@ -153,20 +129,15 @@ public final class NoritoCodec {
   public static final class DecodeFlagsGuard implements AutoCloseable {
     private boolean active;
 
-    private DecodeFlagsGuard(int flags, int hint) {
+    private DecodeFlagsGuard(int flags) {
+      NoritoHeader.validateFlags(flags);
       Deque<Integer> stack = DECODE_FLAGS_STACK.get();
       stack.addLast(flags & 0xFF);
-      Deque<Integer> hints = DECODE_FLAGS_HINT_STACK.get();
-      hints.addLast(hint & 0xFF);
       this.active = true;
     }
 
     public static DecodeFlagsGuard enter(int flags) {
-      return new DecodeFlagsGuard(flags, NoritoHeader.MINOR_VERSION);
-    }
-
-    public static DecodeFlagsGuard enterWithHint(int flags, int hint) {
-      return new DecodeFlagsGuard(flags, hint);
+      return new DecodeFlagsGuard(flags);
     }
 
     @Override
@@ -175,10 +146,6 @@ public final class NoritoCodec {
         Deque<Integer> stack = DECODE_FLAGS_STACK.get();
         if (!stack.isEmpty()) {
           stack.removeLast();
-        }
-        Deque<Integer> hints = DECODE_FLAGS_HINT_STACK.get();
-        if (!hints.isEmpty()) {
-          hints.removeLast();
         }
         active = false;
       }
@@ -216,18 +183,16 @@ public final class NoritoCodec {
     }
     byte[] payload = result.payload();
     header.validateChecksum(payload);
-    return new ArchiveView(payload, header.flags(), header.minor());
+    return new ArchiveView(payload, header.flags());
   }
 
   public static final class ArchiveView {
     private final byte[] payload;
     private final int flags;
-    private final int flagsHint;
 
-    ArchiveView(byte[] payload, int flags, int flagsHint) {
+    ArchiveView(byte[] payload, int flags) {
       this.payload = Objects.requireNonNull(payload);
       this.flags = flags & 0xFF;
-      this.flagsHint = flagsHint & 0xFF;
     }
 
     public byte[] asBytes() {
@@ -238,15 +203,11 @@ public final class NoritoCodec {
       return flags;
     }
 
-    public int flagsHint() {
-      return flagsHint;
-    }
-
     public <T> T decode(TypeAdapter<T> adapter) {
       Objects.requireNonNull(adapter);
-      try (RootGuard guard = new RootGuard(payload, flags, flagsHint)) {
+      try (RootGuard guard = new RootGuard(payload, flags)) {
         guard.keepAlive();
-        NoritoDecoder decoder = new NoritoDecoder(payload, flags, flagsHint);
+        NoritoDecoder decoder = new NoritoDecoder(payload, flags);
         T value = adapter.decode(decoder);
         if (decoder.remaining() != 0) {
           throw new IllegalArgumentException("Trailing bytes after Norito decode");
@@ -274,10 +235,9 @@ public final class NoritoCodec {
     }
     header.validateChecksum(decodedPayload);
     T value;
-    try (RootGuard guard = new RootGuard(decodedPayload, header.flags(), header.minor())) {
+    try (RootGuard guard = new RootGuard(decodedPayload, header.flags())) {
       guard.keepAlive();
-      NoritoDecoder decoder =
-          new NoritoDecoder(decodedPayload, header.flags(), header.minor());
+      NoritoDecoder decoder = new NoritoDecoder(decodedPayload, header.flags());
       value = adapter.decode(decoder);
       if (decoder.remaining() != 0) {
         throw new IllegalArgumentException("Trailing bytes after Norito decode");
@@ -300,10 +260,9 @@ public final class NoritoCodec {
       byte[] decodedPayload = NoritoCompression.decompressZstd(compressed, header.payloadLength());
       header.validateChecksum(decodedPayload);
       T value;
-      try (RootGuard guard = new RootGuard(decodedPayload, header.flags(), header.minor())) {
+      try (RootGuard guard = new RootGuard(decodedPayload, header.flags())) {
         guard.keepAlive();
-        NoritoDecoder decoder =
-            new NoritoDecoder(decodedPayload, header.flags(), header.minor());
+        NoritoDecoder decoder = new NoritoDecoder(decodedPayload, header.flags());
         value = adapter.decode(decoder);
         if (decoder.remaining() != 0) {
           throw new IllegalArgumentException("Trailing bytes after Norito decode");
@@ -316,9 +275,9 @@ public final class NoritoCodec {
     }
     header.validateChecksum(payload);
     T value;
-    try (RootGuard guard = new RootGuard(payload, header.flags(), header.minor())) {
+    try (RootGuard guard = new RootGuard(payload, header.flags())) {
       guard.keepAlive();
-      NoritoDecoder decoder = new NoritoDecoder(payload, header.flags(), header.minor());
+      NoritoDecoder decoder = new NoritoDecoder(payload, header.flags());
       value = adapter.decode(decoder);
       if (decoder.remaining() != 0) {
         throw new IllegalArgumentException("Trailing bytes after Norito decode");
@@ -398,15 +357,6 @@ public final class NoritoCodec {
         }
         return clampLevel(buckets[buckets.length - 1].level());
       }
-
-      static CompressionProfile fromString(String value) {
-        Objects.requireNonNull(value, "profile");
-        try {
-          return CompressionProfile.valueOf(value.trim().toUpperCase(Locale.ROOT));
-        } catch (IllegalArgumentException ex) {
-          throw new IllegalArgumentException("Unknown compression profile: " + value, ex);
-        }
-      }
     }
 
     private record LevelBucket(int lowerInclusive, int upperExclusive, int level) {
@@ -429,10 +379,6 @@ public final class NoritoCodec {
 
     public static CompressionConfig zstd(int level) {
       return new CompressionConfig(NoritoHeader.COMPRESSION_ZSTD, clampLevel(level));
-    }
-
-    public static CompressionConfig zstdProfile(String profile, int payloadBytes) {
-      return zstdProfile(CompressionProfile.fromString(profile), payloadBytes);
     }
 
     public static CompressionConfig zstdProfile(CompressionProfile profile, int payloadBytes) {
@@ -463,10 +409,10 @@ public final class NoritoCodec {
     private final boolean contextPushed;
 
     RootGuard(byte[] payload) {
-      this(payload, null, null);
+      this(payload, null);
     }
 
-    RootGuard(byte[] payload, Integer flags, Integer hint) {
+    RootGuard(byte[] payload, Integer flags) {
       Objects.requireNonNull(payload, "payload");
       if (DECODE_ROOT_PAYLOAD.get() == null) {
         DECODE_ROOT_PAYLOAD.set(Arrays.copyOf(payload, payload.length));
@@ -475,17 +421,14 @@ public final class NoritoCodec {
         installed = false;
       }
       if (flags != null) {
-        int normalizedHint = hint == null ? NoritoHeader.MINOR_VERSION : hint & 0xFF;
-        ACTIVE_DECODE_CONTEXTS
-            .get()
-            .addLast(new ContextFlags(flags & 0xFF, normalizedHint));
+        ACTIVE_DECODE_CONTEXTS.get().addLast(flags & 0xFF);
         contextPushed = true;
       } else {
         contextPushed = false;
       }
     }
 
-    RootGuard(ByteBuffer payload, Integer flags, Integer hint) {
+    RootGuard(ByteBuffer payload, Integer flags) {
       Objects.requireNonNull(payload, "payload");
       if (DECODE_ROOT_PAYLOAD.get() == null) {
         ByteBuffer view = payload.slice();
@@ -497,10 +440,7 @@ public final class NoritoCodec {
         installed = false;
       }
       if (flags != null) {
-        int normalizedHint = hint == null ? NoritoHeader.MINOR_VERSION : hint & 0xFF;
-        ACTIVE_DECODE_CONTEXTS
-            .get()
-            .addLast(new ContextFlags(flags & 0xFF, normalizedHint));
+        ACTIVE_DECODE_CONTEXTS.get().addLast(flags & 0xFF);
         contextPushed = true;
       } else {
         contextPushed = false;
@@ -514,7 +454,7 @@ public final class NoritoCodec {
     @Override
     public void close() {
       if (contextPushed) {
-        Deque<ContextFlags> contexts = ACTIVE_DECODE_CONTEXTS.get();
+        Deque<Integer> contexts = ACTIVE_DECODE_CONTEXTS.get();
         if (!contexts.isEmpty()) {
           contexts.removeLast();
         }
@@ -529,6 +469,4 @@ public final class NoritoCodec {
     byte[] current = DECODE_ROOT_PAYLOAD.get();
     return current == null ? null : Arrays.copyOf(current, current.length);
   }
-
-  private record ContextFlags(int flags, int hint) {}
 }

@@ -1,5 +1,7 @@
 [package]
 name = "ivm"
+autobins = false
+autotests = false
 version.workspace = true
 edition = "2024"
 authors = ["Iroha Contributors"]
@@ -10,76 +12,87 @@ documentation = "https://docs.rs/ivm"
 build = "build.rs"
 
 [dependencies]
-poseidon-primitives = "0.2.0"
-sha2 = { version = "0.10.9" }
-sha3_hash = { package = "sha3", version = "0.10.8", default-features = false, features = ["std"] }
+thiserror = { workspace = true }
+iroha_allocation = { workspace = true }
+iroha_accel = { workspace = true }
+iroha_model_base = { workspace = true }
+sha2 = { version = "0.11.1" }
+sha3_hash = { package = "sha3", version = "0.12.0", default-features = false, features = ["alloc"] }
 ff = { version = "0.13.1", features = ["derive"] }
 halo2curves = { workspace = true }
-halo2_proofs = { version = "0.5.1", package = "halo2-axiom", features = ["batch", "multicore"] }
 rayon = "1.11.0"
-num_cpus = "1.17.0"
-# Security: RUSTSEC-2025-0024 requires >=0.5.15
-crossbeam-channel = "0.5.15"
-dashmap = "6.1.0"
-likely_stable = "0.1.3"
-parking_lot = "0.12.5"
-indexmap = "2.12.0"
-iroha_data_model = { path = "../iroha_data_model", default-features = false, features = ["transparent_api", "json", "governance"] }
-iroha_crypto = { path = "../iroha_crypto", features = ["rayon", "sm"] }
-norito = {path = "../norito"}
+parking_lot = { workspace = true }
+iroha_data_model = { path = "../iroha_data_model", default-features = false, features = ["transparent_api", "bls"] }
+iroha_crypto = { path = "../iroha_crypto", default-features = false, features = ["node-crypto", "rayon", "sm"] }
+norito = { path = "../norito", default-features = false, features = ["node-codec"] }
 iroha_zkp_halo2 = { path = "../iroha_zkp_halo2" }
 iroha_primitives = { path = "../iroha_primitives" }
-iroha_telemetry = { path = "../iroha_telemetry", features = ["metric-instrumentation"] }
-iroha_i18n = { path = "../iroha_i18n" }
+# IVM owns its performance metrics (`ivm::metrics`); Core registers the
+# collector with node telemetry, so IVM stays independent of the node stack.
+prometheus = { workspace = true }
 ivm_abi = { path = "../ivm_abi" }
-kotodama_lang = { path = "../kotodama_lang" }
-nonzero_ext = { workspace = true }
+ivm_artifact_admission = { path = "../ivm_artifact_admission" }
 ## Do not depend on serde/serde_json directly; use `norito::json` helpers instead.
 ## serde and serde_json are pulled in via `norito` internally when needed.
 hex = { workspace = true }
 base64 = { workspace = true }
-ed25519-dalek = "2.2.0"
-curve25519-dalek = "4.1.3"
-rand_core = "0.9.3"
-pqcrypto-mldsa = { version = "0.1.2" }
-pqcrypto-traits = { version = "0.3.5" }
+ed25519-dalek = "3.0.0"
+curve25519-dalek = "5.0.0"
+rand_core = "0.10.1"
 blstrs = "0.7.1"
 group = "0.13"
 pairing = "0.23"
-crypto-bigint = "0.6.1"
-rodio = { version = "0.21.1", optional = true }
-k256 = { version = "0.13.4", features = ["ecdsa"] }
-signature = "2.2.0"
+crypto-bigint = "0.7.10"
+k256 = { version = "0.14.0", features = ["ecdsa"] }
+signature = "3.0.0"
 cust = { version = "0.3.2", optional = true }
 
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-sha2 = { version = "0.10.9", features = ["asm"] }
+# sha2-asm rejects every Windows target; keep the portable implementation there.
+[target.'cfg(all(target_arch = "x86_64", not(target_os = "windows")))'.dependencies]
+sha2 = { version = "0.11.1", features = ["alloc"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-metal = { version = "0.3.2", optional = true }
+objc2-metal = { version = "0.3.2", optional = true, features = ["dispatch2"] }
 objc2 = { version = "0.6.3", optional = true }
 objc2-foundation = { version = "0.3.2", optional = true }
+dispatch2 = { version = "0.3.1", optional = true }
 
 
 [dev-dependencies]
+# Driverless admission tests use the real failure type and runtime-loaded owner.
+# This does not itself enable IVM's optional authenticated CUDA build path.
+iroha_accel = { workspace = true, features = ["cuda"] }
 criterion = { workspace = true }
+kotodama_lang = { path = "../kotodama_lang" }
+kotodama_surface = { path = "../kotodama_surface" }
 tiny-keccak = { version = "2.0.2", features = ["keccak"] }
 hex-literal = "1.1.0"
 
+[build-dependencies]
+# Reuse the production Rust crypto libraries in the build-script context.
+# CUDA builds authenticate retained material or admit genuine absence.
+# No ordinary build invokes CUDA tooling or loads a driver.
+ed25519-dalek = "3.0.0"
+sha2 = "0.11.1"
+
 [features]
-# Compile-time toggles remain only for external acceleration backends that pull
-# in platform-specific dependencies. CPU SIMD backends are always built and
-# selected at runtime based on hardware capabilities.
-# - `metal`: enables Apple Metal GPU kernels on macOS. Ignored on other OSes.
-# - `cuda`: enables CUDA PTX kernels when available. Falls back to CPU otherwise.
-default = ["halo2"]
+# Ordinary builds include Metal on macOS; its dependencies are target-scoped and
+# the same feature is inert on other targets. CPU SIMD is always compiled and
+# selected by hardware capability. Linux/Windows daemon dependencies include
+# CUDA; absent source-approved artifacts preserve CPU builds and startup.
+default = ["metal"]
+dev-tools = []
+# Expose benchmark-only backend selection hooks. Production builds must leave
+# this disabled so field dispatch is immutable after hardware selection.
 bench = []
-## Hardware transactional memory experiments on x86_64 (requires nightly RTM intrinsics).
-htm = []
-beep = ["dep:rodio"]
-cuda = ["dep:cust"]
-# Chinese national crypto (SM2/SM3/SM4)
-sm = ["iroha_crypto/sm"]
+# Optional startup jingle: synthesized in-process and played with the
+# platform's built-in audio player (no audio library dependency).
+beep = []
+cuda = ["dep:cust", "iroha_accel/cuda"]
+# Opt-in qualification requires real CUDA work; absent hardware is a test failure.
+cuda-hardware-tests = ["cuda"]
+# Opt-in qualification fails unless every production Metal pipeline executes.
+metal-hardware-tests = ["metal"]
 # JSON parsing in tests and host helpers should use `norito::json` wrappers,
 # avoiding direct serde usage. No feature gating is required.
 metal = [
@@ -87,27 +100,57 @@ metal = [
     "dep:objc2-metal",
     "dep:objc2",
     "dep:objc2-foundation",
+    "dep:dispatch2",
 ]
-## Expose the optional circuit-params hook from halo2. Enabled when downstream
-## users compile us alongside backends that expect the associated `Params` type.
-halo2-params = []
-kotodama_dynamic_bounds = ["kotodama_lang/kotodama_dynamic_bounds"]
-## Allow development fallback behavior for schema decode helpers when a registry
-## implementation is incomplete. Disable this in strict/production builds.
-schema_fallback = []
-## Placeholder feature to switch to an incremental Merkle update path for
-## the register file once `iroha_crypto` exposes a canonical builder.
-merkle_incremental = []
-## Accepts Norito derive internal cfg used to pick schema-hash strategy.
-## This is a noop here; present only to silence unexpected-cfg warnings from
-## proc-macros that reference `feature = "schema-structural"`.
-schema-structural = []
 ## Dev-only test gate used by poseidon_simd.rs; declared to silence unexpected-cfg warnings.
 ivm_zk_tests = []
 ## Dev-only test gate used by vrf_verify_chain.rs; declared to silence unexpected-cfg warnings.
 ivm_vrf_tests = []
-halo2 = []
-goldilocks_backend = ["iroha_zkp_halo2/goldilocks_backend"]
+
+[[bin]]
+name = "gas_probe"
+path = "src/bin/gas_probe.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "gen_abi_hash_doc"
+path = "src/bin/gen_abi_hash_doc.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "gen_header_doc"
+path = "src/bin/gen_header_doc.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "gen_pointer_types_doc"
+path = "src/bin/gen_pointer_types_doc.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "gen_proof_coverage_inventory"
+path = "src/bin/gen_proof_coverage_inventory.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "gen_syscalls_doc"
+path = "src/bin/gen_syscalls_doc.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "ivm_fixture_export"
+path = "src/bin/ivm_fixture_export.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "ivm_prebuild"
+path = "src/bin/ivm_prebuild.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "ivm_predecoder_export"
+path = "src/bin/ivm_predecoder_export.rs"
+required-features = ["dev-tools"]
 
 [[bench]]
 name = "bench_vm"
@@ -117,26 +160,6 @@ harness = false
 [[bench]]
 name = "bench_wsv"
 path = "benches/bench_wsv.rs"
-harness = false
-
-[[bench]]
-name = "bench_parallel"
-path = "benches/bench_parallel.rs"
-harness = false
-
-[[bench]]
-name = "bench_zk"
-path = "benches/bench_zk.rs"
-harness = false
-
-[[bench]]
-name = "bench_dex"
-path = "benches/bench_dex.rs"
-harness = false
-
-[[bench]]
-name = "bench_voting"
-path = "benches/bench_voting.rs"
 harness = false
 
 [[bench]]
@@ -168,6 +191,7 @@ harness = false
 name = "bench_field"
 path = "benches/bench_field.rs"
 harness = false
+required-features = ["bench"]
 
 [[bench]]
 name = "bench_registers_merkle"
@@ -208,18 +232,73 @@ harness = false
 name = "bench_bn254_cuda"
 path = "benches/bench_bn254_cuda.rs"
 harness = false
+required-features = ["bench"]
 
-[[bench]]
-name = "bench_vm_aes"
-path = "benches/bench_vm_aes.rs"
-harness = false
+# Grouped integration-test harnesses keep `cargo test` from linking one binary per tests/*.rs file.
 
-[[bench]]
-name = "bench_aes_stream"
-path = "benches/bench_aes_stream.rs"
-harness = false
+[[test]]
+name = "ivm_group_01"
+path = "tests/grouped/group_01.rs"
 
-[[bench]]
-name = "bench_aes128_stream"
-path = "benches/bench_aes128_stream.rs"
-harness = false
+[[test]]
+name = "ivm_group_02"
+path = "tests/grouped/group_02.rs"
+
+[[test]]
+name = "ivm_group_03"
+path = "tests/grouped/group_03.rs"
+
+[[test]]
+name = "ivm_group_04"
+path = "tests/grouped/group_04.rs"
+
+[[test]]
+name = "ivm_group_05"
+path = "tests/grouped/group_05.rs"
+
+[[test]]
+name = "ivm_group_06"
+path = "tests/grouped/group_06.rs"
+
+[[test]]
+name = "ivm_group_07"
+path = "tests/grouped/group_07.rs"
+
+[[test]]
+name = "ivm_group_08"
+path = "tests/grouped/group_08.rs"
+
+[[test]]
+name = "ivm_group_09"
+path = "tests/grouped/group_09.rs"
+
+[[test]]
+name = "ivm_group_10"
+path = "tests/grouped/group_10.rs"
+
+[[test]]
+name = "cuda_bundle_absence"
+path = "tests/cuda_bundle_absence.rs"
+required-features = ["cuda"]
+
+[[test]]
+name = "cuda_hardware"
+path = "tests/cuda_hardware.rs"
+required-features = ["cuda-hardware-tests"]
+
+[[test]]
+name = "shared_owner_custody"
+path = "tests/shared_owner_custody.rs"
+
+[[test]]
+name = "poseidon_parameter_custody"
+path = "tests/poseidon_parameter_custody.rs"
+
+[lints.clippy]
+# Reported by the Rust 1.99.1 clippy at the toolchain bump. TODO: fix the
+# flagged sites and remove each allow.
+chunks_exact_to_as_chunks = "allow"
+manual_checked_ops = "allow"
+question_mark = "allow"
+unneeded_wildcard_pattern = "allow"
+while_let_loop = "allow"

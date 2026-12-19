@@ -1,11 +1,9 @@
 //! Ensures confidential key derivations match the published fixtures.
-
 use hex::decode;
 use iroha_crypto::derive_keyset;
-
 #[test]
 fn confidential_vectors_match_fixture() {
-    let fixture = include_str!("../../../docs/source/confidential_key_vectors.json");
+    let fixture = include_str!("../../../specs/confidential_key_vectors.json");
     let values: norito::json::Value = norito::json::from_str(fixture).expect("parse fixture");
     let items = values.as_array().expect("fixture array");
     for item in items {
@@ -17,8 +15,7 @@ fn confidential_vectors_match_fixture() {
         let seed_bytes = decode(seed_hex).expect("seed decode");
         let mut seed_array = [0u8; 32];
         seed_array.copy_from_slice(&seed_bytes);
-        let derived = derive_keyset(seed_array);
-
+        let derived = derive_keyset(seed_array).expect("derive keyset");
         assert_eq!(
             hex::encode(derived.nullifier_key()),
             obj.get("nullifier_key_hex")

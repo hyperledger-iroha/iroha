@@ -1,13 +1,8 @@
 //! Parameter default sanity checks.
-
 use iroha_data_model::parameter::Parameters;
-
 #[test]
-fn sumeragi_defaults_enable_da() {
+fn sumeragi_defaults_have_nonzero_cadence() {
     let params = Parameters::default();
-
-    assert!(
-        params.sumeragi.da_enabled,
-        "sumeragi.da_enabled must default to true"
-    );
+    // §9.3 of `specs/sumeragi.md`: one-second target block time.
+    assert_eq!(params.sumeragi().block_cadence_ms().get(), 1_000);
 }

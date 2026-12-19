@@ -3,6 +3,7 @@ import java.security.MessageDigest
 import java.time.Instant
 import org.gradle.api.GradleException
 import org.gradle.api.file.FileSystemLocation
+import org.gradle.api.provider.Provider
 import org.gradle.api.publish.maven.tasks.PublishToMavenLocal
 import org.gradle.api.publish.maven.tasks.PublishToMavenRepository
 
@@ -11,18 +12,12 @@ plugins {
     `maven-publish`
 }
 
-buildscript {
-    repositories {
-        google()
-        mavenCentral()
-        gradlePluginPortal()
-    }
-    dependencies {
-        classpath("org.cyclonedx:cyclonedx-gradle-plugin:3.1.0")
-    }
-}
+// The root supplies the current CycloneDX plugin and its patched classpath.
 
-val sdkVersion = providers.gradleProperty("irohaAndroidVersion").orElse("0.1.0-SNAPSHOT")
+val sdkVersion = providers.gradleProperty("irohaAndroidVersion").orElse("0.1.0")
+@Suppress("UNCHECKED_CAST")
+val irohaKotlinSdkVersion =
+    rootProject.extra["irohaKotlinSdkVersionProvider"] as Provider<String>
 val androidArtifactId = "iroha-android"
 group = "org.hyperledger.iroha"
 version = sdkVersion.get()
@@ -88,10 +83,19 @@ fun renderDependencyManifest(
 
 android {
     namespace = "org.hyperledger.iroha.android"
-    compileSdk = 34
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 24
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    sourceSets {
+        getByName("test") {
+            // Reuse the canonical Java SDK network-id fixture without pulling
+            // the complete root JVM test suite into the Android unit target.
+            java.srcDir("../src/test/java/org/hyperledger/iroha/android/testing")
+        }
     }
 
     compileOptions {
@@ -120,15 +124,18 @@ android {
 
 dependencies {
     api(project(":core"))
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
-    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("androidx.camera:camera-core:1.3.3")
-    implementation("androidx.camera:camera-camera2:1.3.3")
-    implementation("androidx.camera:camera-lifecycle:1.3.3")
-    implementation("com.google.zxing:core:3.5.3")
+    api("org.hyperledger.iroha.sdk:client-android:${irohaKotlinSdkVersion.get()}")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.86")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("androidx.camera:camera-core:1.6.2")
+    implementation("androidx.camera:camera-camera2:1.6.2")
+    implementation("androidx.camera:camera-lifecycle:1.6.2")
+    implementation("com.google.zxing:core:3.5.4")
     testImplementation("junit:junit:4.13.2")
-    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
 }
 
 val androidDependencyManifest =
@@ -350,6 +357,7 @@ publishing {
 }
 
 tasks.withType<PublishToMavenRepository>().configureEach {
+    dependsOn(":core:publish")
     if (hasCycloneDx) {
         dependsOn(androidDependencyManifest, tasks.named("cyclonedxBom"), tasks.named("writeAndroidRuntimeManifest"))
     } else {
@@ -358,6 +366,7 @@ tasks.withType<PublishToMavenRepository>().configureEach {
 }
 
 tasks.withType<PublishToMavenLocal>().configureEach {
+    dependsOn(":core:publishToMavenLocal")
     if (hasCycloneDx) {
         dependsOn(androidDependencyManifest, tasks.named("cyclonedxBom"), tasks.named("writeAndroidRuntimeManifest"))
     } else {

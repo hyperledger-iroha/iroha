@@ -1,0 +1,32 @@
+name = "iroha_formal"
+version = "0.1.0"
+defaultTargets = ["Iroha", "Kotodama", "Conformance", "Sumeragi", "Fastpq", "Amx", "ParliamentUpgrade"]
+
+[[lean_lib]]
+name = "Iroha"
+# One elaboration may not exhaust a shared host; this does not affect build traces.
+weakLeanArgs = ["-M6144"]
+
+[[lean_lib]]
+name = "Kotodama"
+weakLeanArgs = ["-M6144"]
+
+[[lean_lib]]
+name = "Conformance"
+weakLeanArgs = ["-M6144"]
+
+[[lean_lib]]
+name = "Sumeragi"
+weakLeanArgs = ["-M6144"]
+
+[[lean_lib]]
+name = "Fastpq"
+weakLeanArgs = ["-M6144"]
+
+[[lean_lib]]
+name = "Amx"
+weakLeanArgs = ["-M6144"]
+
+[[lean_lib]]
+name = "ParliamentUpgrade"
+weakLeanArgs = ["-M6144"]

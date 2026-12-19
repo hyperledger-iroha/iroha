@@ -3,6 +3,7 @@ package org.hyperledger.iroha.sdk.address
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 
 class AccountIdLiteralTest {
     @Test
@@ -13,10 +14,24 @@ class AccountIdLiteralTest {
     }
 
     @Test
-    fun trimsWhitespaceBeforeValidation() {
+    fun rejectsSurroundingWhitespaceBeforeValidation() {
         val address = sampleI105(0x22)
-        val normalized = requireCanonicalI105Address("  $address  ", "accountId")
-        assertEquals(address, normalized)
+        val paddedInputs = listOf(
+            " $address",
+            "$address ",
+            "\t$address",
+            "$address\n",
+            " \t$address\n ",
+        )
+        for (input in paddedInputs) {
+            val error = assertFailsWith<IllegalArgumentException> {
+                requireCanonicalI105Address(input, "accountId")
+            }
+            assertEquals(
+                "accountId must not contain surrounding whitespace",
+                error.message,
+            )
+        }
     }
 
     @Test
@@ -33,7 +48,7 @@ class AccountIdLiteralTest {
 
     @Test
     fun rejectsMalformedAndHexLiterals() {
-        val address = AccountAddress.fromAccount(ByteArray(32) { 0x44.toByte() }, "ed25519")
+        val address = AccountAddress.fromAccount(TestEd25519Keys.publicKey(0x44), "ed25519")
         val malformed = "malformed-i105"
         val malformedError = assertFailsWith<IllegalArgumentException> {
             requireCanonicalI105Address(malformed, "accountId")
@@ -61,12 +76,12 @@ class AccountIdLiteralTest {
     }
 
     @Test
-    fun parseAnyRejectsFullwidthSentinelLiteral() {
+    fun parseEncodedRejectsFullwidthSentinelLiteral() {
         val canonical = sampleI105(0x55)
         val noncanonical = canonical.replaceFirst("sora", "ｓｏｒａ")
 
         val parseError = assertFailsWith<AccountAddressException> {
-            AccountAddress.parseAny(noncanonical, AccountAddress.DEFAULT_I105_DISCRIMINANT)
+            AccountAddress.parseEncoded(noncanonical, AccountAddress.DEFAULT_I105_DISCRIMINANT)
         }
         assertEquals(AccountAddressErrorCode.MISSING_I105_SENTINEL, parseError.code)
 
@@ -77,6 +92,6 @@ class AccountIdLiteralTest {
     }
 
     private fun sampleI105(fill: Int): String = AccountAddress
-        .fromAccount(ByteArray(32) { fill.toByte() }, "ed25519")
+        .fromAccount(TestEd25519Keys.publicKey(fill), "ed25519")
         .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)
 }

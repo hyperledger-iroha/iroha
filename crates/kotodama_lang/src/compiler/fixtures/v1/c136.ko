@@ -1,0 +1,9 @@
+
+    if true {
+      return 1;
+    } else {
+      for (dead_key, dead_value) in Entries.page(after: Option::none, limit: 4).items {
+        let _copy = dead_value;
+      }
+      return 2;
+    }

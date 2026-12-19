@@ -1,0 +1,674 @@
+[
+  {
+    "crate": "adler2",
+    "version": "2.0.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "adler2",
+    "status": "partial",
+    "evidence": "makoto/libraries/adler2/Kamotsu.toml — incremental Adler-32 with arbitrary initial state, known answers and Rust comparison"
+  },
+  {
+    "crate": "aead",
+    "version": "0.6.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "aead",
+    "status": "partial",
+    "evidence": "makoto/libraries/aead/Kamotsu.toml — Algorithm-specific nonce and tag extents, checked trailing-tag and nonce-prefixed geometry, bounded append and truncate. Compared 556 decisions with RustCrypto and ArrayVec."
+  },
+  {
+    "crate": "aes",
+    "version": "0.9.3",
+    "source": "path:vendor/aes",
+    "package": "aes",
+    "status": "partial",
+    "evidence": "makoto/libraries/aes/Kamotsu.toml — AES-128/192/256 encryption and decryption, equivalent inverse cipher round, and the original-key inverse round consumed by IVM. Both backends matched 5,280 RustCrypto outputs. The adapted IVM vector interpreter matched all 211 stock programs."
+  },
+  {
+    "crate": "argon2",
+    "version": "0.6.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "argon2",
+    "status": "partial",
+    "evidence": "makoto/libraries/argon2/Kamotsu.toml — Argon2id v1.3 with 32-byte output for SoraNet admission, including multiple lanes and implicit memory rounding. Matched Rust through 128 MiB and at the stock observer parameters."
+  },
+  {
+    "crate": "arrayvec",
+    "version": "0.7.8",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "arrayvec",
+    "status": "partial",
+    "evidence": "makoto/libraries/arrayvec/Kamotsu.toml — Fixed-capacity byte vectors for collecting exact-quorum BLS public keys. Matches 2,002 Rust operations at seven capacities, including overflow, invalid input ranges and preservation of initialized bytes."
+  },
+  {
+    "crate": "base64",
+    "version": "0.22.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "base64",
+    "status": "partial",
+    "evidence": "makoto/libraries/base64/Kamotsu.toml — standard padded and URL-safe unpadded RFC 4648, caller-owned buffers"
+  },
+  {
+    "crate": "base64",
+    "version": "0.23.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "base64",
+    "status": "partial",
+    "evidence": "makoto/libraries/base64/Kamotsu.toml — standard padded and URL-safe unpadded RFC 4648, caller-owned buffers"
+  },
+  {
+    "crate": "bech32",
+    "version": "0.11.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "bech32",
+    "status": "partial",
+    "evidence": "makoto/libraries/bech32/Kamotsu.toml — BIP-173 and BIP-350 checksum digits for I105 subjects, plus checked strings and ZIP32 seed fingerprints, compared with Rust."
+  },
+  {
+    "crate": "blake2",
+    "version": "0.11.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "blake2",
+    "status": "partial",
+    "evidence": "makoto/libraries/blake2/Kamotsu.toml — unkeyed sequential BLAKE2b, output widths 1–64 bytes, block-boundary tests and Iroha payload hash fixture, bounded prefixes and incremental BLAKE2b-256. Bounded updates hash full words directly from a larger byte buffer. Includes the 32-byte BLAKE2s used by the IVM hash instruction."
+  },
+  {
+    "crate": "blake3",
+    "version": "1.8.7",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "blake3",
+    "status": "partial",
+    "evidence": "makoto/libraries/blake3/Kamotsu.toml — unkeyed streaming 32-byte BLAKE3 and 11 digests from the locked Rust implementation across block and chunk boundaries. Derive-key and extended output for the 2 KiB World accumulator elements, checked against Rust across chunk boundaries."
+  },
+  {
+    "crate": "blst",
+    "version": "0.3.17",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "blst",
+    "status": "partial",
+    "evidence": "makoto/libraries/blst/Kamotsu.toml — portable BLS12-381 min-pk public signature and common-message aggregate verification. Compared 83 decisions including every quorum size and 31 signers with Rust blst, with independently derived final exponent factors. Verifies distinct digest groups through 31 signers against the Rust consensus verifier. Caches decoded, subgroup-checked G1 points for repeated verification by the same PoP-admitted committee."
+  },
+  {
+    "crate": "byteorder",
+    "version": "1.5.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "byteorder",
+    "status": "partial",
+    "evidence": "makoto/libraries/byteorder/Kamotsu.toml — signed and unsigned integers of widths 1–8 bytes, both byte orders, Rust comparison"
+  },
+  {
+    "crate": "byteorder-lite",
+    "version": "0.1.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "byteorder",
+    "status": "partial",
+    "evidence": "makoto/libraries/byteorder/Kamotsu.toml — signed and unsigned integers of widths 1–8 bytes, both byte orders, Rust comparison"
+  },
+  {
+    "crate": "bytes",
+    "version": "1.12.1",
+    "source": "path:vendor/bytes",
+    "package": "bytes",
+    "status": "partial",
+    "evidence": "makoto/libraries/bytes/Kamotsu.toml — bounded byte cursors, split spans, compaction and integer I/O compared with the vendored Rust crate"
+  },
+  {
+    "crate": "chacha20",
+    "version": "0.10.2",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "chacha20",
+    "status": "partial",
+    "evidence": "makoto/libraries/chacha20/Kamotsu.toml — IETF block and bounded stream operations and HChaCha20 subkeys. Compared with RustCrypto over the record corpus through 524,288 bytes."
+  },
+  {
+    "crate": "chacha20poly1305",
+    "version": "0.11.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "chacha20poly1305",
+    "status": "partial",
+    "evidence": "makoto/libraries/chacha20poly1305/Kamotsu.toml — IETF and extended nonce encryption and authenticated decryption. The IETF construction carries the native receive-credit records. Compared with RustCrypto over the record corpus through 524,288 bytes."
+  },
+  {
+    "crate": "crc32fast",
+    "version": "1.5.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "crc32fast",
+    "status": "partial",
+    "evidence": "makoto/libraries/crc32fast/Kamotsu.toml — portable IEEE CRC-32, seed, stream, reset, combine and known answers"
+  },
+  {
+    "crate": "ctr",
+    "version": "0.10.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "ctr",
+    "status": "partial",
+    "evidence": "makoto/libraries/ctr/Kamotsu.toml — Big-endian 32-bit counter blocks for the Iroha Crypto SM4-GCM implementation. Compared 195 full counter blocks including rollover against RustCrypto."
+  },
+  {
+    "crate": "curve25519-dalek",
+    "version": "5.0.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "curve25519_dalek",
+    "status": "partial",
+    "evidence": "makoto/libraries/curve25519_dalek/Kamotsu.toml — Public Edwards25519 arithmetic, prime-order key admission and strict verification equations compared with Rust Dalek. Includes fixed-schedule basepoint encoding and scalar multiply-add for native signing. The Montgomery ladder supplies RFC 7748 u-coordinate multiplication with scalar clamping."
+  },
+  {
+    "crate": "ed25519",
+    "version": "3.0.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "ed25519",
+    "status": "partial",
+    "evidence": "makoto/libraries/ed25519/Kamotsu.toml — Binary signature representation, component conversion and exact-length parsing."
+  },
+  {
+    "crate": "ed25519-dalek",
+    "version": "3.0.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "ed25519_dalek",
+    "status": "partial",
+    "evidence": "makoto/libraries/ed25519_dalek/Kamotsu.toml — Strict Ed25519 and prime-order verification of public messages compared with Rust Dalek. Also derives public keys and signs ordinary deterministic Ed25519 messages against Rust vectors. Verifies bounded public messages in resident input memory for IVM signature checks."
+  },
+  {
+    "crate": "getrandom",
+    "version": "0.2.17",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "getrandom",
+    "status": "partial",
+    "evidence": "makoto/libraries/getrandom/Kamotsu.toml — Initialized caller buffers filled from host OS entropy. Compared with the Rust getrandom API on 0, 32 and 65,535 bytes."
+  },
+  {
+    "crate": "getrandom",
+    "version": "0.3.4",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "getrandom",
+    "status": "partial",
+    "evidence": "makoto/libraries/getrandom/Kamotsu.toml — Host OS buffer fills and u32/u64 samples, used for fresh request nonces and compared with native Rust."
+  },
+  {
+    "crate": "getrandom",
+    "version": "0.4.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "getrandom",
+    "status": "partial",
+    "evidence": "makoto/libraries/getrandom/Kamotsu.toml — Host OS buffer fills and u32/u64 samples, used for fresh request nonces and compared with native Rust."
+  },
+  {
+    "crate": "ghash",
+    "version": "0.6.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "ghash",
+    "status": "partial",
+    "evidence": "makoto/libraries/ghash/Kamotsu.toml — GHASH field multiplication and separately padded segments for GCM. Both backends matched the NIST vector and 384 RustCrypto results. Uses the independent POLYVAL package for the RFC 8452 field encoding conversion."
+  },
+  {
+    "crate": "hex",
+    "version": "0.4.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "hex",
+    "status": "partial",
+    "evidence": "makoto/libraries/hex/Kamotsu.toml — lower/upper hexadecimal encoding and mixed-case decoding, caller-owned buffers"
+  },
+  {
+    "crate": "hkdf",
+    "version": "0.13.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "hkdf",
+    "status": "partial",
+    "evidence": "makoto/libraries/hkdf/Kamotsu.toml — HKDF-SHA-256 extract and expand, single info slice, Rust comparison through 8160 output bytes"
+  },
+  {
+    "crate": "hmac",
+    "version": "0.13.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "hmac",
+    "status": "partial",
+    "evidence": "makoto/libraries/hmac/Kamotsu.toml — HMAC-SHA-256 with full tags and pinned Rust vectors"
+  },
+  {
+    "crate": "http",
+    "version": "1.5.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "http",
+    "status": "partial",
+    "evidence": "makoto/libraries/http/Kamotsu.toml — HTTP status classes and three-byte status conversion, normalized header names, and byte and text field values. Both engines matched 66,568 Rust observations. The native Torii parser uses the status and field-name operations."
+  },
+  {
+    "crate": "httparse",
+    "version": "1.10.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "httparse",
+    "status": "partial",
+    "evidence": "makoto/libraries/httparse/conformance/compare.py — bounded HTTP/1 responses with fixed or chunked framing, content-type offsets and unextended chunk sizes compared with Rust httparse 1.10.1"
+  },
+  {
+    "crate": "iroha",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha",
+    "package": "iroha",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha/Kamotsu.toml — Native bounded Torii HTTP transport for canonical ledger reads and epoch finality carriers; verified TLS, loopback, HTTP lengths, chunks and redirect refusal. Signs typed Norito FindAssetDefinitionById and FindParameters requests and reads canonical originals from stock Rust validators. Signed FindAssetById validates the exact global ID in successful and typed missing responses. Typed fee asset and signed keyed State reads match the stock Rust client. Signs bounded, ordered key batches on the stock Torii route. Signed GET distinguishes status-only HTTP errors from strictly framed Norito success bodies and preserves both buffers on HTTP error. Four stock validators supplied identical executed blocks to an authenticated native reader. Reads complete executed blocks over the signed Torii WebSocket subscription with fresh masked requests and bounded receive buffers. Keeps the authenticated Torii block subscription open across sequential heights and restarts at the first missing block on retry."
+  },
+  {
+    "crate": "iroha_config",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_config",
+    "package": "iroha_config",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_config/Kamotsu.toml — SoraNet admission puzzle, ticket lifetime and clock skew, work capacity and revocation numeric policy. All 93 complete stock configuration cases matched, including 65 refusals. The public observer profile reader resolves actual Kagami configurations, pinning the peer identities, endpoints and genesis. The 21-field SORA Nexus commitment matches both Rust baselines and three nondefault AXT/audit configurations with eight refusal controls. The complete stock SORA Nexus commitment matched changed staking, commit-window and lease parameters in native observer profiles."
+  },
+  {
+    "crate": "iroha_config_base",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_config_base",
+    "package": "iroha_config_base",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_config_base/Kamotsu.toml — Stable opened-file snapshots, source-relative inheritance, physical-file identity and precedence, checksummed literals and typed IPv4, IPv6 and DNS endpoints."
+  },
+  {
+    "crate": "iroha_core",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_core",
+    "package": "iroha_core",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_core/Kamotsu.toml — Kura publication markers, resident indexes, pinned ancestry and journal checks against a Rust BlockStore writer. Ordinary global transfer balance updates, including exhausted sources, self-transfers and atomic refusal. Complete baseline World snapshot root and typed account, definition, holding and absence verification against certified four-validator cuts. Includes typed issuer subject restrictions and independent selected-account checks. Checks committed parent Parameters and decodes ordinary Global fee rates. Checks explicit issuer bindings for ordinary direct ownership. World row claims verify fee-payer balances, direct burns and the fee currency’s total supply after normalizing its query-only alias. Resolves direct and role-based supply grants from authenticated World permissions and assigned roles. Verifies the complete predecessor verifying-key registry, proof absence and exact retained proof records against the baseline World."
+  },
+  {
+    "crate": "iroha_core_zk",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_core_zk",
+    "package": "iroha_core_zk",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_core_zk/Kamotsu.toml — Canonical depth-16 confidential tree membership, prefix roots, every frontier slot, append and recovery. The native package matched 109 Rust cases including refusal and full-capacity controls. Original Norito proof envelopes, selected compiled keys and public columns matched 310 Rust decisions across all five native PIPA-R relations. The checked-native observer verified the five original envelopes and matched 14 refusal controls through its offline proof command. Deriving the retained monetary public columns, including asset and network tags, matched 153 Rust cases. Generic VerifyProof checks the active circuit and its marked schema digest before executing the full proof. Five genuine stock proofs, five altered proofs and fifteen registry metadata controls matched Rust."
+  },
+  {
+    "crate": "iroha_crypto",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_crypto",
+    "package": "iroha_crypto",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_crypto/Kamotsu.toml — Hash::new over bytes with BLAKE2b-256 and the Iroha low-bit marker; real transfer payload hash and both marker cases, typed V1 Merkle roots including odd promotion; Iroha-domain BLS proof-of-possession verification against the Rust implementation. Verifies the Iroha SHA-256 secp256k1 message signature with a canonical compressed key. SM4-CCM and SM4-GCM implement the RFC 8998 authenticated encryption vectors used by the IVM host."
+  },
+  {
+    "crate": "iroha_data_model",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_data_model",
+    "package": "iroha_data_model",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_data_model/Kamotsu.toml — deployment identity, creation time, lifetime, nonce, embedded payload comparison and compact external-entrypoint preimage against Rust fixtures, compact V1 block framing, header projection, external entrypoint roots and directly hashed bundles against Rust history, compact single Ed25519 authority and deployment-bound payload signature verification. Authenticated ordinary external quantity transfers, including account, global asset, fee intent and exact amount. Original boundary results and Rust-signed 4→7→4 committee handoffs are verified from one checkpoint. Authenticated post-execution World root, ordered input commitment and per-network-input outcomes from the original canonical executed block. Binds direct fee burns to signed caps, original transaction identity, metered size, instruction count, gas and governed rates. Decodes exact overdraft and issuer-binding refusal identities. Single-row keyed State membership and absence verify the selected directory and certified execution cut. Ordered batch proofs check all requested rows atomically against the same State directory. Verifies 324 stock Rust envelopes and controls for single Ed25519, secp256k1 and SM2 authorities and 200 block-entry cases in their compact Merkle representation. Reopens a pinned keyed State schema bundle into its canonical table directory. The authenticated VerifyProof projection matched 240 Rust signed-instruction selections across Ed25519, secp256k1 and SM2 transaction authorities. Converts stock Torii BlockMessage to the original canonical SignedBlockWire, including full-size executed records. Reads transaction creation time from the original signed VerifyProof envelope. Carries the elected committee’s admitted keys from the authenticated boundary into the next epoch."
+  },
+  {
+    "crate": "iroha_executor_data_model",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_executor_data_model",
+    "package": "iroha_executor_data_model",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_executor_data_model/Kamotsu.toml — Canonical permission sets and exact holding or definition-wide Global mint and burn grants, with 5,008 comparisons against Rust."
+  },
+  {
+    "crate": "iroha_genesis",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_genesis",
+    "package": "iroha_genesis",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_genesis/Kamotsu.toml — operator-pinned genesis header, sorted unique BLS-normal peers, verified proofs and bounded global committee geometry. An independently pinned Ed25519 key authenticates the header and every signed genesis transaction. The complete Global generation-zero context and last height matched 24 original Rust genesis files in both consensus modes and ten further roster/mode cases through 31 seats. Extracts the signed SORA Nexus fee policy including routed units, rates and exemptions. Both real H1 originals and the mutated policy corpus matched Rust."
+  },
+  {
+    "crate": "iroha_model_base",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_model_base",
+    "package": "iroha_model_base",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_model_base/Kamotsu.toml — Compact ChainId and Ed25519 PeerId encoding and decoding against Rust fixtures. Also checks canonical compressed secp256k1 key records."
+  },
+  {
+    "crate": "iroha_p2p",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_p2p",
+    "package": "iroha_p2p",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_p2p/Kamotsu.toml — TLS-bound delegated identity, outbound SoraNet v5 hybrid handshake, signed peer identity, receive-credit negotiation and authenticated bounded record flow. Verified 512 KiB record bounds and full-width availability rows exchanged with Rust. Applies the SoraNet ML-KEM provider checks to handshake keys and relay ciphertext. The native public profile encoder authenticates the original signed genesis, reconstructs epoch and network parameters and matches complete Rust MKP1 bytes for the rotating and IPv6 catalogs."
+  },
+  {
+    "crate": "iroha_pasta",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_pasta",
+    "package": "iroha_pasta",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_pasta/Kamotsu.toml — Canonical Fp and Fq decoding, arithmetic, reduction, inversion and signed square roots with 2574 Rust comparisons in both engines. Public Pallas and Vesta group operations matched 458 Rust cases. The RP57 permutation and persistent sponges matched 84 Rust cases across both fields."
+  },
+  {
+    "crate": "iroha_plonk",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_plonk",
+    "package": "iroha_plonk",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_plonk/Kamotsu.toml — PIPA-R descriptor-bound verification-key hash, base-field conversion, injective scalar framing, evaluation and multiopening challenges for Pallas and Vesta. The interpreter and native build each matched 533 production Rust results. The interpreter and native RP57 reader each matched 300 Rust observations across 64 original proof streams. The reference interpreter and checked-native terminal IPA verifier each matched 116 Rust cases, including 24 genuine openings against pinned parameters. The direct instance evaluation and typed-column checks matched 1,648 Rust results on both engines. The checked-native verifier matched 66 whole-proof cases including original Vesta k=13 transfer and unshield proofs, k=12 Kaigi authorization and usage, changed public inputs, substituted keys and false terminal generators."
+  },
+  {
+    "crate": "iroha_primitives",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_primitives",
+    "package": "iroha_primitives",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_primitives/Kamotsu.toml — Bounded ASCII chain label validation compared with Rust. Compact RS16 geometry, encoding, erasure reconstruction, parity and padding compared with Rust. Streamed parity windows reproduce the full 16 MiB Rust proposal. Canonical nonnegative 511-bit quantities, decimal I/O and exact checked scale-aligned arithmetic compared with Rust. Fee rate multiplication and exact cross-scale limits agree with Rust on 1,040 quantity results across four operations. The canonical signed scalar Int encoding is used by both baseline IVM scalar constructors."
+  },
+  {
+    "crate": "iroha_sccp",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_sccp",
+    "package": "iroha_sccp",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_sccp/Kamotsu.toml — Typed SCCP profile hashes and ordered active selections used in the genesis confidential policy, including Ethereum, BSC, and TON mainnet and testnet."
+  },
+  {
+    "crate": "iroha_sumeragi",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_sumeragi",
+    "package": "iroha_sumeragi",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_sumeragi/Kamotsu.toml — committees, exact signer sets, canonical CommitQC verification, proposer-signed DA manifests and row commitments checked against Rust. Verifies view-bound PrepareQCs and TimeoutCerts, including the carried highest PrepareQC and grouped signatures, against the stock Rust verifier on 4-, 7-, 10- and 31-validator committees. Uses fixed-capacity byte vectors to collect signers for BLS fast and grouped aggregate verification. Binds the reusable committee to its canonical roster and epoch. Checks each certificate’s exact signer set and signature independently."
+  },
+  {
+    "crate": "iroha_torii_shared",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_torii_shared",
+    "package": "iroha_torii_shared",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_torii_shared/Kamotsu.toml — Canonical signed GET preimage, account headers and resource-names decoding. A segmented 128 MiB Rust carrier with 262,144 World rows round-trips byte for byte. Signed single-row State proof requests match the stock Rust HTTP client."
+  },
+  {
+    "crate": "iroha_version",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/iroha_version",
+    "package": "iroha_version",
+    "status": "partial",
+    "evidence": "makoto/libraries/iroha_version/Kamotsu.toml — First-release version dispatch, exact payload consumption, encoding and original-byte unsupported-version diagnostics. Used by the executed block reader."
+  },
+  {
+    "crate": "itoa",
+    "version": "1.0.18",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "itoa",
+    "status": "partial",
+    "evidence": "makoto/libraries/itoa/Kamotsu.toml — decimal ASCII output through signed and unsigned 128-bit integers, 364 pinned Rust comparisons"
+  },
+  {
+    "crate": "ivm",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/ivm",
+    "package": "ivm",
+    "status": "partial",
+    "evidence": "makoto/libraries/ivm/Kamotsu.toml — Instruction fetch and faults, profile-selected opcode gas and register execution for all 31 C10 public scalar packet operations. Matched 2,740 Rust cases, including 372 programs run through the Rust C10 engine. Matches execution of 582 Rust scalar programs across all 42 arithmetic operations, control flow, gas and faults. All 218 normal Rust memory programs matched on checked native and the resident-window interpreter, including raw memory observations. Both engines matched 982 normal-entry Rust loader and DefaultHost programs for ALLOC, GROW_HEAP, TLV_LEN, INPUT_PUBLISH_TLV and COMMIT_OUTPUT. Both engines also matched 383 full standalone literal images, including all 256 opcode bytes and the 65,536-byte INPUT boundary. The protected signed contract entry matched 59 Rust contract and refusal cases, including six Blob digest calls. Both backends matched 349 Rust vector, AES and block-hash programs, 207 VERIFY_SIGNATURE programs and 72 signed-contract cases. The signed baseline contract runner matched 184 independent stock cases including TLV equality, UTF-8, byte normalization, concatenation and signature verification. Executes a signed public Unit-returning Kotoage entry with up to 16 public Boolean arguments, checked against 93 stock records. SM4-CCM and SM4-GCM host calls matched 118 original stock images and 12 signed contract cases on both backends. Standalone JALS is covered by 145 additional Rust baseline control and gas cases. Public deployed contracts reading their single Ed25519 caller and chain ID matched the Rust CoreHost, including exact gas and comparison of the returned TLV. The AES opcodes use the independent aes package. The Int constructors for signed and unsigned 64-bit inputs match 266 standalone Rust cases and 64 signed contracts on both Makoto backends, including exact output, gas limits, memory spill and sign extension."
+  },
+  {
+    "crate": "ivm_abi",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/ivm_abi",
+    "package": "ivm_abi",
+    "status": "partial",
+    "evidence": "makoto/libraries/ivm_abi/Kamotsu.toml — Four selected IVM header profiles, v1 pointer ABI envelopes and permitted pointer types. Authenticates baseline ABI, gas and host descriptors and matches 132,184 Rust syscall privilege decisions."
+  },
+  {
+    "crate": "ivm_artifact_admission",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/ivm_artifact_admission",
+    "package": "ivm_artifact_admission",
+    "status": "partial",
+    "evidence": "makoto/libraries/ivm_artifact_admission/Kamotsu.toml — Profile-selected artifact literal sections, directory bounds, typed payload checks and literal load descriptors. Matched 1,778 Rust comparisons, including 1,645 runs through the stock verifier. Structured literal support is partial. Validates the signed Kotoage manifest for public Boolean argument records. A canonical single Ed25519 AccountId literal is admitted for a signed guest. Matched 1,786 Rust comparisons including 1,653 whole artifacts."
+  },
+  {
+    "crate": "k256",
+    "version": "0.14.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "k256",
+    "status": "partial",
+    "evidence": "makoto/libraries/k256/Kamotsu.toml — SEC1 public key decoding and low-S prehash ECDSA verification. Compared 882 key and signature cases with Rust, including verification points with x at or above the scalar order."
+  },
+  {
+    "crate": "kaigi_zk",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/kaigi_zk",
+    "package": "kaigi_zk",
+    "status": "partial",
+    "evidence": "makoto/libraries/kaigi_zk/Kamotsu.toml — Typed Kaigi authorization and usage public statements. The interpreter and checked native build matched all 70 Rust observations, including the public columns of two original proofs."
+  },
+  {
+    "crate": "keccak",
+    "version": "0.1.6",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "keccak",
+    "status": "partial",
+    "evidence": "makoto/libraries/keccak/Kamotsu.toml — Keccak-f[1600] and the final 0–24 rounds of Keccak-p[1600]"
+  },
+  {
+    "crate": "keccak",
+    "version": "0.2.2",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "keccak",
+    "status": "partial",
+    "evidence": "makoto/libraries/keccak/Kamotsu.toml — Keccak-f[1600] and the final 0–24 rounds of Keccak-p[1600]"
+  },
+  {
+    "crate": "memchr",
+    "version": "2.8.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "memchr",
+    "status": "partial",
+    "evidence": "makoto/libraries/memchr/Kamotsu.toml — first and last positions for one to three bytes and substrings, caller-owned prefix table, 256 pinned Rust comparison rows"
+  },
+  {
+    "crate": "ml-dsa",
+    "version": "0.1.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "ml_dsa",
+    "status": "partial",
+    "evidence": "makoto/libraries/ml_dsa/Kamotsu.toml — FIPS 204 pure ML-DSA-65 verification using the SoraNet relay context. Checked 168 cases against published vectors, the Iroha provider and RustCrypto. Includes context-free ML-DSA-65 verification for the IVM signature instruction."
+  },
+  {
+    "crate": "ml-kem",
+    "version": "0.3.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "ml_kem",
+    "status": "partial",
+    "evidence": "makoto/libraries/ml_kem/Kamotsu.toml — ML-KEM-768 seeded key derivation, encapsulation and implicit-rejection decapsulation. Twelve published known answers and 120 stock Rust comparisons."
+  },
+  {
+    "crate": "module-lattice",
+    "version": "0.2.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "module_lattice",
+    "status": "partial",
+    "evidence": "makoto/libraries/module_lattice/Kamotsu.toml — Packs and unpacks 256 polynomial coefficients at widths 1..16 and reduces FIPS 203 12-bit representatives. Compared 32,768 coefficient encodings and field outputs against Rust module-lattice 0.2.3."
+  },
+  {
+    "crate": "norito",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/norito",
+    "package": "norito",
+    "status": "partial",
+    "evidence": "makoto/libraries/norito/Kamotsu.toml — uncompressed Norito frame/payload modules and bidirectional frame vectors, header inspection and incremental CRC64-XZ"
+  },
+  {
+    "crate": "num-bigint",
+    "version": "0.5.1",
+    "source": "path:vendor/num-bigint-0.5.1",
+    "package": "num_bigint",
+    "status": "partial",
+    "evidence": "makoto/libraries/num_bigint/Kamotsu.toml — Little-endian unsigned magnitude comparison, checked addition and subtraction, small-factor multiplication and division used by Iroha transfer quantities. The signed-magnitude constructor and unsigned operations match 792 pinned Rust cases."
+  },
+  {
+    "crate": "percent-encoding",
+    "version": "2.3.2",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "percent_encoding",
+    "status": "partial",
+    "evidence": "makoto/libraries/percent_encoding/Kamotsu.toml — custom ASCII sets and byte encoding and decoding, including malformed escapes, pinned Rust comparison"
+  },
+  {
+    "crate": "poly1305",
+    "version": "0.9.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "poly1305",
+    "status": "partial",
+    "evidence": "makoto/libraries/poly1305/Kamotsu.toml — Streaming one-time Poly1305 tags including incomplete and split blocks. Compared with RustCrypto over the record corpus through 524,288 bytes."
+  },
+  {
+    "crate": "polyval",
+    "version": "0.7.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "polyval",
+    "status": "partial",
+    "evidence": "makoto/libraries/polyval/Kamotsu.toml — POLYVAL keyed hashing and field doubling used by GHASH via the RFC 8452 byte reversal. Matched 384 RustCrypto hashes and 384 doublings on each backend."
+  },
+  {
+    "crate": "sha1",
+    "version": "0.10.7",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha1",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha1/Kamotsu.toml — one-shot and incremental SHA-1 for existing protocol fields, pinned Rust comparisons"
+  },
+  {
+    "crate": "sha1",
+    "version": "0.11.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha1",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha1/Kamotsu.toml — one-shot and incremental SHA-1 for existing protocol fields, pinned Rust comparisons"
+  },
+  {
+    "crate": "sha2",
+    "version": "0.10.9",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha2",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha2/Kamotsu.toml — SHA-224/256/384/512, SHA-512/224 and SHA-512/256 with padding and incremental tests The one-block SHA-256 compressor feeds the IVM SHA256BLOCK instruction."
+  },
+  {
+    "crate": "sha2",
+    "version": "0.11.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha2",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha2/Kamotsu.toml — SHA-224/256/384/512, SHA-512/224 and SHA-512/256 with padding and incremental tests The one-block SHA-256 compressor feeds the IVM SHA256BLOCK instruction."
+  },
+  {
+    "crate": "sha3",
+    "version": "0.10.9",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha3",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha3/Kamotsu.toml — SHA3-224/256/384/512, Keccak-256 and incremental SHAKE128/256. Supports bounded range updates without copying the selected field."
+  },
+  {
+    "crate": "sha3",
+    "version": "0.12.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha3",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha3/Kamotsu.toml — SHA3-224/256/384/512, Keccak-256 and incremental SHAKE128/256. Supports bounded range updates without copying the selected field."
+  },
+  {
+    "crate": "shake",
+    "version": "0.1.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sha3",
+    "status": "partial",
+    "evidence": "makoto/libraries/sha3/Kamotsu.toml — SHAKE128 and SHAKE256 with successive reads"
+  },
+  {
+    "crate": "simdutf8",
+    "version": "0.1.5",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "simdutf8",
+    "status": "partial",
+    "evidence": "makoto/libraries/simdutf8/Kamotsu.toml — bounded UTF-8 validity and Rust differential tests; detailed error locations remain open"
+  },
+  {
+    "crate": "sm2",
+    "version": "0.14.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sm2",
+    "status": "partial",
+    "evidence": "makoto/libraries/sm2/Kamotsu.toml — Verification of canonical Iroha SM2 keys, identity digests and fixed-width signatures including 8191-byte distinguishing identities. The native verifier matched 239 Rust cases and the transaction verifier matched 324 mixed authority envelopes."
+  },
+  {
+    "crate": "sm3",
+    "version": "0.5.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sm3",
+    "status": "partial",
+    "evidence": "makoto/libraries/sm3/Kamotsu.toml — Portable incremental SM3 with 258 RustCrypto hash and range decisions in both engines."
+  },
+  {
+    "crate": "sm4",
+    "version": "0.6.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "sm4",
+    "status": "partial",
+    "evidence": "makoto/libraries/sm4/Kamotsu.toml — SM4 block encryption and decryption for Iroha Crypto. Both backends reproduced the standard vector and 640 RustCrypto block results."
+  },
+  {
+    "crate": "soranet_pq",
+    "version": "2.0.0-rc.2.0",
+    "source": "path:crates/soranet_pq",
+    "package": "soranet_pq",
+    "status": "partial",
+    "evidence": "makoto/libraries/soranet_pq/Kamotsu.toml — ML-KEM suite, public and expanded secret key, ciphertext and key-pair validation. Compared five provider decisions across 679 cases with Rust."
+  },
+  {
+    "crate": "subtle",
+    "version": "2.6.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "subtle",
+    "status": "partial",
+    "evidence": "makoto/libraries/subtle/Kamotsu.toml — Full-range authentication-tag equality and byte choice/selection. Both backends matched all 65,536 byte pairs plus 1,112 tag and range boundary cases. Used by SoraNet ChaCha20-Poly1305 and by SM4-GCM and SM4-CCM."
+  },
+  {
+    "crate": "tempfile",
+    "version": "3.27.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "tempfile",
+    "status": "partial",
+    "evidence": "makoto/libraries/tempfile/Kamotsu.toml — exclusive named temporary files, synced writes and no-clobber publication used by the observer archive. Fifteen filesystem comparisons with Rust tempfile and an eight-writer race cover staging recovery and payloads through 32 MiB."
+  },
+  {
+    "crate": "toml",
+    "version": "1.1.8+spec-1.1.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "toml",
+    "status": "partial",
+    "evidence": "makoto/libraries/toml/Kamotsu.toml — Bounded TOML 1.1 observer configuration parser and typed accessors. Compared with Rust on the 513-row catalog, repeated array tables, typed values, namespace collisions and profile refusals."
+  },
+  {
+    "crate": "tungstenite",
+    "version": "0.30.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "tungstenite",
+    "status": "partial",
+    "evidence": "makoto/libraries/tungstenite/Kamotsu.toml — RFC 6455 client upgrade, masked subscription, fragmented binary messages, ping/pong and typed close. Tested against stock Rust Torii and 17 socket cases."
+  },
+  {
+    "crate": "unicode-ident",
+    "version": "1.0.27",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "unicode_ident",
+    "status": "implemented",
+    "evidence": "makoto/libraries/unicode_ident/Kamotsu.toml — both XID predicates and Unicode version, exhaustive checked native comparison against unicode-ident 1.0.27"
+  },
+  {
+    "crate": "x25519-dalek",
+    "version": "3.0.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "x25519_dalek",
+    "status": "partial",
+    "evidence": "makoto/libraries/x25519_dalek/Kamotsu.toml — RFC 7748 public-key derivation, shared secrets and contributory checks used by the native peer handshake. Rust Dalek 3.0.0 comparison covers 162 exchanges."
+  },
+  {
+    "crate": "zeroize",
+    "version": "1.9.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "package": "zeroize",
+    "status": "partial",
+    "evidence": "makoto/libraries/zeroize/Kamotsu.toml — Explicit non-elidable wiping of secret byte slices used by the native observer. Sixteen guarded Rust/native sizes and an arm64 native call-target check."
+  }
+]

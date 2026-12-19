@@ -1,15 +1,13 @@
 //! AoS borrowed views honor COMPACT_LEN for per-field lengths.
-
 use norito::{
     aos,
     columnar::{
-        AosEnumRef, EnumBorrow, view_aos_u64_bytes_bool, view_aos_u64_bytes_u32_bool,
-        view_aos_u64_enum_bool, view_aos_u64_optstr_bool, view_aos_u64_optu32_bool,
-        view_aos_u64_str_bool, view_aos_u64_str_u32_bool,
+        EnumBorrow, view_aos_u64_bytes_bool, view_aos_u64_bytes_u32_bool, view_aos_u64_enum_bool,
+        view_aos_u64_optstr_bool, view_aos_u64_optu32_bool, view_aos_u64_str_bool,
+        view_aos_u64_str_u32_bool,
     },
     core::{DecodeFlagsGuard, header_flags, reset_decode_state},
 };
-
 #[test]
 fn aos_view_str_bool_compact_len() {
     {
@@ -26,7 +24,6 @@ fn aos_view_str_bool_compact_len() {
     }
     reset_decode_state();
 }
-
 #[test]
 fn aos_view_bytes_bool_compact_len() {
     {
@@ -41,7 +38,6 @@ fn aos_view_bytes_bool_compact_len() {
     }
     reset_decode_state();
 }
-
 #[test]
 fn aos_view_str_u32_bool_compact_len() {
     {
@@ -56,7 +52,6 @@ fn aos_view_str_u32_bool_compact_len() {
     }
     reset_decode_state();
 }
-
 #[test]
 fn aos_view_bytes_u32_bool_compact_len() {
     {
@@ -72,7 +67,6 @@ fn aos_view_bytes_u32_bool_compact_len() {
     }
     reset_decode_state();
 }
-
 #[test]
 fn aos_view_optstr_bool_compact_len() {
     {
@@ -89,7 +83,6 @@ fn aos_view_optstr_bool_compact_len() {
     }
     reset_decode_state();
 }
-
 #[test]
 fn aos_view_optu32_bool_compact_len() {
     {
@@ -106,7 +99,6 @@ fn aos_view_optu32_bool_compact_len() {
     }
     reset_decode_state();
 }
-
 #[test]
 fn aos_view_enum_bool_compact_len() {
     {
@@ -118,16 +110,10 @@ fn aos_view_enum_bool_compact_len() {
         let body = aos::encode_rows_u64_enum_bool(&rows);
         let view = view_aos_u64_enum_bool(&body).expect("view");
         assert_eq!(view.id(0), 5);
-        match view.payload(0).expect("payload") {
-            AosEnumRef::Name(name) => assert_eq!(name, "hi"),
-            AosEnumRef::Code(_) => panic!("expected name payload"),
-        }
+        assert_eq!(view.payload(0).expect("payload"), EnumBorrow::Name("hi"));
         assert!(view.flag(0));
         assert_eq!(view.id(1), 6);
-        match view.payload(1).expect("payload") {
-            AosEnumRef::Code(code) => assert_eq!(code, 9),
-            AosEnumRef::Name(_) => panic!("expected code payload"),
-        }
+        assert_eq!(view.payload(1).expect("payload"), EnumBorrow::Code(9));
         assert!(!view.flag(1));
     }
     reset_decode_state();

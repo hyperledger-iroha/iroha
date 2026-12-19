@@ -1,6 +1,6 @@
 package org.hyperledger.iroha.android.client.testing;
 
-import java.util.Map;
+import java.util.Collections;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -21,14 +21,14 @@ public final class FakeHttpTransportExecutor implements HttpTransportExecutor {
       new ConcurrentHashMap<>();
 
   private volatile TransportResponse defaultResponse =
-      new TransportResponse(200, new byte[0], "", Map.of());
+      new TransportResponse(200, new byte[0], "", Collections.emptyMap(), null, false);
 
   /** Enqueue a response that will be returned for any request when no path-specific response exists. */
   public void enqueueResponse(final TransportResponse response) {
     globalResponses.add(Objects.requireNonNull(response, "response"));
   }
 
-  /** Enqueue a response for the given request path (e.g., {@code /transaction}). */
+  /** Enqueue a response for the given request path (e.g., {@code /v1/pipeline/transactions}). */
   public void enqueueResponse(final String path, final TransportResponse response) {
     Objects.requireNonNull(path, "path");
     pathResponses
@@ -60,7 +60,12 @@ public final class FakeHttpTransportExecutor implements HttpTransportExecutor {
     }
     return CompletableFuture.completedFuture(
         new TransportResponse(
-            response.statusCode(), response.body(), response.message(), response.headers()));
+            response.statusCode(),
+            response.body(),
+            response.message(),
+            response.headers(),
+            response.finalUri(),
+            response.redirected()));
   }
 
   private static TransportResponse poll(final ConcurrentLinkedQueue<TransportResponse> queue) {

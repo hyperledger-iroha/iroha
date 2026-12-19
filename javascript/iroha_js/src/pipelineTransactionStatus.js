@@ -1,0 +1,218 @@
+import { parseStrictLosslessIntegerJson } from "./strictLosslessJson.js";
+import { isExactJsonMediaType } from "./toriiBoundedResponse.js";
+
+// Mirrors iroha_torii_shared::PipelineTransactionStatusNotFoundV1. A route
+// failure is not evidence that this particular transaction is still pending.
+export const PIPELINE_STATUS_MISS_MAX_BYTES = 4096;
+const MISS_CODE = "pipeline_transaction_status_not_found";
+
+// Node, browser and Nexus expose different error types. Retain the poller's
+// original classification separately from mutable fields on a delegated error.
+const waitFailures = new WeakMap();
+
+/** Return evidence only for an SDK poll of this same signed transaction. */
+export function pipelineWaitFailure(error, hash) {
+  const failure = waitFailures.get(error);
+  return failure?.hash === hash ? failure : null;
+}
+
+// A sibling listener can stop propagation on the caller's signal before a
+// transaction wait or request sees it. A private follower still aborts.
+export function followAbortSignal(signal) {
+  return signal == null ? signal : AbortSignal.any([signal]);
+}
+
+/** A delegated waiter can reuse a status as its result and retain its callback. */
+export function createStatusObserver(onStatus, active) {
+  return {
+    notify: onStatus && ((kind, payload, attempt) => {
+      if (!onStatus || !active()) return;
+      const snapshot = structuredClone(payload);
+      // Copying a delegated record can itself cancel the wait or consume its budget.
+      if (onStatus && active()) return onStatus(kind, snapshot, attempt);
+    }),
+    close() { onStatus = null; },
+  };
+}
+
+/** Resolve a delegated waiter before dispatch and bind its result to the signed bytes. */
+export function captureTransactionWaiter(client, builtIn, subscribeAbort, timeoutError) {
+  const wait = client.waitForTransactionStatus;
+  if (typeof wait !== "function") {
+    throw new TypeError("waitForTransactionStatus is required before submitting with a wait");
+  }
+  // Built-in pollers already own this budget and report actual attempts and
+  // the last observation. A competing timer would discard those diagnostics.
+  if (wait === builtIn) {
+    return (hash, options) => Reflect.apply(wait, client, [hash, options]);
+  }
+  return (hash, options) => withStatusDeadline(
+    options, subscribeAbort, () => timeoutError(hash, options.timeoutMs),
+    async (signal, checkDeadline, onStatus) => {
+      checkDeadline();
+      const pending = Reflect.apply(wait, client, [hash, { ...options, signal, onStatus }]);
+      const result = typeof pending?.then === "function" ? await pending : pending;
+      checkDeadline();
+      // Rejections from the waiter retain their typed status and timeout details.
+      // A fulfilled promise must still establish the requested transaction's result.
+      let snapshot;
+      try {
+        snapshot = structuredClone(result);
+        if (snapshot?.hash !== hash || snapshot.scope !== "global" || snapshot.resolved_from !== "state"
+            || snapshot.status?.kind !== "Applied" || !Number.isSafeInteger(snapshot.status.block_height)
+            || snapshot.status.block_height <= 0) {
+          throw new TypeError("Missing or inconsistent global execution status");
+        }
+      } catch (cause) {
+        const error = new TypeError(`Transaction ${hash} has no confirmed global Applied result`, { cause });
+        error.hashHex = hash;
+        throw error;
+      }
+      checkDeadline();
+      Object.freeze(snapshot.status);
+      return Object.freeze(snapshot);
+    },
+  );
+}
+
+/** Check a bounded HTTP 404 body against the exact pipeline status lookup. */
+export function assertPipelineTransactionStatusMiss(text, contentType, hash, scope, rejectCode) {
+  const context = "pipeline transaction status HTTP 404";
+  if (rejectCode != null && rejectCode !== MISS_CODE) {
+    throw new TypeError(`${context} has a conflicting rejection code`);
+  }
+  if (!isExactJsonMediaType(contentType)) {
+    throw new TypeError(`${context} must use application/json`);
+  }
+  const envelope = parseStrictLosslessIntegerJson(text, context);
+  const lookup = envelope?.details?.[MISS_CODE];
+  if (
+    envelope?.code !== MISS_CODE ||
+    typeof envelope.message !== "string" ||
+    Object.keys(envelope).length !== 3 ||
+    lookup?.hash !== hash ||
+    Object.keys(envelope.details).length !== 1 ||
+    lookup.scope !== scope ||
+    Object.keys(lookup).length !== 2
+  ) {
+    throw new TypeError(`${context} must establish absence for the requested hash and scope`);
+  }
+}
+
+// All transports use the same finality rule and one budget for reads,
+// observations and delays. They retain their own response and error types.
+export async function pollPipelineTransactionStatus({
+  intervalMs, timeoutMs, maxAttempts, signal, onStatus,
+  client, hash, headers, classify, statusError, timeoutError, subscribeAbort,
+}) {
+  let attempts = 0;
+  let payload = null;
+  const failure = (error, status = null) => {
+    waitFailures.set(error, Object.freeze({ hash, status, payload }));
+    return error;
+  };
+  const poll = async (readSignal, checkDeadline, notify, delay) => {
+    for (;;) {
+      checkDeadline();
+      const read = client.getTransactionStatus;
+      // A delegated method lookup can cancel the operation or consume the budget.
+      checkDeadline();
+      const options = { signal: readSignal, scope: "global" };
+      if (headers !== undefined) options.headers = { ...headers };
+      attempts += 1;
+      const pending = Reflect.apply(read, client, [hash, options]);
+      // Awaiting a plain record would let a queued callback recycle it first.
+      const observed = typeof pending?.then === "function" ? await pending : pending;
+      checkDeadline();
+      // A delegated reader may reuse its record while an observer awaits.
+      // Only a validated, on-time snapshot can replace the timeout diagnostic.
+      const snapshot = structuredClone(observed);
+      const resolution = snapshot === null ? null : classify(snapshot);
+      const kind = resolution?.kind ?? null;
+      checkDeadline();
+      if (snapshot !== null) {
+        Object.freeze(snapshot.status);
+        Object.freeze(snapshot);
+      }
+      payload = snapshot;
+      if (notify) await notify(kind, payload, attempts);
+      checkDeadline();
+      if (resolution?.resolvedFrom === "state") {
+        if (kind === "Applied") return payload;
+        if (kind === "Rejected" || kind === "Expired") throw failure(statusError(kind, payload), kind);
+      }
+      if (maxAttempts !== null && attempts >= maxAttempts) {
+        throw failure(timeoutError(attempts, payload, true));
+      }
+      await delay(intervalMs);
+    }
+  };
+
+  return withStatusDeadline(
+    { signal, timeoutMs, onStatus }, subscribeAbort, () => failure(timeoutError(attempts, payload, false)), poll,
+  );
+}
+
+async function withStatusDeadline({ signal, timeoutMs, onStatus }, subscribeAbort, expire, run) {
+  // Wall-clock corrections must never extend a wait or invalidate an on-time result.
+  const deadline = timeoutMs === null ? Infinity : performance.now() + timeoutMs;
+  const controller = timeoutMs === null ? null : new AbortController();
+  const readSignal = controller?.signal ?? signal;
+  let deadlineTimer;
+  let intervalTimer;
+  let rejectWait;
+  const interrupted = new Promise((_, reject) => { rejectWait = reject; });
+  let interruption;
+  const interrupt = (reason) => {
+    if (interruption !== undefined) return;
+    interruption = reason;
+    rejectWait(reason);
+    controller?.abort(reason);
+  };
+  const armDeadline = () => {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      interrupt(expire());
+    } else {
+      // A longer timeout overflows the signed 32-bit platform timer.
+      deadlineTimer = setTimeout(armDeadline, Math.min(remaining, 0x7fff_ffff));
+    }
+  };
+  const checkDeadline = () => {
+    if (interruption !== undefined) throw interruption;
+    // Decoding and user callbacks can finish before the timer task runs.
+    if (performance.now() >= deadline) {
+      interrupt(expire());
+      throw interruption;
+    }
+  };
+  const delay = async (ms) => {
+    // Even zero-delay polling must let cancellation and I/O run when a
+    // transport resolves every read in the current microtask queue.
+    const nextRead = Math.min(performance.now() + ms, deadline);
+    let remaining = Math.max(0, nextRead - performance.now());
+    do {
+      await new Promise((resolve) => {
+        intervalTimer = setTimeout(resolve, Math.min(remaining, 0x7fff_ffff));
+      });
+      remaining = nextRead - performance.now();
+    } while (remaining > 0);
+  };
+  const unsubscribe = signal ? subscribeAbort(signal, interrupt) : undefined;
+  const observer = createStatusObserver(onStatus, () => interruption === undefined && performance.now() < deadline);
+  try {
+    if (controller) armDeadline();
+    // An injected transport or observer may ignore cancellation entirely.
+    return await Promise.race([interrupted, run(readSignal, checkDeadline, observer.notify, delay)]);
+  } catch (error) {
+    // A read or observer can throw after consuming the remaining budget
+    // without yielding to the deadline timer.
+    checkDeadline();
+    throw error;
+  } finally {
+    observer.close();
+    clearTimeout(deadlineTimer);
+    clearTimeout(intervalTimer);
+    unsubscribe?.();
+  }
+}

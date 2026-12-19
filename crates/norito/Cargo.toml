@@ -1,48 +1,42 @@
 [package]
 name = "norito"
+autobins = false
+autotests = false
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
 license.workspace = true
 
 [dependencies]
-byteorder = "1.5"
+iroha_allocation.workspace = true
 thiserror.workspace = true
-zstd.workspace = true
 norito_derive = { path = "../norito_derive" }
-crc64fast = "1.1"
 iroha_schema.workspace = true
 simdutf8 = { version = "0.1.5", optional = true }
 rayon = { version = "1.11.0", optional = true }
-parity-scale-codec = { version = "3.7.5", features = ["derive"], optional = true }
 url.workspace = true
-sha3 = "0.10.8"
-sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
+sha3 = "0.12.0"
+sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
 toml.workspace = true
-hkdf = "0.12.4"
-chacha20poly1305 = { version = "0.11.0-rc.2", default-features = false, features = ["alloc", "getrandom", "rand_core"] }
+hkdf = "0.13.0"
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "rand_core"] }
 blake3 = "1.8.2"
 iroha_audio = { path = "../iroha_audio" }
-rkyv = { version = "0.8.12", default-features = false, features = ["alloc", "std", "pointer_width_64"] }
 ryu = "1.0.20"
+zstd = { workspace = true, features = ["zdict_builder"] }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 gpuzstd_metal = { path = "../gpuzstd_metal", optional = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
-rand = "0.9.2"
-regex = { version = "1.12.2", default-features = false, features = ["std"] }
+rand = "0.10.3"
 iroha_schema = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0"
 
 [[bench]]
 name = "codec"
-harness = false
-
-[[bench]]
-name = "parity_compare"
 harness = false
 
 [[bench]]
@@ -115,10 +109,6 @@ name = "typed_vs_serde"
 harness = false
 
 [[bench]]
-name = "adaptive_telemetry"
-harness = false
-
-[[bench]]
 name = "streaming_rans"
 harness = false
 
@@ -152,18 +142,35 @@ name = "dump_tape"
 [[bin]]
 name = "norito_regen_goldens"
 path = "src/bin/norito_regen_goldens.rs"
+required-features = ["dev-tools"]
 [features]
-default = ["derive", "compression", "columnar", "json", "json-std-io", "strict-safe"]
+default = ["node-codec"]
+dev-tools = []
+# Test-only §13.4 selector; never forwarded to dependencies.
+mutation-testing = []
+# Minimum currently compilable codec surface. `json` remains here until the
+# existing unconditional JSON helpers are made feature-independent. Panic
+# containment is part of every decoder and is not feature-selectable.
+base-codec = ["json"]
+# Canonical codec surface used by node, CLI, and network-facing crates.
+# Portable accelerators are always compiled and retain deterministic scalar
+# fallbacks; platform-specific Stage-1/CRC backends remain explicit leaves.
+node-codec = [
+    "base-codec",
+    "compression",
+    "columnar",
+    "json-std-io",
+    "simd-accel",
+    "crc-key-hash",
+    "simdutf8-validate",
+    "parallel-stage1-rayon",
+]
 simd-accel = []
-strict-safe = []
-derive = []
-compression = []
-compact-len = []
-gpu-compression = ["compression"]
-std = []
+# Indexed signed-wire archives train dictionaries through zstd's ZDICT API.
+compression = ["zstd/zdict_builder"]
+gpu-compression = ["compression", "dep:gpuzstd_metal"]
 schema-structural = ["iroha_audio/schema-structural"]
 json = []
-json-raw-value = []
 json-std-io = []
 bench-internal = []
 bench = []
@@ -176,9 +183,6 @@ streaming-fixed-point-dct = []
 codec-gpu = ["codec-gpu-metal", "codec-gpu-cuda"]
 codec-gpu-metal = ["metal-stage1", "metal-crc64"]
 codec-gpu-cuda = ["cuda-stage1", "cuda-crc64"]
-packed-seq = []
-packed-struct = []
-parity-scale = ["parity-scale-codec"]
 simdutf8-validate = ["simdutf8"]
 columnar = []
 stage1-validate = []
@@ -187,3 +191,57 @@ parallel-stage1 = []
 parallel-stage1-rayon = ["rayon", "parallel-stage1"]
 adaptive-telemetry = []
 adaptive-telemetry-log = ["adaptive-telemetry"]
+
+# Grouped integration-test harnesses keep `cargo test` from linking one binary per tests/*.rs file.
+
+[[test]]
+name = "norito_group_01"
+path = "tests/grouped/group_01.rs"
+
+[[test]]
+name = "norito_group_02"
+path = "tests/grouped/group_02.rs"
+
+[[test]]
+name = "norito_group_03"
+path = "tests/grouped/group_03.rs"
+
+[[test]]
+name = "norito_group_04"
+path = "tests/grouped/group_04.rs"
+
+[[test]]
+name = "norito_group_05"
+path = "tests/grouped/group_05.rs"
+
+[[test]]
+name = "norito_group_06"
+path = "tests/grouped/group_06.rs"
+
+[[test]]
+name = "exact_field_streaming_allocations"
+path = "tests/exact_field_streaming_allocations.rs"
+
+[[test]]
+name = "json_parse_string_allocations"
+path = "tests/json_parse_string_allocations.rs"
+required-features = ["json"]
+
+[[test]]
+name = "json_object_key_allocations"
+path = "tests/json_object_key_allocations.rs"
+required-features = ["json"]
+
+[lints.clippy]
+# Reported by the Rust 1.99.1 clippy at the toolchain bump. TODO: fix the
+# flagged sites and remove each allow.
+chunks_exact_to_as_chunks = "allow"
+explicit_counter_loop = "allow"
+for_kv_map = "allow"
+question_mark = "allow"
+# Deliberate, not a pending fix: `ok_or_else(|| Error::..)` keeps the error
+# off the success path. `ok_or(Error::..)` builds an `Error` for every `Some`
+# and then drops it through an out-of-line call, which was measurable in
+# every decoded field.
+unnecessary_lazy_evaluations = "allow"
+unnecessary_sort_by = "allow"

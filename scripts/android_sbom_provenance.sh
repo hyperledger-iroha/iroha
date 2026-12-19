@@ -1,100 +1,68 @@
 #!/usr/bin/env bash
+# Test the canonical Kotlin SDK and build its runtime SBOMs. Signing is an explicit operator
+# action; sourceable collection performs no build, signature or publication.
 set -euo pipefail
+
+collect_sbom_reports() {
+  local repo_root="$1" destination="$2" version="${3:-}"
+  local owner="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/mobile_sdk_android_artifacts.py"
+  local arguments=(--root "$repo_root" --collect-sboms "$destination")
+  [[ -z "$version" ]] || arguments+=(--version "$version")
+  "${MOBILE_SDK_PYTHON_BINARY:-python3}" -I -B "$owner" "${arguments[@]}"
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
 
 usage() {
   cat <<'USAGE'
 Usage: scripts/android_sbom_provenance.sh <sdk-version>
 
-Generates CycloneDX SBOMs for the Android SDK + sample apps, signs each SBOM
-with cosign (keyless), and writes checksums + bundles under
-artifacts/android/sbom/<sdk-version>/.
+Runs the required JVM, Android managed and host-JNI unit suites, then builds
+and collects CycloneDX runtime SBOMs for the canonical Kotlin core-jvm,
+client-android and kagemusha-wallet-android publications, then signs each using
+cosign keyless signing. Sample and retired Java SDK reports are never admitted.
 
 Prerequisites:
-  - cosign available on PATH (COSIGN environment variable overrides binary)
-  - Java/Android toolchain configured for the workspace Gradle wrappers
-  - Tests succeed (run via run_tests.sh + check_android_samples.sh)
+  - JDK 21, Android SDK, pinned native build inputs and cosign on PATH
+  - MOBILE_SDK_ANDROID_ARTIFACT_DIR: existing canonical external build root
+  - MOBILE_SDK_SBOM_OUTPUT_DIR: new absolute external output directory
+  - Optional MOBILE_SDK_PYTHON_BINARY and COSIGN select operator-owned tools
+The output parent must exist. Existing outputs are never overwritten.
 USAGE
 }
 
-if [[ $# -lt 1 ]]; then
-  usage >&2
-  exit 1
-fi
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then usage; exit 0; fi
+[[ $# == 1 && "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { usage >&2; exit 64; }
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+SDK_VERSION="$1"
+DEST="${MOBILE_SDK_SBOM_OUTPUT_DIR:?MOBILE_SDK_SBOM_OUTPUT_DIR is required}"
+: "${MOBILE_SDK_ANDROID_ARTIFACT_DIR:?MOBILE_SDK_ANDROID_ARTIFACT_DIR is required}"
+SDK_GRADLE_WRAPPER="$REPO_ROOT/kotlin/gradlew"
+COSIGN_BIN="${COSIGN:-cosign}"
+[[ -x "$SDK_GRADLE_WRAPPER" ]] || { echo 'canonical Kotlin Gradle wrapper is missing' >&2; exit 1; }
+command -v "$COSIGN_BIN" >/dev/null 2>&1 || { echo 'cosign is required' >&2; exit 1; }
+[[ ! -e "$DEST" && ! -L "$DEST" ]] || { echo 'SBOM output already exists' >&2; exit 1; }
+"${MOBILE_SDK_PYTHON_BINARY:-python3}" -I -B \
+  "$REPO_ROOT/scripts/mobile_sdk_android_artifacts.py" --root "$REPO_ROOT" \
+  --print-build-root >/dev/null
+SDK_PROJECT_CACHE="$MOBILE_SDK_ANDROID_ARTIFACT_DIR/sbom-project-cache"
 
-REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || true)
-if [[ -z "${REPO_ROOT}" ]]; then
-  echo "error: must run inside the repository" >&2
-  exit 1
-fi
+echo '==> Testing canonical SDK and generating runtime SBOMs'
+"$SDK_GRADLE_WRAPPER" -p "$REPO_ROOT/kotlin" --no-daemon --no-configuration-cache \
+  --project-cache-dir "$SDK_PROJECT_CACHE" \
+  -PirohaSdkVersion="$SDK_VERSION" \
+  :core-jvm:test :client-android:testDebugUnitTest :client-android:testDebugHostNative \
+  :kagemusha-wallet-android:testDebugUnitTest :kagemusha-wallet-android:testDebugHostNative \
+  :core-jvm:cyclonedxDirectBom :client-android:cyclonedxDirectBom \
+  :kagemusha-wallet-android:cyclonedxDirectBom
 
-SDK_VERSION=$1
-DEST="${REPO_ROOT}/artifacts/android/sbom/${SDK_VERSION}"
-SDK_GRADLE_WRAPPER="${REPO_ROOT}/examples/android/gradlew"
-SDK_GRADLE_FALLBACK="${GRADLE:-gradle}"
-SAMPLES_GRADLE_WRAPPER="${REPO_ROOT}/examples/android/gradlew"
-COSIGN_BIN=${COSIGN:-cosign}
-
-if [[ ! -x "${SDK_GRADLE_WRAPPER}" ]]; then
-  if ! command -v "${SDK_GRADLE_FALLBACK}" >/dev/null 2>&1; then
-    echo "error: expected Gradle wrapper at ${SDK_GRADLE_WRAPPER} or a gradle binary on PATH" >&2
-    exit 1
-  fi
-  SDK_GRADLE_WRAPPER="${SDK_GRADLE_FALLBACK}"
-fi
-
-if [[ ! -x "${SAMPLES_GRADLE_WRAPPER}" ]]; then
-  echo "error: expected Gradle wrapper at ${SAMPLES_GRADLE_WRAPPER}" >&2
-  exit 1
-fi
-
-if ! command -v "${COSIGN_BIN}" >/dev/null 2>&1; then
-  echo "error: cosign is required (set COSIGN env var to override binary)" >&2
-  exit 1
-fi
-
-echo "==> Running Android SDK tests"
-("${REPO_ROOT}/java/iroha_android/run_tests.sh")
-("${REPO_ROOT}/scripts/check_android_samples.sh")
-
-echo "==> Generating CycloneDX SBOMs"
-(
-  cd "${REPO_ROOT}"
-  "${SDK_GRADLE_WRAPPER}" -p java/iroha_android \
-    -PirohaAndroidVersion="${SDK_VERSION}" \
-    :jvm:cyclonedxBom \
-    :android:cyclonedxBom
-  "${SAMPLES_GRADLE_WRAPPER}" \
-    :operator-console:cyclonedxBom \
-    :retail-wallet:cyclonedxBom \
-    -PversionName="${SDK_VERSION}"
-)
-
-mkdir -p "${DEST}"
-
-declare -A OUTPUT_MAP=(
-  ["java/iroha_android/jvm"]="iroha-android-jvm.cyclonedx.json"
-  ["java/iroha_android/android"]="iroha-android.cyclonedx.json"
-  ["examples/android/operator-console"]="operator-console.cyclonedx.json"
-  ["examples/android/retail-wallet"]="retail-wallet.cyclonedx.json"
-)
-
-echo "==> Collecting SBOM reports"
-while IFS= read -r -d '' bom; do
-  module_root=$(dirname "$(dirname "$(dirname "${bom}")")")
-  rel_root=${module_root#"${REPO_ROOT}/"}
-  filename=${OUTPUT_MAP[${rel_root}]:-$(basename "${bom}")}
-  cp "${bom}" "${DEST}/${filename}"
-done < <(find "${REPO_ROOT}/java/iroha_android/jvm" "${REPO_ROOT}/java/iroha_android/android" "${REPO_ROOT}/examples/android" \
-            -path '*/build/reports/bom/*.json' -print0)
-
-CHECKSUM_FILE="${DEST}/checksums.txt"
-: > "${CHECKSUM_FILE}"
-
-echo "==> Signing SBOMs with cosign"
-for bom in "${DEST}"/*.json; do
-  [[ -e "${bom}" ]] || continue
-  "${COSIGN_BIN}" sign-blob --yes --bundle "${bom}.sigstore" "${bom}"
-  shasum -a 256 "${bom}" >> "${CHECKSUM_FILE}"
+collect_sbom_reports "$REPO_ROOT" "$DEST" "$SDK_VERSION"
+CHECKSUM_FILE="$DEST/checksums.txt"
+: > "$CHECKSUM_FILE"
+for bom in "$DEST"/*.json; do
+  "$COSIGN_BIN" sign-blob --yes --bundle "$bom.sigstore" "$bom"
+  shasum -a 256 "$bom" >> "$CHECKSUM_FILE"
 done
-
-echo "SBOMs + signatures stored under ${DEST}"
+echo "Canonical SDK SBOMs and signatures stored under $DEST"

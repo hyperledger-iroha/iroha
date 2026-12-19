@@ -5,28 +5,25 @@
 //! - `h` vector for binding the public vector in the IPA proof (length `n`)
 //! - a single `u` element to bind the inner product term
 //!
-//! All generators are derived using SHA3-256 under a fixed DST.
-
+//! Production generators are mapped independently with the backend's hash-to-curve suite under a
+//! fixed, framed domain. This keeps their discrete-log relationships unknown.
+use crate::{
+    backend::{IpaBackend, traits::IpaGroup},
+    errors::Error,
+    hash::sha3_256,
+    norito_types::{IpaParams, ZkCurveId},
+};
+use parking_lot::RwLock;
+use std::sync::{LazyLock, OnceLock};
 use std::{
-    any::Any,
+    any::{Any, TypeId},
     collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
-
-use once_cell::sync::{Lazy, OnceCell};
-use parking_lot::RwLock;
-
-use crate::{
-    backend::{IpaBackend, traits::IpaGroup},
-    errors::Error,
-    norito_types::{IpaParams, ZkCurveId, fingerprint_bytes},
-};
-
 pub(crate) const PARAMS_REGISTRY_MAX_ENTRIES: usize = 32;
-
 /// IPA public parameters instantiated for backend `B`.
 #[derive(Clone, Debug)]
 pub struct Params<B: IpaBackend> {
@@ -34,13 +31,12 @@ pub struct Params<B: IpaBackend> {
     g: Vec<B::Group>,
     h: Vec<B::Group>,
     u: B::Group,
-    fingerprint: OnceCell<[u8; 32]>,
+    fingerprint: OnceLock<[u8; 32]>,
 }
-
 impl<B: IpaBackend> Params<B> {
-    /// Creates parameters for vectors of length `n` (must be a non-zero power of two).
+    /// Creates parameters for vectors of length `n` (must be a power of two greater than one).
     pub fn new(n: usize) -> Result<Self, Error> {
-        if n == 0 || (n & (n - 1)) != 0 {
+        if n < 2 || (n & (n - 1)) != 0 {
             return Err(Error::InvalidN(n));
         }
         let mut g = Vec::with_capacity(n);
@@ -57,112 +53,40 @@ impl<B: IpaBackend> Params<B> {
             g,
             h,
             u,
-            fingerprint: OnceCell::new(),
+            fingerprint: OnceLock::new(),
         })
     }
-
-    /// Construct parameters directly from provided generator vectors.
-    pub(crate) fn from_generators(
-        n: usize,
-        g: Vec<B::Group>,
-        h: Vec<B::Group>,
-        u: B::Group,
-    ) -> Result<Self, Error> {
-        use std::collections::HashSet;
-
-        if n == 0 || (n & (n - 1)) != 0 {
-            return Err(Error::InvalidN(n));
-        }
-        if g.len() != n {
-            return Err(Error::DimensionMismatch {
-                expected: n,
-                actual: g.len(),
-            });
-        }
-        if h.len() != n {
-            return Err(Error::DimensionMismatch {
-                expected: n,
-                actual: h.len(),
-            });
-        }
-
-        let identity = B::Group::identity();
-
-        let mut seen_g = HashSet::with_capacity(n);
-        for (idx, point) in g.iter().enumerate() {
-            if *point == identity {
-                return Err(Error::InvalidGenerator {
-                    kind: "G",
-                    index: idx,
-                    reason: "identity element is not a valid generator",
-                });
-            }
-            let inserted = seen_g.insert(point.to_bytes());
-            if !inserted {
-                return Err(Error::InvalidGenerator {
-                    kind: "G",
-                    index: idx,
-                    reason: "duplicate generator",
-                });
-            }
-        }
-
-        let mut seen_h = HashSet::with_capacity(n);
-        for (idx, point) in h.iter().enumerate() {
-            if *point == identity {
-                return Err(Error::InvalidGenerator {
-                    kind: "H",
-                    index: idx,
-                    reason: "identity element is not a valid generator",
-                });
-            }
-            let inserted = seen_h.insert(point.to_bytes());
-            if !inserted {
-                return Err(Error::InvalidGenerator {
-                    kind: "H",
-                    index: idx,
-                    reason: "duplicate generator",
-                });
-            }
-        }
-
-        if u == identity {
-            return Err(Error::InvalidGenerator {
-                kind: "U",
-                index: 0,
-                reason: "identity element is not a valid generator",
-            });
-        }
-
-        Ok(Self {
-            n,
+    /// Return a deliberately different valid generator ordering for transcript tests.
+    #[cfg(test)]
+    pub(crate) fn with_rotated_generators_for_test(&self) -> Self {
+        let mut g = self.g.clone();
+        let mut h = self.h.clone();
+        g.rotate_left(1);
+        h.rotate_right(1);
+        Self {
+            n: self.n,
             g,
             h,
-            u,
-            fingerprint: OnceCell::new(),
-        })
+            u: self.u,
+            fingerprint: OnceLock::new(),
+        }
     }
-
     /// Returns the vector length `n`.
     pub fn n(&self) -> usize {
         self.n
     }
-
     /// Returns the `g` generator vector.
     pub fn g(&self) -> &[B::Group] {
         &self.g
     }
-
     /// Returns the `h` generator vector.
     pub fn h(&self) -> &[B::Group] {
         &self.h
     }
-
     /// Returns the `u` generator.
     pub fn u(&self) -> B::Group {
         self.u
     }
-
     /// Compute and memoize a fingerprint for these parameters.
     pub fn fingerprint(&self) -> [u8; 32] {
         *self.fingerprint.get_or_init(|| {
@@ -178,8 +102,7 @@ impl<B: IpaBackend> Params<B> {
             )
         })
     }
-
-    pub(crate) fn from_wire(w: &IpaParams) -> Result<Self, Error> {
+    fn validate_wire_header(w: &IpaParams) -> Result<usize, Error> {
         if w.version != 1 {
             return Err(Error::UnsupportedVersion {
                 component: "IpaParams",
@@ -194,74 +117,55 @@ impl<B: IpaBackend> Params<B> {
             });
         }
         let n = w.n as usize;
-        if n == 0 || (n & (n - 1)) != 0 {
+        if n < 2 || (n & (n - 1)) != 0 {
             return Err(Error::InvalidN(n));
         }
-        if w.g.len() != n {
-            return Err(Error::DimensionMismatch {
-                expected: n,
-                actual: w.g.len(),
-            });
-        }
-        if w.h.len() != n {
-            return Err(Error::DimensionMismatch {
-                expected: n,
-                actual: w.h.len(),
-            });
-        }
-        let g =
-            w.g.iter()
-                .map(B::Group::from_bytes)
-                .collect::<Result<Vec<_>, _>>()?;
-        let h =
-            w.h.iter()
-                .map(B::Group::from_bytes)
-                .collect::<Result<Vec<_>, _>>()?;
-        let u = B::Group::from_bytes(&w.u)?;
-        Self::from_generators(n, g, h, u)
+        Ok(n)
     }
 }
-
+fn fingerprint_bytes(
+    curve_id: u16,
+    n: u32,
+    g: &[[u8; 32]],
+    h: &[[u8; 32]],
+    u: &[u8; 32],
+) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(2 + 4 + (g.len() + h.len() + 1) * 32);
+    buf.extend_from_slice(&curve_id.to_le_bytes());
+    buf.extend_from_slice(&n.to_le_bytes());
+    for elem in g {
+        buf.extend_from_slice(elem);
+    }
+    for elem in h {
+        buf.extend_from_slice(elem);
+    }
+    buf.extend_from_slice(u);
+    sha3_256(&buf)
+}
 pub(crate) fn params_from_wire_backend<B>(w: &IpaParams) -> Result<Arc<Params<B>>, Error>
 where
     B: IpaBackend + 'static,
 {
-    let advertised_fp = w.fingerprint();
-    if let Some(existing) = PARAMS_REGISTRY.lookup::<B>(&advertised_fp) {
+    // The wire selects only `(curve, n)`: it has no representation for
+    // caller-chosen generators. Cache lookup can therefore safely happen before
+    // the deterministic derivation.
+    let n = Params::<B>::validate_wire_header(w)?;
+    if let Some(existing) = PARAMS_REGISTRY.lookup::<B>(n) {
         return Ok(existing);
     }
-
-    // Parse generator set directly from the wire payload so callers can supply
-    // pre-generated structured references (e.g., larger SRS snapshots) instead
-    // of relying on the deterministic DST derivation.  The decoded parameter
-    // set is cached under its fingerprint to amortise future decodes.
-    let params = Arc::new(Params::<B>::from_wire(w)?);
-    let fp = params.fingerprint();
-    Ok(PARAMS_REGISTRY.insert::<B>(fp, params))
+    let params = Arc::new(Params::<B>::new(n)?);
+    Ok(PARAMS_REGISTRY.insert::<B>(n, params))
 }
-
-pub(crate) fn register_params_from_wire<B>(w: &IpaParams) -> Result<Arc<Params<B>>, Error>
-where
-    B: IpaBackend + 'static,
-{
-    let params = Arc::new(Params::<B>::from_wire(w)?);
-    let fp = params.fingerprint();
-    Ok(PARAMS_REGISTRY.insert::<B>(fp, params))
-}
-
-type ParamsKey = (ZkCurveId, [u8; 32]);
+type ParamsKey = (TypeId, ZkCurveId, usize);
 type ParamsSlot = Arc<dyn Any + Send + Sync>;
-
 struct ParamsEntry {
     slot: ParamsSlot,
     last_used: u64,
 }
-
 struct ParamsRegistry {
     map: RwLock<HashMap<ParamsKey, ParamsEntry>>,
     clock: AtomicU64,
 }
-
 impl ParamsRegistry {
     fn new() -> Self {
         Self {
@@ -269,27 +173,24 @@ impl ParamsRegistry {
             clock: AtomicU64::new(0),
         }
     }
-
     fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
-
-    fn lookup<B>(&self, fp: &[u8; 32]) -> Option<Arc<Params<B>>>
+    fn lookup<B>(&self, n: usize) -> Option<Arc<Params<B>>>
     where
         B: IpaBackend + 'static,
     {
-        let key = (B::CURVE_ID, *fp);
+        let key = (TypeId::of::<B>(), B::CURVE_ID, n);
         let mut guard = self.map.write();
         let entry = guard.get_mut(&key)?;
         entry.last_used = self.tick();
         entry.slot.clone().downcast::<Params<B>>().ok()
     }
-
-    fn insert<B>(&self, fp: [u8; 32], params: Arc<Params<B>>) -> Arc<Params<B>>
+    fn insert<B>(&self, n: usize, params: Arc<Params<B>>) -> Arc<Params<B>>
     where
         B: IpaBackend + 'static,
     {
-        let key = (B::CURVE_ID, fp);
+        let key = (TypeId::of::<B>(), B::CURVE_ID, n);
         let mut guard = self.map.write();
         let now = self.tick();
         if let Some(entry) = guard.get_mut(&key) {
@@ -300,7 +201,6 @@ impl ParamsRegistry {
                 .downcast::<Params<B>>()
                 .expect("registry type mismatch");
         }
-
         if guard.len() >= PARAMS_REGISTRY_MAX_ENTRIES
             && let Some(evict_key) = guard
                 .iter()
@@ -309,7 +209,6 @@ impl ParamsRegistry {
         {
             guard.remove(&evict_key);
         }
-
         let slot = params.clone() as Arc<dyn Any + Send + Sync>;
         guard.insert(
             key,
@@ -322,43 +221,30 @@ impl ParamsRegistry {
             .downcast::<Params<B>>()
             .expect("registry type mismatch")
     }
-
     #[cfg(test)]
     fn clear(&self) {
         self.map.write().clear();
         self.clock.store(0, Ordering::Relaxed);
     }
-
     #[cfg(test)]
-    fn len(&self) -> usize {
-        self.map.read().len()
-    }
-
-    #[cfg(test)]
-    fn contains<B>(&self, fp: &[u8; 32]) -> bool
+    fn contains<B>(&self, n: usize) -> bool
     where
         B: IpaBackend + 'static,
     {
-        self.map.read().contains_key(&(B::CURVE_ID, *fp))
+        self.map
+            .read()
+            .contains_key(&(TypeId::of::<B>(), B::CURVE_ID, n))
     }
 }
-
-static PARAMS_REGISTRY: Lazy<ParamsRegistry> = Lazy::new(ParamsRegistry::new);
-
+static PARAMS_REGISTRY: LazyLock<ParamsRegistry> = LazyLock::new(ParamsRegistry::new);
 #[cfg(test)]
 pub(crate) fn clear_params_registry_for_tests() {
     PARAMS_REGISTRY.clear();
 }
-
 #[cfg(test)]
-pub(crate) fn params_registry_len_for_tests() -> usize {
-    PARAMS_REGISTRY.len()
-}
-
-#[cfg(test)]
-pub(crate) fn params_registry_contains_for_tests<B>(fp: &[u8; 32]) -> bool
+pub(crate) fn params_registry_contains_for_tests<B>(n: usize) -> bool
 where
     B: IpaBackend + 'static,
 {
-    PARAMS_REGISTRY.contains::<B>(fp)
+    PARAMS_REGISTRY.contains::<B>(n)
 }

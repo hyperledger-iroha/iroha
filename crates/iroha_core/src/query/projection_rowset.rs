@@ -1,22 +1,19 @@
 //! Canonical rowset payloads carried inside query projection shard archives.
 //!
-//! These types define the stable on-wire rows that a DA-backed projection shard
-//! archive contains. The aggregate DSL can be evaluated against these rows after
-//! retrieval from DA without depending on ad hoc JSON maps or endpoint-specific
-//! response wrappers.
-
-use iroha_primitives::numeric::Numeric;
+//! These types define the stable on-wire rows that a DA-backed projection shard archive contains.
+//! The aggregate DSL can be evaluated against these rows after retrieval from DA without depending
+//! on ad hoc JSON maps or endpoint-specific response wrappers.
+use crate::query::projection_checkpoint::QueryProjectionResourceKind;
+use iroha_primitives::numeric::Quantity;
 use norito::{
     codec::{Decode, Encode},
     to_bytes,
 };
-
-use crate::query::projection_checkpoint::QueryProjectionResourceKind;
-
 /// Version of the logical rowset payload carried inside a shard archive.
 pub const QUERY_PROJECTION_ROWSET_VERSION: u16 = 1;
-
 /// Alias-aware projected account row.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_rowset::QueryProjectionAccountRow")]
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct QueryProjectionAccountRow {
     /// Canonical account id.
@@ -32,8 +29,9 @@ pub struct QueryProjectionAccountRow {
     /// Whether the account has a primary alias projection.
     pub has_primary_alias: bool,
 }
-
 /// Alias-aware projected asset-holder row.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_rowset::QueryProjectionAssetHolderRow")]
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct QueryProjectionAssetHolderRow {
     /// Canonical account id.
@@ -41,7 +39,7 @@ pub struct QueryProjectionAssetHolderRow {
     /// Stable balance scope literal.
     pub scope: String,
     /// Exact aggregated quantity for `(account_id, scope)`.
-    pub quantity: Numeric,
+    pub quantity: Quantity,
     /// Primary alias literal when present.
     pub primary_alias: Option<String>,
     /// Primary alias label when present.
@@ -53,8 +51,9 @@ pub struct QueryProjectionAssetHolderRow {
     /// Whether the holder account has a primary alias projection.
     pub has_primary_alias: bool,
 }
-
 /// Alias-aware projected account asset row.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_rowset::QueryProjectionAccountAssetRow")]
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct QueryProjectionAccountAssetRow {
     /// Canonical account id.
@@ -68,7 +67,7 @@ pub struct QueryProjectionAccountAssetRow {
     /// Stable balance scope literal.
     pub scope: String,
     /// Exact quantity held in this `(account_id, asset, scope)` row.
-    pub quantity: Numeric,
+    pub quantity: Quantity,
     /// Primary alias literal when present.
     pub primary_alias: Option<String>,
     /// Primary alias label when present.
@@ -80,8 +79,9 @@ pub struct QueryProjectionAccountAssetRow {
     /// Whether the account has a primary alias projection.
     pub has_primary_alias: bool,
 }
-
 /// Stable metadata entry captured in an asset-definition projection row.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_rowset::QueryProjectionMetadataEntry")]
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct QueryProjectionMetadataEntry {
     /// Metadata key.
@@ -89,8 +89,9 @@ pub struct QueryProjectionMetadataEntry {
     /// Canonical JSON payload for the metadata value.
     pub value_json: String,
 }
-
 /// Projected asset definition row.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_rowset::QueryProjectionAssetDefinitionRow")]
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct QueryProjectionAssetDefinitionRow {
     /// Canonical asset definition id.
@@ -112,15 +113,17 @@ pub struct QueryProjectionAssetDefinitionRow {
     /// Metadata snapshot fields available to `metadata.<key>` DSL paths.
     pub metadata: Vec<QueryProjectionMetadataEntry>,
 }
-
 /// Projected domain row.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_rowset::QueryProjectionDomainRow")]
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct QueryProjectionDomainRow {
     /// Canonical domain id.
     pub id: String,
 }
-
 /// Rowset payload for one `accounts` projection shard.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_rowset::QueryProjectionAccountsShardRowSet")]
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct QueryProjectionAccountsShardRowSet {
     /// Payload version.
@@ -130,8 +133,11 @@ pub struct QueryProjectionAccountsShardRowSet {
     /// Projected rows assigned to this partition.
     pub rows: Vec<QueryProjectionAccountRow>,
 }
-
 /// Rowset payload for one `asset_holders` projection shard.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::query::projection_rowset::QueryProjectionAssetHoldersShardRowSet"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct QueryProjectionAssetHoldersShardRowSet {
     /// Payload version.
@@ -145,8 +151,11 @@ pub struct QueryProjectionAssetHoldersShardRowSet {
     /// Projected rows assigned to this partition and asset definition.
     pub rows: Vec<QueryProjectionAssetHolderRow>,
 }
-
 /// Rowset payload for one `account_assets` projection shard.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::query::projection_rowset::QueryProjectionAccountAssetsShardRowSet"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct QueryProjectionAccountAssetsShardRowSet {
     /// Payload version.
@@ -156,8 +165,11 @@ pub struct QueryProjectionAccountAssetsShardRowSet {
     /// Projected rows assigned to this account partition.
     pub rows: Vec<QueryProjectionAccountAssetRow>,
 }
-
 /// Rowset payload for one `asset_definitions` projection shard.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(
+    name = "iroha_core::query::projection_rowset::QueryProjectionAssetDefinitionsShardRowSet"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct QueryProjectionAssetDefinitionsShardRowSet {
     /// Payload version.
@@ -167,8 +179,9 @@ pub struct QueryProjectionAssetDefinitionsShardRowSet {
     /// Projected rows assigned to this definition partition.
     pub rows: Vec<QueryProjectionAssetDefinitionRow>,
 }
-
 /// Rowset payload for one `domains` projection shard.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_rowset::QueryProjectionDomainsShardRowSet")]
 #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
 pub struct QueryProjectionDomainsShardRowSet {
     /// Payload version.
@@ -178,9 +191,9 @@ pub struct QueryProjectionDomainsShardRowSet {
     /// Projected rows assigned to this domain partition.
     pub rows: Vec<QueryProjectionDomainRow>,
 }
-
 /// Canonical rowset payload variants supported by the projection archive contract today.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::query::projection_rowset::QueryProjectionShardRowSet")]
 pub enum QueryProjectionShardRowSet {
     /// Rowset for the `accounts` resource family.
     Accounts(QueryProjectionAccountsShardRowSet),
@@ -193,7 +206,6 @@ pub enum QueryProjectionShardRowSet {
     /// Rowset for the `domains` resource family.
     Domains(QueryProjectionDomainsShardRowSet),
 }
-
 impl QueryProjectionAccountsShardRowSet {
     /// Construct a rowset for one `accounts` partition.
     #[must_use]
@@ -205,7 +217,6 @@ impl QueryProjectionAccountsShardRowSet {
         }
     }
 }
-
 impl QueryProjectionAssetHoldersShardRowSet {
     /// Construct a rowset for one `asset_holders` partition.
     #[must_use]
@@ -224,7 +235,6 @@ impl QueryProjectionAssetHoldersShardRowSet {
         }
     }
 }
-
 impl QueryProjectionAccountAssetsShardRowSet {
     /// Construct a rowset for one `account_assets` partition.
     #[must_use]
@@ -236,7 +246,6 @@ impl QueryProjectionAccountAssetsShardRowSet {
         }
     }
 }
-
 impl QueryProjectionAssetDefinitionsShardRowSet {
     /// Construct a rowset for one `asset_definitions` partition.
     #[must_use]
@@ -248,7 +257,6 @@ impl QueryProjectionAssetDefinitionsShardRowSet {
         }
     }
 }
-
 impl QueryProjectionDomainsShardRowSet {
     /// Construct a rowset for one `domains` partition.
     #[must_use]
@@ -260,7 +268,6 @@ impl QueryProjectionDomainsShardRowSet {
         }
     }
 }
-
 impl QueryProjectionShardRowSet {
     /// Resource family represented by this rowset.
     #[must_use]
@@ -273,7 +280,6 @@ impl QueryProjectionShardRowSet {
             Self::Domains(_) => QueryProjectionResourceKind::Domains,
         }
     }
-
     /// Stable partition identifier represented by this rowset.
     #[must_use]
     pub const fn partition_id(&self) -> u32 {
@@ -285,19 +291,17 @@ impl QueryProjectionShardRowSet {
             Self::Domains(rowset) => rowset.partition_id,
         }
     }
-
     /// Canonical asset-definition discriminator when present.
     #[must_use]
     pub fn asset_definition_id(&self) -> Option<&str> {
         match self {
-            Self::Accounts(_) => None,
-            Self::AccountAssets(_) => None,
             Self::AssetHolders(rowset) => Some(rowset.asset_definition_id.as_str()),
-            Self::AssetDefinitions(_) => None,
-            Self::Domains(_) => None,
+            Self::Accounts(_)
+            | Self::AccountAssets(_)
+            | Self::AssetDefinitions(_)
+            | Self::Domains(_) => None,
         }
     }
-
     /// Number of logical rows carried inside this rowset.
     #[must_use]
     pub fn row_count(&self) -> u64 {
@@ -309,7 +313,6 @@ impl QueryProjectionShardRowSet {
             Self::Domains(rowset) => rowset.rows.len() as u64,
         }
     }
-
     /// Encode the rowset as canonical Norito bytes for inclusion in an archive payload.
     ///
     /// # Errors
@@ -319,12 +322,10 @@ impl QueryProjectionShardRowSet {
         to_bytes(self)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use norito::decode_from_bytes;
-
     #[test]
     fn accounts_rowset_round_trips_through_norito() {
         let rowset = QueryProjectionShardRowSet::Accounts(QueryProjectionAccountsShardRowSet::new(
@@ -338,7 +339,10 @@ mod tests {
                 has_primary_alias: true,
             }],
         ));
-
+        crate::private_settlement::global_state::tests::assert_private_settlement_frame_v1(
+            &rowset,
+            "iroha_core::query::projection_rowset::QueryProjectionShardRowSet",
+        );
         let encoded = rowset.encode_payload().expect("encode rowset");
         let decoded: QueryProjectionShardRowSet =
             decode_from_bytes(&encoded).expect("decode rowset");
@@ -348,7 +352,6 @@ mod tests {
         assert_eq!(decoded.asset_definition_id(), None);
         assert_eq!(decoded.row_count(), 1);
     }
-
     #[test]
     fn asset_holders_rowset_reports_asset_discriminator() {
         let rowset =
@@ -359,7 +362,7 @@ mod tests {
                 vec![QueryProjectionAssetHolderRow {
                     account_id: "alice@wonderland".to_owned(),
                     scope: "global".to_owned(),
-                    quantity: Numeric::new(123_45, 2),
+                    quantity: "123.45".parse().expect("quantity"),
                     primary_alias: Some("alice@hbl.paynet".to_owned()),
                     primary_alias_name: Some("alice".to_owned()),
                     primary_alias_dataspace: Some("paynet".to_owned()),
@@ -367,13 +370,11 @@ mod tests {
                     has_primary_alias: true,
                 }],
             ));
-
         assert_eq!(rowset.resource(), QueryProjectionResourceKind::AssetHolders);
         assert_eq!(rowset.partition_id(), 9);
         assert_eq!(rowset.asset_definition_id(), Some("pkr#paynet"));
         assert_eq!(rowset.row_count(), 1);
     }
-
     #[test]
     fn account_assets_rowset_round_trips_through_norito() {
         let rowset = QueryProjectionShardRowSet::AccountAssets(
@@ -385,7 +386,7 @@ mod tests {
                     asset_name: "pkr".to_owned(),
                     asset_alias: Some("pkr@paynet".to_owned()),
                     scope: "global".to_owned(),
-                    quantity: Numeric::new(42, 0),
+                    quantity: 42_u32.into(),
                     primary_alias: None,
                     primary_alias_name: None,
                     primary_alias_dataspace: None,
@@ -394,7 +395,6 @@ mod tests {
                 }],
             ),
         );
-
         let encoded = rowset.encode_payload().expect("encode rowset");
         let decoded: QueryProjectionShardRowSet =
             decode_from_bytes(&encoded).expect("decode rowset");
@@ -406,7 +406,6 @@ mod tests {
         assert_eq!(decoded.partition_id(), 3);
         assert_eq!(decoded.row_count(), 1);
     }
-
     #[test]
     fn asset_definitions_and_domains_rowsets_report_resources() {
         let definitions = QueryProjectionShardRowSet::AssetDefinitions(
@@ -434,7 +433,6 @@ mod tests {
         );
         assert_eq!(definitions.partition_id(), 4);
         assert_eq!(definitions.row_count(), 1);
-
         let domains = QueryProjectionShardRowSet::Domains(QueryProjectionDomainsShardRowSet::new(
             5,
             vec![QueryProjectionDomainRow {

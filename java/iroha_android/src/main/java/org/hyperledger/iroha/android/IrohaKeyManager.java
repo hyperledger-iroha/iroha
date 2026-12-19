@@ -1,6 +1,7 @@
 package org.hyperledger.iroha.android;
 
 import java.security.KeyPair;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -59,7 +60,7 @@ public final class IrohaKeyManager {
     if (providers.isEmpty()) {
       throw new IllegalArgumentException("At least one KeyProvider is required");
     }
-    this.providers = List.copyOf(providers);
+    this.providers = Collections.unmodifiableList(new ArrayList<>(providers));
     this.keystoreTelemetry =
         keystoreTelemetry == null ? KeystoreTelemetryEmitter.noop() : keystoreTelemetry;
     this.signingAlgorithm =
@@ -103,7 +104,7 @@ public final class IrohaKeyManager {
   /** Creates a manager with a software provider only (desktop/emulator friendly). */
   public static IrohaKeyManager withSoftwareProvider(final SigningAlgorithm signingAlgorithm) {
     return new IrohaKeyManager(
-        List.of(new SoftwareKeyProvider(signingAlgorithm)),
+        Collections.singletonList(new SoftwareKeyProvider(signingAlgorithm)),
         KeystoreTelemetryEmitter.noop(),
         signingAlgorithm);
   }
@@ -129,7 +130,7 @@ public final class IrohaKeyManager {
     Objects.requireNonNull(exportStore, "exportStore");
     Objects.requireNonNull(passphraseProvider, "passphraseProvider");
     return new IrohaKeyManager(
-        List.of(
+        Collections.singletonList(
             new SoftwareKeyProvider(
                 SoftwareKeyProvider.ProviderPolicy.BOUNCY_CASTLE_REQUIRED,
                 exportStore,
@@ -139,9 +140,7 @@ public final class IrohaKeyManager {
         signingAlgorithm);
   }
 
-  /**
-   * Creates a manager with the detected hardware-backed keystore provider.
-   */
+  /** Creates a manager with an optional keystore provider and a software fallback. */
   public static IrohaKeyManager withDefaultProviders() {
     return withDefaultProviders(KeyGenParameters.builder().build());
   }
@@ -152,21 +151,18 @@ public final class IrohaKeyManager {
         KeyGenParameters.builder().setSigningAlgorithm(signingAlgorithm).build());
   }
 
-  /**
-   * Creates a manager with the detected hardware-backed keystore provider.
-   */
+  /** Creates a manager with an optional keystore provider and a software fallback. */
   public static IrohaKeyManager withDefaultProviders(final KeyGenParameters keyGenParameters) {
     final SigningAlgorithm signingAlgorithm = keyGenParameters.signingAlgorithm();
     final List<KeyProvider> providers = new ArrayList<>();
     if (signingAlgorithm.supportsHardwareBackedKeys()) {
       KeystoreKeyProvider.maybeCreate(keyGenParameters).ifPresent(providers::add);
     }
+    providers.add(new SoftwareKeyProvider(signingAlgorithm));
     return new IrohaKeyManager(providers, KeystoreTelemetryEmitter.noop(), signingAlgorithm);
   }
 
-  /**
-   * Creates a manager with the detected hardware-backed keystore provider and telemetry.
-   */
+  /** Creates a manager with an optional keystore provider, software fallback, and telemetry. */
   public static IrohaKeyManager withDefaultProviders(
       final KeyGenParameters keyGenParameters, final KeystoreTelemetryEmitter telemetry) {
     final SigningAlgorithm signingAlgorithm = keyGenParameters.signingAlgorithm();
@@ -174,6 +170,7 @@ public final class IrohaKeyManager {
     if (signingAlgorithm.supportsHardwareBackedKeys()) {
       KeystoreKeyProvider.maybeCreate(keyGenParameters).ifPresent(providers::add);
     }
+    providers.add(new SoftwareKeyProvider(signingAlgorithm));
     return new IrohaKeyManager(providers, telemetry, signingAlgorithm);
   }
 
@@ -192,7 +189,7 @@ public final class IrohaKeyManager {
       throws KeyManagementException {
     Objects.requireNonNull(alias, "alias");
     Objects.requireNonNull(preference, "preference");
-    if (alias.isBlank()) {
+    if (alias.trim().isEmpty()) {
       throw new IllegalArgumentException("alias must not be blank");
     }
     enforceAlgorithmPreference(preference);
@@ -206,6 +203,9 @@ public final class IrohaKeyManager {
       if (existing.isPresent()) {
         ensureExpectedKeyPair(
             alias, preference, existing.get(), provider.metadata(), "load");
+        final org.hyperledger.iroha.android.crypto.KeyGenerationOutcome outcome =
+            outcomeFor(provider, alias, existing.get());
+        enforcePreference(preference, provider.metadata(), outcome);
         return existing.get();
       }
     }
@@ -240,6 +240,12 @@ public final class IrohaKeyManager {
       throw new KeyManagementException(
           "Hardware-backed key required but provider " + metadata.name() + " generated software key");
     }
+  }
+
+  private static org.hyperledger.iroha.android.crypto.KeyGenerationOutcome outcomeFor(
+      final KeyProvider provider, final String alias, final KeyPair keyPair)
+      throws KeyManagementException {
+    return provider.outcomeFor(alias, keyPair);
   }
 
   private void enforceAlgorithmPreference(final KeySecurityPreference preference)
@@ -475,7 +481,7 @@ public final class IrohaKeyManager {
   }
 
   /**
-   * Generates an ephemeral key pair suitable for offline transaction signing.
+   * Generates an ephemeral key pair for short-lived transaction signing.
    *
    * <p>Ephemeral keys are never persisted; providers may favour software-backed generation even
    * when hardware-backed providers are present to avoid exhausting secure hardware key slots.
@@ -580,13 +586,14 @@ public final class IrohaKeyManager {
   /**
    * Verifies attestation material produced by hardware-backed providers for {@code alias}.
    *
-   * <p>The first provider that returns a non-empty attestation result is treated as authoritative.
-   * Providers that do not expose attestation simply return an empty optional.
+   * <p>The first provider that returns a non-empty attestation result supplies the certificate
+   * material, which this manager independently re-verifies and binds to every configured
+   * provider's currently loaded key for that alias before returning it. Conflicting alias keys fail
+   * closed. Providers that do not expose attestation simply return an empty optional.
    *
    * @param alias alias whose attestation should be verified
    * @param verifier verifier configured with trusted roots and policy expectations
-   * @param expectedChallenge optional challenge value that must match the attested payload when
-   *     provided
+   * @param expectedChallenge required non-empty challenge that must match the attested payload
    * @return the attestation verification result when available, or an empty optional when no
    *     attestation is recorded for {@code alias}
    * @throws AttestationVerificationException when attestation verification fails for the alias
@@ -596,13 +603,60 @@ public final class IrohaKeyManager {
       throws AttestationVerificationException {
     Objects.requireNonNull(alias, "alias");
     Objects.requireNonNull(verifier, "verifier");
+    if (expectedChallenge == null || expectedChallenge.length == 0) {
+      throw new AttestationVerificationException(
+          "Expected attestation challenge must be non-empty");
+    }
+    final byte[] challenge = expectedChallenge.clone();
     for (final KeyProvider provider : providers) {
       try {
         final Optional<AttestationResult> result =
-            provider.verifyAttestation(alias, verifier, expectedChallenge);
+            provider.verifyAttestation(alias, verifier, challenge.clone());
         if (result.isPresent()) {
-          keystoreTelemetry.recordResult(alias, provider.metadata(), result.get());
-          return result;
+          final AttestationResult authoritativeResult;
+          try {
+            final KeyAttestation.Builder attestationBuilder =
+                KeyAttestation.builder().setAlias(alias);
+            for (final java.security.cert.X509Certificate certificate :
+                result.get().certificateChain()) {
+              attestationBuilder.addCertificate(certificate);
+            }
+            authoritativeResult = verifier.verify(attestationBuilder.build(), challenge);
+          } catch (final AttestationVerificationException ex) {
+            throw ex;
+          } catch (final RuntimeException ex) {
+            throw new AttestationVerificationException(
+                "Provider returned malformed attestation certificates", ex);
+          }
+          if (!MessageDigest.isEqual(
+              challenge, authoritativeResult.attestationChallenge())) {
+            throw new AttestationVerificationException("Attestation challenge mismatch");
+          }
+          final Optional<KeyPair> loadedKey;
+          try {
+            loadedKey = provider.load(alias);
+          } catch (final KeyManagementException | RuntimeException ex) {
+            throw new AttestationVerificationException(
+                "Failed to load the attested alias key", ex);
+          }
+          if (loadedKey == null || !loadedKey.isPresent() || loadedKey.get().getPublic() == null) {
+            throw new AttestationVerificationException(
+                "Attested alias key is unavailable");
+          }
+          final byte[] aliasPublicKey = loadedKey.get().getPublic().getEncoded();
+          final java.security.PublicKey attestedLeafKey =
+              authoritativeResult.leafCertificate().getPublicKey();
+          final byte[] attestedPublicKey =
+              attestedLeafKey == null ? null : attestedLeafKey.getEncoded();
+          if (aliasPublicKey == null
+              || attestedPublicKey == null
+              || !MessageDigest.isEqual(aliasPublicKey, attestedPublicKey)) {
+            throw new AttestationVerificationException(
+                "Attested leaf public key does not match the alias key");
+          }
+          ensureAliasBindingAcrossProviders(alias, attestedPublicKey);
+          keystoreTelemetry.recordResult(alias, provider.metadata(), authoritativeResult);
+          return Optional.of(authoritativeResult);
         }
       } catch (final AttestationVerificationException ex) {
         keystoreTelemetry.recordFailure(alias, provider.metadata(), ex.getMessage());
@@ -613,7 +667,8 @@ public final class IrohaKeyManager {
   }
 
   /**
-   * Convenience overload that verifies attestation without enforcing a challenge match.
+   * Retained for binary compatibility; always fails closed because authentication requires a
+   * challenge.
    *
    * @param alias alias whose attestation should be verified
    * @param verifier verifier configured with trusted roots and policy expectations
@@ -627,7 +682,9 @@ public final class IrohaKeyManager {
   }
 
   /**
-   * Requests fresh attestation material for {@code alias} from the selected provider.
+   * Requests backend-generated attestation material for {@code alias} from the selected provider.
+   * Android Keystore cannot re-attest an existing alias; provision a new alias with a challenge in
+   * {@link KeyGenParameters} when fresh evidence is required.
    *
    * @param alias alias to attest
    * @param challenge attestation challenge (may be {@code null} if provider does not require it)
@@ -637,7 +694,7 @@ public final class IrohaKeyManager {
   public Optional<KeyAttestation> generateAttestation(
       final String alias, final byte[] challenge) throws KeyManagementException {
     Objects.requireNonNull(alias, "alias");
-    if (alias.isBlank()) {
+    if (alias.trim().isEmpty()) {
       throw new IllegalArgumentException("alias must not be blank");
     }
 
@@ -655,6 +712,39 @@ public final class IrohaKeyManager {
     } catch (final KeyManagementException e) {
       keystoreTelemetry.recordFailure(alias, provider.metadata(), e.getMessage());
       throw e;
+    }
+  }
+
+  private void ensureAliasBindingAcrossProviders(
+      final String alias, final byte[] attestedPublicKey)
+      throws AttestationVerificationException {
+    boolean aliasFound = false;
+    for (final KeyProvider candidate : providers) {
+      final Optional<KeyPair> loaded;
+      try {
+        loaded = candidate.load(alias);
+      } catch (final KeyManagementException | RuntimeException ex) {
+        throw new AttestationVerificationException(
+            "Failed to resolve the attested alias across configured providers", ex);
+      }
+      if (loaded == null) {
+        throw new AttestationVerificationException(
+            "Provider returned an invalid alias lookup result");
+      }
+      if (!loaded.isPresent()) {
+        continue;
+      }
+      aliasFound = true;
+      final java.security.PublicKey publicKey = loaded.get().getPublic();
+      final byte[] candidatePublicKey = publicKey == null ? null : publicKey.getEncoded();
+      if (candidatePublicKey == null
+          || !MessageDigest.isEqual(candidatePublicKey, attestedPublicKey)) {
+        throw new AttestationVerificationException(
+            "Alias resolves to different public keys across configured providers");
+      }
+    }
+    if (!aliasFound) {
+      throw new AttestationVerificationException("Attested alias key is unavailable");
     }
   }
 
@@ -754,16 +844,29 @@ public final class IrohaKeyManager {
     /**
      * Generates a key pair and reports the hardware route used.
      *
-     * <p>The default implementation derives the route from provider metadata; providers that can
-     * detect the selected StrongBox/TEE/software route should override this method.
+     * <p>The default implementation asks {@link #outcomeFor(String, KeyPair)} for per-key
+     * provenance. Providers that can detect the selected StrongBox/TEE/software route should
+     * override that method.
      *
      * @throws KeyManagementException if generation fails
      */
     default org.hyperledger.iroha.android.crypto.KeyGenerationOutcome generateWithOutcome(
         final String alias, final KeySecurityPreference preference) throws KeyManagementException {
       final KeyPair pair = generate(alias, preference);
+      return outcomeFor(alias, pair);
+    }
+
+    /**
+     * Reports the measured route for this specific key.
+     *
+     * <p>Provider metadata describes routing capability and is not proof of a selected key's
+     * provenance. Providers that can prove a hardware route must override this method; the
+     * conservative default keeps strict hardware policies fail closed.
+     */
+    default org.hyperledger.iroha.android.crypto.KeyGenerationOutcome outcomeFor(
+        final String alias, final KeyPair keyPair) throws KeyManagementException {
       return new org.hyperledger.iroha.android.crypto.KeyGenerationOutcome(
-          pair, routeFromMetadata(metadata()));
+          keyPair, org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.SOFTWARE);
     }
 
     /**
@@ -776,7 +879,7 @@ public final class IrohaKeyManager {
     /** Indicates whether keys produced by this provider are hardware-backed. */
     boolean isHardwareBacked();
 
-    /** Generates fresh attestation material for {@code alias} when supported. */
+    /** Requests backend-generated attestation material for {@code alias} when supported. */
     default Optional<KeyAttestation> generateAttestation(
         final String alias, final byte[] challenge) throws KeyManagementException {
       return Optional.empty();
@@ -801,11 +904,16 @@ public final class IrohaKeyManager {
         final AttestationVerifier verifier,
         final byte[] expectedChallenge)
         throws AttestationVerificationException {
+      if (expectedChallenge == null || expectedChallenge.length == 0) {
+        throw new AttestationVerificationException(
+            "Expected attestation challenge must be non-empty");
+      }
       return Optional.empty();
     }
 
     /**
-     * Convenience overload that validates attestation without an explicit challenge.
+     * Retained for binary compatibility; always fails closed because authentication requires a
+     * challenge.
      *
      * <p>The default implementation delegates to the three-argument overload.
      */
@@ -813,20 +921,6 @@ public final class IrohaKeyManager {
         final String alias, final AttestationVerifier verifier)
         throws AttestationVerificationException {
       return verifyAttestation(alias, verifier, null);
-    }
-
-    private static org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route routeFromMetadata(
-        final KeyProviderMetadata metadata) {
-      if (metadata == null) {
-        return org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.SOFTWARE;
-      }
-      if (metadata.strongBoxBacked()) {
-        return org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.STRONGBOX;
-      }
-      if (metadata.hardwareBacked()) {
-        return org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.HARDWARE;
-      }
-      return org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.SOFTWARE;
     }
 
     /** Diagnostic string for logging / telemetry. */

@@ -1,15 +1,16 @@
 package org.hyperledger.iroha.sdk.client.queue
 
 import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.util.regex.Pattern
-import java.util.stream.Collectors
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import org.hyperledger.iroha.sdk.tx.norito.NoritoException
-import org.hyperledger.iroha.sdk.tx.offline.OfflineSigningEnvelope
-import org.hyperledger.iroha.sdk.tx.offline.OfflineSigningEnvelopeCodec
 
 /**
  * Directory-backed pending queue that persists each transaction as a discrete envelope file.
@@ -19,125 +20,103 @@ import org.hyperledger.iroha.sdk.tx.offline.OfflineSigningEnvelopeCodec
  * restarts and preserve insertion order via monotonically increasing file names.
  */
 class DirectoryPendingTransactionQueue @Throws(IOException::class) constructor(
-    private val rootDir: Path
+    rootDir: Path
 ) : PendingTransactionQueue {
 
-    private val lock = Any()
-    private var nextId: Long
+    private val storage = PendingQueueStorage.forPath(Files.createDirectories(rootDir))
 
     init {
-        Files.createDirectories(rootDir)
-        nextId = initialiseNextId(rootDir)
+        synchronized(storage) {
+            Files.newDirectoryStream(storage.path).use { entries ->
+                for (entry in entries) {
+                    val id = entryId(entry) ?: continue
+                    storage.highestDirectoryId = maxOf(storage.highestDirectoryId, id)
+                }
+            }
+        }
     }
 
     @Throws(IOException::class)
     override fun enqueue(transaction: SignedTransaction) {
-        val envelope = buildEnvelope(transaction)
         val encoded: ByteArray
         try {
-            encoded = ENVELOPE_CODEC.encode(envelope)
+            encoded = PendingTransactionRecordCodec.encode(transaction)
         } catch (ex: NoritoException) {
-            throw IOException("Failed to encode offline signing envelope", ex)
+            throw IOException("Failed to encode pending transaction record", ex)
         }
-        synchronized(lock) {
-            val path = rootDir.resolve(formatEntryName(nextId++))
-            Files.write(path, encoded, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+        synchronized(storage) {
+            if (storage.highestDirectoryId == Long.MAX_VALUE) {
+                throw IOException("Pending transaction directory sequence is exhausted")
+            }
+            val id = storage.highestDirectoryId + 1
+            val path = storage.path.resolve(formatEntryName(id))
+            // ATOMIC_MOVE can replace an existing target. Preserve create-new semantics
+            // under the shared path lock when a record has appeared since we opened.
+            if (Files.exists(path, LinkOption.NOFOLLOW_LINKS)) throw FileAlreadyExistsException(path.toString())
+            val temporary = Files.createTempFile(storage.path, ".pending-", ".tmp")
+            try {
+                FileChannel.open(temporary, StandardOpenOption.WRITE).use { it.writePendingRecord(encoded) }
+                Files.move(temporary, path, StandardCopyOption.ATOMIC_MOVE)
+            } catch (failure: Exception) {
+                try {
+                    Files.deleteIfExists(temporary)
+                } catch (cleanup: IOException) {
+                    failure.addSuppressed(cleanup)
+                }
+                throw failure
+            }
+            storage.highestDirectoryId = id
         }
     }
 
     @Throws(IOException::class)
-    override fun drain(): List<SignedTransaction> {
+    override fun drain(): List<SignedTransaction> = synchronized(storage) {
         val entries = listEntriesInOrder()
-        val transactions = ArrayList<SignedTransaction>(entries.size)
-        for (entry in entries) {
-            val payload = Files.readAllBytes(entry)
-            transactions.add(decodeEnvelope(payload))
-            Files.deleteIfExists(entry)
-        }
-        return transactions
+        // A corrupt or unreadable entry must leave the entire batch available for recovery.
+        val transactions = entries.map { decodeEnvelope(Files.readAllBytes(it)) }
+        for (entry in entries) Files.delete(entry)
+        if (storage.highestDirectoryId == Long.MAX_VALUE) storage.highestDirectoryId = -1L
+        transactions
     }
 
     @Throws(IOException::class)
-    override fun size(): Int = listEntriesInOrder().size
+    override fun size(): Int = synchronized(storage) {
+        Files.newDirectoryStream(storage.path).use { entries -> entries.count { entryId(it) != null } }
+    }
 
     override fun telemetryQueueName(): String = "oem_directory"
 
     @Throws(IOException::class)
-    private fun listEntriesInOrder(): List<Path> {
-        val entries = ArrayList<Path>()
-        synchronized(lock) {
-            Files.list(rootDir).use { stream ->
-                stream
-                    .filter { path -> ENTRY_PATTERN.matcher(path.fileName.toString()).matches() }
-                    .sorted(Comparator.comparingLong { path: Path -> extractId(path) })
-                    .forEach { entries.add(it) }
-            }
+    private fun listEntriesInOrder(): List<Path> =
+        Files.newDirectoryStream(storage.path).use { entries ->
+            entries.mapNotNull { path -> entryId(path)?.let { it to path } }
+                .sortedBy { it.first }
+                .map { it.second }
         }
-        return entries
-    }
 
     companion object {
-        private val ENVELOPE_CODEC = OfflineSigningEnvelopeCodec()
         private val ENTRY_PATTERN = Pattern.compile("^pending-(\\d+)\\.bin$")
-        private const val DEFAULT_KEY_ALIAS = "pending.queue"
 
         @Throws(IOException::class)
-        private fun initialiseNextId(rootDir: Path): Long {
-            var highest = -1L
-            Files.list(rootDir).use { stream ->
-                for (entry in stream.collect(Collectors.toList())) {
-                    val matcher = ENTRY_PATTERN.matcher(entry.fileName.toString())
-                    if (matcher.matches()) {
-                        try {
-                            val id = matcher.group(1).toLong()
-                            highest = maxOf(highest, id)
-                        } catch (_: NumberFormatException) {
-                        }
-                    }
-                }
-            }
-            return highest + 1L
+        private fun entryId(path: Path): Long? {
+            val name = path.fileName.toString()
+            val matcher = ENTRY_PATTERN.matcher(name)
+            if (!matcher.matches()) return null
+            return matcher.group(1).toLongOrNull()
+                ?.takeIf { formatEntryName(it) == name }
+                ?: throw IOException("Invalid pending transaction directory entry id")
         }
-
-        private fun extractId(path: Path): Long {
-            val matcher = ENTRY_PATTERN.matcher(path.fileName.toString())
-            if (!matcher.matches()) return Long.MAX_VALUE
-            return try {
-                matcher.group(1).toLong()
-            } catch (_: NumberFormatException) {
-                Long.MAX_VALUE
-            }
-        }
-
-        private fun buildEnvelope(transaction: SignedTransaction): OfflineSigningEnvelope =
-            OfflineSigningEnvelope(
-                encodedPayload = transaction.encodedPayload(),
-                signature = transaction.signature(),
-                publicKey = transaction.publicKey(),
-                schemaName = transaction.schemaName(),
-                keyAlias = transaction.keyAlias().orElse(DEFAULT_KEY_ALIAS),
-                issuedAtMs = System.currentTimeMillis(),
-                exportedKeyBundle = transaction.exportedKeyBundle().orElse(null),
-            )
 
         @Throws(IOException::class)
         private fun decodeEnvelope(payload: ByteArray): SignedTransaction {
             try {
-                val envelope = ENVELOPE_CODEC.decode(payload)
-                return SignedTransaction(
-                    envelope.encodedPayload,
-                    envelope.signature,
-                    envelope.publicKey,
-                    envelope.schemaName,
-                    envelope.keyAlias,
-                    envelope.exportedKeyBundle
-                )
+                return PendingTransactionRecordCodec.decode(payload)
             } catch (ex: NoritoException) {
-                throw IOException("Failed to decode offline signing envelope", ex)
+                throw IOException("Failed to decode pending transaction record", ex)
             }
         }
 
         private fun formatEntryName(id: Long): String =
-            String.format("pending-%020d.bin", id)
+            "pending-${id.toString().padStart(20, '0')}.bin"
     }
 }

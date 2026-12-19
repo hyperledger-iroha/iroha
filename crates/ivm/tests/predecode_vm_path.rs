@@ -1,17 +1,16 @@
 use ivm::{IVM, ProgramMetadata, encoding};
-
 fn simple_prog(nops: usize) -> Vec<u8> {
     let mut bytes = ProgramMetadata::default().encode();
     for _ in 0..nops {
-        let addi = ivm::kotodama::compiler::encode_addi(1, 1, 0).expect("encode addi");
+        let addi = kotodama_lang::compiler::encode_addi(1, 1, 0).expect("encode addi");
         bytes.extend_from_slice(&addi.to_le_bytes());
     }
     bytes.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     bytes
 }
-
 #[test]
 fn predecode_counters_increase_via_vm_run() {
+    let _lease = crate::predecode_test_support::exclusive();
     let prog = simple_prog(32);
     // First run on fresh VM
     let mut vm1 = IVM::new(1000);

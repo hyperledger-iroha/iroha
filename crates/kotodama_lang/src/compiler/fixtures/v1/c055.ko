@@ -1,0 +1,10 @@
+
+seiyaku CompilerFixture { permission DebugContract;
+
+kotoage fn inspect() authorize(DebugContract) -> int {
+  debug::info("ready");
+  debug::info(42);
+  return 1;
+}
+
+}

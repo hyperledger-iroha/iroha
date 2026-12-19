@@ -1,23 +1,82 @@
 //! Module with general communication primitives like an HTTP request builder.
-
 use core::borrow::Borrow;
-
 use eyre::{Result, eyre};
+use http::header::{HeaderName, HeaderValue};
 pub use http::{Method, Response, StatusCode};
+use std::{future::Future, pin::Pin, time::Duration};
 use url::Url;
 
-/// General HTTP request builder.
+mod public;
+pub mod tls;
+pub use public::{MAX_PUBLIC_READ_BYTES, PublicHttpClient, PublicHttpError};
+
+/// Fully prepared HTTP request passed to an injected client transport.
+pub struct TransportRequest {
+    /// HTTP method.
+    pub method: Method,
+    /// Absolute request URL.
+    pub url: Url,
+    /// Ordered HTTP headers.
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    /// Request body bytes.
+    pub body: Vec<u8>,
+    /// Per-request deadline override.
+    pub timeout: Option<Duration>,
+    /// Maximum decoded response body retained in memory.
+    pub max_response_bytes: usize,
+    /// Require the transport to bypass proxies for an exact cleartext loopback URL.
+    pub direct_loopback: bool,
+}
+
+impl std::fmt::Debug for TransportRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TransportRequest")
+            .field("method", &self.method)
+            .field("url_origin", &self.url.origin().ascii_serialization())
+            .field(
+                "header_names",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .field("body_len", &self.body.len())
+            .field("timeout", &self.timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("direct_loopback", &self.direct_loopback)
+            .finish()
+    }
+}
+
+/// Future returned by an asynchronous custom HTTP transport.
+pub type TransportFuture<'a> = Pin<Box<dyn Future<Output = Result<Response<Vec<u8>>>> + Send + 'a>>;
+
+/// Client-owned HTTP transport boundary.
 ///
-/// To use custom builder with client, you need to implement this trait for some type and pass it
-/// to the client that will fill it with data.
-///
-/// The order of builder methods invocation is not strict. There is no guarantee that builder user calls
-/// all methods. Only [`RequestBuilder::new`] is the required one.
+/// Implementations must dispatch each request at most once, respect
+/// [`TransportRequest::max_response_bytes`], and must not follow redirects for
+/// signed submissions. The SDK shares one implementation among clones of the
+/// same client context and never shares it with separately constructed clients.
+pub trait HttpTransport: std::fmt::Debug + Send + Sync {
+    // TODO: Remove synchronous transport dispatch after the remaining synchronous
+    // `client::Client` route methods move behind `iroha::blocking::Client`.
+    /// Dispatch one request through the remaining synchronous path.
+    ///
+    /// # Errors
+    /// Returns transport, protocol, or response-bound failures.
+    fn send_blocking(&self, request: TransportRequest) -> Result<Response<Vec<u8>>>;
+
+    /// Dispatch one request asynchronously.
+    fn send(&self, request: TransportRequest) -> TransportFuture<'_>;
+}
+
+#[doc = include_str!("http_docs/request_builder.md")]
 pub trait RequestBuilder {
     /// Create a new builder with specified method and URL. Entrypoint for most client operations.
     #[must_use]
     fn new(method: Method, url: Url) -> Self;
-
     /// Add multiple query params at once. Uses [`RequestBuilder::param`] for each param.
     #[must_use]
     fn params<P, K, V>(mut self, params: P) -> Self
@@ -34,11 +93,9 @@ pub trait RequestBuilder {
         }
         self
     }
-
     /// Add a single query param
     #[must_use]
     fn param<K: AsRef<str>, V: ToString + ?Sized>(self, key: K, value: &V) -> Self;
-
     /// Add multiple headers at once. Uses [`RequestBuilder::header`] for each param.
     #[must_use]
     fn headers<H: IntoIterator, N: AsRef<str>, V: ToString>(mut self, headers: H) -> Self
@@ -52,238 +109,52 @@ pub trait RequestBuilder {
         }
         self
     }
-
     /// Add a single header
     #[must_use]
     fn header<N: AsRef<str>, V: ToString + ?Sized>(self, name: N, value: &V) -> Self;
-
     /// Set request's binary body
     #[must_use]
     fn body(self, data: Vec<u8>) -> Self;
 }
-
 /// Generalization of `WebSocket` client's functionality
-pub mod ws {
-    use url::Url;
-
+pub(crate) mod ws {
     use super::{RequestBuilder, Result, eyre};
-
-    /// `WebSocket` connection flow stages.
-    ///
-    /// Flow consists of the following:
-    ///
-    /// 1. **Init stage**: establish `WebSocket` connection with Iroha
-    /// 2. **Events stage**: wait for messages from Iroha. For each message, decode *some event* from it
-    ///    and send back *some "received"* message
-    ///
-    ///
-    ///
-    /// This module has a set of abstraction to extract pure data logic from transportation logic. Following sections
-    /// describe how to use this module from both **flow implementation** (data side) and
-    /// **transport implementation** sides.
-    ///
-    /// ## Flow implementation
-    ///
-    /// From data side, you should implement a state machine built on top of these traits:
-    ///
-    /// - [Init][conn_flow::Init] it is designed to consume its impl struct and produce a tuple, that has 2 items:
-    ///   **initial data** to establish WS connection, and the **handler** of the next flow stage — **events**.
-    ///   Then, transportation side should open a connection, send first message into it, receive message from Iroha
-    ///   and pass it into the next handler.
-    /// - [Events][conn_flow::Events] handles incoming messages and returns a **binary reply** back Iroha and **some decoded event**.
-    ///
-    /// Here is an example of how to implement flow in a transport-agnostic manner:
-    ///
-    /// ```rust
-    /// use eyre::{Result, eyre};
-    /// use iroha::http::{
-    ///     Method, RequestBuilder,
-    ///     ws::conn_flow::{Events as FlowEvents, Init as FlowInit, InitData},
-    /// };
-    ///
-    /// struct Init;
-    ///
-    /// impl<R: RequestBuilder> FlowInit<R> for Init {
-    ///     type Next = Events;
-    ///
-    ///     fn init(self) -> InitData<R, Self::Next> {
-    ///         InitData::new(
-    ///             R::new(
-    ///                 Method::GET,
-    ///                 "http://localhost:3000".parse().expect(
-    ///                     "`localhost` is a valid URL, port `3000` is sensible, `http` is supported",
-    ///                 ),
-    ///             ),
-    ///             vec![1, 2, 3],
-    ///             Events,
-    ///         )
-    ///     }
-    /// }
-    ///
-    /// struct Events;
-    ///
-    /// impl FlowEvents for Events {
-    ///     type Event = u8;
-    ///
-    ///     fn message(&self, message: Vec<u8>) -> Result<Self::Event> {
-    ///         Ok(message[0])
-    ///     }
-    /// }
-    /// ```
-    ///
-    /// ## Transport implementation
-    ///
-    /// You are a library user and want to use Iroha Client with your own HTTP/WS implementation. For such a purpose
-    /// the client library should provide an API wrapped into the flow traits. Anyway, firstly you should implement
-    /// [`super::RequestBuilder`] trait for your transport.
-    ///
-    /// Let's take Events API as an example. [`crate::client::Client::events_handler`] creates a struct of
-    /// initial WS flow stage - [`crate::client::events_api::flow::Init`].
-    /// Here is an example (oversimplified) of how you can use it:
-    ///
-    /// ```rust
-    /// use eyre::Result;
-    /// use iroha::{
-    ///     client::events_api::flow as events_api_flow,
-    ///     data_model::prelude::EventBox,
-    ///     http::{
-    ///         Method, RequestBuilder,
-    ///         ws::conn_flow::{Events, Init, InitData},
-    ///     },
-    /// };
-    /// use url::Url;
-    ///
-    /// // Some request builder
-    /// struct MyBuilder;
-    ///
-    /// impl RequestBuilder for MyBuilder {
-    ///     fn new(_: Method, url: Url) -> Self {
-    ///         Self
-    ///     }
-    ///
-    ///     fn param<K: AsRef<str>, V: ?Sized + ToString>(self, _: K, _: &V) -> Self {
-    ///         self
-    ///     }
-    ///
-    ///     fn header<N: AsRef<str>, V: ?Sized + ToString>(self, _: N, _: &V) -> Self {
-    ///         self
-    ///     }
-    ///
-    ///     fn body(self, data: Vec<u8>) -> Self {
-    ///         let _ = data;
-    ///         self
-    ///     }
-    /// }
-    ///
-    /// impl MyBuilder {
-    ///     fn connect(self) -> MyStream {
-    ///         /* ... */
-    ///         MyStream {}
-    ///     }
-    /// }
-    ///
-    /// // Some `WebSocket` stream
-    /// struct MyStream;
-    ///
-    /// impl MyStream {
-    ///     // Receive message
-    ///     fn get_next(&self) -> Vec<u8> {
-    ///         /* ... */
-    ///         Vec::new()
-    ///     }
-    ///
-    ///     // Send message
-    ///     fn send(&self, msg: Vec<u8>) {
-    ///         /* ... */
-    ///     }
-    /// }
-    ///
-    /// fn collect_5_events(flow: events_api_flow::Init) -> Result<Vec<EventBox>> {
-    ///     // Constructing initial flow data
-    ///     let InitData {
-    ///         next: flow,
-    ///         first_message,
-    ///         req,
-    ///     }: InitData<MyBuilder, _> = flow.init();
-    ///
-    ///     // Firstly, sending the message
-    ///     let stream = req.connect();
-    ///     stream.send(first_message);
-    ///
-    ///     // And now we are able to collect events
-    ///     let mut events: Vec<EventBox> = Vec::with_capacity(5);
-    ///     while events.len() < 5 {
-    ///         let msg = stream.get_next();
-    ///         let event = flow.message(msg)?;
-    ///         events.push(event);
-    ///     }
-    ///
-    ///     Ok(events)
-    /// }
-    /// ```
+    use url::Url;
+    #[doc = include_str!("http_docs/websocket_flow.md")]
     pub mod conn_flow {
         use super::*;
-
         /// Initial data to initialize connection and acquire handshake. Produced by implementor of [`Init`].
-        pub struct InitData<R, E>
+        pub struct InitData<R>
         where
             R: RequestBuilder,
-            E: Events,
         {
             /// Built HTTP request to init WS connection
             pub req: R,
             /// Should be sent immediately after WS connection establishment
             pub first_message: Vec<u8>,
-            /// Handler for the next flow stage - handshake
-            pub next: E,
         }
-
-        impl<R, E> InitData<R, E>
+        impl<R> InitData<R>
         where
             R: RequestBuilder,
-            E: Events,
         {
             /// Construct new item.
-            pub fn new(req: R, first_message: Vec<u8>, next: E) -> Self {
-                Self {
-                    req,
-                    first_message,
-                    next,
-                }
+            pub fn new(req: R, first_message: Vec<u8>) -> Self {
+                Self { req, first_message }
             }
         }
-
         /// Initial flow stage.
         pub trait Init<R: RequestBuilder> {
-            /// The next handler
-            type Next: Events;
-
-            /// Consumes itself to produce initial data to:
-            ///
-            /// - Open WS connection;
-            /// - Send first message into it;
-            /// - Handle first message from Iroha with the next handler.
-            ///
-            /// It doesn't return a `Result` because it doesn't accept any parameters except of itself.
-            fn init(self) -> InitData<R, Self::Next>;
+            #[doc = include_str!("http_docs/init_flow.md")]
+            fn init(self) -> crate::Result<InitData<R>>;
         }
-
         /// Events flow stage.
         pub trait Events {
             /// Something yielded by the handler
             type Event;
-
-            /// Handles forthcoming Iroha message and returns:
-            ///
-            /// - Decoded event;
-            /// - Message to reply with.
-            ///
-            /// # Errors
-            /// Implementation dependent.
+            #[doc = include_str!("http_docs/events_flow.md")]
             fn message(&self, message: Vec<u8>) -> Result<Self::Event>;
         }
     }
-
     /// Replaces `http(s)://` with `ws(s)://`
     ///
     /// # Errors
@@ -299,7 +170,6 @@ pub mod ws {
                 ));
             }
         }
-
         Ok(url)
     }
 }

@@ -1,205 +1,181 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! End-to-end coverage for the canonical threshold escrow Kotodama sample.
-
-use std::time::{Duration, Instant};
-
-use base64::Engine as _;
-use eyre::{Result, eyre};
+use eyre::{Result, WrapErr, eyre};
 use integration_tests::sandbox;
+use iroha::query::QueryError;
 use iroha::{
-    client::{Client, QueryError},
+    blocking::Client,
+    collections::{Collection, ListQuery, field},
     data_model::{
-        ValidationFail,
         account::Account,
         asset::{AssetDefinition, AssetId},
         prelude::*,
     },
 };
-use iroha_data_model::query::error::{FindError, QueryExecutionFail};
+use iroha_data_model::{
+    ValidationFail,
+    query::error::{FindError, QueryExecutionFail},
+};
 use iroha_executor_data_model::permission::{
-    asset::CanTransferAsset, smart_contract::CanRegisterSmartContractCode,
+    asset::CanTransferAsset, smart_contract::CanManageSmartContractCode,
 };
-use iroha_test_network::NetworkBuilder;
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::name::Name;
+use iroha_primitives::json::Json;
+use iroha_test_network::{NetworkBuilder, read_on_dedicated_thread};
 use iroha_test_samples::{
-    ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, gen_account_in, load_sample_ivm,
+    ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID, load_sample_ivm,
 };
-
+use std::{
+    num::NonZeroU64,
+    time::{Duration, Instant},
+};
 const TX_TIMEOUT: Duration = Duration::from_secs(60);
-const CONTRACT_GAS_LIMIT: u64 = 10_000;
-
-fn unique_asset_definition_id(test_name: &str) -> AssetDefinitionId {
-    let name: Name = format!("escrow_{}", test_name.replace('-', "_"))
-        .parse()
-        .expect("generated asset definition name must parse");
-    AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").expect("domain id"),
-        name,
-    )
+const CONTRACT_GAS_LIMIT: u64 = 100_000;
+const SAMPLE_ASSET_DEFINITION_LITERAL: &str = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
+fn sample_asset_definition_id() -> AssetDefinitionId {
+    AssetDefinitionId::parse_address_literal(SAMPLE_ASSET_DEFINITION_LITERAL)
+        .expect("sample asset definition literal must parse")
 }
-
 fn amount_args(amount: u64) -> norito::json::Value {
     let mut map = norito::json::Map::new();
-    map.insert("amount".to_owned(), norito::json!(amount));
+    map.insert("amount".to_owned(), norito::json!(amount.to_string()));
     norito::json::Value::Object(map)
 }
-
-fn open_escrow_args(
-    recipient: &AccountId,
-    escrow_id: &AccountId,
-    asset_definition_id: &AssetDefinitionId,
-    target_amount: u64,
-) -> norito::json::Value {
+fn open_escrow_args(target_amount: u64) -> norito::json::Value {
     let mut map = norito::json::Map::new();
-    map.insert("recipient".to_owned(), norito::json!(recipient.to_string()));
     map.insert(
-        "escrow_account".to_owned(),
-        norito::json!(escrow_id.to_string()),
+        "target_amount".to_owned(),
+        norito::json!(target_amount.to_string()),
     );
-    map.insert(
-        "asset_definition".to_owned(),
-        norito::json!(asset_definition_id.to_string()),
-    );
-    map.insert("target_amount".to_owned(), norito::json!(target_amount));
     norito::json::Value::Object(map)
 }
-
-fn pipeline_status_kind(payload: &norito::json::Value) -> Option<&str> {
-    let status = payload
-        .get("content")
-        .and_then(|content| content.get("status"))
-        .or_else(|| payload.get("status"))?;
-    match status {
-        norito::json::Value::String(kind) => Some(kind.as_str()),
-        norito::json::Value::Object(map) => map.get("kind").and_then(norito::json::Value::as_str),
-        _ => None,
-    }
-}
-
-async fn wait_for_approved_txs(
-    client: &Client,
-    baseline: u64,
-    timeout: Duration,
-    stage: &str,
-) -> Result<()> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        let status = tokio::task::spawn_blocking({
-            let client = client.clone();
-            move || client.get_status()
-        })
-        .await
-        .expect("poll status")?;
-        if status.txs_approved > baseline {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-
-    Err(eyre!(
-        "{stage}: timed out waiting for txs_approved to advance beyond {baseline}"
-    ))
-}
-
 async fn wait_for_tx_terminal_status(
-    http: &reqwest::Client,
-    torii_url: &reqwest::Url,
+    client: &Client,
     tx_hash_hex: &str,
     timeout: Duration,
     stage: &str,
-) -> Result<String> {
-    let mut status_url = torii_url.join("v1/pipeline/transactions/status")?;
-    status_url
-        .query_pairs_mut()
-        .append_pair("hash", tx_hash_hex);
+) -> Result<(String, String)> {
+    let hash = tx_hash_hex.parse::<iroha_crypto::HashOf<SignedTransaction>>()?;
     let deadline = Instant::now() + timeout;
-    let mut last_payload = String::new();
-    let mut last_kind = String::from("pending");
-
+    let mut last = String::from("not found");
     loop {
-        let response = http.get(status_url.clone()).send().await?;
-        let status = response.status();
-        let bytes = response.bytes().await?;
-        if status == reqwest::StatusCode::OK || status == reqwest::StatusCode::ACCEPTED {
-            let payload: norito::json::Value = norito::json::from_slice(&bytes)?;
-            last_payload = format!("{payload:?}");
-            if let Some(kind) = pipeline_status_kind(&payload) {
-                last_kind = kind.to_owned();
-                if matches!(kind, "Applied" | "Rejected" | "Expired") {
-                    return Ok(last_kind);
+        if let Some(status) = client
+            .client()
+            .fetch_transaction_status_response_global(hash)
+            .await?
+        {
+            last = format!("{status:?}");
+            let kind = status.status.kind.as_str();
+            if kind == "Applied" {
+                if status.resolved_from != "state"
+                    || status.status.block_height.is_none_or(|height| height == 0)
+                {
+                    return Err(eyre!(
+                        "{stage}: Applied lacks exact committed-state evidence: {status:?}"
+                    ));
                 }
+                return Ok((kind.to_owned(), last));
+            }
+            if matches!(kind, "Rejected" | "Expired") {
+                return Ok((kind.to_owned(), last));
             }
         }
-
         if Instant::now() >= deadline {
             return Err(eyre!(
-                "{stage}: timed out waiting for tx `{tx_hash_hex}` to finish; last_kind={last_kind}; last_payload={last_payload}"
+                "{stage}: timed out waiting for exact transaction `{tx_hash_hex}`; last={last}"
             ));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
-
 async fn deploy_threshold_escrow(
     client: &Client,
-    http: &reqwest::Client,
 ) -> Result<iroha_data_model::smart_contract::ContractAddress> {
-    let baseline = client.get_status()?.txs_approved;
-    let code_b64 = base64::engine::general_purpose::STANDARD
-        .encode(load_sample_ivm("threshold_escrow").as_ref());
+    let artifact = load_sample_ivm("threshold_escrow");
     let contract_alias = iroha_data_model::smart_contract::ContractAlias::from_components(
         "threshold_escrow",
         None,
         "universal",
     )
     .expect("threshold escrow alias");
-    let deploy = tokio::task::spawn_blocking({
+    let (contract_address, _, _, _) = read_on_dedicated_thread({
         let client = client.clone();
-        let contract_alias = contract_alias.clone();
         move || {
-            client.post_contract_deploy_json(
-                &ALICE_ID.clone(),
-                ALICE_KEYPAIR.private_key(),
-                &code_b64,
-                &contract_alias,
-                None,
+            super::contracts::deploy_contract_locally_signed(
+                &client,
+                artifact.as_ref(),
+                contract_alias,
             )
         }
     })
     .await
-    .expect("deploy threshold escrow task")?;
-
-    if let Some(tx_hash_hex) = deploy
-        .get("tx_hash_hex")
-        .and_then(norito::json::Value::as_str)
-    {
-        let observed = wait_for_tx_terminal_status(
-            http,
-            &client.torii_url,
-            tx_hash_hex,
-            TX_TIMEOUT,
-            "deploy threshold escrow",
-        )
-        .await?;
-        if observed != "Applied" {
-            return Err(eyre!(
-                "deploy threshold escrow: expected `Applied`, observed `{observed}` for tx `{tx_hash_hex}`"
-            ));
+    .wrap_err("deploy threshold escrow task")?;
+    read_on_dedicated_thread({
+        let client = client.clone();
+        let address = contract_address.clone();
+        move || {
+            let contract_subject = address.subject_id();
+            client.submit_all(
+                [
+                    Grant::account_permission(
+                        Permission::from(iroha_executor_data_model::permission::smart_contract::CanInvokeContractEntrypoint {
+                            contract: address.clone(),
+                            entrypoint: "hajimari".to_owned(),
+                        }),
+                        client.client().account().clone(),
+                    ),
+                    Grant::account_permission(
+                        Permission::from(iroha_executor_data_model::permission::smart_contract::CanUseContractPermission {
+                            contract: address,
+                            permission: "Admin".parse().expect("declared escrow role"),
+                        }),
+                        client.client().account().clone(),
+                    ),
+                    Grant::account_permission(
+                        Permission::from(CanTransferAsset {
+                            asset: AssetId::new(sample_asset_definition_id(), ALICE_ID.clone()),
+                        }),
+                        contract_subject.clone(),
+                    ),
+                ],
+                FeePaymentIntent::authority(Vec::new(), None),
+            )?;
+            // Native contract execution uses its registered subject. Each asset
+            // owner delegates only its exact balance to that subject.
+            let mut bob = client.client().to_builder();
+            bob.account = BOB_ID.clone();
+            bob.key_pair = BOB_KEYPAIR.clone();
+            Client::from_client(bob.build()?)?.submit_all(
+                [Grant::account_permission(
+                    CanTransferAsset {
+                        asset: AssetId::new(sample_asset_definition_id(), BOB_ID.clone()),
+                    },
+                    contract_subject,
+                )],
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
         }
-    } else {
-        wait_for_approved_txs(client, baseline, TX_TIMEOUT, "deploy threshold escrow").await?;
-    }
-
-    deploy
-        .get("contract_address")
-        .and_then(norito::json::Value::as_str)
-        .ok_or_else(|| eyre!("deploy response missing contract_address: {deploy:?}"))?
-        .parse()
-        .map_err(|err| eyre!("invalid contract address in deploy response: {err}"))
+    }).await.wrap_err("grant exact constructor, scoped role, and subject asset permissions")?;
+    call_contract_expect_status(
+        client,
+        client.client().account(),
+        client.client().key_pair().private_key(),
+        &contract_address,
+        "hajimari",
+        None,
+        "Applied",
+        "initialize threshold escrow",
+    )
+    .await?;
+    Ok(contract_address)
 }
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The call receives its signer, contract entrypoint, payload and expected status explicitly."
+)]
 async fn call_contract_expect_status(
     client: &Client,
-    http: &reqwest::Client,
     authority: &AccountId,
     private_key: &iroha_crypto::PrivateKey,
     contract_address: &iroha_data_model::smart_contract::ContractAddress,
@@ -208,60 +184,224 @@ async fn call_contract_expect_status(
     expected_status: &str,
     stage: &str,
 ) -> Result<()> {
-    let response = tokio::task::spawn_blocking({
-        let client = client.clone();
-        let authority = authority.clone();
-        let private_key = private_key.clone();
-        let contract_address = contract_address.clone();
-        let entrypoint = entrypoint.to_owned();
-        move || {
-            client.post_contract_call_json(
-                &authority,
-                Some(&private_key),
-                Some(&contract_address),
-                None,
-                Some(entrypoint.as_str()),
-                payload.as_ref(),
-                None,
-                None,
-                None,
-                CONTRACT_GAS_LIMIT,
-            )
+    let hash = submit_contract_call_once(
+        client,
+        authority,
+        private_key,
+        contract_address,
+        entrypoint,
+        payload.as_ref(),
+        stage,
+    )
+    .await?;
+    let tx_hash_hex = hex::encode(hash.as_ref());
+    let observed = wait_for_tx_terminal_status(client, &tx_hash_hex, TX_TIMEOUT, stage).await?;
+    if observed.0 != expected_status {
+        if observed.0 == "Rejected" {
+            let client = client.clone();
+            let rejection = read_on_dedicated_thread(move || -> Result<_> {
+                let details = client.client().get_transaction_details(
+                    iroha_crypto::HashOf::from_untyped_unchecked(hash.into()),
+                )?;
+                let iroha_data_model::transaction::TransactionEntrypoint::External(committed) =
+                    details.transaction.entrypoint()
+                else {
+                    return Err(eyre!(
+                        "contract call rejection is not an external transaction"
+                    ));
+                };
+                eyre::ensure!(
+                    committed.hash() == hash,
+                    "contract rejection does not match the submitted transaction"
+                );
+                details
+                    .transaction
+                    .result()
+                    .as_ref()
+                    .err()
+                    .map(|reason| match reason {
+                        iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(reason) => eyre::Report::new(reason.clone()),
+                        iroha_data_model::block::execution_output::TransactionRejectionRef::C10(reason) => eyre::Report::new(reason.clone()),
+                    })
+                    .ok_or_else(|| {
+                        eyre!("rejected contract call has a successful committed result")
+                    })
+            })
+            .await
+            .wrap_err_with(|| format!("{stage}: read exact committed rejection"))?;
+            return Err(rejection.wrap_err(format!(
+                "{stage}: expected `{expected_status}`, observed `Rejected`"
+            )));
         }
-    })
-    .await
-    .expect("contract call task")?;
-
-    let tx_hash_hex = response
-        .get("tx_hash_hex")
-        .and_then(norito::json::Value::as_str)
-        .ok_or_else(|| eyre!("{stage}: missing tx_hash_hex in response: {response:?}"))?;
-    let observed =
-        wait_for_tx_terminal_status(http, &client.torii_url, tx_hash_hex, TX_TIMEOUT, stage)
-            .await?;
-    if observed != expected_status {
         return Err(eyre!(
-            "{stage}: expected `{expected_status}`, observed `{observed}` for tx `{tx_hash_hex}`"
+            "{stage}: expected `{expected_status}`, observed `{}` for tx `{tx_hash_hex}`; payload={}",
+            observed.0,
+            observed.1,
         ));
     }
     Ok(())
 }
-
+fn threshold_contract_call_intent(
+    contract_address: &iroha_data_model::smart_contract::ContractAddress,
+    entrypoint: &str,
+    payload: Option<&norito::json::Value>,
+) -> Result<iroha::client::ContractCallDraftIntent> {
+    use iroha_data_model::transaction::executable::{ContractArgumentRecord, ContractInvocation};
+    let artifact = load_sample_ivm("threshold_escrow");
+    let verified = ivm::verify_contract_artifact_with_declared_profile(artifact.as_ref()).map_err(
+        |error| eyre!("verify independently trusted threshold escrow artifact: {error}"),
+    )?;
+    let descriptor = verified
+        .contract_interface
+        .entrypoints
+        .iter()
+        .find(|descriptor| descriptor.name == entrypoint)
+        .ok_or_else(|| eyre!("threshold escrow entrypoint `{entrypoint}` is missing"))?;
+    let canonical_payload = payload
+        .map(Json::from_norito_value_ref)
+        .transpose()
+        .map_err(|error| eyre!("canonical contract payload: {error}"))?;
+    let arguments = match (
+        descriptor.argument_schema.as_ref(),
+        canonical_payload.as_ref(),
+    ) {
+        (None, None) if descriptor.params.is_empty() => None,
+        (Some(schema), Some(payload)) => Some(
+            ContractArgumentRecord::try_new(
+                ivm_abi::arguments::encode_argument_record_from_json(schema, payload)
+                    .map_err(|error| eyre!("encode trusted threshold escrow arguments: {error}"))?,
+            )
+            .map_err(|error| eyre!("bound trusted argument record: {error}"))?,
+        ),
+        _ => {
+            return Err(eyre!(
+                "threshold escrow payload does not match `{entrypoint}` argument schema"
+            ));
+        }
+    };
+    let mut metadata = Metadata::default();
+    for (key, value) in [
+        ("contract_address", contract_address.to_string()),
+        ("contract_code_hash", verified.code_hash.to_string()),
+        ("contract_entrypoint", entrypoint.to_owned()),
+    ] {
+        metadata.insert(key.parse::<Name>()?, Json::new(value));
+    }
+    if let Some(payload) = canonical_payload {
+        metadata.insert("contract_payload".parse::<Name>()?, payload);
+    }
+    Ok(iroha::client::ContractCallDraftIntent {
+        invocation: ContractInvocation {
+            contract_address: contract_address.clone(),
+            expected_code_hash: verified.code_hash,
+            entrypoint: entrypoint.to_owned(),
+            arguments,
+        },
+        metadata,
+    })
+}
+async fn submit_contract_call_once(
+    client: &Client,
+    authority: &AccountId,
+    private_key: &iroha_crypto::PrivateKey,
+    contract_address: &iroha_data_model::smart_contract::ContractAddress,
+    entrypoint: &str,
+    payload: Option<&norito::json::Value>,
+    stage: &str,
+) -> Result<iroha_crypto::HashOf<SignedTransaction>> {
+    let intent = threshold_contract_call_intent(contract_address, entrypoint, payload)?;
+    let mut signing_client = client.client().to_builder();
+    signing_client.account = authority.clone();
+    signing_client.key_pair = iroha_crypto::KeyPair::from_private_key(private_key.clone())?;
+    let account = signing_client.build()?.account_client()?;
+    // The SDK authenticates prepare, verifies it against the local artifact, signs the exact
+    // transaction payload, and submits once. An ambiguous outcome must never restart preparation.
+    let result = account
+        .post_contract_call_json(
+            authority,
+            Some(private_key),
+            Some(contract_address),
+            None,
+            entrypoint,
+            payload,
+            None,
+            None,
+            None,
+            &FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(CONTRACT_GAS_LIMIT)),
+            &intent,
+        )
+        .await;
+    match result {
+        Ok(response) => response
+            .get("tx_hash_hex")
+            .and_then(norito::json::Value::as_str)
+            .ok_or_else(|| eyre!("{stage}: submitted response has no exact transaction hash"))?
+            .parse()
+            .wrap_err_with(|| format!("{stage}: decode exact submitted transaction hash")),
+        Err(error) => {
+            Err(error).wrap_err_with(|| format!("{stage}: exact public contract submission"))
+        }
+    }
+}
+fn signed_contract_state_request(
+    client: &Client,
+    http: &reqwest::Client,
+    url: reqwest::Url,
+) -> Result<reqwest::RequestBuilder> {
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    static NONCE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let timestamp: u64 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?;
+    let nonce = format!(
+        "threshold-{}-{timestamp}-{}",
+        std::process::id(),
+        NONCE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let context = client.client();
+    let message = iroha::client::canonical_network_request_signature_message(
+        context.network_id(),
+        &iroha::http::Method::GET,
+        &url,
+        &[],
+        timestamp,
+        &nonce,
+    )?;
+    let signature = iroha_crypto::Signature::try_new(context.key_pair().private_key(), &message)?;
+    Ok(http
+        .get(url)
+        .header("Accept", "application/json")
+        .header(
+            "x-iroha-account",
+            iroha::client::canonical_request_account_header_value(context.account())?,
+        )
+        .header(
+            "x-iroha-signature",
+            iroha::client::canonical_request_signature_header_value(&signature)?,
+        )
+        .header(
+            "x-iroha-timestamp-ms",
+            iroha::client::canonical_request_timestamp_header_value(timestamp)?,
+        )
+        .header("x-iroha-nonce", nonce))
+}
 async fn contract_state_values(
     http: &reqwest::Client,
-    torii_url: &reqwest::Url,
+    client: &Client,
     contract_address: &iroha_data_model::smart_contract::ContractAddress,
     paths: &[&str],
 ) -> Result<std::collections::BTreeMap<String, norito::json::Value>> {
-    let mut url = torii_url.join("v1/contracts/state")?;
+    let mut url = client.client().endpoint().join("v1/contracts/state")?;
     let contract_address = contract_address.to_string();
     url.query_pairs_mut()
         .append_pair("contract_address", contract_address.as_str())
         .append_pair("paths", &paths.join(","))
         .append_pair("decode", "json");
-    let response = http
-        .get(url)
-        .header("Accept", "application/json")
+    let response = signed_contract_state_request(client, http, url)?
         .send()
         .await?;
     if !response.status().is_success() {
@@ -292,178 +432,137 @@ async fn contract_state_values(
     }
     Ok(out)
 }
-
 fn decode_contract_state_entry_json(entry: &norito::json::Value) -> Result<norito::json::Value> {
-    if let Some(value_json) = entry.get("value_json").cloned() {
-        return Ok(value_json);
+    if entry
+        .get("decode_error")
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(eyre!("contract state decoding failed: {entry:?}"));
     }
-
-    let value_b64 = entry
-        .get("value_b64")
-        .and_then(norito::json::Value::as_str)
-        .ok_or_else(|| eyre!("contract state entry missing value_b64: {entry:?}"))?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(value_b64)
-        .map_err(|err| eyre!("decode contract state value_b64: {err}"))?;
-    let tlv = ivm::pointer_abi::validate_tlv_bytes(&bytes)
-        .map_err(|err| eyre!("validate contract state TLV: {err}"))?;
-    let path = entry
-        .get("path")
-        .and_then(norito::json::Value::as_str)
-        .ok_or_else(|| eyre!("contract state entry missing path: {entry:?}"))?;
-    let value = match tlv.type_id {
-        ivm::pointer_abi::PointerType::AccountId => {
-            let account: AccountId = norito::decode_from_bytes(tlv.payload)
-                .map_err(|err| eyre!("decode AccountId contract state: {err}"))?;
-            norito::json::Value::from(account.to_string())
-        }
-        ivm::pointer_abi::PointerType::AssetDefinitionId => {
-            let asset_definition: AssetDefinitionId = norito::decode_from_bytes(tlv.payload)
-                .map_err(|err| eyre!("decode AssetDefinitionId contract state: {err}"))?;
-            norito::json::Value::from(asset_definition.to_string())
-        }
-        ivm::pointer_abi::PointerType::NoritoBytes => {
-            decode_contract_state_norito_bytes(path, tlv.payload)?
-        }
-        other => {
-            let decode_error = entry
-                .get("decode_error")
-                .and_then(norito::json::Value::as_str)
-                .unwrap_or("unknown decode error");
-            return Err(eyre!(
-                "unsupported contract state fallback decode for TLV type {other:?}: {decode_error}; entry={entry:?}"
-            ));
-        }
-    };
-
-    Ok(value)
+    entry
+        .get("value_json")
+        .cloned()
+        .ok_or_else(|| eyre!("canonical decode=json state response omitted value_json: {entry:?}"))
 }
-
-fn decode_contract_state_norito_bytes(path: &str, payload: &[u8]) -> Result<norito::json::Value> {
-    match path {
-        "payer_account" | "recipient_account" | "escrow_account_id" => {
-            let account = decode_norito_value_with_optional_inner_tlv::<AccountId>(
-                payload,
-                ivm::pointer_abi::PointerType::AccountId,
-                "AccountId",
-            )?;
-            Ok(norito::json::Value::from(account.to_string()))
+async fn asset_value(client: &Client, asset_id: &AssetId) -> Result<Option<Quantity>> {
+    let client = client.clone();
+    let asset_id = asset_id.clone();
+    read_on_dedicated_thread(move || {
+        match client
+            .client()
+            .query_single(FindAssetById::new(asset_id.clone()))
+        {
+            Ok(asset) if asset.id() == &asset_id => Ok(Some(asset.value().clone())),
+            Ok(_) => Err(eyre!("exact asset query returned a different asset")),
+            Err(QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
+                FindError::Asset(missing),
+            )))) if missing.as_ref() == &asset_id => Ok(None),
+            Err(error) => Err(eyre!(error)),
         }
-        "escrow_asset_definition" => {
-            let asset_definition = decode_norito_value_with_optional_inner_tlv::<AssetDefinitionId>(
-                payload,
-                ivm::pointer_abi::PointerType::AssetDefinitionId,
-                "AssetDefinitionId",
-            )?;
-            Ok(norito::json::Value::from(asset_definition.to_string()))
-        }
-        "target_amount_value" | "funded_amount_value" => {
-            let numeric = decode_norito_value_with_optional_inner_tlv::<Numeric>(
-                payload,
-                ivm::pointer_abi::PointerType::NoritoBytes,
-                "Numeric",
-            )?;
-            Ok(norito::json::Value::from(numeric.to_string()))
-        }
-        "is_open" | "is_released" | "is_refunded" => {
-            let flag = decode_norito_value_with_optional_inner_tlv::<i64>(
-                payload,
-                ivm::pointer_abi::PointerType::NoritoBytes,
-                "bool flag",
-            )?;
-            Ok(norito::json::Value::from(flag != 0))
-        }
-        _ => Err(eyre!(
-            "unsupported NoritoBytes contract state fallback for path `{path}`"
-        )),
-    }
+    })
+    .await
+    .wrap_err("asset query worker failed")
 }
-
-fn decode_norito_value_with_optional_inner_tlv<T>(
-    payload: &[u8],
-    expected_inner_type: ivm::pointer_abi::PointerType,
-    label: &str,
-) -> Result<T>
-where
-    for<'de> T: norito::NoritoDeserialize<'de>,
-{
-    if let Ok(value) = norito::decode_from_bytes::<T>(payload) {
-        return Ok(value);
-    }
-
-    let inner = ivm::pointer_abi::validate_tlv_bytes(payload)
-        .map_err(|err| eyre!("decode {label} fallback inner TLV: {err}"))?;
-    if inner.type_id != expected_inner_type {
-        return Err(eyre!(
-            "decode {label} fallback expected inner TLV type {expected_inner_type:?}, got {:?}",
-            inner.type_id
-        ));
-    }
-
-    norito::decode_from_bytes(inner.payload)
-        .map_err(|err| eyre!("decode {label} fallback inner payload: {err}"))
+async fn account_exists(client: &Client, account_id: &AccountId) -> Result<bool> {
+    let client = client.clone();
+    let expected = account_id.to_string();
+    read_on_dedicated_thread(move || {
+        let page = client.list_page(
+            &Collection::Accounts,
+            &ListQuery::new()
+                .filter(field("id").eq(expected.clone()))
+                .select(["id"])
+                .limit(2),
+        )?;
+        eyre::ensure!(
+            page.next_cursor.is_none()
+                && page.total.is_none()
+                && page.items.len() <= 1
+                && page
+                    .items
+                    .iter()
+                    .all(|row| row.get("id").and_then(norito::json::Value::as_str)
+                        == Some(expected.as_str())),
+            "exact account collection returned an incomplete or mismatched result"
+        );
+        Ok(!page.items.is_empty())
+    })
+    .await
+    .wrap_err("account query worker failed")
 }
-
-fn asset_value(client: &Client, asset_id: &AssetId) -> Result<Option<Numeric>> {
-    match client.query_single(FindAssetById::new(asset_id.clone())) {
-        Ok(asset) => Ok(Some(asset.value().clone())),
-        Err(QueryError::Validation(ValidationFail::QueryFailed(
-            QueryExecutionFail::Find(FindError::Asset(_)) | QueryExecutionFail::NotFound,
-        ))) => Ok(None),
-        Err(err) => Err(eyre!(err)),
-    }
+async fn asset_definition_exists(
+    client: &Client,
+    asset_definition_id: &AssetDefinitionId,
+) -> Result<bool> {
+    let client = client.clone();
+    let expected = asset_definition_id.to_string();
+    read_on_dedicated_thread(move || {
+        let page = client.list_page(
+            &Collection::AssetDefinitions,
+            &ListQuery::new()
+                .filter(field("id").eq(expected.clone()))
+                .select(["id"])
+                .limit(2),
+        )?;
+        eyre::ensure!(
+            page.next_cursor.is_none()
+                && page.total.is_none()
+                && page.items.len() <= 1
+                && page
+                    .items
+                    .iter()
+                    .all(|row| row.get("id").and_then(norito::json::Value::as_str)
+                        == Some(expected.as_str())),
+            "exact asset definition collection returned an incomplete or mismatched result"
+        );
+        Ok(!page.items.is_empty())
+    })
+    .await
+    .wrap_err("asset definition query worker failed")
 }
-
 async fn setup_ledger_for_sample(
     client: &Client,
-    escrow_id: &AccountId,
-    escrow_keypair: &KeyPair,
     asset_definition_id: &AssetDefinitionId,
     initial_amount: u32,
 ) -> Result<()> {
-    let instructions: [InstructionBox; 3] = [
-        Register::account(Account::new(escrow_id.clone())).into(),
-        Register::asset_definition(
-            AssetDefinition::numeric(asset_definition_id.clone())
-                .with_name(asset_definition_id.name().to_string()),
-        )
-        .into(),
-        Mint::asset_numeric(
+    let mut instructions: Vec<InstructionBox> = Vec::new();
+    if !account_exists(client, &BOB_ID).await? {
+        instructions.push(Register::account(Account::new(BOB_ID.clone())).into());
+    }
+    if !account_exists(client, &CARPENTER_ID).await? {
+        instructions.push(Register::account(Account::new(CARPENTER_ID.clone())).into());
+    }
+    if !asset_definition_exists(client, asset_definition_id).await? {
+        instructions.push(
+            Register::asset_definition(AssetDefinition::numeric(
+                asset_definition_id.clone(),
+                "threshold_escrow_asset".to_owned(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                Some(DomainId::try_new("wonderland", "universal")?),
+            ))
+            .into(),
+        );
+    }
+    instructions.push(
+        Mint::asset_quantity(
             initial_amount,
             AssetId::new(asset_definition_id.clone(), ALICE_ID.clone()),
         )
         .into(),
-    ];
-    tokio::task::spawn_blocking({
+    );
+    read_on_dedicated_thread({
         let client = client.clone();
-        move || client.submit_all_blocking(instructions)
-    })
-    .await
-    .expect("setup ledger task")?;
-
-    let escrow_asset = AssetId::new(asset_definition_id.clone(), escrow_id.clone());
-    tokio::task::spawn_blocking({
-        let client = client.clone();
-        let escrow_id = escrow_id.clone();
-        let escrow_keypair = escrow_keypair.clone();
         move || {
-            let grant_transfer = Grant::account_permission(
-                CanTransferAsset {
-                    asset: escrow_asset,
-                },
-                ALICE_ID.clone(),
-            );
-            let tx = TransactionBuilder::new(client.chain.clone(), escrow_id)
-                .with_instructions([grant_transfer])
-                .sign(escrow_keypair.private_key());
-            client.submit_transaction_blocking(&tx)
+            client.submit_all(
+                instructions,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
         }
     })
     .await
-    .expect("grant escrow transfer permission task")?;
+    .wrap_err("setup ledger task")?;
     Ok(())
 }
-
 fn threshold_state_paths() -> [&'static str; 9] {
     [
         "payer_account",
@@ -477,14 +576,20 @@ fn threshold_state_paths() -> [&'static str; 9] {
         "is_refunded",
     ]
 }
-
 #[tokio::test]
 async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
-    let permission: Permission = CanRegisterSmartContractCode.into();
+    let register_permission: Permission = CanManageSmartContractCode.into();
     let builder = NetworkBuilder::new()
         .with_min_peers(4)
-        .with_pipeline_time(Duration::from_secs(4))
-        .with_genesis_instruction(Grant::account_permission(permission, ALICE_ID.clone()));
+        .with_block_cadence(Duration::from_secs(4))
+        .with_genesis_instruction(Grant::account_permission(
+            register_permission,
+            ALICE_ID.clone(),
+        ))
+        .with_genesis_instruction(Grant::account_permission(
+            super::contracts::contract_alias_management_permission("threshold_escrow"),
+            ALICE_ID.clone(),
+        ));
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
         stringify!(threshold_escrow_releases_when_fully_funded),
@@ -493,59 +598,36 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
     else {
         return Ok(());
     };
-
     network.ensure_blocks(1).await?;
     let client = network.client();
-    let http = reqwest::Client::new();
-    let (escrow_id, escrow_keypair) = gen_account_in("wonderland");
-    let asset_definition_id = unique_asset_definition_id("release_flow");
-    setup_ledger_for_sample(
-        &client,
-        &escrow_id,
-        &escrow_keypair,
-        &asset_definition_id,
-        20,
-    )
-    .await?;
-
-    let contract_address = deploy_threshold_escrow(&client, &http).await?;
-
+    let http = integration_tests::http::client();
+    let asset_definition_id = sample_asset_definition_id();
+    setup_ledger_for_sample(&client, &asset_definition_id, 20).await?;
+    let contract_address = deploy_threshold_escrow(&client).await?;
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
         "open_escrow",
-        Some(open_escrow_args(
-            &BOB_ID,
-            &escrow_id,
-            &asset_definition_id,
-            10,
-        )),
+        Some(open_escrow_args(10)),
         "Applied",
         "open_escrow",
     )
     .await?;
-
-    let opened_state = contract_state_values(
-        &http,
-        &client.torii_url,
-        &contract_address,
-        &threshold_state_paths(),
-    )
-    .await?;
+    let opened_state =
+        contract_state_values(&http, &client, &contract_address, &threshold_state_paths()).await?;
     assert_eq!(
         opened_state["payer_account"],
         norito::json::Value::from(ALICE_ID.to_string())
     );
     assert_eq!(
         opened_state["recipient_account"],
-        norito::json::Value::from(BOB_ID.to_string())
+        norito::json::Value::from(CARPENTER_ID.to_string())
     );
     assert_eq!(
         opened_state["escrow_account_id"],
-        norito::json::Value::from(escrow_id.to_string())
+        norito::json::Value::from(BOB_ID.to_string())
     );
     assert_eq!(
         opened_state["escrow_asset_definition"],
@@ -568,10 +650,8 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         opened_state["is_refunded"],
         norito::json::Value::from(false)
     );
-
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -581,17 +661,21 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         "deposit_partial",
     )
     .await?;
-
     let alice_asset = AssetId::new(asset_definition_id.clone(), ALICE_ID.clone());
-    let bob_asset = AssetId::new(asset_definition_id.clone(), BOB_ID.clone());
-    let escrow_asset = AssetId::new(asset_definition_id.clone(), escrow_id.clone());
-    assert_eq!(asset_value(&client, &alice_asset)?, Some(numeric!(16)));
-    assert_eq!(asset_value(&client, &escrow_asset)?, Some(numeric!(4)));
-    assert_eq!(asset_value(&client, &bob_asset)?, None);
-
+    let recipient_asset = AssetId::new(asset_definition_id.clone(), CARPENTER_ID.clone());
+    let escrow_asset = AssetId::new(asset_definition_id.clone(), BOB_ID.clone());
+    assert_eq!(
+        asset_value(&client, &alice_asset).await?,
+        Some(Quantity::from(16_u32))
+    );
+    assert_eq!(
+        asset_value(&client, &escrow_asset).await?,
+        Some(Quantity::from(4_u32))
+    );
+    assert_eq!(asset_value(&client, &recipient_asset).await?, None);
     let partial_state = contract_state_values(
         &http,
-        &client.torii_url,
+        &client,
         &contract_address,
         &[
             "funded_amount_value",
@@ -614,10 +698,8 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         partial_state["is_refunded"],
         norito::json::Value::from(false)
     );
-
     call_contract_expect_status(
         &client,
-        &http,
         &BOB_ID.clone(),
         BOB_KEYPAIR.private_key(),
         &contract_address,
@@ -627,10 +709,8 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         "deposit_by_non_payer",
     )
     .await?;
-
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -640,10 +720,8 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         "deposit_over_target",
     )
     .await?;
-
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -653,10 +731,9 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         "release_too_early",
     )
     .await?;
-
     let early_release_state = contract_state_values(
         &http,
-        &client.torii_url,
+        &client,
         &contract_address,
         &["funded_amount_value", "is_open", "is_released"],
     )
@@ -665,12 +742,13 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         early_release_state["funded_amount_value"],
         norito::json::Value::from("4")
     );
-    assert_eq!(asset_value(&client, &escrow_asset)?, Some(numeric!(4)));
-    assert_eq!(asset_value(&client, &bob_asset)?, None);
-
+    assert_eq!(
+        asset_value(&client, &escrow_asset).await?,
+        Some(Quantity::from(4_u32))
+    );
+    assert_eq!(asset_value(&client, &recipient_asset).await?, None);
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -680,10 +758,9 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         "deposit_remainder",
     )
     .await?;
-
     let funded_state = contract_state_values(
         &http,
-        &client.torii_url,
+        &client,
         &contract_address,
         &["funded_amount_value", "is_open"],
     )
@@ -693,12 +770,16 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         norito::json::Value::from("10")
     );
     assert_eq!(funded_state["is_open"], norito::json::Value::from(true));
-    assert_eq!(asset_value(&client, &alice_asset)?, Some(numeric!(10)));
-    assert_eq!(asset_value(&client, &escrow_asset)?, Some(numeric!(10)));
-
+    assert_eq!(
+        asset_value(&client, &alice_asset).await?,
+        Some(Quantity::from(10_u32))
+    );
+    assert_eq!(
+        asset_value(&client, &escrow_asset).await?,
+        Some(Quantity::from(10_u32))
+    );
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -708,10 +789,9 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         "release_if_ready",
     )
     .await?;
-
     let released_state = contract_state_values(
         &http,
-        &client.torii_url,
+        &client,
         &contract_address,
         &[
             "funded_amount_value",
@@ -734,13 +814,17 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
         released_state["is_refunded"],
         norito::json::Value::from(false)
     );
-    assert_eq!(asset_value(&client, &alice_asset)?, Some(numeric!(10)));
-    assert_eq!(asset_value(&client, &bob_asset)?, Some(numeric!(10)));
-    assert_eq!(asset_value(&client, &escrow_asset)?, None);
-
+    assert_eq!(
+        asset_value(&client, &alice_asset).await?,
+        Some(Quantity::from(10_u32))
+    );
+    assert_eq!(
+        asset_value(&client, &recipient_asset).await?,
+        Some(Quantity::from(10_u32))
+    );
+    assert_eq!(asset_value(&client, &escrow_asset).await?, None);
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -752,7 +836,6 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
     .await?;
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -764,7 +847,6 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
     .await?;
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -776,32 +858,31 @@ async fn threshold_escrow_releases_when_fully_funded() -> Result<()> {
     .await?;
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
         "open_escrow",
-        Some(open_escrow_args(
-            &BOB_ID,
-            &escrow_id,
-            &asset_definition_id,
-            10,
-        )),
+        Some(open_escrow_args(10)),
         "Rejected",
         "reopen_after_release",
     )
     .await?;
-
     Ok(())
 }
-
 #[tokio::test]
 async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
-    let permission: Permission = CanRegisterSmartContractCode.into();
+    let register_permission: Permission = CanManageSmartContractCode.into();
     let builder = NetworkBuilder::new()
         .with_min_peers(4)
-        .with_pipeline_time(Duration::from_secs(4))
-        .with_genesis_instruction(Grant::account_permission(permission, ALICE_ID.clone()));
+        .with_block_cadence(Duration::from_secs(4))
+        .with_genesis_instruction(Grant::account_permission(
+            register_permission,
+            ALICE_ID.clone(),
+        ))
+        .with_genesis_instruction(Grant::account_permission(
+            super::contracts::contract_alias_management_permission("threshold_escrow"),
+            ALICE_ID.clone(),
+        ));
     let Some(network) = sandbox::start_network_async_or_skip(
         builder,
         stringify!(threshold_escrow_refunds_when_unresolved),
@@ -810,43 +891,25 @@ async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
     else {
         return Ok(());
     };
-
     network.ensure_blocks(1).await?;
     let client = network.client();
-    let http = reqwest::Client::new();
-    let (escrow_id, escrow_keypair) = gen_account_in("wonderland");
-    let asset_definition_id = unique_asset_definition_id("refund_flow");
-    setup_ledger_for_sample(
-        &client,
-        &escrow_id,
-        &escrow_keypair,
-        &asset_definition_id,
-        20,
-    )
-    .await?;
-
-    let contract_address = deploy_threshold_escrow(&client, &http).await?;
-
+    let http = integration_tests::http::client();
+    let asset_definition_id = sample_asset_definition_id();
+    setup_ledger_for_sample(&client, &asset_definition_id, 20).await?;
+    let contract_address = deploy_threshold_escrow(&client).await?;
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
         "open_escrow",
-        Some(open_escrow_args(
-            &BOB_ID,
-            &escrow_id,
-            &asset_definition_id,
-            9,
-        )),
+        Some(open_escrow_args(9)),
         "Applied",
         "open_escrow",
     )
     .await?;
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -856,15 +919,18 @@ async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
         "deposit_partial",
     )
     .await?;
-
     let alice_asset = AssetId::new(asset_definition_id.clone(), ALICE_ID.clone());
-    let escrow_asset = AssetId::new(asset_definition_id.clone(), escrow_id.clone());
-    assert_eq!(asset_value(&client, &alice_asset)?, Some(numeric!(17)));
-    assert_eq!(asset_value(&client, &escrow_asset)?, Some(numeric!(3)));
-
+    let escrow_asset = AssetId::new(asset_definition_id.clone(), BOB_ID.clone());
+    assert_eq!(
+        asset_value(&client, &alice_asset).await?,
+        Some(Quantity::from(17_u32))
+    );
+    assert_eq!(
+        asset_value(&client, &escrow_asset).await?,
+        Some(Quantity::from(3_u32))
+    );
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -874,10 +940,9 @@ async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
         "refund",
     )
     .await?;
-
     let refunded_state = contract_state_values(
         &http,
-        &client.torii_url,
+        &client,
         &contract_address,
         &[
             "funded_amount_value",
@@ -900,12 +965,13 @@ async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
         refunded_state["is_refunded"],
         norito::json::Value::from(true)
     );
-    assert_eq!(asset_value(&client, &alice_asset)?, Some(numeric!(20)));
-    assert_eq!(asset_value(&client, &escrow_asset)?, None);
-
+    assert_eq!(
+        asset_value(&client, &alice_asset).await?,
+        Some(Quantity::from(20_u32))
+    );
+    assert_eq!(asset_value(&client, &escrow_asset).await?, None);
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -917,7 +983,6 @@ async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
     .await?;
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -929,7 +994,6 @@ async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
     .await?;
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
@@ -941,21 +1005,53 @@ async fn threshold_escrow_refunds_when_unresolved() -> Result<()> {
     .await?;
     call_contract_expect_status(
         &client,
-        &http,
         &ALICE_ID.clone(),
         ALICE_KEYPAIR.private_key(),
         &contract_address,
         "open_escrow",
-        Some(open_escrow_args(
-            &BOB_ID,
-            &escrow_id,
-            &asset_definition_id,
-            9,
-        )),
+        Some(open_escrow_args(9)),
         "Rejected",
         "reopen_after_refund",
     )
     .await?;
-
     Ok(())
+}
+
+#[test]
+fn threshold_call_intent_uses_canonical_arguments_from_the_trusted_artifact() {
+    let network = iroha_data_model::NetworkId::from_genesis_hash(
+        iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
+            b"threshold-intent-test",
+        )),
+    );
+    let address = iroha_data_model::smart_contract::ContractAddress::derive(
+        &network,
+        &ALICE_ID,
+        0,
+        iroha_model_base::topology::DataSpaceId::UNIVERSAL,
+    )
+    .expect("fixture address");
+    let payload = open_escrow_args(10);
+    assert_eq!(payload["target_amount"].as_str(), Some("10"));
+    let intent = threshold_contract_call_intent(&address, "open_escrow", Some(&payload))
+        .expect("canonical threshold argument record");
+    assert!(intent.invocation.arguments.is_some());
+    assert_eq!(intent.invocation.contract_address, address);
+    assert!(
+        threshold_contract_call_intent(&address, "hajimari", None)
+            .expect("constructor has no arguments")
+            .invocation
+            .arguments
+            .is_none()
+    );
+    assert!(
+        threshold_contract_call_intent(
+            &address,
+            "open_escrow",
+            Some(&norito::json!({"target_amount": 10}))
+        )
+        .is_err(),
+        "numeric JSON alias cannot replace the canonical quantity string"
+    );
+    assert!(threshold_contract_call_intent(&address, "open_escrow", None).is_err());
 }

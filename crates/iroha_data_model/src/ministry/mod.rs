@@ -1,33 +1,37 @@
 //! Ministry of Information transparency data structures.
 //!
-//! This module hosts payloads shared between the Ministry transparency tooling
-//! (dashboards, release automation) and the governance ledger. The
-//! `TransparencyReleaseV1` struct captures the canonical metadata required to
-//! anchor a quarterly transparency bundle in the governance DAG.
-
+//! This module hosts payloads shared between the Ministry transparency tooling (dashboards, release
+//! automation) and the governance ledger. The `TransparencyReleaseV1` struct captures the canonical
+//! metadata required to anchor a quarterly transparency bundle in the governance DAG.
 #![allow(clippy::module_name_repetitions)]
-
 mod jury;
-use std::{collections::BTreeSet, string::String, vec::Vec};
+use crate::{Decode, Encode};
 
+use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use iroha_schema::IntoSchema;
 pub use jury::*;
+use std::{collections::BTreeSet, string::String, vec::Vec};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-
-use crate::{Decode, Encode};
-#[cfg(feature = "json")]
-use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
-
 /// Governance payload describing a Ministry transparency release bundle.
 ///
-/// Releases refer to the signed `transparency_manifest.json` artefact emitted by
-/// the publishing pipeline. The manifest digest is recorded using BLAKE2b-256 so
-/// governance can recompute and verify the manifest locally before accepting
-/// the release. The `SoraFS` CID references the published CAR bundle that
-/// contains the sanitized metrics and dashboards.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+/// Releases refer to the signed `transparency_manifest.json` artefact emitted by the publishing
+/// pipeline. The manifest digest is recorded using BLAKE2b-256 so governance can recompute and
+/// verify the manifest locally before accepting the release. The `SoraFS` CID references the
+/// published CAR bundle that contains the sanitized metrics and dashboards.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::ministry::TransparencyReleaseV1")]
 pub struct TransparencyReleaseV1 {
     /// Quarter identifier (e.g., `2026-Q3`) associated with the published bundle.
     pub quarter: String,
@@ -42,13 +46,23 @@ pub struct TransparencyReleaseV1 {
     /// Optional operator note recorded with the release (e.g., manual redactions).
     pub note: Option<String>,
 }
-
 /// Schema version for [`AgendaProposalV1`].
 pub const AGENDA_PROPOSAL_VERSION_V1: u16 = 1;
-
 /// Citizen agenda proposal submitted to the Ministry of Information.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
 pub struct AgendaProposalV1 {
     /// Schema version; must equal [`AGENDA_PROPOSAL_VERSION_V1`].
     pub version: u16,
@@ -59,7 +73,7 @@ pub struct AgendaProposalV1 {
     /// BCP‑47 language tag for the human-readable summary.
     pub language: String,
     /// Requested action (e.g., add/remove entry, amend policy).
-    #[cfg_attr(feature = "json", norito(with = "crate::ministry::json::action"))]
+    #[norito(json = "crate::ministry::json::action")]
     pub action: AgendaProposalAction,
     /// Human-readable summary text.
     pub summary: AgendaProposalSummary,
@@ -78,7 +92,6 @@ pub struct AgendaProposalV1 {
     #[norito(default)]
     pub duplicates: Vec<String>,
 }
-
 impl AgendaProposalV1 {
     /// Validate basic invariants for an agenda proposal.
     ///
@@ -97,7 +110,7 @@ impl AgendaProposalV1 {
         if self.proposal_id.trim().is_empty() {
             return Err(AgendaProposalValidationError::MissingProposalId);
         }
-        if !self.proposal_id.starts_with("AC-") {
+        if !is_valid_agenda_proposal_id(&self.proposal_id) {
             return Err(AgendaProposalValidationError::InvalidProposalIdFormat {
                 value: self.proposal_id.clone(),
             });
@@ -197,10 +210,20 @@ impl AgendaProposalV1 {
         Ok(())
     }
 }
-
 /// Persisted Ministry agenda submission record keyed by `proposal_id`.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::ministry::AgendaProposalRecordV1")]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct AgendaProposalRecordV1 {
     /// Canonical proposal payload submitted to the Ministry.
     pub proposal: AgendaProposalV1,
@@ -211,10 +234,21 @@ pub struct AgendaProposalRecordV1 {
     /// Block height at which the submission was recorded.
     pub submitted_height: u64,
 }
-
 /// Agenda proposal action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 #[norito(tag = "action", content = "value", rename_all = "kebab-case")]
 pub enum AgendaProposalAction {
     /// Request to add new entries to the denylist.
@@ -224,10 +258,21 @@ pub enum AgendaProposalAction {
     /// Request to amend Ministry policy or enforcement procedures.
     AmendPolicy,
 }
-
 /// Human-readable summary metadata for the proposal.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
 pub struct AgendaProposalSummary {
     /// Short title for the proposal.
     pub title: String,
@@ -236,10 +281,21 @@ pub struct AgendaProposalSummary {
     /// Expected impact assessment.
     pub expected_impact: String,
 }
-
 /// Target entry referenced by the proposal (e.g., perceptual hash digest).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
 pub struct AgendaProposalTarget {
     /// Display label describing the entry (e.g., file set).
     pub label: String,
@@ -250,7 +306,6 @@ pub struct AgendaProposalTarget {
     /// Reason/rationale for including this target.
     pub reason: String,
 }
-
 impl AgendaProposalTarget {
     /// Deterministic fingerprint combining hash family and digest.
     pub fn fingerprint_key(&self) -> String {
@@ -261,16 +316,24 @@ impl AgendaProposalTarget {
         )
     }
 }
-
 /// Evidence attachment supporting the proposal.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
 pub struct AgendaEvidenceAttachment {
     /// Evidence kind (URL, `SoraFS` CID, Torii case, etc.).
-    #[cfg_attr(
-        feature = "json",
-        norito(with = "crate::ministry::json::evidence_kind")
-    )]
+    #[norito(json = "crate::ministry::json::evidence_kind")]
     pub kind: AgendaEvidenceKind,
     /// URI or identifier for the evidence.
     pub uri: String,
@@ -281,7 +344,6 @@ pub struct AgendaEvidenceAttachment {
     #[norito(default)]
     pub description: Option<String>,
 }
-
 impl AgendaEvidenceAttachment {
     fn requires_digest(&self) -> bool {
         matches!(
@@ -290,10 +352,21 @@ impl AgendaEvidenceAttachment {
         )
     }
 }
-
 /// Evidence categories supported by the validator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 #[norito(tag = "evidence", content = "value", rename_all = "kebab-case")]
 pub enum AgendaEvidenceKind {
     /// HTTP(S) or Torii REST URL.
@@ -305,10 +378,21 @@ pub enum AgendaEvidenceKind {
     /// Discrete attachment tracked by digest (e.g., offline files).
     Attachment,
 }
-
 /// Submitter metadata recorded with the proposal.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
 pub struct AgendaProposalSubmitter {
     /// Individual or organization name.
     pub name: String,
@@ -321,7 +405,6 @@ pub struct AgendaProposalSubmitter {
     #[norito(default)]
     pub pgp_fingerprint: Option<String>,
 }
-
 /// Validation errors surfaced by [`AgendaProposalV1::validate`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum AgendaProposalValidationError {
@@ -438,7 +521,6 @@ pub enum AgendaProposalValidationError {
         value: String,
     },
 }
-
 const ALLOWED_TAGS: &[&str] = &[
     "csam",
     "malware",
@@ -449,35 +531,42 @@ const ALLOWED_TAGS: &[&str] = &[
     "terrorism",
     "spam",
 ];
-
 fn is_allowed_tag(tag: &str) -> bool {
-    let normalized = tag.trim().to_lowercase();
-    !normalized.is_empty() && ALLOWED_TAGS.contains(&normalized.as_str())
+    ALLOWED_TAGS.contains(&tag)
 }
-
 fn is_hex(value: &str) -> bool {
     !value.is_empty() && value.chars().all(|c| c.is_ascii_hexdigit())
 }
-
 fn is_valid_hash_family(value: &str) -> bool {
     let trimmed = value.trim();
-    !trimmed.is_empty()
+    trimmed == value
+        && !trimmed.is_empty()
         && trimmed.len() <= 48
         && trimmed
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
-
 fn is_valid_language_tag(value: &str) -> bool {
     let trimmed = value.trim();
-    if trimmed.len() < 2 || trimmed.len() > 32 {
+    if trimmed != value || trimmed.len() < 2 || trimmed.len() > 32 {
         return false;
     }
     trimmed
         .split('-')
         .all(|segment| segment.chars().all(|c| c.is_ascii_alphanumeric()))
 }
-
+/// Return whether `value` is an exact first-release Ministry agenda proposal identifier.
+///
+/// The accepted grammar is `AC-YYYY-###`; case, whitespace, and width aliases are rejected.
+#[must_use]
+pub fn is_valid_agenda_proposal_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 11
+        && bytes.starts_with(b"AC-")
+        && bytes[3..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..11].iter().all(u8::is_ascii_digit)
+}
 fn is_valid_brief_id(value: &str) -> bool {
     if !value.starts_with("VB-") {
         return false;
@@ -488,17 +577,23 @@ fn is_valid_brief_id(value: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-')
 }
-
 fn parse_rfc3339_timestamp(value: &str) -> bool {
     OffsetDateTime::parse(value.trim(), &Rfc3339).is_ok()
 }
-
 /// Schema version for [`VolunteerBriefV1`].
 pub const VOLUNTEER_BRIEF_VERSION_V1: u16 = 1;
-
 /// Structured volunteer brief describing a stance for/against a blacklist change (MINFO-3).
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct VolunteerBriefV1 {
     /// Schema version; must equal [`VOLUNTEER_BRIEF_VERSION_V1`].
     pub version: u16,
@@ -525,7 +620,6 @@ pub struct VolunteerBriefV1 {
     #[norito(default)]
     pub moderation: VolunteerBriefModeration,
 }
-
 impl VolunteerBriefV1 {
     /// Validate the volunteer brief according to the MINFO-3 contract.
     ///
@@ -583,29 +677,43 @@ impl VolunteerBriefV1 {
         Ok(())
     }
 }
-
 /// Volunteer stance labels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    feature = "json",
-    norito(tag = "stance", content = "value", rename_all = "kebab-case")
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
+#[norito(tag = "stance", content = "value", rename_all = "kebab-case")]
 pub enum VolunteerBriefStance {
     /// Supports the referenced action.
-    #[cfg_attr(feature = "json", norito(rename = "support"))]
+    #[norito(rename = "support")]
     Support,
     /// Opposes the referenced action.
-    #[cfg_attr(feature = "json", norito(rename = "oppose"))]
+    #[norito(rename = "oppose")]
     Oppose,
     /// Provides additional context without a direct preference.
-    #[cfg_attr(feature = "json", norito(rename = "context"))]
+    #[norito(rename = "context")]
     Context,
 }
-
 /// Author metadata associated with a volunteer brief.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct VolunteerBriefAuthor {
     /// Author name.
     pub name: String,
@@ -618,7 +726,6 @@ pub struct VolunteerBriefAuthor {
     #[norito(default)]
     pub no_conflicts_certified: bool,
 }
-
 impl VolunteerBriefAuthor {
     fn validate(&self) -> Result<(), VolunteerBriefValidationError> {
         if self.name.trim().is_empty() {
@@ -630,20 +737,27 @@ impl VolunteerBriefAuthor {
         Ok(())
     }
 }
-
 /// Summary presented alongside the fact table.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct VolunteerBriefSummary {
     /// Summary title.
     pub title: String,
     /// Short abstract supporting the stance.
-    #[cfg_attr(feature = "json", norito(rename = "abstract"))]
+    #[norito(rename = "abstract")]
     pub abstract_text: String,
     /// Requested governance action.
     pub requested_action: String,
 }
-
 impl VolunteerBriefSummary {
     fn validate(&self) -> Result<(), VolunteerBriefValidationError> {
         if self.title.trim().is_empty() {
@@ -666,10 +780,18 @@ impl VolunteerBriefSummary {
         Ok(())
     }
 }
-
 /// Fact row describing a claim, status, and supporting evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct VolunteerFactRow {
     /// Stable claim identifier (`VB-YYYY-##-F1`).
     pub claim_id: String,
@@ -686,7 +808,6 @@ pub struct VolunteerFactRow {
     #[norito(default)]
     pub evidence_digest: Option<String>,
 }
-
 impl VolunteerFactRow {
     fn validate(&self, index: usize) -> Result<(), VolunteerBriefValidationError> {
         if self.claim_id.trim().is_empty() {
@@ -720,54 +841,74 @@ impl VolunteerFactRow {
         Ok(())
     }
 }
-
 /// Fact status enumeration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    feature = "json",
-    norito(tag = "status", content = "value", rename_all = "kebab-case")
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
+#[norito(tag = "status", content = "value", rename_all = "kebab-case")]
 pub enum VolunteerFactStatus {
     /// Fact corroborated by evidence.
-    #[cfg_attr(feature = "json", norito(rename = "corroborated"))]
+    #[norito(rename = "corroborated")]
     Corroborated,
     /// Fact is disputed by conflicting evidence.
-    #[cfg_attr(feature = "json", norito(rename = "disputed"))]
+    #[norito(rename = "disputed")]
     Disputed,
     /// Fact provides neutral context.
-    #[cfg_attr(feature = "json", norito(rename = "context-only"))]
+    #[norito(rename = "context-only")]
     ContextOnly,
 }
-
 /// Impact categories referenced by fact rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    feature = "json",
-    norito(tag = "impact", content = "value", rename_all = "kebab-case")
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
+#[norito(tag = "impact", content = "value", rename_all = "kebab-case")]
 pub enum VolunteerFactImpact {
     /// Governance-related impact.
-    #[cfg_attr(feature = "json", norito(rename = "governance"))]
+    #[norito(rename = "governance")]
     Governance,
     /// Technical impact.
-    #[cfg_attr(feature = "json", norito(rename = "technical"))]
+    #[norito(rename = "technical")]
     Technical,
     /// Compliance impact.
-    #[cfg_attr(feature = "json", norito(rename = "compliance"))]
+    #[norito(rename = "compliance")]
     Compliance,
     /// Community impact.
-    #[cfg_attr(feature = "json", norito(rename = "community"))]
+    #[norito(rename = "community")]
     Community,
 }
-
 /// Conflict disclosure entry.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct VolunteerDisclosure {
     /// Disclosure classification.
-    #[cfg_attr(feature = "json", norito(rename = "type"))]
+    #[norito(rename = "type")]
     pub disclosure_type: VolunteerDisclosureType,
     /// Entity associated with the disclosure.
     pub entity: String,
@@ -779,7 +920,6 @@ pub struct VolunteerDisclosure {
     #[norito(default)]
     pub evidence: Option<String>,
 }
-
 impl VolunteerDisclosure {
     fn validate(&self, index: usize) -> Result<(), VolunteerBriefValidationError> {
         if self.entity.trim().is_empty() {
@@ -811,35 +951,50 @@ impl VolunteerDisclosure {
         Ok(())
     }
 }
-
 /// Disclosure type enumeration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    feature = "json",
-    norito(tag = "disclosure", content = "value", rename_all = "kebab-case")
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
+#[norito(tag = "disclosure", content = "value", rename_all = "kebab-case")]
 pub enum VolunteerDisclosureType {
     /// Financial disclosure.
-    #[cfg_attr(feature = "json", norito(rename = "financial"))]
+    #[norito(rename = "financial")]
     Financial,
     /// Employment relationship.
-    #[cfg_attr(feature = "json", norito(rename = "employment"))]
+    #[norito(rename = "employment")]
     Employment,
     /// Governance/board position.
-    #[cfg_attr(feature = "json", norito(rename = "governance"))]
+    #[norito(rename = "governance")]
     Governance,
     /// Familial relationship.
-    #[cfg_attr(feature = "json", norito(rename = "family"))]
+    #[norito(rename = "family")]
     Family,
     /// Other disclosure category.
-    #[cfg_attr(feature = "json", norito(rename = "other"))]
+    #[norito(rename = "other")]
     Other,
 }
-
 /// Moderation metadata capturing off-topic or triage notes.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct VolunteerBriefModeration {
     /// Whether the submission is considered off-topic.
     #[norito(default)]
@@ -851,7 +1006,6 @@ pub struct VolunteerBriefModeration {
     #[norito(default)]
     pub notes: Option<String>,
 }
-
 impl VolunteerBriefModeration {
     fn validate(&self) -> Result<(), VolunteerBriefValidationError> {
         if let Some(notes) = &self.notes {
@@ -863,35 +1017,40 @@ impl VolunteerBriefModeration {
         Ok(())
     }
 }
-
 /// Moderation tags available to reviewers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(
-    feature = "json",
-    norito(tag = "tag", content = "value", rename_all = "kebab-case")
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
+#[norito(tag = "tag", content = "value", rename_all = "kebab-case")]
 pub enum VolunteerModerationTag {
     /// Duplicate submission.
-    #[cfg_attr(feature = "json", norito(rename = "duplicate"))]
+    #[norito(rename = "duplicate")]
     Duplicate,
     /// Needs translation before publishing.
-    #[cfg_attr(feature = "json", norito(rename = "needs-translation"))]
+    #[norito(rename = "needs-translation")]
     NeedsTranslation,
     /// Requires follow-up with the author.
-    #[cfg_attr(feature = "json", norito(rename = "needs-follow-up"))]
+    #[norito(rename = "needs-follow-up")]
     NeedsFollowUp,
     /// Detected spam.
-    #[cfg_attr(feature = "json", norito(rename = "spam"))]
+    #[norito(rename = "spam")]
     Spam,
     /// Indicates astroturfing behaviour.
-    #[cfg_attr(feature = "json", norito(rename = "astroturf"))]
+    #[norito(rename = "astroturf")]
     Astroturf,
     /// Escalated policy concern.
-    #[cfg_attr(feature = "json", norito(rename = "policy-escalation"))]
+    #[norito(rename = "policy-escalation")]
     PolicyEscalation,
 }
-
 /// Validation errors returned by [`VolunteerBriefV1::validate`].
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum VolunteerBriefValidationError {
@@ -1001,13 +1160,22 @@ pub enum VolunteerBriefValidationError {
         length: usize,
     },
 }
-
 /// Schema version for [`ReviewPanelSummaryV1`].
 pub const REVIEW_PANEL_SUMMARY_VERSION_V1: u16 = 1;
-
 /// Neutral referendum summary emitted by the review panel workflow (MINFO-4a).
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::ministry::ReviewPanelSummaryV1")]
 pub struct ReviewPanelSummaryV1 {
     /// Schema version; must equal [`REVIEW_PANEL_SUMMARY_VERSION_V1`].
     pub version: u16,
@@ -1036,10 +1204,18 @@ pub struct ReviewPanelSummaryV1 {
     #[norito(default)]
     pub warnings: Vec<String>,
 }
-
 /// Summary text emitted by the review panel.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct ReviewPanelOverview {
     /// Title for the referendum packet.
     pub title: String,
@@ -1048,10 +1224,18 @@ pub struct ReviewPanelOverview {
     /// Notes about how the panel expects the policy jury to proceed.
     pub decision_context: String,
 }
-
 /// Count of briefs/fact rows per stance (support/oppose/context).
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct ReviewPanelStanceCount {
     /// Stance label (`support`, `oppose`, `context`).
     pub stance: String,
@@ -1060,10 +1244,18 @@ pub struct ReviewPanelStanceCount {
     /// Number of fact rows collected for this stance.
     pub fact_row_count: u32,
 }
-
 /// Highlight summarising a specific fact row or evidence bundle.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct ReviewPanelHighlight {
     /// Stable highlight identifier (e.g., `support-1`).
     pub id: String,
@@ -1077,10 +1269,18 @@ pub struct ReviewPanelHighlight {
     #[norito(default)]
     pub citations: Vec<ReviewPanelCitation>,
 }
-
 /// Citation referencing volunteer facts, AI manifests, or proposal evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct ReviewPanelCitation {
     /// Citation classification.
     pub kind: ReviewPanelCitationKind,
@@ -1090,10 +1290,19 @@ pub struct ReviewPanelCitation {
     #[norito(default)]
     pub uri: Option<String>,
 }
-
 /// Citation kinds used in review panel summaries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 #[norito(tag = "kind", content = "value", rename_all = "kebab-case")]
 pub enum ReviewPanelCitationKind {
     /// Citation references a volunteer fact row.
@@ -1103,13 +1312,21 @@ pub enum ReviewPanelCitationKind {
     /// Citation references an evidence attachment from the proposal.
     ProposalEvidence,
 }
-
 /// Reference to the reproducibility manifest used by the panel.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct ReviewPanelAiEvidence {
     /// Manifest UUID referenced by the panel.
-    #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
+    #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub manifest_id: [u8; 16],
     /// Runner version string.
     pub runtime_version: String,
@@ -1120,10 +1337,18 @@ pub struct ReviewPanelAiEvidence {
     /// Escalation threshold used by the AI committee (basis points).
     pub escalate_threshold: u16,
 }
-
 /// Metadata about volunteer briefs feeding the neutral summary.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct ReviewPanelVolunteerReference {
     /// Volunteer brief identifier.
     pub brief_id: String,
@@ -1136,13 +1361,22 @@ pub struct ReviewPanelVolunteerReference {
     /// Number of fact rows that included citations.
     pub cited_rows: u32,
 }
-
 /// Schema version for [`ReferendumPacketV1`].
 pub const REFERENDUM_PACKET_VERSION_V1: u16 = 1;
-
 /// Complete referendum dossier emitted after the review panel workflow (MINFO-4).
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::ministry::ReferendumPacketV1")]
 pub struct ReferendumPacketV1 {
     /// Schema version; must equal [`REFERENDUM_PACKET_VERSION_V1`].
     pub version: u16,
@@ -1158,10 +1392,18 @@ pub struct ReferendumPacketV1 {
     /// Hash-family impact summary derived from the duplicate registry + policy snapshot.
     pub impact_summary: ReferendumImpactSummary,
 }
-
 /// Evidence describing the panel sortition draw.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct ReferendumSortitionEvidence {
     /// Sortition algorithm identifier.
     pub algorithm: String,
@@ -1178,10 +1420,18 @@ pub struct ReferendumSortitionEvidence {
     /// Number of eligible members considered by the draw.
     pub eligible_members: u32,
 }
-
 /// Selected panelist plus the data required to audit their slot.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct ReferendumPanelist {
     /// Stable roster identifier.
     pub member_id: String,
@@ -1213,10 +1463,18 @@ pub struct ReferendumPanelist {
     #[norito(default)]
     pub merkle_proof: Vec<String>,
 }
-
 /// Impact summary derived from `cargo xtask ministry-agenda impact`.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct ReferendumImpactSummary {
     /// RFC3339 timestamp when the impact report was generated.
     pub report_generated_at: String,
@@ -1233,10 +1491,18 @@ pub struct ReferendumImpactSummary {
     #[norito(default)]
     pub conflicts: Vec<ReferendumImpactConflict>,
 }
-
 /// Aggregate impact stats for a single hash family.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct ReferendumImpactHashFamily {
     /// Hash family label (e.g., `blake3-256`).
     pub hash_family: String,
@@ -1247,10 +1513,18 @@ pub struct ReferendumImpactHashFamily {
     /// Policy conflicts for the family.
     pub policy_conflicts: u32,
 }
-
 /// Detailed conflict row mirroring the impact report structure.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
 pub struct ReferendumImpactConflict {
     /// Source of the conflict (duplicate registry or policy snapshot).
     pub source: ReferendumImpactConflictSource,
@@ -1265,11 +1539,20 @@ pub struct ReferendumImpactConflict {
     #[norito(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
-
 /// Conflict source enumeration mirrored from the impact report helper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(feature = "json", norito(tag = "source", content = "value"))]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(tag = "source", content = "value")]
 #[norito(rename_all = "snake_case")]
 pub enum ReferendumImpactConflictSource {
     /// Fingerprint already exists in the duplicate registry.
@@ -1277,7 +1560,6 @@ pub enum ReferendumImpactConflictSource {
     /// Fingerprint already exists within the policy snapshot.
     PolicySnapshot,
 }
-
 /// Re-export commonly used ministry types.
 pub mod prelude {
     pub use super::{
@@ -1295,15 +1577,11 @@ pub mod prelude {
     };
 }
 
-#[cfg(feature = "json")]
 mod json {
-    use norito::json::{self, JsonSerialize, Parser};
-
     use super::{AgendaEvidenceKind, AgendaProposalAction};
-
+    use norito::json::{self, BoundedJsonError, JsonSerialize, JsonWriteSink, Parser};
     pub mod action {
         use super::*;
-
         #[allow(clippy::trivially_copy_pass_by_ref)] // Norito serializer signature
         pub fn serialize(value: &AgendaProposalAction, out: &mut String) {
             let label = match value {
@@ -1313,7 +1591,18 @@ mod json {
             };
             JsonSerialize::json_serialize(label, out);
         }
-
+        #[allow(clippy::trivially_copy_pass_by_ref)]
+        pub fn serialize_bounded(
+            value: &AgendaProposalAction,
+            out: &mut dyn JsonWriteSink,
+        ) -> Result<(), BoundedJsonError> {
+            let label = match value {
+                AgendaProposalAction::AddToDenylist => "add-to-denylist",
+                AgendaProposalAction::RemoveFromDenylist => "remove-from-denylist",
+                AgendaProposalAction::AmendPolicy => "amend-policy",
+            };
+            label.json_serialize_to(out)
+        }
         pub fn deserialize(parser: &mut Parser<'_>) -> Result<AgendaProposalAction, json::Error> {
             let label = parser.parse_string()?;
             match label.as_str() {
@@ -1324,10 +1613,8 @@ mod json {
             }
         }
     }
-
     pub mod evidence_kind {
         use super::*;
-
         #[allow(clippy::trivially_copy_pass_by_ref)] // Norito serializer signature
         pub fn serialize(value: &AgendaEvidenceKind, out: &mut String) {
             let label = match value {
@@ -1338,7 +1625,19 @@ mod json {
             };
             JsonSerialize::json_serialize(label, out);
         }
-
+        #[allow(clippy::trivially_copy_pass_by_ref)]
+        pub fn serialize_bounded(
+            value: &AgendaEvidenceKind,
+            out: &mut dyn JsonWriteSink,
+        ) -> Result<(), BoundedJsonError> {
+            let label = match value {
+                AgendaEvidenceKind::Url => "url",
+                AgendaEvidenceKind::ToriiCase => "torii-case",
+                AgendaEvidenceKind::SorafsCid => "sorafs-cid",
+                AgendaEvidenceKind::Attachment => "attachment",
+            };
+            label.json_serialize_to(out)
+        }
         pub fn deserialize(parser: &mut Parser<'_>) -> Result<AgendaEvidenceKind, json::Error> {
             let label = parser.parse_string()?;
             match label.as_str() {
@@ -1351,13 +1650,10 @@ mod json {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use norito::{decode_from_bytes, json, to_bytes};
-
     use super::*;
-
+    use norito::{decode_from_bytes, json, to_bytes};
     fn sample_review_summary() -> ReviewPanelSummaryV1 {
         ReviewPanelSummaryV1 {
             version: REVIEW_PANEL_SUMMARY_VERSION_V1,
@@ -1413,7 +1709,6 @@ mod tests {
             warnings: vec!["context briefs missing".into()],
         }
     }
-
     #[test]
     fn transparency_release_roundtrips() {
         let payload = TransparencyReleaseV1 {
@@ -1429,7 +1724,6 @@ mod tests {
             decode_from_bytes(&bytes).expect("decode transparency payload");
         assert_eq!(payload, decoded);
     }
-
     fn sample_proposal() -> AgendaProposalV1 {
         AgendaProposalV1 {
             version: AGENDA_PROPOSAL_VERSION_V1,
@@ -1474,13 +1768,49 @@ mod tests {
             duplicates: vec!["AC-2025-014".into()],
         }
     }
-
     #[test]
     fn agenda_proposal_validate_succeeds() {
         let proposal = sample_proposal();
         assert!(proposal.validate().is_ok());
-    }
 
+        {
+            let ordinary = json::to_json(&proposal).expect("serialize agenda proposal JSON");
+            assert_eq!(
+                json::to_json_bounded(&proposal, ordinary.len())
+                    .expect("serialize proposal at exact JSON limit"),
+                ordinary
+            );
+            assert_eq!(
+                json::to_json_bounded(&proposal, ordinary.len() - 1),
+                Err(json::BoundedJsonError::BodyTooLarge)
+            );
+        }
+    }
+    #[test]
+    fn agenda_proposal_requires_exact_id_and_canonical_labels() {
+        assert!(is_valid_agenda_proposal_id("AC-2026-001"));
+        for proposal_id in ["AC-2026-01", "AC-2026-0001", " AC-2026-001", "AC-202A-001"] {
+            assert!(!is_valid_agenda_proposal_id(proposal_id));
+            let mut proposal = sample_proposal();
+            proposal.proposal_id = proposal_id.to_owned();
+            assert!(matches!(
+                proposal.validate(),
+                Err(AgendaProposalValidationError::InvalidProposalIdFormat { .. })
+            ));
+        }
+        let mut proposal = sample_proposal();
+        proposal.tags = vec![" CSAM ".to_owned()];
+        assert!(matches!(
+            proposal.validate(),
+            Err(AgendaProposalValidationError::InvalidTag { .. })
+        ));
+        let mut proposal = sample_proposal();
+        proposal.language = " en ".to_owned();
+        assert!(matches!(
+            proposal.validate(),
+            Err(AgendaProposalValidationError::InvalidLanguageTag { .. })
+        ));
+    }
     #[test]
     fn agenda_proposal_rejects_duplicate_targets() {
         let mut proposal = sample_proposal();
@@ -1491,7 +1821,6 @@ mod tests {
             AgendaProposalValidationError::DuplicateTarget { .. }
         ));
     }
-
     #[test]
     fn agenda_proposal_json_matches_external_schema() {
         let proposal = sample_proposal();
@@ -1503,7 +1832,24 @@ mod tests {
             norito::json::from_str(&json).expect("deserialize agenda proposal JSON");
         assert_eq!(decoded, proposal);
     }
-
+    #[test]
+    fn agenda_proposal_json_rejects_unknown_top_level_and_nested_fields() {
+        let proposal = sample_proposal();
+        let mut top_level = json::to_value(&proposal).expect("agenda proposal JSON value");
+        top_level
+            .as_object_mut()
+            .expect("agenda proposal object")
+            .insert("private_key".to_owned(), json::Value::from("secret"));
+        assert!(json::from_value::<AgendaProposalV1>(top_level).is_err());
+        let mut nested = json::to_value(&proposal).expect("agenda proposal JSON value");
+        nested
+            .as_object_mut()
+            .and_then(|proposal| proposal.get_mut("summary"))
+            .and_then(json::Value::as_object_mut)
+            .expect("agenda proposal summary")
+            .insert("privateKey".to_owned(), json::Value::from("secret"));
+        assert!(json::from_value::<AgendaProposalV1>(nested).is_err());
+    }
     #[test]
     fn review_panel_summary_roundtrips() {
         let summary = sample_review_summary();
@@ -1512,7 +1858,6 @@ mod tests {
             decode_from_bytes(&bytes).expect("decode review panel summary");
         assert_eq!(summary, decoded);
     }
-
     fn sample_volunteer_brief() -> VolunteerBriefV1 {
         VolunteerBriefV1 {
             version: VOLUNTEER_BRIEF_VERSION_V1,
@@ -1567,13 +1912,11 @@ mod tests {
             },
         }
     }
-
     #[test]
     fn volunteer_brief_validation_succeeds() {
         let brief = sample_volunteer_brief();
         assert!(brief.validate().is_ok());
     }
-
     #[test]
     fn volunteer_brief_requires_disclosure_or_certification() {
         let mut brief = sample_volunteer_brief();
@@ -1585,7 +1928,6 @@ mod tests {
             VolunteerBriefValidationError::MissingDisclosureOrCertification
         ));
     }
-
     #[test]
     fn volunteer_brief_rejects_duplicate_claim_ids() {
         let mut brief = sample_volunteer_brief();
@@ -1600,7 +1942,6 @@ mod tests {
             VolunteerBriefValidationError::DuplicateFactClaimId { .. }
         ));
     }
-
     fn sample_referendum_packet() -> ReferendumPacketV1 {
         ReferendumPacketV1 {
             version: REFERENDUM_PACKET_VERSION_V1,
@@ -1678,7 +2019,6 @@ mod tests {
             },
         }
     }
-
     #[test]
     fn referendum_packet_roundtrips() {
         let packet = sample_referendum_packet();
@@ -1686,5 +2026,23 @@ mod tests {
         let decoded: ReferendumPacketV1 =
             decode_from_bytes(&bytes).expect("decode referendum packet");
         assert_eq!(packet, decoded);
+    }
+}
+
+#[cfg(test)]
+mod additional_frame_owner_identity_tests {
+    //! Typed frame contracts observed with the original codec.
+
+    #[test]
+    fn captured_additional_frame_owner_identities() {
+        crate::frame_owner_identity_tests::assert_bidirectional::<
+            crate::ministry::ReferendumPacketV1,
+        >("iroha_data_model::ministry::ReferendumPacketV1");
+        crate::frame_owner_identity_tests::assert_bidirectional::<
+            crate::ministry::ReviewPanelSummaryV1,
+        >("iroha_data_model::ministry::ReviewPanelSummaryV1");
+        crate::frame_owner_identity_tests::assert_bidirectional::<
+            crate::ministry::TransparencyReleaseV1,
+        >("iroha_data_model::ministry::TransparencyReleaseV1");
     }
 }

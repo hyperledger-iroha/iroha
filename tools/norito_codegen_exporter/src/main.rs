@@ -1,20 +1,12 @@
-//! Export Norito metadata for the Android codegen documentation pipeline (AND3).
+//! Export Norito metadata for SDK code generation and documentation.
 //!
-//! The current implementation focuses on surfacing a deterministic manifest of
-//! all built-in instructions plus placeholder builder metadata. Follow-ups will
-//! extend this binary with richer doc extraction, Kotlin references, and live
-//! Norito payload fixtures.
-
-use std::{
-    any::TypeId,
-    collections::HashMap,
-    fs,
-    path::{Path, PathBuf},
-};
-
+//! This binary emits deterministic instruction and builder metadata. The
+//! package library also owns canonical Norito RPC fixture generation and
+//! verification so SDK pipelines and repository automation share one
+//! implementation.
 use anyhow::{Context, Result};
 use clap::Parser;
-use iroha_data_model::{instruction_registry, isi::InstructionRegistry, prelude as dm};
+use iroha_data_model::{instruction_registry, isi::InstructionRegistry};
 use iroha_schema::{
     ArrayMeta, BitmapMeta, EnumMeta, IntoSchema, MapMeta, MetaMapEntry, Metadata, NamedFieldsMeta,
     ResultMeta, UnnamedFieldsMeta,
@@ -24,66 +16,29 @@ use norito::{
     json::{self, Map, Number, Value},
 };
 use sha2::{Digest, Sha256};
+use std::{
+    any::TypeId,
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-
 macro_rules! for_each_instruction_type {
     ($macro:ident) => {
-        $macro!(iroha_data_model::isi::RegisterPeerWithPop);
-        $macro!(iroha_data_model::isi::Register<dm::Domain>);
-        $macro!(iroha_data_model::isi::Register<dm::Account>);
-        $macro!(iroha_data_model::isi::Register<dm::AssetDefinition>);
-        $macro!(iroha_data_model::isi::Register<dm::Nft>);
-        $macro!(iroha_data_model::isi::Register<dm::Role>);
-        $macro!(iroha_data_model::isi::Register<dm::Trigger>);
         $macro!(iroha_data_model::isi::RegisterBox);
-        $macro!(iroha_data_model::isi::Unregister<dm::Peer>);
-        $macro!(iroha_data_model::isi::Unregister<dm::Domain>);
-        $macro!(iroha_data_model::isi::Unregister<dm::Account>);
-        $macro!(iroha_data_model::isi::Unregister<dm::AssetDefinition>);
-        $macro!(iroha_data_model::isi::Unregister<dm::Nft>);
-        $macro!(iroha_data_model::isi::Unregister<dm::Role>);
-        $macro!(iroha_data_model::isi::Unregister<dm::Trigger>);
         $macro!(iroha_data_model::isi::UnregisterBox);
-        $macro!(iroha_data_model::isi::Mint<dm::Numeric, dm::Asset>);
-        $macro!(iroha_data_model::isi::Mint<u32, dm::Trigger>);
         $macro!(iroha_data_model::isi::MintBox);
-        $macro!(iroha_data_model::isi::Burn<dm::Numeric, dm::Asset>);
-        $macro!(iroha_data_model::isi::Burn<u32, dm::Trigger>);
         $macro!(iroha_data_model::isi::BurnBox);
-        $macro!(iroha_data_model::isi::Transfer<dm::Account, dm::DomainId, dm::Account>);
-        $macro!(iroha_data_model::isi::Transfer<dm::Account, dm::AssetDefinitionId, dm::Account>);
-        $macro!(iroha_data_model::isi::Transfer<dm::Asset, dm::Numeric, dm::Account>);
-        $macro!(iroha_data_model::isi::Transfer<dm::Account, dm::NftId, dm::Account>);
         $macro!(iroha_data_model::isi::transfer::TransferAssetBatch);
         $macro!(iroha_data_model::isi::TransferBox);
         $macro!(iroha_data_model::isi::repo::RepoInstructionBox);
-        $macro!(iroha_data_model::isi::repo::RepoIsi);
-        $macro!(iroha_data_model::isi::repo::ReverseRepoIsi);
         $macro!(iroha_data_model::isi::settlement::SettlementInstructionBox);
-        $macro!(iroha_data_model::isi::settlement::DvpIsi);
-        $macro!(iroha_data_model::isi::settlement::PvpIsi);
         $macro!(iroha_data_model::isi::SetParameter);
-        $macro!(iroha_data_model::isi::SetKeyValue<dm::Domain>);
-        $macro!(iroha_data_model::isi::SetKeyValue<dm::Account>);
-        $macro!(iroha_data_model::isi::SetKeyValue<dm::AssetDefinition>);
-        $macro!(iroha_data_model::isi::SetKeyValue<dm::Nft>);
-        $macro!(iroha_data_model::isi::SetKeyValue<dm::Trigger>);
         $macro!(iroha_data_model::isi::SetKeyValueBox);
         $macro!(iroha_data_model::isi::SetAssetKeyValue);
-        $macro!(iroha_data_model::isi::RemoveKeyValue<dm::Domain>);
-        $macro!(iroha_data_model::isi::RemoveKeyValue<dm::Account>);
-        $macro!(iroha_data_model::isi::RemoveKeyValue<dm::AssetDefinition>);
-        $macro!(iroha_data_model::isi::RemoveKeyValue<dm::Nft>);
-        $macro!(iroha_data_model::isi::RemoveKeyValue<dm::Trigger>);
         $macro!(iroha_data_model::isi::RemoveKeyValueBox);
         $macro!(iroha_data_model::isi::RemoveAssetKeyValue);
-        $macro!(iroha_data_model::isi::Grant<dm::Permission, dm::Account>);
-        $macro!(iroha_data_model::isi::Grant<dm::RoleId, dm::Account>);
-        $macro!(iroha_data_model::isi::Grant<dm::Permission, dm::Role>);
         $macro!(iroha_data_model::isi::GrantBox);
-        $macro!(iroha_data_model::isi::Revoke<dm::Permission, dm::Account>);
-        $macro!(iroha_data_model::isi::Revoke<dm::RoleId, dm::Account>);
-        $macro!(iroha_data_model::isi::Revoke<dm::Permission, dm::Role>);
         $macro!(iroha_data_model::isi::RevokeBox);
         $macro!(iroha_data_model::isi::ExecuteTrigger);
         $macro!(iroha_data_model::isi::Upgrade);
@@ -92,6 +47,8 @@ macro_rules! for_each_instruction_type {
         $macro!(iroha_data_model::isi::verifying_keys::RegisterVerifyingKey);
         $macro!(iroha_data_model::isi::verifying_keys::UpdateVerifyingKey);
         $macro!(iroha_data_model::isi::sorafs::RegisterPinManifest);
+        $macro!(iroha_data_model::isi::sorafs::AssertSorafsPublicationV1);
+        $macro!(iroha_data_model::isi::sorafs::InitializeSorafsProviderAdmissionV1);
         $macro!(iroha_data_model::isi::sorafs::ApprovePinManifest);
         $macro!(iroha_data_model::isi::sorafs::RetirePinManifest);
         $macro!(iroha_data_model::isi::sorafs::BindManifestAlias);
@@ -100,10 +57,24 @@ macro_rules! for_each_instruction_type {
         $macro!(iroha_data_model::isi::sorafs::RegisterCapacityDispute);
         $macro!(iroha_data_model::isi::sorafs::IssueReplicationOrder);
         $macro!(iroha_data_model::isi::sorafs::CompleteReplicationOrder);
+        $macro!(iroha_data_model::isi::sorafs::ReviseReplicationOrderAssignments);
+        $macro!(iroha_data_model::isi::sorafs::ExpireReplicationOrder);
+        $macro!(iroha_data_model::isi::sorafs::RegisterProviderOwner);
+        $macro!(iroha_data_model::isi::sorafs::UnregisterProviderOwner);
+        $macro!(iroha_data_model::isi::sorafs::SetProviderIngestCompletionAuthority);
+        $macro!(iroha_data_model::isi::sorafs::RevokeProviderIngestCompletionAuthority);
         $macro!(iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode);
         $macro!(iroha_data_model::isi::smart_contract_code::DeactivateContractInstance);
         $macro!(iroha_data_model::isi::smart_contract_code::ActivateContractInstance);
+        $macro!(iroha_data_model::isi::smart_contract_code::SetContractParliamentDelegation);
+        $macro!(iroha_data_model::isi::smart_contract_code::OfferContractOwnership);
+        $macro!(iroha_data_model::isi::smart_contract_code::AcceptContractOwnership);
+        $macro!(iroha_data_model::isi::smart_contract_code::CancelContractOwnershipOffer);
+        $macro!(iroha_data_model::isi::smart_contract_code::CommitContractDeployment);
         $macro!(iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes);
+        $macro!(iroha_data_model::isi::smart_contract_code::UploadSmartContractCodeChunk);
+        $macro!(iroha_data_model::isi::smart_contract_code::FinalizeSmartContractCodeUpload);
+        $macro!(iroha_data_model::isi::smart_contract_code::CancelSmartContractCodeUpload);
         $macro!(iroha_data_model::isi::smart_contract_code::RemoveSmartContractBytes);
         $macro!(iroha_data_model::isi::zk::VerifyProof);
         $macro!(iroha_data_model::isi::kaigi::CreateKaigi);
@@ -113,28 +84,28 @@ macro_rules! for_each_instruction_type {
         $macro!(iroha_data_model::isi::kaigi::RecordKaigiUsage);
         $macro!(iroha_data_model::isi::kaigi::SetKaigiRelayManifest);
         $macro!(iroha_data_model::isi::kaigi::RegisterKaigiRelay);
+        $macro!(iroha_data_model::isi::kaigi::UnregisterKaigiRelay);
+        $macro!(iroha_data_model::isi::kaigi::ReportKaigiRelayHealth);
         $macro!(iroha_data_model::isi::zk::RegisterZkAsset);
         $macro!(iroha_data_model::isi::zk::ScheduleConfidentialPolicyTransition);
         $macro!(iroha_data_model::isi::zk::CancelConfidentialPolicyTransition);
-        $macro!(iroha_data_model::isi::zk::Shield);
-        $macro!(iroha_data_model::isi::zk::ZkTransfer);
-        $macro!(iroha_data_model::isi::zk::Unshield);
         $macro!(iroha_data_model::isi::zk::CreateElection);
         $macro!(iroha_data_model::isi::zk::SubmitBallot);
         $macro!(iroha_data_model::isi::zk::FinalizeElection);
         $macro!(iroha_data_model::isi::ministry::SubmitAgendaProposal);
         $macro!(iroha_data_model::isi::governance::ProposeDeployContract);
+        $macro!(iroha_data_model::isi::governance::ProposeContractLifecycleGovernance);
+        $macro!(iroha_data_model::isi::governance::ProposeContractEmergencyHold);
+        $macro!(iroha_data_model::isi::governance::ProposeGlobalDataTriggerPermissionGovernance);
         $macro!(iroha_data_model::isi::governance::CastZkBallot);
         $macro!(iroha_data_model::isi::governance::CastPlainBallot);
-        $macro!(iroha_data_model::isi::governance::EnactReferendum);
-        $macro!(iroha_data_model::isi::governance::FinalizeReferendum);
-        $macro!(iroha_data_model::isi::governance::PersistCouncilForEpoch);
-        $macro!(iroha_data_model::isi::runtime_upgrade::ProposeRuntimeUpgrade);
-        $macro!(iroha_data_model::isi::runtime_upgrade::ActivateRuntimeUpgrade);
-        $macro!(iroha_data_model::isi::runtime_upgrade::CancelRuntimeUpgrade);
+        $macro!(iroha_data_model::isi::governance::UpdatePlainConviction);
+        $macro!(iroha_data_model::isi::governance::CreateParliamentGovernanceAttemptV1);
+        $macro!(iroha_data_model::isi::governance::SubmitParliamentLifecycleTransitionV1);
+        $macro!(iroha_data_model::isi::runtime_upgrade::AttestRuntimeSupportV1);
+        $macro!(iroha_data_model::isi::runtime_upgrade::ContainRuntimeV1);
     };
 }
-
 /// Command line arguments accepted by the exporter.
 #[derive(Parser, Debug)]
 #[command(
@@ -161,16 +132,13 @@ struct Args {
     #[arg(long)]
     pretty: bool,
 }
-
 fn main() -> Result<()> {
     let args = Args::parse();
-    run(args)
+    run(&args)
 }
-
-fn run(args: Args) -> Result<()> {
+fn run(args: &Args) -> Result<()> {
     fs::create_dir_all(&args.out)
         .with_context(|| format!("create output directory {}", args.out.display()))?;
-
     let registry = instruction_registry::default();
     let doc_index = if let Some(doc_path) = &args.doc_json {
         Some(
@@ -184,11 +152,9 @@ fn run(args: Args) -> Result<()> {
     let timestamp = OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .context("format timestamp")?;
-
     let manifest = build_manifest(&specs, &timestamp);
     let manifest_path = args.out.join("instruction_manifest.json");
     write_json_with_digest(&manifest_path, &manifest, args.pretty)?;
-
     let builder_index = build_builder_index(
         &specs,
         &timestamp,
@@ -198,16 +164,12 @@ fn run(args: Args) -> Result<()> {
     );
     let builder_index_path = args.out.join("builder_index.json");
     write_json_with_digest(&builder_index_path, &builder_index, args.pretty)?;
-
     let examples_dir = args.out.join("instruction_examples");
     write_examples(&examples_dir, &specs, &timestamp, args.pretty)?;
-
     Ok(())
 }
-
 type TypeIndex = HashMap<TypeId, MetaMapEntry>;
 type DocIndex = HashMap<String, String>;
-
 #[derive(JsonDeserialize)]
 struct RustdocCrate {
     #[norito(default)]
@@ -215,24 +177,15 @@ struct RustdocCrate {
     #[norito(default)]
     index: HashMap<String, RustdocItem>,
 }
-
 #[derive(JsonDeserialize)]
 struct RustdocPath {
-    #[allow(dead_code)]
-    #[norito(default)]
-    crate_id: u32,
     path: Vec<String>,
-    #[allow(dead_code)]
-    #[norito(default)]
-    kind: String,
 }
-
 #[derive(JsonDeserialize)]
 struct RustdocItem {
     #[norito(default)]
     docs: Option<String>,
 }
-
 #[derive(Debug, Clone)]
 struct InstructionSpec {
     discriminant: String,
@@ -241,14 +194,13 @@ struct InstructionSpec {
     layout: Value,
     documentation: String,
 }
-
 impl InstructionSpec {
     fn new<T>(registry: &InstructionRegistry, docs: Option<&DocIndex>) -> Self
     where
         T: IntoSchema + 'static,
     {
         let type_name = std::any::type_name::<T>();
-        let wire_id = registry.wire_id(type_name).unwrap_or(type_name).to_owned();
+        let wire_id = required_instruction_wire_id(registry, type_name).to_owned();
         let layout = layout_for::<T>();
         let schema_hash_hex = hex_lower(&norito::core::type_name_schema_hash::<T>());
         let documentation = docs
@@ -268,7 +220,6 @@ impl InstructionSpec {
             documentation,
         }
     }
-
     fn manifest_value(&self) -> Value {
         object([
             (
@@ -287,7 +238,6 @@ impl InstructionSpec {
             ),
         ])
     }
-
     fn builder_value(&self, package: &str, stability: &str, features: &[String]) -> Value {
         let builder_name = self.builder_name();
         object([
@@ -309,7 +259,6 @@ impl InstructionSpec {
             ),
         ])
     }
-
     fn example_value(&self, timestamp: &str) -> Value {
         object([
             (
@@ -321,12 +270,18 @@ impl InstructionSpec {
             ("layout".into(), self.layout.clone()),
         ])
     }
-
     fn builder_name(&self) -> String {
         format!("{}Builder", sanitize_identifier(self.type_name))
     }
 }
-
+fn required_instruction_wire_id(
+    registry: &InstructionRegistry,
+    type_name: &'static str,
+) -> &'static str {
+    registry.wire_id(type_name).unwrap_or_else(|| {
+        panic!("instruction type `{type_name}` has no registered V1 wire identifier")
+    })
+}
 fn build_manifest(specs: &[InstructionSpec], timestamp: &str) -> Value {
     object([
         ("version".into(), Value::Number(Number::U64(1))),
@@ -337,7 +292,6 @@ fn build_manifest(specs: &[InstructionSpec], timestamp: &str) -> Value {
         ),
     ])
 }
-
 fn build_builder_index(
     specs: &[InstructionSpec],
     timestamp: &str,
@@ -360,23 +314,20 @@ fn build_builder_index(
         ),
     ])
 }
-
 fn builder_notes(package: &str, builder_name: &str, layout: &Value) -> String {
     let fqcn = if package.is_empty() {
         builder_name.to_owned()
     } else {
         format!("{package}.{builder_name}")
     };
-    match describe_layout(layout) {
-        Some(summary) => format!("Builder `{fqcn}` — {summary}"),
-        None => format!("Builder `{fqcn}`"),
-    }
+    describe_layout(layout).map_or_else(
+        || format!("Builder `{fqcn}`"),
+        |summary| format!("Builder `{fqcn}` — {summary}"),
+    )
 }
-
 fn layout_documentation(layout: &Value) -> Option<String> {
     describe_layout(layout).map(|summary| format!("Schema summary: {summary}."))
 }
-
 fn describe_layout(layout: &Value) -> Option<String> {
     let kind = layout.get("kind")?.as_str()?;
     match kind {
@@ -386,9 +337,10 @@ fn describe_layout(layout: &Value) -> Option<String> {
         "array" => {
             let ty = layout.get("type").and_then(Value::as_str)?;
             let len = layout.get("len").and_then(Value::as_u64);
-            let descr = len
-                .map(|len| format!("array[{len}] of {ty}"))
-                .unwrap_or_else(|| format!("array of {ty}"));
+            let descr = len.map_or_else(
+                || format!("array of {ty}"),
+                |len| format!("array[{len}] of {ty}"),
+            );
             Some(descr)
         }
         "vec" => layout
@@ -424,7 +376,6 @@ fn describe_layout(layout: &Value) -> Option<String> {
         other => Some(format!("layout kind `{other}`")),
     }
 }
-
 fn summarize_fields(layout: &Value, label: &str) -> Option<String> {
     let fields = layout.get("fields")?.as_array()?;
     if fields.is_empty() {
@@ -449,7 +400,6 @@ fn summarize_fields(layout: &Value, label: &str) -> Option<String> {
         Some(format!("{label} fields: {}", parts.join(", ")))
     }
 }
-
 fn summarize_enum(layout: &Value) -> Option<String> {
     let variants = layout.get("variants")?.as_array()?;
     if variants.is_empty() {
@@ -475,7 +425,6 @@ fn summarize_enum(layout: &Value) -> Option<String> {
         Some(format!("enum variants: {}", parts.join(", ")))
     }
 }
-
 fn summarize_bitmap(layout: &Value) -> Option<String> {
     let repr = layout.get("repr").and_then(Value::as_str)?;
     let masks = layout.get("masks")?.as_array()?;
@@ -495,7 +444,6 @@ fn summarize_bitmap(layout: &Value) -> Option<String> {
         format!("bitmap<{repr}> masks: {}", mask_labels.join(", "))
     })
 }
-
 fn load_doc_index(path: &Path) -> Result<DocIndex> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let parsed: RustdocCrate =
@@ -522,7 +470,6 @@ fn load_doc_index(path: &Path) -> Result<DocIndex> {
     }
     Ok(docs)
 }
-
 fn gather_instruction_specs(
     registry: &InstructionRegistry,
     docs: Option<&DocIndex>,
@@ -537,27 +484,24 @@ fn gather_instruction_specs(
     specs.sort_by(|a, b| a.discriminant.cmp(&b.discriminant));
     specs
 }
-
 fn layout_for<T: IntoSchema + 'static>() -> Value {
     let schema = T::schema();
     let type_index: TypeIndex = schema.into_iter().collect();
     let type_id = TypeId::of::<T>();
-    let metadata = type_index
-        .get(&type_id)
-        .map(|entry| entry.metadata.clone())
-        .unwrap_or_else(|| {
+    let metadata = type_index.get(&type_id).map_or_else(
+        || {
             panic!(
                 "missing schema metadata for `{}`",
                 std::any::type_name::<T>()
             )
-        });
+        },
+        |entry| entry.metadata.clone(),
+    );
     metadata_to_value(&metadata, &type_index)
 }
-
 fn base_type_name(full: &str) -> &str {
-    full.split_once('<').map(|(head, _)| head).unwrap_or(full)
+    full.split_once('<').map_or(full, |(head, _)| head)
 }
-
 fn metadata_to_value(meta: &Metadata, index: &TypeIndex) -> Value {
     match meta {
         Metadata::Struct(named) => struct_metadata(named, index),
@@ -565,6 +509,10 @@ fn metadata_to_value(meta: &Metadata, index: &TypeIndex) -> Value {
         Metadata::Enum(enum_meta) => enum_metadata(enum_meta, index),
         Metadata::Int(mode) => object([
             ("kind".into(), Value::String("int".to_owned())),
+            ("mode".into(), Value::String(format!("{mode:?}"))),
+        ]),
+        Metadata::Float(mode) => object([
+            ("kind".into(), Value::String("float".to_owned())),
             ("mode".into(), Value::String(format!("{mode:?}"))),
         ]),
         Metadata::String => object([("kind".into(), Value::String("string".to_owned()))]),
@@ -577,7 +525,7 @@ fn metadata_to_value(meta: &Metadata, index: &TypeIndex) -> Value {
             ),
             (
                 "decimal_places".into(),
-                Value::Number(Number::U64(meta.decimal_places as u64)),
+                Value::Number(Number::U64(u64::from(meta.decimal_places))),
             ),
         ]),
         Metadata::Array(meta) => array_metadata(meta, index),
@@ -600,7 +548,6 @@ fn metadata_to_value(meta: &Metadata, index: &TypeIndex) -> Value {
         Metadata::Bitmap(meta) => bitmap_metadata(meta, index),
     }
 }
-
 fn struct_metadata(named: &NamedFieldsMeta, index: &TypeIndex) -> Value {
     object([
         ("kind".into(), Value::String("struct".to_owned())),
@@ -616,7 +563,6 @@ fn struct_metadata(named: &NamedFieldsMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-
 fn tuple_metadata(tuple: &UnnamedFieldsMeta, index: &TypeIndex) -> Value {
     object([
         ("kind".into(), Value::String("tuple".to_owned())),
@@ -633,7 +579,6 @@ fn tuple_metadata(tuple: &UnnamedFieldsMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-
 fn enum_metadata(enum_meta: &EnumMeta, index: &TypeIndex) -> Value {
     object([
         ("kind".into(), Value::String("enum".to_owned())),
@@ -646,13 +591,12 @@ fn enum_metadata(enum_meta: &EnumMeta, index: &TypeIndex) -> Value {
                     .map(|variant| {
                         let payload = variant
                             .ty
-                            .map(|ty| Value::String(lookup_type_name(index, ty)))
-                            .unwrap_or(Value::Null);
+                            .map_or(Value::Null, |ty| Value::String(lookup_type_name(index, ty)));
                         object([
                             ("tag".into(), Value::String(variant.tag.clone())),
                             (
                                 "discriminant".into(),
-                                Value::Number(Number::U64(variant.discriminant as u64)),
+                                Value::Number(Number::U64(u64::from(variant.discriminant))),
                             ),
                             ("payload".into(), payload),
                         ])
@@ -662,7 +606,6 @@ fn enum_metadata(enum_meta: &EnumMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-
 fn array_metadata(meta: &ArrayMeta, index: &TypeIndex) -> Value {
     object([
         ("kind".into(), Value::String("array".to_owned())),
@@ -670,10 +613,9 @@ fn array_metadata(meta: &ArrayMeta, index: &TypeIndex) -> Value {
             "type".into(),
             Value::String(lookup_type_name(index, meta.ty)),
         ),
-        ("len".into(), Value::Number(Number::U64(meta.len as u64))),
+        ("len".into(), Value::Number(Number::U128(meta.len))),
     ])
 }
-
 fn map_metadata(meta: &MapMeta, index: &TypeIndex) -> Value {
     object([
         ("kind".into(), Value::String("map".to_owned())),
@@ -687,7 +629,6 @@ fn map_metadata(meta: &MapMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-
 fn result_metadata(meta: &ResultMeta, index: &TypeIndex) -> Value {
     object([
         ("kind".into(), Value::String("result".to_owned())),
@@ -698,7 +639,6 @@ fn result_metadata(meta: &ResultMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-
 fn bitmap_metadata(meta: &BitmapMeta, index: &TypeIndex) -> Value {
     object([
         ("kind".into(), Value::String("bitmap".to_owned())),
@@ -722,24 +662,17 @@ fn bitmap_metadata(meta: &BitmapMeta, index: &TypeIndex) -> Value {
         ),
     ])
 }
-
 fn field_value(name: Option<String>, ty: TypeId, index: &TypeIndex) -> Value {
     object([
-        (
-            "name".into(),
-            name.map(Value::String).unwrap_or(Value::Null),
-        ),
+        ("name".into(), name.map_or(Value::Null, Value::String)),
         ("type".into(), Value::String(lookup_type_name(index, ty))),
     ])
 }
-
 fn lookup_type_name(index: &TypeIndex, ty: TypeId) -> String {
     index
         .get(&ty)
-        .map(|entry| entry.type_name.clone())
-        .unwrap_or_else(|| format!("{ty:?}"))
+        .map_or_else(|| format!("{ty:?}"), |entry| entry.type_name.clone())
 }
-
 fn object(pairs: impl IntoIterator<Item = (String, Value)>) -> Value {
     let mut map = Map::new();
     for (key, value) in pairs {
@@ -747,7 +680,6 @@ fn object(pairs: impl IntoIterator<Item = (String, Value)>) -> Value {
     }
     Value::Object(map)
 }
-
 fn sanitize_identifier(input: &str) -> String {
     let mut out = String::new();
     for c in input.chars() {
@@ -769,17 +701,11 @@ fn sanitize_identifier(input: &str) -> String {
     if out.is_empty() {
         return "Instruction".to_owned();
     }
-    if out
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_digit())
-        .unwrap_or(false)
-    {
+    if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         out.insert(0, '_');
     }
     out
 }
-
 fn write_json_with_digest(path: &Path, value: &Value, pretty: bool) -> Result<()> {
     let json = if pretty {
         json::to_json_pretty(value)?
@@ -789,22 +715,20 @@ fn write_json_with_digest(path: &Path, value: &Value, pretty: bool) -> Result<()
     fs::write(path, json.as_bytes()).with_context(|| format!("write {}", path.display()))?;
     write_digest_file(path, json.as_bytes())
 }
-
 fn write_digest_file(path: &Path, data: &[u8]) -> Result<()> {
     let mut hasher = Sha256::new();
     hasher.update(data);
     let digest = hasher.finalize();
     let hex = hex_lower(&digest);
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "artifact".to_owned());
+    let file_name = path.file_name().map_or_else(
+        || "artifact".to_owned(),
+        |name| name.to_string_lossy().to_string(),
+    );
     let digest_entry = format!("{hex}  {file_name}\n");
     let digest_path = path.with_file_name(format!("{file_name}.sha256"));
     fs::write(&digest_path, digest_entry)
         .with_context(|| format!("write {}", digest_path.display()))
 }
-
 fn write_examples(
     dir: &Path,
     specs: &[InstructionSpec],
@@ -824,7 +748,6 @@ fn write_examples(
     }
     Ok(())
 }
-
 fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -833,35 +756,28 @@ fn hex_lower(bytes: &[u8]) -> String {
     }
     out
 }
-
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
-    use iroha_schema::IntoSchema;
-    use tempfile::NamedTempFile;
-
     use super::*;
-
+    use iroha_schema::IntoSchema;
+    use std::fs;
+    use tempfile::NamedTempFile;
     #[derive(IntoSchema)]
     struct Sample {
         value: u32,
     }
-
     #[allow(dead_code)]
     #[derive(IntoSchema)]
     struct LayoutStruct {
         foo: u32,
         bar: String,
     }
-
     #[allow(dead_code)]
     #[derive(IntoSchema)]
     enum LayoutEnum {
         Unit,
         Payload(u32),
     }
-
     #[test]
     fn sanitize_identifier_collapses_noise() {
         assert_eq!(
@@ -871,7 +787,6 @@ mod tests {
         assert_eq!(sanitize_identifier("123start"), "_123start");
         assert_eq!(sanitize_identifier(""), "Instruction");
     }
-
     #[test]
     fn layout_exposes_struct_fields() {
         let sample = Sample { value: 42 };
@@ -894,7 +809,246 @@ mod tests {
             "expected `value: u32` field in layout"
         );
     }
-
+    #[test]
+    #[should_panic(expected = "has no registered V1 wire identifier")]
+    fn instruction_spec_rejects_type_name_fallback() {
+        let _ = InstructionSpec::new::<Sample>(&instruction_registry::default(), None);
+    }
+    #[test]
+    fn grouped_instruction_families_export_only_canonical_v1_wire_ids() {
+        let registry = instruction_registry::default();
+        let specs = gather_instruction_specs(&registry, None);
+        let mut exported_wire_ids = std::collections::BTreeSet::new();
+        for spec in &specs {
+            assert_eq!(
+                registry.wire_id(spec.type_name),
+                Some(spec.discriminant.as_str()),
+                "exported type must have its own registered V1 wire identifier"
+            );
+            assert!(
+                exported_wire_ids.insert(spec.discriminant.as_str()),
+                "duplicate exported V1 wire identifier: {}",
+                spec.discriminant
+            );
+        }
+        for (type_name, wire_id) in [
+            (
+                std::any::type_name::<iroha_data_model::isi::RegisterBox>(),
+                "iroha.register",
+            ),
+            (
+                std::any::type_name::<iroha_data_model::isi::UnregisterBox>(),
+                "iroha.unregister",
+            ),
+            (
+                std::any::type_name::<iroha_data_model::isi::MintBox>(),
+                "iroha.mint",
+            ),
+            (
+                std::any::type_name::<iroha_data_model::isi::BurnBox>(),
+                "iroha.burn",
+            ),
+            (
+                std::any::type_name::<iroha_data_model::isi::TransferBox>(),
+                "iroha.transfer",
+            ),
+            (
+                std::any::type_name::<iroha_data_model::isi::repo::RepoInstructionBox>(),
+                "iroha.repo",
+            ),
+            (
+                std::any::type_name::<iroha_data_model::isi::settlement::SettlementInstructionBox>(
+                ),
+                "iroha.settlement",
+            ),
+            (
+                std::any::type_name::<iroha_data_model::isi::SetKeyValueBox>(),
+                "iroha.set_key_value",
+            ),
+            (
+                std::any::type_name::<iroha_data_model::isi::RemoveKeyValueBox>(),
+                "iroha.remove_key_value",
+            ),
+            (
+                std::any::type_name::<iroha_data_model::isi::GrantBox>(),
+                "iroha.grant",
+            ),
+            (
+                std::any::type_name::<iroha_data_model::isi::RevokeBox>(),
+                "iroha.revoke",
+            ),
+        ] {
+            let matching = specs
+                .iter()
+                .filter(|spec| spec.type_name == type_name)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                matching.len(),
+                1,
+                "one canonical grouped export for {type_name}"
+            );
+            assert_eq!(matching[0].discriminant, wire_id);
+        }
+        for wire_id in ["iroha.mint", "iroha.burn", "iroha.transfer"] {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.discriminant == wire_id)
+                .expect("canonical asset quantity family export");
+            let layout = describe_layout(&spec.layout).expect("grouped instruction layout");
+            assert!(
+                layout.contains("Quantity"),
+                "{wire_id} must retain Quantity"
+            );
+            assert!(
+                !layout.contains("Numeric"),
+                "{wire_id} must not export the retired Numeric asset quantity"
+            );
+        }
+    }
+    #[test]
+    fn kaigi_relay_instructions_are_exported_with_canonical_wire_ids() {
+        let specs = gather_instruction_specs(&instruction_registry::default(), None);
+        for (type_name, wire_id) in [
+            (
+                std::any::type_name::<iroha_data_model::isi::kaigi::UnregisterKaigiRelay>(),
+                "iroha.instruction.v1::kaigi::UnregisterKaigiRelay",
+            ),
+            (
+                std::any::type_name::<iroha_data_model::isi::kaigi::ReportKaigiRelayHealth>(),
+                "iroha.instruction.v1::kaigi::ReportKaigiRelayHealth",
+            ),
+        ] {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.type_name == type_name)
+                .unwrap_or_else(|| {
+                    panic!("Kaigi relay instruction `{type_name}` must be exported")
+                });
+            assert_eq!(spec.discriminant, wire_id);
+        }
+    }
+    #[test]
+    fn generic_privacy_types_and_retired_kagemusha_instructions_are_absent() {
+        let registry = instruction_registry::default();
+        let specs = gather_instruction_specs(&registry, None);
+        assert_eq!(specs.len(), 80, "first-release generated instruction count");
+        let governance_specs = specs
+            .iter()
+            .filter(|spec| spec.type_name.contains("::isi::governance::"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            governance_specs.len(),
+            9,
+            "first-release generated governance instruction count"
+        );
+        for expected in [
+            std::any::type_name::<iroha_data_model::isi::governance::ProposeDeployContract>(),
+            std::any::type_name::<
+                iroha_data_model::isi::governance::ProposeContractLifecycleGovernance,
+            >(),
+            std::any::type_name::<iroha_data_model::isi::governance::ProposeContractEmergencyHold>(
+            ),
+            std::any::type_name::<
+                iroha_data_model::isi::governance::ProposeGlobalDataTriggerPermissionGovernance,
+            >(),
+            std::any::type_name::<iroha_data_model::isi::governance::CastZkBallot>(),
+            std::any::type_name::<iroha_data_model::isi::governance::CastPlainBallot>(),
+            std::any::type_name::<iroha_data_model::isi::governance::UpdatePlainConviction>(),
+            std::any::type_name::<
+                iroha_data_model::isi::governance::CreateParliamentGovernanceAttemptV1,
+            >(),
+            std::any::type_name::<
+                iroha_data_model::isi::governance::SubmitParliamentLifecycleTransitionV1,
+            >(),
+        ] {
+            assert!(
+                governance_specs
+                    .iter()
+                    .any(|spec| spec.type_name == expected),
+                "missing first-release Parliament lifecycle instruction `{expected}`"
+            );
+        }
+        let retired = [
+            ("zk", ["Sh", "ield"].concat()),
+            ("zk", ["Zk", "Transfer"].concat()),
+            ("zk", ["Un", "shield"].concat()),
+            ("escrow", ["OpenAnonymous", "AssetEscrow"].concat()),
+            ("escrow", ["AcceptAnonymous", "AssetEscrow"].concat()),
+            ("escrow", ["MarkAnonymous", "EscrowPaymentSent"].concat()),
+            ("escrow", ["ReleaseAnonymous", "AssetEscrow"].concat()),
+            ("escrow", ["CancelAnonymous", "AssetEscrow"].concat()),
+            ("escrow", ["OpenAnonymous", "EscrowDispute"].concat()),
+            ("escrow", ["ResolveAnonymous", "EscrowDispute"].concat()),
+        ];
+        for (module, type_name) in retired {
+            assert!(
+                specs
+                    .iter()
+                    .all(|spec| { spec.type_name.rsplit("::").next() != Some(type_name.as_str()) }),
+                "retired generic privacy type must not be generated: {type_name}"
+            );
+            let source_entry = format!("$macro!(iroha_data_model::isi::{module}::{type_name})");
+            assert!(
+                !include_str!("main.rs").contains(&source_entry),
+                "retired generic privacy type must not remain in exporter inventory: {type_name}"
+            );
+        }
+        for retired_wire_id in [
+            "iroha.kagemusha.v1.top_up",
+            "iroha.kagemusha.v1.ordinary_top_up",
+            "iroha.kagemusha.v1.redeem",
+        ] {
+            assert!(
+                !registry.contains(retired_wire_id),
+                "retired KAGEMUSHA instruction must not be registered: {retired_wire_id}"
+            );
+        }
+    }
+    #[test]
+    fn provider_ingest_completion_export_is_the_six_field_hard_cut() {
+        let specs = gather_instruction_specs(&instruction_registry::default(), None);
+        let expected_type =
+            std::any::type_name::<iroha_data_model::isi::sorafs::CompleteReplicationOrder>();
+        let spec = specs
+            .iter()
+            .find(|spec| spec.type_name == expected_type)
+            .expect("complete replication order export");
+        let fields = spec
+            .layout
+            .get("fields")
+            .and_then(Value::as_array)
+            .expect("complete replication order fields");
+        let field_names = fields
+            .iter()
+            .map(|field| {
+                field
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .expect("named completion field")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            field_names,
+            [
+                "order_id",
+                "provider_id",
+                "completion_epoch",
+                "expected_authority",
+                "expected_assignment_revision",
+                "finalized_anchor",
+            ]
+        );
+    }
+    #[test]
+    fn metadata_to_value_renders_float_mode() {
+        let index = TypeIndex::new();
+        let layout = metadata_to_value(&Metadata::Float(iroha_schema::FloatMode::Binary64), &index);
+        let Value::Object(map) = layout else {
+            panic!("expected float metadata object");
+        };
+        assert_eq!(map.get("kind").and_then(Value::as_str), Some("float"));
+        assert_eq!(map.get("mode").and_then(Value::as_str), Some("Binary64"));
+    }
     #[test]
     fn describe_layout_produces_struct_summary() {
         let layout = layout_for::<LayoutStruct>();
@@ -904,7 +1058,6 @@ mod tests {
             "summary should list struct fields: {summary}"
         );
     }
-
     #[test]
     fn describe_layout_produces_enum_summary() {
         let layout = layout_for::<LayoutEnum>();
@@ -914,7 +1067,6 @@ mod tests {
             "summary should list enum variants: {summary}"
         );
     }
-
     #[test]
     fn builder_notes_include_fqcn() {
         let layout = layout_for::<LayoutStruct>();
@@ -928,7 +1080,6 @@ mod tests {
             "expected struct fields reference in notes: {notes}"
         );
     }
-
     #[test]
     fn layout_documentation_falls_back_to_summary() {
         let layout = layout_for::<LayoutStruct>();
@@ -938,7 +1089,6 @@ mod tests {
             "fallback doc should reference struct fields: {doc}"
         );
     }
-
     #[test]
     fn load_doc_index_prefers_data_model_entries() {
         let tmp = NamedTempFile::new().expect("temp file");
@@ -954,7 +1104,6 @@ mod tests {
             }
         }"#;
         fs::write(tmp.path(), rustdoc).expect("write rustdoc json");
-
         let index = load_doc_index(tmp.path()).expect("load docs");
         assert_eq!(
             index.get("iroha_data_model::example::Thing"),

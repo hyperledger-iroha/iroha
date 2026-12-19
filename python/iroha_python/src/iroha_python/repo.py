@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
-from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Union
+from typing import Any, Dict, Mapping, Optional
 
-if TYPE_CHECKING:  # pragma: no cover - typing only
-    from .tx import NumericLike
-else:
-    NumericLike = Union[str, int, float, Decimal]
+from ._quantity import QuantityLike, _normalize_quantity
+from .numeric_v1 import NumericV1Codec
 
 
-def _normalize_quantity(value: NumericLike) -> str:
-    from .tx import _normalize_quantity as _tx_normalize_quantity
-
-    return _tx_normalize_quantity(value)
+def _decode_quantity(value: Any, context: str) -> str:
+    if type(value) is not str:
+        raise TypeError(f"{context} must be a canonical JSON string")
+    if len(value) > 155:
+        raise ValueError(f"{context} exceeds the canonical V1 text bound")
+    return str(NumericV1Codec.decode_quantity_json(value))
 
 
 def _normalize_metadata(metadata: Optional[Mapping[str, Any]]) -> Optional[Mapping[str, Any]]:
@@ -23,12 +22,12 @@ def _normalize_metadata(metadata: Optional[Mapping[str, Any]]) -> Optional[Mappi
 
     return _tx_normalize_metadata(metadata)
 
+
 __all__ = [
     "RepoCashLeg",
     "RepoCollateralLeg",
     "RepoGovernance",
     "RepoAgreementRecord",
-    "RepoAgreementListPage",
 ]
 
 
@@ -37,7 +36,7 @@ class RepoCashLeg:
     """Cash consideration exchanged during repo initiation and unwind."""
 
     asset_definition_id: str
-    quantity: NumericLike
+    quantity: QuantityLike
     metadata: Optional[Mapping[str, Any]] = None
 
     def to_payload(self) -> Mapping[str, Any]:
@@ -55,7 +54,7 @@ class RepoCollateralLeg:
     """Collateral pledged for the repo lifecycle."""
 
     asset_definition_id: str
-    quantity: NumericLike
+    quantity: QuantityLike
     metadata: Optional[Mapping[str, Any]] = None
 
     def to_payload(self) -> Mapping[str, Any]:
@@ -70,15 +69,24 @@ class RepoCollateralLeg:
 
 @dataclass(frozen=True)
 class RepoGovernance:
-    """Governance parameters controlling haircuts and margin cadence."""
+    """Governance parameters controlling haircuts, margin cadence and early repayment.
+
+    ``allow_early_repayment`` is part of both consent hashes. When set, only the
+    initiator (cash borrower) may settle before maturity, paying interest accrued
+    to the committed block time.
+    """
 
     haircut_bps: int
     margin_frequency_secs: int
+    allow_early_repayment: bool
 
     def to_payload(self) -> Mapping[str, Any]:
+        if type(self.allow_early_repayment) is not bool:
+            raise TypeError("repo governance.allow_early_repayment must be a boolean")
         return {
             "haircut_bps": int(self.haircut_bps),
             "margin_frequency_secs": int(self.margin_frequency_secs),
+            "allow_early_repayment": self.allow_early_repayment,
         }
 
     def margin_frequency_millis(self) -> Optional[int]:
@@ -98,12 +106,16 @@ class RepoAgreementRecord:
     counterparty: str
     custodian: Optional[str]
     cash_leg: RepoCashLeg
+    cash_source: str
     collateral_leg: RepoCollateralLeg
+    collateral_custody_asset: str
     rate_bps: int
     maturity_timestamp_ms: int
     initiated_timestamp_ms: int
     last_margin_check_timestamp_ms: int
     governance: RepoGovernance
+    settlement_timestamp_ms: Optional[int]
+    status: str
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> "RepoAgreementRecord":
@@ -117,11 +129,21 @@ class RepoAgreementRecord:
         cash_payload = require("cash_leg")
         collateral_payload = require("collateral_leg")
         governance_payload = require("governance")
+        if not isinstance(cash_payload, Mapping):
+            raise TypeError("repo cash_leg must be an object")
+        if not isinstance(collateral_payload, Mapping):
+            raise TypeError("repo collateral_leg must be an object")
+        if not isinstance(governance_payload, Mapping):
+            raise TypeError("repo governance must be an object")
+        if "quantity" not in cash_payload:
+            raise KeyError("repo cash_leg payload missing `quantity` field")
+        if "quantity" not in collateral_payload:
+            raise KeyError("repo collateral_leg payload missing `quantity` field")
         cash_leg = RepoCashLeg(
             asset_definition_id=_require_non_empty_string(
                 cash_payload.get("asset_definition_id"), "repo cash_leg.asset_definition_id"
             ),
-            quantity=_normalize_quantity(cash_payload.get("quantity", 0)),
+            quantity=_decode_quantity(cash_payload["quantity"], "repo cash_leg.quantity"),
             metadata=_normalize_metadata(cash_payload.get("metadata")),
         )
         collateral_meta = collateral_payload.get("metadata")
@@ -129,14 +151,21 @@ class RepoAgreementRecord:
             asset_definition_id=_require_non_empty_string(
                 collateral_payload.get("asset_definition_id"), "repo collateral_leg.asset_definition_id"
             ),
-            quantity=_normalize_quantity(collateral_payload.get("quantity", 0)),
+            quantity=_decode_quantity(
+                collateral_payload["quantity"],
+                "repo collateral_leg.quantity",
+            ),
             metadata=_normalize_metadata(collateral_meta),
         )
+        allow_early_repayment = governance_payload.get("allow_early_repayment")
+        if type(allow_early_repayment) is not bool:
+            raise TypeError("repo governance.allow_early_repayment must be a boolean")
         governance = RepoGovernance(
             haircut_bps=_coerce_int_field(governance_payload.get("haircut_bps"), "repo governance.haircut_bps"),
             margin_frequency_secs=_coerce_int_field(
                 governance_payload.get("margin_frequency_secs"), "repo governance.margin_frequency_secs", allow_zero=True
             ),
+            allow_early_repayment=allow_early_repayment,
         )
         custodian = payload.get("custodian")
         if custodian is not None:
@@ -163,18 +192,42 @@ class RepoAgreementRecord:
             )
         if last_margin_check_timestamp_ms < initiated_timestamp_ms:
             last_margin_check_timestamp_ms = initiated_timestamp_ms
+        settlement_literal = require("settlement_timestamp_ms")
+        settlement_timestamp_ms = (
+            None
+            if settlement_literal is None
+            else _coerce_int_field(
+                settlement_literal,
+                "repo settlement_timestamp_ms",
+                allow_zero=True,
+            )
+        )
+        status = _require_non_empty_string(require("status"), "repo status")
+        expected_status = "active" if settlement_timestamp_ms is None else "settled"
+        if status != expected_status:
+            raise ValueError(
+                "repo status must agree with settlement_timestamp_ms "
+                f"(expected {expected_status!r})"
+            )
         return cls(
             agreement_id=_require_non_empty_string(require("id"), "repo agreement id"),
             initiator=_require_non_empty_string(require("initiator"), "repo agreement initiator"),
             counterparty=_require_non_empty_string(require("counterparty"), "repo agreement counterparty"),
             custodian=custodian,
             cash_leg=cash_leg,
+            cash_source=_require_non_empty_string(require("cash_source"), "repo cash_source"),
             collateral_leg=collateral_leg,
+            collateral_custody_asset=_require_non_empty_string(
+                require("collateral_custody_asset"),
+                "repo collateral_custody_asset",
+            ),
             rate_bps=_coerce_int_field(require("rate_bps"), "repo rate_bps", allow_zero=True),
             maturity_timestamp_ms=maturity_timestamp_ms,
             initiated_timestamp_ms=initiated_timestamp_ms,
             last_margin_check_timestamp_ms=last_margin_check_timestamp_ms,
             governance=governance,
+            settlement_timestamp_ms=settlement_timestamp_ms,
+            status=status,
         )
 
     def next_margin_check_after(self, after_timestamp_ms: int) -> Optional[int]:
@@ -208,41 +261,18 @@ class RepoAgreementRecord:
             "counterparty": self.counterparty,
             "custodian": self.custodian,
             "cash_leg": self.cash_leg.to_payload(),
+            "cash_source": self.cash_source,
             "collateral_leg": self.collateral_leg.to_payload(),
+            "collateral_custody_asset": self.collateral_custody_asset,
             "rate_bps": int(self.rate_bps),
             "maturity_timestamp_ms": int(self.maturity_timestamp_ms),
             "initiated_timestamp_ms": int(self.initiated_timestamp_ms),
             "last_margin_check_timestamp_ms": int(self.last_margin_check_timestamp_ms),
             "governance": self.governance.to_payload(),
+            "settlement_timestamp_ms": self.settlement_timestamp_ms,
+            "status": self.status,
         }
         return payload
-
-
-@dataclass(frozen=True)
-class RepoAgreementListPage:
-    """Paginated repo agreement listing."""
-
-    items: list[RepoAgreementRecord]
-    total: int
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "RepoAgreementListPage":
-        if not isinstance(payload, Mapping):
-            raise TypeError("repo agreement page payload must be an object")
-        total_literal = payload.get("total")
-        try:
-            total = int(total_literal) if total_literal is not None else 0
-        except (TypeError, ValueError) as exc:
-            raise TypeError("repo agreement page `total` must be numeric") from exc
-        items_literal = payload.get("items", [])
-        if not isinstance(items_literal, list):
-            raise TypeError("repo agreement page `items` must be a list")
-        items = [
-            RepoAgreementRecord.from_payload(entry) for entry in items_literal if isinstance(entry, Mapping)
-        ]
-        if len(items) != len(items_literal):
-            raise TypeError("repo agreement page `items` entries must be objects")
-        return cls(items=items, total=total)
 
 
 def _require_non_empty_string(value: Any, context: str) -> str:

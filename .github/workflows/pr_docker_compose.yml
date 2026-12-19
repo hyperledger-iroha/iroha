@@ -12,54 +12,28 @@ concurrency:
 
 env:
   DEFAULTS_DIR: defaults
-  WASM_TARGET_DIR: wasm/target/prebuilt
+  IROHA_RUST_BUILDER_IMAGE: ${{ vars.IROHA_RUST_BUILDER_IMAGE }}
+  IROHA_RUNTIME_IMAGE: ${{ vars.IROHA_RUNTIME_IMAGE }}
 
 jobs:
-  # this is a partial copy from `ci.yaml`
-  pre_build:
-    runs-on: ubuntu-latest
-    container:
-      image: hyperledger/iroha2-ci:nightly-2025-05-08
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      # FIXME: it caches well for binaries build, but seems to ignore wasm32 target
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: "true"
-          workspaces: ".\n./wasm -> wasm32-unknown-unknown"
-      - name: Build WASMs
-        run: ./scripts/build_wasm.sh
-      - name: Upload WASMs
-        uses: actions/upload-artifact@v4
-        with:
-          name: wasm
-          path: ${{ env.WASM_TARGET_DIR }}
-          retention-days: 1
-
   test:
-    needs: pre_build
     runs-on: [self-hosted, Linux, iroha2]
     timeout-minutes: 60
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
-      - name: Download WASMs
-        uses: actions/download-artifact@v4
-        with:
-          name: wasm
-          path: ${{ env.WASM_TARGET_DIR }}
-      - name: Move wasm libs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Validate digest-pinned Docker base images
         run: |
-          mv ${{ env.DEFAULTS_DIR }}/libs/default_executor.wasm ${{ env.DEFAULTS_DIR }}/executor.wasm
+          python3 scripts/validate_release_image_bases.py \
+            --builder "$IROHA_RUST_BUILDER_IMAGE" \
+            --runtime "$IROHA_RUNTIME_IMAGE"
       - name: Set up Docker buildx
         id: buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
         with:
-          version: latest
-          install: true
+          version: v0.34.1
       - name: Build and tag Docker images
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         if: always()
         with:
           context: .
@@ -67,29 +41,62 @@ jobs:
           tags: |
             hyperledger/iroha:local
             hyperledger/iroha:dev
+          build-args: |
+            "IROHA_RUST_BUILDER_IMAGE=${{ env.IROHA_RUST_BUILDER_IMAGE }}"
+            "IROHA_RUNTIME_IMAGE=${{ env.IROHA_RUNTIME_IMAGE }}"
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Prepare seed-matched signed genesis artifacts
+        run: |
+          umask 077
+          bundle_root="$(mktemp -d "$RUNNER_TEMP/iroha-compose-genesis.XXXXXX")"
+          echo "IROHA_GENESIS_BUNDLE_ROOT=$bundle_root" >> "$GITHUB_ENV"
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=$bundle_root,dst=/bundle" \
+            --entrypoint kagami \
+            hyperledger/iroha:local \
+            sora-network generate --seed Iroha --peers 4 --profile nexus \
+              --out-dir /bundle > /dev/null
+          test -s "$bundle_root/genesis.signed.nrt"
+          test -s "$bundle_root/genesis.public_key"
+          test -s "$bundle_root/genesis.expected_hash"
+          echo "IROHA_GENESIS_SIGNED_FILE=$bundle_root/genesis.signed.nrt" >> "$GITHUB_ENV"
+          echo "IROHA_GENESIS_PUBLIC_KEY_FILE=$bundle_root/genesis.public_key" >> "$GITHUB_ENV"
+          echo "IROHA_GENESIS_EXPECTED_HASH_FILE=$bundle_root/genesis.expected_hash" >> "$GITHUB_ENV"
       - name: Test docker-compose.single.yml
         run: |
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.single.yml up --wait || {
+          docker compose -p iroha-single-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.single.yml up --wait || {
             echo "docker-compose failed. Logs:";
-            docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.single.yml logs --tail="all";
+            docker compose -p iroha-single-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.single.yml logs --tail="all";
+            docker compose -p iroha-single-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.single.yml down --volumes --remove-orphans;
             exit 1;
           }
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.single.yml down
+          docker compose -p iroha-single-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.single.yml down --volumes --remove-orphans
       - name: Test docker-compose.local.yml
         run: |
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.local.yml up --wait || {
+          docker compose -p iroha-local-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.local.yml up --wait || {
             echo "docker-compose failed. Logs:";
-            docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.local.yml logs --tail="all";
+            docker compose -p iroha-local-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.local.yml logs --tail="all";
+            docker compose -p iroha-local-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.local.yml down --volumes --remove-orphans;
             exit 1;
           }
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.local.yml down
+          docker compose -p iroha-local-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.local.yml down --volumes --remove-orphans
       - name: Test docker-compose.yml
         run: |
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.yml up --wait || {
+          docker compose -p iroha-default-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.yml up --wait || {
             echo "docker-compose failed. Logs:";
-            docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.yml logs --tail="all";
+            docker compose -p iroha-default-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.yml logs --tail="all";
+            docker compose -p iroha-default-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.yml down --volumes --remove-orphans;
             exit 1;
           }
-          docker compose -f ${{ env.DEFAULTS_DIR }}/docker-compose.yml down
+          docker compose -p iroha-default-${{ github.run_id }}-${{ github.run_attempt }} -f ${{ env.DEFAULTS_DIR }}/docker-compose.yml down --volumes --remove-orphans
+      - name: Remove runtime-only prepared genesis bundle
+        if: always()
+        run: |
+          case "${IROHA_GENESIS_BUNDLE_ROOT:-}" in
+            "") exit 0 ;;
+            "$RUNNER_TEMP"/iroha-compose-genesis.*) ;;
+            *) echo "Refusing to remove an unexpected genesis bundle path" >&2; exit 1 ;;
+          esac
+          rm -rf -- "$IROHA_GENESIS_BUNDLE_ROOT"

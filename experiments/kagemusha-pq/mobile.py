@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Stage the pinned mobile proof backend and a separate wallet copy, entirely offline."""
+
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+
+
+EXPERIMENT = Path(__file__).resolve().parent
+PACKAGE = "qp-plonky2-1.6.0"
+SHA256 = "deab078ff1652d1197e95795445eb4a95f418bd36af90a7faa66f950321130d4"
+
+
+def registry():
+    home = os.environ.get("CARGO_HOME") or "~/.cargo"
+    return (Path(home).expanduser() / "registry").resolve()
+
+
+def archive_bytes(archive):
+    if archive is None:
+        candidates = sorted((registry() / "cache").glob(f"*/{PACKAGE}.crate"))
+        if len(candidates) != 1:
+            raise ValueError("Expected one cached crate. Select it explicitly with --archive")
+        archive = candidates[0]
+    if not archive.is_file():
+        raise ValueError("Expected a local .crate file")
+    # Hash the exact buffer that will be unpacked, without reopening the archive.
+    data = archive.read_bytes()
+    if hashlib.sha256(data).hexdigest() != SHA256:
+        raise ValueError(f"Wrong SHA-256 for {PACKAGE}")
+    return data
+
+
+def unpack(data, backend):
+    """The pinned crate contains only ordinary files, all below its package root."""
+    backend.mkdir(mode=0o700)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        for member in archive:
+            parts = member.name.split("/")
+            if (len(parts) < 2 or parts[0] != PACKAGE
+                    or any(p in ("", ".", "..") or p.lower() == ".git"
+                           or "\\" in p or ":" in p for p in parts)
+                    or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                    or member.issparse()):
+                raise ValueError("Unexpected crate member")
+            dest = backend.joinpath(*parts[1:])
+            dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with archive.extractfile(member) as src, dest.open("xb") as out:
+                shutil.copyfileobj(src, out)
+
+
+def source(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Expected a regular source file at {path}")
+    return path.read_bytes()
+
+
+def write_new(path, data):
+    with path.open("xb") as out:
+        out.write(data)
+
+
+def copy_sources(src, dest):
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError(f"Expected a source directory at {src}")
+    dest.mkdir(mode=0o700)
+    for item in sorted(src.iterdir()):
+        if item.is_dir():
+            copy_sources(item, dest / item.name)
+        else:
+            write_new(dest / item.name, source(item))
+
+
+def wallet_cargo():
+    """Retain the entire resolution except the pinned backend's source and checksum."""
+    manifest = source(EXPERIMENT / "Cargo.toml").decode()
+    lock = source(EXPERIMENT / "Cargo.lock").decode()
+    dependency = 'plonky2 = { package = "qp-plonky2", version = "=1.6.0",'
+    relative = 'norito = { path = "../../crates/norito",'
+    if manifest.count(dependency) != 1 or manifest.count(relative) != 1 or "[patch." in manifest:
+        raise ValueError("Unexpected wallet manifest")
+    norito = (EXPERIMENT / "../../crates/norito").resolve(strict=True)
+    if not (norito / "Cargo.toml").is_file():
+        raise ValueError("Missing local Norito crate")
+    # A quoted string with escaped backslashes and quotes is also a TOML basic string.
+    absolute = "norito = { path = " + json.dumps(str(norito), ensure_ascii=False) + ","
+    manifest = manifest.replace(relative, absolute)
+    manifest += f'\n[patch.crates-io]\nqp-plonky2 = {{ path = "../{PACKAGE}" }}\n'
+    name = '[[package]]\nname = "qp-plonky2"\n'
+    local = name + 'version = "1.6.0"\n'
+    locked = (local + 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+              + f'checksum = "{SHA256}"\n')
+    if lock.count(name) != 1 or lock.count(locked) != 1:
+        raise ValueError("Wallet lock does not match the pinned backend")
+    return manifest.encode(), lock.replace(locked, local).encode()
+
+
+def fresh_destination(output):
+    # Resolve ancestor symlinks before checking the location. Never follow a
+    # final symlink, even a dangling one, or reuse an existing empty directory.
+    parent = output.parent.resolve(strict=True)
+    if output.name in ("", ".", ".."):
+        raise ValueError("Expected a fresh staging directory name")
+    protected = {registry(), EXPERIMENT.parents[1]}
+    for directory in (parent, *parent.parents):
+        git = directory / ".git"
+        bare = ((directory / "HEAD").is_file() and (directory / "objects").is_dir()
+                and (directory / "refs").is_dir())
+        if directory in protected or git.exists() or git.is_symlink() or bare:
+            raise ValueError("Stage outside all checkouts and the Cargo registry")
+    destination = parent / output.name
+    destination.mkdir(mode=0o700)
+    return destination
+
+
+def stage(output, archive=None):
+    manifest, lock = wallet_cargo()
+    data = archive_bytes(archive)
+    overlay = EXPERIMENT / "mobile"
+    patch = overlay / "backend.patch"
+    if overlay.is_symlink() or patch.is_symlink() or not patch.is_file():
+        raise ValueError("Missing regular mobile/backend.patch")
+    striped = source(overlay / "striped.rs")
+    root = fresh_destination(output)
+    try:
+        backend = root / PACKAGE
+        unpack(data, backend)
+        # Do not let a caller's Git directory, index or checkout configuration
+        # redirect the patch away from this new, non-repository directory.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        subprocess.run(
+            ["git", "apply", "--no-index", "--whitespace=error", str(patch)],
+            cwd=backend, env=env, check=True, stdin=subprocess.DEVNULL,
+        )
+        if any(path.is_symlink() for path in backend.rglob("*")):
+            raise ValueError("The backend overlay introduced a symbolic link")
+        write_new(backend / "src/fri/striped.rs", striped)
+        wallet = root / "wallet"
+        wallet.mkdir(mode=0o700)
+        copy_sources(EXPERIMENT / "src", wallet / "src")
+        write_new(wallet / "Cargo.toml", manifest)
+        write_new(wallet / "Cargo.lock", lock)
+        return wallet
+    except BaseException:
+        # Only this invocation's successfully created directory can reach here.
+        shutil.rmtree(root)
+        raise
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("new_dir", type=Path, help="New directory outside all checkouts")
+    parser.add_argument("--archive", type=Path, help=f"Local {PACKAGE}.crate instead of Cargo cache")
+    args = parser.parse_args(argv)
+    try:
+        wallet = stage(args.new_dir, args.archive)
+    except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
+        parser.error(str(error))
+    print(f"Verified {PACKAGE} sha256={SHA256}")
+    print(f"Staged wallet at {wallet}")
+
+
+if __name__ == "__main__":
+    main()

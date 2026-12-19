@@ -1,9 +1,5 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! End-to-end check that privacy proofs attached to transactions can satisfy
 //! lane compliance policies requiring advertised commitments.
-
-use std::{collections::BTreeSet, sync::Arc};
-
 use eyre::Result;
 use iroha_core::{
     compliance::{LaneComplianceContext, LaneComplianceEngine, LaneComplianceEvaluation},
@@ -11,39 +7,29 @@ use iroha_core::{
     interlane::{LanePrivacyRegistry, verify_lane_privacy_proofs},
 };
 use iroha_crypto::{
-    Hash, MerkleTree,
-    privacy::{LaneCommitmentId, LanePrivacyCommitment, MerkleCommitment},
+    Hash, MerkleProof,
+    privacy::{LaneCommitmentId, LanePrivacyCommitment, MerkleCommitment, MerkleWitness},
 };
 use iroha_data_model::{
     account::AccountId,
     nexus::{
-        DataSpaceId, JurisdictionSet, LaneCompliancePolicy, LaneCompliancePolicyId,
-        LaneComplianceRule, LaneId, LanePrivacyMerkleWitness, LanePrivacyProof, LanePrivacyWitness,
-        LaneStorageProfile, LaneVisibility, ParticipantSelector,
+        JurisdictionSet, LaneCompliancePolicy, LaneCompliancePolicyId, LaneComplianceRule,
+        LanePrivacyMerkleWitness, LanePrivacyProof, LanePrivacyWitness, LaneStorageProfile,
+        LaneVisibility, ParticipantSelector,
     },
 };
+use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 use iroha_test_samples::ALICE_ID;
-
+use std::collections::BTreeSet;
 #[test]
 fn lane_privacy_proof_allows_compliance() -> Result<()> {
     let lane_id = LaneId::new(5);
-
     // Build a manifest status with a registered Merkle commitment.
-    let mut leaves = Vec::new();
-    leaves.extend_from_slice(&[0xAA_u8; 32]);
-    leaves.extend_from_slice(&[0xBB_u8; 32]);
-    let tree = MerkleTree::<[u8; 32]>::from_byte_chunks(&leaves, 32).expect("valid chunk");
-    let merkle_root = tree.root().expect("merkle root");
-    let merkle_proof = tree.get_proof(0).expect("merkle proof");
-    let first_leaf_hash: [u8; 32] = tree
-        .leaves()
-        .next()
-        .expect("leaf hash")
-        .as_ref()
-        .as_ref()
-        .try_into()
-        .expect("hash length");
-
+    let first_leaf = [0xAA_u8; 32];
+    let merkle_proof = MerkleProof::from_audit_path_bytes(0, vec![[0xBB_u8; 32]]);
+    let merkle_root = MerkleWitness::new(first_leaf, merkle_proof.clone())
+        .implied_root(8)
+        .expect("valid lane proof must produce a root");
     let commitment_id = LaneCommitmentId::new(9);
     let manifest = LaneManifestStatus {
         lane: lane_id,
@@ -59,13 +45,14 @@ fn lane_privacy_proof_allows_compliance() -> Result<()> {
             MerkleCommitment::new(merkle_root, 8),
         )],
     };
-    let registry = LanePrivacyRegistry::from_statuses(&[manifest]);
-
+    let privacy_budget = iroha_allocation::AllocationBudget::new(1024 * 1024);
+    let registry = LanePrivacyRegistry::try_from_statuses(&[manifest], &privacy_budget)
+        .expect("original explicit proof/compliance fixture pool");
     // Attach a matching privacy proof and verify it against the registry.
     let proof = LanePrivacyProof {
         commitment_id,
         witness: LanePrivacyWitness::Merkle(LanePrivacyMerkleWitness {
-            leaf: first_leaf_hash,
+            leaf: first_leaf,
             proof: merkle_proof,
         }),
     };
@@ -74,7 +61,6 @@ fn lane_privacy_proof_allows_compliance() -> Result<()> {
         verified.contains(&commitment_id),
         "expected verified commitments to include the attachment id"
     );
-
     // Build a lane compliance policy that requires the same commitment id.
     let policy = LaneCompliancePolicy {
         id: LaneCompliancePolicyId::new(Hash::prehashed([0x11; 32])),
@@ -85,10 +71,7 @@ fn lane_privacy_proof_allows_compliance() -> Result<()> {
         deny: Vec::new(),
         allow: vec![LaneComplianceRule {
             selector: ParticipantSelector {
-                account: Some(
-                    AccountId::parse_encoded(&ALICE_ID.to_string())
-                        .map(|parsed| parsed.into_account_id())?,
-                ),
+                account: Some(AccountId::parse_encoded(&ALICE_ID.to_string())?),
                 privacy_commitments_any_of: vec![commitment_id],
                 ..ParticipantSelector::default()
             },
@@ -96,11 +79,10 @@ fn lane_privacy_proof_allows_compliance() -> Result<()> {
             jurisdiction_override: JurisdictionSet::default(),
         }],
         transfer_limits: Vec::new(),
-        audit_controls: Default::default(),
-        metadata: Default::default(),
+        audit_controls: iroha_data_model::nexus::AuditControls::default(),
+        metadata: iroha_model_base::metadata::Metadata::default(),
     };
     let engine = LaneComplianceEngine::from_policies(vec![policy], false)?;
-
     // Evaluate with a verified commitment.
     let verified_set = verified;
     let ctx = LaneComplianceContext {
@@ -110,14 +92,13 @@ fn lane_privacy_proof_allows_compliance() -> Result<()> {
         authority_domains: &[],
         uaid: None,
         capability_tags: &[],
-        lane_privacy_registry: Some(Arc::new(registry.clone())),
+        lane_privacy_registry: Some(registry.clone()),
         verified_privacy_commitments: &verified_set,
     };
     assert!(matches!(
         engine.evaluate(&ctx),
         LaneComplianceEvaluation::Allowed(_)
     ));
-
     // Evaluate with no proof to ensure the policy denies the transaction.
     let empty_verified = BTreeSet::new();
     let ctx_missing_proof = LaneComplianceContext {
@@ -128,6 +109,5 @@ fn lane_privacy_proof_allows_compliance() -> Result<()> {
         engine.evaluate(&ctx_missing_proof),
         LaneComplianceEvaluation::Denied(_)
     ));
-
     Ok(())
 }

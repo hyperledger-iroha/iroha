@@ -1,0 +1,27 @@
+name: Start the Core test container
+description: Add swap to the hosted Linux VM and run Core tests in the qualified CI image.
+inputs:
+  image:
+    description: Immutable image validated by the ci_image preflight.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Prepare the hosted VM and start the build container
+      shell: bash
+      env:
+        CI_IMAGE: ${{ inputs.image }}
+        RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      run: |
+        set -euo pipefail
+        docker pull "$CI_IMAGE"
+        python3 -I -S ci/provision_hosted_build_swap.py
+        mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git"
+        docker run --detach --name iroha-core-tests \
+          --user "$(id -u):$(id -g)" \
+          --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" --workdir "$GITHUB_WORKSPACE" \
+          --volume "$HOME/.cargo/registry:/usr/local/cargo/registry" \
+          --volume "$HOME/.cargo/git:/usr/local/cargo/git" \
+          --env CARGO_BUILD_JOBS=2 --env CARGO_INCREMENTAL=0 \
+          --env CARGO_TERM_COLOR --env RUSTFLAGS --env TEST_NETWORK_TMP_DIR \
+          "$CI_IMAGE" sleep infinity

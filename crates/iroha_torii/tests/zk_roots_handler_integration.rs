@@ -1,43 +1,36 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Integration test for /v1/zk/roots using a minimal in-memory state.
 #![allow(clippy::too_many_lines)]
-
-use std::{collections::HashSet, sync::Arc};
-
 use axum::{Router, routing::post};
 use http_body_util::BodyExt as _;
-use iroha_core::{
-    kura::Kura,
-    query::store::LiveQueryStore,
-    smartcontracts::Execute,
-    state::{State, World, WorldReadOnly},
-};
+use iroha_core::state::{State, World, WorldReadOnly};
 use iroha_data_model::{NewAccount, prelude::*};
+use iroha_model_base::domain::DomainId;
+use iroha_primitives::nonzero;
 use iroha_torii::NoritoJson;
 use mv::storage::StorageReadOnly;
-use nonzero_ext::nonzero;
+use std::{num::NonZeroUsize, sync::Arc};
 use tower::ServiceExt as _;
-
 const ACCOUNT_SIGNATORY: &str =
     "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03";
 const NORITO_MIME_TYPE: &str = "application/x-norito";
-
-fn zk_config_with_root_history_cap(
-    root_history_cap: usize,
+fn zk_config_with_tree_roots_history_len(
+    tree_roots_history_len: NonZeroUsize,
 ) -> iroha_config::parameters::actual::Zk {
     iroha_config::parameters::actual::Zk {
-        halo2: iroha_config::parameters::actual::Halo2 {
-            enabled: false,
-            curve: iroha_config::parameters::actual::ZkCurve::Pallas,
-            backend: iroha_config::parameters::actual::Halo2Backend::Ipa,
-            max_k: iroha_config::parameters::defaults::zk::halo2::MAX_K,
-            verifier_budget_ms: iroha_config::parameters::defaults::zk::halo2::VERIFIER_BUDGET_MS,
-            verifier_max_batch: iroha_config::parameters::defaults::zk::halo2::VERIFIER_MAX_BATCH,
-            ..iroha_config::parameters::actual::Halo2::default()
-        },
+        pipa_r: iroha_config::parameters::actual::PipaR::default(),
+        trace: iroha_config::parameters::actual::DiagnosticTrace::default(),
+        ipa_commitment: iroha_config::parameters::actual::IpaCommitment::default(),
+        max_verify_batch: iroha_config::parameters::defaults::zk::MAX_VERIFY_BATCH,
         fastpq: iroha_config::parameters::actual::Fastpq {
-            execution_mode: iroha_config::parameters::actual::FastpqExecutionMode::Auto,
-            poseidon_mode: iroha_config::parameters::actual::FastpqPoseidonMode::Auto,
+            producer: iroha_config::parameters::actual::FastpqProducer::default(),
+            execution_mode: iroha_config::parameters::actual::FastpqExecutionMode::Cpu,
+            poseidon_mode: iroha_config::parameters::actual::FastpqPoseidonMode::Cpu,
+            proof_sidecar_queue_cap:
+                iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_QUEUE_CAP,
+            proof_sidecar_max_bytes:
+                iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_BYTES,
+            proof_sidecar_max_retries:
+                iroha_config::parameters::defaults::zk::fastpq::PROOF_SIDECAR_MAX_RETRIES,
             device_class: None,
             chip_family: None,
             gpu_kind: None,
@@ -47,13 +40,10 @@ fn zk_config_with_root_history_cap(
             metal_threadgroup_width: None,
             metal_trace: iroha_config::parameters::defaults::zk::fastpq::METAL_TRACE,
             metal_debug_enum: iroha_config::parameters::defaults::zk::fastpq::METAL_DEBUG_ENUM,
-            metal_debug_fused: iroha_config::parameters::defaults::zk::fastpq::METAL_DEBUG_FUSED,
         },
         stark: iroha_config::parameters::actual::Stark::default(),
-        root_history_cap,
+        sccp: iroha_config::parameters::actual::Sccp::default(),
         ballot_history_cap: iroha_config::parameters::defaults::zk::vote::BALLOT_HISTORY_CAP,
-        empty_root_on_empty: iroha_config::parameters::defaults::zk::ledger::EMPTY_ROOT_ON_EMPTY,
-        merkle_depth: iroha_config::parameters::defaults::zk::ledger::EMPTY_ROOT_DEPTH,
         preverify_max_bytes: iroha_config::parameters::defaults::zk::preverify::MAX_BYTES,
         preverify_budget_bytes: iroha_config::parameters::defaults::zk::preverify::BUDGET_BYTES,
         proof_history_cap: iroha_config::parameters::defaults::zk::proof::RECORD_HISTORY_CAP,
@@ -68,8 +58,7 @@ fn zk_config_with_root_history_cap(
             iroha_config::parameters::defaults::zk::proof::BRIDGE_MAX_FUTURE_DRIFT_BLOCKS,
         poseidon_params_id: iroha_config::parameters::defaults::confidential::POSEIDON_PARAMS_ID,
         pedersen_params_id: iroha_config::parameters::defaults::confidential::PEDERSEN_PARAMS_ID,
-        kaigi_roster_join_vk: None,
-        kaigi_roster_leave_vk: None,
+        kaigi_authorization_vk: None,
         kaigi_usage_vk: None,
         max_proof_size_bytes:
             iroha_config::parameters::defaults::confidential::MAX_PROOF_SIZE_BYTES,
@@ -94,8 +83,9 @@ fn zk_config_with_root_history_cap(
             iroha_config::parameters::defaults::confidential::POLICY_TRANSITION_DELAY_BLOCKS,
         policy_transition_window_blocks:
             iroha_config::parameters::defaults::confidential::POLICY_TRANSITION_WINDOW_BLOCKS,
-        tree_roots_history_len:
-            iroha_config::parameters::defaults::confidential::TREE_ROOTS_HISTORY_LEN,
+        policy_transition_max_per_height:
+            iroha_config::parameters::defaults::confidential::POLICY_TRANSITION_MAX_PER_HEIGHT,
+        tree_roots_history_len,
         tree_frontier_checkpoint_interval:
             iroha_config::parameters::defaults::confidential::TREE_FRONTIER_CHECKPOINT_INTERVAL,
         registry_max_vk_entries:
@@ -114,87 +104,64 @@ fn zk_config_with_root_history_cap(
         },
     }
 }
-
 fn seeded_zk_roots_state(
-    root_history_cap: usize,
+    tree_roots_history_len: NonZeroUsize,
     commitment_count: u8,
 ) -> (Arc<State>, AssetDefinitionId, String, Vec<[u8; 32]>) {
-    let kura = Kura::blank_kura_for_testing();
-    let query = LiveQueryStore::start_test();
-    let mut state = State::new_for_testing(World::new(), kura, query);
-    state.set_zk(zk_config_with_root_history_cap(root_history_cap));
-
     let domain_id: DomainId = DomainId::try_new("zkd", "universal").unwrap();
-    let asset_def_id = AssetDefinitionId::new(
+    let asset_def_id = AssetDefinitionId::derive_from_components(
         DomainId::try_new("zkd", "universal").expect("domain id"),
         "rose".parse().expect("asset definition name"),
     );
-    let asset_alias = "rose#centralbank";
+    let asset_alias = "rose#universal";
     let owner = AccountId::new(ACCOUNT_SIGNATORY.parse().expect("public key"));
-    {
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-        let definition =
-            AssetDefinition::numeric(asset_def_id.clone()).with_name("rose".to_owned());
-        let init_instrs: [InstructionBox; 5] = [
-            Register::domain(Domain::new(domain_id.clone())).into(),
-            Register::account(NewAccount::new(owner.clone())).into(),
-            Register::asset_definition(definition).into(),
-            Mint::asset_numeric(10_000u64, AssetId::of(asset_def_id.clone(), owner.clone())).into(),
-            iroha_data_model::isi::zk::RegisterZkAsset::new(
-                asset_def_id.clone(),
-                iroha_data_model::isi::zk::ZkAssetMode::Hybrid,
-                true,
-                true,
-                None,
-                None,
-                None,
-            )
-            .into(),
-        ];
-        for instr in init_instrs {
-            stx.world
-                .executor()
-                .clone()
-                .execute_instruction(&mut stx, &owner, instr)
-                .unwrap();
-        }
+    // Registration, issuance and alias binding execute only under the authenticated
+    // signed-genesis source, which also installs the configured roots history length.
+    let mut config = iroha_core::sumeragi::test_chain::TestChainConfig::new(World::new(), 1_000);
+    config.zk = Some(zk_config_with_tree_roots_history_len(
+        tree_roots_history_len,
+    ));
+    config.genesis_instructions = vec![
+        Register::domain(Domain::new(domain_id)).into(),
+        Register::account(NewAccount::new(owner.clone())).into(),
+        Register::asset_definition(AssetDefinition::numeric(
+            asset_def_id.clone(),
+            "rose".to_owned(),
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            None,
+        ))
+        .into(),
+        Mint::asset_quantity(10_000u64, AssetId::of(asset_def_id.clone(), owner)).into(),
+        iroha_data_model::isi::zk::RegisterZkAsset::new(asset_def_id.clone(), None).into(),
         iroha_data_model::isi::SetAssetDefinitionAlias::bind(
             asset_def_id.clone(),
             asset_alias.parse().expect("asset alias literal"),
             None,
         )
-        .execute(&owner, &mut stx)
-        .expect("bind asset alias");
+        .into(),
+    ];
+    let chain = iroha_core::sumeragi::test_chain::CertifiedTestChain::start(config)
+        .expect("signed genesis registers the confidential asset");
+    // Commitment roots are seeded fixture state, not admitted shielded transfers.
+    chain.setup_world_at(2_000, |stx| {
+        let mut zk_state = stx
+            .world
+            .zk_assets()
+            .get(&asset_def_id)
+            .cloned()
+            .expect("registered confidential asset state");
         for i in 0..commitment_count {
             let mut note = [0u8; 32];
-            note[0] = i;
-            let ib: InstructionBox = iroha_data_model::isi::zk::Shield::new(
-                asset_def_id.clone(),
-                owner.clone(),
-                1u128,
-                note,
-                iroha_data_model::confidential::ConfidentialEncryptedPayload::default(),
-            )
-            .into();
-            stx.world
-                .executor()
-                .clone()
-                .execute_instruction(&mut stx, &owner, ib)
-                .unwrap();
+            note[0] = i.saturating_add(1);
+            zk_state
+                .push_commitment(note, tree_roots_history_len)
+                .expect("seed authenticated commitment root");
         }
-        stx.apply();
-        block.transactions.insert_block(
-            HashSet::<iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>>::new(
-            ),
-            nonzero!(1_usize),
-        );
-        let _ = block.commit();
-    }
-
-    let state = Arc::new(state);
+        let zk_assets = stx.world_mut_for_testing().zk_assets_mut_for_testing();
+        zk_assets.remove(asset_def_id.clone());
+        zk_assets.insert(asset_def_id.clone(), zk_state);
+    });
+    let state = chain.state().clone();
     let roots_all = state
         .view()
         .world
@@ -204,8 +171,7 @@ fn seeded_zk_roots_state(
         .unwrap_or_default();
     (state, asset_def_id, asset_alias.to_owned(), roots_all)
 }
-
-fn zk_roots_router(state: Arc<State>) -> Router {
+fn zk_roots_router(state: &Arc<State>) -> Router {
     Router::new().route(
         "/v1/zk/roots",
         post({
@@ -221,15 +187,14 @@ fn zk_roots_router(state: Arc<State>) -> Router {
         }),
     )
 }
-
 #[tokio::test]
 async fn zk_roots_endpoint_returns_bounded_recent_roots() {
-    let (state, _asset_def_id, asset_alias, roots_all) = seeded_zk_roots_state(3, 5);
-    let app = zk_roots_router(state.clone());
-
+    let (state, _asset_def_id, asset_alias, roots_all) =
+        seeded_zk_roots_state(nonzero!(3_usize), 5);
+    let app = zk_roots_router(&state);
     let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        iroha_torii::json_entry("asset_id", asset_alias.clone()),
-        iroha_torii::json_entry("max", 0u64),
+        iroha_torii::json_entry("asset_id", &asset_alias.clone()),
+        iroha_torii::json_entry("max", &0u64),
     ]))
     .expect("json serialization");
     let req = http::Request::builder()
@@ -257,11 +222,10 @@ async fn zk_roots_endpoint_returns_bounded_recent_roots() {
     // latest must equal last root
     let latest = v.get("latest").and_then(|x| x.as_str()).unwrap_or("");
     assert_eq!(latest, hex::encode(roots_all.last().copied().unwrap()));
-
     // Query with max=2 (bounded by requested)
     let req_second_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        iroha_torii::json_entry("asset_id", asset_alias),
-        iroha_torii::json_entry("max", 2u64),
+        iroha_torii::json_entry("asset_id", &asset_alias),
+        iroha_torii::json_entry("max", &2u64),
     ]))
     .expect("json serialization");
     let req_second = http::Request::builder()
@@ -283,14 +247,14 @@ async fn zk_roots_endpoint_returns_bounded_recent_roots() {
         .count();
     assert_eq!(second_root_count, 2);
 }
-
 #[tokio::test]
 async fn zk_roots_endpoint_returns_all_roots_when_request_exceeds_history() {
-    let (state, asset_def_id, _asset_alias, roots_all) = seeded_zk_roots_state(10, 2);
-    let app = zk_roots_router(state.clone());
+    let (state, asset_def_id, _asset_alias, roots_all) =
+        seeded_zk_roots_state(nonzero!(10_usize), 2);
+    let app = zk_roots_router(&state);
     let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        iroha_torii::json_entry("asset_id", asset_def_id.to_string()),
-        iroha_torii::json_entry("max", 10u64),
+        iroha_torii::json_entry("asset_id", &asset_def_id.to_string()),
+        iroha_torii::json_entry("max", &10u64),
     ]))
     .expect("json serialization");
     let req = http::Request::builder()
@@ -299,12 +263,10 @@ async fn zk_roots_endpoint_returns_all_roots_when_request_exceeds_history() {
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(req_body))
         .unwrap();
-
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), http::StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let payload: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-
     assert_eq!(
         payload
             .get("roots")
@@ -324,18 +286,27 @@ async fn zk_roots_endpoint_returns_all_roots_when_request_exceeds_history() {
         Some(hex::encode(roots_all.last().copied().unwrap()).as_str())
     );
     assert_eq!(
-        payload.get("height").and_then(norito::json::Value::as_u64),
-        Some(roots_all.len() as u64)
+        payload
+            .get("evaluated_block_height")
+            .and_then(norito::json::Value::as_u64),
+        Some(1)
+    );
+    assert_eq!(
+        payload
+            .get("evaluated_block_hash")
+            .and_then(norito::json::Value::as_str)
+            .map(str::len),
+        Some(64)
     );
 }
-
 #[tokio::test]
 async fn zk_roots_endpoint_bounds_nonzero_max_by_cap() {
-    let (state, _asset_def_id, asset_alias, roots_all) = seeded_zk_roots_state(3, 5);
-    let app = zk_roots_router(state.clone());
+    let (state, _asset_def_id, asset_alias, roots_all) =
+        seeded_zk_roots_state(nonzero!(3_usize), 5);
+    let app = zk_roots_router(&state);
     let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        iroha_torii::json_entry("asset_id", asset_alias),
-        iroha_torii::json_entry("max", 10u64),
+        iroha_torii::json_entry("asset_id", &asset_alias),
+        iroha_torii::json_entry("max", &10u64),
     ]))
     .expect("json serialization");
     let req = http::Request::builder()
@@ -344,7 +315,6 @@ async fn zk_roots_endpoint_bounds_nonzero_max_by_cap() {
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(req_body))
         .unwrap();
-
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), http::StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -359,7 +329,6 @@ async fn zk_roots_endpoint_bounds_nonzero_max_by_cap() {
         .rev()
         .map(hex::encode)
         .collect();
-
     assert_eq!(
         payload
             .get("roots")
@@ -371,14 +340,15 @@ async fn zk_roots_endpoint_bounds_nonzero_max_by_cap() {
         want_hex
     );
 }
-
 #[tokio::test]
-async fn zk_roots_endpoint_returns_empty_window_when_cap_is_zero() {
-    let (state, asset_def_id, _asset_alias, roots_all) = seeded_zk_roots_state(0, 3);
-    let app = zk_roots_router(state.clone());
+async fn zk_roots_endpoint_returns_profile_defined_empty_root() {
+    let (state, asset_def_id, _asset_alias, roots_all) =
+        seeded_zk_roots_state(nonzero!(3_usize), 0);
+    assert!(roots_all.is_empty());
+    let app = zk_roots_router(&state);
     let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        iroha_torii::json_entry("asset_id", asset_def_id.to_string()),
-        iroha_torii::json_entry("max", 10u64),
+        iroha_torii::json_entry("asset_id", &asset_def_id.to_string()),
+        iroha_torii::json_entry("max", &0u64),
     ]))
     .expect("json serialization");
     let req = http::Request::builder()
@@ -387,36 +357,33 @@ async fn zk_roots_endpoint_returns_empty_window_when_cap_is_zero() {
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(req_body))
         .unwrap();
-
-    let resp = app.clone().oneshot(req).await.unwrap();
+    let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), http::StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let payload: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-
+    let empty_root = iroha_core::state::ConfidentialTreeProfile::PoseidonPastaV1.empty_root();
+    let expected = hex::encode(empty_root);
+    assert_eq!(
+        payload.get("latest").and_then(norito::json::Value::as_str),
+        Some(expected.as_str())
+    );
     assert_eq!(
         payload
             .get("roots")
             .and_then(norito::json::Value::as_array)
-            .map(std::vec::Vec::len),
-        Some(0)
-    );
-    assert_eq!(
-        payload.get("latest").and_then(norito::json::Value::as_str),
-        Some(hex::encode(roots_all.last().copied().unwrap()).as_str())
-    );
-    assert_eq!(
-        payload.get("height").and_then(norito::json::Value::as_u64),
-        Some(roots_all.len() as u64)
+            .and_then(|roots| roots.first())
+            .and_then(norito::json::Value::as_str),
+        Some(expected.as_str())
     );
 }
-
 #[tokio::test]
 async fn zk_roots_endpoint_accepts_trimmed_alias_literal() {
-    let (state, _asset_def_id, asset_alias, roots_all) = seeded_zk_roots_state(3, 4);
-    let app = zk_roots_router(state.clone());
+    let (state, _asset_def_id, asset_alias, roots_all) =
+        seeded_zk_roots_state(nonzero!(3_usize), 4);
+    let app = zk_roots_router(&state);
     let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        iroha_torii::json_entry("asset_id", format!("  {asset_alias}  ")),
-        iroha_torii::json_entry("max", 1u64),
+        iroha_torii::json_entry("asset_id", &format!("  {asset_alias}  ")),
+        iroha_torii::json_entry("max", &1u64),
     ]))
     .expect("json serialization");
     let req = http::Request::builder()
@@ -425,12 +392,10 @@ async fn zk_roots_endpoint_accepts_trimmed_alias_literal() {
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(req_body))
         .unwrap();
-
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), http::StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let payload: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-
     assert_eq!(
         payload
             .get("roots")
@@ -446,11 +411,11 @@ async fn zk_roots_endpoint_accepts_trimmed_alias_literal() {
         Some(hex::encode(roots_all.last().copied().unwrap()).as_str())
     );
 }
-
 #[tokio::test]
 async fn zk_roots_endpoint_negotiates_norito_for_non_empty_payload() {
-    let (state, _asset_def_id, asset_alias, roots_all) = seeded_zk_roots_state(3, 4);
-    let app = zk_roots_router(state.clone());
+    let (state, _asset_def_id, asset_alias, roots_all) =
+        seeded_zk_roots_state(nonzero!(3_usize), 4);
+    let app = zk_roots_router(&state);
     let expected = iroha_torii::handle_v1_zk_roots(
         state.clone(),
         Some(http::HeaderValue::from_static(NORITO_MIME_TYPE)),
@@ -463,8 +428,8 @@ async fn zk_roots_endpoint_negotiates_norito_for_non_empty_payload() {
     .expect("direct handler should succeed");
     let expected_bytes = expected.into_body().collect().await.unwrap().to_bytes();
     let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        iroha_torii::json_entry("asset_id", asset_alias),
-        iroha_torii::json_entry("max", 2u64),
+        iroha_torii::json_entry("asset_id", &asset_alias),
+        iroha_torii::json_entry("max", &2u64),
     ]))
     .expect("json serialization");
     let req = http::Request::builder()
@@ -474,7 +439,6 @@ async fn zk_roots_endpoint_negotiates_norito_for_non_empty_payload() {
         .header(http::header::ACCEPT, NORITO_MIME_TYPE)
         .body(axum::body::Body::from(req_body))
         .unwrap();
-
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), http::StatusCode::OK);
     assert_eq!(
@@ -488,14 +452,14 @@ async fn zk_roots_endpoint_negotiates_norito_for_non_empty_payload() {
     assert_eq!(bytes, expected_bytes);
     assert!(roots_all.len() >= 2);
 }
-
 #[tokio::test]
 async fn zk_roots_endpoint_returns_406_for_unsupported_accept_header() {
-    let (state, asset_def_id, _asset_alias, _roots_all) = seeded_zk_roots_state(3, 2);
-    let app = zk_roots_router(state.clone());
+    let (state, asset_def_id, _asset_alias, _roots_all) =
+        seeded_zk_roots_state(nonzero!(3_usize), 2);
+    let app = zk_roots_router(&state);
     let req_body = norito::json::to_json(&iroha_torii::json_object(vec![
-        iroha_torii::json_entry("asset_id", asset_def_id.to_string()),
-        iroha_torii::json_entry("max", 2u64),
+        iroha_torii::json_entry("asset_id", &asset_def_id.to_string()),
+        iroha_torii::json_entry("max", &2u64),
     ]))
     .expect("json serialization");
     let req = http::Request::builder()
@@ -505,7 +469,6 @@ async fn zk_roots_endpoint_returns_406_for_unsupported_accept_header() {
         .header(http::header::ACCEPT, "text/plain")
         .body(axum::body::Body::from(req_body))
         .unwrap();
-
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), http::StatusCode::NOT_ACCEPTABLE);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();

@@ -11,7 +11,11 @@ default = ["c-abi"]
 c-abi = []
 
 [dependencies]
-zstd = { workspace = true }
+gpuzstd_codec = { path = "../gpuzstd_codec" }
 
 [build-dependencies]
 cc = "1.2.45"
+
+[dev-dependencies]
+gpuzstd_codec = { path = "../gpuzstd_codec", features = ["test-fixtures"] }
+zstd = { workspace = true }

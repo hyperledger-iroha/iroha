@@ -49,6 +49,39 @@ function sortAndDeduplicate(strings) {
   return values.filter((value, index) => index === 0 || values[index - 1] !== value);
 }
 
+const RUST_WHITESPACE_AT_EDGE = /^\p{White_Space}+|\p{White_Space}+$/gu;
+
+function trimRustWhitespace(value) {
+  return value.replace(RUST_WHITESPACE_AT_EDGE, "");
+}
+
+function containsUnpairedSurrogate(value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (index + 1 >= value.length || next < 0xdc00 || next > 0xdfff) {
+        return true;
+      }
+      index += 1;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sortAndDeduplicateUtf8(strings) {
+  const entries = [...strings].map((value) => ({
+    value,
+    utf8: Buffer.from(value, "utf8"),
+  }));
+  entries.sort((left, right) => Buffer.compare(left.utf8, right.utf8));
+  return entries
+    .filter((entry, index) => index === 0 || entries[index - 1].value !== entry.value)
+    .map((entry) => entry.value);
+}
+
 function normalizeStringList(input, context) {
   const items = [];
   const values = Array.from(input ?? []);
@@ -57,9 +90,15 @@ function normalizeStringList(input, context) {
     if (typeof value !== "string") {
       throw new TypeError(`${context}[${index}] must be a string`);
     }
-    items.push(value);
+    if (containsUnpairedSurrogate(value)) {
+      throw new TypeError(`${context}[${index}] must contain only Unicode scalar values`);
+    }
+    const normalized = trimRustWhitespace(value);
+    if (normalized.length > 0) {
+      items.push(normalized);
+    }
   }
-  return sortAndDeduplicate(items);
+  return sortAndDeduplicateUtf8(items);
 }
 
 function canonicalizeDataspaceIds(input) {
@@ -149,47 +188,71 @@ function resolveAxtNative() {
  *   lane: number | null,
  *   snapshot_version: number | null,
  *   detail: string,
- *   next_min_handle_era: number | null,
- *   next_min_sub_nonce: number | null
+ *   active_handle_era: number | null,
+ *   next_handle_counter: number | null
  * }}
  */
 export function normalizeAxtRejectContext(input, context = "axt reject context") {
-  const record = ensureObject(input ?? {}, context);
-  const camelKeys = [
+  const record = ensureObject(input, context);
+  const retiredOrNoncanonicalKeys = [
     "dataspaceId",
     "targetLane",
+    "target_lane",
     "snapshotVersion",
-    "nextMinHandleEra",
-    "nextMinSubNonce",
+    "activeHandleEra",
+    "nextHandleCounter",
+    "next_min_handle_era",
+    "next_min_sub_nonce",
   ];
-  for (const key of camelKeys) {
+  for (const key of retiredOrNoncanonicalKeys) {
     if (record[key] !== undefined) {
       throw new TypeError(
-        `${context}.dataspace must use snake_case fields (dataspace, target_lane, snapshot_version, next_min_handle_era, next_min_sub_nonce)`,
+        `${context} must use the canonical AXT fields (dataspace, lane, snapshot_version, active_handle_era, next_handle_counter)`,
       );
     }
   }
-  const reasonValue = record.reason ?? "unknown";
-  const reason = typeof reasonValue === "string" ? reasonValue : String(reasonValue);
-  const dataspaceRaw = record.dataspace ?? null;
-  const laneRaw = record.target_lane ?? null;
-  const snapshotRaw = record.snapshot_version ?? null;
-  const nextEraRaw = record.next_min_handle_era ?? null;
-  const nextSubNonceRaw = record.next_min_sub_nonce ?? null;
-  const detailRaw = record.detail ?? "";
+  const fields = [
+    "reason",
+    "dataspace",
+    "lane",
+    "snapshot_version",
+    "detail",
+    "active_handle_era",
+    "next_handle_counter",
+  ];
+  const knownFields = new Set(fields);
+  for (const key of Object.keys(record)) {
+    if (!knownFields.has(key)) {
+      throw new TypeError(`${context}.${key} is not a canonical AXT field`);
+    }
+  }
+  for (const field of fields) {
+    if (!Object.hasOwn(record, field)) {
+      throw new TypeError(`${context}.${field} is required`);
+    }
+  }
+  if (typeof record.reason !== "string") {
+    throw new TypeError(`${context}.reason must be a string`);
+  }
+  if (typeof record.detail !== "string") {
+    throw new TypeError(`${context}.detail must be a string`);
+  }
   return {
-    reason,
-    dataspace: assertOptionalUnsigned(dataspaceRaw, `${context}.dataspace`),
-    lane: assertOptionalUnsigned(laneRaw, `${context}.lane`),
-    snapshot_version: assertOptionalUnsigned(snapshotRaw, `${context}.snapshot_version`),
-    detail: detailRaw === null ? "" : String(detailRaw),
-    next_min_handle_era: assertOptionalUnsigned(
-      nextEraRaw,
-      `${context}.next_min_handle_era`,
+    reason: record.reason,
+    dataspace: assertOptionalUnsigned(record.dataspace, `${context}.dataspace`),
+    lane: assertOptionalUnsigned(record.lane, `${context}.lane`),
+    snapshot_version: assertOptionalUnsigned(
+      record.snapshot_version,
+      `${context}.snapshot_version`,
     ),
-    next_min_sub_nonce: assertOptionalUnsigned(
-      nextSubNonceRaw,
-      `${context}.next_min_sub_nonce`,
+    detail: record.detail,
+    active_handle_era: assertOptionalUnsigned(
+      record.active_handle_era,
+      `${context}.active_handle_era`,
+    ),
+    next_handle_counter: assertOptionalUnsigned(
+      record.next_handle_counter,
+      `${context}.next_handle_counter`,
     ),
   };
 }
@@ -202,8 +265,8 @@ export function normalizeAxtRejectContext(input, context = "axt reject context")
  * @param {Partial<{
  *  dataspace: number | null,
  *  targetLane: number | null,
- *  nextMinHandleEra: number | null,
- *  nextMinSubNonce: number | null,
+ *  activeHandleEra: number | null,
+ *  nextHandleCounter: number | null,
  *  reason: string,
  *  snapshotVersion: number | null,
  *  detail: string
@@ -211,8 +274,8 @@ export function normalizeAxtRejectContext(input, context = "axt reject context")
  * @returns {{
  *  dataspace: number | null,
  *  targetLane: number | null,
- *  nextMinHandleEra: number | null,
- *  nextMinSubNonce: number | null,
+ *  activeHandleEra: number | null,
+ *  nextHandleCounter: number | null,
  *  reason: string,
  *  snapshotVersion: number | null,
  *  detail: string
@@ -233,20 +296,20 @@ export function buildHandleRefreshRequest(rejectContext, overrides = {}) {
       overrideRecord.targetLane !== undefined
         ? assertOptionalUnsigned(overrideRecord.targetLane, "overrides.targetLane")
         : normalized.lane,
-    nextMinHandleEra:
-      overrideRecord.nextMinHandleEra !== undefined
+    activeHandleEra:
+      overrideRecord.activeHandleEra !== undefined
         ? assertOptionalUnsigned(
-            overrideRecord.nextMinHandleEra,
-            "overrides.nextMinHandleEra",
+            overrideRecord.activeHandleEra,
+            "overrides.activeHandleEra",
           )
-        : normalized.next_min_handle_era,
-    nextMinSubNonce:
-      overrideRecord.nextMinSubNonce !== undefined
+        : normalized.active_handle_era,
+    nextHandleCounter:
+      overrideRecord.nextHandleCounter !== undefined
         ? assertOptionalUnsigned(
-            overrideRecord.nextMinSubNonce,
-            "overrides.nextMinSubNonce",
+            overrideRecord.nextHandleCounter,
+            "overrides.nextHandleCounter",
           )
-        : normalized.next_min_sub_nonce,
+        : normalized.next_handle_counter,
     reason: overrideRecord.reason ?? normalized.reason,
     snapshotVersion:
       overrideRecord.snapshotVersion !== undefined

@@ -1,0 +1,305 @@
+//! Public finality-authenticated automatic-reward evidence regressions.
+//!
+//! Fixed public fixture keys certify synthetic accounting statements here. These
+//! tests qualify the independent verifier, not execution or a deployed network.
+#![cfg(all(feature = "test-fixtures", feature = "transparent_api"))]
+
+#[path = "support/automatic_reward_evidence.rs"]
+mod fixture;
+
+use fixture::*;
+use iroha_crypto::Hash;
+use iroha_data_model::{
+    fee_evidence::*, sumeragi_finality::CertifiedResultScope, validation_fee_rewards::*,
+};
+use std::collections::BTreeMap;
+
+fn entitlement(records: &mut [FeeEvidenceRecordV1]) -> &mut ValidationFeeRewardEntitlement {
+    records
+        .iter_mut()
+        .find_map(|record| {
+            if let FeeEvidencePayloadV1::RewardEntitlement(value) = &mut record.payload {
+                Some(value)
+            } else {
+                None
+            }
+        })
+        .unwrap()
+}
+
+#[test]
+fn fee_evidence_checked_verification_preserves_decode_refusal_and_exact_retry() {
+    let fixture = prefix();
+    let scope = CertifiedResultScope::from(fixture.verifier().root_scope());
+    let (window, _) = prove(fixture, vec![Vec::new()]);
+    let block = &window.blocks[0];
+    let root = block
+        .finality
+        .decode_checked(scope)
+        .unwrap()
+        .execution()
+        .ordinary_writes_root;
+    let original = block.evidence.clone();
+    let snapshot = original.snapshot_witness.commitment().unwrap();
+    let limits = norito::DecodeLimits::new(usize::MAX, 0, usize::MAX, usize::MAX, usize::MAX);
+    norito::with_decode_limits_scope(limits, || {
+        let expected =
+            norito::decode_canonical::<FeeEvidenceSnapshotV1>(&original.snapshot_witness.value)
+                .unwrap_err();
+        let actual = block.evidence.verify_checked(root).unwrap_err();
+        assert!(norito::core::decode_error_matches_active_limits(&expected));
+        assert!(norito::core::decode_error_matches_active_limits(&actual));
+        assert_eq!(
+            actual.decode_resource_error(),
+            expected.decode_resource_error()
+        );
+    });
+    assert_eq!(block.evidence, original);
+    assert_eq!(block.evidence.verify_checked(root).unwrap(), Some(snapshot));
+    assert!(block.evidence.verify(root));
+    assert_eq!(
+        block
+            .evidence
+            .verify_checked(Hash::new(b"other-root"))
+            .unwrap(),
+        None
+    );
+
+    let mut omitted = original.clone();
+    omitted.records.clear();
+    assert_eq!(omitted.verify_checked(root).unwrap(), None);
+    let mut wrong_path = original.clone();
+    wrong_path.snapshot_witness.siblings[0] = Hash::new(b"other-sibling");
+    assert_eq!(wrong_path.verify_checked(root).unwrap(), None);
+    let mut malformed = original;
+    malformed.snapshot_witness.value = b"malformed snapshot".to_vec();
+    let error = malformed.verify_checked(root).unwrap_err();
+    assert!(error.decode_resource_error().is_none());
+}
+
+#[test]
+fn certified_automatic_rewards_verify_delayed_funding_sources_and_recovered_claims() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let validator = account(2);
+    let archive_key = validation_fee_exposure_archive_key(&binding, 123, &validator, 0).unwrap();
+    assert_eq!(
+        archive_key,
+        validation_fee_reward_state_key(
+            &binding,
+            &format!(
+                "ExposureArchive/{:020}/{}/{:020}",
+                123,
+                hex::encode(Hash::new(validator.to_string().as_bytes()).as_ref()),
+                0,
+            )
+        )
+        .unwrap()
+    );
+    for changed_key in [
+        validation_fee_exposure_archive_key(&binding, 124, &validator, 0).unwrap(),
+        validation_fee_exposure_archive_key(&binding, 123, &account(3), 0).unwrap(),
+        validation_fee_exposure_archive_key(&binding, 123, &validator, 1).unwrap(),
+    ] {
+        assert_ne!(
+            validation_fee_exposure_archive_witness_key(&archive_key),
+            validation_fee_exposure_archive_witness_key(&changed_key)
+        );
+    }
+    let (proof, anchor) = prove(prefix, vectors(&binding));
+    proof
+        .verify(&anchor)
+        .expect("funded 20/30/50 entitlements and recovered withdrawal conserve every unit");
+    let bytes = norito::to_bytes(&proof).unwrap();
+    let decoded: FeeEvidenceWindowProofV1 = norito::decode_from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, proof);
+    decoded.verify(&anchor).unwrap();
+    // A separately pinned opening can begin after gross conversion but before
+    // automatic accrual, and observes the same remaining allocation only once.
+    let (remaining, later_anchor) = after_conversion(&proof, &anchor);
+    remaining.verify(&later_anchor).unwrap();
+}
+
+#[test]
+fn certified_claim_then_refill_preserves_full_width_reserve() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let mut records = vectors(&binding);
+    records.truncate(2);
+    for record in &mut records[0] {
+        if let FeeEvidencePayloadV1::RewardCustody(custody) = &mut record.payload {
+            custody.state.reserved_xor = u128::MAX;
+            custody.state.next_allocation = 1;
+            custody.reward_pool_xor_minor = u128::MAX;
+        }
+    }
+    for record in &mut records[1] {
+        match &mut record.payload {
+            FeeEvidencePayloadV1::RewardCustody(custody) => {
+                custody.state.reserved_xor = u128::MAX;
+                custody.state.next_allocation = 2;
+                custody.state.next_claim = 1;
+                custody.reward_pool_xor_minor = u128::MAX;
+            }
+            FeeEvidencePayloadV1::RewardAllocation(allocation) => {
+                allocation.sequence = 1;
+                allocation.xor_minor = u128::MAX;
+                allocation.gross_shares = BTreeMap::from([(account(1), u128::MAX)]);
+                record.key = validation_fee_reward_state_key(&binding, "Allocation/1").unwrap();
+            }
+            _ => (),
+        }
+    }
+    // The trusted opening owns the previously earned balance. Its claim runs
+    // before the scheduled replacement funding in the same authenticated block.
+    records[1].push(record(
+        17,
+        validation_fee_reward_state_key(&binding, "Claim/0").unwrap(),
+        FeeEvidencePayloadV1::RewardClaim(ValidationFeeRewardClaim {
+            beneficiary_id: account(1),
+            beneficiary_revision: 0,
+            sequence: 0,
+            account_id: account(1),
+            xor_minor: u128::MAX,
+            claimed_at_height: 17,
+            claimed_at_ms: NOW + 1,
+            lifecycle_seal: binding.lifecycle_seal().unwrap(),
+        }),
+    ));
+    records[1].push(alias(&binding, 17, 1, 1));
+    let mut owner = revision(&binding, 17, 1, 1, None, 0);
+    if let FeeEvidencePayloadV1::RewardBeneficiaryRevision(revision) = &mut owner.payload {
+        revision.authorized_at_height = 16;
+    }
+    records[1].push(owner);
+    let (proof, anchor) = prove(prefix.clone(), records.clone());
+    proof
+        .verify(&anchor)
+        .expect("claim then refill never exceeds the live u128 reserve bound");
+    for record in &mut records[1] {
+        if let FeeEvidencePayloadV1::RewardCustody(custody) = &mut record.payload {
+            custody.state.reserved_xor -= 1;
+            custody.reward_pool_xor_minor -= 1;
+        }
+    }
+    let (invalid, anchor) = prove(prefix, records);
+    assert!(
+        invalid
+            .verify(&anchor)
+            .unwrap_err()
+            .contains("complete-window conservation")
+    );
+}
+
+#[test]
+fn certified_automatic_rewards_reject_reassigned_missing_or_replayed_sources() {
+    let prefix = prefix();
+    let binding = binding(&prefix.network_id());
+    let original = vectors(&binding);
+    let reject = |records, expected: &str| {
+        let (proof, anchor) = prove(prefix.clone(), records);
+        let error = proof.verify(&anchor).unwrap_err();
+        assert!(
+            error.contains(expected),
+            "expected {expected:?}, got {error:?}"
+        );
+    };
+    let mut changed = original.clone();
+    entitlement(&mut changed[2]).shares.insert(account(1), 21);
+    entitlement(&mut changed[2]).shares.insert(account(2), 29);
+    reject(changed, "differs from funded historical exposure");
+    let mut missing = original.clone();
+    missing[2].retain(|record| !matches!(record.payload, FeeEvidencePayloadV1::RewardExposure(_)));
+    reject(missing, "no historical exposure source");
+    let mut missing = original.clone();
+    missing[2].retain(|record| {
+        !matches!(
+            record.payload,
+            FeeEvidencePayloadV1::RewardAllocationSource(_)
+        )
+    });
+    reject(missing, "no funded allocation source");
+    let mut wrong_owner = original.clone();
+    entitlement(&mut wrong_owner[2])
+        .beneficiaries
+        .insert(account(2), account(3));
+    reject(wrong_owner, "differs from authenticated alias source");
+    let mut changed_source = original.clone();
+    for record in &mut changed_source[2] {
+        if let FeeEvidencePayloadV1::RewardAllocationSource(source) = &mut record.payload {
+            source.converted_at_ms -= 1;
+        }
+    }
+    reject(
+        changed_source,
+        "immutable fee record is replayed or changed",
+    );
+    let mut overspent = original.clone();
+    for record in &mut overspent[3] {
+        if let FeeEvidencePayloadV1::RewardClaim(claim) = &mut record.payload {
+            if claim.beneficiary_id == account(2) {
+                claim.xor_minor = 31;
+            } else if claim.beneficiary_id == account(3) {
+                claim.xor_minor = 49;
+            }
+        }
+    }
+    reject(overspent, "claim exceeds automatic entitlement");
+    let mut double_funded = original.clone();
+    for record in &mut double_funded[2] {
+        if let FeeEvidencePayloadV1::RewardCustody(custody) = &mut record.payload {
+            custody.state.reserved_xor = 200;
+            custody.reward_pool_xor_minor = 200;
+        }
+    }
+    reject(double_funded, "complete-window conservation");
+    let mut gap = original.clone();
+    for record in &mut gap[2] {
+        match &mut record.payload {
+            FeeEvidencePayloadV1::RewardExposure(page) => {
+                page.page_index = 1;
+                record.key = validation_fee_exposure_page_key(
+                    &binding,
+                    page.earning_period_start_ms,
+                    &page.validator,
+                    1,
+                )
+                .unwrap();
+            }
+            FeeEvidencePayloadV1::RewardEntitlement(entitlement) => {
+                entitlement.page_index = 1;
+                record.key =
+                    validation_fee_entitlement_key(&binding, 0, &entitlement.validator, 1).unwrap();
+            }
+            _ => (),
+        }
+    }
+    reject(gap, "replay or exposure page gap");
+    let mut replay = original.clone();
+    let mut repeated = original[2].clone();
+    for record in &mut repeated {
+        record.recorded_at_height = 20;
+        match &mut record.payload {
+            FeeEvidencePayloadV1::RewardEntitlement(entitlement) => {
+                entitlement.recorded_at_height = 20;
+            }
+            FeeEvidencePayloadV1::RewardCustody(custody) => {
+                custody.state.reserved_xor = 0;
+                custody.state.next_claim = 3;
+                custody.reward_pool_xor_minor = 0;
+            }
+            _ => (),
+        }
+    }
+    replay.push(repeated);
+    reject(replay, "immutable fee record is replayed or changed");
+    let mut recovery = original.clone();
+    for record in &mut recovery[3] {
+        if let FeeEvidencePayloadV1::RewardBeneficiaryRevision(revision) = &mut record.payload
+            && revision.revision == 1
+        {
+            revision.previous_account_id = Some(account(3));
+        }
+    }
+    reject(recovery, "changes the original owner lineage");
+}

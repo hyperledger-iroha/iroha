@@ -1,22 +1,13 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-//! Deploy a static HTML page to `SoraFS` storage, verify fetch, and derive public
-//! DNS settings (including delegation placeholders) for a regular internet zone
-//! pointing at the `SoraDNS` gateway.
-
-use std::collections::HashMap;
-
-use base64::Engine as _;
+//! Build a static HTML manifest and derive public DNS settings (including delegation placeholders)
+//! for a regular internet zone pointing at the `SoraDNS` gateway. Provider storage ingest is
+//! exercised by the internal finalized-ledger outbox suites, not by a public upload route.
 use eyre::{Result, eyre};
-use integration_tests::sandbox::start_network_async_or_skip;
 use iroha_primitives::soradns::{GatewayHostBindings, derive_gateway_hosts};
-use iroha_test_network::NetworkBuilder;
-use norito::json::{self, Value};
-use reqwest::{Client as HttpClient, Url};
-use sorafs_car::{CarBuildPlan, CarWriter};
+use sorafs_car::{CarBuildPlan, CarWriter, compute_chunk_plan_digest_sha3};
 use sorafs_manifest::{
-    DagCodecId, GovernanceProofs, ManifestBuilder, PinPolicy, StorageClass, chunker_registry,
+    DagCodecId, ManifestBuilder, ManifestV1, PinPolicy, StorageClass, chunker_registry,
 };
-
+use std::collections::HashMap;
 const WELCOME_TEXT: &str = "welcome to SORA Nexus / Hyperledger Iroha 3";
 const DNS_TTL_SECS: u32 = 600;
 const PLACEHOLDER_NS_HOSTS: [&str; 2] = ["ns1.soranet.example.", "ns2.soranet.example."];
@@ -25,7 +16,6 @@ const PLACEHOLDER_DS_ALGO: u8 = 13;
 const PLACEHOLDER_DS_DIGEST_TYPE: u8 = 2;
 const PLACEHOLDER_DS_DIGEST_HEX: &str =
     "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DnsRecord {
     hostname: String,
@@ -33,7 +23,6 @@ struct DnsRecord {
     values: Vec<String>,
     ttl_secs: u32,
 }
-
 impl DnsRecord {
     fn cname(hostname: impl Into<String>, values: Vec<String>) -> Self {
         Self {
@@ -43,7 +32,6 @@ impl DnsRecord {
             ttl_secs: DNS_TTL_SECS,
         }
     }
-
     fn alias(hostname: impl Into<String>, values: Vec<String>) -> Self {
         Self {
             hostname: hostname.into(),
@@ -52,7 +40,6 @@ impl DnsRecord {
             ttl_secs: DNS_TTL_SECS,
         }
     }
-
     fn ns(hostname: impl Into<String>, values: Vec<String>) -> Self {
         Self {
             hostname: hostname.into(),
@@ -61,7 +48,6 @@ impl DnsRecord {
             ttl_secs: DNS_TTL_SECS,
         }
     }
-
     fn ds(hostname: impl Into<String>, values: Vec<String>) -> Self {
         Self {
             hostname: hostname.into(),
@@ -71,13 +57,11 @@ impl DnsRecord {
         }
     }
 }
-
 /// Minimal authoritative DNS stub for public-zone CNAME/ALIAS checks in tests.
 struct ReferenceAuthoritativeDns {
     cname_records: HashMap<String, Vec<String>>,
     alias_records: HashMap<String, Vec<String>>,
 }
-
 impl ReferenceAuthoritativeDns {
     fn new(records: &[DnsRecord]) -> Self {
         let mut cname_records = HashMap::new();
@@ -98,7 +82,6 @@ impl ReferenceAuthoritativeDns {
             alias_records,
         }
     }
-
     fn resolve_alias_or_cname(&self, hostname: &str) -> Option<&[String]> {
         let key = normalize_host(hostname);
         self.alias_records
@@ -107,17 +90,14 @@ impl ReferenceAuthoritativeDns {
             .map(Vec::as_slice)
     }
 }
-
 fn normalize_host(hostname: &str) -> String {
     hostname.trim().trim_end_matches('.').to_ascii_lowercase()
 }
-
 fn ds_placeholder_value() -> String {
     format!(
         "{PLACEHOLDER_DS_KEY_TAG} {PLACEHOLDER_DS_ALGO} {PLACEHOLDER_DS_DIGEST_TYPE} {PLACEHOLDER_DS_DIGEST_HEX}"
     )
 }
-
 fn delegation_records_for_zone(zone: &str) -> Vec<DnsRecord> {
     vec![
         DnsRecord::ns(
@@ -131,7 +111,6 @@ fn delegation_records_for_zone(zone: &str) -> Vec<DnsRecord> {
         DnsRecord::ds(zone.to_string(), vec![ds_placeholder_value()]),
     ]
 }
-
 // Regular DNS deployments use ALIAS/ANAME for apex/TLDs and CNAME for subdomains.
 fn public_dns_settings_for_domain(bindings: &GatewayHostBindings, zone: &str) -> Vec<DnsRecord> {
     let pretty = bindings.pretty_host().to_string();
@@ -144,8 +123,7 @@ fn public_dns_settings_for_domain(bindings: &GatewayHostBindings, zone: &str) ->
     records.extend(delegation_records_for_zone(zone));
     records
 }
-
-fn build_manifest_and_plan(payload: &[u8]) -> Result<(sorafs_manifest::ManifestV1, CarBuildPlan)> {
+fn build_manifest_and_plan(payload: &[u8]) -> Result<(ManifestV1, CarBuildPlan)> {
     let descriptor = chunker_registry::default_descriptor();
     let plan = CarBuildPlan::single_file_with_profile(payload, descriptor.profile)?;
     let mut car_bytes = Vec::new();
@@ -159,85 +137,25 @@ fn build_manifest_and_plan(payload: &[u8]) -> Result<(sorafs_manifest::ManifestV
         .root_cid(root)
         .dag_codec(DagCodecId(stats.dag_codec))
         .chunking_from_registry(descriptor.id)
+        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
+        .por_root(sorafs_car::compute_por_root(payload, &plan)?)
         .content_length(plan.content_length)
         .car_digest(stats.car_archive_digest.into())
         .car_size(stats.car_size)
         .pin_policy(PinPolicy {
             min_replicas: 1,
             storage_class: StorageClass::Hot,
-            retention_epoch: 0,
-        })
-        .governance(GovernanceProofs {
-            council_signatures: Vec::new(),
+            retention_epoch: 10,
         })
         .add_metadata("content-type", "text/html; charset=utf-8")
         .build()?;
     Ok((manifest, plan))
 }
-
-fn require_string(value: &Value, key: &str) -> Result<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .ok_or_else(|| eyre!("expected string field `{key}` in response"))
-}
-
-fn require_u64(value: &Value, key: &str) -> Result<u64> {
-    value
-        .get(key)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| eyre!("expected u64 field `{key}` in response"))
-}
-
-fn manifest_envelope_header(manifest_id_hex: &str) -> Result<String> {
-    let envelope = norito::json!({
-        "manifest_digest_hex": manifest_id_hex,
-        "source": "integration-test",
-    });
-    let bytes = json::to_vec(&envelope)?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
-}
-
-async fn fetch_payload(
-    http: &HttpClient,
-    torii_url: &Url,
-    manifest_id_hex: &str,
-    length: u64,
-) -> Result<Vec<u8>> {
-    let fetch_url = torii_url.join("/v1/sorafs/storage/fetch")?;
-    let manifest_envelope = manifest_envelope_header(manifest_id_hex)?;
-    let request = norito::json!({
-        "manifest_id_hex": manifest_id_hex,
-        "offset": 0u64,
-        "length": length,
-    });
-    let request_body = json::to_string(&request)?;
-    let response = http
-        .post(fetch_url)
-        .header("Content-Type", "application/json")
-        .header("X-SoraFS-Manifest-Envelope", manifest_envelope)
-        .body(request_body)
-        .send()
-        .await?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(eyre!("storage fetch failed: {} {body}", status));
-    }
-    let bytes = response.bytes().await?;
-    let value: Value = json::from_slice(&bytes)?;
-    let data_b64 = require_string(&value, "data_b64")?;
-    let payload = base64::engine::general_purpose::STANDARD.decode(data_b64.as_bytes())?;
-    Ok(payload)
-}
-
 #[test]
 fn public_dns_settings_include_delegation_placeholders() {
     let bindings = derive_gateway_hosts("sora-nexus.sora").expect("derive hosts");
     let zone = "sora";
     let records = public_dns_settings_for_domain(&bindings, zone);
-
     let alias_records: Vec<_> = records
         .iter()
         .filter(|record| record.record_type == "ALIAS")
@@ -254,7 +172,6 @@ fn public_dns_settings_include_delegation_placeholders() {
         .iter()
         .filter(|record| record.record_type == "DS")
         .collect();
-
     assert_eq!(alias_records.len(), 1, "expected apex ALIAS record");
     assert_eq!(alias_records[0].hostname, zone);
     assert_eq!(
@@ -281,71 +198,16 @@ fn public_dns_settings_include_delegation_placeholders() {
     assert_eq!(ds_records[0].hostname, zone);
     assert_eq!(ds_records[0].values, vec![ds_placeholder_value()]);
 }
-
-#[tokio::test]
-async fn soranet_webpage_deploy_and_dns_settings() -> Result<()> {
-    let builder = NetworkBuilder::new().with_config_layer(|layer| {
-        layer.write(["sorafs", "storage", "enabled"], true);
-    });
-    let Some(network) =
-        start_network_async_or_skip(builder, stringify!(soranet_webpage_deploy_and_dns_settings))
-            .await?
-    else {
-        return Ok(());
-    };
-    network.ensure_blocks(1).await?;
-
+#[test]
+fn soranet_webpage_manifest_and_dns_settings() -> Result<()> {
     let html = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>{WELCOME_TEXT}</body></html>"
     );
     let payload = html.as_bytes().to_vec();
     let (manifest, plan) = build_manifest_and_plan(&payload)?;
-    let manifest_bytes = manifest.encode()?;
-
-    let client = network.client();
-    let response = client.post_sorafs_storage_pin(&manifest_bytes, &payload, None)?;
-    assert!(
-        response.status().is_success(),
-        "storage pin rejected: {}",
-        response.status()
-    );
-    let body = response.body();
-    let value: Value = json::from_slice(body)?;
-    let manifest_id_hex = require_string(&value, "manifest_id_hex")?;
-    let payload_digest_hex = require_string(&value, "payload_digest_hex")?;
-    let content_length = require_u64(&value, "content_length")?;
-
-    let expected_manifest_id = hex::encode(&manifest.root_cid);
-    let expected_payload_digest = hex::encode(plan.payload_digest.as_bytes());
-    assert_eq!(
-        manifest_id_hex, expected_manifest_id,
-        "manifest_id_hex should match root CID"
-    );
-    assert_eq!(
-        payload_digest_hex, expected_payload_digest,
-        "payload_digest_hex should match payload digest"
-    );
-    assert_eq!(
-        content_length,
-        payload.len() as u64,
-        "content_length should match payload length"
-    );
-
-    let http = HttpClient::new();
-    let fetched = fetch_payload(
-        &http,
-        &client.torii_url,
-        &manifest_id_hex,
-        payload.len() as u64,
-    )
-    .await?;
-    assert_eq!(fetched, payload, "fetched payload mismatch");
-    let fetched_str = String::from_utf8(fetched)?;
-    assert!(
-        fetched_str.contains(WELCOME_TEXT),
-        "payload should contain the welcome string"
-    );
-
+    assert_eq!(manifest.content_length, payload.len() as u64);
+    assert_eq!(plan.content_length, payload.len() as u64);
+    assert!(!manifest.root_cid.is_empty());
     let fqdn = "sora-nexus.sora";
     let zone = "sora";
     let bindings = derive_gateway_hosts(fqdn)?;
@@ -384,7 +246,5 @@ async fn soranet_webpage_deploy_and_dns_settings() -> Result<()> {
             .is_none(),
         "canonical host is managed under gw.sora.id, not the public zone"
     );
-
-    network.shutdown().await;
     Ok(())
 }

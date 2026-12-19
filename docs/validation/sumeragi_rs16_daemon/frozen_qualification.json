@@ -1,0 +1,1518 @@
+{
+  "scope": "Signed RS16 data availability on a single Apple M4 Max",
+  "inputs": {
+    "git_head_at_capture": "89227f74182d469837296ccf2ff4a7c2b44abbef",
+    "checkout_had_local_changes": true,
+    "native_source_manifest": {
+      "sha256": "b4558880cd21c684602422d12eab96ffa37cfd79ca8e0c3ca581a88cded392ab",
+      "files": 32966
+    },
+    "proof_source_manifest": {
+      "sha256": "8f21e1063f72186e7be1d96f8da29c713f6a1b9b79171fe2b724d2f9ccb202a2",
+      "files": 32979
+    },
+    "manifest_entries": [
+      "relative path",
+      "frozen mode",
+      "file SHA-256"
+    ],
+    "proof_overlay_paths": 23,
+    "rust_sources_manifests_and_lockfile_identical": true,
+    "selected_input_sha256": {
+      "formal/lean/Sumeragi/AvailabilityEncoder.lean": "3ae520ff574fd96ea6a4c1321799a454e60836f85c6c6cb8c83fc312f46bf1ae",
+      "formal/lean/Sumeragi/AvailabilityBroadcast.lean": "d0f9b43ee7bdbec24c53b7e7d4b88644b5cf3322a86834e10632fb4536a79cfb",
+      "formal/lean/tools/AvailabilityDaemonReplay.lean": "ad236698f719d08ddcd23d7f8c0d135f1455f5eb62ec2be1011a5f35b83eabfd",
+      "scripts/formal/sumeragi_encoder_refinement.py": "452a8761191d3e77d78411df209cef8a8b2da46b6ddc48bdbae49b68423ed0fa",
+      "scripts/formal/sumeragi_daemon_replay.py": "e7ffb879ca69cc49447d0d448bed2c14931fb97647e232a00053ef1ba00e5175",
+      "integration_tests/tests/support/rs16_threshold_evidence.rs": "effbb711285ea82fb9418837d8094048045ae8a53a947ac4bd073382e9b25a76"
+    }
+  },
+  "lean": {
+    "toolchain": "leanprover/lean4:v4.30.0",
+    "kernel_checked_modules": [
+      "Sumeragi.Availability",
+      "Sumeragi"
+    ],
+    "certificate_repair_theorem": "Sumeragi.Availability.Backend.certifiedRepair",
+    "source_anchor_models": {
+      "availability": 56,
+      "sumeragi": 71
+    },
+    "native_correspondence_checks": [
+      "availability",
+      "weight",
+      "workspace",
+      "encoder",
+      "return",
+      "scalar",
+      "avx2",
+      "neon",
+      "kernel",
+      "field"
+    ],
+    "driver_rules": 239,
+    "enclosing_driver_items": 175,
+    "field_table_entries_checked": {
+      "exponents": 131070,
+      "logarithms": 65536,
+      "nonzero_inverses": 65535
+    },
+    "focused_regressions": {
+      "daemon_transcript_encoder_and_ci": 48,
+      "other_refinement_and_driver": 515
+    },
+    "archived_daemon_acquisitions_replayed": 9,
+    "checked_axioms": {
+      "allowed": [
+        "propext",
+        "Classical.choice",
+        "Quot.sound"
+      ],
+      "checked_by_umbrella": "Sumeragi.auditImportedProofs",
+      "individual_queries": [
+        "Sumeragi.Availability.Broadcast.certifiedPayloadAgreement",
+        "Sumeragi.Availability.Broadcast.commitHolders",
+        "Sumeragi.Availability.NativeBroadcast.withheldGuardClosed",
+        "Sumeragi.Availability.Backend.last_row_recovery",
+        "Sumeragi.Availability.Progress.issuanceUnique",
+        "Sumeragi.Availability.Encoder.codeword",
+        "Sumeragi.Availability.Backend.certifiedRepair",
+        "Sumeragi.Availability.FieldDecoder.totalityAfterDelivery"
+      ]
+    }
+  },
+  "build": {
+    "target": "aarch64-apple-darwin",
+    "profile": "release",
+    "cargo": "1.99.1",
+    "rustc": "1.99.1 (58cf8f9c3)",
+    "linker": "Apple system linker",
+    "locked": true,
+    "offline": true,
+    "artifacts": {
+      "iroha": {
+        "sha256": "62d5df8e00a52ab2bb19ecef809a5f5cffcf9b21fa9b0be0a4d70b90af986e85",
+        "profile": {
+          "opt_level": "3",
+          "debuginfo": 0,
+          "debug_assertions": false,
+          "overflow_checks": false,
+          "test": false
+        },
+        "features": [
+          "bridge",
+          "cli",
+          "default",
+          "offline-visual-codecs"
+        ],
+        "dep_info_sha256": "9def7af2793fdc8dd7d7e553df997f9ff79e2706f4a9577d9cc6e121abbb4b28",
+        "frozen_inputs_in_dep_info": 5454
+      },
+      "iroha3d": {
+        "sha256": "096039eb01274f95f99d968547b027a6c5fb8e6f3b4a3f0ef66f524744c0266f",
+        "profile": {
+          "opt_level": "3",
+          "debuginfo": 0,
+          "debug_assertions": false,
+          "overflow_checks": false,
+          "test": false
+        },
+        "features": [
+          "daemon",
+          "dag-recovery-verify",
+          "default",
+          "expensive-telemetry",
+          "gost",
+          "schema-endpoint",
+          "sm",
+          "telemetry"
+        ],
+        "dep_info_sha256": "1d4409bdfa7fe4e12e15bc30bc85cf0797e1d3e71412f90f985783f1325df187",
+        "frozen_inputs_in_dep_info": 5444
+      },
+      "sumeragi": {
+        "sha256": "d33830e867383918f3c5ff4c001ef48a3a148817c14125557e6a183d46b2b3d0",
+        "profile": {
+          "opt_level": "3",
+          "debuginfo": 0,
+          "debug_assertions": false,
+          "overflow_checks": false,
+          "test": true
+        },
+        "features": [
+          "default",
+          "telemetry"
+        ],
+        "dep_info_sha256": "d7ffd0231861d5b4bf2dec7ff152b27723615e6eb17d241e26ba78dc32d29615",
+        "frozen_inputs_in_dep_info": 0
+      },
+      "iroha_sumeragi": {
+        "sha256": "de64ecb3d84c124654f8d6f4fbb20b914fd7a2a2ec1a7c7035a0b4ce1ad03bfa",
+        "profile": {
+          "opt_level": "3",
+          "debuginfo": 0,
+          "debug_assertions": false,
+          "overflow_checks": false,
+          "test": true
+        },
+        "features": [
+          "default"
+        ],
+        "dep_info_sha256": "417355cc7d71e293fa1f986c607ace746ab05864ab58111760fa74e37a0174f6",
+        "frozen_inputs_in_dep_info": 0
+      },
+      "rs16": {
+        "sha256": "e840986f331c3bd3955a5a7077af0f472ab3567e4cfb447019a45386ac7d39de",
+        "profile": {
+          "opt_level": "3",
+          "debuginfo": 0,
+          "debug_assertions": false,
+          "overflow_checks": false,
+          "test": true
+        },
+        "features": [
+          "default",
+          "json",
+          "simd-accel"
+        ],
+        "dep_info_sha256": "84d59984b696dcec5356014304c7c6a131399ebd3f8a1aede4dbb855c127c0dc",
+        "frozen_inputs_in_dep_info": 0
+      }
+    },
+    "daemon_version_output": "iroha3d 2.0.0-rc.2.0 (source local-fast-build)",
+    "metadata_flag": "--stable-local-metadata"
+  },
+  "host": {
+    "cpu": "Apple M4 Max",
+    "physical_cores": 16,
+    "logical_cores": 16,
+    "ram_bytes": 137438953472,
+    "macos_version": "27.2.1",
+    "cohabiting_processes": true,
+    "transport": "loopback"
+  },
+  "startup_diagnostic": {
+    "selector": "rs16_last_row::observer_recovers_on_the_last_required_signed_row",
+    "artifacts_sha256": {
+      "harness": "d33830e867383918f3c5ff4c001ef48a3a148817c14125557e6a183d46b2b3d0",
+      "iroha3d": "6fa71c70779cd5cb99ed72fd354e98bb6ecefcb5caec2bb730981a43e26c87fc",
+      "iroha": "a72523f3d4a19b30a560d460e1ba26e2293ecc161c8056fafe5800ec77791c81"
+    },
+    "started_utc": "2026-12-05T10:13:17.002371+00:00",
+    "start_load_average": [
+      40.6806640625,
+      56.5185546875,
+      75.35693359375
+    ],
+    "finished_utc": "2026-12-05T10:14:22.101321+00:00",
+    "elapsed_seconds": 65.095,
+    "exit_code": 101,
+    "transcript_sha256": "688ac4acb2bfb35d6c766585c20a65d58b4c9ffca4dcbd8ad87b2acb2ef0880e",
+    "end_load_average": [
+      130.099609375,
+      80.013671875,
+      82.81005859375
+    ],
+    "reported_daemon_source_identity": "unknown",
+    "failure": "Daemon rejected its own executable build identity before the DA test began. This source-only snapshot had no Git metadata.",
+    "remedy": "Rebuild the same frozen Rust sources with --stable-local-metadata and verify the compiled local-fast-build identity."
+  },
+  "native_availability": {
+    "rust_libtest_sha256": "de64ecb3d84c124654f8d6f4fbb20b914fd7a2a2ec1a7c7035a0b4ce1ad03bfa",
+    "base_source_manifest_sha256": "b4558880cd21c684602422d12eab96ffa37cfd79ca8e0c3ca581a88cded392ab",
+    "proof_source_manifest_sha256": "8f21e1063f72186e7be1d96f8da29c713f6a1b9b79171fe2b724d2f9ccb202a2",
+    "availability_tests": 34,
+    "availability_suite_log_sha256": "063430f1417f4168ced70268a5beae53198e107bca7b96ad39f60d7dac779178",
+    "traces": [
+      {
+        "name": "retry",
+        "selector": "availability::artifact::acquisition::lean_trace::signed_rows_conform_to_lean",
+        "lean_module": "Sumeragi.AvailabilityTrace",
+        "lines": 22,
+        "pushes": 9,
+        "polls": 4,
+        "sha256": "039d0b4785257e0001b4016e6090094f49e4c11a1784a80f8219e7757cf7a792",
+        "rust_transcript_sha256": "836b7c0e3f8ff81cd10e819f95be843fd86029af445f58755c48a865baa6e484",
+        "lean_transcript_sha256": "d8e1c4f66cf89df7806ce1aa7dbc38c9e5da1d67e7311f4fb660dcfad298ddcc",
+        "rejected_corruption_controls": 21
+      },
+      {
+        "name": "pairs",
+        "selector": "availability::artifact::acquisition::lean_trace::all_signed_row_pairs_conform_to_lean",
+        "lean_module": "Sumeragi.AvailabilityPairTrace",
+        "lines": 65,
+        "pushes": 36,
+        "polls": 18,
+        "sha256": "4c2962dab7cd38edebd4f342eee7f4085684876ef6b883361ce008a9d23ca0a7",
+        "rust_transcript_sha256": "ef9b1f3a89d59c064a9281b8274006609efba2ad5b4e67c57e9412aeb7537eb2",
+        "lean_transcript_sha256": "93dde1ee7419508ddf3f70ecc77e46f0e4eff7df7169d9d0d9b0185df30e526f",
+        "rejected_corruption_controls": 8
+      }
+    ]
+  },
+  "selective_last_row": {
+    "selector": "rs16_last_row::observer_recovers_on_the_last_required_signed_row",
+    "libtest_sha256": "f39a7715e787b296cebc08fe320a23ee951468375817d7c8eaa49a9fc47c66c6",
+    "clean_process_exits": 6,
+    "blocks": [
+      {
+        "instance": "667b3bf1d8144f215e62575a5e253c7daf48dc8d07abe697e8c3a9480596c201",
+        "height": 3,
+        "block": "31a23ef2a2c31131e335a421844cbe038a1efb551bf617a33176cc9e1f3434f9",
+        "result": "29ca3624ff5d08dae7b460740f9d7561e7ba10db2aada20f17385571e34d604d",
+        "payload_hash": "ed4363fd66f44351e9f336be43fb2b78a7e90abd9c6df0d9a36d44718cada68f",
+        "availability_digest": "11198f085badd8788885049b444d51c6c67a6b0af11dbfe940a191123db30489",
+        "payload_bytes": 1492,
+        "acquisition": 1,
+        "admitted_indices": [
+          0,
+          1,
+          2,
+          4
+        ],
+        "accepted_rows": 4,
+        "custody_origin": "network_rows",
+        "final_row_to_custody_us": 126,
+        "final_row_to_application_us": 297400,
+        "corroborating_validators": 4,
+        "last_validator_application_to_first_observer_row_us": 12757590,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "held_log_bytes": 27513,
+        "matched_observer_byte_offsets": [
+          25803,
+          26373,
+          26943,
+          30272,
+          30842,
+          31547
+        ],
+        "last_prefix_to_final_row_us": 2343894,
+        "release_to_applied_us": 327372
+      }
+    ],
+    "minimal_transcript_sha256": "2487ceddfcfc779a7c62070907471d1655fdfc49cd9a713a36717680caee41f0",
+    "observer_pid": 77254,
+    "observer_run": 2,
+    "observer_stdout_sha256": "26d996388311880b92d348d0e280e054dd89cd9492944c6f192482c3e38e1024",
+    "retained_transcript": "frozen_last_row.txt",
+    "kernel_replayed": [
+      "original libtest stdout",
+      "retained observer transcript"
+    ],
+    "started_utc": "2026-12-05T10:20:53.832474+00:00",
+    "finished_utc": "2026-12-05T10:21:48.623210+00:00",
+    "elapsed_seconds": 54.79,
+    "start_load_average": [
+      66.9267578125,
+      103.74267578125,
+      99.61279296875
+    ],
+    "end_load_average": [
+      68.09375,
+      98.47900390625,
+      97.9443359375
+    ]
+  },
+  "test_transport_diagnostic": {
+    "selector": "rs16_last_row::observer_recovers_on_the_last_required_signed_row",
+    "artifacts_sha256": {
+      "harness": "d33830e867383918f3c5ff4c001ef48a3a148817c14125557e6a183d46b2b3d0",
+      "iroha3d": "096039eb01274f95f99d968547b027a6c5fb8e6f3b4a3f0ef66f524744c0266f",
+      "iroha": "62d5df8e00a52ab2bb19ecef809a5f5cffcf9b21fa9b0be0a4d70b90af986e85"
+    },
+    "started_utc": "2026-12-05T10:17:42.411533+00:00",
+    "start_load_average": [
+      145.78955078125,
+      132.80810546875,
+      106.2099609375
+    ],
+    "finished_utc": "2026-12-05T10:18:46.854793+00:00",
+    "elapsed_seconds": 64.441,
+    "exit_code": 101,
+    "transcript_sha256": "3c0d2f34c83809b287f28b6992310c62ae17c84b1168542e4c6517155fb6bc99",
+    "end_load_average": [
+      121.08154296875,
+      127.6640625,
+      106.201171875
+    ],
+    "clean_process_exits": 6,
+    "certified_height": 3,
+    "matching_row_admissions_after_restart": 0,
+    "failure": "The harness transport attempted to open its relative replay ledger from the read-only package working directory. The four validators had already certified the target.",
+    "writable_working_directory_control": "The original harness passed from an isolated writable working directory. The corrected helper resolves the configured ledger from the stopped validator\u2019s working directory."
+  },
+  "eight_paid_registrations": {
+    "selector": "rs16_repair_profile::eight_paid_blocks_meet_observer_repair_limits",
+    "libtest_sha256": "238ed2ea5484558efe68aa738a1922f7afcc2f33c5f1a12a360169d3558faf8f",
+    "clean_process_exits": 6,
+    "blocks": [
+      {
+        "instance": "69e8c0aebce438a4785337cff57c6727e3ddfabfaf85e3c40e2603ae7b23c30d",
+        "height": 3,
+        "block": "e2864767c8c33e312dc13d9ee5f1b68467d0f910028639ffc39c0b3f68ef85dd",
+        "result": "f73eb52b852606028b4c424b4801c361cd9ed05bea0677d1ac70453bba87e7fb",
+        "payload_hash": "b08cb0337bc84b5cbb8e5d193ea2a5fd916095e7aba8d4ec5c132aebc3ac1ca3",
+        "availability_digest": "265f3140c292b8082abe002499c91cfce53dcadeb4bfedb9318305e6c378522d",
+        "payload_bytes": 17925,
+        "acquisition": 1,
+        "admitted_indices": [
+          0,
+          1,
+          2,
+          4
+        ],
+        "accepted_rows": 4,
+        "custody_origin": "network_rows",
+        "final_row_to_custody_us": 99,
+        "final_row_to_application_us": 242140,
+        "corroborating_validators": 4,
+        "last_validator_application_to_first_observer_row_us": 32010868,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "held_log_bytes": 24231,
+        "matched_observer_byte_offsets": [
+          21960,
+          22530,
+          23100,
+          26990,
+          27560,
+          28465
+        ],
+        "last_prefix_to_final_row_us": 2248415,
+        "release_to_applied_us": 271123,
+        "metadata_blake3": "3397f82d19103c563a88a2a2ed8a30c6925e39fbe667b6a54678de4d0c799a4a",
+        "metadata_bytes": 16384,
+        "terminal_row_bytes": 4482
+      },
+      {
+        "instance": "69e8c0aebce438a4785337cff57c6727e3ddfabfaf85e3c40e2603ae7b23c30d",
+        "height": 4,
+        "block": "e70147f907699166cd4434c8013a9cab5f1534d178d629e011d24eeb7ec9bf65",
+        "result": "dacc153aeb9e6ac806d8a5d92dbcbe65def18fc196955368d2de914f17cd04db",
+        "payload_hash": "a6bdb7731d5b4210c9f58d3406dce73fe49b532a2dba229535656b6b57f45007",
+        "availability_digest": "6540740984877b62877723c426ec148554ac022756fc9430ab3143f0f3a25433",
+        "payload_bytes": 17925,
+        "acquisition": 2,
+        "admitted_indices": [
+          0,
+          1,
+          2,
+          4
+        ],
+        "accepted_rows": 4,
+        "custody_origin": "network_rows",
+        "final_row_to_custody_us": 117,
+        "final_row_to_application_us": 231773,
+        "corroborating_validators": 4,
+        "last_validator_application_to_first_observer_row_us": 32729322,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "held_log_bytes": 31745,
+        "matched_observer_byte_offsets": [
+          30035,
+          30605,
+          31175,
+          33405,
+          33975,
+          34681
+        ],
+        "last_prefix_to_final_row_us": 2301981,
+        "release_to_applied_us": 256293,
+        "metadata_blake3": "3f4609de1f12809331e887c8c32cd7b1f84f788c3df1b4233554de4b7a5839ec",
+        "metadata_bytes": 16384,
+        "terminal_row_bytes": 4482
+      },
+      {
+        "instance": "69e8c0aebce438a4785337cff57c6727e3ddfabfaf85e3c40e2603ae7b23c30d",
+        "height": 5,
+        "block": "9881312b5c20bc549b02e64797c1e00c135e6a1d7bfe57dee97b2e8de2eb4925",
+        "result": "708cec20bf617697f954c808fcc67c524dbfeef0e871102c8389b00cc0cc21bb",
+        "payload_hash": "5c2f3994b69bb66031c4de6baa3286c9c27b67dbe5f0c4f7c2953844d1a46df7",
+        "availability_digest": "7f92ffa7db8611781b06ba3b66e7db4a32555640f1206a68fb3703dcecaa9337",
+        "payload_bytes": 17925,
+        "acquisition": 3,
+        "admitted_indices": [
+          0,
+          1,
+          2,
+          4
+        ],
+        "accepted_rows": 4,
+        "custody_origin": "network_rows",
+        "final_row_to_custody_us": 111,
+        "final_row_to_application_us": 227014,
+        "corroborating_validators": 4,
+        "last_validator_application_to_first_observer_row_us": 33139229,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "held_log_bytes": 36862,
+        "matched_observer_byte_offsets": [
+          35152,
+          35722,
+          36292,
+          39060,
+          39630,
+          40897
+        ],
+        "last_prefix_to_final_row_us": 2434899,
+        "release_to_applied_us": 268711,
+        "metadata_blake3": "900610c1e251aeecf77298bcacffed2a882bef27f2fa99ef1f3cfe091280d82c",
+        "metadata_bytes": 16384,
+        "terminal_row_bytes": 4482
+      },
+      {
+        "instance": "69e8c0aebce438a4785337cff57c6727e3ddfabfaf85e3c40e2603ae7b23c30d",
+        "height": 6,
+        "block": "00ad51b6a279189771e1d96effb429afe531cc8568c35cfad06d744da54deaeb",
+        "result": "482252dbf076fd1d9f58934f658b9a5ad64b5dd06e81f43b47bb066bc1eb5ebf",
+        "payload_hash": "9f3443b7b75f68ff2c6e920a30e1253c80c32f175060e5f3ca11cb2b06d21a7f",
+        "availability_digest": "4df35a440acfe35e8274197dc5d5c8dcae73f76425b8557d7ce7686d28c27a67",
+        "payload_bytes": 17925,
+        "acquisition": 4,
+        "admitted_indices": [
+          0,
+          1,
+          2,
+          4
+        ],
+        "accepted_rows": 4,
+        "custody_origin": "network_rows",
+        "final_row_to_custody_us": 107,
+        "final_row_to_application_us": 218108,
+        "corroborating_validators": 4,
+        "last_validator_application_to_first_observer_row_us": 33608622,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "held_log_bytes": 43078,
+        "matched_observer_byte_offsets": [
+          41368,
+          41938,
+          42508,
+          43078,
+          43648,
+          44354
+        ],
+        "last_prefix_to_final_row_us": 2503718,
+        "release_to_applied_us": 233907,
+        "metadata_blake3": "c34e4319d3a7183ce6bbb0006c87409113c70a434c570d7615108eda31a3f9f4",
+        "metadata_bytes": 16384,
+        "terminal_row_bytes": 4482
+      },
+      {
+        "instance": "69e8c0aebce438a4785337cff57c6727e3ddfabfaf85e3c40e2603ae7b23c30d",
+        "height": 7,
+        "block": "c203d4ec0950a07f6912ea571b443d716bf663b4fc986704e0e268260d816cc7",
+        "result": "ceb330793f3a092488a3ed238dbe245d948112ddd203ce240a2aa9348b21eeae",
+        "payload_hash": "d417d726584d0cdfe50ccd1a8f638c24e7c765da061964f4c50ea5e621ae1765",
+        "availability_digest": "ced73394d35ac8b8be1de42b7ed114f0734b70fe76f7d2d593b864a71419b009",
+        "payload_bytes": 17925,
+        "acquisition": 5,
+        "admitted_indices": [
+          0,
+          1,
+          2,
+          4
+        ],
+        "accepted_rows": 4,
+        "custody_origin": "network_rows",
+        "final_row_to_custody_us": 92,
+        "final_row_to_application_us": 189092,
+        "corroborating_validators": 4,
+        "last_validator_application_to_first_observer_row_us": 33751152,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "held_log_bytes": 47634,
+        "matched_observer_byte_offsets": [
+          45924,
+          46494,
+          47064,
+          49294,
+          49864,
+          50570
+        ],
+        "last_prefix_to_final_row_us": 2497847,
+        "release_to_applied_us": 204943,
+        "metadata_blake3": "d69be7e376b8852f1be99471a92ad5cbda402a238127cc964047907c2be5c414",
+        "metadata_bytes": 16384,
+        "terminal_row_bytes": 4482
+      },
+      {
+        "instance": "69e8c0aebce438a4785337cff57c6727e3ddfabfaf85e3c40e2603ae7b23c30d",
+        "height": 8,
+        "block": "e77fbe2a9de53b7f2d06d49357371daa653630d73e1c8f490567da4d520adc01",
+        "result": "31ddccd97a3c80c06c6d0db0eaa541de605b252bcfbb4995a0842e2884c89e7d",
+        "payload_hash": "d11eba6dc99befff3d2387964b26ed3d604ee263b9bea1541557dc03e949e3ef",
+        "availability_digest": "1dd5174c5a470f5ea9641e11f29ef40ec75357b8a655630d274dc577658b71bd",
+        "payload_bytes": 17925,
+        "acquisition": 6,
+        "admitted_indices": [
+          0,
+          1,
+          2,
+          4
+        ],
+        "accepted_rows": 4,
+        "custody_origin": "network_rows",
+        "final_row_to_custody_us": 110,
+        "final_row_to_application_us": 212522,
+        "corroborating_validators": 4,
+        "last_validator_application_to_first_observer_row_us": 35171029,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "held_log_bytes": 52751,
+        "matched_observer_byte_offsets": [
+          51041,
+          51611,
+          52181,
+          53850,
+          54420,
+          55126
+        ],
+        "last_prefix_to_final_row_us": 2545663,
+        "release_to_applied_us": 257257,
+        "metadata_blake3": "0e7b2738d43aaf7a4218169c3d5aee745c9faabf456042f529b960a80ffaa8dd",
+        "metadata_bytes": 16384,
+        "terminal_row_bytes": 4482
+      },
+      {
+        "instance": "69e8c0aebce438a4785337cff57c6727e3ddfabfaf85e3c40e2603ae7b23c30d",
+        "height": 9,
+        "block": "9e3015cd997e1cebda5ce9675fd21e867367405b2a3f09ab3fd9b8b1c04c570d",
+        "result": "43f5aa914edbec1181fb9523be2bd684026107b6cc5487ece8d2de5d587bceb3",
+        "payload_hash": "8fc016fb58405ee25fd5bfcfe0e7a369a790ba7404a1709f4f440d02a3bd2e6f",
+        "availability_digest": "03a111a24d967e579cbba4f6913817ea262660fddc1de0de785e652e563125df",
+        "payload_bytes": 17925,
+        "acquisition": 7,
+        "admitted_indices": [
+          0,
+          1,
+          2,
+          4
+        ],
+        "accepted_rows": 4,
+        "custody_origin": "network_rows",
+        "final_row_to_custody_us": 100,
+        "final_row_to_application_us": 360857,
+        "corroborating_validators": 4,
+        "last_validator_application_to_first_observer_row_us": 35790396,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "held_log_bytes": 58967,
+        "matched_observer_byte_offsets": [
+          57257,
+          57827,
+          58397,
+          58967,
+          59537,
+          61342
+        ],
+        "last_prefix_to_final_row_us": 3510299,
+        "release_to_applied_us": 406404,
+        "metadata_blake3": "d99c2f547301c9e8cea89f17ec197251a3dc5daf5332f30fe8520d4aa7e353f9",
+        "metadata_bytes": 16384,
+        "terminal_row_bytes": 4482
+      },
+      {
+        "instance": "69e8c0aebce438a4785337cff57c6727e3ddfabfaf85e3c40e2603ae7b23c30d",
+        "height": 10,
+        "block": "0a2e11ac836e584bc0592111770da942d84d962e002962d34117a2b730a00dad",
+        "result": "29d4df7eac252bb7b2ad584b268fd4777dd390842dff3592750e19caeb571547",
+        "payload_hash": "318da8a47dc4a5ec95bfd223290c26e2b7d27103d4a88d272d62b0d22fc1d0dd",
+        "availability_digest": "9c01d4c1885ee34b89ec8f9b12ea3f3be3d072e5cd748d16e4d0a1904c9ac0f9",
+        "payload_bytes": 17925,
+        "acquisition": 8,
+        "admitted_indices": [
+          0,
+          1,
+          2,
+          4
+        ],
+        "accepted_rows": 4,
+        "custody_origin": "network_rows",
+        "final_row_to_custody_us": 103,
+        "final_row_to_application_us": 347164,
+        "corroborating_validators": 4,
+        "last_validator_application_to_first_observer_row_us": 34970626,
+        "k": 4,
+        "width": 6,
+        "stripes": 1,
+        "held_log_bytes": 65186,
+        "matched_observer_byte_offsets": [
+          63473,
+          64044,
+          64615,
+          65186,
+          65757,
+          66464
+        ],
+        "last_prefix_to_final_row_us": 3058136,
+        "release_to_applied_us": 395603,
+        "metadata_blake3": "72ef1ba76293c4407f0f2abe7a78b821c79a44148502cde7e8fa656828b18bdc",
+        "metadata_bytes": 16384,
+        "terminal_row_bytes": 4482
+      }
+    ],
+    "resource_profile": {
+      "host": "Apple M4 Max",
+      "ram_bytes": 137438953472,
+      "sample_interval_ms": 250,
+      "rss_limit_bytes": 8589934592,
+      "p95_limit_us": 10000000,
+      "p95_us": 406404,
+      "observed_peak_bytes": 3946676224,
+      "observer_repair_peak_bytes": 3699900416,
+      "max_sample_gap_ms": 259,
+      "max_sample_gap_limit_ms": 1000,
+      "sample_count": 536,
+      "measured_process_lifetimes": 6,
+      "phase_count": 10
+    },
+    "minimal_transcript_sha256": "be674f6f3a557ba7f71b914c8e67a505d5bc8177cbf7c895eda0d73ef50564bb",
+    "observer_pid": 79377,
+    "observer_run": 2,
+    "observer_stdout_sha256": "7cc8e17faf688f4fb056883c55bd5e037bd6e8aa5fa008c68d68a04f21248b62",
+    "retained_transcript": "frozen_eight_repairs.txt",
+    "kernel_replayed": [
+      "original libtest stdout",
+      "retained observer transcript"
+    ],
+    "started_utc": "2026-12-05T10:21:50.233464+00:00",
+    "finished_utc": "2026-12-05T10:23:28.695114+00:00",
+    "elapsed_seconds": 98.461,
+    "start_load_average": [
+      68.09375,
+      98.47900390625,
+      97.9443359375
+    ],
+    "end_load_average": [
+      122.4267578125,
+      106.61767578125,
+      101.0244140625
+    ]
+  },
+  "encrypted_link_hold": {
+    "selector": "observer_transport_hold_preserves_signed_rs16_custody_and_paid_finality",
+    "libtest_sha256": "2ccceb62f498478e7b605c7d0afc16eed22ee4b1471c724165d9393e0e519db1",
+    "clean_process_exits": 5,
+    "held_ms": 2776,
+    "blocks": [
+      {
+        "instance": "bbbbb0300a6447dc221df8ac65ec0d2ee905a0a2a0064263b4eeb98c945b31cb",
+        "height": 3,
+        "block": "c43dc0f0d08ab5a32a2a2f4116156f30289803efc52e5d2d33a3466a4e3b4a61",
+        "result": "a8f4ba1a7ca65a903807bed52b52671424a6c10d7f2c88ae99de3449c161fb99",
+        "payload_hash": "21ae41fcdce28433e6d8fc30537f4c8fb17638a427f2311d1cec0c096e08e04b",
+        "availability_digest": "6994e44ecd7d24f2e0f5e3dd955805e89500642dbaf49419bf889a27ddfc9e7f",
+        "payload_bytes": 1492,
+        "acquisition": 2,
+        "admitted_indices": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "accepted_rows": 4,
+        "custody_origin": "network_rows",
+        "final_row_to_custody_us": 46,
+        "final_row_to_application_us": 203035,
+        "corroborating_validators": 4,
+        "last_validator_application_to_first_observer_row_us": 1899025
+      }
+    ],
+    "observer_pid": 85403,
+    "observer_run": 1,
+    "observer_stdout_sha256": "0d0d2d2e4e7607acf4e564d1fa530201d12ace0fa5b62f5d11db217599e3bb90",
+    "started_utc": "2026-12-05T10:23:36.349655+00:00",
+    "finished_utc": "2026-12-05T10:25:06.192783+00:00",
+    "elapsed_seconds": 89.842,
+    "start_load_average": [
+      127.27734375,
+      107.88525390625,
+      101.50439453125
+    ],
+    "end_load_average": [
+      143.716796875,
+      119.03466796875,
+      106.48779296875
+    ]
+  },
+  "cold_voter_failed_attempts": [
+    {
+      "validators": 19,
+      "started_utc": "2026-12-05T10:46:22.602996+00:00",
+      "finished_utc": "2026-12-05T10:51:33.911330+00:00",
+      "elapsed_seconds": 311.306,
+      "start_load_average": [
+        146.61279296875,
+        149.82568359375,
+        142.95263671875
+      ],
+      "end_load_average": [
+        264.92529296875,
+        207.28369140625,
+        170.1015625
+      ],
+      "description": "The submitted transaction remained queued through its 180-second application deadline.",
+      "exit_code": 101,
+      "libtest_sha256": "c263149044e90514f8af377068037fbed8190bbb1724b1817c2ad80eaa67edf9",
+      "height_2_event_counts": {
+        "sumeragi payload row admitted": 64,
+        "sumeragi payload custody verified": 19
+      },
+      "repeated_network_custody": 0,
+      "transport_event_counts": {
+        "peer connected": 146,
+        "TLS peer did not authenticate before its pre-authentication deadline": 382,
+        "Peer exhausted its authentication deadline": 637
+      },
+      "safety_records_at_shutdown": {
+        "frozen_record_decoder": "iroha_sumeragi::safety::SafetyRecord::decode with iroha_core::sumeragi::crypto::BlsCrypto",
+        "record_files": 19,
+        "record_heights": {
+          "2": 19
+        },
+        "quorum": 13,
+        "distinct_signed_prepare_values_retained_at_height_2": 2,
+        "signed_prepares_retained_at_height_2": 10,
+        "largest_retained_prepare_group_for_one_view_and_block": 6,
+        "locks_retained_by_view": {},
+        "local_timeouts_by_view": {
+          "6": 13,
+          "0": 6
+        },
+        "timeout_certificates_retained_by_view": {
+          "5": 13
+        }
+      }
+    },
+    {
+      "validators": 22,
+      "started_utc": "2026-12-05T10:51:38.283261+00:00",
+      "finished_utc": "2026-12-05T10:57:38.338647+00:00",
+      "elapsed_seconds": 360.053,
+      "start_load_average": [
+        261.08740234375,
+        207.44482421875,
+        170.3759765625
+      ],
+      "end_load_average": [
+        224.88427734375,
+        200.56787109375,
+        178.3955078125
+      ],
+      "description": "The submitted transaction remained queued through its 180-second application deadline.",
+      "exit_code": 101,
+      "libtest_sha256": "51bd40f9b6424d52f6bd2e49ca2d318a4812caddc0275f5a5386edd6d83fd051",
+      "height_2_event_counts": {
+        "sumeragi payload row admitted": 54,
+        "sumeragi payload custody verified": 11
+      },
+      "repeated_network_custody": 0,
+      "transport_event_counts": {
+        "peer connected": 182,
+        "TLS peer did not authenticate before its pre-authentication deadline": 492,
+        "Peer exhausted its authentication deadline": 826
+      },
+      "safety_records_at_shutdown": {
+        "frozen_record_decoder": "iroha_sumeragi::safety::SafetyRecord::decode with iroha_core::sumeragi::crypto::BlsCrypto",
+        "record_files": 22,
+        "record_heights": {
+          "2": 22
+        },
+        "quorum": 15,
+        "distinct_signed_prepare_values_retained_at_height_2": 2,
+        "signed_prepares_retained_at_height_2": 8,
+        "largest_retained_prepare_group_for_one_view_and_block": 6,
+        "locks_retained_by_view": {},
+        "local_timeouts_by_view": {
+          "5": 15,
+          "0": 7
+        },
+        "timeout_certificates_retained_by_view": {
+          "4": 13,
+          "5": 2
+        }
+      }
+    },
+    {
+      "validators": 25,
+      "started_utc": "2026-12-05T10:57:41.948866+00:00",
+      "finished_utc": "2026-12-05T11:04:18.924238+00:00",
+      "elapsed_seconds": 396.942,
+      "start_load_average": [
+        220.16845703125,
+        199.99365234375,
+        178.32275390625
+      ],
+      "end_load_average": [
+        223.5556640625,
+        239.75732421875,
+        211.53173828125
+      ],
+      "description": "The submitted transaction remained queued through its 180-second application deadline.",
+      "exit_code": 101,
+      "libtest_sha256": "2ff9261c53a848ecd059afe889820b970497efa85436e87fafe446389b80571e",
+      "height_2_event_counts": {
+        "sumeragi payload row admitted": 75,
+        "sumeragi payload custody verified": 18
+      },
+      "repeated_network_custody": 0,
+      "transport_event_counts": {
+        "peer connected": 208,
+        "TLS peer did not authenticate before its pre-authentication deadline": 601,
+        "Peer exhausted its authentication deadline": 999
+      },
+      "safety_records_at_shutdown": {
+        "frozen_record_decoder": "iroha_sumeragi::safety::SafetyRecord::decode with iroha_core::sumeragi::crypto::BlsCrypto",
+        "record_files": 25,
+        "record_heights": {
+          "2": 25
+        },
+        "quorum": 17,
+        "distinct_signed_prepare_values_retained_at_height_2": 2,
+        "signed_prepares_retained_at_height_2": 9,
+        "largest_retained_prepare_group_for_one_view_and_block": 6,
+        "locks_retained_by_view": {},
+        "local_timeouts_by_view": {
+          "1": 17,
+          "0": 8
+        },
+        "timeout_certificates_retained_by_view": {
+          "0": 11,
+          "1": 6
+        }
+      }
+    },
+    {
+      "validators": 28,
+      "started_utc": "2026-12-05T11:04:20.644573+00:00",
+      "finished_utc": "2026-12-05T11:09:38.394993+00:00",
+      "elapsed_seconds": 317.748,
+      "start_load_average": [
+        218.1455078125,
+        238.36669921875,
+        211.2060546875
+      ],
+      "end_load_average": [
+        246.34033203125,
+        231.720703125,
+        214.9638671875
+      ],
+      "description": "The submitted transaction remained queued through its 180-second application deadline.",
+      "exit_code": 101,
+      "libtest_sha256": "613226121cb3f7bb1f00777e06524222ebc36c57cadf9bc4e9551fe8d13ff3db",
+      "height_2_event_counts": {},
+      "repeated_network_custody": 0,
+      "transport_event_counts": {
+        "TLS peer did not authenticate before its pre-authentication deadline": 752,
+        "Peer exhausted its authentication deadline": 1239,
+        "peer connected": 222
+      },
+      "safety_records_at_shutdown": {
+        "frozen_record_decoder": "iroha_sumeragi::safety::SafetyRecord::decode with iroha_core::sumeragi::crypto::BlsCrypto",
+        "record_files": 28,
+        "record_heights": {
+          "2": 28
+        },
+        "quorum": 19,
+        "distinct_signed_prepare_values_retained_at_height_2": 0,
+        "signed_prepares_retained_at_height_2": 0,
+        "largest_retained_prepare_group_for_one_view_and_block": 0,
+        "locks_retained_by_view": {},
+        "local_timeouts_by_view": {
+          "0": 28
+        },
+        "timeout_certificates_retained_by_view": {}
+      }
+    },
+    {
+      "validators": 31,
+      "started_utc": "2026-12-05T11:09:41.283737+00:00",
+      "finished_utc": "2026-12-05T11:15:22.188830+00:00",
+      "elapsed_seconds": 340.903,
+      "start_load_average": [
+        242.78955078125,
+        231.22705078125,
+        214.8876953125
+      ],
+      "end_load_average": [
+        248.79931640625,
+        229.51123046875,
+        216.94384765625
+      ],
+      "description": "The submitted transaction remained queued through its 180-second application deadline.",
+      "exit_code": 101,
+      "libtest_sha256": "64c13fabde3a2606b667f7f3404142b7eeaefac22d95e45318ed49831bceaa23",
+      "height_2_event_counts": {},
+      "repeated_network_custody": 0,
+      "transport_event_counts": {
+        "peer connected": 244,
+        "Peer exhausted its authentication deadline": 1457,
+        "TLS peer did not authenticate before its pre-authentication deadline": 902
+      },
+      "safety_records_at_shutdown": {
+        "frozen_record_decoder": "iroha_sumeragi::safety::SafetyRecord::decode with iroha_core::sumeragi::crypto::BlsCrypto",
+        "record_files": 31,
+        "record_heights": {
+          "2": 31
+        },
+        "quorum": 21,
+        "distinct_signed_prepare_values_retained_at_height_2": 0,
+        "signed_prepares_retained_at_height_2": 0,
+        "largest_retained_prepare_group_for_one_view_and_block": 0,
+        "locks_retained_by_view": {},
+        "local_timeouts_by_view": {
+          "0": 31
+        },
+        "timeout_certificates_retained_by_view": {}
+      }
+    },
+    {
+      "validators": 31,
+      "started_utc": "2026-12-05T10:25:10.304305+00:00",
+      "finished_utc": "2026-12-05T10:30:15.010648+00:00",
+      "elapsed_seconds": 304.704,
+      "start_load_average": [
+        144.4599609375,
+        119.59814453125,
+        106.76025390625
+      ],
+      "end_load_average": [
+        196.36279296875,
+        155.20068359375,
+        125.65673828125
+      ],
+      "description": "The submitted transaction remained queued through its 180-second application deadline.",
+      "exit_code": 101,
+      "libtest_sha256": "22b173438ce208bfbad2eec009a4b022dd815b0b9fade1fdd386e0e5c343ce11",
+      "height_2_event_counts": {},
+      "repeated_network_custody": 0,
+      "transport_event_counts": {
+        "peer connected": 214,
+        "TLS peer did not authenticate before its pre-authentication deadline": 923,
+        "Peer exhausted its authentication deadline": 1534
+      },
+      "safety_records_at_shutdown": {
+        "frozen_record_decoder": "iroha_sumeragi::safety::SafetyRecord::decode with iroha_core::sumeragi::crypto::BlsCrypto",
+        "record_files": 31,
+        "record_heights": {
+          "2": 31
+        },
+        "quorum": 21,
+        "distinct_signed_prepare_values_retained_at_height_2": 0,
+        "signed_prepares_retained_at_height_2": 0,
+        "largest_retained_prepare_group_for_one_view_and_block": 0,
+        "locks_retained_by_view": {},
+        "local_timeouts_by_view": {
+          "0": 31
+        },
+        "timeout_certificates_retained_by_view": {}
+      }
+    }
+  ],
+  "cold_voter_recovery": [
+    {
+      "selector": "rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality",
+      "started_utc": "2026-12-05T10:31:29.865429+00:00",
+      "start_load_average": [
+        119.544921875,
+        141.25927734375,
+        122.90380859375
+      ],
+      "finished_utc": "2026-12-05T10:32:43.535071+00:00",
+      "elapsed_seconds": 73.668,
+      "transcript_sha256": "d44aa6f59ea17b896dd242774167813a5c75fbfdc8939c1d586f8fe958df9421",
+      "end_load_average": [
+        138.72802734375,
+        141.591796875,
+        124.52001953125
+      ],
+      "validators": 4,
+      "exact_survivors": 3,
+      "recovered_voters": 1,
+      "admissions_after_restart": [
+        4
+      ],
+      "block": "95b06c91df959137ab72a07228d3d6a74fe010122cdd49dc215f52f6ac36e7af",
+      "result": "cd6079075ba21e599220224c9c8bf438fc13c1465f61bd976d83da0124bca413",
+      "distinct_network_custody": 6,
+      "survivor_phase_ms": {
+        "submitted": 12146,
+        "survivors_applied": 12163,
+        "certified": 12235,
+        "survivors_verified": 12236
+      },
+      "clean_process_runs": 5
+    },
+    {
+      "selector": "rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality",
+      "started_utc": "2026-12-05T10:32:50.156186+00:00",
+      "start_load_average": [
+        140.03076171875,
+        141.81396484375,
+        124.6982421875
+      ],
+      "finished_utc": "2026-12-05T10:35:54.404849+00:00",
+      "elapsed_seconds": 184.247,
+      "transcript_sha256": "0596bd5942539d17f46b4065eda691a3fc09994923907f70ee1dcdb0c6283f76",
+      "end_load_average": [
+        179.400390625,
+        163.3564453125,
+        137.388671875
+      ],
+      "validators": 7,
+      "exact_survivors": 5,
+      "recovered_voters": 2,
+      "admissions_after_restart": [
+        4,
+        4
+      ],
+      "block": "01f95dbe61e54318ed754683105294a762e0618f8eeb78440ac6ba47926af95d",
+      "result": "0205d03e711c47e15d35ea2c9917109f2dbe1276ff4a4e12a9d805da0239d28f",
+      "distinct_network_custody": 6,
+      "survivor_phase_ms": {
+        "submitted": 20121,
+        "survivors_applied": 20157,
+        "certified": 20581,
+        "survivors_verified": 20582
+      },
+      "clean_process_runs": 9
+    },
+    {
+      "selector": "rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality",
+      "started_utc": "2026-12-05T10:35:58.041896+00:00",
+      "start_load_average": [
+        179.400390625,
+        163.3564453125,
+        137.388671875
+      ],
+      "finished_utc": "2026-12-05T10:39:35.194083+00:00",
+      "elapsed_seconds": 217.152,
+      "transcript_sha256": "f3c7a9322c71b77bb72f2172610f320bb5b8f09188077dfb7a015f9c7661acf8",
+      "end_load_average": [
+        137.375,
+        157.7421875,
+        141.39111328125
+      ],
+      "validators": 10,
+      "exact_survivors": 7,
+      "recovered_voters": 3,
+      "admissions_after_restart": [
+        4,
+        4,
+        4
+      ],
+      "block": "c4dbafd924108e82b86f60c35014e4a9a73013f6ee48d7017ee1e286afb8a6b1",
+      "result": "adc3bc6f5843883724f492c24f91a2037d0117a7e8767984cfa65f5e90bde4fc",
+      "distinct_network_custody": 13,
+      "survivor_phase_ms": {
+        "submitted": 74335,
+        "survivors_applied": 78761,
+        "certified": 79013,
+        "survivors_verified": 79015
+      },
+      "clean_process_runs": 13
+    },
+    {
+      "selector": "rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality",
+      "started_utc": "2026-12-05T10:39:36.499508+00:00",
+      "start_load_average": [
+        137.375,
+        157.7421875,
+        141.39111328125
+      ],
+      "finished_utc": "2026-12-05T10:41:44.351807+00:00",
+      "elapsed_seconds": 127.85,
+      "transcript_sha256": "6c498d53bf2313164b86d89ba6ab9de21065ab12e33be09b836d3dfa5445a622",
+      "end_load_average": [
+        133.541015625,
+        147.3134765625,
+        139.38671875
+      ],
+      "validators": 13,
+      "exact_survivors": 9,
+      "recovered_voters": 4,
+      "admissions_after_restart": [
+        4,
+        4,
+        4,
+        4
+      ],
+      "block": "1cc2ab5479488df89a97e24cde11021a7be3f74b0ca69233ed596c906e3f22ef",
+      "result": "dcc7c934d3c4f4781fe35b2c6887939b235a5f76ba79fcdf4ad890104a66508b",
+      "distinct_network_custody": 20,
+      "survivor_phase_ms": {
+        "submitted": 30159,
+        "survivors_applied": 30225,
+        "certified": 30375,
+        "survivors_verified": 30377
+      },
+      "clean_process_runs": 17
+    },
+    {
+      "selector": "rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality",
+      "started_utc": "2026-12-05T10:41:46.419894+00:00",
+      "start_load_average": [
+        133.541015625,
+        147.3134765625,
+        139.38671875
+      ],
+      "finished_utc": "2026-12-05T10:46:18.676330+00:00",
+      "elapsed_seconds": 272.248,
+      "transcript_sha256": "24f97dfe0645a81d1f4906762640c927ca60f860d5f778eee567eb6b7f6d37a1",
+      "end_load_average": [
+        147.36279296875,
+        150.025390625,
+        142.98193359375
+      ],
+      "validators": 16,
+      "exact_survivors": 11,
+      "recovered_voters": 5,
+      "admissions_after_restart": [
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "block": "2ded33dff12862572dbe104f3b8f072e73a050181852d74cbcb05234b2663883",
+      "result": "5cf4c1c2d342057f68a2cee34b71e95f96ceab281ea49de9c835d0c248ddd166",
+      "distinct_network_custody": 33,
+      "survivor_phase_ms": {
+        "submitted": 107035,
+        "survivors_applied": 107230,
+        "certified": 107397,
+        "survivors_verified": 107400
+      },
+      "clean_process_runs": 21
+    }
+  ],
+  "funded_codec": {
+    "benchmark_binary_sha256": "e840986f331c3bd3955a5a7077af0f472ab3567e4cfb447019a45386ac7d39de",
+    "throughput_floor_mib_s": 16,
+    "rss_limit_bytes": 536870912,
+    "cases": [
+      {
+        "benchmark": "rs16_compact_simd/reconstruct_funded/1MiB",
+        "backend": "NEON",
+        "body_bytes": 1048576,
+        "stripes": 1,
+        "erased_data_coordinates": [
+          0,
+          1
+        ],
+        "started_utc": "2026-12-05T11:15:22.585115+00:00",
+        "finished_utc": "2026-12-05T11:15:28.679895+00:00",
+        "start_load_average": [
+          248.79931640625,
+          229.51123046875,
+          216.94384765625
+        ],
+        "criterion_estimate_ns": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 368010.0512094455,
+            "upper_bound": 380142.43895285844
+          },
+          "point_estimate": 374092.87848053325,
+          "standard_error": 3106.8270998666935
+        },
+        "peak_rss_bytes": 113213440,
+        "lower_95pct_throughput_mib_s": 2630.5928976375358,
+        "raw_sample_ns": {
+          "sampling_mode": "Linear",
+          "iters": [
+            46.0,
+            92.0,
+            138.0,
+            184.0,
+            230.0,
+            276.0,
+            322.0,
+            368.0,
+            414.0,
+            460.0,
+            506.0,
+            552.0,
+            598.0,
+            644.0,
+            690.0,
+            736.0,
+            782.0,
+            828.0,
+            874.0,
+            920.0
+          ],
+          "times": [
+            17232042.0,
+            33746166.0,
+            50972625.0,
+            67722875.0,
+            86322958.0,
+            101622208.0,
+            117497125.0,
+            141675625.0,
+            152258375.0,
+            168120750.0,
+            186272375.0,
+            208729333.0,
+            224339167.0,
+            249828000.0,
+            257930042.0,
+            278129083.0,
+            306198625.0,
+            303725166.0,
+            312367583.0,
+            346813167.0
+          ]
+        },
+        "output_sha256": "563c25422b80cf74771d20e97a6b64cfa541722f3607004c745f22fc31ccb1fb",
+        "exit_status": 0,
+        "passed": true
+      },
+      {
+        "benchmark": "rs16_compact_simd/reconstruct_funded/16MiB",
+        "backend": "NEON",
+        "body_bytes": 16777216,
+        "stripes": 16,
+        "erased_data_coordinates": [
+          0,
+          1
+        ],
+        "started_utc": "2026-12-05T11:15:28.680584+00:00",
+        "finished_utc": "2026-12-05T11:15:34.929591+00:00",
+        "start_load_average": [
+          240.80712890625,
+          228.17431640625,
+          216.54541015625
+        ],
+        "criterion_estimate_ns": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 6427251.410134688,
+            "upper_bound": 7056183.161332461
+          },
+          "point_estimate": 6687164.877351916,
+          "standard_error": 160806.15068812447
+        },
+        "peak_rss_bytes": 147767296,
+        "lower_95pct_throughput_mib_s": 2267.5148354537077,
+        "raw_sample_ns": {
+          "sampling_mode": "Linear",
+          "iters": [
+            3.0,
+            6.0,
+            9.0,
+            12.0,
+            15.0,
+            18.0,
+            21.0,
+            24.0,
+            27.0,
+            30.0,
+            33.0,
+            36.0,
+            39.0,
+            42.0,
+            45.0,
+            48.0,
+            51.0,
+            54.0,
+            57.0,
+            60.0
+          ],
+          "times": [
+            17680917.0,
+            35303584.0,
+            52854125.0,
+            93070750.0,
+            111789500.0,
+            106157417.0,
+            164279667.0,
+            171812625.0,
+            194082875.0,
+            183843334.0,
+            226252417.0,
+            282251708.0,
+            278173708.0,
+            339126459.0,
+            290282625.0,
+            289684792.0,
+            325402833.0,
+            332211375.0,
+            366647583.0,
+            397242375.0
+          ]
+        },
+        "output_sha256": "401ac9b807681cbe474e17293b4d5923d8c5c77ad4d2eac2b1bbc4d3116ee778",
+        "exit_status": 0,
+        "passed": true
+      },
+      {
+        "benchmark": "rs16_compact_scalar/reconstruct_funded/1MiB",
+        "backend": "scalar",
+        "body_bytes": 1048576,
+        "stripes": 1,
+        "erased_data_coordinates": [
+          0,
+          1
+        ],
+        "started_utc": "2026-12-05T11:15:34.930547+00:00",
+        "finished_utc": "2026-12-05T11:15:43.347107+00:00",
+        "start_load_average": [
+          233.294921875,
+          226.82666015625,
+          216.1376953125
+        ],
+        "criterion_estimate_ns": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 1844133.8405367152,
+            "upper_bound": 2221397.557399146
+          },
+          "point_estimate": 2047270.4231823462,
+          "standard_error": 96504.49141076165
+        },
+        "peak_rss_bytes": 110624768,
+        "lower_95pct_throughput_mib_s": 450.1670566212465,
+        "raw_sample_ns": {
+          "sampling_mode": "Linear",
+          "iters": [
+            15.0,
+            30.0,
+            45.0,
+            60.0,
+            75.0,
+            90.0,
+            105.0,
+            120.0,
+            135.0,
+            150.0,
+            165.0,
+            180.0,
+            195.0,
+            210.0,
+            225.0,
+            240.0,
+            255.0,
+            270.0,
+            285.0,
+            300.0
+          ],
+          "times": [
+            15619709.0,
+            33037666.0,
+            52313042.0,
+            95572500.0,
+            99565833.0,
+            117241416.0,
+            119890375.0,
+            206107750.0,
+            197403375.0,
+            392115542.0,
+            397954333.0,
+            438105292.0,
+            287330042.0,
+            365138000.0,
+            446518083.0,
+            500232209.0,
+            613460583.0,
+            646738458.0,
+            653654667.0,
+            522693917.0
+          ]
+        },
+        "output_sha256": "f6e9b41ddec8510c255f396f979e6991cc33a5cc77a7d6e1e69ee874971bd20d",
+        "exit_status": 0,
+        "passed": true
+      },
+      {
+        "benchmark": "rs16_compact_scalar/reconstruct_funded/16MiB",
+        "backend": "scalar",
+        "body_bytes": 16777216,
+        "stripes": 16,
+        "erased_data_coordinates": [
+          0,
+          1
+        ],
+        "started_utc": "2026-12-05T11:15:43.348104+00:00",
+        "finished_utc": "2026-12-05T11:15:48.054945+00:00",
+        "start_load_average": [
+          217.32373046875,
+          223.607421875,
+          215.11962890625
+        ],
+        "criterion_estimate_ns": {
+          "confidence_interval": {
+            "confidence_level": 0.95,
+            "lower_bound": 23914484.423249997,
+            "upper_bound": 33193655.02999999
+          },
+          "point_estimate": 28328215.00999999,
+          "standard_error": 2383005.1822620113
+        },
+        "peak_rss_bytes": 147898368,
+        "lower_95pct_throughput_mib_s": 482.0198313665491,
+        "raw_sample_ns": {
+          "sampling_mode": "Flat",
+          "iters": [
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0,
+            5.0
+          ],
+          "times": [
+            222861542.0,
+            195482583.0,
+            200993833.0,
+            248265292.0,
+            178290416.0,
+            243513542.0,
+            144943459.0,
+            167920541.0,
+            100692792.0,
+            102771500.0,
+            96865000.0,
+            97081167.0,
+            97196916.0,
+            118013459.0,
+            122630833.0,
+            95419750.0,
+            99192042.0,
+            101886375.0,
+            99705375.0,
+            99095084.0
+          ]
+        },
+        "output_sha256": "9941e7f3eae8c21518c559b3c3ecba97dcd85df82a6e3691a5b3eab5df404142",
+        "exit_status": 0,
+        "passed": true
+      }
+    ]
+  }
+}

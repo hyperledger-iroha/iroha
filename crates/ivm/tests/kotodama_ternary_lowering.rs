@@ -1,17 +1,18 @@
 //! Kotodama ternary conditional lowering regression tests.
-
-use ivm::{CoreHost, IVM, kotodama::compiler::Compiler as KotodamaCompiler};
-
+use crate::common;
+use ivm::{CoreHost, IVM};
+use kotodama_lang::compiler::Compiler as KotodamaCompiler;
 #[test]
 fn kotodama_ternary_executes() {
     let src = r#"
-        fn main() {
+        seiyaku TernaryLowering {
+        view fn main() authorize(anyone) -> int {
             let a = 5;
             let b = 9;
             let min = (a < b) ? a : b;
             let max = (a > b) ? a : b;
-            assert_eq(min, 5);
-            assert_eq(max, 9);
+            return min * 100 + max;
+        }
         }
     "#;
     let code = KotodamaCompiler::new()
@@ -20,5 +21,7 @@ fn kotodama_ternary_executes() {
     let mut vm = IVM::new(u64::MAX);
     vm.set_host(CoreHost::new());
     vm.load_program(&code).expect("load ternary program");
+    common::select_kotodama_entrypoint(&mut vm, &code, "main");
     vm.run().expect("run ternary program");
+    assert_eq!(common::decode_i64_return_word(&vm, 0), 509);
 }

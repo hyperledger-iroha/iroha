@@ -1,0 +1,83 @@
+rule_files:
+  - ../sorafs_provider_admission_rules.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'torii_sorafs_admission_total{result="rejected",reason="admission_missing"}'
+        values: '0 0 1 2 3 4 5 6 7 8'
+      - series: 'torii_sorafs_admission_total{result="rejected",reason="stale"}'
+        values: '0 0 0 1 1 1 1 1 1 1'
+      - series: 'torii_sorafs_admission_total{result="rejected",reason="digest_error"}'
+        values: '0 0 1 2 3 4 5 6 7 8'
+      - series: 'torii_sorafs_admission_total{result="warn",reason="missing_stream_budget"}'
+        values: '0 1 2 3 4 5 6 7 8 9'
+    alert_rule_test:
+      - alertname: SoraFSProviderAdmissionMissingEnvelope
+        eval_time: 4m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "SoraFS provider advert missing admission envelope"
+              description: |
+                Torii rejected provider adverts because no governance admission
+                envelope was available. Check `torii.sorafs.admission_envelopes_dir`
+                on the affected gateways and confirm the latest provider renewal
+                bundle has been distributed.
+      - alertname: SoraFSProviderAdmissionEnvelopeExpired
+        eval_time: 4m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "SoraFS provider advert or admission envelope expired"
+              description: |
+                Torii rejected stale SoraFS provider admission material. Rotate the
+                provider advert or renewal envelope before gateways lose usable
+                provider capacity.
+      - alertname: SoraFSProviderAdmissionPolicyRejectSpike
+        eval_time: 7m
+        exp_alerts:
+          - exp_labels:
+              reason: digest_error
+              severity: warning
+            exp_annotations:
+              summary: "SoraFS provider admission policy rejects elevated"
+              description: |
+                Provider adverts are failing admission for reason=digest_error.
+                Inspect the provider admission dashboard and compare the advert body
+                against the governance envelope before accepting new traffic.
+      - alertname: SoraFSProviderAdmissionDowngradeWarnings
+        eval_time: 7m
+        exp_alerts:
+          - exp_labels:
+              reason: missing_stream_budget
+              severity: warning
+            exp_annotations:
+              summary: "SoraFS provider advert downgrade warnings elevated"
+              description: |
+                Provider adverts are being accepted with downgrade warnings
+                (reason=missing_stream_budget). Coordinate operator upgrades before
+                missing capabilities turn into admission rejections.
+  - interval: 1m
+    input_series:
+      - series: 'torii_sorafs_admission_total{result="accepted",reason="stored"}'
+        values: '0 1 2 3 4 5 6 7 8 9'
+      - series: 'torii_sorafs_admission_total{result="rejected",reason="digest_error"}'
+        values: '0 0 0 0 0 0 0 0 0 0'
+      - series: 'torii_sorafs_admission_total{result="warn",reason="missing_stream_budget"}'
+        values: '0 0 0 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - alertname: SoraFSProviderAdmissionMissingEnvelope
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: SoraFSProviderAdmissionEnvelopeExpired
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: SoraFSProviderAdmissionPolicyRejectSpike
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: SoraFSProviderAdmissionDowngradeWarnings
+        eval_time: 9m
+        exp_alerts: []

@@ -1,6 +1,5 @@
 #![allow(clippy::manual_div_ceil)]
-use norito::{NoritoDeserialize, NoritoSerialize, from_bytes, to_bytes};
-
+use norito::{DeserializePayload, NoritoDeserialize, NoritoSerialize, from_bytes, to_bytes};
 #[derive(
     Clone, Debug, PartialEq, Default, NoritoSerialize, NoritoDeserialize, iroha_schema::IntoSchema,
 )]
@@ -19,20 +18,17 @@ struct AssetDefinitionId {
     name: String,
     domain: DomainId,
 }
-
 #[derive(Clone, Debug, PartialEq, NoritoSerialize, NoritoDeserialize, iroha_schema::IntoSchema)]
 struct RegisterAssetDefInstr {
     asset: AssetDefinitionId,
     precision: u8,
 }
-
 #[derive(Clone, Debug, PartialEq, NoritoSerialize, NoritoDeserialize, iroha_schema::IntoSchema)]
 struct MintAssetInstr {
     asset: AssetDefinitionId,
     amount: u128,
     destination: AccountId,
 }
-
 #[derive(Clone, Debug, PartialEq, NoritoSerialize, NoritoDeserialize, iroha_schema::IntoSchema)]
 struct TransferAssetInstr {
     asset: AssetDefinitionId,
@@ -40,14 +36,12 @@ struct TransferAssetInstr {
     destination: AccountId,
     amount: u128,
 }
-
 #[derive(Clone, Debug, PartialEq, NoritoSerialize, NoritoDeserialize, iroha_schema::IntoSchema)]
 struct SetKeyValueInstr {
     account: AccountId,
     key: String,
     value: String,
 }
-
 #[derive(Clone, Debug, PartialEq, NoritoSerialize, NoritoDeserialize, iroha_schema::IntoSchema)]
 enum Instruction {
     RegisterAssetDef(RegisterAssetDefInstr),
@@ -55,14 +49,30 @@ enum Instruction {
     TransferAsset(TransferAssetInstr),
     SetKeyValue(SetKeyValueInstr),
 }
-
-#[derive(Clone, Debug, PartialEq, NoritoSerialize, NoritoDeserialize, iroha_schema::IntoSchema)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    NoritoSerialize,
+    NoritoDeserialize,
+    iroha_schema::IntoSchema,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "norito.test.iroha_like_roundtrip.Signature")]
 struct Signature {
     public_key: [u8; 32],
     signature: [u8; 64],
 }
-
-#[derive(Clone, Debug, PartialEq, NoritoSerialize, NoritoDeserialize, iroha_schema::IntoSchema)]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    NoritoSerialize,
+    NoritoDeserialize,
+    iroha_schema::IntoSchema,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "norito.test.iroha_like_roundtrip.SignedTransaction")]
 struct SignedTransaction {
     creator: AccountId,
     timestamp_ms: u64,
@@ -71,83 +81,36 @@ struct SignedTransaction {
     metadata: Vec<MetadataEntry>,
     signatures: Vec<Signature>,
 }
-
 #[derive(Clone, Debug, PartialEq, NoritoSerialize, NoritoDeserialize, iroha_schema::IntoSchema)]
 struct MetadataEntry {
     key: String,
     value: String,
 }
-
 // Provide safe slice-based decoders for nested types used by derive expansions.
 impl<'a> norito::core::DecodeFromSlice<'a> for DomainId {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::Error> {
-        use std::alloc::{Layout, alloc, dealloc};
-        let _g = norito::core::PayloadCtxGuard::enter(bytes);
-        let layout =
-            Layout::from_size_align(bytes.len(), core::mem::align_of::<norito::Archived<Self>>())
-                .map_err(|_| norito::Error::LengthMismatch)?;
-        let tmp = unsafe { alloc(layout) };
-        if tmp.is_null() {
-            return Err(norito::Error::LengthMismatch);
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), tmp, bytes.len());
-        }
-        let archived = unsafe { &*(tmp as *const norito::Archived<Self>) };
-        let v = <Self as NoritoDeserialize>::deserialize(archived);
-        unsafe {
-            dealloc(tmp, layout);
-        }
+        let v = norito::core::with_payload_ctx(bytes, || {
+            <Self as DeserializePayload>::try_deserialize(norito::core::Archived::start_of(bytes))
+        })?;
         Ok((v, bytes.len()))
     }
 }
-
 impl<'a> norito::core::DecodeFromSlice<'a> for AccountId {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::Error> {
-        use std::alloc::{Layout, alloc, dealloc};
-        let _g = norito::core::PayloadCtxGuard::enter(bytes);
-        let layout =
-            Layout::from_size_align(bytes.len(), core::mem::align_of::<norito::Archived<Self>>())
-                .map_err(|_| norito::Error::LengthMismatch)?;
-        let tmp = unsafe { alloc(layout) };
-        if tmp.is_null() {
-            return Err(norito::Error::LengthMismatch);
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), tmp, bytes.len());
-        }
-        let archived = unsafe { &*(tmp as *const norito::Archived<Self>) };
-        let v = <Self as NoritoDeserialize>::deserialize(archived);
-        unsafe {
-            dealloc(tmp, layout);
-        }
+        let v = norito::core::with_payload_ctx(bytes, || {
+            <Self as DeserializePayload>::try_deserialize(norito::core::Archived::start_of(bytes))
+        })?;
         Ok((v, bytes.len()))
     }
 }
-
 impl<'a> norito::core::DecodeFromSlice<'a> for AssetDefinitionId {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::Error> {
-        use std::alloc::{Layout, alloc, dealloc};
-        let _g = norito::core::PayloadCtxGuard::enter(bytes);
-        let layout =
-            Layout::from_size_align(bytes.len(), core::mem::align_of::<norito::Archived<Self>>())
-                .map_err(|_| norito::Error::LengthMismatch)?;
-        let tmp = unsafe { alloc(layout) };
-        if tmp.is_null() {
-            return Err(norito::Error::LengthMismatch);
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), tmp, bytes.len());
-        }
-        let archived = unsafe { &*(tmp as *const norito::Archived<Self>) };
-        let v = <Self as NoritoDeserialize>::deserialize(archived);
-        unsafe {
-            dealloc(tmp, layout);
-        }
+        let v = norito::core::with_payload_ctx(bytes, || {
+            <Self as DeserializePayload>::try_deserialize(norito::core::Archived::start_of(bytes))
+        })?;
         Ok((v, bytes.len()))
     }
 }
-
 fn sample() -> SignedTransaction {
     let dom = DomainId {
         name: "wonderland".into(),
@@ -220,16 +183,14 @@ fn sample() -> SignedTransaction {
         signatures,
     }
 }
-
 #[test]
 fn iroha_like_roundtrip() {
     let tx = sample();
     let bytes = to_bytes(&tx).expect("encode");
     let archived = from_bytes::<SignedTransaction>(&bytes).expect("from_bytes");
-    let got: SignedTransaction = <SignedTransaction as NoritoDeserialize>::deserialize(archived);
+    let got: SignedTransaction = archived.deserialize();
     assert_eq!(tx, got);
 }
-
 #[test]
 fn signature_roundtrip() {
     let mut pk = [0u8; 32];
@@ -244,6 +205,6 @@ fn signature_roundtrip() {
     };
     let bytes = to_bytes(&s).expect("encode");
     let archived = from_bytes::<Signature>(&bytes).expect("from_bytes");
-    let got: Signature = <Signature as NoritoDeserialize>::deserialize(archived);
+    let got: Signature = archived.deserialize();
     assert_eq!(s, got);
 }

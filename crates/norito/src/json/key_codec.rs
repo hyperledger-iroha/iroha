@@ -1,0 +1,244 @@
+//! Canonical string-key codecs for persisted typed maps.
+//!
+//! The serialization owner supplies the key contract independently of any map engine.
+
+use crate::json::{self, BoundedJsonError, JsonWriteSink};
+
+/// Helper trait for converting storage keys to and from their JSON string representation.
+pub trait JsonKeyCodec: Sized {
+    /// Write the canonical JSON string representation of this key to `out`.
+    fn encode_json_key(&self, out: &mut String);
+    /// Write this same canonical quoted key through a checked sink.
+    ///
+    /// Unmigrated key codecs refuse before formatting or allocating any scratch.
+    fn encode_json_key_to(&self, _out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+        Err(BoundedJsonError::Unsupported)
+    }
+    /// Parse a key from a JSON string representation.
+    fn decode_json_key(encoded: &str) -> Result<Self, json::Error>;
+}
+impl JsonKeyCodec for String {
+    fn encode_json_key(&self, out: &mut String) {
+        json::write_json_string(self, out);
+    }
+    fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+        json::write_json_string_to(self, out)
+    }
+    fn decode_json_key(encoded: &str) -> Result<Self, json::Error> {
+        Ok(encoded.to_owned())
+    }
+}
+impl JsonKeyCodec for u64 {
+    fn encode_json_key(&self, out: &mut String) {
+        json::write_with_unbounded_sink(out, |sink| self.encode_json_key_to(sink));
+    }
+    fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+        json::write_json_display_to(self, out)
+    }
+    fn decode_json_key(encoded: &str) -> Result<Self, json::Error> {
+        encoded
+            .parse::<u64>()
+            .map_err(|err| json::Error::Message(format!("invalid map key `{encoded}`: {err}")))
+    }
+}
+impl<const N: usize> JsonKeyCodec for [u8; N] {
+    fn encode_json_key(&self, out: &mut String) {
+        json::FastJsonWrite::write_json(self, out);
+    }
+    fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+        json::write_upper_hex_json_string_to(self, out)
+    }
+    fn decode_json_key(encoded: &str) -> Result<Self, json::Error> {
+        json::decode_hex_array(encoded).map_err(|error| {
+            json::Error::Message(match error {
+                json::HexError::Length => {
+                    format!("expected {} hex digits, got {}", N * 2, encoded.len())
+                }
+                json::HexError::Digit { byte, .. } => {
+                    format!("invalid hex digit `{}`", char::from(byte))
+                }
+            })
+        })
+    }
+}
+/// Delimiter for tuple keys (chosen outside the ASCII printable range to avoid collisions).
+const TUPLE_KEY_SEPARATOR: char = '\u{1f}';
+impl<K: JsonKeyCodec> JsonKeyCodec for (K, u64, u64) {
+    fn encode_json_key(&self, out: &mut String) {
+        let mut first = String::new();
+        self.0.encode_json_key(&mut first);
+        // Keep the first key's JSON quoting: embedded separators are escaped,
+        // and the two integer coordinates remain separate, exact components.
+        let joined = format!(
+            "{first}{TUPLE_KEY_SEPARATOR}{}{TUPLE_KEY_SEPARATOR}{}",
+            self.1, self.2
+        );
+        json::write_json_string(&joined, out);
+    }
+    fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+        out.push('"')?;
+        self.0.encode_json_key_to(&mut EscapedKeySink(out))?;
+        write_key_separator(out)?;
+        json::visit_json_display_text(&self.1, |text| out.push_str(text))?;
+        write_key_separator(out)?;
+        json::visit_json_display_text(&self.2, |text| out.push_str(text))?;
+        out.push('"')
+    }
+    fn decode_json_key(encoded: &str) -> Result<Self, json::Error> {
+        let mut parts = encoded.rsplitn(3, TUPLE_KEY_SEPARATOR);
+        let invalid =
+            || json::Error::Message("expected a quoted key and two u64 coordinates".into());
+        let third = parts.next().ok_or_else(invalid)?;
+        let second = parts.next().ok_or_else(invalid)?;
+        let first = parts.next().ok_or_else(invalid)?;
+        let first: String = json::from_str(first)?;
+        Ok((
+            K::decode_json_key(&first)?,
+            u64::decode_json_key(second)?,
+            u64::decode_json_key(third)?,
+        ))
+    }
+}
+impl JsonKeyCodec for (String, String) {
+    fn encode_json_key(&self, out: &mut String) {
+        json::write_with_unbounded_sink(out, |sink| self.encode_json_key_to(sink));
+    }
+    fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+        out.push('"')?;
+        write_key_content(&self.0, out)?;
+        write_key_separator(out)?;
+        write_key_content(&self.1, out)?;
+        out.push('"')
+    }
+    fn decode_json_key(encoded: &str) -> Result<Self, json::Error> {
+        encoded
+            .split_once(TUPLE_KEY_SEPARATOR)
+            .map(|(left, right)| (left.to_owned(), right.to_owned()))
+            .ok_or_else(|| {
+                json::Error::Message("expected contract tuple key to contain unit separator".into())
+            })
+    }
+}
+impl JsonKeyCodec for (String, String, String) {
+    fn encode_json_key(&self, out: &mut String) {
+        json::write_with_unbounded_sink(out, |sink| self.encode_json_key_to(sink));
+    }
+    fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+        out.push('"')?;
+        write_key_content(&self.0, out)?;
+        write_key_separator(out)?;
+        write_key_content(&self.1, out)?;
+        write_key_separator(out)?;
+        write_key_content(&self.2, out)?;
+        out.push('"')
+    }
+    fn decode_json_key(encoded: &str) -> Result<Self, json::Error> {
+        let mut parts = encoded.splitn(3, TUPLE_KEY_SEPARATOR);
+        let first = parts.next().ok_or_else(|| {
+            json::Error::Message("expected triple tuple key to contain unit separator".into())
+        })?;
+        let second = parts.next().ok_or_else(|| {
+            json::Error::Message("expected triple tuple key to contain unit separator".into())
+        })?;
+        let third = parts.next().ok_or_else(|| {
+            json::Error::Message("expected triple tuple key to contain unit separator".into())
+        })?;
+        Ok((first.to_owned(), second.to_owned(), third.to_owned()))
+    }
+}
+impl JsonKeyCodec for (String, u32) {
+    fn encode_json_key(&self, out: &mut String) {
+        json::write_with_unbounded_sink(out, |sink| self.encode_json_key_to(sink));
+    }
+    fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+        out.push('"')?;
+        write_key_content(&self.0, out)?;
+        write_key_separator(out)?;
+        json::visit_json_display_text(&self.1, |text| out.push_str(text))?;
+        out.push('"')
+    }
+    fn decode_json_key(encoded: &str) -> Result<Self, json::Error> {
+        let (left, right) = encoded.split_once(TUPLE_KEY_SEPARATOR).ok_or_else(|| {
+            json::Error::Message("expected circuit tuple key to contain unit separator".into())
+        })?;
+        let version = right.parse::<u32>().map_err(|err| {
+            json::Error::Message(format!("invalid circuit version `{right}`: {err}"))
+        })?;
+        Ok((left.to_owned(), version))
+    }
+}
+impl JsonKeyCodec for (String, String, u16) {
+    fn encode_json_key(&self, out: &mut String) {
+        json::write_with_unbounded_sink(out, |sink| self.encode_json_key_to(sink));
+    }
+    fn encode_json_key_to(&self, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+        out.push('"')?;
+        write_key_content(&self.0, out)?;
+        write_key_separator(out)?;
+        write_key_content(&self.1, out)?;
+        write_key_separator(out)?;
+        json::visit_json_display_text(&self.2, |text| out.push_str(text))?;
+        out.push('"')
+    }
+    fn decode_json_key(encoded: &str) -> Result<Self, json::Error> {
+        let mut parts = encoded.splitn(3, TUPLE_KEY_SEPARATOR);
+        let first = parts.next().ok_or_else(|| {
+            json::Error::Message(
+                "expected inrou replica tuple key to contain unit separator".into(),
+            )
+        })?;
+        let second = parts.next().ok_or_else(|| {
+            json::Error::Message(
+                "expected inrou replica tuple key to contain unit separator".into(),
+            )
+        })?;
+        let third = parts.next().ok_or_else(|| {
+            json::Error::Message(
+                "expected inrou replica tuple key to contain unit separator".into(),
+            )
+        })?;
+        let replica_slot = third.parse::<u16>().map_err(|err| {
+            json::Error::Message(format!("invalid inrou replica slot `{third}`: {err}"))
+        })?;
+        Ok((first.to_owned(), second.to_owned(), replica_slot))
+    }
+}
+
+// Use the sole string-content walker for each borrowed chunk. No quoted key text
+// or composite tuple buffer is materialized during counting or filling.
+fn write_key_content(text: &str, out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+    super::bounded::write_json_string_content_to(text, out)
+}
+fn write_key_separator(out: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
+    write_key_content("\u{1f}", out)
+}
+struct EscapedKeySink<'a>(&'a mut dyn JsonWriteSink);
+impl JsonWriteSink for EscapedKeySink<'_> {
+    fn push(&mut self, value: char) -> Result<(), BoundedJsonError> {
+        let mut encoded = [0; 4];
+        write_key_content(value.encode_utf8(&mut encoded), self.0)
+    }
+    fn push_str(&mut self, value: &str) -> Result<(), BoundedJsonError> {
+        write_key_content(value, self.0)
+    }
+}
+
+/// Stream one typed JSON value as the contents of a quoted persisted-map key.
+///
+/// The value's checked serializer feeds the same escaping walker used by ordinary
+/// JSON strings, without allocating an intermediate JSON representation.
+///
+/// # Errors
+/// Returns the value serializer's or destination's original refusal.
+#[doc(hidden)]
+pub fn write_json_value_as_string_to<T: json::JsonSerialize + ?Sized>(
+    value: &T,
+    out: &mut dyn JsonWriteSink,
+) -> Result<(), BoundedJsonError> {
+    out.push('"')?;
+    value.json_serialize_to(&mut EscapedKeySink(out))?;
+    out.push('"')
+}
+
+#[cfg(test)]
+mod tests;

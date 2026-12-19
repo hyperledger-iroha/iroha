@@ -1,0 +1,5 @@
+
+        seiyaku SidecarFixture {
+            view fn answer() authorize(anyone) -> int { return 42; }
+        }
+        

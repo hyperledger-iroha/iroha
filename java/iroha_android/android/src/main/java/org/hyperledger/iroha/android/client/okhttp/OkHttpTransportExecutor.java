@@ -1,8 +1,8 @@
 package org.hyperledger.iroha.android.client.okhttp;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.time.Duration;
-import java.io.ByteArrayInputStream;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -11,6 +11,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import okhttp3.Authenticator;
 import okhttp3.Call;
 import okhttp3.Callback;
 import okhttp3.Headers;
@@ -20,37 +22,77 @@ import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
 import org.hyperledger.iroha.android.client.HttpTransportExecutor;
+import org.hyperledger.iroha.android.client.transport.BoundedResponseBodyReader;
+import org.hyperledger.iroha.android.client.transport.RequestReplayPolicy;
+import org.hyperledger.iroha.android.client.transport.StreamingTransportExecutor;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
 import org.hyperledger.iroha.android.client.transport.TransportStreamResponse;
-import org.hyperledger.iroha.android.client.transport.StreamingTransportExecutor;
 
 /** OkHttp-backed {@link HttpTransportExecutor} for Android runtimes. */
 public final class OkHttpTransportExecutor
     implements HttpTransportExecutor, StreamingTransportExecutor {
 
   private final OkHttpClient client;
+  private final OkHttpClient oneShotClient;
   private final boolean ownsClient;
+  private final long maximumResponseBytes;
   private final Set<Call> trackedCalls = ConcurrentHashMap.newKeySet();
 
   public OkHttpTransportExecutor(final OkHttpClient client) {
-    this(client, true);
+    this(client, true, BoundedResponseBodyReader.DEFAULT_MAXIMUM_RESPONSE_BYTES);
+  }
+
+  /** Creates an executor with a custom buffered-response limit. */
+  public OkHttpTransportExecutor(final OkHttpClient client, final long maximumResponseBytes) {
+    this(client, true, maximumResponseBytes);
   }
 
   static OkHttpTransportExecutor shared(final OkHttpClient client) {
-    return new OkHttpTransportExecutor(client, false);
+    return new OkHttpTransportExecutor(
+        client, false, BoundedResponseBodyReader.DEFAULT_MAXIMUM_RESPONSE_BYTES);
   }
 
-  private OkHttpTransportExecutor(final OkHttpClient client, final boolean ownsClient) {
+  private OkHttpTransportExecutor(
+      final OkHttpClient client,
+      final boolean ownsClient,
+      final long maximumResponseBytes) {
     this.client = Objects.requireNonNull(client, "client");
+    this.oneShotClient =
+        client
+            .newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .authenticator(Authenticator.NONE)
+            .proxyAuthenticator(Authenticator.NONE)
+            .addNetworkInterceptor(
+                chain -> {
+                  final OneShotDispatchGuard guard =
+                      chain.request().tag(OneShotDispatchGuard.class);
+                  if (guard != null && !guard.beginDispatch()) {
+                    throw new IOException("ONE_SHOT HTTP request cannot be redispatched");
+                  }
+                  final Response response = chain.proceed(chain.request());
+                  // OkHttp treats Retry-After: 0 on 503 as an immediate follow-up even when
+                  // connection retries are disabled. Remove the hint for one-shot requests so the
+                  // original response is returned without entering that follow-up path.
+                  return guard != null && response.code() == 503
+                      ? response.newBuilder().removeHeader("Retry-After").build()
+                      : response;
+                })
+            .build();
     this.ownsClient = ownsClient;
+    BoundedResponseBodyReader.validateMaximum(maximumResponseBytes);
+    this.maximumResponseBytes = maximumResponseBytes;
   }
 
   @Override
   public CompletableFuture<TransportResponse> execute(final TransportRequest request) {
     Objects.requireNonNull(request, "request");
     final Request okRequest = buildRequest(request);
-    final Call call = client.newCall(okRequest);
+    final long responseLimit = responseLimit(request, maximumResponseBytes);
+    final Call call = clientFor(request).newCall(okRequest);
     trackedCalls.add(call);
     final Duration timeout = request.timeout();
     if (timeout != null && !timeout.isZero() && !timeout.isNegative()) {
@@ -69,10 +111,19 @@ public final class OkHttpTransportExecutor
           public void onResponse(final Call call, final Response response) {
             try (response) {
               final byte[] bodyBytes =
-                  response.body() == null ? new byte[0] : response.body().bytes();
+                  BoundedResponseBodyReader.read(
+                      response.body() == null ? null : response.body().byteStream(),
+                      response.headers().toMultimap(),
+                      responseLimit,
+                      responseMayHaveBody(request.method(), response.code()));
               final TransportResponse transportResponse =
                   new TransportResponse(
-                      response.code(), bodyBytes, response.message(), response.headers().toMultimap());
+                      response.code(),
+                      bodyBytes,
+                      response.message(),
+                      response.headers().toMultimap(),
+                      response.request().url().uri(),
+                      response.priorResponse() != null);
               future.complete(transportResponse);
             } catch (final IOException e) {
               future.completeExceptionally(e);
@@ -93,7 +144,7 @@ public final class OkHttpTransportExecutor
   public CompletableFuture<TransportStreamResponse> openStream(final TransportRequest request) {
     Objects.requireNonNull(request, "request");
     final Request okRequest = buildRequest(request);
-    final Call call = client.newCall(okRequest);
+    final Call call = clientFor(request).newCall(okRequest);
     trackedCalls.add(call);
     final java.time.Duration timeout = request.timeout();
     if (timeout != null && !timeout.isNegative()) {
@@ -171,12 +222,28 @@ public final class OkHttpTransportExecutor
     return client;
   }
 
+  private OkHttpClient clientFor(final TransportRequest request) {
+    return request.replayPolicy() == RequestReplayPolicy.ONE_SHOT ? oneShotClient : client;
+  }
+
   private Request buildRequest(final TransportRequest request) {
     final Request.Builder builder = new Request.Builder().url(request.uri().toString());
+    if (request.replayPolicy() == RequestReplayPolicy.ONE_SHOT) {
+      builder.tag(OneShotDispatchGuard.class, new OneShotDispatchGuard());
+    }
     applyHeaders(builder, request.headers());
     final RequestBody body = buildRequestBody(request);
     builder.method(request.method(), body);
     return builder.build();
+  }
+
+  /** Per-call guard checked immediately before OkHttp writes a request to the network. */
+  private static final class OneShotDispatchGuard {
+    private final AtomicBoolean dispatched = new AtomicBoolean(false);
+
+    private boolean beginDispatch() {
+      return dispatched.compareAndSet(false, true);
+    }
   }
 
   private static void applyHeaders(
@@ -196,6 +263,21 @@ public final class OkHttpTransportExecutor
           }
         });
     builder.headers(headersBuilder.build());
+  }
+
+  private static boolean responseMayHaveBody(final String requestMethod, final int status) {
+    return !"HEAD".equalsIgnoreCase(requestMethod)
+        && (status < 100 || status >= 200)
+        && status != 204
+        && status != 304;
+  }
+
+  private static long responseLimit(
+      final TransportRequest request, final long executorMaximumResponseBytes) {
+    final Long requestMaximum = request.maximumResponseBytes();
+    return requestMaximum == null
+        ? executorMaximumResponseBytes
+        : Math.min(executorMaximumResponseBytes, requestMaximum.longValue());
   }
 
   private static boolean requiresUnsafeNonAscii(final String value) {
