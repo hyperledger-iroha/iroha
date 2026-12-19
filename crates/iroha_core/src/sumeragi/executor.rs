@@ -2646,7 +2646,9 @@ impl<'s> Worker<'s> {
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
     fn prepare_original_result(&mut self) -> Result<(), PublicationError> {
-        use crate::state::world_projection::world_state_accumulator::world_state_cut::CutError;
+        use crate::state::world_projection::world_state_accumulator::world_state_cut::{
+            CutError, OriginalSealError,
+        };
         let original = self
             .finishing
             .as_ref()
@@ -2684,44 +2686,36 @@ impl<'s> Worker<'s> {
                 return Err(failure);
             }
         };
-        // The complete World state before and after this execution and its emitted events
-        // (§4.1, Appendix E, E51), read from the same sealed original overlay.
+        // Bind the complete World transition, emitted events (§4.1, Appendix E,
+        // E51) and pre-tail journal to the same original overlay. A local refusal
+        // leaves that completed overlay and the one-shot inputs live.
         let transition = match self
             .finishing
             .as_mut()
             .expect("original completed execution")
             .overlay
-            .seal_state_transition()
+            .seal_original_execution()
         {
             Ok(transition) => transition,
-            Err(CutError::Deferred(reason)) => {
+            Err(
+                OriginalSealError::Commitment(CutError::Deferred(reason))
+                | OriginalSealError::Journal(CutError::Deferred(reason)),
+            ) => {
                 return Err(PublicationError::Deferred(reason.into()));
             }
             Err(error) => {
-                let reason = format!("original State commitment requires recovery: {error}");
+                let reason = match error {
+                    OriginalSealError::Commitment(error) => {
+                        format!("original State commitment requires recovery: {error}")
+                    }
+                    OriginalSealError::Journal(error) => {
+                        format!("original World cut requires recovery: {error}")
+                    }
+                };
                 self.recovery = Some(reason.clone());
                 return Err(PublicationError::RecoveryRequired(reason));
             }
         };
-        // Retain only original journal-touched native hashes at precisely this R.
-        // Local refusal leaves the same completed overlay and one-shot inputs live.
-        if let Err(error) = self
-            .finishing
-            .as_mut()
-            .unwrap()
-            .overlay
-            .capture_original_world_cut(transition.world_state_root)
-        {
-            let failure = match error {
-                CutError::Deferred(original) => PublicationError::Deferred(original.into()),
-                CutError::Invalid(reason) => {
-                    let reason = format!("original World cut requires recovery: {reason}");
-                    self.recovery = Some(reason.clone());
-                    PublicationError::RecoveryRequired(reason)
-                }
-            };
-            return Err(failure);
-        }
         let original = self.finishing.as_mut().unwrap();
         let verified = original
             .overlay

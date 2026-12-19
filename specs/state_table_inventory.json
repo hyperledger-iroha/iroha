@@ -21,7 +21,7 @@
     "application_accumulators": 6,
     "classified_domain_literals": 1397,
     "construction_users": 58,
-    "state_hash_functions": 284,
+    "state_hash_functions": 286,
     "protocol_carriers": 12,
     "witness_families": 11,
     "open_defects": 11
@@ -403,11 +403,13 @@
       {"path":"crates/iroha_core/src/state/world_projection.rs","function":"publication_state_delta","count":1,"roots":["world_net_delta_fold"]},
       {"path":"crates/iroha_core/src/state/world_state_accumulator.rs","function":"apply_block","count":1,"roots":["world_state_root"]},
       {"path":"crates/iroha_core/src/state/world_state_accumulator.rs","function":"capture","count":1,"roots":["world_state_root"]},
+      {"path":"crates/iroha_core/src/state/world_state_accumulator.rs","function":"lthash_transition","count":1,"roots":["world_state_root"]},
       {"path":"crates/iroha_core/src/state/world_state_accumulator.rs","function":"run","count":1,"roots":["world_state_root"]},
       {"path":"crates/iroha_core/src/state/world_state_accumulator.rs","function":"state_transition","count":1,"roots":["world_state_root"]},
       {"path":"crates/iroha_core/src/state/world_state_accumulator.rs","function":"verify_captured_accumulator","count":1,"roots":["world_state_root"]},
       {"path":"crates/iroha_core/src/state/world_state_accumulator.rs","function":"verify_world_state_accumulator","count":1,"roots":["world_state_root"]},
       {"path":"crates/iroha_core/src/state/world_state_accumulator.rs","function":"world_state_transition","count":1,"roots":["world_state_root"]},
+      {"path":"crates/iroha_core/src/state/world_state_cut.rs","function":"seal_original_execution","count":1,"roots":["keyed_state_root","world_state_root"]},
       {"path":"crates/iroha_core/src/state/world_state_snapshot.rs","function":"capture_original_snapshot","count":1,"roots":["world_state_root"]},
       {"path":"crates/iroha_core/src/sumeragi/certified_chain.rs","function":"instance","count":1,"use":"seed","reason":"Derives a sampling seed or an identifier from committed records or from the current block"},
       {"path":"crates/iroha_core/src/sumeragi/certified_chain.rs","function":"proof_source_cut","count":1,"use":"record","reason":"Hashes or returns the exact original native block-wire prefix identity used only to invalidate a local finality-proof cursor; no State root or independent finality authority"},
@@ -3455,7 +3457,7 @@
   "witness_tags_with_test_recorders_only": ["AccountMetadata","DomainMetadata","NftMetadata","AssetDefinitionMetadata","AssetBalance","AssetDefinitionTotalSupply","AccountRoleBinding","Role","AccountPermission","RolePermission"],
   "contract_premises": [
     {"rule":"P1","statement":"The State publication owner is the only production caller that advances the certified State commitment, once per block after the last deterministic World write","evidence":[{"path":"crates/iroha_core/src/state/publication.rs","line":711,"occurrences":1,"text":".advance_state_accumulator(_curr_block.is_genesis())"},{"path":"crates/iroha_core/src/state/world_state_accumulator.rs","line":751,"occurrences":1,"text":"pub(in crate::state) fn advance_state_accumulator("}]},
-    {"rule":"P3","statement":"The result binds the State before and after execution; both roots come from the State commitment of the executing State alone","evidence":[{"path":"crates/iroha_core/src/state/world_state_accumulator.rs","line":780,"occurrences":1,"text":".root(self.world.runtime_selection.get_before_block())?"},{"path":"crates/iroha_core/src/state/world_state_accumulator.rs","line":782,"occurrences":1,"text":"world_state_root: post.root(self.world.runtime_selection.get())?"},{"path":"crates/iroha_core/src/sumeragi/commitment.rs","line":271,"occurrences":1,"text":"world_state_root: transition.world_state_root,"}]},
+    {"rule":"P3","statement":"The result binds the State before and after execution; both roots come from the State commitment of the executing State alone","evidence":[{"path":"crates/iroha_core/src/state/world_state_accumulator.rs","line":794,"occurrences":1,"text":".root(self.world.runtime_selection.get_before_block())?"},{"path":"crates/iroha_core/src/state/world_state_accumulator.rs","line":796,"occurrences":1,"text":"world_state_root: post.root(self.world.runtime_selection.get())?"},{"path":"crates/iroha_core/src/sumeragi/commitment.rs","line":271,"occurrences":1,"text":"world_state_root: transition.world_state_root,"}]},
     {"rule":"P5","statement":"A certified-root mismatch at apply, a block that does not replay at restart and lost local publication are three distinct outcomes","evidence":[{"path":"crates/iroha_core/src/sumeragi/driver/exec.rs","line":1505,"occurrences":1,"text":"self.halted = Some(HaltReason::ApplyDiverged {"},{"path":"crates/iroha_core/src/sumeragi/node.rs","line":487,"occurrences":1,"text":"    Replay {"},{"path":"crates/iroha_core/src/state/publication.rs","line":921,"occurrences":1,"text":"return Err(TransactionsBlockError::PublicationRecoveryRequired);"}]},
     {"rule":"N1","statement":"A block header binds its parent's result and not its own","evidence":[{"path":"crates/iroha_sumeragi/src/message.rs","line":67,"occurrences":1,"text":"pub parent_result: Hash32,"},{"path":"specs/sumeragi.md","line":385,"occurrences":1,"text":"The block's *own* result `R` is **not** in its header; it is bound by the votes and certificates"}]},
     {"rule":"layout","statement":"ExecutionCommitment has the field order of section 16.6, with the two World state roots in the positions of the keyed State roots","evidence":[{"path":"crates/iroha_data_model/src/sumeragi_finality/commitment.rs","line":127,"occurrences":1,"text":"pub struct ExecutionCommitment {"},{"path":"specs/sumeragi.md","line":5791,"occurrences":1,"text":"    parent_keyed_state_root,        // replaces parent_world_state_root: root(P_{h−1})"},{"path":"specs/sumeragi.md","line":5792,"occurrences":1,"text":"    keyed_state_root,               // replaces world_state_root: root(X_h)"}]}

@@ -1819,6 +1819,27 @@ const OUTCOME_ACTION_FAILED = -2
 /// `outcomeOf` of a step whose compute phase was skipped.
 const OUTCOME_COMPUTE_SKIPPED = -3
 
+/// Exit code of the compute phase of `tx`, or -3 when the phase was skipped.
+fun computeExitOf(tx: TlbTransaction): int {
+    val description = tx.description.load();
+    if (description is TlbTransOrd) {
+        val compute = description.computePh;
+        if (compute is TlbTrComputeVm) {
+            return compute.data.load().exitCode;
+        }
+    }
+    return -3;
+}
+
+/// Checks that `to` refused a message of `res` that cannot bounce with
+/// `exitCode`. Such a step ends with the code but commits the state it found
+/// and the return of the message's value (§5.3.5), so it does not abort.
+fun expectRefusedWithoutBounce<Msg = unknown>(res: SendResultList, to: address, exitCode: int) {
+    val tx = res.findTransaction<Msg>({ to });
+    expect(tx != null).toBeTrue();
+    expect(computeExitOf(tx!)).toEqual(exitCode);
+}
+
 /// The outcome of the first transaction of a trace, which is the minter's
 /// step for a message sent to the minter: 0 when it succeeded, otherwise the
 /// exit code of its compute phase, `OUTCOME_ACTION_FAILED` or

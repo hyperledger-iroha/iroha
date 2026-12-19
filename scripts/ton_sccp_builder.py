@@ -136,6 +136,7 @@ SOURCE_FILES = (
     "contracts/sccp-profile.tolk",
     "contracts/sccp-recovery.tolk",
     "contracts/sccp-recovery-wire.tolk",
+    "contracts/sccp-refusal.tolk",
     "contracts/sccp-storage.tolk",
     "contracts/sccp-verify.tolk",
     "scripts/stateinit-golden.tolk",

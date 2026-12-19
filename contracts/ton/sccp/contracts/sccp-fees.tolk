@@ -79,8 +79,8 @@ const SCCP_MINTER_STATE_CELLS = 2380
 // StateInit sizes attached to deployments (code + data + root), upper bounds.
 const SCCP_BUCKET_STATE_INIT_BITS = 9600
 const SCCP_BUCKET_STATE_INIT_CELLS = 28
-const SCCP_WALLET_STATE_INIT_BITS = 12500
-const SCCP_WALLET_STATE_INIT_CELLS = 32
+const SCCP_WALLET_STATE_INIT_BITS = 13400
+const SCCP_WALLET_STATE_INIT_CELLS = 40
 
 // Message sizes (header and body cells), upper bounds.
 const SCCP_MSG_CONSUME_BITS = 1800
@@ -285,18 +285,30 @@ fun sccpRetryRequiredValue(): coins {
     return sccpFinalizeRequiredValue(SCCP_MAX_DEPLOY_BUCKETS_PER_CALL);
 }
 
-/// Minimal value of an SCCP burn sent to a wallet: the wallet step, the
-/// `burn_notification` with a maximal recipient, the minter step, the
+/// The part of an SCCP burn that reaches the minter: the minter step, the
 /// `sccp_transfer_to_taira` external message, the excess return and the
-/// wallet's bounce step. The burn never pays toward the minter floor.
+/// wallet's bounce step. The minter checks a burn notification against it at
+/// its own prices before anything else (`SccpTairaXorMinter`).
+@inline
+fun sccpBurnMinterValue(): coins {
+    return sccpGasFee(SCCP_GAS_MINTER_BURN) +
+        sccpForwardFee(SCCP_MSG_EXT_TRANSFER_BITS, SCCP_MSG_EXT_TRANSFER_CELLS) +
+        sccpExcessForwardFee() +
+        sccpGasFee(SCCP_GAS_WALLET_BOUNCE);
+}
+
+/// Minimal value of an SCCP burn sent to a wallet: the wallet step, the
+/// `burn_notification` with a maximal recipient and [sccpBurnMinterValue].
+/// The burn never pays toward the minter floor.
 ///
-/// The last line is for a burn the minter refuses: the bounce must run the
-/// wallet's bounce step, which restores the tokens. The other costs of that
-/// path are within the lines above at any price configuration. A refusal
-/// costs the minter at most its step and sends neither the event nor the
-/// excess, whose two forward fees cover the bounce and the wallet's return to
-/// the owner (one lump price each). An accepted burn returns the line with
-/// the excess.
+/// At unchanged prices the notification carries at least
+/// [sccpBurnMinterValue]: the wallet step and the notification cost no more
+/// than their lines. The minter's line for the wallet's bounce step is for a
+/// burn it refuses: the bounce must run the wallet's bounce step, which
+/// restores the tokens. A refusal costs the minter at most its step and sends
+/// neither the event nor the excess, whose two forward fees cover the bounce
+/// and the wallet's return to the owner (one lump price each). An accepted
+/// burn returns the line with the excess.
 ///
 /// Out of line: the wallet's burn check and its getter share one copy, which
 /// keeps the wallet StateInit inside `SCCP_WALLET_STATE_INIT_BITS`.
@@ -304,10 +316,7 @@ fun sccpRetryRequiredValue(): coins {
 fun sccpBurnRequiredValue(): coins {
     return sccpGasFee(SCCP_GAS_WALLET_BURN) +
         sccpForwardFee(SCCP_MSG_BURN_NOTIFICATION_BITS, SCCP_MSG_BURN_NOTIFICATION_CELLS) +
-        sccpGasFee(SCCP_GAS_MINTER_BURN) +
-        sccpForwardFee(SCCP_MSG_EXT_TRANSFER_BITS, SCCP_MSG_EXT_TRANSFER_CELLS) +
-        sccpExcessForwardFee() +
-        sccpGasFee(SCCP_GAS_WALLET_BOUNCE);
+        sccpBurnMinterValue();
 }
 
 /// Minimal value of a wallet-to-wallet transfer (TEP-74 reference formula).

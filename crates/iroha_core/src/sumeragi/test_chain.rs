@@ -730,7 +730,9 @@ impl CertifiedTestChain {
                 "fixture clock account is absent after original genesis".into(),
             ));
         }
-        let crypto = Arc::new(BlsCrypto::new());
+        let crypto = Arc::new(BlsCrypto::with_availability_pool(
+            state.pipeline_parallelism().pool(),
+        ));
         crypto
             .admit_committee(
                 validators

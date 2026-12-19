@@ -80,6 +80,9 @@ def test_disabled_tc_rule_reaches_lean(gate, reducer_mir):
 
 
 @pytest.mark.parametrize(("header", "old", "new"), [
+    # The callback type is part of the audited argument list.
+    (JUSTIFY, "_3: impl FnMut(&TimeoutCert) -> bool", "_3: impl Fn(&TimeoutCert) -> bool"),
+    (HEADER, "_8: impl Fn(Defect) -> bool", "_8: impl FnMut(Defect) -> bool"),
     # Skip the verifier in the justification closure.
     ("::check_justify::{closure#0}(_1:", "switchInt(move _3) -> [0: bb3, otherwise: bb2];",
      "switchInt(move _3) -> [0: bb2, otherwise: bb2];"),

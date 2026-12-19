@@ -29,7 +29,9 @@ use std::borrow::Cow;
 
 struct FrozenNetworkSource<'source> {
     pub(super) routing: RoutingDecision,
-    admission: Option<Result<AcceptedTransaction<'source>, TransactionRejectionReason>>,
+    admission: Option<
+        Result<AcceptedTransaction<'source>, ExecutionAttemptError<TransactionRejectionReason>>,
+    >,
     genesis: Option<crate::block::AuthenticatedGenesisTransaction>,
     quarantine: QuarantineAdmission,
 }
@@ -88,27 +90,6 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                 ));
                 self.source_routes.push(frozen.routing);
             }
-            if genesis.is_none() {
-                let pool = self.state.state_ref.pipeline_parallelism().pool();
-                let candidates = self
-                    .source
-                    .network_entrypoints()
-                    .zip(&self.source_entries)
-                    .zip(&sources.sources)
-                    .filter_map(|((input, entry), frozen)| {
-                        if frozen.quarantine != QuarantineAdmission::Normal
-                            || !frozen.admission.as_ref().is_some_and(Result::is_ok)
-                        {
-                            return None;
-                        }
-                        Some((entry.call(), signed_source(input)?))
-                    });
-                self.state.prepared_transfer_digests =
-                    crate::fastpq::PreparedTransferDigests::from_signed(
-                        candidates,
-                        pool.as_deref(),
-                    );
-            }
             self.network_sources = Some(sources);
             let order = self
                 .network_sources
@@ -149,7 +130,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         order: &[usize],
         cache: &mut IvmCache,
     ) -> Result<(), ExecutionAttemptError<String>> {
-        use crate::state::fastpq_quantity_capture::ordered::{Pass, WINDOW};
+        use crate::state::fastpq_quantity_capture::ordered::WINDOW as PAYMENT_WINDOW;
         self.state
             .fastpq_quantity_candidate
             .plan_network(order.len());
@@ -160,14 +141,78 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         } else {
             order.len()
         };
-        for &index in &order[..prefix] {
-            self.execute_network_source(index, cache)?;
+        // The lead ends at a window boundary. Never split a scan or let a
+        // worker read a partially applied predecessor. Reordered blocks and
+        // short inputs use one run. The split affects local CPU scheduling only.
+        let lead = if order.len() >= PAYMENT_WINDOW
+            && prefix < order.len()
+            && norito::core::unmetered_encode_root()
+        {
+            prefix + (order.len() / (6 * PAYMENT_WINDOW)) * PAYMENT_WINDOW
+        } else {
+            order.len()
+        };
+        let pool = self.state.state_ref.pipeline_parallelism().pool();
+        let sources = self
+            .network_sources
+            .as_ref()
+            .ok_or("missing frozen sources")?;
+        let candidates = self
+            .source
+            .network_entrypoints()
+            .zip(&self.source_entries)
+            .zip(&sources.sources)
+            .filter_map(|((input, entry), frozen)| {
+                if frozen.quarantine != QuarantineAdmission::Normal
+                    || !frozen.admission.as_ref().is_some_and(Result::is_ok)
+                {
+                    return None;
+                }
+                Some((entry.call(), signed_source(input)?))
+            });
+        let (plan, pending) =
+            crate::fastpq::PreparedTransferDigests::start_signed(candidates, pool.as_deref(), lead);
+        self.state.prepared_transfer_digests = plan;
+        // An external pool.install for the lead's numeric commitments can sit
+        // behind the entire digest suffix. Keep those few windows on State
+        // while the pool owns that suffix. The live checks and either scan
+        // pass are identical, including when packing produced no second run.
+        let lead_pool = if pending.is_none() {
+            pool.as_deref()
+        } else {
+            None
+        };
+        let mut execute = |this: &mut Self| {
+            for &index in &order[..prefix] {
+                this.execute_network_source(index, cache)?;
+            }
+            this.execute_payment_windows(&order[prefix..lead], cache, lead_pool)
+        };
+        if let Some(pending) = pending {
+            let (result, completed) = pending
+                .finish_during(pool.as_deref().expect("parallel payment pool"), || {
+                    execute(self)
+                });
+            result?;
+            completed.install(&mut self.state.prepared_transfer_digests);
+        } else {
+            execute(self)?;
         }
-        for chunk in order[prefix..].chunks(WINDOW) {
-            let resume = self.plan_ordered_window(chunk, Pass::Initial)?;
+        self.execute_payment_windows(&order[lead..], cache, pool.as_deref())
+    }
+
+    fn execute_payment_windows(
+        &mut self,
+        order: &[usize],
+        cache: &mut IvmCache,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<(), ExecutionAttemptError<String>> {
+        use crate::state::fastpq_quantity_capture::ordered::{Pass, WINDOW};
+        for chunk in order.chunks(WINDOW) {
+            let resume = self.plan_ordered_window(chunk, Pass::Initial, pool)?;
             for (offset, &index) in chunk.iter().enumerate() {
                 if resume == Some(offset) {
-                    let _ = self.plan_ordered_window(&chunk[offset..], Pass::Resume)?;
+                    let _ = self.plan_ordered_window(&chunk[offset..], Pass::Resume, pool)?;
                 }
                 self.execute_network_source(index, cache)?;
             }
@@ -179,6 +224,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         &mut self,
         chunk: &[usize],
         pass: crate::state::fastpq_quantity_capture::ordered::Pass,
+        pool: Option<&rayon::ThreadPool>,
     ) -> Result<Option<usize>, ExecutionAttemptError<String>> {
         let start = chunk[0];
         let frozen = &self
@@ -199,9 +245,92 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             };
             Some((signed, entries.get(index)?))
         });
-        Ok(self
+        Ok(self.state.plan_payment_window(
+            start,
+            &entries[..start],
+            inputs,
+            chunk.len(),
+            pass,
+            pool,
+        ))
+    }
+
+    /// Recheck ordinary envelopes against the actual block-start parameters.
+    /// Workers borrow no State and write only the final slot for their ordinal.
+    /// A worker with a codec scope leaves its slot for the caller. A deferred
+    /// check is never retried here or projected into a rejection.
+    fn prepare_network_admission(
+        &self,
+        receipts: &[crate::block::valid::VerifiedSignature],
+        slots: &mut Vec<FrozenNetworkSource<'source>>,
+    ) {
+        use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
+        use rayon::prelude::*;
+
+        let source = self.source.block();
+        let inputs = source.external_entrypoints_slice();
+        if inputs.len() < 256
+            || receipts.len() != inputs.len()
+            || !norito::core::unmetered_encode_root()
+            || !inputs.iter().all(|input| matches!(
+                input, TransactionEntrypoint::External(tx)
+                if tx.attachments().is_none() && tx.metadata().is_empty()
+                    && matches!(tx.instructions(), iroha_data_model::transaction::Executable::Instructions(_))
+            ))
+        {
+            return;
+        }
+        let Some(pool) = self
             .state
-            .plan_payment_window(start, &entries[..start], inputs, chunk.len(), pass))
+            .state_ref
+            .pipeline_parallelism()
+            .pool()
+            .filter(|pool| pool.current_num_threads() > 1)
+        else {
+            return;
+        };
+        let Ok(policy) = self.state.crypto_admission_policy() else {
+            return;
+        };
+        let network = &self.state.network_id;
+        let parameters = self.state.world.parameters.get();
+        let drift = parameters.sumeragi().max_clock_drift();
+        let limits = parameters.transaction();
+        let time = source.header().creation_time();
+        let profile = chain_discriminant();
+        let isolate = crate::status::replay_observations_are_isolated();
+        // Reuse the allocation made before any validation. No second collection
+        // of transactions or verdicts is retained. Routing is installed below
+        // by the serial owner before any slot can be published.
+        pool.install(|| {
+            inputs
+                .par_iter()
+                .zip_eq(receipts.par_iter())
+                .with_min_len(32)
+                .map(|(input, receipt)| {
+                    let _observations = isolate.then(crate::status::isolate_replay_observations);
+                    let _profile = ChainDiscriminantGuard::enter(profile);
+                    let admission = norito::core::unmetered_encode_root().then(|| {
+                        AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+                            input,
+                            network,
+                            drift,
+                            limits,
+                            policy,
+                            time,
+                            Some(*receipt),
+                        )
+                        .map_err(execution_attempt_from_admission_failure)
+                    });
+                    FrozenNetworkSource {
+                        routing: RoutingDecision::default(),
+                        admission,
+                        genesis: None,
+                        quarantine: QuarantineAdmission::Normal,
+                    }
+                })
+                .collect_into_vec(slots);
+        });
     }
 
     fn freeze_network_sources(
@@ -210,7 +339,6 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         receipts: Vec<crate::block::valid::VerifiedSignature>,
     ) -> Result<FrozenNetworkSources<'source>, ExecutionAttemptError<String>> {
         let source = self.source.block();
-        let mut receipts = receipts.into_iter();
         let genesis_account = match (source.header().is_genesis(), genesis) {
             (true, Some(genesis)) if self.state.block_hashes.is_empty() => {
                 Some(genesis.account_for(source)?)
@@ -233,6 +361,10 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                 ivm::error::ExecutionDeferral::AllocationUnavailable.into(),
             )
         })?;
+        if genesis_account.is_none() {
+            self.prepare_network_admission(&receipts, &mut sources);
+        }
+        let mut receipts = receipts.into_iter();
         for (index, input) in source.network_entrypoints().enumerate() {
             let (routing, policy_route) = policy_routes.get(source, index)?;
             // Lane admission does not preserve TTL. Expansion filters invalid
@@ -241,7 +373,13 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             // each input's signature again unless static validation of this block
             // left a receipt for that input's exact signed envelope.
             let validation_time = now;
-            let admission = if let Some(account) = genesis_account {
+            let receipt = signed_source(input).and_then(|_| receipts.next());
+            let admission = if let Some(prepared) = sources
+                .get_mut(index)
+                .and_then(|slot| slot.admission.take())
+            {
+                prepared
+            } else if let Some(account) = genesis_account {
                 let TransactionEntrypoint::External(signed) = input else {
                     return Err("authenticated genesis contains a non-signed Network source".into());
                 };
@@ -265,7 +403,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
                         )
                     })?,
                     validation_time,
-                    signed_source(input).and_then(|_| receipts.next()),
+                    receipt,
                 )
                 .map_err(execution_attempt_from_admission_failure)
             };
@@ -323,14 +461,19 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             } else {
                 admission
             };
-            sources.push(FrozenNetworkSource {
+            let frozen = FrozenNetworkSource {
                 routing,
-                admission: Some(admission),
+                admission: Some(admission.map_err(ExecutionAttemptError::Rejected)),
                 genesis: genesis
                     .map(|genesis| genesis.transaction_for(source, index))
                     .transpose()?,
                 quarantine: QuarantineAdmission::Normal,
-            });
+            };
+            if let Some(slot) = sources.get_mut(index) {
+                *slot = frozen;
+            } else {
+                sources.push(frozen);
+            }
         }
         self.freeze_network_order(sources)
     }
@@ -454,6 +597,13 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             .admission
             .take()
             .ok_or("Network admission was consumed twice")?;
+        let admitted = match admitted {
+            Ok(accepted) => Ok(accepted),
+            Err(ExecutionAttemptError::Rejected(completed)) => Err(completed),
+            Err(ExecutionAttemptError::Deferred(original)) => {
+                return Err(ExecutionAttemptError::Deferred(original));
+            }
+        };
         let quarantine = frozen.quarantine;
         let reservation = self
             .budget

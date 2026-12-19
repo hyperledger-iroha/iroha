@@ -1620,6 +1620,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/state/world_state_accumulator.rs",
+        "lthash_transition",
+        1,
+        UseOwner::Roots(&["world_state_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/world_state_accumulator.rs",
         "run",
         1,
         UseOwner::Roots(&["world_state_root"]),
@@ -1647,6 +1653,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "world_state_transition",
         1,
         UseOwner::Roots(&["world_state_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/world_state_cut.rs",
+        "seal_original_execution",
+        1,
+        UseOwner::Roots(&["keyed_state_root", "world_state_root"]),
     ),
     function(
         "crates/iroha_core/src/state/world_state_snapshot.rs",

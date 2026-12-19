@@ -188,6 +188,163 @@ fn original_capture_budget_refusal_is_local_and_refunds_exact_pool() {
 }
 
 #[test]
+fn original_seal_matches_independent_projection_and_rechecks_the_retained_cut() {
+    use iroha_data_model::{
+        block::BlockHeader,
+        events::{
+            EventBox,
+            time::{TimeEvent, TimeInterval},
+        },
+    };
+
+    let pool = AllocationBudget::new(usize::MAX);
+    let world = World::try_with_execution_budget([], [], [], &pool).unwrap();
+    seed(&world, &[("app/keep", vec![1]), ("app/delete", vec![2])]);
+    let state = crate::state::State::new_for_testing(
+        world,
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    let budget = state.ivm_execution_budget();
+    for height in [1, 2] {
+        let header = BlockHeader::new(std::num::NonZeroU64::new(height).unwrap(), None, None, 5, 0);
+        let mut block = state.block(header);
+        block
+            .world
+            .smart_contract_state
+            .insert(key("app/keep"), vec![1]);
+        block.world.smart_contract_state.remove(key("app/delete"));
+        block
+            .world
+            .smart_contract_state
+            .insert(key("app/new"), vec![3]);
+        *block.world.soradns_last_publish_ms.get_mut() = Some(11);
+        block
+            .world
+            .external_event_buf
+            .push(EventBox::Time(TimeEvent::new(TimeInterval {
+                since_ms: 7,
+                length_ms: 2,
+            })));
+        let expected = block.seal_state_transition().unwrap();
+        assert!(expected.event_commitment.is_some());
+        let independent =
+            JournalCapture::capture(&block.world, header.is_genesis(), &budget).unwrap();
+        let held = budget.reserved_bytes();
+        let limit = budget.limit_bytes();
+        budget.set_limit_bytes(held);
+        assert!(matches!(
+            block.seal_original_execution(),
+            Err(OriginalSealError::Journal(CutError::Deferred(_)))
+        ));
+        assert!(block.world_cut_capture.is_none());
+        assert_eq!(budget.reserved_bytes(), held);
+        budget.set_limit_bytes(limit);
+
+        assert_eq!(block.seal_original_execution().unwrap(), expected);
+        let capture = block.world_cut_capture.as_ref().unwrap();
+        assert_eq!(capture.entries, independent.entries);
+        assert_eq!(capture.root, independent.root);
+        let rows = |cut: &JournalCapture| {
+            cut.rows
+                .as_slice()
+                .iter()
+                .map(|row| (row.identity(), row.before, row.after))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(capture), rows(&independent));
+        let original = capture.rows.as_slice().as_ptr();
+        assert_eq!(block.seal_original_execution().unwrap(), expected);
+        assert_eq!(
+            block
+                .world_cut_capture
+                .as_ref()
+                .unwrap()
+                .rows
+                .as_slice()
+                .as_ptr(),
+            original
+        );
+
+        // A stale count or a changed overlay must never be accepted on retry.
+        block.world_cut_capture.as_mut().unwrap().entries ^= 1;
+        assert!(matches!(
+            block.seal_original_execution(),
+            Err(OriginalSealError::Journal(CutError::Invalid(_)))
+        ));
+        block.world_cut_capture.as_mut().unwrap().entries ^= 1;
+        block
+            .world
+            .smart_contract_state
+            .insert(key("app/new"), vec![4]);
+        assert!(matches!(
+            block.seal_original_execution(),
+            Err(OriginalSealError::Journal(CutError::Invalid(_)))
+        ));
+    }
+}
+
+#[test]
+fn original_seal_preserves_both_metered_projection_charges() {
+    use norito::core::{
+        EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work, with_cumulative_encode_work,
+    };
+    let state = crate::state::State::new_for_testing(
+        World::new(),
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    let header = iroha_data_model::block::BlockHeader::new(
+        std::num::NonZeroU64::new(2).unwrap(),
+        None,
+        None,
+        5,
+        0,
+    );
+    let mut block = state.block(header);
+    block
+        .world
+        .smart_contract_state
+        .insert(key("app/row"), vec![1, 2, 3]);
+    let mut measured = |independent: bool| {
+        let mut work = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 256,
+        };
+        let result = with_cumulative_encode_work(&mut work, || {
+            with_bounded_encode_work(limits, || {
+                if independent {
+                    let transition = block.seal_state_transition().unwrap();
+                    let capture =
+                        JournalCapture::capture(&block.world, false, &state.ivm_execution_budget())
+                            .unwrap();
+                    assert_eq!(
+                        transition.world_state_root.as_legacy_hash(),
+                        Some(capture.root)
+                    );
+                    Ok(transition)
+                } else {
+                    Ok(block.seal_original_execution().unwrap())
+                }
+            })
+        })
+        .unwrap()
+        .unwrap();
+        (
+            result,
+            work.remaining_byte_visits(),
+            work.remaining_operations(),
+        )
+    };
+    let reference = measured(true);
+    assert!(reference.2 < usize::MAX);
+    assert_eq!(measured(false), reference);
+}
+
+#[test]
 fn frozen_preparation_refusal_retries_same_original_and_releases_shared_charges() {
     let world = World::new();
     seed(&world, &[("app/a", vec![1])]);

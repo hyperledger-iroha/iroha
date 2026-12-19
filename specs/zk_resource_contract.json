@@ -16818,6 +16818,26 @@
         }
       },
       {
+        "path": "crates/iroha_core/src/queue.rs",
+        "reason": "A gossip pass freezes at most one message of pending incarnations while holding the lifecycle view. This scratch array uses the existing gossip message size and limits work per pass. It grants no entry or block admission.",
+        "symbols": [
+          "WINDOW"
+        ],
+        "exprs": {
+          "WINDOW": "iroha_config::parameters::defaults::network::TRANSACTION_GOSSIP_MAX_SIZE.get() as usize"
+        }
+      },
+      {
+        "path": "crates/iroha_core/src/kura/checkpoint_prefix.rs",
+        "reason": "The portable checkpoint reader compares every expected hash and checks each marker bit, including in the final partial read. WINDOW only divides the existing journal I/O buffer into fixed-width hashes.",
+        "symbols": [
+          "WINDOW"
+        ],
+        "exprs": {
+          "WINDOW": "journal_scan::BATCH_BYTES / Hash::LENGTH"
+        }
+      },
+      {
         "path": "crates/iroha_core/src/kura/journal_scan.rs",
         "reason": "Kura reads journal records in bounded I/O batches and visits every requested record, including a partial final batch.",
         "symbols": [
@@ -24964,6 +24984,20 @@
         ]
       },
       {
+        "reason": "Speculative native parent result decoding shares two local slots across all stores. A worker reserves one or both slots until discard or admission. The caller still checks the exact field and charges the original quota. Contention keeps the read serial.",
+        "files": [
+          {
+            "path": "crates/iroha_data_model/src/block/prepared_signatures/parent_result.rs",
+            "symbols": [
+              "SLOT_BYTES"
+            ],
+            "exprs": {
+              "SLOT_BYTES": "64 * 1024 * 1024"
+            }
+          }
+        ]
+      },
+      {
         "reason": "Minimum size for overlapping two parent projections with the owning decode. Smaller inputs perform the same ordered checks serially. The threshold grants no decode or storage capacity.",
         "files": [
           {
@@ -29596,6 +29630,17 @@
           ]
         },
         {
+          "reason": "Two process-wide slots each permit 64 MiB of speculative parent result codec charges. A tail above one eighth of a slot can prepay both slots atomically if the caller has more than one slot of remaining quota. A miss runs the original serial leaf with its full remaining quotas. The main reader debits all actual charges at the original field position on a hit. This threshold controls only local overlap and leaves block validity and admission limits unchanged.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/block/prepared_signatures/parent_result.rs",
+              "sites": {
+                "tail_len > SLOT_BYTES / 8": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "Local scheduling of missing individual Ed25519 equations. These thresholds choose whether to group work by public key and how many original slots a worker visits at once. Both walks check every missing equation and leave admission, batch boundaries and refusal order unchanged.",
           "files": [
             {
@@ -33176,6 +33221,7 @@
             {
               "path": "crates/iroha_core/src/state/output_network.rs",
               "sites": {
+                "inputs.len() < 256": 1,
                 "order.len() >= 8": 1,
                 "(order.len() / 2).min(128)": 1
               }
@@ -33217,6 +33263,30 @@
               "path": "crates/iroha_data_model/src/block/output_proposal.rs",
               "sites": {
                 "outputs.len() >= 256": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The checked publication writer can preallocate at most half the executed wire bound for the already compared payload, leaving room for a doubling. This optional hint changes initial buffer capacity only. The canonical writer computes the actual length and the caller still enforces archive and disk limits.",
+          "files": [
+            {
+              "path": "crates/iroha_data_model/src/block/mod.rs",
+              "sites": {
+                "hint as u64 <= consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES / 2": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Local sizing restricts a fitted increase after two misses inside that projection when all eight batches used at least three quarters of the hint. A size corroborated across turns is limited by two current service rates and twice the local cap. Neither rule changes validation or committed limits.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/sumeragi/executor/proposal_sizing.rs",
+              "sites": {
+                "elapsed >= budget - budget / 4": 1,
+                "crossed_misses >= 2": 1,
+                ".min(second_rate) .min(current.saturating_mul(2))": 1
               }
             }
           ]
