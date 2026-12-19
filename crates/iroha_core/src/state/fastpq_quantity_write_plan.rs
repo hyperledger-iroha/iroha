@@ -53,12 +53,68 @@ pub(super) enum QuantityWritePlanError {
     Incomplete,
 }
 
+// An ordinary transfer or supply change has at most two physical ports.
+// Keep its order and lifecycle indexes next to the cursor. Retain the same
+// exact two layout charges, including across a partial construction failure.
+// Larger operations still install the original prepaid vectors.
+enum PortIndex<T> {
+    Inline {
+        rows: arrayvec::ArrayVec<T, 2>,
+        charge: AllocationCharge,
+    },
+    Many(ChargedBuffer<T>),
+}
+
+impl<T> PortIndex<T> {
+    fn reserve(
+        count: usize,
+        reservation: &mut AllocationReservation,
+    ) -> Result<Self, QuantityWritePlanError> {
+        if count > 2 {
+            return ChargedBuffer::from_reservation(count, reservation)
+                .map(Self::Many)
+                .map_err(prepaid_refusal);
+        }
+        let layout = Layout::array::<T>(count).map_err(|_| QuantityWritePlanError::Capacity)?;
+        Ok(Self::Inline {
+            rows: arrayvec::ArrayVec::new(),
+            charge: reservation
+                .try_split(layout)
+                .map_err(|_| QuantityWritePlanError::Capacity)?,
+        })
+    }
+
+    fn push_reserved(&mut self, item: T) {
+        match self {
+            Self::Inline { rows, charge } => {
+                assert!(rows.len() * size_of::<T>() < charge.layout().size());
+                rows.push(item);
+            }
+            Self::Many(rows) => rows.push_reserved(item),
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { rows, .. } => rows.as_slice(),
+            Self::Many(rows) => rows.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { rows, .. } => rows.as_mut_slice(),
+            Self::Many(rows) => rows.as_mut_slice(),
+        }
+    }
+}
+
 /// Prepared sequence whose cursor advances only through the original write owner.
 pub(super) struct QuantityWritePlan<K, Q> {
     writes: ChargedBuffer<ExpectedQuantityWrite<K, Q>>,
-    key_order: ChargedBuffer<usize>,
+    key_order: PortIndex<usize>,
     lifecycles: Option<
-        ChargedBuffer<(
+        PortIndex<(
             AssetDefinitionId,
             iroha_data_model::nexus::AxtAssetIncarnationV1,
         )>,
@@ -149,7 +205,7 @@ impl<K: Ord, Q: Eq> QuantityWritePlan<K, Q> {
         });
         Ok(Self {
             writes: owned,
-            key_order,
+            key_order: PortIndex::Many(key_order),
             lifecycles: None,
             _nested_charges: ChargedBuffer::new(0, &budget)
                 .map_err(|_| QuantityWritePlanError::Capacity)?,
@@ -202,9 +258,7 @@ impl<K: Ord, Q: Eq> QuantityWritePlan<K, Q> {
         AssetDefinitionId,
         iroha_data_model::nexus::AxtAssetIncarnationV1,
     )] {
-        self.lifecycles
-            .as_ref()
-            .map_or(&[], ChargedBuffer::as_slice)
+        self.lifecycles.as_ref().map_or(&[], PortIndex::as_slice)
     }
 
     /// Borrow all projections in canonical key/occurrence order without cloning or allocation.
@@ -316,6 +370,28 @@ fn prepaid_refusal(error: iroha_allocation::PrepaidBufferError) -> QuantityWrite
 }
 
 impl QuantityWritePlan<QuantityWriteKey, Quantity> {
+    /// The canonical index orders retirement after every balance and supply
+    /// write. Membership is independent of the order the ports were consumed.
+    pub(super) fn retires(
+        &self,
+        id: &AssetDefinitionId,
+        incarnation: iroha_data_model::nexus::AxtAssetIncarnationV1,
+    ) -> bool {
+        let order = self.key_order.as_slice();
+        let writes = self.writes.as_slice();
+        if !order
+            .last()
+            .is_some_and(|&i| matches!(writes[i].key, QuantityWriteKey::Retire(_)))
+        {
+            return false;
+        }
+        let key = QuantityWriteKey::Retire(FastpqExecutionAssetV1 {
+            definition: id.clone(),
+            incarnation,
+        });
+        order.binary_search_by(|&i| writes[i].key.cmp(&key)).is_ok()
+    }
+
     /// Preserve each original teardown owner's supply-before-removal write order.
     /// This consumes no new allocation or permit: only a fresh exact two-port
     /// complete-balance burn prepared by the original supply owner may be ordered.
@@ -470,10 +546,8 @@ impl QuantityWritePlan<QuantityWriteKey, Quantity> {
             .map_err(prepaid_refusal)?;
         let mut writes =
             ChargedBuffer::from_reservation(ports, &mut reservation).map_err(prepaid_refusal)?;
-        let mut key_order =
-            ChargedBuffer::from_reservation(ports, &mut reservation).map_err(prepaid_refusal)?;
-        let mut lifecycles =
-            ChargedBuffer::from_reservation(ports, &mut reservation).map_err(prepaid_refusal)?;
+        let mut key_order = PortIndex::reserve(ports, &mut reservation)?;
+        let mut lifecycles = PortIndex::reserve(ports, &mut reservation)?;
         fn retain(
             reservation: &mut AllocationReservation,
             charges: &mut ChargedBuffer<AllocationCharge>,
@@ -633,6 +707,31 @@ impl QuantityWritePlan<QuantityWriteKey, Quantity> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn port_indexes_hold_exact_credit_across_the_inline_boundary() {
+        for count in 0..=4 {
+            let bytes = size_of::<usize>() * count;
+            let budget = AllocationBudget::new(bytes.max(1));
+            let mut reservation = budget.try_reserve_bytes(bytes).unwrap();
+            let mut index = PortIndex::<usize>::reserve(count, &mut reservation).unwrap();
+            assert_eq!(reservation.remaining_bytes(), 0);
+            assert_eq!(matches!(index, PortIndex::Inline { .. }), count <= 2);
+            for i in 0..count {
+                index.push_reserved(i);
+            }
+            index.as_mut_slice().reverse();
+            assert!(index.as_slice().iter().copied().eq((0..count).rev()));
+            assert_eq!(budget.reserved_bytes(), bytes);
+            drop(index);
+            assert_eq!(budget.reserved_bytes(), 0);
+            if count != 0 {
+                let mut short = budget.try_reserve_bytes(bytes - 1).unwrap();
+                assert!(PortIndex::<usize>::reserve(count, &mut short).is_err());
+                assert_eq!(short.remaining_bytes(), bytes - 1);
+            }
+        }
+    }
+
     fn plan() -> QuantityWritePlan<u64, u64> {
         QuantityWritePlan::new(
             vec![
@@ -782,6 +881,34 @@ mod tests {
         )
         .unwrap();
         (plan, id)
+    }
+
+    #[test]
+    fn retirement_lookup_distinguishes_siblings_and_the_exact_incarnation() {
+        use iroha_data_model::nexus::AxtAssetIncarnationV1;
+        let (ordinary, id) = removal_plan(3);
+        let incarnation = |byte| {
+            AxtAssetIncarnationV1::try_from_bytes(iroha_crypto::Hash::new([byte]).into()).unwrap()
+        };
+        assert!(!ordinary.retires(id.definition(), incarnation(1)));
+        let mut writes = Vec::with_capacity(4);
+        for byte in [3, 1, 3, 2] {
+            writes.push(ExpectedQuantityWrite {
+                key: QuantityWriteKey::Retire(FastpqExecutionAssetV1 {
+                    definition: id.definition().clone(),
+                    incarnation: incarnation(byte),
+                }),
+                before: Quantity::zero(),
+                after: Quantity::zero(),
+            });
+        }
+        let plan = QuantityWritePlan::new(writes, 4).unwrap();
+        for byte in 0..5 {
+            assert_eq!(
+                plan.retires(id.definition(), incarnation(byte)),
+                (1..=3).contains(&byte)
+            );
+        }
     }
 
     #[test]

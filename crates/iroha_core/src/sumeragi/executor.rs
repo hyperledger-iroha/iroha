@@ -2496,7 +2496,7 @@ impl<'s> Worker<'s> {
         }));
         let validated = validation_result(validated)?;
         let mut events = Vec::new();
-        let (valid, overlay) = match validated.unpack(|event| events.push(event.into())) {
+        let (valid, overlay) = match validated.unpack_native(|event| events.push(event.into())) {
             Ok(executed) => executed,
             Err((returned, error)) => {
                 // Native validation attaches a rejection only after checking the original

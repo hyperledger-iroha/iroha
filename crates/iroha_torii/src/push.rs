@@ -2,7 +2,10 @@
 //!
 //! Local device, delivery, and provider-credential files are consumed through bounded direct-file
 //! reads. Each device is one flat, token-fingerprint-keyed record, so an account reassignment is a
-//! single atomic replacement. Startup enumeration and dispatch are likewise count-bounded so
+//! single atomic replacement. A provider reply can retire only the registration that sent
+//! the request, even if its replacement has identical fields and timestamp.
+//! A retry or requeue under the same key likewise invalidates earlier provider replies.
+//! Startup enumeration and dispatch are count-bounded so
 //! corrupted local persistence cannot determine peak memory. Remote provider bodies are streamed
 //! under one source-coupled ceiling, and successful delivery responses are not buffered.
 use crate::{account_activity::AccountActivityRole, secure_file_metadata};
@@ -229,6 +232,8 @@ pub struct PushDelivery {
     #[cfg(test)]
     pub platform: Platform,
     pub token: String,
+    /// Registration observed at dispatch, in Unix milliseconds.
+    pub registered_at_ms: u64,
     pub payload: PushActivityPayload,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -370,8 +375,8 @@ pub struct PushBridge {
     config: actual::Push,
     settings: DispatchSettings,
     dispatcher: Arc<dyn PushDispatcher>,
-    devices: Arc<DashMap<String, DeviceRecord>>,
-    queue: Arc<DashMap<String, DeliveryJob>>,
+    devices: Arc<DashMap<String, Arc<DeviceRecord>>>,
+    queue: Arc<DashMap<String, Arc<DeliveryJob>>>,
     data_dir: Arc<PathBuf>,
     storage_limits: PushStorageLimits,
     mutation_guard: Arc<StorageMutex<()>>,
@@ -496,11 +501,11 @@ impl PushBridge {
                 // The rename already replaced the sole token-keyed record. Keep the live view
                 // aligned even though the caller must retry because directory durability is
                 // uncertain.
-                self.devices.insert(token_fingerprint, record);
+                self.devices.insert(token_fingerprint, Arc::new(record));
             }
             return Err(storage_error(&(error.source)));
         }
-        self.devices.insert(token_fingerprint, record);
+        self.devices.insert(token_fingerprint, Arc::new(record));
         Ok(())
     }
     pub fn unregister_device(&self, request: &RegisterDeviceRequest) -> Result<(), PushError> {
@@ -581,7 +586,7 @@ impl PushBridge {
                 ));
             }
             self.persist_job(&job)?;
-            self.queue.insert(dedupe_key, job);
+            self.queue.insert(dedupe_key, Arc::new(job));
             queued += 1;
         }
         Ok(queued)
@@ -612,8 +617,8 @@ impl PushBridge {
                 DeliveryJob {
                     dedupe_key,
                     account_id: account_id.clone(),
-                    token_fingerprint: device.token_fingerprint,
-                    target_platform: device.platform,
+                    token_fingerprint: device.token_fingerprint.clone(),
+                    target_platform: device.platform.clone(),
                     payload,
                     attempts: 0,
                     next_attempt_ms: now,
@@ -628,18 +633,17 @@ impl PushBridge {
             return;
         }
         let now = now_ms();
-        let keys: Vec<String> = self
+        let due: Vec<_> = self
             .queue
             .iter()
             .filter(|entry| entry.next_attempt_ms <= now)
-            .map(|entry| entry.key().clone())
+            .map(|entry| Arc::clone(entry.value()))
             .take(self.storage_limits.dispatch_batch_size)
             .collect();
-        for key in keys {
-            let Some(job) = self.queue.get(&key).map(|entry| entry.clone()) else {
-                continue;
-            };
-            self.dispatch_job(job).await;
+        for job in due {
+            if self.is_current_job(&job) {
+                self.dispatch_job(job).await;
+            }
         }
     }
     pub(crate) fn start_event_worker(
@@ -986,17 +990,24 @@ impl PushBridge {
         }
         for (dedupe_key, job) in jobs {
             self.persist_job(&job)?;
-            self.queue.insert(dedupe_key, job);
+            self.queue.insert(dedupe_key, Arc::new(job));
         }
         Ok(())
     }
-    async fn dispatch_job(&self, job: DeliveryJob) {
+    // The key identifies the activity across restarts. Only this exact in-memory
+    // job can accept its reply, even if a retry has identical persisted fields.
+    fn is_current_job(&self, job: &Arc<DeliveryJob>) -> bool {
+        self.queue
+            .get(&job.dedupe_key)
+            .is_some_and(|entry| Arc::ptr_eq(entry.value(), job))
+    }
+    async fn dispatch_job(&self, job: Arc<DeliveryJob>) {
         let Some(device) = self
             .devices
             .get(&job.token_fingerprint)
             .map(|entry| entry.clone())
         else {
-            self.remove_job(&job.dedupe_key);
+            self.remove_job(&job, None);
             return;
         };
         if (
@@ -1010,25 +1021,26 @@ impl PushBridge {
         ) {
             // A token can be re-registered between enqueue and dispatch. Never deliver an old
             // account's activity through the replacement registration.
-            self.remove_job(&job.dedupe_key);
+            self.remove_job(&job, None);
             return;
         }
         let Some(platform) = Platform::from_stored(&device.platform) else {
-            self.remove_job(&job.dedupe_key);
+            self.remove_job(&job, None);
             return;
         };
         let credentials = match self.credentials_for(platform) {
             Ok(credentials) => credentials,
             Err(error) => {
                 iroha_logger::warn!(?error, "push provider credentials unavailable");
-                self.reschedule_job(job);
+                self.reschedule_job(&job);
                 return;
             }
         };
         let delivery = PushDelivery {
             #[cfg(test)]
             platform,
-            token: device.token,
+            token: device.token.clone(),
+            registered_at_ms: device.updated_at_ms,
             payload: job.payload.clone(),
         };
         match self
@@ -1037,50 +1049,42 @@ impl PushBridge {
             .await
         {
             DispatchOutcome::Sent | DispatchOutcome::PermanentFailure(_) => {
-                self.remove_job(&job.dedupe_key);
+                self.remove_job(&job, None);
             }
             DispatchOutcome::InvalidToken(reason) => {
                 iroha_logger::info!(
                     token_fingerprint = job.token_fingerprint.as_str(),
                     reason = reason.as_str(),
-                    "removing invalid push token"
+                    "provider rejected push registration"
                 );
-                self.remove_job(&job.dedupe_key);
-                if let Err(error) = self.remove_device_by_fingerprint(&job.token_fingerprint) {
-                    iroha_logger::warn!(?error, "failed to remove invalid push device");
-                }
+                self.remove_job(&job, Some(&device));
             }
             DispatchOutcome::Retry(reason) => {
                 iroha_logger::debug!(
                     reason = reason.as_str(),
                     "push delivery scheduled for retry"
                 );
-                self.reschedule_job(job);
+                self.reschedule_job(&job);
             }
         }
     }
-    fn reschedule_job(&self, mut job: DeliveryJob) {
+    fn reschedule_job(&self, sent: &Arc<DeliveryJob>) {
+        let _mutation = self.mutation_guard.lock();
+        if !self.is_current_job(sent) {
+            return;
+        }
+        let mut job = (**sent).clone();
         job.attempts = job.attempts.saturating_add(1);
         let backoff = retry_backoff(job.attempts);
         job.next_attempt_ms = now_ms().saturating_add(duration_ms(backoff));
         job.updated_at_ms = now_ms();
-        let _mutation = self.mutation_guard.lock();
-        if !self.queue.contains_key(&job.dedupe_key)
-            && self.queue.len() >= self.storage_limits.max_queue_jobs
-        {
-            iroha_logger::warn!(
-                maximum = self.storage_limits.max_queue_jobs,
-                "dropping push retry because the hard queue capacity is full"
-            );
-            return;
-        }
         if let Err(error) = self.persist_job_with_state(&job) {
             iroha_logger::warn!(error = ?error.source, "failed to persist push retry");
             if !error.published {
                 return;
             }
         }
-        self.queue.insert(job.dedupe_key.clone(), job);
+        self.queue.insert(job.dedupe_key.clone(), Arc::new(job));
     }
     fn has_credentials(&self, platform: Platform) -> bool {
         self.credentials_for(platform).is_ok()
@@ -1131,7 +1135,7 @@ impl PushBridge {
             }
         }
     }
-    fn devices_for_account(&self, account_id: &str) -> Vec<DeviceRecord> {
+    fn devices_for_account(&self, account_id: &str) -> Vec<Arc<DeviceRecord>> {
         self.devices
             .iter()
             .filter(|entry| entry.account_id == account_id)
@@ -1139,24 +1143,22 @@ impl PushBridge {
             .take(self.storage_limits.max_devices)
             .collect()
     }
-    fn remove_device_by_fingerprint(&self, token_fingerprint: &str) -> Result<(), PushError> {
-        self.remove_device_by_fingerprint_with(token_fingerprint, remove_file_if_exists_with_state)
-    }
-    fn remove_device_by_fingerprint_with(
+    fn remove_rejected_registration_locked(
         &self,
-        token_fingerprint: &str,
+        sent: &Arc<DeviceRecord>,
         remove: impl FnOnce(&Path) -> Result<(), AtomicRemovalError>,
     ) -> Result<(), PushError> {
-        let _mutation = self.mutation_guard.lock();
-        let Some(record) = self
+        let fingerprint = &sent.token_fingerprint;
+        // A dispatch holds the old Arc across the await. Compare under the writer
+        // lock and release the map guard before reconciling the durable removal.
+        if self
             .devices
-            .get(token_fingerprint)
-            .map(|entry| entry.clone())
-        else {
-            return Ok(());
-        };
-        drop(record);
-        self.remove_device_file_and_reconcile_memory(token_fingerprint, remove)
+            .get(fingerprint)
+            .is_some_and(|entry| Arc::ptr_eq(entry.value(), sent))
+        {
+            self.remove_device_file_and_reconcile_memory(fingerprint, remove)?;
+        }
+        Ok(())
     }
     fn remove_device_file_and_reconcile_memory(
         &self,
@@ -1179,8 +1181,18 @@ impl PushBridge {
             }
         }
     }
-    fn remove_job(&self, dedupe_key: &str) {
+    fn remove_job(&self, job: &Arc<DeliveryJob>, rejected: Option<&Arc<DeviceRecord>>) {
         let _mutation = self.mutation_guard.lock();
+        if !self.is_current_job(job) {
+            return;
+        }
+        if let Some(device) = rejected
+            && let Err(error) =
+                self.remove_rejected_registration_locked(device, remove_file_if_exists_with_state)
+        {
+            iroha_logger::warn!(?error, "failed to remove invalid push device");
+        }
+        let dedupe_key = &job.dedupe_key;
         if let Err(error) = remove_file_if_exists_with_state(&self.job_path(dedupe_key)) {
             iroha_logger::warn!(error = ?error.source, "failed to remove push queue file");
             if !error.target_absent {
@@ -1283,7 +1295,7 @@ impl PushBridge {
             remove_recoverable_record_temp(&path, self.storage_limits.max_device_record_bytes)?;
         }
         for (token_fingerprint, record) in loaded {
-            self.devices.insert(token_fingerprint, record);
+            self.devices.insert(token_fingerprint, Arc::new(record));
         }
         Ok(())
     }
@@ -1346,7 +1358,7 @@ impl PushBridge {
             remove_recoverable_record_temp(&path, self.storage_limits.max_queue_job_bytes)?;
         }
         for (dedupe_key, job) in loaded {
-            self.queue.insert(dedupe_key, job);
+            self.queue.insert(dedupe_key, Arc::new(job));
         }
         Ok(())
     }
@@ -2386,7 +2398,7 @@ async fn send_apns_http2(
         .send()
         .await
     {
-        Ok(response) => classify_apns_response(response).await,
+        Ok(response) => classify_apns_response(response, delivery.registered_at_ms).await,
         Err(error) if error.is_timeout() => DispatchOutcome::Retry(error.to_string()),
         Err(error) => DispatchOutcome::Retry(error.to_string()),
     }
@@ -2553,60 +2565,87 @@ fn push_data(payload: &PushActivityPayload) -> norito::json::Value {
 }
 async fn classify_fcm_response(response: reqwest::Response) -> DispatchOutcome {
     let status = response.status();
-    if status.is_success() {
-        return DispatchOutcome::Sent;
-    }
-    let body = read_push_provider_response_bounded(response, "FCM send endpoint")
-        .await
-        .map_or_else(
-            |error| format!("response body unavailable: {error}"),
-            |bytes| String::from_utf8_lossy(&bytes).into_owned(),
-        );
+    let body = if status == HttpStatusCode::NOT_FOUND {
+        read_push_provider_response_bounded(response, "FCM send endpoint")
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     classify_fcm_status_body(status, &body)
 }
-async fn classify_apns_response(response: reqwest::Response) -> DispatchOutcome {
+async fn classify_apns_response(
+    response: reqwest::Response,
+    registered_at_ms: u64,
+) -> DispatchOutcome {
     let status = response.status();
-    if status.is_success() {
-        return DispatchOutcome::Sent;
-    }
-    let body = read_push_provider_response_bounded(response, "APNs send endpoint")
-        .await
-        .map_or_else(
-            |error| format!("response body unavailable: {error}"),
-            |bytes| String::from_utf8_lossy(&bytes).into_owned(),
-        );
-    classify_apns_status_body(status, &body)
+    let body = if matches!(status, HttpStatusCode::BAD_REQUEST | HttpStatusCode::GONE) {
+        read_push_provider_response_bounded(response, "APNs send endpoint")
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    classify_apns_status_body(status, &body, registered_at_ms)
 }
-fn classify_fcm_status_body(status: HttpStatusCode, body: &str) -> DispatchOutcome {
+fn classify_fcm_status_body(status: HttpStatusCode, body: &[u8]) -> DispatchOutcome {
+    use norito::json::Value;
     if status.is_success() {
         return DispatchOutcome::Sent;
     }
     if status == HttpStatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-        return DispatchOutcome::Retry(format!("FCM returned {status}: {body}"));
+        return DispatchOutcome::Retry(format!("FCM returned {status}"));
     }
-    if body.contains("UNREGISTERED")
-        || body.contains("INVALID_ARGUMENT")
-        || body.contains("registration token")
+    // INVALID_ARGUMENT also describes bad payloads. Free-form diagnostics
+    // may echo submitted data and must never authorize deletion or reach logs.
+    if status == HttpStatusCode::NOT_FOUND
+        && let Ok(response) = norito::json::from_slice::<Value>(body)
+        && let Some(error) = response.get("error")
+        && error.get("code").and_then(Value::as_u64) == Some(404)
+        && error.get("status").and_then(Value::as_str) == Some("NOT_FOUND")
+        && let Some(details) = error.get("details").and_then(Value::as_array)
+        && details.iter().any(|detail| {
+            detail.get("@type").and_then(Value::as_str)
+                == Some("type.googleapis.com/google.firebase.fcm.v1.FcmError")
+                && detail.get("errorCode").and_then(Value::as_str) == Some("UNREGISTERED")
+        })
     {
-        return DispatchOutcome::InvalidToken(format!("FCM returned {status}: {body}"));
+        return DispatchOutcome::InvalidToken("FCM returned UNREGISTERED".into());
     }
-    DispatchOutcome::PermanentFailure(format!("FCM returned {status}: {body}"))
+    DispatchOutcome::PermanentFailure(format!("FCM returned {status}"))
 }
-fn classify_apns_status_body(status: HttpStatusCode, body: &str) -> DispatchOutcome {
+fn classify_apns_status_body(
+    status: HttpStatusCode,
+    body: &[u8],
+    registered_at_ms: u64,
+) -> DispatchOutcome {
+    use norito::json::Value;
     if status.is_success() {
         return DispatchOutcome::Sent;
     }
     if status == HttpStatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-        return DispatchOutcome::Retry(format!("APNs returned {status}: {body}"));
+        return DispatchOutcome::Retry(format!("APNs returned {status}"));
     }
-    if status == HttpStatusCode::GONE
-        || body.contains("Unregistered")
-        || body.contains("BadDeviceToken")
-        || body.contains("DeviceTokenNotForTopic")
-    {
-        return DispatchOutcome::InvalidToken(format!("APNs returned {status}: {body}"));
+    if let Ok(response) = norito::json::from_slice::<Value>(body) {
+        match (status, response.get("reason").and_then(Value::as_str)) {
+            // Preserve registrations newer than the provider's invalidation,
+            // including those already present when the request began.
+            (HttpStatusCode::GONE, Some("Unregistered"))
+                if response
+                    .get("timestamp")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|ms| ms >= registered_at_ms) =>
+            {
+                return DispatchOutcome::InvalidToken("APNs returned Unregistered".into());
+            }
+            (HttpStatusCode::BAD_REQUEST, Some("BadDeviceToken")) => {
+                return DispatchOutcome::InvalidToken("APNs returned BadDeviceToken".into());
+            }
+            // A topic mismatch can reflect the server's APNs configuration.
+            _ => {}
+        }
     }
-    DispatchOutcome::PermanentFailure(format!("APNs returned {status}: {body}"))
+    DispatchOutcome::PermanentFailure(format!("APNs returned {status}"))
 }
 #[cfg(test)]
 mod tests {
@@ -4317,7 +4356,7 @@ mod tests {
             .expect("persist full queue fixture");
         bridge
             .queue
-            .insert(outdated_job.dedupe_key.clone(), outdated_job);
+            .insert(outdated_job.dedupe_key.clone(), Arc::new(outdated_job));
 
         assert!(matches!(
             bridge.reconcile_to_authoritative_height(&state),
@@ -4581,7 +4620,7 @@ mod tests {
             DispatchOutcome::Sent
         );
         assert_eq!(
-            classify_apns_response(raw_provider_response(oversized_success()).await).await,
+            classify_apns_response(raw_provider_response(oversized_success()).await, 1).await,
             DispatchOutcome::Sent
         );
     }
@@ -4684,7 +4723,7 @@ mod tests {
         );
         for index in 0..2 {
             let job = test_job(index);
-            bridge.queue.insert(job.dedupe_key.clone(), job);
+            bridge.queue.insert(job.dedupe_key.clone(), Arc::new(job));
         }
         bridge.dispatch_due_once().await;
         assert_eq!(
@@ -4867,55 +4906,149 @@ mod tests {
             Err(PushError::DuplicateTopic { index: 1 })
         ));
     }
+    const FCM_UNREGISTERED: &[u8] = br#"{"error":{"code":404,"status":"NOT_FOUND","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"UNREGISTERED"}]}}"#;
+    const APNS_UNREGISTERED: &[u8] = br#"{"reason":"Unregistered","timestamp":10}"#;
+
     #[test]
     fn fcm_response_classification_covers_provider_outcomes() {
+        use HttpStatusCode as Status;
         assert_eq!(
-            classify_fcm_status_body(HttpStatusCode::OK, ""),
+            classify_fcm_status_body(Status::OK, b""),
             DispatchOutcome::Sent
         );
+        for status in [Status::TOO_MANY_REQUESTS, Status::INTERNAL_SERVER_ERROR] {
+            assert_eq!(
+                classify_fcm_status_body(status, b"private"),
+                DispatchOutcome::Retry(format!("FCM returned {status}"))
+            );
+        }
         assert!(matches!(
-            classify_fcm_status_body(HttpStatusCode::TOO_MANY_REQUESTS, "quota"),
-            DispatchOutcome::Retry(_)
-        ));
-        assert!(matches!(
-            classify_fcm_status_body(HttpStatusCode::INTERNAL_SERVER_ERROR, "server"),
-            DispatchOutcome::Retry(_)
-        ));
-        assert!(matches!(
-            classify_fcm_status_body(HttpStatusCode::BAD_REQUEST, "UNREGISTERED"),
+            classify_fcm_status_body(Status::NOT_FOUND, FCM_UNREGISTERED),
             DispatchOutcome::InvalidToken(_)
         ));
-        assert!(matches!(
-            classify_fcm_status_body(HttpStatusCode::UNAUTHORIZED, "bad credentials"),
-            DispatchOutcome::PermanentFailure(_)
-        ));
+        for (status, body) in [
+            (Status::BAD_REQUEST, FCM_UNREGISTERED),
+            (Status::UNAUTHORIZED, b"registration token"),
+            (Status::NOT_FOUND, br#"{"error":{"code":404,"status":"NOT_FOUND","message":"UNREGISTERED registration token"}}"#),
+            (Status::NOT_FOUND, br#"{"error":{"code":404,"status":"NOT_FOUND","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","errorCode":"UNREGISTERED"}]}}"#),
+            (Status::NOT_FOUND, br#"{"error":{"code":404,"status":"NOT_FOUND","details":[{"@type":"type.googleapis.com/google.firebase.fcm.v1.FcmError","errorCode":"INVALID_ARGUMENT"}]}}"#),
+            (Status::NOT_FOUND, &FCM_UNREGISTERED[..FCM_UNREGISTERED.len()-1]),
+        ] {
+            assert_eq!(classify_fcm_status_body(status, body), DispatchOutcome::PermanentFailure(format!("FCM returned {status}")));
+        }
     }
     #[test]
     fn apns_response_classification_covers_provider_outcomes() {
+        use HttpStatusCode as Status;
         assert_eq!(
-            classify_apns_status_body(HttpStatusCode::OK, ""),
+            classify_apns_status_body(Status::OK, b"", 1),
             DispatchOutcome::Sent
         );
+        for status in [Status::TOO_MANY_REQUESTS, Status::BAD_GATEWAY] {
+            assert_eq!(
+                classify_apns_status_body(status, b"private", 1),
+                DispatchOutcome::Retry(format!("APNs returned {status}"))
+            );
+        }
+        for registered in [9, 10] {
+            assert!(matches!(
+                classify_apns_status_body(Status::GONE, APNS_UNREGISTERED, registered),
+                DispatchOutcome::InvalidToken(_)
+            ));
+        }
+        let bad = br#"{"reason":"BadDeviceToken"}"#;
         assert!(matches!(
-            classify_apns_status_body(HttpStatusCode::TOO_MANY_REQUESTS, "quota"),
-            DispatchOutcome::Retry(_)
-        ));
-        assert!(matches!(
-            classify_apns_status_body(HttpStatusCode::BAD_GATEWAY, "server"),
-            DispatchOutcome::Retry(_)
-        ));
-        assert!(matches!(
-            classify_apns_status_body(HttpStatusCode::GONE, "Unregistered"),
+            classify_apns_status_body(Status::BAD_REQUEST, bad, 1),
             DispatchOutcome::InvalidToken(_)
         ));
-        assert!(matches!(
-            classify_apns_status_body(HttpStatusCode::BAD_REQUEST, "BadDeviceToken"),
-            DispatchOutcome::InvalidToken(_)
-        ));
-        assert!(matches!(
-            classify_apns_status_body(HttpStatusCode::FORBIDDEN, "ExpiredProviderToken"),
-            DispatchOutcome::PermanentFailure(_)
-        ));
+        for (status, body) in [
+            (Status::GONE, APNS_UNREGISTERED),
+            (Status::GONE, b""),
+            (Status::GONE, br#"{"reason":"Unregistered"}"#),
+            (
+                Status::GONE,
+                br#"{"reason":"Unregistered","timestamp":"12"}"#,
+            ),
+            (Status::BAD_REQUEST, APNS_UNREGISTERED),
+            (
+                Status::BAD_REQUEST,
+                br#"{"reason":"DeviceTokenNotForTopic"}"#,
+            ),
+            (Status::BAD_REQUEST, br#"{"description":"BadDeviceToken"}"#),
+            (Status::FORBIDDEN, bad),
+            (Status::FORBIDDEN, br#"{"reason":"ExpiredProviderToken"}"#),
+        ] {
+            assert_eq!(
+                classify_apns_status_body(status, body, 11),
+                DispatchOutcome::PermanentFailure(format!("APNs returned {status}"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_or_oversized_rejections_cannot_retire_a_device() {
+        let mut invalid = FCM_UNREGISTERED.to_vec();
+        invalid.push(0xff);
+        let mut oversized = FCM_UNREGISTERED.to_vec();
+        oversized.resize(MAX_PUSH_PROVIDER_RESPONSE_BYTES + 1, b' ');
+        for body in [invalid, oversized] {
+            let mut wire = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            wire.extend(body);
+            assert!(matches!(
+                classify_fcm_response(raw_provider_response(wire).await).await,
+                DispatchOutcome::PermanentFailure(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn fcm_payload_error_preserves_registration_across_restart_until_unregistered() {
+        let temp = tempfile::tempdir().unwrap();
+        let token = "renewable-token";
+        let account = AccountId::parse_encoded(TEST_ACCOUNT_I105).unwrap();
+        let open = |outcome| {
+            PushBridge::with_dispatcher_and_limits_in(
+                test_bridge_config(),
+                Arc::new(MockDispatcher::new(vec![outcome])),
+                test_storage_limits(1, 1),
+                temp.path(),
+            )
+            .unwrap()
+        };
+        let invalid_message = br#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest","fieldViolations":[{"field":"message.data[0].value"}]}]}}"#;
+        let outcomes = [
+            classify_fcm_status_body(HttpStatusCode::BAD_REQUEST, invalid_message),
+            classify_fcm_status_body(HttpStatusCode::NOT_FOUND, FCM_UNREGISTERED),
+        ];
+        for (index, outcome) in outcomes.into_iter().enumerate() {
+            let bridge = open(outcome);
+            if index == 0 {
+                bridge.register_device(register_request(token)).unwrap();
+            }
+            assert!(bridge.registered_device(token).is_some());
+            assert_eq!(bridge.queued_count(), 0);
+            bridge
+                .enqueue_activity(
+                    &account,
+                    &format!("tx-{index}"),
+                    7,
+                    0,
+                    "Transfer",
+                    AccountActivityRole::Incoming,
+                )
+                .unwrap();
+            assert_eq!(bridge.queued_count(), 1);
+            bridge.dispatch_due_once().await;
+            assert_eq!(bridge.queued_count(), 0);
+            assert_eq!(bridge.device_count(), usize::from(index == 0));
+        }
+        let reopened = open(DispatchOutcome::Sent);
+        assert_eq!(reopened.device_count(), 0);
+        assert_eq!(reopened.queued_count(), 0);
     }
     #[test]
     fn stores_device_on_success_and_loads_from_disk() {
@@ -5072,6 +5205,26 @@ mod tests {
         );
     }
     #[test]
+    fn provider_cleanup_preserves_an_identical_renewal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = PushBridge::new_in(test_bridge_config(), temp.path()).unwrap();
+        let token = "token-renewal";
+        bridge.register_device(register_request(token)).unwrap();
+        let fingerprint = fingerprint(token.as_bytes());
+        let sent = bridge.devices.get(&fingerprint).unwrap().clone();
+        // Model a same-millisecond renewal without relying on a wall clock tick.
+        let renewed = Arc::new((*sent).clone());
+        bridge.devices.insert(fingerprint.clone(), renewed.clone());
+        bridge
+            .remove_rejected_registration_locked(&sent, |_| panic!("renewal must stay on disk"))
+            .unwrap();
+        assert!(bridge.device_path(&fingerprint).is_file());
+        assert!(Arc::ptr_eq(
+            bridge.devices.get(&fingerprint).unwrap().value(),
+            &renewed
+        ));
+    }
+    #[test]
     fn device_removal_failure_retains_memory_registration() {
         let temp = tempfile::tempdir().expect("tempdir");
         let _guard = OverrideGuard::new(temp.path());
@@ -5082,8 +5235,9 @@ mod tests {
             .expect("register device");
         let token_fingerprint = fingerprint(token.as_bytes());
 
+        let sent = bridge.devices.get(&token_fingerprint).unwrap().clone();
         let error = bridge
-            .remove_device_by_fingerprint_with(&token_fingerprint, |_| {
+            .remove_rejected_registration_locked(&sent, |_| {
                 Err(AtomicRemovalError {
                     source: io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -5107,8 +5261,9 @@ mod tests {
             .expect("register device");
         let token_fingerprint = fingerprint(token.as_bytes());
 
+        let sent = bridge.devices.get(&token_fingerprint).unwrap().clone();
         let error = bridge
-            .remove_device_by_fingerprint_with(&token_fingerprint, |path| {
+            .remove_rejected_registration_locked(&sent, |path| {
                 fs::remove_file(path).map_err(|source| AtomicRemovalError {
                     source,
                     target_absent: false,
@@ -5293,6 +5448,143 @@ mod tests {
         assert!(dispatcher.calls.lock().unwrap().is_empty());
         assert_eq!(bridge.queued_count(), 0);
         assert!(!job_path.exists(), "stale job must be durably discarded");
+    }
+    struct LateReply(DispatchOutcome);
+
+    #[async_trait]
+    impl PushDispatcher for LateReply {
+        async fn send(
+            &self,
+            _: &PushDelivery,
+            _: &DispatchSettings,
+            _: &ProviderCredentials,
+        ) -> DispatchOutcome {
+            tokio::task::yield_now().await;
+            self.0.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn late_provider_replies_preserve_reassignment_and_retired_job() {
+        let token = "reassigned-in-flight";
+        let account = AccountId::parse_encoded(TEST_ACCOUNT_I105).unwrap();
+        let replacement = fixture_account(0xC9);
+        for reply in [
+            DispatchOutcome::InvalidToken("late rejection".into()),
+            DispatchOutcome::Retry("late retry".into()),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let bridge = PushBridge::with_dispatcher_and_limits_in(
+                test_bridge_config(),
+                Arc::new(LateReply(reply)),
+                test_storage_limits(1, 1),
+                temp.path(),
+            )
+            .unwrap();
+            bridge.register_device(register_request(token)).unwrap();
+            bridge
+                .enqueue_activity(
+                    &account,
+                    "tx-original",
+                    7,
+                    0,
+                    "Transfer",
+                    AccountActivityRole::Incoming,
+                )
+                .unwrap();
+            let job_path = bridge.job_path(&bridge.queue.iter().next().unwrap().dedupe_key);
+            assert!(job_path.is_file());
+            {
+                // The first request owns the original registration. A second
+                // pass retires its job once the account has changed.
+                let pending = bridge.dispatch_due_once();
+                tokio::pin!(pending);
+                assert!(futures_util::poll!(&mut pending).is_pending());
+                let mut renewal = register_request(token);
+                renewal.account_id = replacement.clone();
+                bridge.register_device(renewal).unwrap();
+                bridge.dispatch_due_once().await;
+                assert!(!job_path.exists());
+                pending.await;
+            }
+            assert_eq!(bridge.queued_count(), 0);
+            assert!(!job_path.exists());
+            assert_eq!(
+                bridge.registered_device(token).unwrap().account_id,
+                replacement
+            );
+            drop(bridge);
+            let reopened = PushBridge::new_in(test_bridge_config(), temp.path()).unwrap();
+            assert_eq!(reopened.queued_count(), 0);
+            assert_eq!(
+                reopened.registered_device(token).unwrap().account_id,
+                replacement
+            );
+        }
+    }
+    #[tokio::test]
+    async fn late_provider_replies_cannot_change_a_requeued_or_rescheduled_job() {
+        let account = AccountId::parse_encoded(TEST_ACCOUNT_I105).unwrap();
+        let token = "requeued-in-flight";
+        for reply in [
+            DispatchOutcome::Sent,
+            DispatchOutcome::PermanentFailure("late failure".into()),
+            DispatchOutcome::InvalidToken("late rejection".into()),
+            DispatchOutcome::Retry("late retry".into()),
+        ] {
+            for requeue in [true, false] {
+                let temp = tempfile::tempdir().unwrap();
+                let bridge = PushBridge::with_dispatcher_and_limits_in(
+                    test_bridge_config(),
+                    Arc::new(LateReply(reply.clone())),
+                    test_storage_limits(1, 1),
+                    temp.path(),
+                )
+                .unwrap();
+                bridge.register_device(register_request(token)).unwrap();
+                let enqueue = || {
+                    bridge
+                        .enqueue_activity(
+                            &account,
+                            "tx-same",
+                            7,
+                            0,
+                            "Transfer",
+                            AccountActivityRole::Incoming,
+                        )
+                        .unwrap();
+                };
+                enqueue();
+                let original = bridge.queue.iter().next().unwrap().value().clone();
+                let pending = bridge.dispatch_due_once();
+                tokio::pin!(pending);
+                assert!(futures_util::poll!(&mut pending).is_pending());
+
+                // An overlapping pass either acknowledges the original and
+                // allows the same event to return, or publishes a retry.
+                let mut other = bridge.clone();
+                let outcome = if requeue {
+                    DispatchOutcome::Sent
+                } else {
+                    DispatchOutcome::Retry("current retry".into())
+                };
+                other.dispatcher = Arc::new(MockDispatcher::new(vec![outcome]));
+                other.dispatch_due_once().await;
+                if requeue {
+                    assert_eq!(bridge.queued_count(), 0);
+                    enqueue();
+                }
+                let current = bridge.queue.get(&original.dedupe_key).unwrap().clone();
+                assert!(!Arc::ptr_eq(&original, &current));
+                assert_eq!(current.attempts, u32::from(!requeue));
+                let path = bridge.job_path(&current.dedupe_key);
+                let bytes = fs::read(&path).unwrap();
+                pending.await;
+                assert!(bridge.is_current_job(&current));
+                assert!(bridge.registered_device(token).is_some());
+                assert_eq!(fs::read(path).unwrap(), bytes);
+            }
+        }
     }
     #[tokio::test]
     async fn retryable_failure_reschedules_job() {

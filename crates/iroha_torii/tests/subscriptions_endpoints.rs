@@ -17,21 +17,29 @@ use iroha_core::{
     state::{State, World, WorldReadOnly},
 };
 use iroha_data_model::{
-    Registrable,
+    HasMetadata, Registrable,
     account::Account,
     asset::{AssetDefinition, AssetDefinitionId},
     block::BlockHeader,
     domain::Domain,
     events::time::{ExecutionTime, Schedule, TimeEventFilter},
-    isi::{InstructionBox, Register},
+    isi::{
+        InstructionBox, InstructionType, Register, RemoveKeyValue, SetKeyValue, Unregister,
+        decode_instruction_from_pair,
+        error::{InstructionExecutionError, RepetitionError},
+    },
     nft::{Nft, NftId},
     prelude::Repeats,
+    query::error::FindError,
     subscription::{
         SUBSCRIPTION_INVOICE_METADATA_KEY, SUBSCRIPTION_METADATA_KEY,
-        SUBSCRIPTION_PLAN_METADATA_KEY, SubscriptionBillFor, SubscriptionBilling,
-        SubscriptionCadence, SubscriptionFixedPeriodCadence, SubscriptionFixedPricing,
-        SubscriptionInvoice, SubscriptionInvoiceStatus, SubscriptionPlan, SubscriptionPricing,
-        SubscriptionState, SubscriptionStatus,
+        SUBSCRIPTION_PLAN_METADATA_KEY, SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionBillFor,
+        SubscriptionBilling, SubscriptionCadence, SubscriptionFixedPeriodCadence,
+        SubscriptionFixedPricing, SubscriptionInvoice, SubscriptionInvoiceStatus, SubscriptionPlan,
+        SubscriptionPricing, SubscriptionState, SubscriptionStatus, SubscriptionTriggerRef,
+    },
+    transaction::{
+        Executable, FeePaymentIntent, IvmBytecode, SignedTransaction, TransactionBuilder,
     },
     trigger::{Trigger, TriggerId, action::Action},
 };
@@ -44,6 +52,10 @@ use iroha_primitives::{
 };
 use iroha_test_samples::{ALICE_ID, BOB_ID, BOB_KEYPAIR};
 use iroha_torii::{MaybeTelemetry, OnlinePeersProvider, Torii, json_entry, json_object};
+use iroha_torii_shared::subscriptions::{
+    SubscriptionActionRequest, SubscriptionCancelMode, SubscriptionCreateRequest,
+    SubscriptionRevision, subscription_billing_binding_key,
+};
 use mv::storage::StorageReadOnly;
 use std::{net::SocketAddr, num::NonZeroU64, str::FromStr as _, sync::Arc};
 use tower::ServiceExt as _;
@@ -52,6 +64,7 @@ struct SubscriptionHarness {
     state: Arc<State>,
     queue: Arc<Queue>,
     charge_asset_id: AssetDefinitionId,
+    plan_id: AssetDefinitionId,
     subscription_id: NftId,
     billing_trigger_id: TriggerId,
     _data_dir: iroha_torii::test_utils::TestDataDirGuard,
@@ -83,6 +96,7 @@ fn build_subscription_state(
     plan_id: AssetDefinitionId,
     billing_trigger_id: TriggerId,
     status: SubscriptionStatus,
+    failure_count: u32,
 ) -> SubscriptionState {
     SubscriptionState {
         plan_id,
@@ -94,7 +108,7 @@ fn build_subscription_state(
         next_charge_ms: 3_000,
         cancel_at_period_end: false,
         cancel_at_ms: None,
-        failure_count: 2,
+        failure_count,
         usage_accumulated: std::collections::BTreeMap::new(),
         billing_trigger_id,
     }
@@ -102,6 +116,7 @@ fn build_subscription_state(
 fn build_subscription_invoice(
     subscription_id: NftId,
     charge_asset_id: AssetDefinitionId,
+    status: SubscriptionInvoiceStatus,
 ) -> SubscriptionInvoice {
     SubscriptionInvoice {
         subscription_nft_id: subscription_id,
@@ -110,29 +125,58 @@ fn build_subscription_invoice(
         attempted_at_ms: 2_500,
         amount: Quantity::from(25_u32),
         asset_definition: charge_asset_id,
-        status: SubscriptionInvoiceStatus::Failed,
+        status,
         tx_hash: None,
     }
 }
-fn build_existing_billing_trigger(
-    trigger_id: TriggerId,
-    authority: iroha_data_model::account::AccountId,
-) -> Trigger {
+fn billing_trigger(trigger_id: TriggerId, subscription_id: NftId, start_ms: u64) -> Trigger {
+    use ivm_abi::encoding::wide;
+    let mut program = ivm::ProgramMetadata::default().encode();
+    program.extend_from_slice(
+        &wide::encode_scall(ivm::syscalls::SYSCALL_SUBSCRIPTION_BILL).to_le_bytes(),
+    );
+    program.extend_from_slice(&wide::encode_halt().to_le_bytes());
+    let mut metadata = Metadata::default();
+    metadata.insert(
+        subscription_billing_binding_key(&subscription_id),
+        IrohaJson::new(true),
+    );
+    metadata.insert(
+        SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse().unwrap(),
+        IrohaJson::new(SubscriptionTriggerRef {
+            subscription_nft_id: subscription_id,
+        }),
+    );
     Trigger::new(
         trigger_id,
         Action::new(
-            Vec::<InstructionBox>::new(),
+            Executable::Ivm(IvmBytecode::from_compiled(program)),
             Repeats::Exactly(1),
-            authority,
+            BOB_ID.clone(),
             TimeEventFilter(ExecutionTime::Schedule(Schedule {
-                start_ms: 3_000,
+                start_ms,
                 period_ms: None,
             })),
         )
-        .expect("trigger action fixture satisfies validation invariants"),
+        .expect("trigger action fixture satisfies validation invariants")
+        .with_metadata(metadata),
     )
 }
+// Exercise a committed revision that cannot be inferred from block height.
+const PAUSED: SubscriptionRevision = SubscriptionRevision {
+    number: 7,
+    paused: true,
+};
+
 fn build_subscription_harness(status: SubscriptionStatus) -> SubscriptionHarness {
+    build_harness_with_invoice(status, 0, SubscriptionInvoiceStatus::Paid)
+}
+
+fn build_harness_with_invoice(
+    status: SubscriptionStatus,
+    failure_count: u32,
+    invoice_status: SubscriptionInvoiceStatus,
+) -> SubscriptionHarness {
     let data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
     let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
     let domain_id = DomainId::try_new("wonderland", "universal").expect("domain id");
@@ -150,12 +194,19 @@ fn build_subscription_harness(status: SubscriptionStatus) -> SubscriptionHarness
     );
     let billing_trigger_id: TriggerId = "bill_subscription_router".parse().expect("trigger id");
     let mut metadata = Metadata::default();
+    let revision = if status == SubscriptionStatus::Paused {
+        PAUSED
+    } else {
+        SubscriptionRevision::INITIAL
+    };
+    metadata.insert(revision.key(), IrohaJson::new(true));
     metadata.insert(
         Name::from_str(SUBSCRIPTION_METADATA_KEY).expect("subscription metadata key"),
         IrohaJson::new(build_subscription_state(
             plan_id.clone(),
             billing_trigger_id.clone(),
             status,
+            failure_count,
         )),
     );
     metadata.insert(
@@ -163,13 +214,14 @@ fn build_subscription_harness(status: SubscriptionStatus) -> SubscriptionHarness
         IrohaJson::new(build_subscription_invoice(
             subscription_id.clone(),
             charge_asset_id.clone(),
+            invoice_status,
         )),
     );
     let domain = Domain::new(domain_id).build(&ALICE_ID);
     let provider_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let subscriber_account = Account::new(BOB_ID.clone()).build(&BOB_ID);
     let mut plan_definition = AssetDefinition::new(
-        plan_id,
+        plan_id.clone(),
         "subscription_plan".to_owned(),
         NumericSpec::integer(),
         iroha_data_model::asset::AssetBalancePolicy::Global,
@@ -212,9 +264,10 @@ fn build_subscription_harness(status: SubscriptionStatus) -> SubscriptionHarness
         );
         let mut block = state.block(header);
         let mut stx = block.transaction();
-        Register::trigger(build_existing_billing_trigger(
+        Register::trigger(billing_trigger(
             billing_trigger_id.clone(),
-            BOB_ID.clone(),
+            subscription_id.clone(),
+            3_000,
         ))
         .execute(&BOB_ID, &mut stx)
         .expect("register billing trigger");
@@ -260,6 +313,7 @@ fn build_subscription_harness(status: SubscriptionStatus) -> SubscriptionHarness
         state,
         queue,
         charge_asset_id,
+        plan_id,
         subscription_id,
         billing_trigger_id,
         _data_dir: data_dir,
@@ -373,6 +427,726 @@ async fn subscription_list_and_get_return_generic_plan_metadata() {
     assert_eq!(get_invoice.asset_definition, harness.charge_asset_id);
     harness.shutdown().await;
 }
+fn decode_draft(wire: &norito::json::Value) -> InstructionBox {
+    let payload = hex::decode(wire["payload_hex"].as_str().expect("draft payload"))
+        .expect("hexadecimal instruction bytes");
+    decode_instruction_from_pair(wire["wire_id"].as_str().expect("instruction ID"), &payload)
+        .expect("decode the drafted instruction")
+}
+
+fn billing_action(harness: &SubscriptionHarness) -> Action {
+    let view = harness.state.view();
+    let triggers = view.world().triggers();
+    let stored = triggers
+        .time_triggers()
+        .get(&harness.billing_trigger_id)
+        .cloned()
+        .expect("registered billing trigger");
+    triggers.get_original_action(stored).unwrap()
+}
+
+fn remove_binding(harness: &SubscriptionHarness) -> InstructionBox {
+    RemoveKeyValue::trigger(
+        harness.billing_trigger_id.clone(),
+        subscription_billing_binding_key(&harness.subscription_id),
+    )
+    .into()
+}
+
+fn assert_revision_change(
+    response: &norito::json::Value,
+    harness: &SubscriptionHarness,
+    current: SubscriptionRevision,
+    successor: Option<SubscriptionRevision>,
+    trigger_actions: &[InstructionBox],
+) {
+    let instructions = response["tx_instructions"]
+        .as_array()
+        .expect("action draft");
+    let row: SubscriptionState =
+        norito::json::from_value(response["details"]["resulting_subscription"].clone())
+            .expect("draft subscription");
+    let id = &harness.subscription_id;
+    let mut expected = vec![
+        InstructionBox::from(SetKeyValue::nft(
+            id.clone(),
+            SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
+            IrohaJson::new(row),
+        )),
+        InstructionBox::from(RemoveKeyValue::nft(id.clone(), current.key())),
+    ];
+    if let Some(next) = successor {
+        expected.push(SetKeyValue::nft(id.clone(), next.key(), IrohaJson::new(true)).into());
+    }
+    expected.extend_from_slice(trigger_actions);
+    assert_eq!(
+        instructions.iter().map(decode_draft).collect::<Vec<_>>(),
+        expected
+    );
+    let view = harness.state.view();
+    let nft = view.world().nft(id).expect("committed subscription");
+    assert_eq!(nft.content.get(&current.key()), Some(&IrohaJson::new(true)));
+    if let Some(next) = successor {
+        assert!(nft.content.get(&next.key()).is_none());
+    }
+    assert_eq!(harness.queue.queued_len(), 0);
+}
+
+async fn post_action(
+    harness: &SubscriptionHarness,
+    action: &str,
+    charge_at_ms: Option<u64>,
+    cancel_mode: Option<SubscriptionCancelMode>,
+) -> Response {
+    let uri = format!("/v1/subscriptions/{}/{action}", harness.subscription_id);
+    let body = norito::json::to_json(&SubscriptionActionRequest {
+        authority: BOB_ID.clone(),
+        charge_at_ms,
+        cancel_mode,
+    })
+    .unwrap();
+    call_app(
+        &harness.app,
+        signed_bob_mutation(harness.state.network_id_ref(), &uri, &body),
+    )
+    .await
+}
+
+async fn action_draft(
+    harness: &SubscriptionHarness,
+    action: &str,
+    charge_at_ms: Option<u64>,
+    cancel_mode: Option<SubscriptionCancelMode>,
+) -> norito::json::Value {
+    let response = post_action(harness, action, charge_at_ms, cancel_mode).await;
+    assert_eq!(response.status(), StatusCode::OK, "{action}");
+    response_json(response).await
+}
+
+fn sign_draft(
+    harness: &SubscriptionHarness,
+    draft: &norito::json::Value,
+    created_ms: u64,
+) -> SignedTransaction {
+    let instructions = draft["tx_instructions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(decode_draft)
+        .collect::<Vec<_>>();
+    let mut builder = TransactionBuilder::new(
+        *harness.state.network_id_ref(),
+        BOB_ID.clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    );
+    builder.set_creation_time(std::time::Duration::from_millis(created_ms));
+    builder
+        .with_instructions(instructions)
+        .sign(BOB_KEYPAIR.private_key())
+}
+
+// Execute the signed HTTP draft in one Core transaction. A failed guard must
+// discard preceding writes, including the proposed subscription row.
+fn apply_draft(
+    state: &State,
+    signed: &SignedTransaction,
+) -> Result<(), (usize, InstructionExecutionError)> {
+    signed.verify_signature().unwrap();
+    assert_eq!(signed.authority(), &*BOB_ID);
+    let height = u64::try_from(state.view().height()).unwrap() + 1;
+    let mut block = state.block(BlockHeader::new(
+        NonZeroU64::new(height).unwrap(),
+        None,
+        None,
+        0,
+        0,
+    ));
+    let mut tx = block.transaction();
+    for (index, instruction) in signed.instructions().explicit_instructions().enumerate() {
+        instruction
+            .clone()
+            .execute(signed.authority(), &mut tx)
+            .map_err(|error| (index, error))?;
+    }
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn subscription_actions_require_the_matching_live_or_paused_revision() {
+    for (status, action) in [
+        (SubscriptionStatus::Paused, "pause"),
+        (SubscriptionStatus::Paused, "charge-now"),
+        (SubscriptionStatus::Active, "resume"),
+        (SubscriptionStatus::Canceled, "resume"),
+        (SubscriptionStatus::Suspended, "resume"),
+        (SubscriptionStatus::Canceled, "pause"),
+        (SubscriptionStatus::Suspended, "pause"),
+    ] {
+        let harness = build_subscription_harness(status);
+        let response = post_action(&harness, action, None, None).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{action}");
+        assert_eq!(harness.queue.queued_len(), 0);
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn subscription_signed_resume_cannot_restore_billing_after_immediate_cancellation() {
+    let harness = build_subscription_harness(SubscriptionStatus::Active);
+    let live = SubscriptionRevision::INITIAL;
+    let paused = live.next(true).unwrap();
+    let pause = action_draft(&harness, "pause", None, None).await;
+    assert_revision_change(
+        &pause,
+        &harness,
+        live,
+        Some(paused),
+        &[
+            remove_binding(&harness),
+            Unregister::trigger(harness.billing_trigger_id.clone()).into(),
+        ],
+    );
+    apply_draft(&harness.state, &sign_draft(&harness, &pause, 1)).unwrap();
+
+    // No trigger exists here. Without the consumed pause key, the old resume
+    // would successfully register the trigger again.
+    let resume = action_draft(&harness, "resume", Some(5_000), None).await;
+    assert_revision_change(
+        &resume,
+        &harness,
+        paused,
+        paused.next(false),
+        &[Register::trigger(billing_trigger(
+            harness.billing_trigger_id.clone(),
+            harness.subscription_id.clone(),
+            5_000,
+        ))
+        .into()],
+    );
+    let stale = sign_draft(&harness, &resume, 2);
+    let cancel = action_draft(
+        &harness,
+        "cancel",
+        None,
+        Some(SubscriptionCancelMode::Immediate),
+    )
+    .await;
+    assert_revision_change(&cancel, &harness, paused, None, &[]);
+    let canceled = sign_draft(&harness, &cancel, 3);
+    assert!(stale.creation_time() < canceled.creation_time());
+    apply_draft(&harness.state, &canceled).unwrap();
+    assert_eq!(
+        apply_draft(&harness.state, &stale).unwrap_err(),
+        (
+            1,
+            InstructionExecutionError::Find(FindError::MetadataKey(paused.key()))
+        )
+    );
+
+    {
+        let view = harness.state.view();
+        let nft = view.world().nft(&harness.subscription_id).unwrap();
+        let row: SubscriptionState = nft
+            .content
+            .get(SUBSCRIPTION_METADATA_KEY)
+            .unwrap()
+            .try_into_any_norito()
+            .unwrap();
+        assert_eq!(row.status, SubscriptionStatus::Canceled);
+        assert!(
+            !nft.content
+                .iter()
+                .any(|(name, _)| SubscriptionRevision::reserved(name))
+        );
+        assert!(
+            view.world()
+                .triggers()
+                .time_triggers()
+                .get(&harness.billing_trigger_id)
+                .is_none()
+        );
+    }
+    for action in ["resume", "pause", "keep", "charge-now"] {
+        assert_eq!(
+            post_action(&harness, action, None, None).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{action}"
+        );
+    }
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_second_pause_does_not_revalidate_a_signed_resume_at_the_same_due_date() {
+    let harness = build_subscription_harness(SubscriptionStatus::Active);
+    let state = &harness.state;
+    let pause = action_draft(&harness, "pause", None, None).await;
+    apply_draft(state, &sign_draft(&harness, &pause, 1)).unwrap();
+    let resume = action_draft(&harness, "resume", Some(5_000), None).await;
+    let stale = sign_draft(&harness, &resume, 2);
+    let winner = sign_draft(&harness, &resume, 3);
+    assert_ne!(stale.hash_as_entrypoint(), winner.hash_as_entrypoint());
+    apply_draft(state, &winner).unwrap();
+    let pause_again = action_draft(&harness, "pause", None, None).await;
+    apply_draft(state, &sign_draft(&harness, &pause_again, 4)).unwrap();
+
+    let first = SubscriptionRevision::INITIAL.next(true).unwrap();
+    let second = first.next(false).unwrap().next(true).unwrap();
+    assert_eq!(
+        apply_draft(state, &stale).unwrap_err(),
+        (
+            1,
+            InstructionExecutionError::Find(FindError::MetadataKey(first.key()))
+        )
+    );
+    let fresh = action_draft(&harness, "resume", Some(5_000), None).await;
+    assert_revision_change(
+        &fresh,
+        &harness,
+        second,
+        second.next(false),
+        &[Register::trigger(billing_trigger(
+            harness.billing_trigger_id.clone(),
+            harness.subscription_id.clone(),
+            5_000,
+        ))
+        .into()],
+    );
+    apply_draft(state, &sign_draft(&harness, &fresh, 5)).unwrap();
+    assert!(
+        state
+            .view()
+            .world()
+            .triggers()
+            .time_triggers()
+            .get(&harness.billing_trigger_id)
+            .is_some()
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_period_end_and_keep_restore_the_same_billing_binding() {
+    let harness = build_subscription_harness(SubscriptionStatus::Active);
+    let original = billing_action(&harness);
+    let guard = [
+        remove_binding(&harness),
+        SetKeyValue::trigger(
+            harness.billing_trigger_id.clone(),
+            subscription_billing_binding_key(&harness.subscription_id),
+            IrohaJson::new(true),
+        )
+        .into(),
+    ];
+    let mut current = SubscriptionRevision::INITIAL;
+    for (action, mode) in [
+        ("cancel", Some(SubscriptionCancelMode::PeriodEnd)),
+        ("keep", None),
+    ] {
+        let draft = action_draft(&harness, action, None, mode).await;
+        assert_eq!(
+            draft["details"]["billing_trigger_operation"].as_str(),
+            Some("none")
+        );
+        assert_eq!(
+            draft["details"]["resulting_subscription"]["cancel_at_period_end"].as_bool(),
+            Some(mode.is_some())
+        );
+        let next = current.next(false).unwrap();
+        assert_revision_change(&draft, &harness, current, Some(next), &guard);
+        apply_draft(&harness.state, &sign_draft(&harness, &draft, next.number)).unwrap();
+        assert_eq!(billing_action(&harness), original);
+        current = next;
+    }
+    harness.shutdown().await;
+}
+
+fn apply_period_end_closure(harness: &SubscriptionHarness) -> (SubscriptionState, IrohaJson) {
+    let state = &harness.state;
+    let id = &harness.subscription_id;
+    let trigger = &harness.billing_trigger_id;
+
+    // Apply the terminal writes of the advance billing callback. It retains
+    // the previous invoice and the owner revision, then removes the trigger.
+    let (mut row, invoice) = {
+        let view = state.view();
+        let nft = view.world().nft(id).unwrap();
+        let row: SubscriptionState = nft
+            .content
+            .get(SUBSCRIPTION_METADATA_KEY)
+            .unwrap()
+            .try_into_any_norito()
+            .unwrap();
+        (
+            row,
+            nft.content
+                .get(SUBSCRIPTION_INVOICE_METADATA_KEY)
+                .unwrap()
+                .clone(),
+        )
+    };
+    assert!(row.cancel_at_period_end);
+    row.status = SubscriptionStatus::Canceled;
+    row.cancel_at_period_end = false;
+    row.cancel_at_ms = None;
+    {
+        let height = u64::try_from(state.view().height()).unwrap() + 1;
+        let mut block = state.block(BlockHeader::new(
+            NonZeroU64::new(height).unwrap(),
+            None,
+            None,
+            0,
+            0,
+        ));
+        let mut tx = block.transaction();
+        SetKeyValue::nft(
+            id.clone(),
+            SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
+            IrohaJson::new(row.clone()),
+        )
+        .execute(&BOB_ID, &mut tx)
+        .unwrap();
+        Unregister::trigger(trigger.clone())
+            .execute(&BOB_ID, &mut tx)
+            .unwrap();
+        tx.apply();
+        block.commit_world_overlay_for_testing().unwrap();
+    }
+    (row, invoice)
+}
+
+#[tokio::test]
+async fn subscription_signed_keep_cannot_reopen_a_closed_period() {
+    let harness = build_subscription_harness(SubscriptionStatus::Active);
+    let state = &harness.state;
+    let cancel = action_draft(
+        &harness,
+        "cancel",
+        None,
+        Some(SubscriptionCancelMode::PeriodEnd),
+    )
+    .await;
+    apply_draft(state, &sign_draft(&harness, &cancel, 1)).unwrap();
+    let keep = action_draft(&harness, "keep", None, None).await;
+    let stale = sign_draft(&harness, &keep, 2);
+    let id = &harness.subscription_id;
+    let trigger = &harness.billing_trigger_id;
+    let (row, invoice) = apply_period_end_closure(&harness);
+    assert_eq!(
+        apply_draft(state, &stale).unwrap_err(),
+        (
+            3,
+            InstructionExecutionError::Find(FindError::Trigger(trigger.clone()))
+        )
+    );
+    {
+        let view = state.view();
+        let nft = view.world().nft(id).unwrap();
+        assert_eq!(
+            nft.content.get(SUBSCRIPTION_METADATA_KEY),
+            Some(&IrohaJson::new(row))
+        );
+        assert_eq!(
+            nft.content.get(SUBSCRIPTION_INVOICE_METADATA_KEY),
+            Some(&invoice)
+        );
+        let current = SubscriptionRevision::INITIAL.next(false).unwrap();
+        assert_eq!(nft.content.get(&current.key()), Some(&IrohaJson::new(true)));
+        assert!(
+            nft.content
+                .get(&current.next(false).unwrap().key())
+                .is_none()
+        );
+        assert!(
+            view.world()
+                .triggers()
+                .time_triggers()
+                .get(trigger)
+                .is_none()
+        );
+    }
+    assert_eq!(
+        post_action(&harness, "keep", None, None).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_charge_now_and_immediate_cancel_consume_the_same_live_revision() {
+    let harness = build_subscription_harness(SubscriptionStatus::Active);
+    let live = SubscriptionRevision::INITIAL;
+    let remove = InstructionBox::from(Unregister::trigger(harness.billing_trigger_id.clone()));
+    let charge = action_draft(&harness, "charge-now", Some(5_000), None).await;
+    assert_revision_change(
+        &charge,
+        &harness,
+        live,
+        live.next(false),
+        &[
+            remove_binding(&harness),
+            remove.clone(),
+            Register::trigger(billing_trigger(
+                harness.billing_trigger_id.clone(),
+                harness.subscription_id.clone(),
+                5_000,
+            ))
+            .into(),
+        ],
+    );
+    let stale = sign_draft(&harness, &charge, 1);
+    let cancel = action_draft(
+        &harness,
+        "cancel",
+        None,
+        Some(SubscriptionCancelMode::Immediate),
+    )
+    .await;
+    assert_revision_change(
+        &cancel,
+        &harness,
+        live,
+        None,
+        &[remove_binding(&harness), remove],
+    );
+    apply_draft(&harness.state, &sign_draft(&harness, &cancel, 2)).unwrap();
+    assert_eq!(
+        apply_draft(&harness.state, &stale).unwrap_err(),
+        (
+            1,
+            InstructionExecutionError::Find(FindError::MetadataKey(live.key()))
+        )
+    );
+    harness.shutdown().await;
+}
+
+async fn create_draft(
+    harness: &SubscriptionHarness,
+    id: &NftId,
+    billing_trigger_id: Option<TriggerId>,
+) -> norito::json::Value {
+    let body = norito::json::to_json(&SubscriptionCreateRequest {
+        authority: BOB_ID.clone(),
+        subscription_id: id.clone(),
+        plan_id: harness.plan_id.clone(),
+        billing_trigger_id,
+        usage_trigger_id: None,
+        first_charge_ms: Some(5_000),
+        grant_usage_to_provider: None,
+    })
+    .expect("serialize subscription creation");
+    let response = call_app(
+        &harness.app,
+        signed_bob_mutation(harness.state.network_id_ref(), "/v1/subscriptions", &body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    response_json(response).await
+}
+
+fn subscription_metadata(harness: &SubscriptionHarness, id: &NftId) -> Metadata {
+    harness
+        .state
+        .view()
+        .world()
+        .nft(id)
+        .unwrap()
+        .content
+        .clone()
+}
+
+// Use the same subscriber and the same plan so only the NFT identity can
+// distinguish the new billing trigger from its predecessor.
+async fn reuse_billing_id(harness: &SubscriptionHarness) -> NftId {
+    let id: NftId = "second-subscription$wonderland.universal".parse().unwrap();
+    let draft = create_draft(harness, &id, Some(harness.billing_trigger_id.clone())).await;
+    apply_draft(&harness.state, &sign_draft(harness, &draft, 10)).unwrap();
+    let action = billing_action(harness);
+    assert_eq!(action.authority(), &*BOB_ID);
+    assert_eq!(
+        action.metadata().get(SUBSCRIPTION_TRIGGER_REF_METADATA_KEY),
+        Some(&IrohaJson::new(SubscriptionTriggerRef {
+            subscription_nft_id: id.clone(),
+        })),
+    );
+    assert_eq!(
+        action
+            .metadata()
+            .get(&subscription_billing_binding_key(&id)),
+        Some(&IrohaJson::new(true)),
+    );
+    assert!(
+        action
+            .metadata()
+            .get(&subscription_billing_binding_key(&harness.subscription_id))
+            .is_none()
+    );
+    id
+}
+
+#[tokio::test]
+async fn subscription_paused_resume_and_cancel_leave_a_reused_trigger_intact() {
+    let harness = build_subscription_harness(SubscriptionStatus::Active);
+    let pause = action_draft(&harness, "pause", None, None).await;
+    apply_draft(&harness.state, &sign_draft(&harness, &pause, 1)).unwrap();
+    let resume = action_draft(&harness, "resume", Some(5_000), None).await;
+    assert_eq!(
+        resume["details"]["billing_trigger_operation"].as_str(),
+        Some("register")
+    );
+    let stale = sign_draft(&harness, &resume, 2);
+    let paused = subscription_metadata(&harness, &harness.subscription_id);
+    let second = reuse_billing_id(&harness).await;
+    let second_row = subscription_metadata(&harness, &second);
+    let trigger = billing_action(&harness);
+
+    // A register-only draft signed while this ID was free cannot replace the
+    // second subscription. A new resume must refuse even to draft that change.
+    assert_eq!(
+        apply_draft(&harness.state, &stale).unwrap_err(),
+        (
+            3,
+            InstructionExecutionError::Repetition(RepetitionError {
+                instruction: InstructionType::Register,
+                id: harness.billing_trigger_id.clone().into(),
+            })
+        ),
+    );
+    assert_eq!(
+        post_action(&harness, "resume", Some(5_000), None)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST,
+    );
+    assert_eq!(
+        subscription_metadata(&harness, &harness.subscription_id),
+        paused
+    );
+    assert_eq!(billing_action(&harness), trigger);
+    let cancel = action_draft(
+        &harness,
+        "cancel",
+        None,
+        Some(SubscriptionCancelMode::Immediate),
+    )
+    .await;
+    assert_eq!(
+        cancel["details"]["billing_trigger_operation"].as_str(),
+        Some("none")
+    );
+    assert_revision_change(
+        &cancel,
+        &harness,
+        SubscriptionRevision::INITIAL.next(true).unwrap(),
+        None,
+        &[],
+    );
+    apply_draft(&harness.state, &sign_draft(&harness, &cancel, 11)).unwrap();
+    assert_eq!(subscription_metadata(&harness, &second), second_row);
+    assert_eq!(billing_action(&harness), trigger);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_signed_live_actions_cannot_touch_a_reused_trigger_after_closure() {
+    let harness = build_subscription_harness(SubscriptionStatus::Active);
+    let cancel = action_draft(
+        &harness,
+        "cancel",
+        None,
+        Some(SubscriptionCancelMode::PeriodEnd),
+    )
+    .await;
+    apply_draft(&harness.state, &sign_draft(&harness, &cancel, 1)).unwrap();
+    let mut pending = Vec::new();
+    for (action, charge, mode, index) in [
+        ("keep", None, None, 3),
+        ("cancel", None, Some(SubscriptionCancelMode::PeriodEnd), 3),
+        ("pause", None, None, 3),
+        ("charge-now", Some(5_000), None, 3),
+        ("cancel", None, Some(SubscriptionCancelMode::Immediate), 2),
+    ] {
+        let draft = action_draft(&harness, action, charge, mode).await;
+        let signed = sign_draft(&harness, &draft, 2 + pending.len() as u64);
+        pending.push((action, index, signed));
+    }
+    apply_period_end_closure(&harness);
+    let closed = subscription_metadata(&harness, &harness.subscription_id);
+    let second = reuse_billing_id(&harness).await;
+    let second_row = subscription_metadata(&harness, &second);
+    let trigger = billing_action(&harness);
+    let binding = subscription_billing_binding_key(&harness.subscription_id);
+    for (action, index, signed) in pending {
+        assert_eq!(
+            apply_draft(&harness.state, &signed).unwrap_err(),
+            (
+                index,
+                InstructionExecutionError::Find(FindError::MetadataKey(binding.clone()))
+            ),
+            "{action}",
+        );
+        assert_eq!(
+            subscription_metadata(&harness, &harness.subscription_id),
+            closed
+        );
+        assert_eq!(subscription_metadata(&harness, &second), second_row);
+        assert_eq!(billing_action(&harness), trigger);
+    }
+    let immediate = action_draft(
+        &harness,
+        "cancel",
+        None,
+        Some(SubscriptionCancelMode::Immediate),
+    )
+    .await;
+    assert_revision_change(
+        &immediate,
+        &harness,
+        SubscriptionRevision::INITIAL.next(false).unwrap(),
+        None,
+        &[],
+    );
+    apply_draft(&harness.state, &sign_draft(&harness, &immediate, 11)).unwrap();
+    assert_eq!(subscription_metadata(&harness, &second), second_row);
+    assert_eq!(billing_action(&harness), trigger);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_create_initializes_the_live_revision_in_the_registered_nft() {
+    let harness = build_subscription_harness(SubscriptionStatus::Active);
+    let id: NftId = "new-subscription$wonderland.universal".parse().unwrap();
+    let response = create_draft(&harness, &id, None).await;
+    let row: SubscriptionState =
+        norito::json::from_value(response["resulting_subscription"].clone())
+            .expect("initial subscription");
+    assert_eq!(row.status, SubscriptionStatus::Active);
+    let expected_trigger = billing_trigger(row.billing_trigger_id.clone(), id.clone(), 5_000);
+    let mut expected = Metadata::default();
+    expected.insert(
+        SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
+        IrohaJson::new(row),
+    );
+    expected.insert(SubscriptionRevision::INITIAL.key(), IrohaJson::new(true));
+    let instructions = response["tx_instructions"]
+        .as_array()
+        .expect("create draft");
+    assert_eq!(instructions.len(), 2);
+    assert_eq!(
+        decode_draft(&instructions[0]),
+        InstructionBox::from(Register::nft(Nft::new(id.clone(), expected))),
+    );
+    assert_eq!(
+        decode_draft(&instructions[1]),
+        InstructionBox::from(Register::trigger(expected_trigger)),
+    );
+    assert!(harness.state.view().world().nft(&id).is_err());
+    assert_eq!(harness.queue.queued_len(), 0);
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn subscription_resume_route_returns_exact_unsigned_draft_without_mutating() {
     let harness = build_subscription_harness(SubscriptionStatus::Paused);
@@ -427,7 +1201,22 @@ async fn subscription_resume_route_returns_exact_unsigned_draft_without_mutating
     let instructions = resume_json["tx_instructions"]
         .as_array()
         .expect("draft instructions");
-    assert_eq!(instructions.len(), 3);
+    assert_revision_change(
+        &resume_json,
+        &harness,
+        PAUSED,
+        PAUSED.next(false),
+        &[
+            remove_binding(&harness),
+            Unregister::trigger(harness.billing_trigger_id.clone()).into(),
+            Register::trigger(billing_trigger(
+                harness.billing_trigger_id.clone(),
+                harness.subscription_id.clone(),
+                5_000,
+            ))
+            .into(),
+        ],
+    );
     assert!(instructions.iter().all(|instruction| {
         instruction["wire_id"].as_str().is_some()
             && instruction["payload_hex"]
@@ -436,6 +1225,11 @@ async fn subscription_resume_route_returns_exact_unsigned_draft_without_mutating
     }));
     assert!(resume_json.get("ok").is_none());
     assert!(resume_json.get("tx_hash_hex").is_none());
+    assert_paused_state(&harness, 0);
+    harness.shutdown().await;
+}
+
+fn assert_paused_state(harness: &SubscriptionHarness, failure_count: u32) {
     let view = harness.state.view();
     let nft = view
         .world()
@@ -448,7 +1242,7 @@ async fn subscription_resume_route_returns_exact_unsigned_draft_without_mutating
         .try_into_any_norito()
         .expect("subscription metadata decodes");
     assert_eq!(resumed_state.status, SubscriptionStatus::Paused);
-    assert_eq!(resumed_state.failure_count, 2);
+    assert_eq!(resumed_state.failure_count, failure_count);
     assert_eq!(resumed_state.next_charge_ms, 3_000);
     assert_eq!(resumed_state.current_period_start_ms, 1_000);
     assert_eq!(resumed_state.current_period_end_ms, 2_000);
@@ -460,9 +1254,162 @@ async fn subscription_resume_route_returns_exact_unsigned_draft_without_mutating
             .is_some(),
         "draft construction must not replace the committed billing trigger"
     );
-    drop(view);
+}
+
+#[tokio::test]
+async fn subscription_resume_cannot_reset_failed_billing_on_a_paused_subscription() {
+    let harness = build_harness_with_invoice(
+        SubscriptionStatus::Paused,
+        2,
+        SubscriptionInvoiceStatus::Failed,
+    );
+    let before = subscription_metadata(&harness, &harness.subscription_id);
+    let trigger = billing_action(&harness);
+    let response = post_action(&harness, "resume", Some(5_000), None).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_paused_state(&harness, 2);
+    assert_eq!(
+        subscription_metadata(&harness, &harness.subscription_id),
+        before
+    );
+    assert_eq!(billing_action(&harness), trigger);
+    assert_eq!(harness.queue.queued_len(), 0);
     harness.shutdown().await;
 }
+
+#[tokio::test]
+async fn subscription_rescheduling_rejects_each_independent_sign_of_unpaid_billing() {
+    use SubscriptionInvoiceStatus::{Failed, Paid};
+    use SubscriptionStatus::{Active, PastDue, Paused};
+
+    for (status, failures, invoice) in [
+        (Active, 0, Failed),
+        (Paused, 0, Failed),
+        (Active, 1, Paid),
+        (Paused, 1, Paid),
+        (PastDue, 0, Paid),
+    ] {
+        let harness = build_harness_with_invoice(status, failures, invoice);
+        let before = subscription_metadata(&harness, &harness.subscription_id);
+        let trigger = billing_action(&harness);
+        let actions: &[(&str, Option<u64>)] = if status == Paused {
+            &[("resume", Some(5_000))]
+        } else {
+            &[("pause", None), ("charge-now", Some(5_000))]
+        };
+        for &(action, charge) in actions {
+            let response = post_action(&harness, action, charge, None).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{action}, {status:?}, failures={failures}, invoice={invoice:?}"
+            );
+            assert_eq!(
+                subscription_metadata(&harness, &harness.subscription_id),
+                before
+            );
+            assert_eq!(billing_action(&harness), trigger);
+            assert_eq!(harness.queue.queued_len(), 0);
+        }
+        harness.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn subscription_cancel_and_keep_preserve_the_outstanding_invoice() {
+    let harness = build_harness_with_invoice(
+        SubscriptionStatus::PastDue,
+        2,
+        SubscriptionInvoiceStatus::Failed,
+    );
+    let id = &harness.subscription_id;
+    let original = subscription_metadata(&harness, id);
+    let invoice = original.get(SUBSCRIPTION_INVOICE_METADATA_KEY).unwrap();
+    let trigger = billing_action(&harness);
+    let cancel = action_draft(
+        &harness,
+        "cancel",
+        None,
+        Some(SubscriptionCancelMode::PeriodEnd),
+    )
+    .await;
+    apply_draft(&harness.state, &sign_draft(&harness, &cancel, 1)).unwrap();
+    let pending = subscription_metadata(&harness, id);
+    assert_eq!(
+        pending.get(SUBSCRIPTION_INVOICE_METADATA_KEY),
+        Some(invoice)
+    );
+    assert_eq!(billing_action(&harness), trigger);
+
+    // Both signatures spend the same revision. A stale cancellation writes
+    // a different status before its revision guard and must roll that back.
+    let immediate = action_draft(
+        &harness,
+        "cancel",
+        None,
+        Some(SubscriptionCancelMode::Immediate),
+    )
+    .await;
+    let stale = sign_draft(&harness, &immediate, 2);
+    let keep = action_draft(&harness, "keep", None, None).await;
+    apply_draft(&harness.state, &sign_draft(&harness, &keep, 3)).unwrap();
+    let kept = subscription_metadata(&harness, id);
+    assert_eq!(
+        kept.get(SUBSCRIPTION_METADATA_KEY),
+        original.get(SUBSCRIPTION_METADATA_KEY)
+    );
+    assert_eq!(kept.get(SUBSCRIPTION_INVOICE_METADATA_KEY), Some(invoice));
+    assert_eq!(billing_action(&harness), trigger);
+    assert_eq!(
+        apply_draft(&harness.state, &stale).unwrap_err(),
+        (
+            1,
+            InstructionExecutionError::Find(FindError::MetadataKey(
+                SubscriptionRevision::INITIAL.next(false).unwrap().key(),
+            ))
+        ),
+    );
+    assert_eq!(subscription_metadata(&harness, id), kept);
+    assert_eq!(billing_action(&harness), trigger);
+
+    let immediate = action_draft(
+        &harness,
+        "cancel",
+        None,
+        Some(SubscriptionCancelMode::Immediate),
+    )
+    .await;
+    apply_draft(&harness.state, &sign_draft(&harness, &immediate, 4)).unwrap();
+    let canceled = subscription_metadata(&harness, id);
+    let row: SubscriptionState = canceled
+        .get(SUBSCRIPTION_METADATA_KEY)
+        .unwrap()
+        .try_into_any_norito()
+        .unwrap();
+    assert_eq!(row.status, SubscriptionStatus::Canceled);
+    assert_eq!(row.failure_count, 2);
+    assert_eq!(
+        canceled.get(SUBSCRIPTION_INVOICE_METADATA_KEY),
+        Some(invoice)
+    );
+    assert!(
+        !canceled
+            .iter()
+            .any(|(key, _)| SubscriptionRevision::reserved(key))
+    );
+    assert!(
+        harness
+            .state
+            .view()
+            .world()
+            .triggers()
+            .time_triggers()
+            .get(&harness.billing_trigger_id)
+            .is_none()
+    );
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn subscription_action_route_rejects_legacy_private_key_payload() {
     let harness = build_subscription_harness(SubscriptionStatus::Paused);
@@ -518,6 +1465,16 @@ async fn subscription_cancel_route_requires_exact_tagged_mode() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let response = response_json(response).await;
+    assert_revision_change(
+        &response,
+        &harness,
+        PAUSED,
+        None,
+        &[
+            remove_binding(&harness),
+            Unregister::trigger(harness.billing_trigger_id.clone()).into(),
+        ],
+    );
     assert_eq!(
         response["details"]["cancel_mode"]["mode"].as_str(),
         Some("immediate")
@@ -531,3 +1488,35 @@ async fn subscription_cancel_route_requires_exact_tagged_mode() {
 }
 
 use crate::build_identity_test_fixture;
+
+#[tokio::test]
+async fn subscription_charge_now_does_not_schedule_an_already_elapsed_interval() {
+    use iroha_data_model::events::EventFilterBox;
+    for requested in [None, Some(5_000)] {
+        let harness = build_subscription_harness(SubscriptionStatus::Active);
+        let draft = action_draft(&harness, "charge-now", requested, None).await;
+        let due = draft["details"]["effective_charge_ms"].as_u64().unwrap();
+        assert_eq!(
+            draft["details"]["resulting_subscription"]["next_charge_ms"].as_u64(),
+            Some(due)
+        );
+        let expected = match requested {
+            Some(start_ms) => {
+                assert_eq!(due, start_ms);
+                ExecutionTime::Schedule(Schedule {
+                    start_ms,
+                    period_ms: None,
+                })
+            }
+            None => ExecutionTime::PreCommit,
+        };
+        apply_draft(&harness.state, &sign_draft(&harness, &draft, 1)).unwrap();
+        let action = billing_action(&harness);
+        assert_eq!(action.repeats(), Repeats::Exactly(1));
+        assert_eq!(
+            action.filter(),
+            &EventFilterBox::Time(TimeEventFilter(expected))
+        );
+        harness.shutdown().await;
+    }
+}

@@ -143,6 +143,7 @@ include!("kura/windows_evidence.rs");
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static INDEX_TREE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static APPEND_FRAME_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static AUTONOMOUS_ATTEMPT_FRAME_DECODES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SIDECAR_DIRECTORY_CANONICALIZATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static AUTONOMOUS_ARTIFACT_VALIDATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -6050,11 +6051,15 @@ impl Kura {
     }
     fn block_required_bytes(
         block: &SignedBlock,
-        proposal: Option<&ComparedProposal<'_>>,
+        proposal: Option<&mut AppendProposal<'_>>,
     ) -> Result<u64> {
-        let wire = block.canonical_wire_with_proposal(proposal)?;
-        let frame = wire.into_vec();
-        let frame_len = u64::try_from(frame.len())?;
+        let compared = proposal.as_ref().map(|p| p.compared);
+        let reusable = compared.is_some_and(|p| p.covers_stored_wire(block));
+        let wire = block.canonical_wire_with_proposal(compared)?;
+        let frame_len = u64::try_from(wire.as_framed().len())?;
+        if let Some(proposal) = proposal {
+            proposal.budgeted = reusable.then_some(wire);
+        }
         Ok(frame_len
             .saturating_add(BlockIndex::SIZE)
             .saturating_add(SIZE_OF_BLOCK_HASH))
@@ -6524,11 +6529,16 @@ impl Kura {
     fn check_storage_budget(
         &self,
         block: &SignedBlock,
-        proposal: Option<&ComparedProposal<'_>>,
+        proposal: Option<&mut AppendProposal<'_>>,
     ) -> Result<()> {
         if self.max_disk_usage_bytes == 0 || self.store_root.as_os_str().is_empty() {
             return Ok(());
         }
+        // Keep the optional handoff local until all quota checks succeed.
+        let mut measured = proposal.as_ref().map(|p| AppendProposal {
+            compared: p.compared,
+            budgeted: None,
+        });
         self.ensure_disk_usage_initialized()?;
         let (persisted_count, unindexed_bytes) = self.persisted_count_and_unindexed_bytes()?;
         let pending = self.pending_block_bytes(persisted_count, unindexed_bytes)?;
@@ -6536,7 +6546,7 @@ impl Kura {
         let required = [
             pending,
             self.membership_storage.pending_bytes(),
-            Self::block_required_bytes(block, proposal)?,
+            Self::block_required_bytes(block, measured.as_mut())?,
         ]
         .into_iter()
         .try_fold(used, u64::checked_add)
@@ -6559,6 +6569,9 @@ impl Kura {
                 used,
                 required,
             });
+        }
+        if let (Some(proposal), Some(measured)) = (proposal, measured) {
+            proposal.budgeted = measured.budgeted;
         }
         Ok(())
     }
@@ -10946,7 +10959,7 @@ impl BlockStore {
         start_height: u64,
         blocks: &[B],
         max_disk_usage_bytes: u64,
-        proposal: Option<&ComparedProposal<'_>>,
+        mut proposal: Option<AppendProposal<'_>>,
     ) -> Result<()> {
         if blocks.is_empty() {
             return Ok(());
@@ -10993,7 +11006,22 @@ impl BlockStore {
                 block_idx = idx,
                 "append_block_batch encoding block"
             );
-            let wire = block.canonical_wire_with_proposal(proposal)?;
+            // Only a single immutable carrier can consume the exact frame
+            // counted by this same store. Discard a miss before re-encoding.
+            let budgeted = proposal.as_mut().and_then(|p| {
+                p.budgeted.take().filter(|wire| {
+                    blocks.len() == 1
+                        && p.compared.covers_stored_wire(block)
+                        && wire.payload().len() as u64 <= norito::core::max_archive_len()
+                })
+            });
+            let wire = if let Some(wire) = budgeted {
+                #[cfg(test)]
+                APPEND_FRAME_REUSES.set(APPEND_FRAME_REUSES.get() + 1);
+                wire
+            } else {
+                block.canonical_wire_with_proposal(proposal.as_ref().map(|p| p.compared))?
+            };
             let frame = wire.into_vec();
             let frame_len = u64::try_from(frame.len())?;
             frames.push(frame);

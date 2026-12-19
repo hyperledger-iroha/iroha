@@ -10,6 +10,129 @@ fn canonical_storage_budget_base_for_test(kura: &Kura) -> u64 {
         .expect("current native append base fits u64")
 }
 
+#[inline(never)]
+fn paid_append_frames() -> [iroha_data_model::block::SharedSignedBlock; 2] {
+    use crate::sumeragi::test_chain::native_payment::{
+        PaymentKind, asset, fee_asset, payment_chain, recipient,
+    };
+    use iroha_data_model::{
+        asset::AssetId,
+        isi::transfer::Transfer,
+        transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent},
+    };
+
+    let (mut chain, signer) = payment_chain(PaymentKind::Applied, 3);
+    let payer = chain.genesis_account().clone();
+    let mut tx = TransactionBuilder::new(
+        chain.network_id(),
+        payer.clone(),
+        FeePaymentIntent::authority(
+            vec![FeeChargeLimit::new(
+                FeeChargeKind::Nexus,
+                fee_asset(),
+                1_u32.into(),
+            )],
+            None,
+        ),
+    );
+    tx.set_creation_time(Duration::from_millis(10_100));
+    let transfer = Transfer::asset_quantity(AssetId::of(asset("cash"), payer), 1_u32, recipient());
+    let signed = tx.with_instructions([transfer]).sign(signer.private_key());
+    assert_eq!(chain.commit(vec![signed]), [true]);
+    [1, 2].map(|height| chain.committed(height).block().clone())
+}
+
+#[test]
+fn quota_checked_frame_reaches_the_durable_writer_only_on_the_same_unmetered_graph() {
+    let [genesis, paid] = paid_append_frames();
+    let wire = paid.encode_wire().unwrap();
+    let original = paid
+        .canonical_resultless_proposal()
+        .unwrap()
+        .encode_wire()
+        .unwrap();
+    let compared = ComparedProposal::compare(&paid, &original)
+        .unwrap()
+        .unwrap();
+    let independent = share_storage_fixture(paid.as_ref().clone());
+    assert!(compared.covers_stored_wire(&paid));
+    for (block, nested, reuses) in [
+        (&paid, false, 1),
+        (&independent, false, 0),
+        (&paid, true, 0),
+    ] {
+        let mut kura = Kura::blank_kura_for_testing();
+        kura.store_block(genesis.clone()).unwrap();
+        let exact = canonical_storage_budget_base_for_test(&kura)
+            + u64::try_from(wire.len()).unwrap()
+            + BlockIndex::SIZE
+            + SIZE_OF_BLOCK_HASH;
+        let mut proposal = AppendProposal {
+            compared: &compared,
+            budgeted: None,
+        };
+        Arc::get_mut(&mut kura).unwrap().max_disk_usage_bytes = exact - 1;
+        assert!(matches!(
+            kura.check_storage_budget(&paid, Some(&mut proposal)),
+            Err(Error::StorageBudgetExceeded { required, .. }) if required == exact
+        ));
+        assert!(proposal.budgeted.is_none());
+        assert_eq!(kura.exact_durable_blocks_count().unwrap(), 1);
+        Arc::get_mut(&mut kura).unwrap().max_disk_usage_bytes = exact;
+        kura.check_storage_budget(&paid, Some(&mut proposal))
+            .unwrap();
+        assert_eq!(proposal.budgeted.as_ref().unwrap().as_framed(), wire);
+        APPEND_FRAME_REUSES.set(0);
+        {
+            let _scope = nested.then(|| {
+                norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags())
+            });
+            let writer = kura.lock_block_store_for_write();
+            kura.persist_block_at_height_while_locked(block, 2, &writer, Some(proposal))
+                .unwrap();
+        }
+        assert_eq!(APPEND_FRAME_REUSES.get(), reuses);
+        assert_eq!(kura.exact_durable_blocks_count().unwrap(), 2);
+        assert_eq!(
+            kura.canonical_block_wire_bytes_for_testing(nonzero!(2_usize))
+                .unwrap(),
+            wire
+        );
+    }
+}
+
+#[test]
+fn quota_checked_frame_retires_on_contention_and_never_skips_metered_work() {
+    let [_, paid] = paid_append_frames();
+    let original = paid
+        .canonical_resultless_proposal()
+        .unwrap()
+        .encode_wire()
+        .unwrap();
+    let compared = ComparedProposal::compare(&paid, &original)
+        .unwrap()
+        .unwrap();
+    let mut proposal = Some(AppendProposal {
+        compared: &compared,
+        budgeted: None,
+    });
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+        || Kura::block_required_bytes(&paid, proposal.as_mut()).unwrap(),
+    );
+    assert!(proposal.as_ref().unwrap().budgeted.is_none());
+    Kura::block_required_bytes(&paid, proposal.as_mut()).unwrap();
+    assert!(acquire_for_append(&mut proposal, || Some(true), || false));
+    assert!(proposal.as_ref().unwrap().budgeted.is_some());
+    assert!(acquire_for_append(&mut proposal, || None, || true));
+    assert!(proposal.as_ref().unwrap().budgeted.is_none());
+    assert!(acquire_for_append(
+        &mut proposal,
+        || panic!("no frame left"),
+        || true
+    ));
+}
+
 #[test]
 fn native_frame_metadata_requires_durable_marker_and_does_not_grant_authority() {
     let temp_dir = TempDir::new().expect("create temp dir");

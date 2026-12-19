@@ -398,6 +398,48 @@ pub(super) struct Window {
     rows: ChargedBuffer<Payment>,
 }
 
+/// Only complete windows may be lent to State. A rescan observes the real
+/// applied prefix, including any gap, after both halves have retired.
+#[derive(Default)]
+pub(in crate::state) struct PlannedWindow<'pool> {
+    pub(in crate::state) resume: Option<usize>,
+    pub(in crate::state) pending: Option<PendingWindow<'pool>>,
+}
+
+pub(in crate::state) struct PendingWindow<'pool> {
+    pool: &'pool rayon::ThreadPool,
+    lead: usize,
+    window: Window,
+}
+
+pub(in crate::state) struct FinishedWindow(Window);
+
+impl FinishedWindow {
+    pub(in crate::state) fn install(self, archive: &mut QuantityCandidateArchive) {
+        archive.window = Some(self.0);
+    }
+}
+
+impl PendingWindow<'_> {
+    /// Only fixed predictions cross threads. Even errors and unwinds join
+    /// the suffix before its scratch can retire or another scan can start.
+    pub(in crate::state) fn finish_during<T>(
+        mut self,
+        execute: impl FnOnce(usize) -> T,
+    ) -> (T, FinishedWindow) {
+        let rows = self.window.rows.as_mut_slice();
+        let result = self.pool.in_place_scope(|scope| {
+            scope.spawn(move |_| {
+                rows.par_iter_mut()
+                    .with_min_len(16)
+                    .for_each(Payment::execute);
+            });
+            execute(self.lead)
+        });
+        (result, FinishedWindow(self.window))
+    }
+}
+
 impl QuantityCandidateArchive {
     pub(in crate::state) fn plan_network(&mut self, count: usize) {
         self.entries.plan_appends(count, &SCRATCH);
@@ -433,15 +475,15 @@ impl StateBlock<'_> {
     /// with bounded sorted insertion into the fixed scratch above. Across both
     /// passes it visits at most WINDOW + 1 future inputs and hashes at most
     /// WINDOW pairs. No failed or unknown operation is executed speculatively.
-    pub(in crate::state) fn plan_payment_window<'a>(
+    pub(in crate::state) fn plan_payment_window<'a, 'pool>(
         &mut self,
         start: usize,
         preceding: &[OwnedExecutionSource],
         inputs: impl Iterator<Item = Option<(&'a SignedTransaction, &'a OwnedExecutionSource)>>,
         count: usize,
         pass: Pass,
-        pool: Option<&rayon::ThreadPool>,
-    ) -> Option<usize> {
+        pool: Option<&'pool rayon::ThreadPool>,
+    ) -> Option<PlannedWindow<'pool>> {
         self.fastpq_quantity_candidate.window = None;
         if count == 0 || count > WINDOW || !norito::core::unmetered_encode_root() {
             return None;
@@ -455,9 +497,32 @@ impl StateBlock<'_> {
             }
         }
         if scan.patterns.as_slice().is_empty() {
-            return (pass == Pass::Initial && count > HISTORY).then_some(HISTORY);
+            return Some(PlannedWindow {
+                resume: (pass == Pass::Initial && count > HISTORY).then_some(HISTORY),
+                pending: None,
+            });
         }
-        let mut rows = ChargedBuffer::new(count, &SCRATCH).ok()?;
+        // A small ready prefix covers dispatch and independent commitment
+        // work. Both reservations together cover exactly the original count.
+        // The caller passes None while the pool owns the digest suffix.
+        let parallel = pool.filter(|p| p.current_num_threads() > 1 && count >= 128);
+        let lead = if parallel.is_some() {
+            count.div_ceil(16)
+        } else {
+            count
+        };
+        let mut rows = ChargedBuffer::new(lead, &SCRATCH).ok()?;
+        let mut later = match parallel {
+            Some(pool) => Some(PendingWindow {
+                pool,
+                lead,
+                window: Window {
+                    start: start.checked_add(lead)?,
+                    rows: ChargedBuffer::new(count - lead, &SCRATCH).ok()?,
+                },
+            }),
+            None => None,
+        };
         let mut inputs = inputs.take(count);
         for item in inputs.by_ref() {
             let Some((signed, source)) = item else { break };
@@ -482,18 +547,30 @@ impl StateBlock<'_> {
             let Some(payment) = scan.next(signed, context) else {
                 break;
             };
-            rows.push_reserved(payment);
+            if let Some(pending) = &mut later
+                && rows.as_slice().len() == lead
+            {
+                pending.window.rows.push_reserved(payment);
+            } else {
+                rows.push_reserved(payment);
+            }
         }
+        let pending = later.filter(|p| !p.window.rows.as_slice().is_empty());
         let resume = pass.resume_at(
-            rows.as_slice().len(),
+            rows.as_slice().len()
+                + pending
+                    .as_ref()
+                    .map_or(0, |p| p.window.rows.as_slice().len()),
             count,
             inputs.map(|item| item.is_some_and(|(signed, _)| scan.pattern_index(signed).is_some())),
         );
         drop(scan);
+        let plan = PlannedWindow { resume, pending };
         if rows.as_slice().is_empty() {
-            return resume;
+            return Some(plan);
         }
-        if let Some(pool) = pool
+        if parallel.is_none()
+            && let Some(pool) = pool
             && pool.current_num_threads() > 1
             && rows.as_slice().len() >= 32
         {
@@ -507,7 +584,7 @@ impl StateBlock<'_> {
             rows.as_mut_slice().iter_mut().for_each(Payment::execute);
         }
         self.fastpq_quantity_candidate.window = Some(Window { start, rows });
-        resume
+        Some(plan)
     }
 }
 
@@ -587,6 +664,54 @@ mod tests {
             ],
             steps: None,
         }
+    }
+
+    #[test]
+    fn ordered_suffix_joins_before_installation_and_releases_on_unwind() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let scratch = AllocationBudget::new(32 * size_of::<Payment>());
+        let pending = || {
+            let mut rows = ChargedBuffer::new(32, &scratch).unwrap();
+            for _ in 0..32 {
+                rows.push_reserved(pair());
+            }
+            PendingWindow {
+                pool: &pool,
+                lead: 8,
+                window: Window { start: 40, rows },
+            }
+        };
+        let caller = std::thread::current().id();
+        let mut archive = QuantityCandidateArchive::default();
+        let (lead, finished) = pending().finish_during(|lead| {
+            assert_eq!(std::thread::current().id(), caller);
+            assert!(archive.window.is_none());
+            lead
+        });
+        assert_eq!(lead, 8);
+        finished.install(&mut archive);
+        let ready = archive.window.as_ref().unwrap();
+        assert_eq!(ready.start, 40);
+        let mut scalar = pair();
+        scalar.execute();
+        assert!(scalar.steps.is_some());
+        assert!(
+            ready
+                .rows
+                .as_slice()
+                .iter()
+                .all(|row| row.steps == scalar.steps)
+        );
+        archive.clear_window();
+        assert_eq!(scratch.reserved_bytes(), 0);
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = pending().finish_during(|_| panic!("discard ordered prefix"));
+        }));
+        assert!(failure.is_err());
+        assert_eq!(scratch.reserved_bytes(), 0);
     }
 
     #[test]

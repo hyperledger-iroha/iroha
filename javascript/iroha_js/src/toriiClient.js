@@ -9017,7 +9017,9 @@ export class ToriiClient {
     const body = await this._submitSubscriptionMutation(
       "/v1/subscriptions", payload, options, "createSubscription", [200],
     );
-    return normalizeSubscriptionCreateResponse(body, payload);
+    return normalizeSubscriptionCreateResponse(
+      body, payload, this._nativeRuntime, this._localSigningContext.chainDiscriminant,
+    );
   }
 
   /**
@@ -9065,9 +9067,11 @@ export class ToriiClient {
     return normalizeSubscriptionActionResponse(
       body,
       "pause",
-      payload.authority,
+      payload,
       normalizedId,
       "pauseSubscription response",
+      this._nativeRuntime,
+      this._localSigningContext.chainDiscriminant,
     );
   }
 
@@ -9088,9 +9092,11 @@ export class ToriiClient {
     return normalizeSubscriptionActionResponse(
       body,
       "resume",
-      payload.authority,
+      payload,
       normalizedId,
       "resumeSubscription response",
+      this._nativeRuntime,
+      this._localSigningContext.chainDiscriminant,
     );
   }
 
@@ -9111,9 +9117,11 @@ export class ToriiClient {
     return normalizeSubscriptionActionResponse(
       body,
       "cancel",
-      payload.authority,
+      payload,
       normalizedId,
       "cancelSubscription response",
+      this._nativeRuntime,
+      this._localSigningContext.chainDiscriminant,
     );
   }
 
@@ -9134,9 +9142,11 @@ export class ToriiClient {
     return normalizeSubscriptionActionResponse(
       body,
       "keep",
-      payload.authority,
+      payload,
       normalizedId,
       "keepSubscription response",
+      this._nativeRuntime,
+      this._localSigningContext.chainDiscriminant,
     );
   }
 
@@ -9160,9 +9170,11 @@ export class ToriiClient {
     return normalizeSubscriptionActionResponse(
       body,
       "charge_now",
-      payload.authority,
+      payload,
       normalizedId,
       "chargeSubscriptionNow response",
+      this._nativeRuntime,
+      this._localSigningContext.chainDiscriminant,
     );
   }
 
@@ -27617,6 +27629,9 @@ function normalizeSubscriptionCreateRequest(input) {
       usageTriggerId,
       "createSubscription.usageTriggerId",
     );
+    if (payload.usage_trigger_id === payload.billing_trigger_id) {
+      rejectType("createSubscription requires distinct billing and usage trigger IDs");
+    }
   }
   const firstChargeMs = pickOverride(record, "first_charge_ms", "firstChargeMs");
   if (firstChargeMs !== undefined && firstChargeMs !== null) {
@@ -27711,7 +27726,6 @@ const {
   requireExactBoolean,
   requireExactLowerEvenHexString,
   requireExactNonEmptyString,
-  requireNonEmptyString,
 });
 
 function normalizeSubscriptionRecord(value, context) {

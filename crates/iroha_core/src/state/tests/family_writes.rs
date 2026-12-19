@@ -28,6 +28,12 @@ impl<K: mv::Key, V: mv::Value> ChildWrites for mv::storage::DeferredTransaction<
     }
 }
 
+impl<K: mv::Key, V: mv::Value> ChildWrites for mv::storage::ValueTransaction<'_, '_, K, V> {
+    fn touched_rows(&self) -> usize {
+        self.touched_entries().count()
+    }
+}
+
 impl<K, V, P> ChildWrites for StorageTransaction<'_, K, V, Prepaid<P>>
 where
     K: mv::Key,

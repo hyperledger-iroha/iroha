@@ -8,6 +8,8 @@ import { AccountAddress } from "../src/address.js";
 import { KotodamaQuantity, NumericV1 } from "../src/numericV1.js";
 import { blake2b256 } from "../src/blake2b.js";
 import { NetworkId } from "../src/networkId.js";
+import { TORII_TEST_NATIVE_BINDING } from "../src/toriiTestHooks.js";
+import { SUBSCRIPTION_ID, subscriptionDraft } from "./helpers/subscriptionDraft.js";
 
 const BASE_URL = "https://localhost:8080";
 const SAMPLE_ACCOUNT_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: Buffer.from(
@@ -55,30 +57,13 @@ function transactionDraft(extra = {}) {
 
 test("subscription plan and create endpoints send normalized payloads", async () => {
   const captured = [];
+  const draft = subscriptionDraft(SAMPLE_ACCOUNT_ID, "create", { usage: true });
   const responses = new Map([
     [
       "/v1/subscriptions/plans",
       transactionDraft({ plan_id: "plan#subs" }),
     ],
-    [
-      "/v1/subscriptions",
-      {
-        version: 1,
-        authority: SAMPLE_ACCOUNT_ID,
-        action: "create",
-        subscription_id: "sub-1$subscriptions",
-        plan_id: "plan#subs",
-        billing_trigger_id: "sub-bill",
-        usage_trigger_id: "sub-usage",
-        first_charge_ms: 1728000000,
-        provider_usage_grant_included: true,
-        resulting_subscription: {},
-        tx_instructions: [
-          { wire_id: "register_subscription", payload_hex: "00" },
-          { wire_id: "register_billing_trigger", payload_hex: "01" },
-        ],
-      },
-    ],
+    ["/v1/subscriptions", draft.response],
   ]);
   const fetchImpl = async (url, init = {}) => {
     const parsed = asUrl(url);
@@ -86,7 +71,9 @@ test("subscription plan and create endpoints send normalized payloads", async ()
     const jsonData = responses.get(parsed.pathname);
     return createResponse({ status: 200, jsonData });
   };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl, [TORII_TEST_NATIVE_BINDING]: draft.binding,
+  });
 
   const planRequest = {
     authority: SAMPLE_ACCOUNT_ID,
@@ -104,7 +91,7 @@ test("subscription plan and create endpoints send normalized payloads", async ()
 
   const subscriptionRequest = {
     authority: SAMPLE_ACCOUNT_ID,
-    subscriptionId: "sub-1$subscriptions",
+    subscriptionId: SUBSCRIPTION_ID,
     planId: "plan#subs",
     billingTriggerId: "sub-bill",
     usageTriggerId: "sub-usage",
@@ -112,11 +99,11 @@ test("subscription plan and create endpoints send normalized payloads", async ()
     grantUsageToProvider: true,
   };
   const subscriptionResponse = await client.createSubscription(subscriptionRequest, MUTATION_OPTIONS);
-  assert.equal(subscriptionResponse.subscription_id, "sub-1$subscriptions");
+  assert.equal(subscriptionResponse.subscription_id, SUBSCRIPTION_ID);
   const subscriptionBody = JSON.parse(captured[1].init.body);
   assert.equal(subscriptionBody.authority, SAMPLE_ACCOUNT_ID);
   assert.equal("private_key" in subscriptionBody, false);
-  assert.equal(subscriptionBody.subscription_id, "sub-1$subscriptions");
+  assert.equal(subscriptionBody.subscription_id, SUBSCRIPTION_ID);
   assert.equal(subscriptionBody.plan_id, "plan#subs");
   assert.equal(subscriptionBody.billing_trigger_id, "sub-bill");
   assert.equal(subscriptionBody.usage_trigger_id, "sub-usage");
@@ -153,6 +140,7 @@ test("subscription collections use flat rows and the shared cursor query", async
 
 test("subscription action endpoints send normalized payloads", async () => {
   const captured = new Map();
+  let binding;
   const fetchImpl = async (url, init = {}) => {
     const parsed = asUrl(url);
     captured.set(parsed.pathname, JSON.parse(init.body));
@@ -160,32 +148,24 @@ test("subscription action endpoints send normalized payloads", async () => {
       return createResponse({
         status: 200,
         jsonData: transactionDraft({
-          subscription_id: "sub-1$subscriptions",
+          subscription_id: SUBSCRIPTION_ID,
         }),
       });
     }
     const suffix = parsed.pathname.split("/").at(-1);
     const action = suffix === "charge-now" ? "charge_now" : suffix;
-    return createResponse({
-      status: 200,
-      jsonData: {
-        version: 1,
-        authority: SAMPLE_ACCOUNT_ID,
-        action,
-        subscription_id: "sub-1$subscriptions",
-        details: {
-          billing_trigger_id: "sub-bill",
-          billing_trigger_operation: "none",
-          effective_charge_ms: null,
-          cancel_mode: null,
-          resulting_subscription: {},
-        },
-        tx_instructions: [{ wire_id: "set_subscription", payload_hex: "00" }],
-      },
-    });
+    const draft = subscriptionDraft(SAMPLE_ACCOUNT_ID, action);
+    binding = draft.binding;
+    return createResponse({ status: 200, jsonData: draft.response });
   };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
-  const subscriptionId = "sub-1$subscriptions";
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl,
+    [TORII_TEST_NATIVE_BINDING]: {
+      instructionJsonFromWirePair: (...args) => binding.instructionJsonFromWirePair(...args),
+      inspectSubscriptionTriggerAction: (...args) => binding.inspectSubscriptionTriggerAction(...args),
+    },
+  });
+  const subscriptionId = SUBSCRIPTION_ID;
   const encodedId = encodeURIComponent(subscriptionId);
   const actionRequest = { authority: SAMPLE_ACCOUNT_ID };
 
@@ -233,6 +213,43 @@ test("subscription action endpoints send normalized payloads", async () => {
   assert.equal("private_key" in usageBody, false);
   assert.equal(usageBody.delta, "12.5");
   assert.equal(usageBody.usage_trigger_id, "sub-usage");
+});
+
+test("creation rejects an explicit shared trigger ID before contacting Torii", async () => {
+  const client = new ToriiClient(BASE_URL, { fetchImpl: () => assert.fail("unexpected request") });
+  await assert.rejects(() => client.createSubscription({
+    authority: SAMPLE_ACCOUNT_ID, planId: "plan#subs", subscriptionId: SUBSCRIPTION_ID,
+    billingTriggerId: "shared", usageTriggerId: "shared",
+  }, MUTATION_OPTIONS), /distinct billing and usage trigger IDs/);
+});
+
+test("a charge-now request with no timestamp binds a one-shot PreCommit action", async () => {
+  const draft = subscriptionDraft(SAMPLE_ACCOUNT_ID, "charge_now");
+  draft.summaries.billing.charge_at_ms = null;
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async () => createResponse({ status: 200, jsonData: draft.response }),
+    [TORII_TEST_NATIVE_BINDING]: draft.binding,
+  });
+  const request = { authority: SAMPLE_ACCOUNT_ID };
+  const result = await client.chargeSubscriptionNow(SUBSCRIPTION_ID, request, MUTATION_OPTIONS);
+  assert.equal(result.details.effective_charge_ms, draft.state.next_charge_ms);
+  await assert.rejects(() => client.chargeSubscriptionNow(SUBSCRIPTION_ID, {
+    ...request, chargeAtMs: draft.state.next_charge_ms,
+  }, MUTATION_OPTIONS), /trigger action/);
+});
+
+test("resume binds the requested charge time and account to the returned instructions", async () => {
+  const draft = subscriptionDraft(SAMPLE_ACCOUNT_ID, "resume");
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async () => createResponse({ status: 200, jsonData: draft.response }),
+    [TORII_TEST_NATIVE_BINDING]: draft.binding,
+  });
+  const resume = (chargeAtMs) => client.resumeSubscription(
+    SUBSCRIPTION_ID, { authority: SAMPLE_ACCOUNT_ID, chargeAtMs }, MUTATION_OPTIONS,
+  );
+  await assert.rejects(() => resume(draft.state.next_charge_ms + 1), /charge time/);
+  draft.summaries.billing.authority = "different";
+  await assert.rejects(() => resume(draft.state.next_charge_ms), /trigger action/);
 });
 
 test("subscription usage delta uses the canonical Quantity boundary", async () => {

@@ -8,7 +8,10 @@ use super::*;
 use crate::storage::{OriginalWriters, admitted_transaction::ParentFailure};
 
 // A transfer and a distinct fee debit fit without opening a checkpoint.
-const LIMIT: usize = 3;
+const INITIAL: usize = 3;
+// A separate fee recipient can add one more existing row. Reserve it only
+// on demand, so a three-row journal still pays for exactly three entries.
+const LIMIT: usize = INITIAL + 1;
 
 /// A child with a bounded write set for existing values. Dropping the child
 /// discards every edit. Reads, including ranges, see the latest private values.
@@ -58,8 +61,11 @@ impl<'block, 'store, K: Key, V: Value> ValueTransaction<'block, 'store, K, V> {
     fn materialize(&mut self) -> &mut Transaction<'block, K, V> {
         self.base();
         self.failed = true;
+        // Opening the checkpoint moves the parent out of the slot. Detach
+        // the rows first so Drop cannot look for a moved parent on unwind.
+        let pending = std::mem::take(&mut self.pending);
         let journal = self.base.as_mut().expect("live child").journal_mut();
-        for (key, value) in self.pending.drain(..) {
+        for (key, value) in pending {
             *journal.get_mut(&key).expect("retained original key") = value;
         }
         self.failed = false;
@@ -82,7 +88,9 @@ impl<'block, 'store, K: Key, V: Value> ValueTransaction<'block, 'store, K, V> {
         }
         self.failed = true;
         if self.pending.is_empty() {
-            self.pending.reserve_exact(LIMIT);
+            self.pending.reserve_exact(INITIAL);
+        } else if self.pending.len() == INITIAL {
+            self.pending.reserve_exact(1);
         }
         self.pending
             .insert(position, (key.clone(), current.clone()));
@@ -284,7 +292,7 @@ mod tests {
                 0 => assert_eq!(x.insert(99, i), y.insert(99, i)),
                 1 => assert_eq!(x.remove(99), y.remove(99)),
                 2 => {
-                    for k in [2, 3, 4, 5] {
+                    for k in [2, 3, 4, 5, 6] {
                         *x.get_mut(&k).unwrap() = i;
                         *y.get_mut(&k).unwrap() = i;
                     }
@@ -343,6 +351,122 @@ mod tests {
         assert_eq!(block.get_before_block("b"), None);
         assert_eq!(block.get("b"), Some(&2));
         assert_eq!(block.revert_map().get(&key), Some(&None));
+    }
+
+    #[test]
+    fn fourth_row_stays_private_until_a_fifth_opens_the_checkpoints() {
+        let storage = Storage::from_iter((1..=5).map(|k| (k, k)));
+        let mut block = storage.block();
+        for apply in [false, true] {
+            let mut tx = block.value_transaction();
+            for k in [4, 3, 2, 1] {
+                *tx.get_mut(&k).unwrap() += 7;
+            }
+            assert_eq!(tx.pending.len(), 4);
+            assert!(tx.base().journal.is_none());
+            assert_eq!(tx.get_mut(&0), None);
+            *tx.get_mut(&4).unwrap() += 1;
+            assert!(tx.base().journal.is_none());
+            *tx.get_mut(&5).unwrap() += 7;
+            assert!(tx.base().journal.is_some());
+            assert_eq!(tx.touched_entries().count(), 5);
+            assert_eq!(tx.get_before_transaction(&4), Some(&4));
+            if apply {
+                tx.apply();
+            } else {
+                drop(tx);
+            }
+            assert_eq!(block.get(&4).copied(), Some(if apply { 12 } else { 4 }));
+            for k in 1..=5 {
+                assert_eq!(block.get_before_block(&k), Some(&k));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_copy_forbids_applying_an_earlier_successful_edit() {
+        use std::{cell::Cell, rc::Rc};
+        struct Row(u64, Rc<Cell<bool>>);
+        impl Clone for Row {
+            fn clone(&self) -> Self {
+                assert!(!self.1.replace(false), "injected copy failure");
+                Self(self.0, self.1.clone())
+            }
+        }
+        let fail = Rc::new(Cell::new(false));
+        let storage = Storage::from_iter([(1, Row(4, fail.clone())), (2, Row(5, fail.clone()))]);
+        let mut parent = storage.block();
+        let mut tx = parent.value_transaction();
+        tx.get_mut(&1).unwrap().0 = 9;
+        fail.set(true);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                tx.get_mut(&2);
+            }))
+            .is_err()
+        );
+        assert!(catch_unwind(AssertUnwindSafe(|| tx.apply())).is_err());
+        assert_eq!(parent.get(&1).unwrap().0, 4);
+        assert_eq!(parent.get(&2).unwrap().0, 5);
+        assert_eq!(parent.write_observation(), (false, 0));
+        assert_eq!(parent.revert_map().len(), 0);
+    }
+
+    #[derive(Clone)]
+    struct FailDrop(bool);
+    impl Drop for FailDrop {
+        fn drop(&mut self) {
+            assert!(!self.0, "injected cleanup failure");
+        }
+    }
+
+    #[test]
+    fn panic_during_private_cleanup_poisons_parent_and_preserves_storage() {
+        let storage = Storage::from_iter([(1, FailDrop(false))]);
+        let mut parent = storage.block();
+        let mut tx = parent.value_transaction();
+        tx.get_mut(&1).unwrap().0 = true;
+        assert!(catch_unwind(AssertUnwindSafe(|| drop(tx))).is_err());
+        assert!(parent.failed);
+        drop(parent);
+        assert!(!storage.view().get(&1).unwrap().0);
+    }
+
+    #[test]
+    fn second_replacement_failure_prevents_read_capture_and_publication() {
+        use crate::BlockCapture;
+        for capture in [false, true] {
+            let storage = Storage::from_iter([(1, FailDrop(false)), (2, FailDrop(false))]);
+            let mut parent = storage.block();
+            // The second block preimage now exists. The next application must retire
+            // the old second value only after replacing the first one.
+            let mut first = parent.value_transaction();
+            first.get_mut(&2).unwrap().0 = true;
+            first.apply();
+            let mut tx = parent.value_transaction();
+            tx.get_mut(&1).unwrap();
+            tx.get_mut(&2).unwrap().0 = false;
+            assert!(catch_unwind(AssertUnwindSafe(|| tx.apply())).is_err());
+            assert!(parent.failed);
+            assert!(parent.writers.as_ref().revert.contains_key(&1));
+            assert!(catch_unwind(AssertUnwindSafe(|| parent.get(&1))).is_err());
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    if capture {
+                        parent
+                            .capture_slot::<()>()
+                            .try_capture::<()>(|_| Ok(()))
+                            .unwrap();
+                    } else {
+                        parent.commit();
+                    }
+                }))
+                .is_err()
+            );
+            let published = storage.view();
+            assert!(!published.get(&1).unwrap().0);
+            assert!(!published.get(&2).unwrap().0);
+        }
     }
 
     #[test]

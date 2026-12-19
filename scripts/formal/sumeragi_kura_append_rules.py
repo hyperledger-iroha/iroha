@@ -68,6 +68,7 @@ WIRING = {
     "kuraCheckStorageBudget": (KURA, "Kura", "fn check_storage_budget("),
     "kuraBlockRequiredBytes": (KURA, "Kura", "fn block_required_bytes("),
     "kuraProposalComparison": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub fn compare(block: &'a SignedBlock,"),
+    "kuraComparedWire": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub fn covers_stored_wire("),
     "kuraPublicationField": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub(crate) fn payload_for("),
     "kuraCanonicalStoredWire": (BLOCK, "SignedBlock", "pub fn canonical_wire_with_proposal("),
     "kuraSetIndex": (KURA, "Kura", "fn set_transaction_entrypoint_index_entry("),
@@ -138,7 +139,7 @@ WIRING = {
     "kuraCheckBlock": (RESULT, "CertifiedResultV1", "pub fn check_block("),
 }
 
-ATTRIBUTES = {key: "#[must_use]" for key in ("kuraStagingGet", "kuraConstruct", "kuraResultDigest")}
+ATTRIBUTES = {key: "#[must_use]" for key in ("kuraStagingGet", "kuraConstruct", "kuraResultDigest", "kuraComparedWire")}
 
 ATTRIBUTES.update({
     "kuraProposalInstall": "#[allow(clippy::too_many_arguments)]",
