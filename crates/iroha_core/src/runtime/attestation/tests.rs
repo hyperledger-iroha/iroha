@@ -259,6 +259,90 @@ fn unfinished_game_export_is_not_drafted_or_signed_without_rewriting_frozen_cons
 }
 
 #[test]
+fn observation_and_signing_require_capacity_for_the_projected_result_profile() {
+    use iroha_data_model::{
+        block::output_budget::{ExecutionOutputPhase as Phase, ExecutionOutputTerminalCeilings},
+        parameter::{ExecutionOutputPolicyV1, Parameter, system::BlockParameter},
+    };
+
+    let catalog = release_catalog().unwrap();
+    let published: BTreeMap<_, _> = catalog
+        .baseline_definitions
+        .iter()
+        .map(|id| (*id, catalog.definitions[id].clone()))
+        .collect();
+    let c10 = catalog
+        .activation(
+            crate::runtime::catalog::additions::IVM_C10.module,
+            &catalog.baseline,
+            &published,
+            network(),
+            150,
+            [0xc1; 32],
+        )
+        .unwrap();
+    let lifecycle = crate::runtime::lifecycle_activation::from_selection(
+        catalog.clone(),
+        &catalog.baseline,
+        &published,
+        network(),
+        150,
+        [0x19; 32],
+    )
+    .unwrap();
+    let pairs = validators();
+    let committee = keys(&pairs);
+    let ordinary = ExecutionOutputTerminalCeilings::derive().unwrap();
+    let mut tight = ExecutionOutputPolicyV1::bootstrap();
+    tight.max_pipeline_triggers = 0;
+    tight.max_time_triggers = 1;
+    tight.max_time_invocations = 1;
+    tight.max_outputs = 2;
+    tight.max_output_bytes = ordinary
+        .for_phase(Phase::Network)
+        .max(ordinary.for_phase(Phase::Time));
+    tight.validate().unwrap();
+
+    for change in [c10, lifecycle] {
+        let id = change.id().unwrap();
+        let state = state_with(&change, &committee, ChangeSetStatusV1::Scheduled);
+        {
+            let world = state.world_view();
+            let (record, projected, support) = successor_release_support(&world, id).unwrap();
+            assert_eq!(support, ReleaseSupport::Supported);
+            assert_eq!(projected.id().unwrap(), change.successor);
+            let signed = sign_support(&world, &committee, 42, id, &pairs[0], [0x55; 32]).unwrap();
+            check_attestation(&record, id, &signed, &committee).unwrap();
+        }
+
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            Parameter::Block(BlockParameter::ExecutionOutput(tight)),
+            state.world.sccp_committee_generations.allocation_budget(),
+        )
+        .unwrap();
+        parameters.commit();
+        let world = state.world_view();
+        assert_eq!(world.runtime_selection(), &catalog.baseline);
+        let (_, projected) = successor_selection(&world, id).expect("still structurally valid");
+        assert_eq!(projected.id().unwrap(), change.successor);
+        let observed = successor_release_support(&world, id).unwrap_err();
+        let signing = sign_support(&world, &committee, 42, id, &pairs[0], [0x55; 32]).unwrap_err();
+        for error in [observed, signing] {
+            assert!(
+                matches!(
+                    error,
+                    ExecutionAttemptError::Rejected(NodeAttestationError::OutputSupport(ref reason))
+                        if reason == "execution output envelope has invalid terminal ceilings"
+                ),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_release_that_lacks_a_successor_definition_refuses_to_attest() {
     let change = test_support::add_instruction(network(), 150);
     let id = change.id().expect("change-set identity");

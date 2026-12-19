@@ -252,6 +252,216 @@ mod tests {
         assert!(report.rows.rows().is_empty());
     }
 
+    fn ready_pause_rounds(
+        block: &mut StateBlock<'_>,
+        network: SccpNetworkV1,
+        primary_bond: u64,
+        with_backup: bool,
+    ) -> iroha_data_model::sccp::fast_pause::SccpPausePanelV1 {
+        use crate::smartcontracts::isi::sccp::{
+            pause_record::{RetainedSccpFastPauseRound, RetainedSccpPausePanel},
+            test_support::{sample_fast_pause_round, sample_pause_panel, sample_route},
+        };
+        use iroha_data_model::{
+            IntoKeyValue, Registrable,
+            account::Account,
+            sccp::{
+                fast_pause::SccpFastPauseEndorsementV1, params::SccpParametersV1,
+                registry::SccpRouteActivationV1,
+            },
+        };
+
+        let mut panel = sample_pause_panel(1);
+        panel.drawn.truncate(18);
+        panel.accepted = panel.drawn.iter().cloned().collect();
+        let mut tx = block.transaction();
+        store::parameters::set(&mut tx, Some(SccpParametersV1::taira_default()));
+        let mut route = sample_route(network);
+        route.revisions.get_mut(&1).unwrap().activation = SccpRouteActivationV1::Bidirectional;
+        store::routes::insert(&mut tx, network, route).unwrap();
+        let retained =
+            RetainedSccpPausePanel::admit(&panel, tx.sccp_evidence_preparation_budget()).unwrap();
+        store::pause_panel::set(&mut tx, Some(retained));
+        for (role, panel_id, start) in [
+            (SccpPanelRoleV1::Primary, panel.primary_id, 0),
+            (SccpPanelRoleV1::Backup, panel.backup_id, 9),
+        ] {
+            if role == SccpPanelRoleV1::Backup && !with_backup {
+                continue;
+            }
+            let mut round = sample_fast_pause_round(1);
+            round.panel_id = panel_id;
+            round.head = 0;
+            round.closes_at_ms = 9_000;
+            round.certify_due = true;
+            round.endorsers.clear();
+            for id in &panel.drawn[start..start + 6] {
+                let (_, account) = Account::new(id.clone()).build(id).into_key_value();
+                tx.world.accounts.insert(id.clone(), account);
+                let bond = if id == &panel.drawn[0] {
+                    primary_bond
+                } else {
+                    10
+                };
+                tx.world.citizens.insert(
+                    id.clone(),
+                    crate::state::CitizenshipRecord::new(id.clone(), bond.into(), 1),
+                );
+                round.endorsers.insert(
+                    id.clone(),
+                    SccpFastPauseEndorsementV1 {
+                        incident_digest: [7; 32],
+                        recorded_at_height: 1,
+                    },
+                );
+            }
+            let round =
+                RetainedSccpFastPauseRound::admit(&round, tx.sccp_evidence_preparation_budget())
+                    .unwrap();
+            store::fast_pause_rounds::insert(&mut tx, (network, role), round).unwrap();
+        }
+        tx.apply();
+        panel
+    }
+
+    #[test]
+    fn sccp_pause_rechecks_bond_changes_between_the_positioned_conclusion_and_enactment() {
+        use iroha_data_model::{
+            events::{EventBox, data::DataEvent},
+            sccp::{
+                events::{SccpEvent, SccpFastPauseNoResultReasonV1 as NoResult},
+                fast_pause::SccpPanelRoleV1::{Backup, Primary},
+                governance::SccpGovernanceSubjectV1,
+            },
+        };
+        let network = SccpNetworkV1::EthereumMainnet;
+        let subject = SccpGovernanceSubjectV1::FastHold(network);
+        for (before, after, backup, processed, winner) in [
+            (9, 10_u64, false, 1, None),
+            (10, 9, false, 2, None),
+            (10, 10, false, 2, Some((Primary, 1))),
+            (10, 9, true, 4, Some((Backup, 3))),
+            (10, 10, true, 4, Some((Primary, 2))),
+        ] {
+            let mut state = blank_state();
+            state.gov.citizenship_bond_amount = 10_u64.into();
+            let mut block = state.block(header(2));
+            let panel = ready_pause_rounds(&mut block, network, before, backup);
+            let mut owner = Owner::default();
+            let report =
+                run_governance_pass(&mut block, None::<NoParliamentV1>, &mut owner, |state| {
+                    // Earlier G3 work can change a primary bond after both panels certify.
+                    let mut tx = state.transaction();
+                    let member = &panel.drawn[0];
+                    tx.world.citizens.insert(
+                        member.clone(),
+                        crate::state::CitizenshipRecord::new(member.clone(), after.into(), 1),
+                    );
+                    tx.apply();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(report.processed, processed);
+            assert!(report.rows.rows().is_empty());
+            assert!(!owner.has_due_work(&block));
+            assert_eq!(store::fast_pause_rounds::iter(&block.world).count(), 0);
+            assert_eq!(
+                store::governance_revision(&block.world, &subject),
+                u64::from(winner.is_some())
+            );
+            let pause = store::fast_pauses::get(&block.world, &network);
+            assert_eq!(
+                pause.map(|p| (p.panel_id, p.enacted_at.height, p.enacted_at.position)),
+                winner.map(|(role, position)| (
+                    if role == Primary {
+                        panel.primary_id
+                    } else {
+                        panel.backup_id
+                    },
+                    2,
+                    position
+                ))
+            );
+            let mut failures = block
+                .world
+                .pending_external_events()
+                .iter()
+                .filter_map(|event| {
+                    if let EventBox::Data(data) = event
+                        && let DataEvent::Sccp(SccpEvent::FastPauseNoResult(row)) = data.as_ref()
+                    {
+                        Some((row.panel_id, row.reason))
+                    } else {
+                        None
+                    }
+                });
+            let expected = if before < 10 || after < 10 {
+                Some((panel.primary_id, NoResult::InsufficientEligibleEndorsements))
+            } else {
+                backup.then_some((panel.backup_id, NoResult::HeadChanged))
+            };
+            assert_eq!(failures.next(), expected);
+            assert!(failures.next().is_none());
+        }
+    }
+
+    #[test]
+    fn sccp_pause_size_changes_recheck_draw_and_quorum_at_both_positions() {
+        use iroha_data_model::{
+            events::{EventBox, data::DataEvent},
+            sccp::{
+                events::{SccpEvent, SccpFastPauseNoResultReasonV1 as NoResult},
+                params::SccpParametersV1,
+            },
+        };
+        let network = SccpNetworkV1::EthereumMainnet;
+        // The same 18-member draw admits k=9 or k=7, but never k=5.
+        for (at_g3, seats) in [(false, 5), (true, 5), (false, 7), (true, 7)] {
+            let mut state = blank_state();
+            state.gov.citizenship_bond_amount = 10_u64.into();
+            let mut block = state.block(header(2));
+            let panel = ready_pause_rounds(&mut block, network, 10, false);
+            let resize = |state: &mut StateBlock<'_>| {
+                let mut tx = state.transaction();
+                let parameters = SccpParametersV1 {
+                    fast_pause_panel_seats: seats,
+                    ..SccpParametersV1::taira_default()
+                };
+                store::parameters::set(&mut tx, Some(parameters));
+                // Exactly five eligible endorsers remain. This is a quorum at
+                // the new seven-seat size, below the old nine-seat threshold.
+                tx.world.citizens.remove(panel.drawn[0].clone());
+                tx.apply();
+            };
+            if !at_g3 {
+                resize(&mut block);
+            }
+            let mut owner = Owner::default();
+            let report =
+                run_governance_pass(&mut block, None::<NoParliamentV1>, &mut owner, |state| {
+                    if at_g3 {
+                        resize(state);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(report.processed, if !at_g3 && seats == 5 { 1 } else { 2 });
+            assert!(!owner.has_due_work(&block));
+            assert!(store::fast_pause_rounds::is_empty(&block.world));
+            let enacted = store::fast_pauses::get(&block.world, &network);
+            if seats == 7 {
+                assert_eq!(enacted.unwrap().panel_id, panel.primary_id);
+            } else {
+                assert!(enacted.is_none());
+                assert!(block.world.pending_external_events().iter().any(|event| {
+                    matches!(event, EventBox::Data(data) if matches!(data.as_ref(),
+                        DataEvent::Sccp(SccpEvent::FastPauseNoResult(row))
+                            if row.panel_id == panel.primary_id && row.reason == NoResult::PanelChanged))
+                }));
+            }
+        }
+    }
+
     #[test]
     fn an_item_of_another_owner_or_a_lost_occurrence_is_never_applied() {
         let state = blank_state();

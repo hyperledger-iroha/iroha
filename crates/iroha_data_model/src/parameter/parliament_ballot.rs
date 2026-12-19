@@ -18,7 +18,9 @@
 //! Core checks cadence, live reservations and frozen windows on publication and restore.
 //! The reservations must fit the transaction count, FASTPQ and execution output limits
 //! and both successor block caps including the block framing reserve.
-//! TODO: reserve those slots and wire bytes during proposal construction under full load.
+//! Fresh proposals give verified ballots their own bounded scan and reserve their slots
+//! and wire bytes before ordinary packing. Mandatory certified work and local execution
+//! limits still apply. These structural checks alone cannot guarantee inclusion latency.
 
 use iroha_primitives::json::Json;
 

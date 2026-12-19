@@ -971,6 +971,8 @@ def _worker():
                               proxies=settings["proxies"], verify=settings["verify"], cert=settings["cert"]) as response:
                 result["status"] = response.status_code
                 result["headers"] = _pairs(response.headers, "response headers")
+                if response.status_code == 200 and "x-iroha-reject-code" in response.headers:
+                    raise ValueError("successful observation carried x-iroha-reject-code")
                 if response.status_code == 200 and response.headers.get("Content-Type", "").strip().lower() != request["media_type"]:
                     raise ValueError("unexpected response media type")
                 if "Set-Cookie" in response.headers:

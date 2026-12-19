@@ -28,6 +28,8 @@ REGRESSIONS = {
     "sim::tests::f24_restored_keys_lose_local_provenance_before_instance_installation",
     "sim::tests::f24_two_deleted_records_reanchor_with_only_five_responders",
     "sim::tests::det_s31f_f24_requires_the_corrupted_record_to_halt_on_restart",
+    "sim::tests::det_s31g_f24_requires_unanchored_restart_after_record_deletion",
+    "sim::tests::det_s31h_f24_requires_the_deleted_replica_to_recover",
     "sim::tests::det_s32d_f24_requires_the_forged_parent_to_halt_on_restart",
     "sim::tests::det_s32e_f24_restarts_from_the_forged_parent_at_r5",
     "sim::tests::det_s32f_f24_distinguishes_proposal_corruption_from_parent_recommit",

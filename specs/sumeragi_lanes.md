@@ -408,6 +408,20 @@ The leader reserves slots for lane blocks first, lanes taking turns (rotating by
 none starves, and fills the rest with lane-0 transactions. A block with merges and no
 transactions of its own is work: lanes never wait for lane-0 traffic.
 
+A fresh builder samples the number of verified ballot carriers in its local
+admission index, capped at `b0 = min(B_work, floor(B_bytes / 425,984))` under the
+parent's input policy. A global proposal request samples once and keeps the
+result on storage retries. Without a local offer the full capacity applies.
+For a positive count `d`, fresh lane frames and the optional global merge prefix
+target `max(0, capacity − d − 1)` slots under the same cost formula. The last
+slot gives direct work an opportunity where the hard limits permit it.
+The first positive-cost certified frame still has the full capacity. This can
+temporarily reduce direct capacity. Zero-cost frames retain their original
+treatment. A lane input that no longer fits stays queued under the existing
+expiry and rescue rules (§5.1). No attempt, due index or pulse request enters
+the calculation. Queue contents cannot trigger early rescue or change
+lane validity.
+
 Each certified frame requires authentication even when stale. In view zero the
 local builder uses the full per-lane limit. In a later view `v`, a fresh build
 additionally limits the total selected frames across lanes to
@@ -784,6 +798,28 @@ The node retains one admission FIFO. Each lane worker scans it independently and
 its partition from committed routing at selection time. A worker checks its exact incarnation
 before selecting work. A replacement at the same lane ID cannot borrow the original worker's
 lease. Admission, gossip limits, charges and expiry remain per node.
+
+For a fresh global fill the same FIFO has two indexes, one for verified Parliament
+ballots and one for other residents. Each admission occupies exactly one of them.
+When ballots are resident, their page takes at most 256 positions and at most half
+the bounded scan rounded up. The remaining positions sample ordinary work. Each
+partition visits entries in admission order. When a partition exceeds its page,
+the oldest half of the page stays first on retries. The other half advances
+past ineligible rows using an independent cursor that survives removals.
+Ineligible candidates still count against the scan. Every retained handle must
+match the original admission.
+
+The proposer offers eligible ballots first, up to `b0` at the committed parent.
+Each selected ballot takes one global input and reserves 263,168 bytes in the
+transaction payload allowance, including its framing. It also consumes its full
+proof reservation and actual verifier input bytes. Unused offers leave room for
+ordinary work. A packed ballot consuming the last slot of the local execution
+sizing hint preserves a single ordinary probe within the hard limits. An empty
+offer, skipped ballot or ordinary input cannot enlarge the hint. Available
+global wire, transaction, FASTPQ, execution and scan limits continue to bind.
+These local rules do not guarantee inclusion during a certified backlog, under
+unavailable leaders or when hard limits cannot fit both classes. The validation
+of received and locked blocks is independent of these queue and packing choices.
 
 Gossip keeps one FIFO position per scheduled admission. Duplicate notifications
 keep the first position, so work deferred by a frame limit stays ahead of resends

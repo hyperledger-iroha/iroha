@@ -1103,6 +1103,17 @@ bytes in slots, whichever is larger. Rust merges a fresh frame whose cost exceed
 without effect, so every readable frame meets the fit obligation; that correspondence is
 checked by tests, not proved. Rotation alone cannot force a winning proposal to
 include a lane. A stale frame moves the frontier even when it contributes no inputs.
+
+`LaneLiveness.packed` takes the local builder's ballot demand for one proposal
+request. The first positive-cost frame can use the full block. With a positive
+sample of `d` ballots, later positive costs must keep cumulative use within
+`max(0, capacity − d − 1)`. Zero-cost frames can still advance when the first
+frame exceeded the reduced target, as `LaneLiveness.firstThenStale` proves.
+`Liveness.Witness.ballotReservation` covers a two-ballot sample in an
+eleven-slot block. The model assumes the sampled demand and the readable
+frame list after the view's read limit. The progress bound holds for every
+sample and gives no ballot inclusion guarantee.
+
 The bound starts after handoff and is measured in committed heights. Storage and
 network timing, Rust refinement, transaction acceptance and consensus of independently
 signed data space roots lie outside these multilane theorems. [Multilane protocol](../../specs/sumeragi_lanes.md#44-why-this-is-safe)

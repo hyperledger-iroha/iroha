@@ -6,6 +6,7 @@ import os
 import selectors
 import subprocess
 import sys
+import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,7 @@ import requests
 from norito.errors import LengthMismatchError, SchemaMismatchError, UnsupportedVersionError
 
 from iroha_python import requests_deadline as owner
-from staking_transport_server import observation_server
+from staking_transport_server import expire_at_phase, observation_server
 
 
 @pytest.fixture
@@ -38,14 +39,16 @@ def children(monkeypatch):
             os.waitpid(process.pid, os.WNOHANG)
 
 
-def send(url, *, duration=2, session=None, max_body=256 * 1024):
+def send(url, *, duration=2, session=None, max_body=256 * 1024, deadline_ns=None):
+    if deadline_ns is None:
+        deadline_ns = time.monotonic_ns() + int(duration * 1e9)
     if session is None:
         session = requests.Session()
         session.trust_env = False
     return owner.send_bounded_request(
         session=session, method="POST", url=url + "/v1/nexus/staking/prepare",
         headers={"Content-Type": "application/x-norito", "Authorization": "Bearer disposable-test"},
-        body=b"exact request", timeout=duration, deadline_ns=time.monotonic_ns() + int(duration * 1e9),
+        body=b"exact request", timeout=duration, deadline_ns=deadline_ns,
         max_body=max_body, media_type="application/x-norito",
     )
 
@@ -67,29 +70,46 @@ def test_bounded_requests_preserves_prepared_wire_and_reaps_success(children):
     ]
 
 
-@pytest.mark.parametrize("status", [200, 503, 302])
-def test_bounded_requests_slow_body_keeps_original_deadline_after_late_headers(status, children):
-    started = time.monotonic()
-    with observation_server(b"slow response" * 30, status=status, header_delay=0.6,
-                            chunk_delay=0.03, chunk_size=1,
-                            headers={"Location": "/must-not-follow"}) as server:
+@pytest.mark.parametrize("duration,latest,status", [
+    (0.5, 1.1, 200), (0.9, 1.5, 200),
+    (1.2, 1.55, 200), (1.2, 1.55, 503), (1.2, 1.55, 302),
+])
+def test_bounded_requests_cold_worker_keeps_wall_deadline(duration, latest, status, children):
+    # Interpreter startup is part of the budget. A busy host can expire before
+    # dispatch. If headers arrive, restarting a 1.2 s budget would take >= 1.8 s.
+    with observation_server(b"slow response" * 30, header_delay=0.6, status=status,
+                            headers={"Location": "/must-not-follow"}, chunk_delay=0.03, chunk_size=1) as server:
+        started = time.monotonic()
         with pytest.raises(requests.Timeout):
-            send(server["url"], duration=1.2)
-        elapsed = time.monotonic() - started
-        # A fresh 1.2 s deadline started at headers would take at least 1.8 s.
-        assert 1.1 <= elapsed < 1.55
+            send(server["url"], duration=duration)
+        assert duration - 0.1 <= time.monotonic() - started < latest
+        assert len(children) == 1 and len(server["calls"]) <= 1
+        if server["calls"]:
+            assert server["finished"].wait(1)
+            assert server["peer_closed"]
+
+
+@pytest.mark.parametrize("status", [200, 503, 302])
+def test_bounded_requests_slow_body_keeps_original_deadline_after_late_headers(status, children, monkeypatch):
+    with observation_server(b"slow response" * 30, status=status, header_delay=0.6,
+                            chunk_delay=0.03, chunk_size=1, probe_after_first_chunk=True,
+                            headers={"Location": "/must-not-follow"}) as server:
+        with expire_at_phase(monkeypatch, server["first_chunk"].is_set) as deadline:
+            with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
+                send(server["url"], duration=1.2, deadline_ns=deadline)
         assert server["finished"].wait(1)
         assert server["peer_closed"] and len(server["calls"]) == 1
         assert 0 < server["body_writes"] < len(b"slow response" * 30)
     assert len(children) == 1
 
 
-def test_bounded_requests_late_headers_cannot_create_late_response_or_leaked_child(children):
-    started = time.monotonic()
-    with observation_server(b"late", header_delay=0.9, probe_before_body=True) as server:
-        with pytest.raises(requests.Timeout):
-            send(server["url"], duration=0.5)
-        assert time.monotonic() - started < 1.1
+def test_bounded_requests_late_headers_cannot_create_late_response_or_leaked_child(children, monkeypatch):
+    with observation_server(b"late", hold_headers=True, probe_before_body=True) as server:
+        with expire_at_phase(monkeypatch, server["request_received"].is_set) as deadline:
+            with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
+                send(server["url"], duration=0.5, deadline_ns=deadline)
+        assert children[0].poll() is not None
+        server["release_headers"].set()
         assert server["finished"].wait(1.5)
         assert server["peer_closed"] and len(server["calls"]) == 1
     assert len(children) == 1
@@ -98,6 +118,7 @@ def test_bounded_requests_late_headers_cannot_create_late_response_or_leaked_chi
 @pytest.mark.parametrize("headers", [
     {"Content-Length": "262145"}, {"Content-Length": "01"},
     {"Content-Encoding": "gzip"}, {"Content-Type": "application/json"},
+    {"X-Iroha-Reject-Code": "staking_preparation_refused"},
     {"Set-Cookie": "session=disposable; HttpOnly"},
 ])
 def test_bounded_requests_rejects_headers_before_body_and_reaps(headers, children):
@@ -240,14 +261,14 @@ def test_bounded_requests_netrc_fifo_is_inside_original_deadline_and_owned_child
     session = requests.Session()
     session.trust_env = True
     writer = None
-    started = time.monotonic()
-    with observation_server() as server:
+    reading = threading.Event()
+    with observation_server() as server, expire_at_phase(monkeypatch, reading.is_set) as deadline:
         executor = ThreadPoolExecutor(max_workers=1)
-        future = executor.submit(send, server["url"], duration=1.2, session=session)
+        future = executor.submit(send, server["url"], duration=1.2, session=session, deadline_ns=deadline)
         try:
             # Opening the writer proves the request owner reached the real NETRC
             # FIFO. Keeping it empty/open then blocks netrc.read until child expiry.
-            while writer is None and time.monotonic() - started < 0.9:
+            while writer is None and not future.done() and time.monotonic_ns() < deadline:
                 try:
                     writer = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
                 except OSError as error:
@@ -255,9 +276,9 @@ def test_bounded_requests_netrc_fifo_is_inside_original_deadline_and_owned_child
                     time.sleep(0.01)
             assert writer is not None, "the Requests owner never reached its original NETRC read"
             assert len(children) == 1, "NETRC preparation happened before owned-worker dispatch"
-            with pytest.raises(requests.Timeout):
+            reading.set()
+            with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
                 future.result(timeout=1.6)
-            assert time.monotonic() - started < 1.6
             assert server["calls"] == []
         finally:
             if writer is not None:
@@ -639,7 +660,9 @@ def test_bounded_staking_rejects_blocking_alias_graph_before_callback_child_or_d
         assert markers == [] and children == [] and server["calls"] == []
 
 
-def test_bounded_staking_standard_alias_log_pipe_block_is_owned_by_original_deadline(children):
+def test_bounded_staking_standard_alias_log_pipe_block_is_owned_by_original_deadline(children, monkeypatch, tmp_path):
+    import logging
+
     from staking_preparation_test import client, fixture
     request, prepared, _, body = fixture()
     headers, _ = alias_fixture_headers()
@@ -655,12 +678,15 @@ def test_bounded_staking_standard_alias_log_pipe_block_is_owned_by_original_dead
     stream = os.fdopen(write_fd, "w", encoding="utf-8")
     try:
         with observation_server(body, headers=headers) as server:
-            api = client(server["url"], prepared.network_id, timeout=0.9)
-            api._sorafs_alias_logger = alias_logger(stream)
-            started = time.monotonic()
-            with pytest.raises(requests.Timeout):
-                api.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
-            assert 0.8 <= time.monotonic() - started < 1.5
+            api = client(server["url"], prepared.network_id, timeout=30)
+            # A first sink proves the real worker reached alias logging before
+            # the second sink blocks on the full pipe. A cold timeout cannot pass.
+            with (tmp_path / "alias.log").open("w", encoding="utf-8") as notice:
+                api._sorafs_alias_logger = alias_logger(notice)
+                api._sorafs_alias_logger.addHandler(logging.StreamHandler(stream))
+                with expire_at_phase(monkeypatch, lambda: os.fstat(notice.fileno()).st_size > 0):
+                    with pytest.raises(requests.Timeout, match="absolute Requests operation deadline expired"):
+                        api.prepare_public_lane_plan(request, prepared.xor_asset_definition_id)
             assert len(server["calls"]) == 1 and server["finished"].wait(1)
             assert api.get_sorafs_alias_metrics() == {}
             assert not stream.closed and os.fstat(write_fd)

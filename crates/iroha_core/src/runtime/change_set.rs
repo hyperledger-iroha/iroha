@@ -997,7 +997,7 @@ pub fn activate_due(
     // it never rewrites a governed activation into a different ledger result.
     let block = wtx.parameters.get().block();
     super::lifecycle_support::selected_output_support(
-        wtx.runtime_selection.get(),
+        &*wtx,
         block.execution_output(),
         block.fastpq_source(),
     )

@@ -4021,37 +4021,40 @@ impl<'s> Worker<'s> {
             }
             classified
         })?;
-        // Certified lane blocks come first: they reserve their share of the block's capacity
-        // (`specs/sumeragi_lanes.md` §4.2).
-        let merges = match lanes::merge::propose(
-            &current_view,
-            &*self.context.lane_blocks,
-            height,
-            &mut self
-                .proposal_reads
-                .as_mut()
-                .expect("original build request")
-                .1,
-        ) {
-            Ok(merges) => merges,
-            Err(error) => {
-                let error = match error {
-                    crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
-                        return Err(preparation::producer_deferral(original.into()));
+        // Freeze local direct demand for this exact request. A retry cannot
+        // resize a retained merge prefix after a queue admission or withdrawal.
+        let reads = &mut self
+            .proposal_reads
+            .as_mut()
+            .expect("original build request")
+            .1;
+        reads.reserve_direct_inputs(|| {
+            self.queue.as_ref().map_or(0, |queue| {
+                queue.reserved_ballot_slots(current_view.world().parameters())
+            })
+        });
+        // The first certified frame keeps its full charge (§4.2).
+        let merges =
+            match lanes::merge::propose(&current_view, &*self.context.lane_blocks, height, reads) {
+                Ok(merges) => merges,
+                Err(error) => {
+                    let error = match error {
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                            return Err(preparation::producer_deferral(original.into()));
+                        }
+                        other => other,
+                    };
+                    let reason = format!("lane storage during payload selection: {error}");
+                    if matches!(
+                        error.io_kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) {
+                        return Err(PublicationError::Retryable(reason));
                     }
-                    other => other,
-                };
-                let reason = format!("lane storage during payload selection: {error}");
-                if matches!(
-                    error.io_kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) {
-                    return Err(PublicationError::Retryable(reason));
+                    self.recovery = Some(reason.clone());
+                    return Err(PublicationError::RecoveryRequired(reason));
                 }
-                self.recovery = Some(reason.clone());
-                return Err(PublicationError::RecoveryRequired(reason));
-            }
-        };
+            };
         let parent_scope = OriginalPayloadScope::capture(
             &current_view,
             original_generation,

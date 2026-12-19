@@ -10463,12 +10463,8 @@ export interface ToriiBrowserTransactionStatusOptions {
   scope?: "local" | "global";
 }
 
-export interface ToriiBrowserTransactionStatusPollOptions {
-  signal?: AbortSignal;
+export interface ToriiBrowserTransactionStatusPollOptions extends TransactionStatusPollOptions {
   headers?: Record<string, string>;
-  intervalMs?: number;
-  timeoutMs?: number;
-  maxAttempts?: number;
 }
 
 export interface ToriiBrowserSubmitTransactionAndWaitOptions

@@ -199,6 +199,7 @@ const TRANSACTION_STATUS_POLL_OPTION_KEYS = new Set([
   "intervalMs",
   "timeoutMs",
   "maxAttempts",
+  "onStatus",
 ]);
 const SUBMIT_TRANSACTION_AND_WAIT_OPTION_KEYS = new Set([
   ...TRANSACTION_STATUS_POLL_OPTION_KEYS,
@@ -332,17 +333,24 @@ function normalizeTransactionStatusScope(value, context) {
 }
 
 function normalizeTransactionPollOptions(opts) {
+  const { timeoutMs: timeout, maxAttempts: attempts, onStatus } = opts;
+  if (onStatus != null && typeof onStatus !== FIELD_FUNCTION) {
+    rejectType("waitForTransactionStatus.onStatus must be a function");
+  }
   const intervalMs = normalizeOffset(opts.intervalMs, "waitForTransactionStatus.intervalMs", 250);
-  const timeoutMs = normalizePositiveInteger(opts.timeoutMs, "waitForTransactionStatus.timeoutMs", 60_000);
-  const maxAttempts = normalizePositiveInteger(
-    opts.maxAttempts,
+  // Nexus forwards null for disabled limits. Only an omitted option gets a default.
+  const timeoutMs = timeout === null ? null
+    : normalizePositiveInteger(timeout, "waitForTransactionStatus.timeoutMs", 60_000);
+  const maxAttempts = attempts === null ? null : normalizePositiveInteger(
+    attempts,
     "waitForTransactionStatus.maxAttempts",
-    Math.max(1, Math.ceil(timeoutMs / Math.max(1, intervalMs))),
+    timeoutMs === null ? null : Math.max(1, Math.ceil(timeoutMs / Math.max(1, intervalMs))),
   );
   return {
     intervalMs,
     timeoutMs,
     maxAttempts,
+    onStatus,
     signal: followAbortSignal(opts.signal),
     headers: opts.headers === undefined ? undefined : { ...opts.headers },
   };
@@ -2361,7 +2369,9 @@ export class ToriiBrowserClient {
           `${context} HTTP 404`,
           signal,
         );
-        assertPipelineTransactionStatusMiss(text, response.headers.get("content-type"), hash, scope);
+        assertPipelineTransactionStatusMiss(
+          text, response.headers.get("content-type"), hash, scope, response.headers.get("x-iroha-reject-code"),
+        );
         return null;
       },
       jsonParser: (text) => {

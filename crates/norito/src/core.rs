@@ -2511,31 +2511,24 @@ where
     count.finish()
 }
 
-/// One-byte elements collected before [`ByteElementFramer`] frames them in one write.
+/// Maximum number of byte elements emitted in a single run.
 const BYTE_ELEMENT_RUN: usize = 256;
+const FIXED_BYTE_STRIDE: usize = byte_sequence::LENGTH_ONE.len() + 1;
 
-/// Emits `[len = 1][byte]` element framing for runs of one-byte payloads.
-///
-/// The output is identical to measuring and framing each one-byte element separately. The
-/// framer also reproduces that path's other effects: it validates the active layout before the
-/// first element is written, charges a finite count allowance for each element's nested one-byte
-/// measurement when the destination does not count bytes itself, and records compact-length use.
+/// Collect non-contiguous byte elements for the same run writer used by slices.
 struct ByteElementFramer {
     pending: [u8; BYTE_ELEMENT_RUN],
     len: usize,
     flags: u8,
-    validated: bool,
 }
-impl ByteElementFramer {
-    const FIXED_STRIDE: usize = byte_sequence::LENGTH_ONE.len() + 1;
 
+impl ByteElementFramer {
     fn new(flags: u8) -> Result<Self, Error> {
         encode_work::charge(BYTE_ELEMENT_RUN)?;
         Ok(Self {
             pending: [0; BYTE_ELEMENT_RUN],
             len: 0,
             flags,
-            validated: false,
         })
     }
 
@@ -2552,97 +2545,77 @@ impl ByteElementFramer {
 
     #[inline(never)]
     fn flush(&mut self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        if self.len == 0 {
-            return Ok(());
-        }
-        if !self.validated {
-            // The per-element measurement validates the active layout first.
-            validate_layout_code(self.flags)?;
-            self.validated = true;
-        }
-        let compact = compact_len_enabled_for_flags(self.flags);
-        let pending = &self.pending[..self.len];
-        // Prepay the complete fixed-block initialization and framing copies. The charge is
-        // that of the full fixed block whatever block the run is actually framed in.
-        encode_work::charge((BYTE_ELEMENT_RUN + pending.len()) * Self::FIXED_STRIDE)?;
-        if !writer.is_counting() {
-            // A counting destination charges the framed bytes as they are written; a byte
-            // destination is charged for each element's one-byte nested measurement.
-            encode_writers::charge_counted_bytes(self.len)?;
-        }
-        write_framed_byte_run(writer, pending, compact)?;
-        if compact {
-            note_compact_len_emitted();
-        }
+        flush_byte_run(writer, &self.pending[..self.len], self.flags)?;
         self.len = 0;
         Ok(())
     }
 }
 
-/// Bytes a counting destination is handed for a framed run: it reads only their number.
-static COUNTED_BYTE_RUN: [u8; BYTE_ELEMENT_RUN * ByteElementFramer::FIXED_STRIDE] =
-    [0; BYTE_ELEMENT_RUN * ByteElementFramer::FIXED_STRIDE];
+/// Keep iterator and bounded slice charges identical, including nested measurements.
+fn flush_byte_run(writer: &mut Encoder<'_>, run: &[u8], flags: u8) -> Result<(), Error> {
+    if run.is_empty() {
+        return Ok(());
+    }
+    validate_layout_code(flags)?;
+    // Budget the full fixed block even when the actual scratch is smaller.
+    encode_work::charge((BYTE_ELEMENT_RUN + run.len()) * FIXED_BYTE_STRIDE)?;
+    if !writer.is_counting() {
+        // Counting destinations pay for the framed write itself.
+        encode_writers::charge_counted_bytes(run.len())?;
+    }
+    write_framed_byte_run(writer, run, flags)?;
+    Ok(())
+}
 
-/// Write `[len = 1][byte]` for each byte of `run` in one destination write.
-///
-/// `run` holds at most [`BYTE_ELEMENT_RUN`] bytes. The written bytes and the single write are
-/// those of framing the run in one zeroed full-size block; only the block that is zeroed and
-/// filled is sized to the run, and a counting destination is given no framed bytes to read.
-fn write_framed_byte_run(
+/// Emit one run of `[len = 1][byte]` elements in a single write.
+fn write_framed_byte_run(writer: &mut Encoder<'_>, run: &[u8], flags: u8) -> std::io::Result<()> {
+    if run.len() > BYTE_ELEMENT_RUN {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let compact = compact_len_enabled_for_flags(flags);
+    if writer.is_counting() {
+        // Only the length of the write is observed.
+        static COUNTED: [u8; BYTE_ELEMENT_RUN * FIXED_BYTE_STRIDE] =
+            [0; BYTE_ELEMENT_RUN * FIXED_BYTE_STRIDE];
+        writer.write_all(&COUNTED[..run.len() * byte_sequence::byte_element_stride(flags)])?;
+    } else if compact {
+        frame_byte_run::<2>(writer, run)?;
+    } else {
+        frame_byte_run::<FIXED_BYTE_STRIDE>(writer, run)?;
+    }
+    if compact && !run.is_empty() {
+        note_compact_len_emitted();
+    }
+    Ok(())
+}
+
+fn frame_byte_run<const STRIDE: usize>(
     writer: &mut Encoder<'_>,
     run: &[u8],
-    compact: bool,
 ) -> std::io::Result<()> {
-    const STRIDE: usize = ByteElementFramer::FIXED_STRIDE;
-    if writer.is_counting() {
-        let stride = if compact { 2 } else { STRIDE };
-        let framed = COUNTED_BYTE_RUN
-            .get(..run.len() * stride)
-            .ok_or(std::io::ErrorKind::InvalidData)?;
-        return writer.write_all(framed);
-    }
-    // Keys and digests are a few dozen bytes: zero only what such a run can fill.
+    // Keys and digests are a few dozen bytes. Zero only the smallest fitting block.
     match run.len() {
-        0..=40 => frame_byte_run::<{ 40 * STRIDE }>(writer, run, compact),
-        41..=128 => frame_byte_run::<{ 128 * STRIDE }>(writer, run, compact),
-        _ => frame_byte_run::<{ BYTE_ELEMENT_RUN * STRIDE }>(writer, run, compact),
+        0..=40 => write_byte_block::<STRIDE, 40>(writer, run),
+        41..=128 => write_byte_block::<STRIDE, 128>(writer, run),
+        _ => write_byte_block::<STRIDE, BYTE_ELEMENT_RUN>(writer, run),
     }
 }
 
 #[inline]
-fn frame_byte_run<const BLOCK: usize>(
+fn write_byte_block<const STRIDE: usize, const CAPACITY: usize>(
     writer: &mut Encoder<'_>,
     run: &[u8],
-    compact: bool,
 ) -> std::io::Result<()> {
-    let mut block = [0_u8; BLOCK];
-    let stride = if compact {
-        2
-    } else {
-        ByteElementFramer::FIXED_STRIDE
-    };
-    // A run longer than its block is refused, never truncated.
+    let mut block = [[0_u8; STRIDE]; CAPACITY];
     let framed = block
-        .get_mut(..run.len() * stride)
+        .get_mut(..run.len())
         .ok_or(std::io::ErrorKind::InvalidData)?;
-    if compact {
-        // The compact length one is the single varint byte `0x01`.
-        for (element, &byte) in framed.as_chunks_mut::<2>().0.iter_mut().zip(run) {
-            element[0] = 1;
-            element[1] = byte;
-        }
-    } else {
-        for (element, &byte) in framed
-            .as_chunks_mut::<{ ByteElementFramer::FIXED_STRIDE }>()
-            .0
-            .iter_mut()
-            .zip(run)
-        {
-            element[..byte_sequence::LENGTH_ONE.len()].copy_from_slice(&byte_sequence::LENGTH_ONE);
-            element[byte_sequence::LENGTH_ONE.len()] = byte;
-        }
+    for (element, &byte) in framed.iter_mut().zip(run) {
+        // Both length-one prefixes start with 0x01. Fixed padding stays zero.
+        element[0] = byte_sequence::LENGTH_ONE[0];
+        element[STRIDE - 1] = byte;
     }
-    writer.write_all(framed)
+    writer.write_all(framed.as_flattened())
 }
 
 /// Emit contiguous bytes directly while retaining the iterator's write
@@ -2670,23 +2643,26 @@ fn write_byte_slice(
         }
         return Ok(());
     }
-    if encode_work::thread_accounting_active() {
-        let mut framer = ByteElementFramer::new(flags)?;
-        for &byte in bytes {
-            framer.push(writer, byte)?;
+    let mut runs = bytes.chunks(BYTE_ELEMENT_RUN);
+    if !encode_work::thread_accounting_active() {
+        if !bytes.is_empty() {
+            validate_layout_code(flags)?;
         }
-        return framer.flush(writer);
-    }
-    if bytes.is_empty() {
+        runs.try_for_each(|run| write_framed_byte_run(writer, run, flags))?;
         return Ok(());
     }
-    validate_layout_code(flags)?;
-    let compact = compact_len_enabled_for_flags(flags);
-    for run in bytes.chunks(BYTE_ELEMENT_RUN) {
-        write_framed_byte_run(writer, run, compact)?;
-        if compact {
-            note_compact_len_emitted();
-        }
+    // Match the iterator's initial scratch charge even for an empty slice.
+    encode_work::charge(BYTE_ELEMENT_RUN)?;
+    // Each push charges its byte before flushing the previous full run.
+    // The first flush includes one byte of lookahead, if present.
+    let mut uncharged = bytes.len();
+    let mut window = BYTE_ELEMENT_RUN + 1;
+    for run in runs {
+        let visits = uncharged.min(window);
+        encode_work::charge_byte_units(visits)?;
+        uncharged -= visits;
+        window = BYTE_ELEMENT_RUN;
+        flush_byte_run(writer, run, flags)?;
     }
     Ok(())
 }

@@ -1047,6 +1047,7 @@ fn f24_corrupt_or_delete(seed: u64) -> Scenario {
         // MS31c/d: both records disappear before either key can probe.
         // Keep the other n - f members online throughout the F10 delay spike.
         for victim in victims {
+            sc.checks.required_reanchor.push((victim, 0));
             sc.script.push((t1, Fault::Crash(victim)));
             sc.script.push((t1 + 400, Fault::DeleteRecord(victim, 0)));
             sc.script.push((t1 + 800, Fault::Restart(victim)));
@@ -1077,6 +1078,7 @@ fn f24_corrupt_or_delete(seed: u64) -> Scenario {
     };
     if delete {
         let t2 = rng.range(6_000, 15_000);
+        sc.checks.required_reanchor.push((b, 0));
         sc.script.push((t2, Fault::Crash(b)));
         sc.script.push((t2 + 400, Fault::DeleteRecord(b, 0)));
         sc.script.push((t2 + 800, Fault::Restart(b)));
@@ -1149,6 +1151,7 @@ fn f24_record_and_kura_lost(seed: u64) -> Scenario {
     let victim = *rng.pick(&honest).unwrap_or(&0);
     let t1 = rng.range(20_000, 40_000);
     let lost = 1 + rng.index(40);
+    sc.checks.required_reanchor.push((victim, 0));
     sc.script.push((t1, Fault::Crash(victim)));
     sc.script.push((t1 + 200, Fault::DeleteRecord(victim, 0)));
     sc.script
@@ -1169,6 +1172,7 @@ fn f24_reinstall(seed: u64) -> Scenario {
     let victim = rng.index(n);
     let t1 = rng.range(6_000, 15_000);
     sc.script.push((t1, Fault::Crash(victim)));
+    sc.checks.required_reanchor = vec![(victim, 0), (victim, 1)];
     sc.script.push((t1 + 300, Fault::ReinstallKey(victim)));
     sc.script.push((t1 + 800, Fault::Restart(victim)));
     sc.heal_at = t1 + 800;
@@ -1191,9 +1195,11 @@ fn f24_keystore_rollback(seed: u64) -> Scenario {
     let t1 = rng.range(6_000, 15_000);
     sc.script.push((t1, Fault::Crash(victim)));
     sc.script.push((t1 + 200, Fault::RestoreKeyStore(victim)));
+    sc.checks.required_reanchor.push((victim, 1));
     if (seed / 8).is_multiple_of(2) {
         sc.script.push((t1 + 300, Fault::DeleteRecord(victim, 1)));
     } else {
+        sc.checks.required_reanchor.push((victim, 0));
         sc.script
             .push((t1 + 300, Fault::ReplaceRecordStore(victim)));
     }
@@ -1214,6 +1220,7 @@ fn f24_echo_adversary(seed: u64) -> Scenario {
     let (byz, victim) = (pair[0], pair[1]);
     sc.byz = vec![(byz, vec![Strategy::ForgeEchoes])];
     sc.net_rules = vec![NetRule::RelayEchoes(byz)];
+    sc.checks.required_reanchor.push((victim, 0));
     let t1 = rng.range(6_000, 15_000);
     sc.script.push((t1, Fault::Crash(victim)));
     sc.script.push((t1 + 400, Fault::DeleteRecord(victim, 0)));

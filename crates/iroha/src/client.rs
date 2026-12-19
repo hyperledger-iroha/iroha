@@ -31719,37 +31719,83 @@ mod tests {
 
     #[test]
     fn taikai_pin_authorization_rejects_substituted_manifest_and_generic_acceptance() {
+        use iroha_data_model::da::manifest::DaManifestV1;
+
         let client = client_with_base_url(base_url());
-        let manifest = b"signed Taikai manifest".to_vec();
+        // Torii's golden manifest commits to the seven bytes of `example`.
+        let bytes = hex::decode(
+            include_str!(
+                "../../../fixtures/da/ingest/manifests/taikai_segment/manifest.norito.hex"
+            )
+            .trim(),
+        )
+        .unwrap();
+        let manifest = DaManifestV1::decode_canonical(&bytes).unwrap();
+        let digest = ManifestDigest::new(*blake3::hash(&bytes).as_bytes());
         let request = client
             .build_da_ingest_request(
-                vec![0xD1, 0xD2, 0xD3],
+                b"example".to_vec(),
                 &DaIngestParams {
+                    lane_id: manifest.lane_id,
+                    epoch: manifest.epoch,
+                    sequence: 7,
                     blob_class: iroha_data_model::da::types::BlobClass::TaikaiSegment,
-                    ..DaIngestParams::default()
+                    blob_codec: manifest.codec,
+                    erasure_profile: manifest.erasure_profile,
+                    retention_policy: manifest.retention_policy,
+                    chunk_size: manifest.chunk_size,
+                    client_blob_id: Some(manifest.client_blob_id),
                 },
-                ExtraMetadata::default(),
-                Some(manifest.clone()),
+                manifest.metadata,
+                Some(bytes),
             )
             .unwrap();
-        let mut scope = sample_pin_scope(&request);
-        let wrong = sample_ingest_receipt_for_scope(&request, &scope);
         let operator = sample_da_operator();
-        let error = client
-            .authorize_da_pin_scope(&request, &scope, &wrong, operator.public_key())
-            .unwrap_err();
-        assert!(error.to_string().contains("signed DA manifest"));
-        scope = DaPinScopeProposalV1::new(
-            iroha_data_model::da::ingest::DaPinScopeV1::new(
-                &request.authorization(),
-                scope.storage_ticket,
-                ManifestDigest::new(*blake3::hash(&manifest).as_bytes()),
-                None,
+        let prepare = |hash, ticket| {
+            let mut scope = DaPinScopeProposalV1::new(
+                iroha_data_model::da::ingest::DaPinScopeV1::new(
+                    &request.authorization(),
+                    ticket,
+                    hash,
+                    None,
+                ),
+                BlobDigest::default(),
+            );
+            let mut receipt = sample_ingest_receipt_for_scope(&request, &scope);
+            receipt.retention_policy = request.retention_policy.clone();
+            receipt.rent_quote = manifest.rent_quote.clone();
+            receipt.stripe_layout = DaStripeLayout {
+                total_stripes: manifest.total_stripes,
+                shards_per_stripe: manifest.shards_per_stripe,
+                row_parity_stripes: request.erasure_profile.row_parity_stripes,
+            };
+            receipt.operator_signature = Signature::try_new(
+                operator.private_key(),
+                &receipt.operator_signing_bytes(request.sequence).unwrap(),
+            )
+            .unwrap();
+            scope.commitment_digest = receipt.pin_scope_commitment_digest(request.sequence);
+            (scope, receipt)
+        };
+        for (hash, ticket, reason) in [
+            (
+                ManifestDigest::new([0x77; 32]),
+                manifest.storage_ticket,
+                "does not acknowledge the signed DA manifest",
             ),
-            BlobDigest::default(),
-        );
-        let receipt = sample_ingest_receipt_for_scope(&request, &scope);
-        scope.commitment_digest = receipt.pin_scope_commitment_digest(request.sequence);
+            (
+                digest,
+                StorageTicketId::new([0x66; 32]),
+                "pin terms differ from the signed DA manifest",
+            ),
+        ] {
+            let (scope, receipt) = prepare(hash, ticket);
+            let error = client
+                .authorize_da_pin_scope(&request, &scope, &receipt, operator.public_key())
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        let (scope, receipt) = prepare(digest, manifest.storage_ticket);
         for status in ["accepted", "published"] {
             let body = norito::json::to_vec(&DaIngestResponsePayload {
                 status: status.into(),
@@ -31778,7 +31824,13 @@ mod tests {
             if status == "published" {
                 assert_eq!(result.unwrap().status, status);
             } else {
-                assert!(result.is_err());
+                let error = result.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("failed to accept the authorized DA pin scope"),
+                    "{error}"
+                );
             }
         }
     }

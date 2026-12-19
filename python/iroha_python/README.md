@@ -1553,6 +1553,14 @@ If the response is lost or invalid, check global status by the local hash before
 submitting again. After a signed dispatch starts, `ToriiClient` attaches
 `signed_transaction_hash_hex` to errors from the dispatch, acknowledgment or
 subsequent wait. This also applies to interrupted submissions.
+
+`register_sorafs_pin_manifest(envelope)` checks the signed bytes against the
+envelope hash before dispatch. It sends the
+registration POST once, even with POST retries enabled. The bounded JSON
+admission must name that same transaction. If the reply is lost or inconsistent,
+use `signed_transaction_hash_hex` on the exception to check global status.
+Admission alone does not establish finality or storage custody.
+
 `NexusAppClient` retains the local transaction identifier on
 `NexusAppError.signed_transaction_hash_hex` when submission or receipt validation
 fails. This identifies the transaction to reconcile without proving dispatch or
@@ -1600,7 +1608,8 @@ header fails before the SDK reads the body or calls the status observer.
 Status reads return `None` only for an HTTP `404`
 `application/json` error of at most 4096 bytes with code
 `pipeline_transaction_status_not_found` and the same hash and
-scope in `details.pipeline_transaction_status_not_found`. Other responses, including
+scope in `details.pipeline_transaction_status_not_found`. If supplied, the
+`x-iroha-reject-code` header must match that code. Other responses, including
 unrelated `404` errors, `202`, and `204`, raise an error.
 An uncompressed status or absence response must match any declared
 `Content-Length`. The SDK checks the wait deadline between streamed chunks.
@@ -3169,7 +3178,8 @@ The `validator_staking` module exposes immutable `StakingMonetaryPlanV1`,
 compact layout uses the existing Norito codec and mandatory native identity
 validation. Monetary preconditions are typed; `fee_claim` binds one mandatory
 automatic entitlement, its custody, beneficiary revision, and replay sequence.
-Amounts use `KotodamaQuantity`. These
+Amounts use `KotodamaQuantity`. Monetary plans require a positive activation
+height and a slash amount no greater than the declared exposure. These
 codecs do not authenticate preparation observations, the network's pinned XOR,
 custody, signatures or finality; those remain execution/evidence checks.
 
@@ -3208,6 +3218,8 @@ mappings and modified pool settings without invoking their methods. Scalar and
 collection bounds, including the 512 KiB IPC envelope, are checked before the
 full encoder runs. The worker bounds the prepared URL before dispatch and rejects
 compressed responses and response cookie mutation before reading their bodies.
+It also rejects HTTP 200 responses carrying `x-iroha-reject-code`, even when
+the header is empty, before reading the plan or evaluating alias proofs.
 The same worker runs the canonical native SoraFS alias-proof policy. Successful
 outcomes retain the exact alias evaluation and increment the current client
 counters once. Standard warning logging runs only in that worker, through owned

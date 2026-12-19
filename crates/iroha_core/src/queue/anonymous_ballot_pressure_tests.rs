@@ -85,6 +85,71 @@ fn counts(queue: &Queue, partition: ResidentPartition) -> (usize, usize, u64) {
 }
 
 #[test]
+fn global_packing_protects_ballot_slots_and_framing_before_ordinary_work() {
+    use crate::sumeragi::payload::{MergeProposal, select};
+    use iroha_data_model::governance::anonymous_ballot::ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1 as WIRE;
+
+    let fixture = CastingFixtureV1::open();
+    let state = fixture.state();
+    let now = Duration::from_millis(fixture.closing_ms() - 5_000);
+    let (_clock, clock_source) = TimeSource::new_mock(now);
+    let queue = Arc::new(ballot_queue(&clock_source, 1, None));
+    let paid = accepted_tx_with(
+        AccountId::new(ALICE_KEYPAIR.public_key().clone()),
+        &ALICE_KEYPAIR,
+        &clock_source,
+        vec![InstructionBox::from(iroha_data_model::isi::Log::new(
+            iroha_data_model::Level::INFO,
+            "ordinary".to_owned(),
+        ))],
+        Metadata::default(),
+    );
+    let paid_bytes = Queue::compute_tx_encoded_len(&paid);
+    let ordinary = reside(&queue, &state, paid).expect("saturate ordinary admission first");
+    let view = state.view();
+    let selected = |bytes, merged| {
+        let merges = MergeProposal {
+            transactions: merged,
+            ..MergeProposal::default()
+        };
+        select(&view, &queue, bytes, &merges, now)
+            .expect("original view and routing")
+            .iter()
+            .map(|tx| tx.hash_as_entrypoint())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(selected(paid_bytes, 0), [ordinary]);
+    let [first, second, _] = [AYE_0, AYE_1, AYE_2].map(|index| {
+        let tx = ballot(envelope(index));
+        let hash = tx.hash_as_entrypoint();
+        queue.push(tx, state.view()).expect("verified ballot");
+        hash
+    });
+    assert_eq!(
+        selected(2 * WIRE + paid_bytes, 0),
+        [first, second, ordinary]
+    );
+    assert_eq!(selected(2 * WIRE + paid_bytes - 1, 0), [first, second]);
+    assert_eq!(selected(WIRE + paid_bytes, 0), [first, ordinary]);
+    assert_eq!(selected(WIRE - 1, 0), [ordinary]);
+    let block = view.world().parameters().block();
+    let hard = block.max_transactions().get().min(u64::from(
+        block
+            .fastpq_source()
+            .maximum_network_inputs(block.execution_output())
+            .unwrap(),
+    ));
+    let hard = usize::try_from(hard).unwrap();
+    assert!(hard >= 3);
+    assert!(selected(usize::MAX, hard).is_empty());
+    assert_eq!(selected(usize::MAX, hard - 1), [first]);
+    assert_eq!(selected(usize::MAX, hard - 2), [first, second]);
+    assert_eq!(selected(usize::MAX, hard - 3), [first, second, ordinary]);
+    assert_eq!(queue.active_len(), 4, "selection transfers no custody");
+    queue.assert_pressure_counters_consistent_for_tests();
+}
+
+#[test]
 fn ballots_never_move_ordinary_pressure_and_ordinary_residents_still_saturate_it() {
     let fixture = CastingFixtureV1::open();
     let state = fixture.state();

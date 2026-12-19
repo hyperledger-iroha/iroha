@@ -31,7 +31,7 @@
 //! and the next cleanup retires it. A ballot that a block recorded as outside its window
 //! before the window opened stays resident and is offered again.
 //!
-//! The proposer is offered ballots through the queue's bounded FIFO window
+//! The global proposer is offered ballots through their bounded FIFO prefix
 //! ([`BallotOfferV1`]): only ballots whose window committed State has opened and the local
 //! clock has not closed, at most the per-block budget `B_work`/`B_bytes` the view commits.
 //! Block validation counts with the same budget against the same parent, and execution
@@ -271,6 +271,22 @@ fn unavailable() -> Error {
 }
 
 impl Queue {
+    /// Advisory direct slots for a new local build. Take the published count under the
+    /// same lock as the FIFO, then release it before decoding the committed input limits.
+    /// An unreadable policy admits no local offer. Neither the attempt tables nor the
+    /// pulse schedule supply demand and a local refusal cannot prevent ordinary work.
+    pub(crate) fn reserved_ballot_slots(
+        &self,
+        parameters: &iroha_data_model::parameter::Parameters,
+    ) -> usize {
+        let residents = self.pending_order.lock().ballot_len();
+        if residents == 0 {
+            return 0;
+        }
+        BallotBlockBudgetV1::of(parameters)
+            .map_or(0, |budget| residents.min(budget.proposal_slots()))
+    }
+
     /// The partition index's residents and their retained bytes, its own admission budget.
     #[cfg(test)]
     pub(super) fn ballot_residents(&self) -> (usize, u64) {
@@ -567,6 +583,7 @@ impl Queue {
         }
         if matches!(offer.budget, OfferBudgetV1::Unread) {
             offer.budget = BallotBlockBudgetV1::of(world.parameters())
+                .map(BallotBlockBudgetV1::for_proposal)
                 .map_or(OfferBudgetV1::Refused, OfferBudgetV1::Remaining);
         }
         let OfferBudgetV1::Remaining(budget) = &mut offer.budget else {
@@ -630,9 +647,12 @@ mod tests {
         let state = fixture.state();
         let queue = queue_at(closing_ms - 10);
         let push = |envelope| queue.push(ballot(envelope), state.view());
+        let reserved = || queue.reserved_ballot_slots(state.view().world().parameters());
+        assert_eq!(reserved(), 0);
 
         // A verified ballot becomes resident and holds its identity; it costs no ordinary gas.
         push(envelope(AYE_0)).expect("a valid ballot inside its window");
+        assert_eq!(reserved(), 1);
         assert_eq!(queue.active_len(), 1);
         assert_eq!(queue.pending_ballots.lock().len(), 1);
         let first = ballot(envelope(AYE_0)).hash_as_entrypoint();
@@ -672,8 +692,10 @@ mod tests {
         assert_eq!(queue.active_len(), 1);
         assert_eq!(queue.pending_ballots.lock().len(), 1);
         // The forged ballot of seat 1 did not block the seat's honest ballot.
+        assert_eq!(reserved(), 1);
         push(envelope(AYE_1)).expect("the honest holder of the nullifier");
         push(envelope(AYE_2)).expect("a third ballot");
+        assert_eq!(reserved(), 2, "the per-block limit bounds local demand");
         assert_eq!(queue.pending_ballots.lock().len(), 3);
 
         // The proposer is offered at most `B_work` ballots, in admission order.

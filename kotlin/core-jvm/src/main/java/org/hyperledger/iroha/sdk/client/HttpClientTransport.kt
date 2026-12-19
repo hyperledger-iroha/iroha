@@ -2261,16 +2261,17 @@ class HttpClientTransport private constructor(
             val configuredMaxAttempts = options.maxAttempts
             val statusCode = response.statusCode
             response.requireTransactionRead(request.uri, "Pipeline status")
+            val body = response.body
             if (statusCode == 200 || statusCode == 404) {
                 val contentType = response.headers["content-type"]?.singleOrNull()
                 check(contentType != null && isUnambiguousApplicationJson(contentType)) {
                     "Pipeline status HTTP $statusCode must use application/json"
                 }
+                requireExactOptionalContentLength(response.headers, body.size, "Pipeline status")
             }
-            val body = response.body
             if (statusCode == 404) {
-                check(PipelineStatusExtractor.isGlobalStatusMiss(body, hashHex)) {
-                    "Pipeline status HTTP 404 must identify the requested transaction hash and global scope"
+                check(PipelineStatusExtractor.isGlobalStatusMiss(body, hashHex, response.headers["x-iroha-reject-code"])) {
+                    "Pipeline status HTTP 404 must identify the requested hash and global scope without a conflicting rejection code"
                 }
             }
             val clientResponse = ClientResponse(statusCode, body, response.message, null, extractRejectCode(response))
@@ -2279,7 +2280,7 @@ class HttpClientTransport private constructor(
             if (statusCode != 200 && statusCode != 404) throw buildPipelineStatusHttpException(hashHex, response)
             val payload =
                 if (statusCode == 404) null
-                else parsePipelineStatusPayload(clientResponse.body)
+                else parsePipelineStatusPayload(body)
             val nextAttempts = poll.progress.attempts + 1
             val statusLiteral =
                 if (payload == null) null
@@ -2289,8 +2290,11 @@ class HttpClientTransport private constructor(
             val isFailure =
                 (statusLiteral == "Rejected" || statusLiteral == "Expired") &&
                     isStateResolved
+            if (poll.ended()) return false
             poll.progress = PollProgress(nextAttempts, payload)
             emitPipelineStatusTelemetry(request, hashHex, statusLiteral, isSuccess, isFailure, nextAttempts)
+            // Application telemetry may block past the deadline or cancel the wait.
+            if (poll.ended()) return false
             options.observer?.onStatus(statusLiteral ?: "", payload ?: emptyMap(), nextAttempts)
             if (poll.ended()) return false
             if (isSuccess) { future.complete(payload); return false }
@@ -2330,9 +2334,9 @@ class HttpClientTransport private constructor(
         check(!hasNoritoHeader) {
             "Pipeline status response violated the requested application/json contract"
         }
-        val json = String(body, StandardCharsets.UTF_8).trim()
-        check(json.isNotEmpty()) { "Pipeline status response must not be empty" }
-        val parsed = JsonParser.parse(json); check(parsed is Map<*, *>) { "Pipeline status response must be a JSON object" }
+        // JsonParser consumes only JSON whitespace. String.trim() would also strip non-JSON characters.
+        val parsed = JsonParser.parse(String(body, StandardCharsets.UTF_8))
+        check(parsed is Map<*, *>) { "Pipeline status response must be a JSON object" }
         return PipelineStatusExtractor.normalizePublicStatus(parsed as Map<String, Any>)
     }
 

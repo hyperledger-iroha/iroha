@@ -33,6 +33,53 @@ use iroha_data_model::{
 use iroha_model_base::{peer::PeerId, topology::DataSpaceId};
 use std::sync::Arc;
 
+#[test]
+fn only_packed_ballots_get_the_reserved_prefix_beyond_the_advisory_hint() {
+    use crate::governance::parliament_anonymous::ballot_input::tests::{
+        AYE_0, AYE_1, AYE_2, CastingFixtureV1, envelope,
+    };
+    use iroha_data_model::{
+        governance::anonymous_ballot::ANONYMOUS_BALLOT_ENTRYPOINT_WIRE_MAX_BYTES_V1 as WIRE,
+        transaction::TransactionEntrypoint,
+    };
+    use std::{borrow::Cow, sync::Arc};
+    let fixture = CastingFixtureV1::open();
+    let state = fixture.state();
+    let now = Duration::from_millis(fixture.closing_ms() - 5_000);
+    let (_guard, clock) = TimeSource::new_mock(now);
+    let queue = Arc::new(Queue::test(Default::default(), &clock));
+    let choose = |bytes| {
+        select_with_input_limit(
+            &state.view(),
+            &queue,
+            bytes,
+            1,
+            &MergeProposal::default(),
+            now,
+        )
+        .expect("global selection")
+    };
+    assert_eq!(choose(usize::MAX).slots, 1);
+    for index in [AYE_0, AYE_1, AYE_2] {
+        let tx = AcceptedTransaction::new_unchecked_entrypoint(Cow::Owned(
+            TransactionEntrypoint::AnonymousBallot(envelope(index)),
+        ));
+        queue.push(tx, state.view()).expect("verified carrier");
+    }
+    for count in 0..=2 {
+        let selected = choose(count * WIRE);
+        assert_eq!(selected.transactions.len(), count);
+        assert_eq!(selected.slots, 1 + count, "only one optional input");
+    }
+    let generous = choose(3 * WIRE);
+    assert_eq!(
+        generous.transactions.len(),
+        2,
+        "parent work budget still binds"
+    );
+    assert_eq!(generous.slots, 3);
+}
+
 /// Transaction bytes the fixture chain's global proposer can select: the smallest
 /// committed transaction cap (`MAX_TX_BYTES_FLOOR_V1`).
 const INCLUDABLE: u32 = 1024 * 1024;

@@ -146,31 +146,68 @@ witness "iroha.instruction.v1::sccp::ReportSccpLightClientEquivocationV1" := equ
 
 def drawn : List AccountId := (List.range 10).map (fun i => ⟨21 + i⟩)
 
+def panelLedger : Ledger := { emptyLedger with account := drawn.contains }
+
 /-- Ten drawn members, all seats held (acceptance open until 500), five seats per role. -/
 def panelState : Panel.State where
   height := 100
   now := 400
   chain := 9
   params := some ⟨5, 100, 10⟩
-  panel := some ⟨1, 500, drawn, [], 7, 8⟩
+  panel := some ⟨1, 300, 500, drawn, [], 7, 8⟩
   rounds := fun _ => none
   armed := some (.accept 1)
   live := fun _ => true
   head := fun _ => 4
   suspendedUntil := fun _ => none
   pauseUntil := fun _ => none
-  eligible := fun _ => true
+  minimumBond := 100
+  citizen := fun a => some ⟨a, 100⟩
+  slash := fun _ => .absent
+  suspension := fun _ => .absent
   observed := true
 
 theorem acceptSeat_succeeds :
-    (Panel.Accept.exec ⟨21⟩ 1).succeeds ⟨emptyLedger, noAuthz, panelState⟩ = true := by decide +kernel
+    (Panel.Accept.exec ⟨21⟩ 1).succeeds ⟨panelLedger, noAuthz, panelState⟩ = true := by decide +kernel
 witness "iroha.instruction.v1::sccp::AcceptSccpPausePanelSeatV1" := acceptSeat_succeeds
 
-/-- A primary member endorses the pause of network 1 at governance head 4. -/
+def armedPanel : Panel.State := { panelState with armed := some (.endorse 1 7 4 5 9) }
+
+/-- A primary member with exactly the required bond endorses at governance head 4. -/
 theorem endorse_succeeds :
     (Panel.Endorse.exec ⟨21⟩ ⟨1, 7, 4, 5, 9⟩).succeeds
-      ⟨emptyLedger, noAuthz, { panelState with armed := some (.endorse 1 7 4 5 9) }⟩ = true := by
+      ⟨panelLedger, noAuthz, armedPanel⟩ = true := by
   decide +kernel
 witness "iroha.instruction.v1::sccp::EndorseSccpFastPauseV1" := endorse_succeeds
+
+private def endorses (s : Panel.State) (l : Ledger := panelLedger) : Bool :=
+  (Panel.Endorse.exec ⟨21⟩ ⟨1, 7, 4, 5, 9⟩).succeeds ⟨l, noAuthz, s⟩
+
+theorem endorsement_checks_current_observation :
+    endorses armedPanel emptyLedger = false ∧
+    endorses { armedPanel with citizen := fun _ => none } = false ∧
+    endorses { armedPanel with citizen := fun _ => some ⟨⟨22⟩, 100⟩ } = false ∧
+    endorses { armedPanel with citizen := fun a => some ⟨a, 99⟩ } = false ∧
+    endorses { armedPanel with now := 299 } = false ∧
+    endorses { armedPanel with observed := false } = false := by decide +kernel
+
+theorem endorsement_checks_exclusive_deadlines :
+    endorses { armedPanel with slash := fun _ => .malformed } = false ∧
+    endorses { armedPanel with suspension := fun _ => .imposed 0 } = false ∧
+    endorses { armedPanel with slash := fun _ => .imposed 401 } = false ∧
+    endorses { armedPanel with suspension := fun _ => .imposed 401 } = false ∧
+    endorses { armedPanel with slash := fun _ => .imposed 400,
+                               suspension := fun _ => .imposed 400 } = true := by decide +kernel
+
+/-- Once acceptance closes, the second accepted reserve takes the vacancy when the first
+reserve is suspended. The suspended reserve cannot displace a second member. -/
+theorem replacement_skips_suspended_reserve :
+    let q : Panel.Standing := ⟨1, 300, 500, drawn ++ [⟨31⟩, ⟨32⟩], [⟨31⟩, ⟨32⟩], 7, 8⟩
+    let s := { armedPanel with
+      now := 500
+      panel := some q
+      suspension := fun a => if a = ⟨31⟩ then .imposed 501 else .absent }
+    let l := { panelLedger with account := q.drawn.contains }
+    Panel.owners ⟨l, noAuthz, s⟩ q 5 = [11, 1, 2, 3, 4, 5, 6, 7, 8, 9] := by decide +kernel
 
 end Iroha.Isi.Witness.SccpEvidence

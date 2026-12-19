@@ -648,8 +648,11 @@ current source, including its height-based windows.
    eligible-citizen snapshot of the parent state fills `k` primary seats, `k`
    disjoint backup seats and up to `k` reserve members, with
    `k = fast_pause_panel_seats` (5, 7 or 9) and quorum
-   `parliament_quorum_seats_v1(k)` (4, 5 or 6). It uses the citizen-eligibility
-   predicate and the governance draw that sortition uses.
+   `parliament_quorum_seats_v1(k)` (4, 5 or 6). The Parliament reader
+   checks the account, matching citizenship, bond floor and both restriction
+   deadlines. The checked governance ranking retains at most 27 scores
+   under the separate domain in [§4.14.7](sccp.md). Admission, execution,
+   certification and enactment take fresh observations of the current seats.
    - The draw is step G0 of the block-start pass (below) of a block that
      carries the NPoS global-beacon pulse at the native pre-boundary height
      (`last_height - 1`, one block before the committee boundary), which consensus already

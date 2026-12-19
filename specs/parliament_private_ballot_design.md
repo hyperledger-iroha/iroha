@@ -1655,9 +1655,10 @@ attempts and their sortition chains. The ballot requires that:
   no re-pause cooldown.
 
 The draw cadence, seat acceptance, reserve, panel size and quorum belong to
-`sccp.md` section 4.14.7. A draw cadence other than once per epoch needs owner
-confirmation, because this document's owner-committed 2026-10-04 version
-recorded once per epoch.
+`sccp.md` section 4.14.7. Its section 13 fixes the default term at seven days.
+G0 reads the exact authenticated pre-boundary pulse and parent electorate.
+The first such boundary at or after expiry can replace a panel. Current
+eligibility is rechecked at both certification and enactment.
 
 **What the ballot provides to SCCP:**
 
@@ -2491,8 +2492,12 @@ the candidate on its own signed schedule. Binding production use stays disabled
   - Capacity rule (section 3.6). Admission, parameter publication and
     restore check outstanding slots and frozen window commitments at the
     actual cadence, including effective input, output and scheduled wire
-    limits. Reservation against competing ordinary proposals and mandatory
-    certified merges under saturation still requires qualification.
+    limits. The global proposer scans a bounded ballot page independently
+    of ordinary input and charges the full reserved wire cost per packed
+    ballot. Fresh lane frames and the optional merge prefix reserve space
+    for locally queued verified demand up to the committed limit.
+    Already-certified indivisible work retains priority.
+    Saturated inclusion under that work still requires qualification.
   - A root whose family a change set retires while ballots are pending: the
     route follows the parent's selection, the pass the block's.
 

@@ -187,12 +187,7 @@ impl StateBlock<'_> {
             let lifecycle =
                 crate::runtime::trigger_lifecycle_enabled(self.world.runtime_selection.get())
                     .map_err(|error| error.to_string())?;
-            // The ordinary ABI is always available. Only the selected result service
-            // or its outstanding registrations can produce a governed terminal.
-            let c10_outputs =
-                crate::runtime::catalog::ivm_c10::selected(self.world.runtime_selection.get())
-                    || !self.world.c10_contract_profiles.is_empty()
-                    || !self.world.c10_triggers.is_empty();
+            let c10_outputs = crate::runtime::lifecycle_support::c10_outputs_required(&self.world);
             Ok(FrozenExecutionOutputCapacity {
                 policy,
                 time_invocations,

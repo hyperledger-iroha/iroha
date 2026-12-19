@@ -13034,7 +13034,7 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 8, "iroha_hash": 9},
+    "census": {"blake2b": 9, "iroha_hash": 9},
     "native": [
      {
       "role": "governance hash scheme",
