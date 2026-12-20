@@ -9,15 +9,38 @@ import subprocess
 import tempfile
 
 
+def anchor_command(checkpoint):
+    """Choose the reader from the trusted checkpoint, without probing genesis.
+
+    >>> anchor_command({})
+    'genesis-anchor'
+    >>> anchor_command({"wire_profile": 2})
+    'genesis-anchor-current'
+    >>> anchor_command({"wire_profile": 2.0})
+    Traceback (most recent call last):
+        ...
+    ValueError: unsupported checkpoint wire_profile
+    """
+    if "wire_profile" not in checkpoint:
+        return "genesis-anchor"
+    profile = checkpoint["wire_profile"]
+    if type(profile) is not int or profile != 2:
+        raise ValueError("unsupported checkpoint wire_profile")
+    return "genesis-anchor-current"
+
+
 def check(binary, genesis, checkpoint, other_genesis=None, issuer=None):
+    anchor = json.loads(checkpoint.read_bytes())
+    current = anchor_command(anchor) == "genesis-anchor-current"
+    if current and issuer is None:
+        raise ValueError("--issuer is required for the current genesis roster")
     original = genesis.read_bytes()
     digest = hashlib.sha256(original).hexdigest()
-    anchor = json.loads(checkpoint.read_bytes())
     count = len(anchor["epochs"][0]["roster"])
     with tempfile.TemporaryDirectory() as name:
         work = Path(name)
 
-        def verify(label, cp, block, pin, expected, key=None):
+        def verify(label, cp, block, pin, expected, key=issuer):
             args = [binary, "genesis-roster", cp, block, pin]
             if key is not None:
                 args.append(key)
@@ -29,7 +52,9 @@ def check(binary, genesis, checkpoint, other_genesis=None, issuer=None):
                 assert proc.returncode != 0 and not proc.stdout, (label, proc)
             print(f"{label}: {'matched Rust' if expected else 'refused'}")
 
-        verify("height-one roster", checkpoint, genesis, digest, True)
+        # A committed authority requires an independently pinned issuer. Keep
+        # that issuer on all mutation cases so they reach the intended check.
+        verify("roster without issuer", checkpoint, genesis, digest, not current, None)
         if issuer is not None:
             verify("pinned Ed25519 genesis issuer", checkpoint, genesis, digest, True, issuer)
             verify("different genesis issuer", checkpoint, genesis, digest, False, "00"*32)
@@ -67,6 +92,7 @@ def check(binary, genesis, checkpoint, other_genesis=None, issuer=None):
 
 def check_anchor(binary, genesis, checkpoint, issuer, chain_label, history=None):
     expected = json.loads(checkpoint.read_bytes())
+    command = anchor_command(expected)
     digest = hashlib.sha256(genesis.read_bytes()).hexdigest()
     clean = {**os.environ, "PATH": ""}
     with tempfile.TemporaryDirectory() as name:
@@ -75,7 +101,7 @@ def check_anchor(binary, genesis, checkpoint, issuer, chain_label, history=None)
         def create(folder, *, sha=digest, signer=issuer, result=expected["execution_result"],
                    label=chain_label, routing=None, success=True):
             folder.mkdir(exist_ok=True)
-            args = [binary, "genesis-anchor", genesis, sha, result, folder, label, signer]
+            args = [binary, command, genesis, sha, result, folder, label, signer]
             if routing is not None:
                 args.append(str(routing))
             proc = subprocess.run(args, env=clean, cwd=work, capture_output=True, timeout=120)

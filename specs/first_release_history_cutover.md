@@ -190,6 +190,14 @@ IROHA_CAPTURE_FIRST_RELEASE_HISTORY_DIR="$PWD/fixtures/core/first_release_histor
 Without the variable the capture writes to a scratch directory and the tracked
 fixture is untouched.
 
+The capture writes the height-one Makoto observer checkpoint inside the same
+manifest as the frames. Loading the fixture reconstructs the checkpoint from
+the pinned, executed genesis and the chain label. Its committee, layout and
+interval cover the successor slot authorized by genesis. The local
+`wire_profile` selects the peer's certificate reader and has no effect on
+consensus bytes. The inventory checks chain and genesis binding. Strict replay
+still has to verify each successor, its parent result and the final State.
+
 **Contract redeployment.** Admission compares a contract manifest's `code_hash`
 with the hash of the submitted bytecode and its `abi_hash` with the ABI V1 hash
 compiled into the node (`validate_manifest_hashes`); a mismatch stays a
@@ -428,6 +436,15 @@ through the checkpoint. Redeploy any contracts needed for access under the
 new ABI. Delete the import after adoption. The inventory records
 this declaration under `declared_cutovers`, which the guard does not check.
 This declaration changes no live network.
+
+**Local fixture cutover, 2026-12-20.** The aggregate signature collection
+introduced in `d4897c93dd` changed the stored CommitQC encoding. Four
+validators started afresh with empty stores and the deterministic node-test
+genesis. Its signed proposal retained its hash while the executed genesis
+changed. Both certified successors were recaptured because the second block
+binds the genesis result and the third includes its parent's certificate. The
+inventory pins the new history digest. This local fixture changes no live
+network.
 
 **Architecture review, 2026-12-13.** This first-release cutover replaces
 the prior synthetic history. Its signed execution policy no longer matches

@@ -246,7 +246,7 @@
   "pinned_history": {
     "manifest": "fixtures/core/first_release_history/manifest.json",
     "format": "iroha.first_release_history.pinned.v1",
-    "history_sha256": "8e9e95fdc8f2f4bc43e2b774e70046f72ddf383a7282c65da528c6783e80814a",
+    "history_sha256": "6aea495c9c5e749d37c8fbe1ee244b32eab4a8b4d865bbe6136a312e533f5fac",
     "generator": {
       "path": "crates/iroha_core/src/sumeragi/node/tests/history_cutover_tests.rs",
       "test": "capture_pinned_first_release_history"

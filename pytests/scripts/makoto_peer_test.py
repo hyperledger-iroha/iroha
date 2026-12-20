@@ -20,7 +20,8 @@ import sync
 
 @pytest.fixture
 def anchor():
-    return json.loads((ROOT / "tests/interop/makoto/observer_checkpoint.json").read_bytes())
+    manifest = json.loads((ROOT / "fixtures/core/first_release_history/manifest.json").read_bytes())
+    return manifest["observer_checkpoint"]
 
 
 def test_checkpoint_checks_order_and_interval(anchor):

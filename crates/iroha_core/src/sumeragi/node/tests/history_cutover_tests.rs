@@ -25,6 +25,9 @@ use sha2::{Digest as _, Sha256};
 
 use super::*;
 
+#[path = "history_cutover_tests/observer.rs"]
+mod observer;
+
 /// The pinned history: frames written by an earlier build and the State they replay to.
 const PINNED_HISTORY: &str = "fixtures/core/first_release_history";
 /// Format tag of the pinned history manifest.
@@ -750,6 +753,13 @@ fn load_pinned_history(dir: &Path) -> PinnedHistory {
         hex::encode(history.finalize()),
         text(&manifest, "history_sha256")
     );
+    let checkpoint =
+        observer::checkpoint(&frames[0], &text(&manifest, "chain_id"), &block_hashes[0])
+            .expect("reconstruct the observer bootstrap from the pinned genesis");
+    assert_eq!(
+        manifest["observer_checkpoint"], checkpoint,
+        "stale observer checkpoint"
+    );
     PinnedHistory {
         chain_id: text(&manifest, "chain_id")
             .parse()
@@ -938,6 +948,13 @@ fn write_pinned_history(
     manifest.insert("format".into(), Value::String(PINNED_FORMAT.into()));
     manifest.insert("chain_id".into(), Value::String(chain.chain_id.to_string()));
     manifest.insert("validators".into(), number(chain.keys.len() as u64));
+    let checkpoint = observer::checkpoint(
+        &frames[0],
+        &chain.chain_id.to_string(),
+        &text(&blocks[0], "block_hash"),
+    )
+    .expect("derive the observer checkpoint from the captured genesis");
+    manifest.insert("observer_checkpoint".into(), checkpoint);
     manifest.insert("blocks".into(), Value::Array(blocks));
     manifest.insert("history_sha256".into(), Value::String(history.clone()));
     manifest.insert(

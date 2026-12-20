@@ -251,6 +251,14 @@ def pinned_manifest(frames: tuple[bytes, ...] = FRAMES) -> dict:
         )
     return {
         "format": "iroha.first_release_history.pinned.v1",
+        "chain_id": "test",
+        "observer_checkpoint": {
+            "height": 1,
+            "wire_profile": 2,
+            "block_hash": blocks[0]["block_hash"],
+            "genesis_hash": blocks[0]["block_hash"],
+            "chain_id_hex": b"test".hex(),
+        },
         "blocks": blocks,
         "history_sha256": history.hexdigest(),
     }
@@ -1390,6 +1398,14 @@ def test_pinned_history_is_bound_to_its_manifest_and_to_the_inventory(tree: Path
         (lambda manifest: manifest["blocks"][1].update(file="../block-2.wire"), "out of order or misnamed"),
         (lambda manifest: manifest["blocks"][1].update(file="block-9.wire"), "pinned frame is missing"),
         (lambda manifest: manifest["blocks"][0].update(bytes=1), "differs from the digest"),
+        (lambda manifest: manifest["blocks"].__setitem__(0, None), "each pinned block"),
+        (lambda manifest: manifest.pop("observer_checkpoint"), "observer checkpoint"),
+        (lambda manifest: manifest["observer_checkpoint"].update(height=2), "observer checkpoint"),
+        (lambda manifest: manifest["observer_checkpoint"].update(wire_profile=1), "observer checkpoint"),
+        (lambda manifest: manifest["observer_checkpoint"].update(wire_profile=2.0), "observer checkpoint"),
+        (lambda manifest: manifest["observer_checkpoint"].update(block_hash="ab" * 32), "observer checkpoint"),
+        (lambda manifest: manifest["observer_checkpoint"].update(genesis_hash="ab" * 32), "observer checkpoint"),
+        (lambda manifest: manifest.update(chain_id="another chain"), "observer checkpoint"),
         (lambda manifest: manifest.pop("blocks"), "unreadable pinned history manifest"),
     ],
 )
