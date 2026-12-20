@@ -4,6 +4,10 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
 
 ## [Unreleased]
 
+- Support hashing and submitting signed standalone `Executable::ContractCall`
+  transactions in the browser. Validate the contract invocation, gas limit
+  and authority witness using the same rules as signed contract batches.
+
 - Account-ID commitment, series step 6 (specs/account_id_commitment.md sections 5 and 6):
   `SignedTransaction` carries the authority witness as its fourth field; the browser codec
   writes `Single { algorithm, key }` and refuses a transaction whose witness is not one
