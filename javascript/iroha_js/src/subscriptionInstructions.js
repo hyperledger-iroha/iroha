@@ -62,13 +62,14 @@ function checkRevision(decoded, id, action, immediate) {
   const number = BigInt(revision[2]);
   const max = (1n << 64n) - 1n;
   requireBinding(number <= max, "revision number");
-  if (immediate) return;
+  if (immediate) return revision[1] === "pause";
   requireBinding(number < max && (revision[1] === "pause") === (action === "resume"),
     "source revision");
   const key = `subscription_${action === "pause" ? "pause" : "live"}_${number + 1n}`;
-  requireBinding(sameJson(decoded[2], {
+  requireBinding(sameJson(decoded[3], {
     SetKeyValue: { Nft: { object: id, key, value: true } },
   }), "successor revision");
+  return revision[1] === "pause";
 }
 
 export function validateSubscriptionInstructions(draft, request, nativeRuntime, networkPrefix) {
@@ -109,7 +110,7 @@ export function validateSubscriptionInstructions(draft, request, nativeRuntime, 
     requireBinding(sameJson(details.cancel_mode, request.cancel_mode ?? null), "cancellation mode");
     requireBinding(charge ? op === "register" || op === "replace"
       : op === "none" || (!guard && op === "unregister"), "billing trigger operation");
-    const count = (immediate ? 2 : 3) + (remove || guard ? 2 : 0) + Number(charge);
+    const count = (immediate ? 3 : 4) + (remove || guard ? 2 : 0) + Number(charge);
     requireBinding(frames.length === count, "action instruction count");
   }
 
@@ -131,7 +132,9 @@ export function validateSubscriptionInstructions(draft, request, nativeRuntime, 
       Register: { Nft: { id, content: { subscription: state, subscription_live_0: true } } },
     }), "subscription registration");
     if (usage) {
-      inspect(2, draft.usage_trigger_id, { kind: "usage", trigger_id: draft.usage_trigger_id });
+      inspect(2, draft.usage_trigger_id, {
+        kind: "usage", trigger_id: draft.usage_trigger_id, subscription_id: id,
+      });
     }
     if (grant) {
       requireBinding(sameJson(decoded[3], {
@@ -142,12 +145,24 @@ export function validateSubscriptionInstructions(draft, request, nativeRuntime, 
       }), "provider usage permission");
     }
   } else {
-    requireBinding(sameJson(decoded[0], {
-      SetKeyValue: { Nft: { object: id, key: "subscription", value: state } },
-    }), "subscription state update");
-    checkRevision(decoded, id, action, immediate);
+    const paused = checkRevision(decoded, id, action, immediate);
+    const update = decoded[0]?.Register?.Trigger;
+    requireBinding(typeof update?.id === "string" && update.id !== trigger, "owner guard ID");
+    // The native inspector rebuilds the full program and derives the allowed
+    // transitions from its NFT snapshot, including the invoice and usage.
+    const owner = _createNoritoInstructionApi(nativeRuntime)
+      .inspectSubscriptionTriggerAction(update.action, networkPrefix);
+    requireBinding(Array.isArray(owner?.actions) && owner.actions.includes(action)
+      && sameJson(owner, {
+        version: 1, authority: request.authority, kind: "owner",
+        trigger_id: update.id, subscription_id: id, paused, actions: owner.actions,
+        resulting_subscription: state,
+      }), "owner trigger action");
+    requireBinding(sameJson(decoded[2], {
+      ExecuteTrigger: { trigger: update.id, args: {} },
+    }), "owner guard invocation");
     if (remove || guard) {
-      const index = immediate ? 2 : 3;
+      const index = immediate ? 3 : 4;
       const binding = { object: trigger, key: `subscription_binding_${suffix}` };
       requireBinding(sameJson(decoded[index], { RemoveKeyValue: { Trigger: binding } }),
         "billing binding removal");

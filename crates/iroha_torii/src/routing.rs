@@ -61127,7 +61127,7 @@ fn subscription_action_draft_response(
     authority: AccountId,
     action: &'static str,
     subscription_id: NftId,
-    (resulting_subscription, revision): (SubscriptionState, SubscriptionRevision),
+    (resulting_subscription, revision, mut content): (SubscriptionState, SubscriptionRevision, Metadata),
     (billing_trigger_existed, billing_trigger_included): (bool, bool),
     (effective_charge_ms, cancel_mode): (Option<u64>, Option<SubscriptionCancelMode>),
     trigger_instructions: Vec<InstructionBox>,
@@ -61136,18 +61136,37 @@ fn subscription_action_draft_response(
         return Err(conversion_error("subscription owner must be the recorded subscriber".into()));
     }
     let billing_trigger_id = resulting_subscription.billing_trigger_id.clone();
-    // All owner actions write the row and consume the exact key in one
-    // transaction. A missing key rolls back the row, including its status.
+    // The revision rejects competing owner drafts. Callbacks can change the
+    // row or invoice without changing that key, so also bind the entire NFT
+    // as it must appear after consuming the key. A failed call rolls back
+    // both its registration and the revision removal.
+    if content.remove(&revision.key()).is_none() {
+        return Err(conversion_error("missing subscription revision".into()));
+    }
+    let expected = Nft {
+        id: subscription_id.clone(),
+        content,
+        owned_by: authority.clone(),
+    };
+    let operation = if action == "charge_now" { "charge-now" } else { action };
+    if !iroha_torii_shared::subscriptions::owner::permits(
+        &expected, revision.paused, operation, &resulting_subscription,
+    ) {
+        return Err(conversion_error("invalid subscription transition or invoice".into()));
+    }
+    let guard = iroha_torii_shared::subscriptions::owner::build(&expected, &resulting_subscription)
+        .ok_or_else(|| conversion_error("invalid subscription update".into()))?;
+    let guard_id = guard.id.clone();
+    if guard_id == billing_trigger_id {
+        return Err(conversion_error("subscription guard conflicts with billing trigger".into()));
+    }
     let mut instructions = vec![
-        InstructionBox::from(SetKeyValue::nft(
-            subscription_id.clone(),
-            (*SUBSCRIPTION_KEY).clone(),
-            IrohaJson::new(resulting_subscription.clone()),
-        )),
+        InstructionBox::from(Register::trigger(guard)),
         InstructionBox::from(iroha_data_model::isi::RemoveKeyValue::nft(
             subscription_id.clone(),
             revision.key(),
         )),
+        InstructionBox::from(ExecuteTrigger::new(guard_id)),
     ];
     // Immediate cancellation remains possible at the last revision.
     if cancel_mode != Some(SubscriptionCancelMode::Immediate) {
@@ -61241,20 +61260,21 @@ fn build_billing_trigger(
 fn build_usage_trigger(
     trigger_id: TriggerId,
     authority: AccountId,
-) -> Trigger {
+    subscription_id: &NftId,
+) -> Result<Trigger> {
     use iroha_data_model::events::execute_trigger::ExecuteTriggerEventFilter;
+    let program = iroha_torii_shared::subscriptions::usage::program(subscription_id)
+        .ok_or_else(|| conversion_error("invalid subscription usage target".into()))?;
     let action = Action::new(
-        Executable::Ivm(ivm_syscall_program(
-            ivm::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-        )),
+        Executable::Ivm(IvmBytecode::from_compiled(program)),
         Repeats::Indefinitely,
         authority.clone(),
         ExecuteTriggerEventFilter::new()
             .for_trigger(trigger_id.clone())
             .under_authority(authority),
     )
-    .expect("trigger action fixture satisfies validation invariants");
-    Trigger::new(trigger_id, action)
+    .map_err(|_| conversion_error("invalid subscription usage trigger".into()))?;
+    Ok(Trigger::new(trigger_id, action))
 }
 #[iroha_futures::telemetry_future]
 pub async fn handle_post_v1_subscription_plan(
@@ -61325,6 +61345,68 @@ fn subscription_draft_plan(
     Ok(plan)
 }
 
+// Registering an NFT and changing its metadata are separate permissions.
+// A new subscription needs both so its callbacks and owner actions can
+// update the NFT. Core checks each instruction against live state again.
+fn ensure_subscription_nft_access(
+    world: &impl WorldReadOnly,
+    authority: &AccountId,
+    id: &NftId,
+    registering: bool,
+) -> Result<()> {
+    use iroha_executor_data_model::permission::nft::{CanModifyNftMetadata, CanRegisterNft};
+
+    let domain = world
+        .domain(id.domain())
+        .map_err(|_| conversion_error("subscription NFT domain not found".into()))?;
+    if domain.owned_by() == authority {
+        return Ok(());
+    }
+    if registering
+        && !crate::torii_account_has_permission(
+            world,
+            authority,
+            &CanRegisterNft { domain: id.domain().clone() }.into(),
+        )
+    {
+        return Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(
+            "subscription creation requires CanRegisterNft for the NFT domain".into(),
+        )));
+    }
+    if !crate::torii_account_has_permission(
+        world,
+        authority,
+        &CanModifyNftMetadata { nft: id.clone() }.into(),
+    ) {
+        return Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(
+            "subscription updates require CanModifyNftMetadata for this NFT".into(),
+        )));
+    }
+    Ok(())
+}
+
+fn subscription_owner_snapshot(
+    world: &impl WorldReadOnly,
+    authority: &AccountId,
+    id: &NftId,
+) -> Result<(SubscriptionState, SubscriptionRevision, Metadata)> {
+    let nft = world
+        .nfts()
+        .get(id)
+        .ok_or_else(|| conversion_error("subscription nft not found".into()))?;
+    if &nft.owned_by != authority {
+        return Err(conversion_error("subscription owner must match authority".into()));
+    }
+    let row = subscription_state_from_metadata(&nft.content)?
+        .ok_or_else(|| conversion_error("subscription metadata missing".into()))?;
+    if &row.subscriber != authority {
+        return Err(conversion_error("subscription owner must be the recorded subscriber".into()));
+    }
+    let revision = subscription_revision(&row, &nft.content)?;
+    ensure_subscription_nft_access(world, authority, id, false)?;
+    Ok((row, revision, nft.content.clone()))
+}
+
 // A failed attempt can still be inside the grace period and appear Active.
 // Do not replace its retry or discard its period when changing the schedule.
 fn ensure_no_pending_invoice(row: &SubscriptionState, metadata: &Metadata) -> Result<()> {
@@ -61386,6 +61468,7 @@ pub async fn handle_post_v1_subscription_create(
         {
             return Err(conversion_error("subscription trigger ID already registered".into()));
         }
+        ensure_subscription_nft_access(&world, &authority, &subscription_id, true)?;
         (
             plan,
             charge_at_ms,
@@ -61433,7 +61516,8 @@ pub async fn handle_post_v1_subscription_create(
             build_usage_trigger(
                 usage_trigger_id.clone(),
                 authority.clone(),
-            ),
+                &subscription_id,
+            )?,
         )));
     }
     let provider_usage_grant_included = usage_trigger_id.is_some()
@@ -61574,27 +61658,16 @@ pub async fn handle_post_v1_subscription_pause(
         ));
     }
     let authority: AccountId = authority;
-    let (mut subscription_state, revision, owner, billing_trigger_exists) = {
+    let (mut subscription_state, revision, content, billing_trigger_exists) = {
         let world = state.world_view();
-        let nft = world
-            .nfts()
-            .get(&subscription_id)
-            .ok_or_else(|| conversion_error("subscription nft not found".to_string()))?;
-        let subscription_state = subscription_state_from_metadata(&nft.content)?
-            .ok_or_else(|| conversion_error("subscription metadata missing".to_string()))?;
-        let owner = nft.owned_by.clone();
-        let revision = subscription_revision(&subscription_state, &nft.content)?;
-        ensure_no_pending_invoice(&subscription_state, &nft.content)?;
+        let (subscription_state, revision, content) =
+            subscription_owner_snapshot(&world, &authority, &subscription_id)?;
+        ensure_no_pending_invoice(&subscription_state, &content)?;
         let billing_trigger_exists = subscription_billing_trigger_exists(
-            &world, &subscription_id, &subscription_state, &owner, false,
+            &world, &subscription_id, &subscription_state, &authority, false,
         )?;
-        (subscription_state, revision, owner, billing_trigger_exists)
+        (subscription_state, revision, content, billing_trigger_exists)
     };
-    if owner != authority {
-        return Err(conversion_error(
-            "subscription owner must match authority".to_string(),
-        ));
-    }
     if matches!(
         subscription_state.status,
         SubscriptionStatus::Paused | SubscriptionStatus::Canceled | SubscriptionStatus::Suspended
@@ -61615,7 +61688,7 @@ pub async fn handle_post_v1_subscription_pause(
         authority,
         "pause",
         subscription_id,
-        (subscription_state, revision),
+        (subscription_state, revision, content),
         (billing_trigger_exists, false),
         (None, None),
         instructions,
@@ -61638,31 +61711,20 @@ pub async fn handle_post_v1_subscription_resume(
         ));
     }
     let authority: AccountId = authority;
-    let (mut subscription_state, revision, owner, plan, billing_trigger_exists) = {
+    let (mut subscription_state, revision, content, plan, billing_trigger_exists) = {
         let world = state.world_view();
-        let nft = world
-            .nfts()
-            .get(&subscription_id)
-            .ok_or_else(|| conversion_error("subscription nft not found".to_string()))?;
-        let subscription_state = subscription_state_from_metadata(&nft.content)?
-            .ok_or_else(|| conversion_error("subscription metadata missing".to_string()))?;
-        let owner = nft.owned_by.clone();
-        let revision = subscription_revision(&subscription_state, &nft.content)?;
-        ensure_no_pending_invoice(&subscription_state, &nft.content)?;
+        let (subscription_state, revision, content) =
+            subscription_owner_snapshot(&world, &authority, &subscription_id)?;
+        ensure_no_pending_invoice(&subscription_state, &content)?;
         let plan = subscription_draft_plan(&world, &subscription_state.plan_id)?;
         if plan.provider != subscription_state.provider {
             return Err(conversion_error("subscription provider must match the plan".into()));
         }
         let billing_trigger_exists = subscription_billing_trigger_exists(
-            &world, &subscription_id, &subscription_state, &owner, false,
+            &world, &subscription_id, &subscription_state, &authority, false,
         )?;
-        (subscription_state, revision, owner, plan, billing_trigger_exists)
+        (subscription_state, revision, content, plan, billing_trigger_exists)
     };
-    if owner != authority {
-        return Err(conversion_error(
-            "subscription owner must match authority".to_string(),
-        ));
-    }
     if subscription_state.status != SubscriptionStatus::Paused {
         return Err(conversion_error("subscription is not paused".to_string()));
     }
@@ -61691,7 +61753,7 @@ pub async fn handle_post_v1_subscription_resume(
         authority,
         "resume",
         subscription_id,
-        (subscription_state, revision),
+        (subscription_state, revision, content),
         (billing_trigger_exists, true),
         (Some(next_charge_ms), None),
         instructions,
@@ -61714,30 +61776,19 @@ pub async fn handle_post_v1_subscription_cancel(
         ));
     }
     let authority: AccountId = authority;
-    let (mut subscription_state, revision, owner, billing_trigger_exists) = {
+    let (mut subscription_state, revision, content, billing_trigger_exists) = {
         let world = state.world_view();
-        let nft = world
-            .nfts()
-            .get(&subscription_id)
-            .ok_or_else(|| conversion_error("subscription nft not found".to_string()))?;
-        let subscription_state = subscription_state_from_metadata(&nft.content)?
-            .ok_or_else(|| conversion_error("subscription metadata missing".to_string()))?;
-        let owner = nft.owned_by.clone();
-        let revision = subscription_revision(&subscription_state, &nft.content)?;
+        let (subscription_state, revision, content) =
+            subscription_owner_snapshot(&world, &authority, &subscription_id)?;
         let immediate = cancel_mode == Some(SubscriptionCancelMode::Immediate);
         let billing_trigger_exists = subscription_billing_trigger_exists(
-            &world, &subscription_id, &subscription_state, &owner, immediate,
+            &world, &subscription_id, &subscription_state, &authority, immediate,
         )?;
         if cancel_mode == Some(SubscriptionCancelMode::PeriodEnd) && !billing_trigger_exists {
             return Err(conversion_error("subscription requires its live billing trigger".into()));
         }
-        (subscription_state, revision, owner, billing_trigger_exists)
+        (subscription_state, revision, content, billing_trigger_exists)
     };
-    if owner != authority {
-        return Err(conversion_error(
-            "subscription owner must match authority".to_string(),
-        ));
-    }
     let cancel_mode = cancel_mode
         .ok_or_else(|| conversion_error("cancel requires an explicit `cancel_mode`".to_string()))?;
     let mut instructions = Vec::new();
@@ -61771,7 +61822,7 @@ pub async fn handle_post_v1_subscription_cancel(
         authority,
         "cancel",
         subscription_id,
-        (subscription_state, revision),
+        (subscription_state, revision, content),
         (unregisters_billing_trigger, false),
         (None, Some(cancel_mode)),
         instructions,
@@ -61794,28 +61845,17 @@ pub async fn handle_post_v1_subscription_keep(
         ));
     }
     let authority: AccountId = authority;
-    let (mut subscription_state, revision, owner) = {
+    let (mut subscription_state, revision, content) = {
         let world = state.world_view();
-        let nft = world
-            .nfts()
-            .get(&subscription_id)
-            .ok_or_else(|| conversion_error("subscription nft not found".to_string()))?;
-        let subscription_state = subscription_state_from_metadata(&nft.content)?
-            .ok_or_else(|| conversion_error("subscription metadata missing".to_string()))?;
-        let owner = nft.owned_by.clone();
-        let revision = subscription_revision(&subscription_state, &nft.content)?;
+        let (subscription_state, revision, content) =
+            subscription_owner_snapshot(&world, &authority, &subscription_id)?;
         if !subscription_billing_trigger_exists(
-            &world, &subscription_id, &subscription_state, &owner, false,
+            &world, &subscription_id, &subscription_state, &authority, false,
         )? {
             return Err(conversion_error("subscription requires its live billing trigger".into()));
         }
-        (subscription_state, revision, owner)
+        (subscription_state, revision, content)
     };
-    if owner != authority {
-        return Err(conversion_error(
-            "subscription owner must match authority".to_string(),
-        ));
-    }
     if !subscription_state.cancel_at_period_end {
         return Err(conversion_error(
             "subscription is not scheduled to cancel at period end".to_string(),
@@ -61835,7 +61875,7 @@ pub async fn handle_post_v1_subscription_keep(
         authority,
         "keep",
         subscription_id,
-        (subscription_state, revision),
+        (subscription_state, revision, content),
         (false, false),
         (None, None),
         Vec::new(),
@@ -61858,31 +61898,20 @@ pub async fn handle_post_v1_subscription_charge_now(
         ));
     }
     let authority: AccountId = authority;
-    let (mut subscription_state, revision, owner, billing, billing_trigger_exists) = {
+    let (mut subscription_state, revision, content, billing, billing_trigger_exists) = {
         let world = state.world_view();
-        let nft = world
-            .nfts()
-            .get(&subscription_id)
-            .ok_or_else(|| conversion_error("subscription nft not found".to_string()))?;
-        let subscription_state = subscription_state_from_metadata(&nft.content)?
-            .ok_or_else(|| conversion_error("subscription metadata missing".to_string()))?;
-        let owner = nft.owned_by.clone();
-        let revision = subscription_revision(&subscription_state, &nft.content)?;
-        ensure_no_pending_invoice(&subscription_state, &nft.content)?;
+        let (subscription_state, revision, content) =
+            subscription_owner_snapshot(&world, &authority, &subscription_id)?;
+        ensure_no_pending_invoice(&subscription_state, &content)?;
         let plan = subscription_draft_plan(&world, &subscription_state.plan_id)?;
         if plan.provider != subscription_state.provider {
             return Err(conversion_error("subscription provider must match the plan".into()));
         }
         let billing_trigger_exists = subscription_billing_trigger_exists(
-            &world, &subscription_id, &subscription_state, &owner, false,
+            &world, &subscription_id, &subscription_state, &authority, false,
         )?;
-        (subscription_state, revision, owner, plan.billing, billing_trigger_exists)
+        (subscription_state, revision, content, plan.billing, billing_trigger_exists)
     };
-    if owner != authority {
-        return Err(conversion_error(
-            "subscription owner must match authority".to_string(),
-        ));
-    }
     if matches!(
         subscription_state.status,
         SubscriptionStatus::Paused | SubscriptionStatus::Canceled | SubscriptionStatus::Suspended
@@ -61916,7 +61945,7 @@ pub async fn handle_post_v1_subscription_charge_now(
         authority,
         "charge_now",
         subscription_id,
-        (subscription_state, revision),
+        (subscription_state, revision, content),
         (billing_trigger_exists, true),
         (Some(charge_at_ms), None),
         instructions,

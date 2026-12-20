@@ -5843,6 +5843,7 @@ dependencies = [
  "iroha_model_base",
  "iroha_primitives",
  "iroha_schema",
+ "ivm_abi",
  "norito",
  "rand 0.10.3",
  "reqwest",

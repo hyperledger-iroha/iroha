@@ -24,11 +24,12 @@ use iroha_data_model::{
     nft::{Nft, NftId},
     proof::{ProofAttachment, ProofBox, VerifyingKeyId},
     subscription::{
-        SUBSCRIPTION_METADATA_KEY, SUBSCRIPTION_PLAN_METADATA_KEY,
-        SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionBillFor, SubscriptionBilling,
-        SubscriptionCadence, SubscriptionFixedPeriodCadence, SubscriptionFixedPricing,
-        SubscriptionPlan, SubscriptionPricing, SubscriptionState, SubscriptionStatus,
-        SubscriptionTriggerRef, SubscriptionUsageDelta,
+        SUBSCRIPTION_INVOICE_METADATA_KEY, SUBSCRIPTION_METADATA_KEY,
+        SUBSCRIPTION_PLAN_METADATA_KEY, SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionBillFor,
+        SubscriptionBilling, SubscriptionCadence, SubscriptionFixedPeriodCadence,
+        SubscriptionFixedPricing, SubscriptionInvoice, SubscriptionInvoiceStatus, SubscriptionPlan,
+        SubscriptionPricing, SubscriptionState, SubscriptionStatus, SubscriptionTriggerRef,
+        SubscriptionUsageDelta,
     },
     transaction::{
         Executable, FeeChargeKind, FeeChargeLimit, FeePaymentIntent, IvmBytecode,
@@ -317,19 +318,45 @@ fn revision(number: u64, paused: bool) -> wire::SubscriptionRevision {
 }
 
 fn action_prefix(row: &SubscriptionState, action: &str) -> Vec<InstructionBox> {
+    owner_prefix(row, action, revision(7, action == "resume"))
+}
+
+fn owner_nft(id: NftId, source: &SubscriptionState) -> Nft {
+    let mut content = Metadata::default();
+    content.insert(
+        SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
+        Json::new(source.clone()),
+    );
+    Nft {
+        id,
+        content,
+        owned_by: source.subscriber.clone(),
+    }
+}
+
+fn owner_prefix(
+    row: &SubscriptionState,
+    action: &str,
+    current: wire::SubscriptionRevision,
+) -> Vec<InstructionBox> {
+    let mut source = state(&row.subscriber);
+    if current.paused {
+        source.status = SubscriptionStatus::Paused;
+    }
+    if action == "keep" {
+        source.cancel_at_period_end = true;
+        source.cancel_at_ms = Some(source.current_period_end_ms);
+    }
+    let guard = wire::owner::build(&owner_nft(id(), &source), row).unwrap();
+    let execute = ExecuteTrigger::new(guard.id().clone());
     let mut instructions = vec![
-        SetKeyValue::nft(
-            id(),
-            SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
-            Json::new(row.clone()),
-        )
-        .into(),
-        RemoveKeyValue::nft(id(), revision(7, action == "resume").key()).into(),
+        Register::trigger(guard).into(),
+        RemoveKeyValue::nft(id(), current.key()).into(),
+        execute.into(),
     ];
     if row.status != SubscriptionStatus::Canceled {
-        instructions.push(
-            SetKeyValue::nft(id(), revision(8, action == "pause").key(), Json::new(true)).into(),
-        );
+        let next = current.next(action == "pause").unwrap();
+        instructions.push(SetKeyValue::nft(id(), next.key(), Json::new(true)).into());
     }
     instructions
 }
@@ -1139,7 +1166,7 @@ async fn creation_rejects_duplicate_trigger_ids_after_resolution() {
             .extend(framed(vec![usage_registration(
                 &base.account,
                 &conflict,
-                wire::SUBSCRIPTION_USAGE_PROGRAM.to_vec(),
+                wire::usage::program(&id()).unwrap(),
             )]));
         let (client, _, _) = attach(base, move |_| Ok(json(&response)), Duration::ZERO);
         let account = client.account_client().unwrap();
@@ -1184,6 +1211,7 @@ async fn creation_binds_billing_and_usage_to_their_exact_programs() {
         "exact",
         "billing_runs_usage",
         "usage_runs_billing",
+        "usage_for_other_subscription",
         "billing_header",
         "usage_header",
         "billing_trailing_word",
@@ -1192,11 +1220,15 @@ async fn creation_binds_billing_and_usage_to_their_exact_programs() {
         "usage_truncated",
     ] {
         let mut billing = wire::SUBSCRIPTION_BILLING_PROGRAM.to_vec();
-        let mut usage = wire::SUBSCRIPTION_USAGE_PROGRAM.to_vec();
+        let mut usage = wire::usage::program(&id()).unwrap();
         match change {
             "exact" => {}
             "billing_runs_usage" => billing.clone_from(&usage),
             "usage_runs_billing" => usage.clone_from(&billing),
+            "usage_for_other_subscription" => {
+                let other = "sub-2$subscriptions.universal".parse().unwrap();
+                usage = wire::usage::program(&other).unwrap();
+            }
             "billing_header" => billing[0] ^= 1,
             "usage_header" => usage[0] ^= 1,
             "billing_trailing_word" => billing.extend_from_slice(&[0; 4]),
@@ -1250,6 +1282,174 @@ async fn creation_binds_billing_and_usage_to_their_exact_programs() {
 }
 
 #[tokio::test]
+async fn owner_action_authenticates_registration_and_argument_free_invocation() {
+    for change in [
+        "registration_id",
+        "billing_id",
+        "executable",
+        "repeats",
+        "metadata",
+        "call_id",
+        "arguments",
+        "write_instead_of_call",
+        "extra_call",
+    ] {
+        let base = client_with_base_url(base_url());
+        let request = wire::SubscriptionActionRequest {
+            authority: base.account.clone(),
+            charge_at_ms: None,
+            cancel_mode: None,
+        };
+        let mut response = action_response(&base.account, "pause", &request);
+        let row = &response.details.resulting_subscription;
+        let mut guard = wire::owner::build(&owner_nft(id(), &state(&base.account)), row).unwrap();
+        let mut call = ExecuteTrigger::new(guard.id().clone());
+        let mut instructions = action_prefix(row, "pause");
+        let expected = match change {
+            "call_id" | "arguments" | "write_instead_of_call" => "subscription_owner_invocation",
+            "extra_call" => "instruction_count",
+            _ => "subscription_owner_guard",
+        };
+        match change {
+            "registration_id" => guard.id = "sub-2-guard".parse().unwrap(),
+            "billing_id" => {
+                guard.id = row.billing_trigger_id.clone();
+                call = ExecuteTrigger::new(guard.id().clone());
+            }
+            "executable" => {
+                guard.action.executable = Executable::Ivm(IvmBytecode::from_compiled(
+                    wire::usage::program(&id()).unwrap(),
+                ));
+            }
+            "repeats" => guard.action.repeats = Repeats::Indefinitely,
+            "metadata" => {
+                guard
+                    .action
+                    .metadata
+                    .insert("extra".parse().unwrap(), Json::new(true));
+            }
+            "call_id" => call = ExecuteTrigger::new(row.billing_trigger_id.clone()),
+            "arguments" => call = call.with_args(norito::json!({"extra": true})),
+            "write_instead_of_call" => {}
+            "extra_call" => instructions.push(call.clone().into()),
+            _ => unreachable!(),
+        }
+        instructions[0] = Register::trigger(guard).into();
+        instructions[2] = if change == "write_instead_of_call" {
+            SetKeyValue::nft(
+                id(),
+                SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
+                Json::new(row.clone()),
+            )
+            .into()
+        } else {
+            call.into()
+        };
+        response.tx_instructions = framed(instructions);
+        let (client, _, _) = attach(base, move |_| Ok(json(&response)), Duration::ZERO);
+        let account = client.account_client().unwrap();
+        let result = account.subscriptions().prepare_pause(&id()).await;
+        assert!(
+            matches!(result, Err(Error::ResponseBinding { field, .. }) if field == expected),
+            "{change}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn guarded_pause_binds_the_snapshot_and_only_authorizes_the_status_change() {
+    for change in [
+        "paid",
+        "failed",
+        "invalid_invoice",
+        "different_nft",
+        "different_authority",
+        "different_result",
+        "other_source_status",
+        "overwritten_schedule",
+    ] {
+        let base = client_with_base_url(base_url());
+        let request = wire::SubscriptionActionRequest {
+            authority: base.account.clone(),
+            charge_at_ms: None,
+            cancel_mode: None,
+        };
+        let mut response = action_response(&base.account, "pause", &request);
+        let mut source = state(&base.account);
+        let mut write = response.details.resulting_subscription.clone();
+        let mut target = id();
+        match change {
+            "different_nft" => target = "other$subscriptions.universal".parse().unwrap(),
+            "different_authority" => {
+                source.subscriber = client_with_base_url(base_url()).account;
+                write.subscriber = source.subscriber.clone();
+            }
+            "different_result" => write.next_charge_ms += 1,
+            "other_source_status" => source.status = SubscriptionStatus::Suspended,
+            "overwritten_schedule" => {
+                write.next_charge_ms += 1;
+                response.details.resulting_subscription = write.clone();
+            }
+            _ => {}
+        }
+        let mut expected = owner_nft(target, &source);
+        if matches!(change, "paid" | "failed" | "invalid_invoice") {
+            let invoice = SubscriptionInvoice {
+                subscription_nft_id: id(),
+                period_start_ms: 0,
+                period_end_ms: 1000,
+                attempted_at_ms: 1000,
+                amount: Quantity::from(5_u32),
+                asset_definition: plan_id(),
+                status: if change == "paid" {
+                    SubscriptionInvoiceStatus::Paid
+                } else {
+                    SubscriptionInvoiceStatus::Failed
+                },
+                tx_hash: None,
+            };
+            let value = if change == "invalid_invoice" {
+                Json::new(false)
+            } else {
+                Json::new(invoice)
+            };
+            expected
+                .content
+                .insert(SUBSCRIPTION_INVOICE_METADATA_KEY.parse().unwrap(), value);
+        }
+        // Both instructions are internally consistent and use a genuine guard.
+        // Binding the request and permitted transition is still the SDK's job.
+        let guard = wire::owner::build(&expected, &write).unwrap();
+        let call = ExecuteTrigger::new(guard.id().clone());
+        let mut instructions = action_prefix(&response.details.resulting_subscription, "pause");
+        instructions[0] = Register::trigger(guard).into();
+        instructions[2] = call.into();
+        response.tx_instructions = framed(instructions.clone());
+        let (client, _, _) = attach(base, move |_| Ok(json(&response)), Duration::ZERO);
+        let account = client.account_client().unwrap();
+        let result = account.subscriptions().prepare_pause(&id()).await;
+        if change == "paid" {
+            let SubscriptionDraftArtifact::Instructions(actual) = result.unwrap().into_artifact()
+            else {
+                panic!("expected a guarded pause");
+            };
+            assert_eq!(actual, instructions);
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::ResponseBinding {
+                        field: "subscription_owner_guard",
+                        ..
+                    })
+                ),
+                "{change}: {result:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn pause_requires_the_exact_next_revision_on_the_same_nft() {
     for (change, expected) in [
         ("missing", "instruction_count"),
@@ -1276,7 +1476,7 @@ async fn pause_requires_the_exact_next_revision_on_the_same_nft() {
         let mut instructions = action_prefix(&response.details.resulting_subscription, "pause");
         match change {
             "missing" => {
-                instructions.remove(2);
+                instructions.remove(3);
             }
             "paused_source" => {
                 instructions[1] = RemoveKeyValue::nft(id(), revision(7, true).key()).into()
@@ -1299,7 +1499,7 @@ async fn pause_requires_the_exact_next_revision_on_the_same_nft() {
             "out_of_order" => instructions.swap(1, 2),
             "overflow" => {
                 instructions[1] = RemoveKeyValue::nft(id(), revision(u64::MAX, false).key()).into();
-                instructions[2] =
+                instructions[3] =
                     SetKeyValue::nft(id(), revision(0, true).key(), Json::new(true)).into();
             }
             _ => {
@@ -1314,7 +1514,7 @@ async fn pause_requires_the_exact_next_revision_on_the_same_nft() {
                     "skipped" => revision(9, true).key(),
                     _ => revision(8, change != "live").key(),
                 };
-                instructions[2] =
+                instructions[3] =
                     SetKeyValue::nft(target, key, Json::new(change != "wrong_value")).into();
             }
         }
@@ -1331,7 +1531,14 @@ async fn pause_requires_the_exact_next_revision_on_the_same_nft() {
 
 #[tokio::test]
 async fn immediate_cancel_consumes_either_revision_without_writing_a_successor() {
-    for change in ["live", "paused", "maximum", "missing", "successor"] {
+    for change in [
+        "live",
+        "paused",
+        "maximum",
+        "mismatch",
+        "missing",
+        "successor",
+    ] {
         let base = client_with_base_url(base_url());
         let request = wire::SubscriptionActionRequest {
             authority: base.account.clone(),
@@ -1345,7 +1552,10 @@ async fn immediate_cancel_consumes_either_revision_without_writing_a_successor()
             "live" => {}
             "paused" | "maximum" => {
                 let number = if change == "maximum" { u64::MAX } else { 7 };
-                instructions[1] = RemoveKeyValue::nft(id(), revision(number, true).key()).into();
+                instructions = owner_prefix(row, "cancel", revision(number, true));
+            }
+            "mismatch" => {
+                instructions[1] = RemoveKeyValue::nft(id(), revision(7, true).key()).into();
             }
             "missing" => {
                 instructions.remove(1);
@@ -1364,14 +1574,13 @@ async fn immediate_cancel_consumes_either_revision_without_writing_a_successor()
         if matches!(change, "live" | "paused" | "maximum") {
             result.unwrap();
         } else {
+            let expected = if change == "mismatch" {
+                "subscription_owner_guard"
+            } else {
+                "instruction_count"
+            };
             assert!(
-                matches!(
-                    result,
-                    Err(Error::ResponseBinding {
-                        field: "instruction_count",
-                        ..
-                    })
-                ),
+                matches!(result, Err(Error::ResponseBinding { field, .. }) if field == expected),
                 "{change}: {result:?}"
             );
         }
@@ -1397,8 +1606,7 @@ async fn pause_and_immediate_cancel_must_consume_the_exact_binding_before_unregi
             let mut response = action_response(&base.account, action, &request);
             response.details.billing_trigger_operation = "unregister".to_owned();
             let row = &response.details.resulting_subscription;
-            let mut instructions = action_prefix(row, action);
-            instructions[1] = RemoveKeyValue::nft(id(), revision(7, paused).key()).into();
+            let mut instructions = owner_prefix(row, action, revision(7, paused));
             let index = instructions.len();
             if change != "missing" {
                 let source = if change == "foreign" {
@@ -1536,12 +1744,12 @@ async fn rescheduling_checks_the_revision_before_trigger_replacement() {
                     Some("subscription_revision")
                 }
                 "paused_successor" => {
-                    instructions[2] =
+                    instructions[3] =
                         SetKeyValue::nft(id(), revision(8, true).key(), Json::new(true)).into();
                     Some("subscription_revision_successor")
                 }
                 "swapped" => {
-                    instructions.swap(4, 5);
+                    instructions.swap(5, 6);
                     Some("billing_trigger_removal")
                 }
                 "missing" => {
@@ -1549,11 +1757,11 @@ async fn rescheduling_checks_the_revision_before_trigger_replacement() {
                     Some("instruction_count")
                 }
                 "missing_binding" => {
-                    instructions.remove(3);
+                    instructions.remove(4);
                     Some("instruction_count")
                 }
                 "foreign_binding" => {
-                    instructions[3] = take_billing_binding(
+                    instructions[4] = take_billing_binding(
                         row,
                         &"other$subscriptions.universal".parse().unwrap(),
                     );
@@ -1561,16 +1769,16 @@ async fn rescheduling_checks_the_revision_before_trigger_replacement() {
                 }
                 "foreign_replacement" => {
                     let foreign = "other$subscriptions.universal".parse().unwrap();
-                    instructions[5] =
+                    instructions[6] =
                         billing_with_binding(&base.account, row, Some((&foreign, true)));
                     Some("billing_trigger_subscription")
                 }
                 "usage_program" => {
-                    instructions[5] = billing_with_program(
+                    instructions[6] = billing_with_program(
                         &base.account,
                         row,
                         Some((&id(), true)),
-                        wire::SUBSCRIPTION_USAGE_PROGRAM.to_vec(),
+                        wire::usage::program(&id()).unwrap(),
                     );
                     Some("trigger_executable")
                 }
@@ -1655,11 +1863,11 @@ async fn interface_cancellation_changes_consume_and_restore_the_exact_live_trigg
                     .push(SetKeyValue::trigger(target, key, Json::new(change != "false")).into());
             }
             if change == "out_of_order" {
-                instructions.swap(2, 3);
-            } else if change == "swapped" {
                 instructions.swap(3, 4);
+            } else if change == "swapped" {
+                instructions.swap(4, 5);
             } else if change == "missing_removal" {
-                instructions.remove(3);
+                instructions.remove(4);
             }
             response.tx_instructions = framed(instructions.clone());
             let (client, _, _) = attach(base, move |_| Ok(json(&response)), Duration::ZERO);

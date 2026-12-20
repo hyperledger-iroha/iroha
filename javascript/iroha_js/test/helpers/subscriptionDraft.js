@@ -11,6 +11,7 @@ const wireIds = {
   SetKeyValue: "iroha.set_key_value",
   RemoveKeyValue: "iroha.remove_key_value",
   Grant: "iroha.grant",
+  ExecuteTrigger: "iroha.execute_trigger",
 };
 
 export function subscriptionDraft(authority, action, {
@@ -46,7 +47,7 @@ export function subscriptionDraft(authority, action, {
   const billing = { Register: { Trigger: { id: trigger, action: "billing" } } };
   const summaries = {
     billing: { version: 1, authority, kind: "billing", subscription_id: id, charge_at_ms: at },
-    usage: { version: 1, authority, kind: "usage", trigger_id: usageId },
+    usage: { version: 1, authority, kind: "usage", trigger_id: usageId, subscription_id: id },
   };
   if (action === "create") {
     const grant = usage && provider !== authority;
@@ -81,9 +82,15 @@ export function subscriptionDraft(authority, action, {
     };
     const source = action === "resume" ? "pause" : "live";
     const next = action === "pause" ? "pause" : "live";
+    const guardId = "sub-guard";
+    summaries.owner = {
+      version: 1, kind: "owner", authority, trigger_id: guardId, subscription_id: id,
+      paused: source === "pause", actions: [action], resulting_subscription: structuredClone(state),
+    };
     decoded.push(
-      { SetKeyValue: { Nft: { object: id, key: "subscription", value: structuredClone(state) } } },
+      { Register: { Trigger: { id: guardId, action: "owner" } } },
       { RemoveKeyValue: { Nft: { object: id, key: `subscription_${source}_${revision}` } } },
+      { ExecuteTrigger: { trigger: guardId, args: {} } },
     );
     if (!immediate) decoded.push({ SetKeyValue: { Nft: {
       object: id, key: `subscription_${next}_${revision + 1n}`, value: true,

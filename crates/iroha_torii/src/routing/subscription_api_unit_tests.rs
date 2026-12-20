@@ -234,7 +234,8 @@ fn build_usage_trigger_uses_execute_filter() {
     use iroha_data_model::events::{EventFilterBox, execute_trigger::ExecuteTriggerEventFilter};
     let trigger_id: TriggerId = "usage_trigger".parse().unwrap();
     let authority = ALICE_ID.clone();
-    let trigger = build_usage_trigger(trigger_id.clone(), authority.clone());
+    let id = "usage$wonderland.universal".parse().unwrap();
+    let trigger = build_usage_trigger(trigger_id.clone(), authority.clone(), &id).unwrap();
     match trigger.action().filter() {
         EventFilterBox::ExecuteTrigger(filter) => {
             let expected = ExecuteTriggerEventFilter::new()

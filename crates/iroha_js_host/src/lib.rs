@@ -1426,7 +1426,7 @@ pub fn norito_decode_instruction_box_archive(
     iroha_js_codec::decode_instruction_archive_with_layout(bytes.as_ref(), prefix, selected_layout)
         .map_err(codec_to_napi)
 }
-/// The canonical subscription program contains one SCALL followed by HALT.
+/// The billing program contains one SCALL followed by HALT.
 fn subscription_syscall_program_bytes(syscall: u32) -> Vec<u8> {
     use ivm_abi::encoding::wide;
     let mut bytes = ProgramMetadata::default().encode();
@@ -1437,10 +1437,10 @@ fn subscription_syscall_program_bytes(syscall: u32) -> Vec<u8> {
 /// Inspect and fail closed on one subscription trigger action returned inside
 /// a Torii unsigned mutation draft.
 ///
-/// The returned summary is intentionally small: this function first verifies that the full action
-/// contains only the exact first-release billing or usage syscall program, repetition policy, event
-/// filter, retry policy, and metadata shape. JavaScript then binds the trusted summary to the
-/// reviewed account, subscription, trigger, and charge time before signing.
+/// Verify the complete billing, usage or guarded owner program and its action.
+/// The usage summary identifies the exact subscription NFT bound by the program.
+/// The owner summary binds the exact state write and reports which operations
+/// the signed snapshot permits. JavaScript binds the result to the client request.
 /// Billing reports `charge_at_ms: null` for a one-shot `PreCommit` action. Only an
 /// immediate charge with no requested timestamp may use that filter.
 #[napi]
@@ -1463,14 +1463,67 @@ pub fn inspect_subscription_trigger_action(
             "subscription trigger executable must be exact IVM bytecode",
         ));
     };
+    let mut summary = json::Map::new();
     let program_kind = if bytecode.as_ref()
         == subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_BILL)
     {
         "billing"
-    } else if bytecode.as_ref()
-        == subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE)
+    } else if let Some(subscription_id) =
+        iroha_torii_shared::subscriptions::usage::inspect(bytecode.as_ref())
     {
+        summary.insert(
+            "subscription_id".to_owned(),
+            json::Value::String(subscription_id.to_string()),
+        );
         "usage"
+    } else if let Some((id, expected, resulting)) =
+        iroha_torii_shared::subscriptions::owner::inspect(&action)
+    {
+        use iroha_data_model::subscription::{
+            SUBSCRIPTION_METADATA_KEY, SubscriptionState, SubscriptionStatus,
+        };
+        let before: SubscriptionState = expected
+            .content
+            .get(SUBSCRIPTION_METADATA_KEY)
+            .ok_or_else(|| {
+                napi::Error::new(napi::Status::InvalidArg, "missing subscription snapshot")
+            })?
+            .try_into_any_norito()
+            .map_err(norito_to_napi)?;
+        let paused = before.status == SubscriptionStatus::Paused;
+        let actions: Vec<_> = ["pause", "resume", "cancel", "keep", "charge-now"]
+            .into_iter()
+            .filter(|name| {
+                iroha_torii_shared::subscriptions::owner::permits(
+                    &expected, paused, name, &resulting,
+                )
+            })
+            .map(|name| {
+                if name == "charge-now" {
+                    "charge_now"
+                } else {
+                    name
+                }
+            })
+            .collect();
+        if actions.is_empty() || id == resulting.billing_trigger_id {
+            return Err(napi::Error::new(
+                napi::Status::InvalidArg,
+                "invalid subscription owner transition",
+            ));
+        }
+        let authority = account_id_to_canonical_i105(&expected.owned_by)?;
+        return json::to_json(&norito::json!({
+            "version": 1_u64,
+            "kind": "owner",
+            "authority": (authority),
+            "trigger_id": (id.to_string()),
+            "subscription_id": (expected.id.to_string()),
+            "paused": (paused),
+            "actions": (actions),
+            "resulting_subscription": (resulting)
+        }))
+        .map_err(norito_to_napi);
     } else {
         return Err(napi::Error::new(
             napi::Status::InvalidArg,
@@ -1483,7 +1536,6 @@ pub fn inspect_subscription_trigger_action(
             "subscription trigger retry_policy must be null",
         ));
     }
-    let mut summary = json::Map::new();
     summary.insert(
         "version".to_owned(),
         json::Value::Number(json::Number::from(1_u64)),
@@ -8957,29 +9009,36 @@ mod tests {
         )
         .expect_err("periodic billing filters are forbidden");
         let usage_trigger_id: TriggerId = "sub_usage_demo".parse().expect("usage trigger id");
-        let usage_action = Action::new(
-            Executable::Ivm(IvmBytecode::from_compiled(
-                subscription_syscall_program_bytes(
-                    kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-                ),
-            )),
-            Repeats::Indefinitely,
-            authority.clone(),
-            ExecuteTriggerEventFilter::new()
-                .for_trigger(usage_trigger_id.clone())
-                .under_authority(authority),
-        )
-        .expect("trigger action fixture satisfies validation invariants");
-        let encoded_usage = json::to_value(&usage_action)
-            .expect("usage action JSON")
-            .as_str()
-            .expect("encoded usage action")
-            .to_owned();
-        let usage_summary: json::Value = json::from_json(
-            &inspect_subscription_trigger_action(encoded_usage, 369.0)
-                .expect("inspect usage subscription trigger"),
-        )
-        .expect("usage summary JSON");
+        let inspect_usage = |program: Vec<u8>| {
+            let action = Action::new(
+                Executable::Ivm(IvmBytecode::from_compiled(program)),
+                Repeats::Indefinitely,
+                authority.clone(),
+                ExecuteTriggerEventFilter::new()
+                    .for_trigger(usage_trigger_id.clone())
+                    .under_authority(authority.clone()),
+            )
+            .expect("trigger action fixture satisfies validation invariants");
+            let encoded = json::to_value(&action)
+                .expect("usage action JSON")
+                .as_str()
+                .expect("encoded usage action")
+                .to_owned();
+            inspect_subscription_trigger_action(encoded, 369.0)
+        };
+        let unbound =
+            subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE);
+        let error = inspect_usage(unbound).expect_err("usage must bind the subscription NFT");
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        let program = iroha_torii_shared::subscriptions::usage::program(&subscription_id)
+            .expect("usage program");
+        let usage_summary: json::Value =
+            json::from_json(&inspect_usage(program).expect("inspect usage subscription trigger"))
+                .expect("usage summary JSON");
+        assert_eq!(
+            usage_summary["subscription_id"].as_str(),
+            Some(subscription_id_literal.as_str())
+        );
         assert_eq!(
             usage_summary["kind"],
             json::Value::String("usage".to_owned())
