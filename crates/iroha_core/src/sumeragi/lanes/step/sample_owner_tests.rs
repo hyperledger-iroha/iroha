@@ -155,6 +155,7 @@ fn sample_finalizer_borrowed_lane_selection_preserves_boundaries_and_saturation(
         value.upsert(record);
     }
     let input = LaneStepInput {
+        parent_elastic: Some(LaneId::new(16)..LaneId::new(20)),
         executed: [
             (0, u64::MAX - 2),
             (16, 2),
@@ -168,11 +169,11 @@ fn sample_finalizer_borrowed_lane_selection_preserves_boundaries_and_saturation(
         .collect(),
         ..LaneStepInput::default()
     };
-    // Independently reconstruct the previous temporary-Vec selection.
+    // The carrier at height five still admits the last pre-close anchor, four.
     let elastic = value
         .lanes
         .iter()
-        .filter(|record| policy.is_elastic(record.lane) && record.admits_anchor(5))
+        .filter(|record| policy.is_elastic(record.lane) && record.admits_anchor(4))
         .map(|record| record.lane)
         .collect::<Vec<_>>();
     let transactions = input
@@ -189,11 +190,15 @@ fn sample_finalizer_borrowed_lane_selection_preserves_boundaries_and_saturation(
     );
     assert_eq!(value.samples[3].transactions, transactions);
     assert_eq!(transactions, u64::MAX);
+    // The carrier's own routing admitted lanes 16, 18 and 19 at anchor four, plus lane 0.
+    assert_eq!(
+        value.samples[3].lanes, 4,
+        "load samples must count the lanes admitted at the parent anchor"
+    );
     assert_eq!(
         value.samples[3].lanes,
         u32::try_from(elastic.len() + 1).unwrap()
     );
-    assert_eq!(value.samples[3].lanes, 3);
     assert!(policy.validate().is_ok());
     let mut invalid = policy.clone();
     invalid.autoscale.as_mut().unwrap().window = 0;

@@ -8,9 +8,9 @@ use iroha_data_model::{
     sccp::{
         escrow::sccp_xor_route_escrow_account_id_v1,
         inbound::{SccpInboundStatusV1 as Inbound, SccpPendingReasonV1 as Reason},
-        outbound::SccpOutboundStatusV1 as Outbound,
+        outbound::{SccpOutboundStatusV1 as Outbound, SccpVoidKindV1},
         params::{SCCP_MAX_FORGERY_EVIDENCE_GRACE_MS_V1, SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1},
-        registry::{SccpRouteActivationV1 as Activation, route_id_for},
+        registry::{SccpRouteActivationV1 as Activation, SccpRouteRevisionV1, route_id_for},
     },
 };
 use iroha_sccp::v1::{hashes, payload::SccpTransferPayloadRefV1};
@@ -33,12 +33,18 @@ fn payload<'a>(
     (hashes::message_id(&lane, &hashes::payload_hash(bytes)) == *id).then_some(value)
 }
 
-fn valid_status(record: &SccpOutboundMessageRecordV1, tip: u64, prior: bool) -> bool {
+fn valid_status(
+    record: &SccpOutboundMessageRecordV1,
+    revision: &SccpRouteRevisionV1,
+    tip: u64,
+    prior: bool,
+) -> bool {
     match record.status {
         Outbound::Recorded => true,
         Outbound::Voided(v) => {
             v.proven_at_height >= record.height
                 && history::event_height(v.proven_at_height, tip, prior)
+                && (v.kind != SccpVoidKindV1::Frozen || revision.destination_frozen)
                 && matches!(
                     v.refund_pending,
                     Some(
@@ -149,20 +155,24 @@ fn check_outbox(
             }
             continue;
         };
-        let prior = routes
-            .get_before_block(&now.network)
-            .and_then(|r| r.revisions.get(&now.revision));
+        let prior_route = routes.get_before_block(&now.network);
+        let prior = prior_route.and_then(|r| r.revisions.get(&now.revision));
         let closed = priced(now.network, now.revision)
             || prior.is_some_and(|r| r.activation == Activation::Retired);
         match old {
             Some(old)
-                if !valid_status(old, tip.height, true)
-                    || !valid_transition(old, now)
+                if !valid_transition(old, now)
                     || (closed && old.status.is_recorded() && !now.status.is_recorded()) =>
             {
                 return Err(mismatch());
             }
-            None if closed || prior.is_some_and(|r| r.quarantine.is_some()) => {
+            // A drained revision can still bounce its own burns. The burn
+            // join below proves the escrow transfer belongs to that revision.
+            None if closed
+                || prior.is_some_and(|r| r.quarantine.is_some())
+                || (prior.is_some_and(|r| r.activation == Activation::InboundOnly)
+                    && prior_route.is_some_and(|r| now.sender != r.escrow)) =>
+            {
                 return Err(mismatch());
             }
             _ => {}
@@ -192,7 +202,7 @@ fn check_outbox(
         });
         if !history::event_height(record.height, tip.height, existed)
             || record.height < revision.registered_at_height
-            || !valid_status(record, tip.height, prior_status)
+            || !valid_status(record, revision, tip.height, prior_status)
             || !p.is_outbound()
             || p.target() != Some(record.network)
             || p.route_revision != record.revision
@@ -226,7 +236,11 @@ fn check_outbox(
             .get_before_block(&record.network)
             .and_then(|r| r.revisions.get(&record.revision))
             .ok_or_else(mismatch)?;
-        if !old.ever_activated
+        // Even an untouched Frozen void needs a frozen deployment in the
+        // parent. A later freeze cannot supply that evidence retroactively.
+        let previous_record = undo.and_then(Option::as_ref).unwrap_or(record);
+        if !valid_status(previous_record, old, tip.height, true)
+            || !old.ever_activated
             || record.height < old.registered_at_height
             || record.nonce >= old.next_outbound_nonce
             || nonces.get_before_block(&key) != Some(id)
@@ -265,6 +279,7 @@ pub(super) fn check_burn_changes(
             || old.source_locator != now.source_locator
             || old.proven_at_height != now.proven_at_height
             || old.fee_due > now.fee_due
+            || matches!(&old.status, Inbound::Pending(v) if v.reason == Reason::RefundDeferred)
             || (!old.status.is_pending()
                 && (old.status != now.status || old.fee_due != now.fee_due))
         {
@@ -294,9 +309,8 @@ fn check_burns(
         let key = (burn.network, burn.revision);
         let route = routes.current().get(&key.0).ok_or_else(bad_burn)?;
         let revision = route.revisions.get(&key.1).ok_or_else(bad_burn)?;
-        let old = routes
-            .get_before_block(&key.0)
-            .and_then(|r| r.revisions.get(&key.1));
+        let prior_route = routes.get_before_block(&key.0);
+        let old = prior_route.and_then(|r| r.revisions.get(&key.1));
         let undo = inbound.revert_map().get(id);
         let fresh = matches!(undo, Some(None));
         let settled_now =
@@ -354,6 +368,11 @@ fn check_burns(
                 let emitted =
                     SccpTransferPayloadRefV1::decode(&target.payload).map_err(|_| bad_burn())?;
                 if (target.network, &target.sender) != (burn.network, &route.escrow)
+                    || (settled_now
+                        && target.revision != burn.revision
+                        && prior_route
+                            .and_then(|r| r.revisions.get(&target.revision))
+                            .is_some_and(|r| r.activation == Activation::InboundOnly))
                     || target.amount != v.payout
                     || !valid_payout(v.payout)
                     || emitted.recipient.bytes != p.sender.bytes
@@ -399,19 +418,32 @@ pub(in crate::state) fn validate(
         // A staged deployment need never send. Check its registration even
         // when the last block removed it and only its undo image remains.
         let prior = routes.get_before_block(&network);
-        if prior.is_some_and(|r| {
-            r.revisions
-                .values()
-                .any(|v| !history::event_height(v.registered_at_height, committed_height, true))
-        }) || route.revisions.iter().any(|(id, v)| {
-            prior.is_none_or(|r| !r.revisions.contains_key(id))
-                && !history::event_height(v.registered_at_height, committed_height, false)
-        }) {
-            return Err(invalid(
-                "sccp_routes",
-                "registration height differs from execution history",
-            )
-            .into());
+        // Registration consumes increasing ids. Multiple registrations may
+        // share a block and RemoveStaged can leave holes in either image.
+        for (image, before) in std::iter::once((route, false)).chain(prior.map(|r| (r, true))) {
+            let mut last = 0;
+            for (id, revision) in &image.revisions {
+                let existed = before || prior.is_some_and(|r| r.revisions.contains_key(id));
+                let height = revision.registered_at_height;
+                if height < last || !history::event_height(height, committed_height, existed) {
+                    return Err(invalid(
+                        "sccp_routes",
+                        "registration height differs from execution history",
+                    )
+                    .into());
+                }
+                last = height;
+            }
+        }
+    }
+    // Even a deployment registered and removed in one block permanently
+    // reserves its word. Neither image can contain one before genesis.
+    if committed_height <= 1 {
+        let words = world.sccp_destination_words.history();
+        if (committed_height == 0 && !words.current().is_empty())
+            || words.iter_before_block().next().is_some()
+        {
+            return Err(invalid("sccp_destination_words", "reservation before genesis").into());
         }
     }
     let records = world.sccp_reconciliations.history();

@@ -1047,6 +1047,7 @@ fn f24_corrupt_or_delete(seed: u64) -> Scenario {
         // MS31c/d: both records disappear before either key can probe.
         // Keep the other n - f members online throughout the F10 delay spike.
         for victim in victims {
+            sc.checks.required_reanchor.push((victim, 0));
             sc.script.push((t1, Fault::Crash(victim)));
             sc.script.push((t1 + 400, Fault::DeleteRecord(victim, 0)));
             sc.script.push((t1 + 800, Fault::Restart(victim)));
@@ -1077,6 +1078,7 @@ fn f24_corrupt_or_delete(seed: u64) -> Scenario {
     };
     if delete {
         let t2 = rng.range(6_000, 15_000);
+        sc.checks.required_reanchor.push((b, 0));
         sc.script.push((t2, Fault::Crash(b)));
         sc.script.push((t2 + 400, Fault::DeleteRecord(b, 0)));
         sc.script.push((t2 + 800, Fault::Restart(b)));
@@ -1088,14 +1090,65 @@ fn f24_corrupt_or_delete(seed: u64) -> Scenario {
     sc
 }
 
+// R5 must be reachable by truncating this replica's own store. Applying blocks
+// alone does not imply that the replica has signed above the genesis height.
+fn f24_r5_tip(replica: &super::world::Replica) -> Result<usize, &'static str> {
+    let record = &replica
+        .records
+        .values()
+        .next()
+        .ok_or("no durable record")?
+        .record;
+    let parent = record
+        .parent_commit_qc
+        .as_ref()
+        .ok_or("no durable parent")?;
+    if parent.height.checked_add(1) != Some(record.height) {
+        return Err("parent height does not match record");
+    }
+    let keep = parent
+        .height
+        .checked_sub(1)
+        .and_then(|height| usize::try_from(height).ok())
+        .ok_or("invalid parent height")?;
+    if keep > replica.store.len() {
+        return Err("store already behind R5");
+    }
+    Ok(keep)
+}
+
 /// The store ends just below the record's parent. The forged parent `CommitQC` passes
 /// the record's structural checks and checksum, but R5 must reject it before committing.
 fn f24_forged_parent(seed: u64) -> Scenario {
     let n = pick(seed / 8 + seed % 8, &[4, 7, 5, 22]);
-    let mut sc = sized("F24", seed, n);
     let mut rng = side("F24", seed);
-    let a = rng.index(n);
+    let drawn = rng.index(n);
     let t1 = rng.range(6_000, 15_000);
+    let setup = || {
+        let mut sc = sized("F24", seed, n);
+        sc.heal_at = t1 + 800;
+        sc.duration = t1 + 45_000;
+        sc.checks.progress = 5;
+        sc
+    };
+    // Bind all scripted faults and the first-restart oracle to one machine.
+    // Script events run first at t1, so the last pre-crash state includes
+    // exactly the events through t1 - 1. Only the machine index leaves this run.
+    let a = if cfg!(sumeragi_mutation = "MS32h") {
+        drawn
+    } else {
+        let mut prefix = super::world::World::new(setup());
+        prefix.run_until(t1 - 1);
+        (drawn..n)
+            .chain(0..drawn)
+            .find(|&m| {
+                let r = prefix.replica_of(m, 0).expect("F24 committee member");
+                f24_r5_tip(&prefix.replicas[r]).is_ok()
+            })
+            // If none qualify, the original run must report the setup failure.
+            .unwrap_or(drawn)
+    };
+    let mut sc = setup();
     sc.script.push((t1, Fault::Crash(a)));
     // The victim can apply blocks without signing every round. Dropping a
     // fixed number of blocks can leave its last record at R4 or already past.
@@ -1106,20 +1159,10 @@ fn f24_forged_parent(seed: u64) -> Scenario {
         Fault::Custom(Box::new(move |world| {
             let r = world.replica_of(a, 0).expect("F24 committee member");
             let replica = &mut world.replicas[r];
-            let Some(keep) = replica
-                .records
-                .values()
-                .next()
-                .and_then(|d| d.record.parent_commit_qc.as_ref())
-                .and_then(|qc| qc.height.checked_sub(1))
-                .and_then(|height| usize::try_from(height).ok())
-            else {
-                return world.fail(format!("F24: no durable parent on machine {a}"));
-            };
-            if keep > replica.store.len() {
-                return world.fail(format!("F24: store already behind R5 on machine {a}"));
+            match f24_r5_tip(replica) {
+                Ok(keep) => replica.store.truncate(keep),
+                Err(reason) => world.fail(format!("F24: {reason} on machine {a}")),
             }
-            replica.store.truncate(keep);
         }))
     };
     sc.script.push((t1 + 200, loss));
@@ -1129,9 +1172,6 @@ fn f24_forged_parent(seed: u64) -> Scenario {
     if !cfg!(sumeragi_mutation = "MS32d") {
         sc.checks.required_halt = Some((a, 0, crate::api::HaltReason::SafetyRecordInconsistent));
     }
-    sc.heal_at = t1 + 800;
-    sc.duration = t1 + 45_000;
-    sc.checks.progress = 5;
     sc
 }
 
@@ -1149,6 +1189,7 @@ fn f24_record_and_kura_lost(seed: u64) -> Scenario {
     let victim = *rng.pick(&honest).unwrap_or(&0);
     let t1 = rng.range(20_000, 40_000);
     let lost = 1 + rng.index(40);
+    sc.checks.required_reanchor.push((victim, 0));
     sc.script.push((t1, Fault::Crash(victim)));
     sc.script.push((t1 + 200, Fault::DeleteRecord(victim, 0)));
     sc.script
@@ -1169,6 +1210,7 @@ fn f24_reinstall(seed: u64) -> Scenario {
     let victim = rng.index(n);
     let t1 = rng.range(6_000, 15_000);
     sc.script.push((t1, Fault::Crash(victim)));
+    sc.checks.required_reanchor = vec![(victim, 0), (victim, 1)];
     sc.script.push((t1 + 300, Fault::ReinstallKey(victim)));
     sc.script.push((t1 + 800, Fault::Restart(victim)));
     sc.heal_at = t1 + 800;
@@ -1191,9 +1233,11 @@ fn f24_keystore_rollback(seed: u64) -> Scenario {
     let t1 = rng.range(6_000, 15_000);
     sc.script.push((t1, Fault::Crash(victim)));
     sc.script.push((t1 + 200, Fault::RestoreKeyStore(victim)));
+    sc.checks.required_reanchor.push((victim, 1));
     if (seed / 8).is_multiple_of(2) {
         sc.script.push((t1 + 300, Fault::DeleteRecord(victim, 1)));
     } else {
+        sc.checks.required_reanchor.push((victim, 0));
         sc.script
             .push((t1 + 300, Fault::ReplaceRecordStore(victim)));
     }
@@ -1214,6 +1258,7 @@ fn f24_echo_adversary(seed: u64) -> Scenario {
     let (byz, victim) = (pair[0], pair[1]);
     sc.byz = vec![(byz, vec![Strategy::ForgeEchoes])];
     sc.net_rules = vec![NetRule::RelayEchoes(byz)];
+    sc.checks.required_reanchor.push((victim, 0));
     let t1 = rng.range(6_000, 15_000);
     sc.script.push((t1, Fault::Crash(victim)));
     sc.script.push((t1 + 400, Fault::DeleteRecord(victim, 0)));

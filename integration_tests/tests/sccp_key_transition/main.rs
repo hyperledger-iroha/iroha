@@ -5,6 +5,7 @@
 //! authority, alternate key lifecycle, synthetic block or clock is introduced.
 
 use super::*;
+use iroha::crypto::Algorithm;
 use iroha::data_model::{
     isi::sccp::InitializeSccpV1,
     parameter::{CustomParameter, governance_clock::GovernanceClockParametersV1},
@@ -16,7 +17,6 @@ use iroha::data_model::{
         params::{SCCP_MIN_EPOCH_MS_V1, SccpParametersV1},
     },
 };
-use iroha::{client::sccp::SccpFinalityAt, crypto::Algorithm};
 use iroha_sccp::{
     api::{SccpCertificateV1, SccpGenerationV1},
     v1::{
@@ -24,6 +24,7 @@ use iroha_sccp::{
         finality::{SccpFinalityHeaderV1, verify_certificate},
     },
 };
+use iroha_torii_shared::route_catalog::sccp as routes;
 
 #[path = "../sccp_lanes/native_read.rs"]
 mod native_read;
@@ -104,16 +105,28 @@ struct SccpObservations {
 }
 
 fn read_sccp_committee(client: &Client, generation: u64) -> Result<SccpGenerationV1> {
-    let record = native_read::read(
-        client,
-        iroha_torii_shared::route_catalog::sccp::COMMITTEE,
-        |bounded| bounded.sccp().committee(generation),
-    )?;
+    let record = native_read::read(client, routes::COMMITTEE, |bounded| {
+        bounded.sccp().committee(generation)
+    })?;
     ensure!(
         record.generation == generation,
         "SCCP committee response names another generation"
     );
     Ok(record)
+}
+
+/// Each committed-state GET keeps its own original deadline. A busy read may
+/// repeat only that GET on the same peer, at the same explicit height.
+fn read_sccp_handoff_certificate(client: &Client, height: NonZeroU64) -> Result<SccpCertificateV1> {
+    let capabilities = native_read::read(client, routes::CAPABILITIES, |bounded| {
+        bounded.sccp().capabilities()
+    })?;
+    ensure!(!capabilities.parliament_binding_ballot_available);
+    let pause = native_read::read(client, routes::FAST_PAUSE, |bounded| {
+        bounded.sccp().fast_pause()
+    })?;
+    ensure!(!pause.eligibility_available);
+    native_read::finality(client, height)
 }
 
 /// Bind the discovery records to the certified handoff and the original staking
@@ -246,12 +259,8 @@ fn original_sccp_observations(
         let mut first = None;
         let mut certified = None;
         for client in clients {
-            let capabilities = client.sccp().capabilities()?;
-            ensure!(!capabilities.parliament_binding_ballot_available);
-            ensure!(!client.sccp().fast_pause()?.eligibility_available);
-            let certificate = client
-                .sccp()
-                .finality(SccpFinalityAt::Height(NonZeroU64::new(height).unwrap()))?;
+            let certificate =
+                read_sccp_handoff_certificate(client, NonZeroU64::new(height).unwrap())?;
             ensure!(certificate.height == height && certificate.committee == keys);
             let checked = verify_certificate(
                 instance,
@@ -799,22 +808,7 @@ async fn run_key_change() -> Result<()> {
 #[cfg(unix)]
 fn actual_native_key_change_rotates_sccp_four_to_seven() -> Result<()> {
     let _descriptor_slots = iroha_test_network::reserve_disposable_ceremony_descriptors()?;
-    const STACK: usize = 32 * 1024 * 1024;
-    let worker = std::thread::Builder::new()
-        .name(SCENARIO.to_owned())
-        .stack_size(STACK)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .thread_stack_size(STACK)
-                .enable_all()
-                .build()?
-                .block_on(run_key_change())
-        })?;
-    match worker.join() {
-        Ok(result) => result,
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
+    run_on_qualification_runtime(SCENARIO, run_key_change)
 }
 
 #[test]

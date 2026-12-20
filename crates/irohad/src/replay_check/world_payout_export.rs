@@ -212,8 +212,8 @@ fn prepare(
             "export requires a complete matched replay at the exact requested tip/genesis".into(),
         );
     }
-    // Core also returns Matched when the restored snapshot already owns the tip. In that
-    // case no block was re-executed, so this invocation cannot publish replay evidence.
+    // Core requires a certified successor for a snapshot start. Independently require
+    // actual re-execution here before allocating export custody.
     if matched.report.start.height() >= matched.tip_height {
         return Err("fee export requires a block re-executed after the replay start".into());
     }

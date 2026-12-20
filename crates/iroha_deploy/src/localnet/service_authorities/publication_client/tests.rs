@@ -47,8 +47,7 @@ fn retained_publication_preserves_the_signed_custom_chain_prefix() {
         },
     )
     .unwrap();
-    crate::localnet::generate(&request).unwrap();
-    let root = root.canonicalize().unwrap();
+    let root = crate::localnet::generate(&request).unwrap().out_dir;
     let client_config = root.join("client.toml");
     let original_bytes = iroha_fs::read_private(&client_config, MAX_CLIENT_BYTES).unwrap();
     let (client, _) =

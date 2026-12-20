@@ -50,6 +50,40 @@ def change_item(mir, header, before, after):
     return mir[:start.end()] + body.replace(before, after) + mir[end:]
 
 
+def test_reducer_scan_caller_is_the_registry_function(gate, monkeypatch):
+    """The whole-crate scan pins the same caller on each supported Python."""
+    import sumeragi_reducer_refinement as registry
+
+    callers = []
+
+    def observe(_mir):
+        callers.append([name for name in gate._stack().split(" < ") if name.startswith("reducer_refinement.")])
+        return ""
+
+    translators = gate._translators(registry)
+    for _, translator in translators:
+        monkeypatch.setattr(translator, "generate", observe)
+    outputs = registry.programs("")
+    assert len(outputs) == len(translators) > 0
+    assert callers == [["reducer_refinement.programs"]] * len(translators)
+
+
+def test_pool_collection_scan_uses_the_reviewed_caller(gate, monkeypatch, sumeragi_reducer_mir):
+    """Each vote-pool closure lookup must originate directly in the collection translator."""
+    import sumeragi_pool_mir as pool
+
+    original = pool._collection_closure
+    callers = []
+
+    def observe(mir, name):
+        callers.append([frame for frame in gate._stack().split(" < ") if frame.startswith("pool_mir.")])
+        return original(mir, name)
+
+    monkeypatch.setattr(pool, "_collection_closure", observe)
+    pool._collection_programs(sumeragi_reducer_mir)
+    assert callers == [["pool_mir._collection_programs"]] * 5
+
+
 def test_discovery_finds_every_translator(gate, discovered):
     """Every registered program (namespace programs such as `verifier.tc` included) reads an item."""
     import sumeragi_reducer_refinement as registry
@@ -492,6 +526,25 @@ def test_default_sizes_premise_follows_the_mir(gate, sumeragi_reducer_mir):
         "MulWithOverflow(const 16_u32, const 1024_u32)", "MulWithOverflow(const 8192_u32, const 1024_u32)"))
     assert "not a step default_sizes_fit proves" in premise(changed, {"block": "bb0"})
     assert "not a step default_sizes_fit proves" in premise(changed, {"block": "bb2"})
+
+
+def test_replay_footprint_premise_pins_both_counts(gate, sumeragi_reducer_mir):
+    """The checked usize addition alone does not identify the two pools."""
+    header = r"^fn machine::<impl at crates/iroha_sumeragi/src/machine/mod\.rs:[^\n>]+>::footprint\("
+    item = item_of(gate, sumeragi_reducer_mir, header)
+    premise = gate.PREMISES["replay-footprint"]
+    assert premise(item, {"block": "bb2"}) is None
+    assert premise(item, {"block": "bb3"})
+    for before, after in (
+        ("Pools::len(move _4)", "Pools::capacity(move _4)"),
+        (".70: machine::prepare_replay", ".71: machine::prepare_replay"),
+        ("Vec::<Vote>::len(move _6)", "Vec::<Vote>::capacity(move _6)"),
+        ("AddWithOverflow(copy _3, copy _5)", "AddWithOverflow(copy _3, copy _3)"),
+        ("assert(!move (_7.1: bool)", "assert(move (_7.1: bool)"),
+    ):
+        assert item.text.count(before) == 1
+        changed = gate.Item(item.crate, item.header, item.text.replace(before, after))
+        assert "live pool length plus replay vector length" in premise(changed, {"block": "bb2"})
 
 
 def test_author_table_premise_pins_its_reader(gate, sumeragi_reducer_mir):

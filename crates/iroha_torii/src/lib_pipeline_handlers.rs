@@ -121,10 +121,10 @@ async fn handler_post_transactions_batch(
         },
     )
     .await?;
-    drop(permit);
     let outcomes = dispatch_prepared_transaction_batch(
         &app,
         prepared,
+        Some(permit),
         #[cfg(feature = "connect")]
         deadline,
     )
@@ -269,22 +269,32 @@ fn ordinary_transaction_admission_worker_failure() -> Response {
 /// committed-replay check reads history takes its separate dispatch, and so does every
 /// remaining entry when no permit or shared admission is available; the separate dispatch
 /// reports that condition itself.
+///
+/// The first local run can continue on the same compute permit as preflight.
+/// The physical preflight worker has already returned. Releasing its permit
+/// and racing to acquire another can split an authenticated batch into
+/// separate admissions when concurrent submissions exhaust the pool.
 async fn dispatch_prepared_transaction_batch(
     app: &SharedAppState,
     prepared: PreparedTransactionBatch,
+    preflight: Option<tokio::sync::OwnedSemaphorePermit>,
     #[cfg(feature = "connect")] deadline: tokio::time::Instant,
 ) -> Vec<(HashOf<SignedTransaction>, Response)> {
     let mut responses = Vec::with_capacity(prepared.len());
     let mut pending = PendingTransactionBatch::from(prepared);
+    let limiter = &app.transaction_ingress_compute_inflight;
+    let mut first = preflight
+        .filter(|permit| permit.num_permits() == 1 && Arc::ptr_eq(permit.semaphore(), limiter));
     let mut shared_available = true;
     let mut separate = false;
     while !pending.is_empty() {
-        let permit = (shared_available && !separate)
-            .then(|| {
-                try_acquire_transaction_ingress_compute(&app.transaction_ingress_compute_inflight)
-                    .ok()
-            })
-            .flatten();
+        let permit = if shared_available && !separate {
+            first
+                .take()
+                .or_else(|| try_acquire_transaction_ingress_compute(limiter).ok())
+        } else {
+            None
+        };
         let Some(permit) = permit else {
             separate = false;
             let (hash, prepared) = pending.pop_front().expect("nonempty batch remainder");
@@ -316,7 +326,12 @@ async fn dispatch_prepared_transaction_batch(
         )
         .await;
         let dispatched = match dispatched {
-            Ok((dispatched, _permit)) => dispatched,
+            Ok((dispatched, permit)) => {
+                // A proxy await, separate entry or later run owns no capacity
+                // from this completed physical worker.
+                drop(permit);
+                dispatched
+            }
             Err(error) => {
                 // Entry and admission panics are reported by the worker itself; only a
                 // worker that could not be joined reaches here, without reporting any entry.

@@ -160,7 +160,7 @@ fn matched_snapshot_at_tip_cannot_export_without_reexecuting_a_block() {
     chain.commit(Vec::new());
     let state = Arc::clone(chain.state());
     let height = chain.height();
-    let core = replay_check::check_replay(
+    let result = replay_check::check_replay(
         ReplayCheckInputs {
             state: Arc::clone(&state),
             source_lanes: chain.kura().store_root().join("lanes"),
@@ -168,12 +168,20 @@ fn matched_snapshot_at_tip_cannot_export_without_reexecuting_a_block() {
             consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
         },
         &mut |_, _| panic!("an already restored tip must not execute another block"),
-    )
-    .unwrap();
-    assert_eq!(core.outcome, ReplayCheckOutcome::Matched);
-    assert_eq!(core.start, ReplayCheckStart::Snapshot(height));
-    assert_eq!(core.replayed_to, height);
+    );
+    assert!(matches!(
+        result,
+        Err(replay_check::ReplayCheckError::Destination(
+            "a snapshot start requires a successor in the copied store"
+        ))
+    ));
 
+    // Even a supplied match at the same height must fail the exporter's own guard.
+    let core = ReplayCheckReport {
+        outcome: ReplayCheckOutcome::Matched,
+        start: ReplayCheckStart::Snapshot(height),
+        replayed_to: height,
+    };
     let view = state.view();
     let genesis_hash = chain.genesis().hash();
     let selector = ExportRequest {

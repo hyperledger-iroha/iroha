@@ -313,6 +313,7 @@ fn verify_global_threshold_beacon_dkg_dealer_commitment_signature_v1_with<
     verifier: &mut V,
 ) -> Result<(), GlobalThresholdBeaconVerificationError<V::Resource>> {
     if dealer_key.recipient_index != commitment.dealer_index
+        || !dkg_signature_shape(dealer_key, &commitment.signature)
         || !verifier
             .verify(
                 validation::DkgSignaturePreimage::DealerCommitment(session, commitment),
@@ -367,10 +368,40 @@ pub fn global_threshold_beacon_dkg_share_acceptance_preimage_v1(
     validation::DkgSignaturePreimage::ShareAcceptance(session, acceptance).encode_exact()
 }
 
+// The signature authenticates a validator's DKG message. Its algorithm is independent
+// of the threshold group. A width check is only preflight: each signature must still
+// verify with the authenticated seat and the exact message for this session.
+pub(in crate::beacon) fn dkg_identity_algorithm(
+    key: &iroha_crypto::PublicKey,
+) -> Option<Algorithm> {
+    let (algorithm, bytes) = key.borrowed_parts().ok()?;
+    match (algorithm, bytes.len()) {
+        (Algorithm::BlsNormal, 48)
+        | (Algorithm::MlDsa, iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES) => Some(algorithm),
+        _ => None,
+    }
+}
+
+pub(crate) fn dkg_roster_algorithm(roster: &[PeerId]) -> Option<Algorithm> {
+    let (first, rest) = roster.split_first()?;
+    let algorithm = dkg_identity_algorithm(first.public_key())?;
+    rest.iter()
+        .all(|peer| dkg_identity_algorithm(peer.public_key()) == Some(algorithm))
+        .then_some(algorithm)
+}
+
+fn dkg_signature_shape(
+    signer: &GlobalThresholdBeaconDkgRecipientKeyV1,
+    signature: &iroha_crypto::Signature,
+) -> bool {
+    dkg_identity_algorithm(signer.validator.public_key())
+        .is_some_and(|algorithm| signature.payload().len() == algorithm.signature_payload_len())
+}
+
 /// Verify a target seat's signed, attempt-bound hybrid encryption key.
 ///
 /// # Errors
-/// Rejects an invalid seat, non-BLS owner, malformed hybrid key or signature.
+/// Rejects an invalid seat, unsupported validator identity, malformed hybrid key or signature.
 pub fn verify_global_threshold_beacon_dkg_recipient_key_v1(
     session: &GlobalThresholdBeaconDkgSessionV1,
     key: &GlobalThresholdBeaconDkgRecipientKeyV1,
@@ -390,7 +421,7 @@ fn verify_global_threshold_beacon_dkg_recipient_key_v1_with<V: validation::DkgSi
     verifier: &mut V,
 ) -> Result<(), GlobalThresholdBeaconVerificationError<V::Resource>> {
     validate_participant(session, key.recipient_index)?;
-    if key.validator.public_key().algorithm() != Algorithm::BlsNormal
+    if !dkg_signature_shape(key, &key.signature)
         || iroha_crypto::hybrid::HybridPublicKey::validate_bytes(
             &key.x25519_public_key,
             &key.mlkem768_public_key,
@@ -446,6 +477,9 @@ fn verify_global_threshold_beacon_dkg_encrypted_share_v1_with<
     let dealer_key_seat = dealer_key.recipient_index;
     if edge.dealer_index != dealer.dealer_index
         || edge.dealer_index != dealer_key_seat
+        || !dkg_signature_shape(dealer_key, &edge.signature)
+        || dkg_identity_algorithm(dealer_key.validator.public_key())
+            != dkg_identity_algorithm(recipient_key.validator.public_key())
         || edge.recipient_index != recipient_key.recipient_index
         || edge.dealer_commitment_hash
             != global_threshold_beacon_dkg_dealer_commitment_hash_v1(session, dealer)
@@ -503,6 +537,7 @@ fn verify_global_threshold_beacon_dkg_share_acceptance_v1_with<
     verifier: &mut V,
 ) -> Result<(), GlobalThresholdBeaconVerificationError<V::Resource>> {
     if acceptance.dealer_index != dealer.dealer_index
+        || !dkg_signature_shape(recipient, &acceptance.signature)
         || acceptance.recipient_index != recipient.recipient_index
         || acceptance.dealer_commitment_hash
             != global_threshold_beacon_dkg_dealer_commitment_hash_v1(session, dealer)
@@ -1274,6 +1309,16 @@ impl GlobalThresholdBeaconDkgStateV1 {
             return Err(GlobalThresholdBeaconError::WrongDkgPhase.into());
         }
         session_owner::validate_dkg_recipient_bounds(&self.session, key)?;
+        // A partial graph must already have one identity suite, even before the
+        // final seat arrives and the full ordered roster hash can be checked.
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1002"))
+            && self.recipient_keys.values().next().is_some_and(|first| {
+                dkg_identity_algorithm(first.validator.public_key())
+                    != dkg_identity_algorithm(key.validator.public_key())
+            })
+        {
+            return Err(GlobalThresholdBeaconError::InvalidDkgRecipientKey.into());
+        }
         let mut workspace = DkgMessageWorkspace::new(
             validation::DkgSignaturePreimage::RecipientKey(&self.session, key).encoded_len(),
             &self.budget,
@@ -1344,7 +1389,7 @@ impl GlobalThresholdBeaconDkgStateV1 {
             .recipient_keys
             .get(&commitment.dealer_index)
             .ok_or(GlobalThresholdBeaconError::DealerCommitmentEquivocation)?;
-        session_owner::validate_dkg_dealer_bounds(&self.session, commitment)?;
+        session_owner::validate_dkg_dealer_bounds(&self.session, dealer_key, commitment)?;
         let mut workspace = DkgMessageWorkspace::new(
             validation::DkgSignaturePreimage::DealerCommitment(&self.session, commitment)
                 .encoded_len(),
@@ -1407,7 +1452,7 @@ impl GlobalThresholdBeaconDkgStateV1 {
             .recipient_keys
             .get(&edge.recipient_index)
             .ok_or(GlobalThresholdBeaconError::InvalidDkgEncryptedShare)?;
-        session_owner::validate_dkg_edge_bounds(edge)?;
+        session_owner::validate_dkg_edge_bounds(dealer_key, edge)?;
         let mut workspace = DkgMessageWorkspace::new(
             validation::DkgSignaturePreimage::EncryptedShare(&self.session, edge).encoded_len(),
             &self.budget,
@@ -1468,7 +1513,7 @@ impl GlobalThresholdBeaconDkgStateV1 {
         {
             return Err(GlobalThresholdBeaconError::InvalidDkgShareAcceptance.into());
         }
-        session_owner::validate_dkg_acceptance_bounds(acceptance)?;
+        session_owner::validate_dkg_acceptance_bounds(recipient, acceptance)?;
         let mut workspace = DkgMessageWorkspace::new(
             validation::DkgSignaturePreimage::ShareAcceptance(&self.session, acceptance)
                 .encoded_len(),

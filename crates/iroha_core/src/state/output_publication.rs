@@ -28,10 +28,14 @@ fn slash_observability_hash(
         #[cfg(all(test, sumeragi_core_mutation = "HC902"))]
         let pending = hash_value(&())?;
         #[cfg(not(all(test, sumeragi_core_mutation = "HC902")))]
-        let pending = hash_value(pending_unbond_amount)?;
+        let pending = hash_value(pending_unbond_amount.get())?;
         #[cfg(all(test, sumeragi_core_mutation = "HC902"))]
         let _ = pending_unbond_amount;
-        let parts = [hash_value(lane_id)?, hash_value(bonded_amount)?, pending];
+        let parts = [
+            hash_value(lane_id)?,
+            hash_value(bonded_amount.get())?,
+            pending,
+        ];
         #[cfg(feature = "telemetry")]
         let parts = (
             parts,
@@ -647,10 +651,13 @@ impl StateBlock<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroha_primitives::numeric::{ChargedQuantity, Quantity};
 
     #[test]
     fn slash_surface_binds_pending_amount_order_and_count_without_scratch() {
-        use iroha_primitives::numeric::Quantity;
+        let budget = iroha_allocation::AllocationBudget::new(1024);
+        let charged =
+            |value: u64| ChargedQuantity::try_copy(&Quantity::from(value), &budget).unwrap();
         let slash = |bonded, pending| PendingPublicLaneSlashObservability {
             lane_id: LaneId::SINGLE,
             #[cfg(feature = "telemetry")]
@@ -659,10 +666,13 @@ mod tests {
             slashed_status: iroha_data_model::nexus::PublicLaneValidatorStatus::Slashed(Hash::new(
                 b"slash",
             )),
-            bonded_amount: Quantity::from(bonded),
-            pending_unbond_amount: Quantity::from(pending),
+            bonded_amount: charged(bonded),
+            pending_unbond_amount: charged(pending),
         };
         let mut values = [slash(4_u64, 7_u64), slash(8_u64, 9_u64)];
+        let mut changed = charged(6);
+        let reserved = budget.reserved_bytes();
+        assert!(reserved > 0);
         let original = slash_observability_hash(&values).unwrap();
         assert_eq!(
             crate::test_allocations::allocations_during(|| {
@@ -670,19 +680,25 @@ mod tests {
             }),
             0
         );
-        values[0].pending_unbond_amount = Quantity::from(6_u64);
+        std::mem::swap(&mut values[0].pending_unbond_amount, &mut changed);
         assert_ne!(
             slash_observability_hash(&values).unwrap(),
             original,
             "HC902 local slash publication must bind the exact pending-unbond amount"
         );
-        values[0].pending_unbond_amount = Quantity::from(7_u64);
+        std::mem::swap(&mut values[0].pending_unbond_amount, &mut changed);
+        std::mem::swap(&mut values[0].bonded_amount, &mut changed);
+        assert_ne!(slash_observability_hash(&values).unwrap(), original);
+        std::mem::swap(&mut values[0].bonded_amount, &mut changed);
         values.swap(0, 1);
         assert_ne!(slash_observability_hash(&values).unwrap(), original);
         values.swap(0, 1);
         assert_ne!(slash_observability_hash(&values[..1]).unwrap(), original);
         assert_ne!(slash_observability_hash(&[]).unwrap(), original);
         assert_eq!(slash_observability_hash(&values).unwrap(), original);
+        assert_eq!(budget.reserved_bytes(), reserved);
+        drop((values, changed));
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 
     fn state() -> State {
@@ -741,9 +757,13 @@ mod tests {
 
         // A local slash seal follows the same original carrier through a
         // temporary move and restore, without cloning its quantity graph.
+        let budget = block.execution_budget();
         block
             .pending_public_lane_slash_observability
-            .push(PendingPublicLaneSlashObservability {
+            .reserve_next(&SlashObservations::default(), &budget)
+            .unwrap();
+        block.pending_public_lane_slash_observability.push_reserved(
+            PendingPublicLaneSlashObservability {
                 lane_id: LaneId::SINGLE,
                 #[cfg(feature = "telemetry")]
                 previous_status: iroha_data_model::nexus::PublicLaneValidatorStatus::Active,
@@ -751,14 +771,26 @@ mod tests {
                 slashed_status: iroha_data_model::nexus::PublicLaneValidatorStatus::Slashed(
                     Hash::new(b"restored-slash"),
                 ),
-                bonded_amount: iroha_primitives::numeric::Quantity::from(7_u64),
-                pending_unbond_amount: iroha_primitives::numeric::Quantity::from(11_u64),
-            });
+                bonded_amount: ChargedQuantity::try_copy(&Quantity::from(7_u64), &budget).unwrap(),
+                pending_unbond_amount: ChargedQuantity::try_copy(&Quantity::from(11_u64), &budget)
+                    .unwrap(),
+            },
+        );
         let surface = FinalizedPublicationSurface::capture(&block).unwrap();
         let backing = block.pending_public_lane_slash_observability.as_ptr();
-        let original = block.pending_public_lane_slash_observability.pop().unwrap();
+        let original = block
+            .pending_public_lane_slash_observability
+            .0
+            .as_mut()
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(original.bonded_amount.belongs_to(&budget));
+        assert!(original.pending_unbond_amount.belongs_to(&budget));
         assert!(surface.verify(&block).is_err());
-        block.pending_public_lane_slash_observability.push(original);
+        block
+            .pending_public_lane_slash_observability
+            .push_reserved(original);
         assert_eq!(
             block.pending_public_lane_slash_observability.as_ptr(),
             backing

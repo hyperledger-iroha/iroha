@@ -255,17 +255,25 @@ impl Drop for TestDirectory {
 }
 #[test]
 fn error_when_no_file() {
+    let dir = TestDirectory::new("missing_parent");
+    let path = dir.path().join("missing").join("config.toml");
     let report = ConfigReader::new()
-        .read_toml_with_extends("/path/to/non/existing...")
+        .read_toml_with_extends(&path)
         .expect_err("the path doesn't exist");
-    expect![[r#"
-        Failed to read configuration from file
-        │
-        ├─▶ File system error
-        │   ╰╴file path: /path/to/non/existing...
-        │
-        ╰─▶ No such file or directory (os error 2)"#]]
-    .assert_eq_report(&report);
+    // Windows distinguishes ERROR_PATH_NOT_FOUND from ERROR_FILE_NOT_FOUND.
+    let missing_parent = std::io::Error::from_raw_os_error(if cfg!(windows) { 3 } else { 2 });
+    assert_eq!(
+        format_report(&report),
+        format!(
+            "Failed to read configuration from file\n\
+             │\n\
+             ├─▶ File system error\n\
+             │   ╰╴file path: {}\n\
+             │\n\
+             ╰─▶ {missing_parent}",
+            path.display()
+        )
+    );
 }
 #[test]
 fn error_invalid_extends() {
@@ -285,15 +293,24 @@ fn error_extends_depth_2_leads_to_nowhere() {
     let report = ConfigReader::new()
         .read_toml_with_extends("./tests/bad.invalid-nested-extends.toml")
         .expect_err("extends is invalid, should fail");
-    expect![[r#"
-        Failed to read configuration from file
-        ├╴extending (2): `./tests/bad.invalid-nested-extends.base.toml` -> `./tests/non-existing.toml`
-        │
-        ├─▶ File system error
-        │   ╰╴file path: ./tests/non-existing.toml
-        │
-        ╰─▶ No such file or directory (os error 2)"#]]
-        .assert_eq_report(&report);
+    let dir = Path::new("./tests");
+    let base = dir.join("bad.invalid-nested-extends.base.toml");
+    let missing = dir.join("non-existing.toml");
+    let missing_file = std::io::Error::from_raw_os_error(2);
+    assert_eq!(
+        format_report(&report),
+        format!(
+            "Failed to read configuration from file\n\
+             ├╴extending (2): `{base}` -> `{missing}`\n\
+             │\n\
+             ├─▶ File system error\n\
+             │   ╰╴file path: {missing}\n\
+             │\n\
+             ╰─▶ {missing_file}",
+            base = base.display(),
+            missing = missing.display(),
+        )
+    );
 }
 #[test]
 fn extends_chain_applies_in_order() {

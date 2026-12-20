@@ -146,7 +146,7 @@ pub fn axt_ordered_transaction_slice_digest_v1(
 // Only speculate on closed, immutable transfer values. In particular, never
 // visit an arbitrary instruction serializer before the original counting pass.
 // On a miss, discard the partial hash and let that pass report the first error.
-fn try_axt_transfer_digest(
+pub(crate) fn try_axt_transfer_digest(
     transactions: &[TransactionEntrypoint],
     mut remaining: u64,
 ) -> Option<Hash> {

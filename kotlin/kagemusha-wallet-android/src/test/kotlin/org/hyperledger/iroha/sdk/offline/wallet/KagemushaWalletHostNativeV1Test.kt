@@ -24,7 +24,8 @@ internal class NativeWalletFinalityBoundsV1 {
     init {
         // compact.rs sets the certificate ceiling. ledger_finality.rs adds one bootstrap
         // output row and the fixed framing allowance. Changes to either need separate review.
-        assertTrue(epochBytes == 256 * 1024 || epochBytes == 1024 * 1024, "Unexpected epoch limit $epochBytes")
+        assertEquals(ToriiKagemushaWalletLedgerSelectionV1.EPOCH_MAXIMUM_BYTES, epochBytes)
+        assertEquals(ToriiKagemushaWalletLedgerSelectionV1.FINALITY_MAXIMUM_BYTES, ledgerBytes)
         assertEquals(epochBytes + 1024 * 1024 + 16 * 1024, ledgerBytes, "Unexpected ledger finality limit")
     }
 }
@@ -93,7 +94,7 @@ class KagemushaWalletHostNativeV1Test {
             assertNotNull(KagemushaWalletNativeV1.setup(0, if (selector == 52 || selector == 55) 0 else 1, identity, selector, low, high,
                 token, first, second, third))
         val managedMax = ToriiKagemushaWalletLedgerSelectionV1.EPOCH_MAXIMUM_BYTES
-        assertEquals(262_144, managedMax)
+        assertEquals(1_048_576, managedMax)
         val managed = KagemushaWalletSetupInputV1(53, first = ByteArray(managedMax)).first()
         assertEquals(managedMax, managed.size)
         assertFailsWith<IllegalArgumentException> {
@@ -118,6 +119,22 @@ class KagemushaWalletHostNativeV1Test {
         for (reply in malformed) {
             assertEquals(-1, reply.status)
             assertTrue(reply.bytes().isEmpty())
+        }
+    }
+
+    @Test
+    fun fullLedgerAttemptsReachOwnerLookupOnlyWithinFinalityLimit() {
+        val limit = NativeWalletFinalityBoundsV1().ledgerBytes
+        val claim = ByteArray(16_384)
+        val wire = ByteArray(65_536)
+        // An invalid owner distinguishes accepted intake (-2) from a malformed frame (-1).
+        for ((size, status) in listOf(limit to -2, limit + 1 to -1)) {
+            val proof = ByteArray(size)
+            fun call(selector: Int, first: ByteArray, second: ByteArray, third: ByteArray) =
+                assertNotNull(KagemushaWalletNativeV1.setup(
+                    0, 1, ByteArray(32), selector, 0, 0, 0, first, second, third))
+            assertEquals(status, call(34, claim, wire, proof).status)
+            assertEquals(status, call(36, wire, proof, byteArrayOf()).status)
         }
     }
 
@@ -159,6 +176,39 @@ class KagemushaWalletHostNativeV1Test {
                 assertEquals(0, reply.platformCode)
                 assertTrue(reply.bytes().isEmpty())
             }
+        }
+    }
+
+    @Test
+    fun closeLoadsReplayUsesActualJniAndCannotInventAPriorClosure() {
+        val id = ByteArray(32) { 9 }
+        fun call(identity: ByteArray = id, token: Long = 0, first: ByteArray = byteArrayOf()) =
+            assertNotNull(KagemushaWalletNativeV1.setup(0, 1, identity, 19, 0, 0, token,
+                first, byteArrayOf(), byteArrayOf()))
+        val unknown = call()
+        assertEquals(-2, unknown.status)
+        assertTrue(unknown.bytes().isEmpty())
+        for (reply in listOf(call(ByteArray(32)), call(id.copyOf(31)), call(token = 1),
+            call(first = byteArrayOf(1)))) {
+            assertEquals(-1, reply.status)
+            assertTrue(reply.bytes().isEmpty())
+        }
+    }
+
+    @Test
+    fun heldFeeClaimUsesActualJniAndRequiresAnOwnerAndAllThreeOriginals() {
+        fun call(exchange: Long = 0, first: ByteArray = byteArrayOf(1), second: ByteArray = byteArrayOf(2),
+            third: ByteArray = byteArrayOf(3)) =
+            assertNotNull(KagemushaWalletNativeV1.setup(0, exchange, ByteArray(32), 60, 0, 0, 0,
+                first, second, third))
+        val unknown = call()
+        assertEquals(-2, unknown.status)
+        assertTrue(unknown.bytes().isEmpty())
+        for (reply in listOf(call(exchange = 1), call(first = byteArrayOf()), call(second = byteArrayOf()),
+            call(third = byteArrayOf()), call(first = ByteArray(10_035)), call(second = ByteArray(10_035)),
+            call(third = ByteArray(16_385)))) {
+            assertEquals(-1, reply.status)
+            assertTrue(reply.bytes().isEmpty())
         }
     }
 

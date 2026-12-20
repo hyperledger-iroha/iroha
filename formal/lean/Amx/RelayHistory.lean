@@ -11,7 +11,8 @@ directory-sync persistence, original route/key and cooperative ownership. Uncert
 power recovery may retain the visible name without proving it durable against a second
 power loss. Read-only observations and releases of a process do not advance the durable
 floor. Source reauthorization, journal selection and successful native import/export are
-the same boundaries as in RelayDelivery and RelayRestart. -/
+the same boundaries as in RelayDelivery and RelayRestart. The native step gates the attempt before inventory.
+RelayHistoricalHandoff.publication_gate models this shared check. -/
 
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn publish_body(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn inventory(
@@ -19,6 +20,8 @@ the same boundaries as in RelayDelivery and RelayRestart. -/
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn acquire(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn compare_and_publish(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn rebind_after_durable_rejected_attempt(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn decode_checked(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn verify_step(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn advance_native(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn carrier_block(
 -- Rust: crates/iroha_fs/src/unix.rs::pub(super) fn write_atomic_from_staging_observed(

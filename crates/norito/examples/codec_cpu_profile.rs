@@ -190,21 +190,24 @@ fn block() -> Block {
     }
 }
 
+#[cfg(unix)]
 #[repr(C)]
 struct Timespec {
     seconds: i64,
     nanoseconds: i64,
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn clock_gettime(clock: i32, time: *mut Timespec) -> i32;
 }
 
 #[cfg(target_os = "macos")]
 const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
 
+#[cfg(unix)]
 fn thread_cpu_nanos() -> u128 {
     let mut time = Timespec {
         seconds: 0,
@@ -215,6 +218,53 @@ fn thread_cpu_nanos() -> u128 {
     assert_eq!(status, 0, "thread CPU clock is available");
     u128::try_from(time.seconds).expect("non-negative seconds") * 1_000_000_000
         + u128::try_from(time.nanoseconds).expect("non-negative nanoseconds")
+}
+
+#[cfg(windows)]
+fn thread_cpu_nanos() -> u128 {
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentThread, GetThreadTimes},
+    };
+
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: the current-thread pseudo handle is borrowed, and each output
+    // points to a distinct FILETIME that remains valid through the call.
+    let status = unsafe {
+        GetThreadTimes(
+            GetCurrentThread(),
+            &raw mut created,
+            &raw mut exited,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    assert_ne!(
+        status,
+        0,
+        "thread CPU clock: {}",
+        std::io::Error::last_os_error()
+    );
+    let ticks =
+        |time: FILETIME| (u128::from(time.dwHighDateTime) << 32) | u128::from(time.dwLowDateTime);
+    (ticks(kernel) + ticks(user)) * 100
+}
+
+#[test]
+fn thread_clock_advances_during_codec_work() {
+    let start = thread_cpu_nanos();
+    let wait = std::time::Instant::now();
+    while thread_cpu_nanos() == start {
+        black_box(block());
+        assert!(
+            wait.elapsed().as_secs() < 5,
+            "thread CPU clock did not advance"
+        );
+    }
+    assert!(thread_cpu_nanos() > start);
 }
 
 /// Best per-iteration thread CPU time across several batches.

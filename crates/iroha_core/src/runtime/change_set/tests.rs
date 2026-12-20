@@ -683,13 +683,12 @@ fn block_start_lapses_attested_but_unimplemented_storage_effects() {
     }
 }
 
-#[test]
-fn merged_lifecycle_capacity_support_stops_at_activation_for_both_owner_profiles() {
+fn install_tight_output_policy(state: &crate::state::State) {
     use iroha_data_model::{
         block::output_budget::{ExecutionOutputPhase as Phase, ExecutionOutputTerminalCeilings},
         parameter::{ExecutionOutputPolicyV1, Parameter, system::BlockParameter},
     };
-    let catalog = release_catalog().unwrap();
+
     let old = ExecutionOutputTerminalCeilings::derive().unwrap();
     let mut policy = ExecutionOutputPolicyV1::bootstrap();
     policy.max_pipeline_triggers = 0;
@@ -700,6 +699,72 @@ fn merged_lifecycle_capacity_support_stops_at_activation_for_both_owner_profiles
         .for_phase(Phase::Network)
         .max(old.for_phase(Phase::Time));
     policy.validate().unwrap();
+    let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+    crate::state::set_parameter_cell_for_testing(
+        &mut parameters,
+        Parameter::Block(BlockParameter::ExecutionOutput(policy)),
+        state.world.sccp_committee_generations.allocation_budget(),
+    )
+    .unwrap();
+    parameters.commit();
+}
+
+#[test]
+fn c10_capacity_support_stops_without_publishing_a_tight_successor() {
+    let catalog = release_catalog().unwrap();
+    let change = catalog
+        .activation(
+            crate::runtime::catalog::additions::IVM_C10.module,
+            &catalog.baseline,
+            &PublishedDefinitions(&published().view()),
+            network(),
+            150,
+            [0xc1; 32],
+        )
+        .unwrap();
+    let state = scheduled_state(&change, &validators(), 4);
+    install_tight_output_policy(&state);
+
+    drop(state.try_block(header_at(149)).expect("ordinary ABI fits"));
+    let error = state
+        .try_block(header_at(150))
+        .err()
+        .expect("C10 does not fit");
+    assert!(
+        matches!(
+            error,
+            crate::state::StateBlockStartError::Storage(
+                crate::state::StateStorageAdmissionError::UnsupportedRuntime { height: 150, ref reason }
+            ) if reason == &format!("selection {}: execution output envelope has invalid terminal ceilings", change.successor)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        *state.world.runtime_selection.view().get(),
+        catalog.baseline
+    );
+    assert_eq!(
+        state
+            .world
+            .runtime_change_sets
+            .view()
+            .get(&change.id().unwrap())
+            .unwrap()
+            .status,
+        ChangeSetStatusV1::Scheduled
+    );
+    let definitions = state.world.runtime_definitions.view();
+    assert!(
+        change
+            .publish
+            .iter()
+            .all(|descriptor| { definitions.get(&descriptor.id().unwrap()).is_none() })
+    );
+}
+
+#[test]
+fn merged_lifecycle_capacity_support_stops_at_activation_for_both_owner_profiles() {
+    let catalog = release_catalog().unwrap();
     for ironwood_first in [false, true] {
         let mut published: BTreeMap<_, _> = catalog
             .baseline_definitions
@@ -735,16 +800,8 @@ fn merged_lifecycle_capacity_support_stops_at_activation_for_both_owner_profiles
             let mut selection = state.world.runtime_selection.block();
             *selection.get_mut() = previous.clone();
             selection.commit();
-            let mut parameters =
-                crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
-            crate::state::set_parameter_cell_for_testing(
-                &mut parameters,
-                Parameter::Block(BlockParameter::ExecutionOutput(policy)),
-                state.world.sccp_committee_generations.allocation_budget(),
-            )
-            .unwrap();
-            parameters.commit();
         }
+        install_tight_output_policy(&state);
         // Existing output semantics must remain executable before the effective height.
         drop(
             state
@@ -759,7 +816,7 @@ fn merged_lifecycle_capacity_support_stops_at_activation_for_both_owner_profiles
             matches!(error,
             crate::state::StateBlockStartError::Storage(
                 crate::state::StateStorageAdmissionError::UnsupportedRuntime { height: 150, ref reason }
-            ) if reason == "execution output envelope has invalid terminal ceilings"),
+            ) if reason == &format!("selection {}: execution output envelope has invalid terminal ceilings", change.successor)),
             "{error:?}"
         );
         assert_eq!(*state.world.runtime_selection.view().get(), previous);

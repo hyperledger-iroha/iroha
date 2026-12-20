@@ -44,8 +44,7 @@ class IosDemoStartSafetyTest(unittest.TestCase):
             artifacts = root / "artifacts"
             fake_bin = root / "bin"
             fake_bin.mkdir()
-            config = root / "accounts.json"
-            config.write_text("{}\n", encoding="utf-8")
+            config = REPO_ROOT / "examples/ios/NoritoDemoXcode/Configs/SampleAccounts.json"
 
             node_log = root / "node.log"
             cargo_marker = root / "fake-cargo-ran"
@@ -133,14 +132,13 @@ printf 'demo_metric 1\\n' > "$output"
                 [
                     "bash",
                     str(SCRIPT),
-                    "--config",
-                    str(config),
                     "--artifacts",
                     str(artifacts),
                     "--telemetry-profile",
                     "test-profile",
                     "--exit-after-ready",
                 ],
+                cwd=root,
                 check=False,
                 capture_output=True,
                 text=True,
@@ -160,6 +158,9 @@ printf 'demo_metric 1\\n' > "$output"
                 f"{result.stderr}\nrunner log:\n{runner_diagnostics}",
             )
             self.assertTrue(cargo_marker.is_file())
+            self.assertIn(
+                f"--config {config}", cargo_args.read_text(encoding="utf-8")
+            )
             self.assertIn(
                 f"--state {state_file}", cargo_args.read_text(encoding="utf-8")
             )

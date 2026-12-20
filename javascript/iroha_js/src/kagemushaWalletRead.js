@@ -3,11 +3,11 @@
 const ID = /^[0-9a-f]{64}$/u;
 const MAX_U64 = 18446744073709551615n;
 export const KAGEMUSHA_WALLET_READ_LIMITS_V1 = Object.freeze({
-  load: 65_536,
+  load: 512,
   loadFinality: 262_144,
-  loadEpoch: 262_144,
-  ledgerFinality: 1_327_104,
-  ledgerEpoch: 262_144,
+  loadEpoch: 1_048_576,
+  ledgerFinality: 2_113_536,
+  ledgerEpoch: 1_048_576,
 });
 
 export function kagemushaWalletReadSelection(kind, input) {

@@ -278,7 +278,7 @@ fn sign_paid(
         .sign(key.private_key())
 }
 
-/// Signed `NPoS` genesis: the owner's `retail.bpng` domain, fee funding and validator keys.
+/// Signed `NPoS` genesis: the owner's `retail.bank` domain, fee funding and validator keys.
 fn start_chain(
     keys: &Keys,
     domain: &DomainId,
@@ -363,7 +363,7 @@ fn start_chain(
     CertifiedTestChain::start(config).expect("certified genesis")
 }
 
-/// The runtime catalog addition of the `bpng` data space and its fixed lane.
+/// The runtime catalog addition of the `bank` data space and its fixed lane.
 fn catalog_transition(
     chain: &CertifiedTestChain,
     keys: &Keys,
@@ -396,7 +396,7 @@ fn catalog_transition(
         dataspace_additions: vec![RuntimeDataSpaceAdditionV1 {
             descriptor: DataSpaceMetadata {
                 id: dataspace,
-                alias: "bpng".into(),
+                alias: "bank".into(),
                 description: None,
                 fault_tolerance: 1,
             },
@@ -404,7 +404,7 @@ fn catalog_transition(
         }],
         lane_additions: vec![LaneConfig {
             id: RETAIL_LANE,
-            alias: "bpng".into(),
+            alias: "bank".into(),
             dataspace_id: dataspace,
             visibility,
             ..LaneConfig::default()
@@ -412,7 +412,7 @@ fn catalog_transition(
         manifest_additions: vec![RuntimeLaneManifestV1 {
             lane_id: RETAIL_LANE,
             manifest: Json::new(norito::json!({
-                "lane": "bpng", "version": 1,
+                "lane": "bank", "version": 1,
                 "validators": members, "quorum": 3
             })),
         }],
@@ -432,7 +432,7 @@ fn alias_instructions(
         }),
         AliasIntentV1::AccountAlias(AliasAccountIntentV1 {
             alias: ResolvedAccountAliasV1::new(
-                AccountAliasName::try_new("admin", None::<&str>, "bpng")
+                AccountAliasName::try_new("admin", None::<&str>, "bank")
                     .expect("scoped admin alias"),
                 bootstrap.dataspace.dataspace_id,
             ),
@@ -471,7 +471,7 @@ fn alias_instructions(
         .collect()
 }
 
-/// Heights 2..=5: register the `bpng` dataspace lane, bootstrap and name it, and route the
+/// Heights 2..=5: register the lane for the `bank` data space, bootstrap and name it, and route the
 /// one-shot activation to it. Returns the dataspace and the routing transaction's entry.
 fn register_retail_lane(
     chain: &mut CertifiedTestChain,
@@ -480,7 +480,7 @@ fn register_retail_lane(
 ) -> (DataSpaceId, HashOf<TransactionEntrypoint>) {
     let owner = keys.owner();
     let bootstrap =
-        AliasDataspaceBootstrapGrantV1::try_new("bpng", owner.clone()).expect("bootstrap name");
+        AliasDataspaceBootstrapGrantV1::try_new("bank", owner.clone()).expect("bootstrap name");
     let transition = catalog_transition(chain, keys, &bootstrap, visibility);
     let catalog_tx = sign_paid(
         chain,
@@ -733,7 +733,7 @@ struct ActivationCandidate {
 fn activation_candidate(visibility: LaneVisibility) -> ActivationCandidate {
     let keys = Keys::new();
     let (owner, governance) = (keys.owner(), keys.governance());
-    let domain = DomainId::try_new("retail", "bpng").expect("retail domain");
+    let domain = DomainId::try_new("retail", "bank").expect("retail domain");
     let deferred = Arc::new(DeferredLaneStores::default());
     let mut chain = start_chain(&keys, &domain, Arc::clone(&deferred));
     let lane_dir = tempfile::tempdir().expect("lane-store directory");
@@ -1072,7 +1072,7 @@ fn activation_evidence_refuses_substituted_coordinates_entries_and_carriers() {
         ),
         Err(RetailActivationProofError::WrongPolicy)
     );
-    let other_domain = DomainId::try_new("other", "bpng").expect("other domain");
+    let other_domain = DomainId::try_new("other", "bank").expect("other domain");
     assert_eq!(
         verify(
             activation,

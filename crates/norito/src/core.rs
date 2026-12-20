@@ -1841,6 +1841,11 @@ pub fn with_payload_ctx_schema_and_flags<R>(
 /// ```
 #[inline]
 pub fn payload_slice<T: ?Sized>(archived: &Archived<T>) -> Result<&[u8], Error> {
+    payload_slice_at(archived.cast())
+}
+// Bounds, access tracking and TLS lookup depend on the borrowed marker address,
+// never on its phantom type. Share them between all generated decoders.
+fn payload_slice_at(archived: &Archived<()>) -> Result<&[u8], Error> {
     DECODE.with(|tls| tls.payload_from(archived))
 }
 /// Borrow exactly `len` bytes of the active payload at `archived` and record
@@ -1855,6 +1860,9 @@ pub fn payload_slice<T: ?Sized>(archived: &Archived<T>) -> Result<&[u8], Error> 
 /// [`Error::LengthMismatch`] when the range does not lie inside it.
 #[inline]
 pub fn payload_range<T: ?Sized>(archived: &Archived<T>, len: usize) -> Result<&[u8], Error> {
+    payload_range_at(archived.cast(), len)
+}
+fn payload_range_at(archived: &Archived<()>, len: usize) -> Result<&[u8], Error> {
     DECODE.with(|tls| tls.payload_range(archived, len))
 }
 /// Allocate an empty vector after the caller has admitted its storage.
@@ -2310,15 +2318,19 @@ pub fn read_enum_tag_from_slice(bytes: &[u8]) -> Result<(u32, usize), Error> {
 /// # Errors
 /// As [`read_enum_tag_from_slice`], plus a missing or exceeded payload context.
 #[doc(hidden)]
+#[inline]
 pub fn read_enum_tag<T: ?Sized>(archived: &Archived<T>) -> Result<(u32, usize), Error> {
+    read_enum_tag_at(archived.cast())
+}
+fn read_enum_tag_at(archived: &Archived<()>) -> Result<(u32, usize), Error> {
     if dense_layout_active() {
-        let remaining = payload_slice(archived)?;
+        let remaining = payload_slice_at(archived)?;
         let (value, used) = decode_varint_from_slice(remaining)?;
         let tag = u32::try_from(value).map_err(|_| invalid_enum_tag())?;
-        payload_range(archived, used)?;
+        payload_range_at(archived, used)?;
         return Ok((tag, used));
     }
-    let word = payload_range(archived, 4)?;
+    let word = payload_range_at(archived, 4)?;
     Ok((u32::from_le_bytes([word[0], word[1], word[2], word[3]]), 4))
 }
 fn invalid_enum_tag() -> Error {
@@ -2511,31 +2523,24 @@ where
     count.finish()
 }
 
-/// One-byte elements collected before [`ByteElementFramer`] frames them in one write.
+/// Maximum number of byte elements emitted in a single run.
 const BYTE_ELEMENT_RUN: usize = 256;
+const FIXED_BYTE_STRIDE: usize = byte_sequence::LENGTH_ONE.len() + 1;
 
-/// Emits `[len = 1][byte]` element framing for runs of one-byte payloads.
-///
-/// The output is identical to measuring and framing each one-byte element separately. The
-/// framer also reproduces that path's other effects: it validates the active layout before the
-/// first element is written, charges a finite count allowance for each element's nested one-byte
-/// measurement when the destination does not count bytes itself, and records compact-length use.
+/// Collect non-contiguous byte elements for the same run writer used by slices.
 struct ByteElementFramer {
     pending: [u8; BYTE_ELEMENT_RUN],
     len: usize,
     flags: u8,
-    validated: bool,
 }
-impl ByteElementFramer {
-    const FIXED_STRIDE: usize = byte_sequence::LENGTH_ONE.len() + 1;
 
+impl ByteElementFramer {
     fn new(flags: u8) -> Result<Self, Error> {
         encode_work::charge(BYTE_ELEMENT_RUN)?;
         Ok(Self {
             pending: [0; BYTE_ELEMENT_RUN],
             len: 0,
             flags,
-            validated: false,
         })
     }
 
@@ -2552,97 +2557,77 @@ impl ByteElementFramer {
 
     #[inline(never)]
     fn flush(&mut self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        if self.len == 0 {
-            return Ok(());
-        }
-        if !self.validated {
-            // The per-element measurement validates the active layout first.
-            validate_layout_code(self.flags)?;
-            self.validated = true;
-        }
-        let compact = compact_len_enabled_for_flags(self.flags);
-        let pending = &self.pending[..self.len];
-        // Prepay the complete fixed-block initialization and framing copies. The charge is
-        // that of the full fixed block whatever block the run is actually framed in.
-        encode_work::charge((BYTE_ELEMENT_RUN + pending.len()) * Self::FIXED_STRIDE)?;
-        if !writer.is_counting() {
-            // A counting destination charges the framed bytes as they are written; a byte
-            // destination is charged for each element's one-byte nested measurement.
-            encode_writers::charge_counted_bytes(self.len)?;
-        }
-        write_framed_byte_run(writer, pending, compact)?;
-        if compact {
-            note_compact_len_emitted();
-        }
+        flush_byte_run(writer, &self.pending[..self.len], self.flags)?;
         self.len = 0;
         Ok(())
     }
 }
 
-/// Bytes a counting destination is handed for a framed run: it reads only their number.
-static COUNTED_BYTE_RUN: [u8; BYTE_ELEMENT_RUN * ByteElementFramer::FIXED_STRIDE] =
-    [0; BYTE_ELEMENT_RUN * ByteElementFramer::FIXED_STRIDE];
+/// Keep iterator and bounded slice charges identical, including nested measurements.
+fn flush_byte_run(writer: &mut Encoder<'_>, run: &[u8], flags: u8) -> Result<(), Error> {
+    if run.is_empty() {
+        return Ok(());
+    }
+    validate_layout_code(flags)?;
+    // Budget the full fixed block even when the actual scratch is smaller.
+    encode_work::charge((BYTE_ELEMENT_RUN + run.len()) * FIXED_BYTE_STRIDE)?;
+    if !writer.is_counting() {
+        // Counting destinations pay for the framed write itself.
+        encode_writers::charge_counted_bytes(run.len())?;
+    }
+    write_framed_byte_run(writer, run, flags)?;
+    Ok(())
+}
 
-/// Write `[len = 1][byte]` for each byte of `run` in one destination write.
-///
-/// `run` holds at most [`BYTE_ELEMENT_RUN`] bytes. The written bytes and the single write are
-/// those of framing the run in one zeroed full-size block; only the block that is zeroed and
-/// filled is sized to the run, and a counting destination is given no framed bytes to read.
-fn write_framed_byte_run(
+/// Emit one run of `[len = 1][byte]` elements in a single write.
+fn write_framed_byte_run(writer: &mut Encoder<'_>, run: &[u8], flags: u8) -> std::io::Result<()> {
+    if run.len() > BYTE_ELEMENT_RUN {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let compact = compact_len_enabled_for_flags(flags);
+    if writer.is_counting() {
+        // Only the length of the write is observed.
+        static COUNTED: [u8; BYTE_ELEMENT_RUN * FIXED_BYTE_STRIDE] =
+            [0; BYTE_ELEMENT_RUN * FIXED_BYTE_STRIDE];
+        writer.write_all(&COUNTED[..run.len() * byte_sequence::byte_element_stride(flags)])?;
+    } else if compact {
+        frame_byte_run::<2>(writer, run)?;
+    } else {
+        frame_byte_run::<FIXED_BYTE_STRIDE>(writer, run)?;
+    }
+    if compact && !run.is_empty() {
+        note_compact_len_emitted();
+    }
+    Ok(())
+}
+
+fn frame_byte_run<const STRIDE: usize>(
     writer: &mut Encoder<'_>,
     run: &[u8],
-    compact: bool,
 ) -> std::io::Result<()> {
-    const STRIDE: usize = ByteElementFramer::FIXED_STRIDE;
-    if writer.is_counting() {
-        let stride = if compact { 2 } else { STRIDE };
-        let framed = COUNTED_BYTE_RUN
-            .get(..run.len() * stride)
-            .ok_or(std::io::ErrorKind::InvalidData)?;
-        return writer.write_all(framed);
-    }
-    // Keys and digests are a few dozen bytes: zero only what such a run can fill.
+    // Keys and digests are a few dozen bytes. Zero only the smallest fitting block.
     match run.len() {
-        0..=40 => frame_byte_run::<{ 40 * STRIDE }>(writer, run, compact),
-        41..=128 => frame_byte_run::<{ 128 * STRIDE }>(writer, run, compact),
-        _ => frame_byte_run::<{ BYTE_ELEMENT_RUN * STRIDE }>(writer, run, compact),
+        0..=40 => write_byte_block::<STRIDE, 40>(writer, run),
+        41..=128 => write_byte_block::<STRIDE, 128>(writer, run),
+        _ => write_byte_block::<STRIDE, BYTE_ELEMENT_RUN>(writer, run),
     }
 }
 
 #[inline]
-fn frame_byte_run<const BLOCK: usize>(
+fn write_byte_block<const STRIDE: usize, const CAPACITY: usize>(
     writer: &mut Encoder<'_>,
     run: &[u8],
-    compact: bool,
 ) -> std::io::Result<()> {
-    let mut block = [0_u8; BLOCK];
-    let stride = if compact {
-        2
-    } else {
-        ByteElementFramer::FIXED_STRIDE
-    };
-    // A run longer than its block is refused, never truncated.
+    let mut block = [[0_u8; STRIDE]; CAPACITY];
     let framed = block
-        .get_mut(..run.len() * stride)
+        .get_mut(..run.len())
         .ok_or(std::io::ErrorKind::InvalidData)?;
-    if compact {
-        // The compact length one is the single varint byte `0x01`.
-        for (element, &byte) in framed.as_chunks_mut::<2>().0.iter_mut().zip(run) {
-            element[0] = 1;
-            element[1] = byte;
-        }
-    } else {
-        for (element, &byte) in framed
-            .as_chunks_mut::<{ ByteElementFramer::FIXED_STRIDE }>()
-            .0
-            .iter_mut()
-            .zip(run)
-        {
-            element[..byte_sequence::LENGTH_ONE.len()].copy_from_slice(&byte_sequence::LENGTH_ONE);
-            element[byte_sequence::LENGTH_ONE.len()] = byte;
-        }
+    for (element, &byte) in framed.iter_mut().zip(run) {
+        // Both length-one prefixes start with 0x01. Fixed padding stays zero.
+        element[0] = byte_sequence::LENGTH_ONE[0];
+        element[STRIDE - 1] = byte;
     }
-    writer.write_all(framed)
+    writer.write_all(framed.as_flattened())
 }
 
 /// Emit contiguous bytes directly while retaining the iterator's write
@@ -2670,23 +2655,26 @@ fn write_byte_slice(
         }
         return Ok(());
     }
-    if encode_work::thread_accounting_active() {
-        let mut framer = ByteElementFramer::new(flags)?;
-        for &byte in bytes {
-            framer.push(writer, byte)?;
+    let mut runs = bytes.chunks(BYTE_ELEMENT_RUN);
+    if !encode_work::thread_accounting_active() {
+        if !bytes.is_empty() {
+            validate_layout_code(flags)?;
         }
-        return framer.flush(writer);
-    }
-    if bytes.is_empty() {
+        runs.try_for_each(|run| write_framed_byte_run(writer, run, flags))?;
         return Ok(());
     }
-    validate_layout_code(flags)?;
-    let compact = compact_len_enabled_for_flags(flags);
-    for run in bytes.chunks(BYTE_ELEMENT_RUN) {
-        write_framed_byte_run(writer, run, compact)?;
-        if compact {
-            note_compact_len_emitted();
-        }
+    // Match the iterator's initial scratch charge even for an empty slice.
+    encode_work::charge(BYTE_ELEMENT_RUN)?;
+    // Each push charges its byte before flushing the previous full run.
+    // The first flush includes one byte of lookahead, if present.
+    let mut uncharged = bytes.len();
+    let mut window = BYTE_ELEMENT_RUN + 1;
+    for run in runs {
+        let visits = uncharged.min(window);
+        encode_work::charge_byte_units(visits)?;
+        uncharged -= visits;
+        window = BYTE_ELEMENT_RUN;
+        flush_byte_run(writer, run, flags)?;
     }
     Ok(())
 }
@@ -3276,14 +3264,6 @@ where
     }
     decode_framed_sequence(bytes, false)
 }
-impl<'a, T> DecodeFromSlice<'a> for Vec<T>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload,
-{
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        decode_vec_from_slice_serial::<T>(bytes)
-    }
-}
 impl SequenceHeader<'_> {
     fn decode_elements<T>(
         &self,
@@ -3324,49 +3304,21 @@ impl<'a, T: DecodeFromSlice<'a> + 'static, const N: usize> DecodeFromSlice<'a> f
     }
 }
 include!("core/owned_collection_allocation.rs");
-mod collection;
-pub(crate) use collection::DecodeCollection;
-impl<'a, T> DecodeFromSlice<'a> for VecDeque<T>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload,
-{
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        collection::sequence(bytes)
-    }
+// Slice decoders share the same archived entry point. The enclosing
+// archive owns the consumption check, just as it does for other slice readers.
+macro_rules! deserialize_via_slice {
+    ($message:expr) => {
+        fn deserialize(archived: &'a Archived<Self>) -> Self {
+            Self::try_deserialize(archived).expect($message)
+        }
+        fn try_deserialize(archived: &'a Archived<Self>) -> Result<Self, Error> {
+            Self::decode_from_slice(payload_slice(archived)?).map(|(value, _)| value)
+        }
+    };
 }
 
-impl<'a, T> DecodeFromSlice<'a> for LinkedList<T>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload,
-{
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        collection::sequence(bytes)
-    }
-}
-impl<'a, T> DecodeFromSlice<'a> for BinaryHeap<T>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload + Ord,
-{
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        collection::sequence(bytes)
-    }
-}
-impl<'a, T> DecodeFromSlice<'a> for BTreeSet<T>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload + Ord,
-{
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        collection::sequence(bytes)
-    }
-}
-impl<'a, T> DecodeFromSlice<'a> for HashSet<T>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload + Eq + Hash + Ord,
-{
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        collection::sequence(bytes)
-    }
-}
+mod collection;
+pub(crate) use collection::DecodeCollection;
 fn decode_map_field<T>(bytes: &[u8], offset: &mut usize) -> Result<T, Error>
 where
     T: for<'de> DeserializePayload<'de> + SerializePayload,
@@ -3417,25 +3369,6 @@ where
     }
     Ok(offset)
 }
-impl<'a, K, V> DecodeFromSlice<'a> for BTreeMap<K, V>
-where
-    K: for<'de> DeserializePayload<'de> + SerializePayload + Ord,
-    V: for<'de> DeserializePayload<'de> + SerializePayload,
-{
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        collection::map(bytes)
-    }
-}
-impl<'a, K, V> DecodeFromSlice<'a> for HashMap<K, V>
-where
-    K: for<'de> DeserializePayload<'de> + SerializePayload + Eq + Hash + Ord,
-    V: for<'de> DeserializePayload<'de> + SerializePayload,
-{
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), Error> {
-        collection::map(bytes)
-    }
-}
-
 impl<K, V> SerializePayload for BTreeMap<K, V>
 where
     K: SerializePayload + Ord,
@@ -3450,27 +3383,6 @@ where
     fn encoded_len_exact(&self) -> Option<usize> {
         map_encoded_len_exact(self.iter())
     }
-}
-
-// Slice decoders share the same archived entry point. The enclosing
-// archive owns the consumption check, just as it does for other slice readers.
-macro_rules! deserialize_via_slice {
-    ($message:expr) => {
-        fn deserialize(archived: &'a Archived<Self>) -> Self {
-            Self::try_deserialize(archived).expect($message)
-        }
-        fn try_deserialize(archived: &'a Archived<Self>) -> Result<Self, Error> {
-            Self::decode_from_slice(payload_slice(archived)?).map(|(value, _)| value)
-        }
-    };
-}
-
-impl<'a, K, V> DeserializePayload<'a> for BTreeMap<K, V>
-where
-    K: for<'de> DeserializePayload<'de> + SerializePayload + Ord,
-    V: for<'de> DeserializePayload<'de> + SerializePayload,
-{
-    deserialize_via_slice!("BTreeMap decode");
 }
 
 /// Collect borrowed entries for canonical sorting, accounting for the exact
@@ -3500,35 +3412,27 @@ where
     }
 }
 
-impl<'a, K, V> DeserializePayload<'a> for HashMap<K, V>
-where
-    K: for<'de> DeserializePayload<'de> + SerializePayload + Eq + Hash + Ord,
-    V: for<'de> DeserializePayload<'de> + SerializePayload,
-{
-    deserialize_via_slice!("HashMap decode");
+// These collections already iterate in wire order. Hash sets and heaps
+// need their own ordering step, and Vec<u8> has a distinct raw layout.
+macro_rules! impl_ordered_sequence {
+    ($name:ident $(, $bound:ident)?) => {
+        impl<T: SerializePayload $(+ $bound)?> SerializePayload for $name<T> {
+            fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+                write_element_sequence::<T, _>(writer, self.iter())
+            }
+            fn encoded_len_hint(&self) -> Option<usize> {
+                sequence_encoded_len_hint(self.iter())
+            }
+            fn encoded_len_exact(&self) -> Option<usize> {
+                sequence_encoded_len_exact(self.iter())
+            }
+        }
+    };
 }
 
-impl<T> SerializePayload for BTreeSet<T>
-where
-    T: SerializePayload + Ord,
-{
-    fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        write_element_sequence::<T, _>(writer, self.iter())
-    }
-    fn encoded_len_hint(&self) -> Option<usize> {
-        sequence_encoded_len_hint(self.iter())
-    }
-    fn encoded_len_exact(&self) -> Option<usize> {
-        sequence_encoded_len_exact(self.iter())
-    }
-}
-
-impl<'a, T> DeserializePayload<'a> for BTreeSet<T>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload + Ord,
-{
-    deserialize_via_slice!("BTreeSet decode");
-}
+impl_ordered_sequence!(VecDeque);
+impl_ordered_sequence!(LinkedList);
+impl_ordered_sequence!(BTreeSet, Ord);
 
 impl<T> SerializePayload for HashSet<T>
 where
@@ -3547,12 +3451,6 @@ where
     }
 }
 
-impl<'a, T> DeserializePayload<'a> for HashSet<T>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload + Eq + Hash + Ord,
-{
-    deserialize_via_slice!("HashSet decode");
-}
 /// Keep the owned-value depth guard active through construction. The field
 /// borrows its source bytes and only the selected owner charges for storage.
 fn decode_owned_pointer<T, P>(
@@ -5594,44 +5492,6 @@ impl<'a, T: DeserializePayload<'a> + SerializePayload + 'static, const N: usize>
 /// Frame readers for the streaming collection APIs.
 pub mod stream;
 
-impl<T: SerializePayload> SerializePayload for VecDeque<T> {
-    fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        write_element_sequence::<T, _>(writer, self.iter())
-    }
-    fn encoded_len_hint(&self) -> Option<usize> {
-        sequence_encoded_len_hint(self.iter())
-    }
-    fn encoded_len_exact(&self) -> Option<usize> {
-        sequence_encoded_len_exact(self.iter())
-    }
-}
-
-impl<'a, T> DeserializePayload<'a> for VecDeque<T>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload,
-{
-    deserialize_via_slice!("norito: VecDeque decode failed");
-}
-
-impl<T: SerializePayload> SerializePayload for LinkedList<T> {
-    fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
-        write_element_sequence::<T, _>(writer, self.iter())
-    }
-    fn encoded_len_hint(&self) -> Option<usize> {
-        sequence_encoded_len_hint(self.iter())
-    }
-    fn encoded_len_exact(&self) -> Option<usize> {
-        sequence_encoded_len_exact(self.iter())
-    }
-}
-
-impl<'a, T> DeserializePayload<'a> for LinkedList<T>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload,
-{
-    deserialize_via_slice!("norito: LinkedList decode failed");
-}
-
 impl<T> SerializePayload for BinaryHeap<T>
 where
     T: SerializePayload + Ord,
@@ -5644,36 +5504,6 @@ where
     }
     fn encoded_len_exact(&self) -> Option<usize> {
         sequence_encoded_len_exact(self.iter())
-    }
-}
-
-impl<'a, T> DeserializePayload<'a> for BinaryHeap<T>
-where
-    T: DeserializePayload<'a> + Ord,
-{
-    fn deserialize(archived: &'a Archived<BinaryHeap<T>>) -> Self {
-        Self::try_deserialize(archived).expect("BinaryHeap decode")
-    }
-    fn try_deserialize(archived: &'a Archived<BinaryHeap<T>>) -> Result<Self, Error> {
-        let payload = payload_slice(archived)?;
-        let header = SequenceHeader::read(payload)?;
-        let mut out = Self::reserve_output(header.count)?;
-        if byte_sequence::is_dense_byte_sequence::<T>() {
-            byte_sequence::visit_raw_bytes(&header, |value| {
-                out.push(value);
-                Ok(())
-            })?;
-            return Ok(out);
-        }
-        let mut offset = header.offset;
-        for _ in 0..header.count {
-            let (field, end) = take_charged_field(payload, offset)?;
-            let _depth = DecodeDepthGuard::enter()?;
-            // Each element is borrowed in place under its own exact context.
-            out.push(decode_borrowed_child::<T>(field)?);
-            offset = end;
-        }
-        Ok(out)
     }
 }
 
@@ -5710,12 +5540,6 @@ impl<T: SerializePayload> SerializePayload for Vec<T> {
     }
 }
 
-impl<'a, T> DeserializePayload<'a> for Vec<T>
-where
-    T: for<'de> DeserializePayload<'de> + SerializePayload,
-{
-    deserialize_via_slice!("Vec decode");
-}
 macro_rules! impl_tuple {
     ($( $name:ident $var:ident $idx:tt ),+ $(,)?) => {
         impl<'a, $( $name: DecodeFromSlice<'a> ),+> DecodeFromSlice<'a> for ( $( $name, )+ ) {
@@ -7554,16 +7378,55 @@ fn decode_field_erased(
 ) -> Result<usize, Error> {
     DECODE.with(|tls| tls.decode_field(bytes, boundary, slot, false))
 }
-/// Payload width of `T` when field framing may decode it as a fixed-width scalar.
-///
-/// Tracing reports every field through the general decoder, so it turns this off.
-#[inline]
-fn scalar_field_width<T>() -> Option<usize>
-where
-    T: for<'de> DeserializePayload<'de>,
-{
-    <T as DeserializePayload<'static>>::__NORITO_SCALAR_WIDTH
-        .filter(|_| !crate::debug_trace_enabled())
+
+type ScalarElementDecoder<T> = fn(&[u8], usize) -> Result<(T, usize), Error>;
+
+/// Select both fixed-width field readers at compile time. A runtime width
+/// check still makes rustc instantiate each TLS closure for every record, enum
+/// and collection, even when the optimizer later eliminates the call. For a
+/// non-scalar the constant contains no reference to either reader.
+struct ScalarFieldDecoder<T> {
+    width: usize,
+    element: ScalarElementDecoder<T>,
+    member: fn(&Archived<()>, &mut usize, usize) -> Result<T, Error>,
+}
+
+impl<T: for<'de> DeserializePayload<'de>> ScalarFieldDecoder<T> {
+    const FOR_TYPE: Option<Self> = match <T as DeserializePayload<'static>>::__NORITO_SCALAR_WIDTH {
+        Some(width) => Some(Self {
+            width,
+            element: Self::decode_element,
+            member: Self::decode_member,
+        }),
+        None => None,
+    };
+
+    fn decode_element(bytes: &[u8], width: usize) -> Result<(T, usize), Error> {
+        DECODE.with(|tls| {
+            tls.admit_scalar_field(bytes, width, false)?;
+            let value = <T as DeserializePayload<'static>>::__norito_scalar(&bytes[..width]);
+            tls.settle_scalar_field(bytes, width, value.is_ok())?;
+            Ok((value?, bytes.len()))
+        })
+    }
+
+    fn decode_member(
+        archived: &Archived<()>,
+        offset: &mut usize,
+        width: usize,
+    ) -> Result<T, Error> {
+        DECODE.with(|tls| {
+            let payload = tls.payload_from(archived)?;
+            let (field, next_offset) = tls.take_length_prefixed_field(payload, *offset)?;
+            // Framing admitted this exact length against the per-field ceilings.
+            tls.admit_scalar_field(field, width, true)?;
+            let value = <T as DeserializePayload<'static>>::__norito_scalar(&field[..width]);
+            tls.settle_scalar_field(field, width, value.is_ok())?;
+            let value = value?;
+            *offset = next_offset;
+            Ok(value)
+        })
+    }
 }
 /// Decode into one caller-retained value slot, returning no large owned temporary through
 /// the framing and resource-scope stack. The slot owns cleanup on every failure or unwind.
@@ -7588,13 +7451,11 @@ pub fn decode_field_canonical<T>(bytes: &[u8]) -> Result<(T, usize), Error>
 where
     T: for<'de> crate::DeserializePayload<'de> + crate::SerializePayload,
 {
-    if let Some(width) = scalar_field_width::<T>() {
-        return DECODE.with(|tls| {
-            tls.admit_scalar_field(bytes, width, false)?;
-            let value = <T as DeserializePayload<'static>>::__norito_scalar(&bytes[..width]);
-            tls.settle_scalar_field(bytes, width, value.is_ok())?;
-            Ok((value?, bytes.len()))
-        });
+    // Tracing reports every field through the general decoder.
+    if let Some(decoder) = ScalarFieldDecoder::<T>::FOR_TYPE
+        && !crate::debug_trace_enabled()
+    {
+        return (decoder.element)(bytes, decoder.width);
     }
     let mut slot = TypedFieldSlot::<T>::new();
     let used = decode_field_erased(bytes, FieldDecodeBoundary::Canonical, &mut slot)?;
@@ -7711,18 +7572,10 @@ fn decode_context_field_canonical_at<T>(
 where
     T: for<'de> crate::DeserializePayload<'de> + crate::SerializePayload,
 {
-    if let Some(width) = scalar_field_width::<T>() {
-        return DECODE.with(|tls| {
-            let payload = tls.payload_from(archived)?;
-            let (field, next_offset) = tls.take_length_prefixed_field(payload, *offset)?;
-            // Framing admitted this exact length against the per-field ceilings.
-            tls.admit_scalar_field(field, width, true)?;
-            let value = <T as DeserializePayload<'static>>::__norito_scalar(&field[..width]);
-            tls.settle_scalar_field(field, width, value.is_ok())?;
-            let value = value?;
-            *offset = next_offset;
-            Ok(value)
-        });
+    if let Some(decoder) = ScalarFieldDecoder::<T>::FOR_TYPE
+        && !crate::debug_trace_enabled()
+    {
+        return (decoder.member)(archived, offset, decoder.width);
     }
     // Retain one decoded owner here instead of propagating `(T, usize)` through
     // another generic return frame. Fixed arrays can make each such temporary

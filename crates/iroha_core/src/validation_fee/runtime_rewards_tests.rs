@@ -8,10 +8,13 @@ mod policy_history_tests;
 
 #[path = "runtime_reward_history_tests.rs"]
 mod history_tests;
+#[path = "runtime_staking_fee_tests.rs"]
+mod staking_fee_tests;
 
 use super::*;
 use crate::sumeragi::test_chain::CertifiedTestChain;
 use iroha_data_model::{
+    fee_evidence::{FeeEvidencePayloadV1, FeeEvidenceTrustAnchorV1, FeeEvidenceWindowProofV1},
     isi::staking::ClaimPublicLaneRewards,
     nexus::{DelegationTerms, PublicLaneMonetaryScopeV1, PublicLaneRewardClaimPlanV1},
     oracle::{
@@ -84,33 +87,19 @@ fn assert_reward_stake(world: &impl WorldReadOnly, two_validators: bool) {
     assert_eq!(world.assets().get(&escrow).unwrap().as_ref(), &total);
 }
 
-/// Execute the signed genesis registrations and both owner-signed nominations
-/// before the payout lifecycle starts capturing service.
-#[inline(never)]
-fn funded_reward_chain(
+fn reward_stake_config(
     deployer: &AccountId,
+    start: u64,
     two_validators: bool,
     commission_bps: u16,
-) -> CertifiedTestChain {
-    use crate::{
-        smartcontracts::isi::staking::preparation::prepare_public_lane_plan,
-        sumeragi::test_chain::fixture_validators,
-    };
+) -> crate::sumeragi::test_chain::TestChainConfig {
+    use crate::sumeragi::test_chain::fixture_validators;
     use iroha_data_model::{
-        block::consensus::PublicLaneStakingPolicy,
-        isi::{
-            Mint,
-            staking::{BondPublicLaneStake, RegisterPublicLaneValidator},
-        },
-        nexus::{
-            PublicLaneMonetaryPlanV1, PublicLanePreparationOperationV1,
-            PublicLanePreparationRequestV1, PublicLanePrepareBondV1, PublicLanePreparedPlanV1,
-        },
-        parameter::Parameter,
+        block::consensus::PublicLaneStakingPolicy, isi::staking::RegisterPublicLaneValidator,
+        nexus::PublicLaneMonetaryPlanV1, parameter::Parameter,
     };
     use iroha_model_base::metadata::Metadata;
 
-    let start = EARNING_TIME - 30_000;
     let mut config = validation_fee_payout_config(deployer, start);
     let xor = xor_asset();
     let escrow = AssetId::new(xor.clone(), account(7));
@@ -162,6 +151,79 @@ fn funded_reward_chain(
             .into(),
         );
     }
+    config
+}
+
+fn prepared_nomination(
+    chain: &CertifiedTestChain,
+    seed: u8,
+    amount: u32,
+) -> iroha_data_model::isi::staking::BondPublicLaneStake {
+    use crate::smartcontracts::isi::staking::preparation::prepare_public_lane_plan;
+    use iroha_data_model::{
+        isi::staking::BondPublicLaneStake,
+        nexus::{
+            PublicLanePreparationOperationV1, PublicLanePreparationRequestV1,
+            PublicLanePrepareBondV1, PublicLanePreparedPlanV1,
+        },
+    };
+    let validator = account(2);
+    let staker = account(seed);
+    let amount = Quantity::from(amount);
+    let prepared = prepare_public_lane_plan(
+        &chain.state().view(),
+        PublicLanePreparationRequestV1 {
+            lane_id: LaneId::SINGLE,
+            valid_for_blocks: 1,
+            operation: PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
+                validator: validator.clone(),
+                staker: staker.clone(),
+                amount: amount.clone(),
+            }),
+        },
+    )
+    .unwrap();
+    let PublicLanePreparedPlanV1::Monetary(monetary_plan) = prepared.plan else {
+        panic!("expected a nomination plan");
+    };
+    assert_eq!(
+        monetary_plan.source_asset,
+        AssetId::new(xor_asset(), staker.clone())
+    );
+    assert_eq!(
+        monetary_plan.destination_asset,
+        AssetId::new(xor_asset(), account(7))
+    );
+    BondPublicLaneStake {
+        lane_id: LaneId::SINGLE,
+        validator,
+        staker,
+        amount,
+        metadata: chain
+            .state()
+            .view()
+            .world
+            .public_lane_validators()
+            .get(&(LaneId::SINGLE, account(2)))
+            .unwrap()
+            .metadata
+            .clone(),
+        monetary_plan,
+    }
+}
+
+/// Execute the signed genesis registrations and both owner-signed nominations
+/// before the payout lifecycle starts capturing service.
+#[inline(never)]
+fn funded_reward_chain(
+    deployer: &AccountId,
+    two_validators: bool,
+    commission_bps: u16,
+) -> CertifiedTestChain {
+    let start = EARNING_TIME - 30_000;
+    let mut config = reward_stake_config(deployer, start, two_validators, commission_bps);
+    let xor = xor_asset();
+    let seats = crate::sumeragi::test_chain::fixture_validators();
     for (seed, amount) in NOMINATIONS {
         config
             .genesis_instructions
@@ -171,38 +233,7 @@ fn funded_reward_chain(
         signed_original_fixtures::signed_fee_registry_root_fixture_with_config(config);
     assert_eq!(chain.validators(), seats.as_slice());
     for (seed, amount) in NOMINATIONS {
-        let validator = account(2);
-        let staker = account(seed);
-        let amount = Quantity::from(amount);
-        let prepared = prepare_public_lane_plan(
-            &chain.state().view(),
-            PublicLanePreparationRequestV1 {
-                lane_id: LaneId::SINGLE,
-                valid_for_blocks: 1,
-                operation: PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
-                    validator: validator.clone(),
-                    staker: staker.clone(),
-                    amount: amount.clone(),
-                }),
-            },
-        )
-        .unwrap();
-        let PublicLanePreparedPlanV1::Monetary(monetary_plan) = prepared.plan else {
-            panic!("expected a nomination plan");
-        };
-        assert_eq!(
-            monetary_plan.source_asset,
-            AssetId::new(xor.clone(), staker.clone())
-        );
-        assert_eq!(monetary_plan.destination_asset, escrow);
-        let bond = BondPublicLaneStake {
-            lane_id: LaneId::SINGLE,
-            validator,
-            staker,
-            amount,
-            metadata: terms(2),
-            monetary_plan,
-        };
+        let bond = prepared_nomination(&chain, seed, amount);
         let at = start + chain.height() * 1_000;
         let signed = chain.sign(&key_pair(seed), [bond.into()], at);
         assert_eq!(chain.commit_at(at, vec![signed]), vec![true]);
@@ -1122,6 +1153,15 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
     two_validators: bool,
 ) {
     let mut fixture = prepare_scheduled_reward_fixture(production_pool, two_validators);
+    // Pin the certified opening custody before conversion. The component registry
+    // and collected SBD are prestate, outside the accounting interval under test.
+    let opening_checkpoint = (production_pool && two_validators).then(|| {
+        crate::sumeragi::finality::build_checkpoint(
+            &fixture.chain.state().view(),
+            fixture.chain.height(),
+        )
+        .expect("authenticated pre-conversion checkpoint")
+    });
     let mut validators = vec![fixture.validator.clone()];
     if two_validators {
         validators.push(account(5));
@@ -1319,19 +1359,20 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
         .unwrap()
         .expect("automatic entitlement needs no validator payout instruction");
         assert_eq!(fee_claim.amount, expected.parse::<Quantity>().unwrap());
+        let retry_after_restart = production_pool && two_validators && seed == 2;
         let claim = ClaimPublicLaneRewards {
             lane_id: LaneId::SINGLE,
             account: claimant.clone(),
             claim_plan: PublicLaneRewardClaimPlanV1 {
                 network_scope: PublicLaneMonetaryScopeV1::Network(fixture.chain.network_id()),
-                valid_until_height: next_height,
+                valid_until_height: next_height + u64::from(retry_after_restart),
                 fee_claim,
             },
         };
         let timestamp = CONVERSION_TIME + next_height * 1_000;
         let signed = fixture
             .chain
-            .sign(&key_pair(seed), [claim.into()], timestamp);
+            .sign(&key_pair(seed), [claim.clone().into()], timestamp);
         assert_eq!(fixture.chain.commit_at(timestamp, vec![signed]), vec![true]);
         {
             let view = fixture.chain.state().view();
@@ -1360,6 +1401,25 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
             // An independently reconstructed node replays the paid first claim;
             // the two nominators then make new authenticated withdrawals there.
             fixture = replay_scheduled_reward_fixture(&fixture);
+            if retry_after_restart {
+                use iroha_data_model::isi::error::InstructionExecutionError;
+
+                // A fresh carrier signs the identical, still-valid instruction.
+                // Only the consumed entitlement should prevent another payment.
+                let at = timestamp + 1_000;
+                let retry = fixture.chain.sign(&key_pair(seed), [claim.into()], at);
+                assert_eq!(fixture.chain.commit_at(at, vec![retry]), [false]);
+                let rejected = fixture.chain.committed(fixture.chain.height());
+                let (_, output) = rejected.block().network_output_at(0).unwrap();
+                assert_eq!(
+                    output.result.as_ref().unwrap_err(),
+                    &TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+                        InstructionExecutionError::InvariantViolation(
+                            "signed fee reward claim has no eligible reserved credit".into(),
+                        ),
+                    ))
+                );
+            }
         }
     }
     // One later certified block compacts the final signed claim only after its
@@ -1426,8 +1486,106 @@ fn scheduled_conversion_automatically_funds_nominator_signed_claims(
         .expect("every withdrawal leaves both validators' original funded principal reserved");
     drop(view);
     if two_validators {
+        // Pin the original closing decision independently of the recovering
+        // node that will serve the archived receipts.
+        let anchor = opening_checkpoint.map(|opening_checkpoint| FeeEvidenceTrustAnchorV1 {
+            network_id: fixture.chain.network_id(),
+            opening_checkpoint,
+            closing_height: fixture.chain.height(),
+            closing_block_hash: fixture.chain.committed(fixture.chain.height()).block_hash(),
+        });
         // Replay every original signed withdrawal, then replay the same suffix
         // again to prove no second payment or entitlement can be fabricated.
-        let _replayed_claims = replay_scheduled_reward_fixture(&fixture);
+        let replayed_claims = replay_scheduled_reward_fixture(&fixture);
+        if let Some(anchor) = anchor {
+            assert_replayed_reward_window(
+                &replayed_claims,
+                &anchor,
+                &validators,
+                expected_xor_minor,
+                &expected_claims,
+            );
+        }
+    }
+}
+
+#[inline(never)]
+fn assert_replayed_reward_window(
+    replayed: &ScheduledRewardFixture,
+    anchor: &FeeEvidenceTrustAnchorV1,
+    validators: &[AccountId],
+    expected_xor_minor: u128,
+    expected_claims: &[(u8, &str)],
+) {
+    use crate::query::native_receipts::fee_evidence_window_proof;
+    use crate::validation_fee_rewards::{claim_evidence::SignedClaims, minor_units};
+    use iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier;
+
+    let proof = fee_evidence_window_proof(&replayed.chain.state().view(), anchor)
+        .expect("replay retains the complete certified window after hot receipts retire");
+    let bytes = norito::encode_canonical(&proof).unwrap();
+    let window: FeeEvidenceWindowProofV1 = norito::decode_canonical(&bytes).unwrap();
+    window.verify(anchor).expect("portable native fee window");
+
+    let checkpoint = &anchor.opening_checkpoint;
+    let mut verifier = SumeragiFinalityVerifier::from_trusted_checkpoint(
+        checkpoint,
+        &anchor.network_id,
+        checkpoint.chain_id(),
+    )
+    .unwrap();
+    let mut signed = SignedClaims::default();
+    let mut custody = Vec::new();
+    let mut funding = Vec::new();
+    let mut pages = Vec::new();
+    let mut claims = Vec::new();
+    for (index, block) in window.blocks.iter().enumerate() {
+        if index > 0 {
+            let verified = verifier.verify(&block.finality).unwrap();
+            signed
+                .observe(&verified, &block.evidence.records, &anchor.network_id)
+                .unwrap();
+        }
+        for record in &block.evidence.records {
+            match &record.payload {
+                FeeEvidencePayloadV1::RewardCustody(snapshot) => {
+                    assert_eq!(snapshot.binding, replayed.binding);
+                    custody.push((
+                        snapshot.state.pending_sbd_total,
+                        snapshot.state.reserved_xor,
+                        snapshot.reward_pool_xor_minor,
+                    ));
+                }
+                FeeEvidencePayloadV1::RewardAllocation(allocation) => {
+                    funding.push((allocation.sbd_minor, allocation.xor_minor));
+                }
+                FeeEvidencePayloadV1::RewardEntitlement(page) => {
+                    pages.push(page.validator.clone());
+                }
+                FeeEvidencePayloadV1::RewardClaim(claim) => {
+                    assert!(signed.paid(claim.sequence));
+                    assert_eq!(claim.beneficiary_id, claim.account_id);
+                    claims.push((index, claim));
+                }
+                _ => (),
+            }
+        }
+    }
+    assert_eq!(custody.len(), window.blocks.len());
+    assert_eq!(custody[0], (1_000, 0, 0));
+    assert_eq!(custody[1], (0, expected_xor_minor, expected_xor_minor));
+    assert_eq!(custody.last(), Some(&(0, 0, 0)));
+    assert_eq!(funding, [(1_000, expected_xor_minor)]);
+    assert_eq!(pages, validators);
+    assert_eq!(claims.len(), expected_claims.len());
+    let paid_at = claims[0].0;
+    assert_eq!(custody[paid_at + 1], custody[paid_at], "retry moved funds");
+    for ((_, claim), &(seed, amount)) in claims.into_iter().zip(expected_claims) {
+        assert_eq!(signed.replayed(claim.sequence), seed == 2);
+        assert_eq!(claim.account_id, account(seed));
+        assert_eq!(
+            claim.xor_minor,
+            minor_units(&amount.parse().unwrap(), 9).unwrap()
+        );
     }
 }

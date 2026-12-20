@@ -175,3 +175,115 @@ fn prepaid_bls_without_rand_uses_exact_original_owner_and_no_entropy() {
     prepaid_bls_signing_retains_exact_original_backing_and_canonical_signatures();
     prepaid_bls_geometry_and_key_failures_return_the_unchanged_output_owner();
 }
+
+#[cfg(feature = "pqc")]
+#[test]
+fn prepaid_mldsa_signing_retains_exact_backing_and_empty_context() {
+    use crate::{Algorithm, KeyPair, ML_DSA_65_SIGNATURE_BYTES, verify_signature_borrowed};
+    let pair = KeyPair::try_from_seed(vec![0x72; 32], Algorithm::MlDsa).unwrap();
+    let message = b"prepaid DKG identity statement";
+    let ordinary = Signature::try_new(pair.private_key(), message).unwrap();
+    let budget = AllocationBudget::new(ML_DSA_65_SIGNATURE_BYTES);
+    let output = ChargedBuffer::new(ML_DSA_65_SIGNATURE_BYTES, &budget).unwrap();
+    let pointer = output.as_slice().as_ptr();
+    budget.set_limit_bytes(0);
+    let signed = without_allocations(|| {
+        Signature::try_new_mldsa_prepaid(pair.private_key(), message, output)
+    })
+    .unwrap_or_else(|(_, error)| panic!("{error}"));
+    assert!(signed.belongs_to(&budget));
+    assert_eq!(signed.get().payload().as_ptr(), pointer);
+    assert_eq!(signed.get().payload().len(), ML_DSA_65_SIGNATURE_BYTES);
+    assert_eq!(budget.reserved_bytes(), ML_DSA_65_SIGNATURE_BYTES);
+    // Both APIs draw fresh hedged entropy. Their verifier and domain must agree.
+    for signature in [signed.get(), &ordinary] {
+        verify_signature_borrowed(signature, pair.public_key(), message).unwrap();
+        assert!(verify_signature_borrowed(signature, pair.public_key(), b"changed").is_err());
+        assert!(
+            signature
+                .verify_with_context(pair.public_key(), b"other domain", message)
+                .is_err()
+        );
+    }
+    drop(signed);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn prepaid_mldsa_refusals_preserve_original_output_and_precede_entropy() {
+    use crate::{
+        Algorithm, KeyPair, ML_DSA_65_SECRET_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES as WIDTH,
+        MlDsaSecretKey, MlDsaSecretKeyInner, PrivateKey, PrivateKeyInner, secrecy::Secret,
+    };
+    struct InertEntropy(usize);
+    impl rand_core::TryRng for InertEntropy {
+        type Error = core::convert::Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            unreachable!()
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            unreachable!()
+        }
+        fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Self::Error> {
+            self.0 += 1;
+            bytes.fill(0);
+            Ok(())
+        }
+    }
+    impl rand_core::TryCryptoRng for InertEntropy {}
+    let valid = KeyPair::try_from_seed(vec![0x33; 32], Algorithm::MlDsa).unwrap();
+    let other = KeyPair::try_from_seed(vec![0x34; 32], Algorithm::MlDsa87).unwrap();
+    let inert = MlDsaSecretKeyInner::from_slice(&[0; ML_DSA_65_SECRET_KEY_BYTES]).unwrap();
+    let invalid = PrivateKey(Box::new(Secret::new(PrivateKeyInner::MlDsa(
+        MlDsaSecretKey::Dsa65(inert),
+    ))));
+    for (capacity, prefix, key, code) in [
+        (WIDTH - 1, 0, valid.private_key(), 0),
+        (WIDTH + 1, 0, valid.private_key(), 0),
+        (WIDTH, 1, valid.private_key(), 0),
+        (WIDTH, 0, other.private_key(), 1),
+        (WIDTH, 0, &invalid, 2),
+        (WIDTH, 0, valid.private_key(), 3),
+    ] {
+        let budget = AllocationBudget::new(capacity);
+        let mut output = ChargedBuffer::new(capacity, &budget).unwrap();
+        let original = &[0x73][..prefix];
+        output.append(original).unwrap();
+        let pointer = output.as_slice().as_ptr();
+        let mut rng = InertEntropy(0);
+        let (output, error) = without_allocations(|| {
+            Signature::try_new_mldsa_prepaid_with_rng(key, b"refusal", output, &mut rng)
+        })
+        .err()
+        .expect("signing must fail");
+        assert_eq!(rng.0, usize::from(code == 3));
+        match (code, error) {
+            (
+                0,
+                PrepaidMlDsaSignatureError::OutputGeometry {
+                    expected,
+                    capacity: actual,
+                    initialized,
+                },
+            ) => {
+                assert_eq!((expected, actual, initialized), (WIDTH, capacity, prefix));
+            }
+            (1, PrepaidMlDsaSignatureError::Algorithm)
+            | (
+                2,
+                PrepaidMlDsaSignatureError::Signing(soranet_pq::MlDsaError::InertKeyMaterial {
+                    ..
+                }),
+            )
+            | (3, PrepaidMlDsaSignatureError::Signing(soranet_pq::MlDsaError::RngExt(_))) => {}
+            _ => panic!("wrong ML-DSA refusal category"),
+        }
+        assert!(output.belongs_to(&budget));
+        assert_eq!(output.as_slice(), original);
+        assert_eq!(output.as_slice().as_ptr(), pointer);
+        assert_eq!(budget.reserved_bytes(), capacity);
+        drop(output);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+}

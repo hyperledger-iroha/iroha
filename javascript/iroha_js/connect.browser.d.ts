@@ -284,6 +284,16 @@ export function openConnectWebSocket(options: BrowserConnectSocketOptions & {
 export function createConnectAppSession(
   options: BrowserConnectAppSessionOptions,
 ): BrowserConnectAppSession;
+/** Empty-permission proof of control only. Does not inspect ledger state or grant signing access. */
+export function createConnectPairingSession(
+  options: Pick<BrowserConnectAppSessionOptions,
+    "baseUrl" | "preview" | "session" | "webSocketImpl" | "protocols" | "appMeta"> & {
+    readonly networkPrefix: number;
+  },
+): Readonly<{
+  waitForApproval(): Promise<Omit<BrowserConnectApproval, "nativeIdentity">>;
+  close(reason?: string): Promise<void>;
+}>;
 export function createConnectCanonicalRequestAuth(
   session: Pick<BrowserConnectAppSession, "waitForApproval" | "signRaw" | "accountSigningKey">,
 ): Promise<BrowserConnectCanonicalRequestAuth>;

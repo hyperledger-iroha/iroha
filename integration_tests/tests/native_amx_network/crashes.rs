@@ -168,7 +168,8 @@ fn recover(exchange: &Exchange, daemon: &Path, index: u8, state: State) -> Resul
     ensure!(!receipt.try_exists()?);
     // Commit Begin before launching the probe. The ordinary relay cannot
     // race this first delivery, and the probe has no role in signing Begin.
-    let (transaction, approvals) = exchange.begin(300, 0xB0 + index, false)?;
+    let (transaction, approvals) =
+        exchange.begin(VOTED_DECISION_EXPIRY_SECS, 0xB0 + index, false)?;
     let peer = &global.network.validators()[0];
     let deadline = exchange.runtime.block_on(async {
         peer.shutdown().await;

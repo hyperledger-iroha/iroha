@@ -8302,6 +8302,11 @@ mod accel_tests {
         let wallet = AccountId::new_multisig(wallet_policy.clone());
         let wallet_literal = cstring(&wallet.to_string());
         let policy_bytes = norito::encode_canonical(&wallet_policy).expect("canonical policy");
+        assert_eq!(
+            hex::encode(&policy_bytes),
+            include_str!("../../../fixtures/account/read_permission_policy_v1.hex").trim(),
+            "the JVM carrier must open the same committed wallet"
+        );
         let reporter = AccountId::new(fixture_key_pair(73).public_key().clone());
         let reporter_literal = cstring(&reporter.to_string());
         let (_, private_key) = signer.private_key().to_bytes();

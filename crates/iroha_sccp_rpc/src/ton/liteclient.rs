@@ -20,7 +20,8 @@
 //! [`LITE_SERVER_FAILOVER_CODES`](super::schema::LITE_SERVER_FAILOVER_CODES)
 //! code hands the query to the next one. Other `liteServer.error` codes are
 //! answers about the query and are returned at once, and the next query
-//! starts at the next liteserver. After a fully failed round the next one
+//! starts at the next liteserver. When a deadline cuts a round short, the
+//! next query starts at the first untried server. After a fully failed round the next one
 //! starts after the [`FailoverPolicy`] backoff. A session idle for
 //! [`LiteClientConfig::keepalive_interval`] is probed with `tcp.ping` before
 //! reuse and replaced when the probe fails.
@@ -773,10 +774,13 @@ impl LiteClient {
             }
             let start = self.servers.preferred();
             for offset in 0..count {
+                let index = (start + offset) % count;
                 if !within_budget(budget, Some(Instant::now())) {
+                    if offset > 0 {
+                        self.servers.set_preferred(index);
+                    }
                     return Err(LiteClientError::BudgetExhausted { failures });
                 }
-                let index = (start + offset) % count;
                 let server = &self.servers.servers()[index];
                 let result = self
                     .session(&mut slot, index)

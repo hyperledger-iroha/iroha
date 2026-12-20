@@ -114,14 +114,14 @@ fn late_signing_covers_the_entire_frozen_window_through_the_last_representable_e
     let pairs = validators();
     let committee = keys(&pairs);
     let key = &pairs[0];
-    for start in [150, u64::MAX - 3] {
+    for start in [150, u64::MAX - 4] {
         let change = test_support::deprecate_baseline_bundle(network(), start);
         let id = change.id().unwrap();
         let state = state_with_window(
             &change,
             &committee,
             ChangeSetStatusV1::Scheduled,
-            std::num::NonZeroU64::new(3).unwrap(),
+            std::num::NonZeroU64::new(4).unwrap(),
         );
         let world = state.world_view();
         let record = world.runtime_change_sets().get(&id).unwrap();
@@ -130,12 +130,12 @@ fn late_signing_covers_the_entire_frozen_window_through_the_last_representable_e
         assert_eq!(statement.tested_checkpoint, start + 1);
         assert_eq!(
             (statement.valid_from, statement.valid_until),
-            (start, start + 3)
+            (start, start + 4)
         );
         check_attestation(record, id, &signed, &committee).unwrap();
 
         // Both narrower signatures cover the current height, but neither binds every retry.
-        for (from, until) in [(start + 1, start + 3), (start, start + 2)] {
+        for (from, until) in [(start + 1, start + 4), (start, start + 3)] {
             let partial = SupportAttestationV1 {
                 valid_from: from,
                 valid_until: until,
@@ -147,6 +147,90 @@ fn late_signing_covers_the_entire_frozen_window_through_the_last_representable_e
             assert!(check_attestation(record, id, &partial, &committee).is_err());
         }
     }
+}
+
+#[test]
+fn signing_requires_a_carrier_before_the_last_possible_activation() {
+    let pairs = validators();
+    let committee = keys(&pairs);
+    for (start, width) in [
+        (150, 1),
+        (150, 3),
+        (150, 4),
+        (u64::MAX - 1, 1),
+        (u64::MAX - 3, 3),
+        (u64::MAX - 4, 4),
+    ] {
+        let change = test_support::deprecate_baseline_bundle(network(), start);
+        let id = change.id().unwrap();
+        let state = state_with_window(
+            &change,
+            &committee,
+            ChangeSetStatusV1::Scheduled,
+            std::num::NonZeroU64::new(width).unwrap(),
+        );
+        let world = state.world_view();
+        let record = world.runtime_change_sets().get(&id).unwrap();
+        let end = record.support_window_end().unwrap();
+        let draft = |height| sign_support(&world, &committee, height, id, &pairs[0], [1; 32]);
+        // A transaction at end − 2 can count at the last start, end − 1.
+        let signed = draft(end - 3).unwrap();
+        check_attestation(record, id, &signed, &committee).unwrap();
+        assert!(signed.attestation.counts_for(id, end - 1));
+        for height in [end - 2, end - 1, end, u64::MAX] {
+            assert!(
+                matches!(
+                    draft(height),
+                    Err(ExecutionAttemptError::Rejected(NodeAttestationError::NoLongerApplies(reason)))
+                        if reason.contains("carrier")
+                ),
+                "the next carrier leaves no activation start"
+            );
+        }
+    }
+}
+
+#[test]
+fn signing_respects_the_retained_support_order_including_ties() {
+    use crate::runtime::change_set::record_attestation;
+    let pairs = validators();
+    let committee = keys(&pairs);
+    let change = test_support::deprecate_baseline_bundle(network(), 150);
+    let id = change.id().unwrap();
+    let state = state_with(&change, &committee, ChangeSetStatusV1::Scheduled);
+    let draft = |height| {
+        sign_support(
+            &state.world_view(),
+            &committee,
+            height,
+            id,
+            &pairs[0],
+            [1; 32],
+        )
+    };
+    let retain = |signed| {
+        let mut records = state.world.runtime_change_sets.block();
+        let mut record = records.get(&id).unwrap().clone();
+        check_attestation(&record, id, &signed, &committee).unwrap();
+        record_attestation(&mut record, signed);
+        records.insert(id, record);
+        records.commit();
+    };
+    let original = draft(42).unwrap();
+    retain(original.clone());
+    assert!(draft(42).is_ok());
+    assert!(draft(43).is_ok());
+    let mut extended = original.attestation;
+    extended.valid_until += 1;
+    retain(extended.sign(pairs[0].private_key()).unwrap());
+    assert!(
+        matches!(
+            draft(43),
+            Err(ExecutionAttemptError::Rejected(NodeAttestationError::NoLongerApplies(reason)))
+                if reason.contains("older support")
+        ),
+        "a locally drafted statement would be rejected by admission"
+    );
 }
 
 #[test]
@@ -256,6 +340,104 @@ fn unfinished_game_export_is_not_drafted_or_signed_without_rewriting_frozen_cons
         .is_none(),
         "retained historical definitions do not become newly activated"
     );
+}
+
+#[test]
+fn observation_and_signing_require_capacity_for_the_projected_result_profile() {
+    use iroha_data_model::{
+        block::output_budget::{ExecutionOutputPhase as Phase, ExecutionOutputTerminalCeilings},
+        parameter::{ExecutionOutputPolicyV1, Parameter, system::BlockParameter},
+    };
+
+    let catalog = release_catalog().unwrap();
+    let published: BTreeMap<_, _> = catalog
+        .baseline_definitions
+        .iter()
+        .map(|id| (*id, catalog.definitions[id].clone()))
+        .collect();
+    let c10 = catalog
+        .activation(
+            crate::runtime::catalog::additions::IVM_C10.module,
+            &catalog.baseline,
+            &published,
+            network(),
+            150,
+            [0xc1; 32],
+        )
+        .unwrap();
+    let lifecycle = crate::runtime::lifecycle_activation::from_selection(
+        catalog.clone(),
+        &catalog.baseline,
+        &published,
+        network(),
+        150,
+        [0x19; 32],
+    )
+    .unwrap();
+    let pairs = validators();
+    let committee = keys(&pairs);
+    let ordinary = ExecutionOutputTerminalCeilings::derive().unwrap();
+    let mut tight = ExecutionOutputPolicyV1::bootstrap();
+    tight.max_pipeline_triggers = 0;
+    tight.max_time_triggers = 1;
+    tight.max_time_invocations = 1;
+    tight.max_outputs = 2;
+    tight.max_output_bytes = ordinary
+        .for_phase(Phase::Network)
+        .max(ordinary.for_phase(Phase::Time));
+    tight.validate().unwrap();
+
+    for change in [c10, lifecycle] {
+        let id = change.id().unwrap();
+        let state = state_with(&change, &committee, ChangeSetStatusV1::Scheduled);
+        {
+            let world = state.world_view();
+            let (record, projected, support) = successor_release_support(&world, id).unwrap();
+            assert_eq!(support, ReleaseSupport::Supported);
+            assert_eq!(projected.id().unwrap(), change.successor);
+            let signed = sign_support(&world, &committee, 42, id, &pairs[0], [0x55; 32]).unwrap();
+            check_attestation(&record, id, &signed, &committee).unwrap();
+        }
+
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            Parameter::Block(BlockParameter::ExecutionOutput(tight)),
+            state.world.sccp_committee_generations.allocation_budget(),
+        )
+        .unwrap();
+        parameters.commit();
+        let world = state.world_view();
+        assert_eq!(world.runtime_selection(), &catalog.baseline);
+        assert_eq!(
+            committed_release_support(catalog, &world).unwrap(),
+            ReleaseSupport::Supported
+        );
+        let (_, projected) = successor_selection(&world, id).expect("still structurally valid");
+        assert_eq!(projected.id().unwrap(), change.successor);
+        let observed = successor_release_support(&world, id).unwrap_err();
+        let signing = sign_support(&world, &committee, 42, id, &pairs[0], [0x55; 32]).unwrap_err();
+        for error in [observed, signing] {
+            assert!(
+                matches!(
+                    error,
+                    ExecutionAttemptError::Rejected(NodeAttestationError::OutputSupport(ref reason))
+                        if reason == "execution output envelope has invalid terminal ceilings"
+                ),
+                "{error:?}"
+            );
+        }
+        drop(world);
+        // A restored selection must meet the same capacity requirement as a signed successor.
+        let mut selection = state.world.runtime_selection.block();
+        *selection.get_mut() = projected;
+        selection.commit();
+        assert!(matches!(
+            committed_release_support(catalog, &state.world_view()),
+            Err(ReleaseSupportError::OutputSupport(reason))
+                if reason == "execution output envelope has invalid terminal ceilings"
+        ));
+    }
 }
 
 #[test]

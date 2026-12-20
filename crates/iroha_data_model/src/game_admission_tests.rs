@@ -221,11 +221,256 @@ fn stock_admission_binds_invitation_wallet_input_and_asset_rules_to_the_profile(
     assert!(value.validate_for_manifest(&manifest).is_err());
 }
 
+#[test]
+fn stock_checkpoint_requires_an_explicit_replay_field_even_when_empty() {
+    let genesis = SignedStockCheckpointV1 {
+        checkpoint: GameCheckpointV1 {
+            session_id: Hash::new(b"genesis checkpoint"),
+            epoch: 0,
+            tick: 0,
+            transcript_root: Hash::new(b"transcript"),
+            state_root: Hash::new(b"state"),
+            terminal: false,
+        },
+        signatures: Vec::new(),
+        replay: Vec::new(),
+    };
+    let (payload, flags) = norito::codec::encode_with_header_flags(&genesis);
+    let mut end = 0;
+    for _ in 0..2 {
+        crate::isi::read_aos_field(&payload, &mut end, flags).unwrap();
+    }
+    let mut missing = &payload[..end];
+    assert!(missing.len() < payload.len());
+    let installed = SignedGameCheckpointV1::try_from(genesis.clone()).unwrap();
+    let (original, original_flags) = norito::codec::encode_with_header_flags(&installed);
+    assert_eq!(original_flags, flags);
+    assert_eq!(original.as_slice(), missing);
+    assert_eq!(SignedStockCheckpointV1::from(installed.clone()), genesis);
+    let installed_frame = norito::to_bytes(&installed).unwrap();
+    let stock_frame = norito::to_bytes(&genesis).unwrap();
+    assert!(norito::decode_from_bytes::<SignedGameCheckpointV1>(&stock_frame).is_err());
+    assert!(norito::decode_from_bytes::<SignedStockCheckpointV1>(&installed_frame).is_err());
+    assert!(
+        norito::json::from_value::<SignedGameCheckpointV1>(
+            norito::json::to_value(&genesis).unwrap()
+        )
+        .is_err()
+    );
+    let frame = |bytes| {
+        norito::core::frame_bare_with_header_flags::<SignedStockCheckpointV1>(bytes, flags).unwrap()
+    };
+    assert_eq!(
+        norito::decode_from_bytes::<SignedStockCheckpointV1>(&frame(&payload)).unwrap(),
+        genesis
+    );
+    // Reframe the exact two-field prefix so length and checksum are valid.
+    assert!(norito::decode_from_bytes::<SignedStockCheckpointV1>(&frame(missing)).is_err());
+    assert!(SignedStockCheckpointV1::decode(&mut missing).is_err());
+}
+
+#[test]
+fn checkpoint_instructions_accept_only_their_selected_canonical_fields() {
+    use crate::isi::game::{CommitGameCheckpointV1, CommitStockCheckpointV1};
+    use norito::core::DecodeFromSlice;
+
+    let session_id = Hash::new(b"checkpoint-instruction");
+    let installed = SignedGameCheckpointV1 {
+        checkpoint: GameCheckpointV1 {
+            session_id,
+            epoch: 1,
+            tick: 6,
+            transcript_root: Hash::new(b"transcript"),
+            state_root: Hash::new(b"state"),
+            terminal: false,
+        },
+        signatures: vec![],
+    };
+    let mut stock = SignedStockCheckpointV1::from(installed.clone());
+    stock.replay = vec![1, 2, 3];
+    let old = CommitGameCheckpointV1::new(session_id, installed, None);
+    let new = CommitStockCheckpointV1::new(session_id, stock, None);
+    let (original, original_flags) = norito::codec::encode_with_header_flags(&old);
+    let (mut addition, flags) = norito::codec::encode_with_header_flags(&new);
+    {
+        let _guard = norito::core::DecodeFlagsGuard::enter(original_flags);
+        assert_eq!(
+            CommitGameCheckpointV1::decode_from_slice(&original).unwrap(),
+            (old, original.len())
+        );
+        assert!(CommitStockCheckpointV1::decode_from_slice(&original).is_err());
+    }
+    let _guard = norito::core::DecodeFlagsGuard::enter(flags);
+    assert_eq!(
+        CommitStockCheckpointV1::decode_from_slice(&addition).unwrap(),
+        (new, addition.len())
+    );
+    assert!(CommitGameCheckpointV1::decode_from_slice(&addition).is_err());
+    addition.push(0);
+    assert!(CommitStockCheckpointV1::decode_from_slice(&addition).is_err());
+}
+
+#[test]
+fn replay_session_migration_preserves_admission_and_dispute_without_losing_evidence() {
+    use crate::query::{
+        SingularQuery, SingularQueryBox, SingularQueryOutputBox, game::FindReplayGameSessionById,
+    };
+    let network_id = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+        Hash::new(b"migration-network"),
+    ));
+    let session_id = Hash::new(b"migration-session");
+    let asset_definition = AssetDefinitionId::derive_from_components(
+        iroha_model_base::domain::DomainId::try_new("session", "universal").unwrap(),
+        "xor".parse().unwrap(),
+    );
+    let profile_id = Hash::new(b"original game profile");
+    let manifest = GameManifestV1 {
+        version: 1,
+        application_id: Hash::new(b"game"),
+        profile_id,
+        application_parameters: vec![7],
+        min_participants: 2,
+        max_participants: 2,
+        batch_ticks: 6,
+        max_ticks: 12,
+        max_input_bytes: 12,
+        max_participant_data_bytes: 1,
+        access: GameAccessV1::Public,
+        payout_policy: GamePayoutPolicyV1::EqualWinnersOrRefund,
+    };
+    let mut row = GameSessionRecordV1 {
+        version: 1,
+        network_id,
+        session_id,
+        manifest_hash: game_message_hash_v1(&network_id, "session-manifest", &manifest),
+        manifest,
+        profile_id,
+        custody: game_custody_account_v1(&network_id, &session_id, &asset_definition),
+        asset_definition,
+        stake: Quantity::one(),
+        payout_scale: 2,
+        liability: Quantity::from(2_u32),
+        payout_claims: vec![],
+        item_stakes: vec![],
+        resources: vec![],
+        participants: body()
+            .participants
+            .into_iter()
+            .map(|p| GameParticipantV1 {
+                account: p.account,
+                input_key: p.input_key,
+                application_data: p.application_data,
+                dnf_at_tick: None,
+            })
+            .collect(),
+        roster_hash: Hash::new(b"roster"),
+        phase: GamePhaseV1::Playing,
+        revision: 3,
+        epoch: 1,
+        deadline_height: 30,
+        checkpoint: None,
+        pending_certificate: None,
+        next_tick: 6,
+        input_commitments: vec![None; 2],
+        input_reveals: vec![None; 2],
+        transcript_anchors: vec![GameTranscriptAnchorV1 {
+            tick: 6,
+            transcript_root: Hash::new(b"anchor"),
+        }],
+        forced_batches: vec![],
+        dispute_root: Hash::new([]),
+        verification_id: None,
+        terminal_at_height: None,
+        result: None,
+    };
+    let admission = GameAdmissionBodyV1::from_session(&row);
+    row.roster_hash = game_roster_hash_v1(&network_id, &session_id, &admission);
+    let absent = ReplayGameSessionV1::from(row.clone());
+    assert!(absent.checkpoint.is_none());
+    assert!(absent.matches_predecessor(&row));
+    assert_eq!(GameSessionRecordV1::try_from(absent).unwrap(), row);
+    row.checkpoint = Some(SignedGameCheckpointV1 {
+        checkpoint: GameCheckpointV1 {
+            session_id,
+            epoch: row.epoch,
+            tick: row.next_tick,
+            transcript_root: row.transcript_anchors[0].transcript_root,
+            state_root: Hash::new(b"state"),
+            terminal: false,
+        },
+        signatures: vec![GameSlotSignatureV1 {
+            slot: 0,
+            signature: Signature::from_bytes(&[17; 64]),
+        }],
+    });
+    row.dispute_root = game_dispute_root_v1(&row);
+    let mut migrated = ReplayGameSessionV1::from(row.clone());
+    assert!(migrated.matches_predecessor(&row));
+    let mut changed = row.clone();
+    changed.checkpoint = None;
+    assert!(!migrated.matches_predecessor(&changed));
+    changed = row.clone();
+    changed.revision += 1;
+    assert!(!migrated.matches_predecessor(&changed));
+    changed.revision -= 1;
+    changed.next_tick += 1;
+    assert!(!migrated.matches_predecessor(&changed));
+    assert_eq!(
+        GameAdmissionBodyV1::from_replay_session(&migrated),
+        admission
+    );
+    assert_eq!(replay_game_dispute_root_v1(&migrated), row.dispute_root);
+    assert!(migrated.checkpoint.as_ref().unwrap().replay.is_empty());
+    assert_eq!(
+        GameSessionRecordV1::try_from(migrated.clone()).unwrap(),
+        row
+    );
+    let original = norito::to_bytes(&row).unwrap();
+    assert!(norito::decode_from_bytes::<ReplayGameSessionV1>(&original).is_err());
+    let source = stock::stock_source_commitment_v1(&migrated);
+    let witness = stock::stock_state_witness_v1(&migrated, 10, &[1; 32], &[2; 32], &[]);
+    let checkpoint_message = |session: &ReplayGameSessionV1| {
+        stock::stock_checkpoint_message_v1(session, session.checkpoint.as_ref().unwrap())
+    };
+    let message = checkpoint_message(&migrated);
+    migrated.checkpoint.as_mut().unwrap().replay.push(7);
+    assert!(!migrated.matches_predecessor(&row));
+    assert_ne!(source, stock::stock_source_commitment_v1(&migrated));
+    assert_ne!(
+        witness,
+        stock::stock_state_witness_v1(&migrated, 10, &[1; 32], &[2; 32], &[])
+    );
+    assert_ne!(message, checkpoint_message(&migrated));
+    assert!(GameSessionRecordV1::try_from(migrated.clone()).is_err());
+    let bytes = norito::to_bytes(&migrated).unwrap();
+    assert!(norito::decode_from_bytes::<GameSessionRecordV1>(&bytes).is_err());
+    assert_eq!(
+        norito::decode_from_bytes::<ReplayGameSessionV1>(&bytes).unwrap(),
+        migrated
+    );
+
+    let query = FindReplayGameSessionById::new(session_id);
+    assert_eq!(query.dyn_encode(), query.encode());
+    assert!(query.as_any().is::<FindReplayGameSessionById>());
+    let boxed = SingularQueryBox::FindReplayGameSessionById(query);
+    let bytes = norito::to_bytes(&boxed).unwrap();
+    assert_eq!(
+        norito::decode_from_bytes::<SingularQueryBox>(&bytes).unwrap(),
+        boxed
+    );
+    let output = SingularQueryOutputBox::ReplayGameSession(migrated);
+    let bytes = norito::to_bytes(&output).unwrap();
+    assert_eq!(
+        norito::decode_from_bytes::<SingularQueryOutputBox>(&bytes).unwrap(),
+        output
+    );
+}
+
 #[cfg(feature = "pqc")]
 #[test]
 fn stock_checkpoint_keeps_replay_and_full_signatures_in_bare_framed_and_json_codecs() {
     let signer = KeyPair::try_from_seed(vec![133; 32], Algorithm::MlDsa).unwrap();
-    let signed = SignedGameCheckpointV1 {
+    let signed = SignedStockCheckpointV1 {
         checkpoint: GameCheckpointV1 {
             session_id: Hash::new(b"Stock codec test"),
             epoch: 2,
@@ -246,26 +491,26 @@ fn stock_checkpoint_keeps_replay_and_full_signatures_in_bare_framed_and_json_cod
     );
     let bare = signed.encode();
     assert_eq!(
-        SignedGameCheckpointV1::decode(&mut bare.as_slice()).unwrap(),
+        SignedStockCheckpointV1::decode(&mut bare.as_slice()).unwrap(),
         signed
     );
     let framed = norito::to_bytes(&signed).unwrap();
     assert_eq!(
-        norito::decode_from_bytes::<SignedGameCheckpointV1>(&framed).unwrap(),
+        norito::decode_from_bytes::<SignedStockCheckpointV1>(&framed).unwrap(),
         signed
     );
     let mut json = norito::json::to_value(&signed).unwrap();
     assert_eq!(
-        norito::json::from_value::<SignedGameCheckpointV1>(json.clone()).unwrap(),
+        norito::json::from_value::<SignedStockCheckpointV1>(json.clone()).unwrap(),
         signed
     );
     json.as_object_mut().unwrap().remove("replay");
-    assert!(norito::json::from_value::<SignedGameCheckpointV1>(json).is_err());
+    assert!(norito::json::from_value::<SignedStockCheckpointV1>(json).is_err());
 
     // The gameplay signature is opaque evidence. Only the distinct relayer key
     // can authenticate this instruction under the relayer's account witness.
     use crate::{
-        isi::game::CommitGameCheckpointV1,
+        isi::game::CommitStockCheckpointV1,
         transaction::{FeePaymentIntent, SignedTransaction, TransactionBuilder},
     };
     let relayer = KeyPair::try_from_seed(vec![134; 32], Algorithm::MlDsa).unwrap();
@@ -279,7 +524,7 @@ fn stock_checkpoint_keeps_replay_and_full_signatures_in_bare_framed_and_json_cod
             FeePaymentIntent::authority(vec![], None),
         );
         builder.set_creation_time(std::time::Duration::from_millis(1_000));
-        builder.with_instructions([CommitGameCheckpointV1::new(
+        builder.with_instructions([CommitStockCheckpointV1::new(
             signed.checkpoint.session_id,
             signed.clone(),
             None,

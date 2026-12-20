@@ -115,7 +115,7 @@ mod consensus_key_writes {
         );
         assert_eq!(
             smart_contract_error_message(no_proof),
-            "BLS proof-of-possession required for consensus key"
+            "proof-of-possession required for consensus key"
         );
         {
             let mut tx = block.transaction_for_callback_testing();

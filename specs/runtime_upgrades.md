@@ -60,13 +60,14 @@ The proof guide names the storage, native execution and cryptographic assumption
    as high. A tie is admissible and still requires a valid signature. Each admitted statement
    replaces the preceding one (`Attested`). A roster change retains the statement. The node
    (`iroha_core::runtime::attestation`) resolves the successor the change set produces from
-   committed State, refuses unless its release implements every definition that selection relies
-   on and its key is a committee member, and signs with its own validator key, which never leaves
-   it. The node signs `[H, H + W)`. Admission requires coverage of that whole window.
-   The attestation binds the release digest,
-   `H(RELEASE_DOMAIN ‖ build status ‖ every definition the release implements)`. Until checkpoints
-   exist, its tested checkpoint is the committed height whose State the node resolved the
-   successor against.
+   committed State and checks the compiled definitions and output capacity of that exact
+   composition. The support read and signature both account for C10 registrations retained
+   across closure. Only a committee member signs, using its own validator key. The node
+   signs `[H, H + W)`. Admission requires coverage of that whole window. The attestation
+   binds the release digest,
+   `H(RELEASE_DOMAIN ‖ build status ‖ every definition the release implements)`.
+   The node currently records the committed height it inspected in `tested_checkpoint`.
+   A copied-store qualification report still requires independent replay evidence.
 4. **Activate, wait or lapse.** At block start `h`, before transactions, visit scheduled
    changes with `H ≤ h` in `(H, id)` order. Within `[H, H + W)`, activation requires elapsed
    notice, support from every key on the ready committee for `h` and an applicable successor.
@@ -84,7 +85,11 @@ The proof guide names the storage, native execution and cryptographic assumption
    `Lapsed` records the identity and height. The keyed State rehearsal names missing signers when
    support is the first unmet condition.
 5. **Stop the unsupported.** Check each successor before staging its writes, even if a later
-   change in the same block removes the definition. Check the final selection as well.
+   change in the same block removes the definition. After deterministic lapse checks, verify
+   that the committed output limits cover that successor and retained C10 registrations.
+   Check the final selection again against the resulting World. Insufficient capacity stops
+   block start with `UnsupportedRuntime` and leaves the scheduled changes unpublished.
+   Restore and the committed release read enforce the same capacity check.
    If a checked selection names a definition this release does not
    implement, block start fails with `StateStorageAdmissionError::UnsupportedRuntime`, which
    consensus classifies as recovery-required: the node halts with
@@ -111,14 +116,21 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   until it is declared. Every baseline instruction's payload layout is pinned too
   (`runtime_baseline_instruction_layouts.tsv`, checked by `iroha_data_model`'s
   `baseline_instruction_layouts_stay_frozen`), because an interface descriptor names only the
-  payload's nominal type: a changed layout under an unchanged wire ID fails that pin. The pin holds
-  the baseline layouts this release brings to Taira. They match a660d601da, which founded Taira's
-  selection, except `iroha.register` and `RegisterSmartContractCode`. Those reach trigger filters,
-  which gained `RuntimeRejectionV1::MalformedPayload` and the `ContainmentReviewed` and
-  `ContainmentResolved` bits of `RuntimeUpgradeEventSet`. Both additions are appended, so every
-  payload a660d601da wrote still decodes. a660d601da cannot decode a payload that uses them, and
-  its peers fail this release's handshake (`ConsensusConfigCaps`), so Taira's validators switch to
-  this release together. `iroha.kagemusha.wallet.ledger.v1` likewise gained three appended
+  payload's nominal type. The test authenticates the entire 410-row capture and compares every
+  wire ID and layout in order. `CommitGameCheckpointV1` still carries the two-field
+  `SignedGameCheckpointV1`. `iroha.game.stock_replay.v1` adds the independent
+  `CommitStockCheckpointV1` interface, `SignedStockCheckpointV1` payload with a required
+  replay vector and `world.replay_game_sessions` storage. The implementation binds the
+  [Stock source descriptor](../crates/iroha_data_model/src/game/stock_profile_v1.txt).
+  Publishing or staging these definitions leaves original sessions authoritative.
+  The [Taira deployment decision](account_id_commitment.md#92-owner-decision-and-taira)
+  preserves its installed selection.
+
+  Earlier trigger changes affected `iroha.register` and `RegisterSmartContractCode`. Their
+  trigger filters gained `RuntimeRejectionV1::MalformedPayload` and the `ContainmentReviewed`
+  and `ContainmentResolved` bits of `RuntimeUpgradeEventSet`. Those additions preserved the
+  earlier tags. Build a660d601da cannot decode a payload using those additions.
+  `iroha.kagemusha.wallet.ledger.v1` likewise gained three appended
   actions, the native-suffix Unload stages `SuffixUnloadBegin`, `SuffixUnloadAppend` and
   `SuffixUnloadFinalize` (wire tags 11–13); its earlier actions keep their tags and bytes, and the
   stages keep their rows in the installed `world.kagemusha_wallet_ledger` table, so they need no
@@ -179,7 +191,10 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   replacements already compiled for their predecessor. A root that selects anonymous
   Parliament can draft the lifecycle addition, then its contract bridge, with C10 selected
   before or after those steps. The bridge still requires the obligation registry. A root
-  whose services profile no family uses gets no draft.
+  whose services profile no family uses gets no draft. Compact Time witnesses require
+  complete binding groups with distinct active owners. Core checks the selected
+  implementations and interfaces against the catalog. The Python verifier pins the
+  [ordered binding table](ironwood_activation_runbook.md) for each supported composition.
 - **Definitions.** Each addition publishes one native implementation, one interface per wire ID it
   adds and one storage definition per field; a cell's definition carries its initial bytes. Like
   the baseline bundle it declares a conservative superset of dependencies, every storage definition
@@ -597,21 +612,40 @@ are refused as before.
   activates only once the record is `Drained`. The World commitment drops a retired field only
   when it is empty and unchanged in that block (`world_state_accumulator`), the snapshot leaves
   it out, and the record stays as the retirement receipt.
-- **Structure.** Storage is retired only together with the deactivation of the migration whose
-  old storage it is, and a migration is otherwise deactivated only together with its
-  replacement. Two active migrations share no storage. The Ironwood identity cutover is the one
-  retirement outside a migration: it replaces storage definitions over the same fields and moves
-  no row.
+- **Structure.** Only the migration active in the predecessor can authorize retirement
+  of its source storage or hand its cursor to a replacement. Excluding an inactive
+  definition by identity grants neither authority. Deactivation must retire all drained
+  source storage or activate a replacement over the same storage and cursor. A migration
+  cannot start and stop in one change set. Two active migrations share no storage.
+  The Ironwood identity cutover alone can retire storage outside a migration. It replaces
+  storage definitions over the same fields and moves no row.
 - **Drafts.** `ReleaseCatalog::migration_step` (`runtime::migration::draft_step`) drafts the
   change set of each step from the committed selection; an operator has the node draft it with
   `POST /v1/runtime/migrations/draft` (`iroha ops runtime migration draft --migration <module>
   --step start|cut-over|retire --effective-height <height> --qualification <hex>`), and endorses,
   proposes and attests it like any change set.
 
-The typed migration and mutable-suspension paths are now one source candidate; their combined
-compiled execution tests remain pending. No production migration is declared. TODO: qualify the
-combined MV and State retry owners and fund each concrete adapter's callback and scratch graph
-before claiming migration readiness.
+The Core migration tests exercise bounded copying, cutover, draining and retirement with
+a fixture adapter. The State publication tests cover suspension and retry of the same
+barrier journal, including rollback of partial writes and preservation of completed
+callbacks.
+
+The universal root can stage `iroha.game.stock_replay_migration.v1` after selecting
+`iroha.runtime.lifecycle.v1`. Parliament governs each step. The native adapter copies
+up to two `world.game_sessions` rows per stage in session hash order. It preserves the
+checkpoint and signatures, adds an empty replay vector to an existing certificate and
+rejects a predecessor claiming Stock history. The committed cursor is a canonical Norito
+hash. The barrier mirrors touched rows including deletions. Cutover activates the Stock
+interface and replaces every selected native implementation declaring the old table
+in one change set. Incompatible closures, unresolved implementation restrictions or
+unstaged rows prevent cutover. Draining removes at most two old rows per stage.
+Retiring storage leaves historical definitions published. Removing their code still
+requires drained obligations and the authenticated startup floor above last use.
+
+`FindGameSessionById` retains its original result for ordinary sessions. After cutover
+`FindReplayGameSessionById` serves the selected row including any signed Stock prefix.
+The public proof and by-ID routes read the same authoritative table. A staged row
+cannot stand in for an active one.
 
 A storage definition names the definition a release founded or added the field with. A field
 whose definition an identity cutover replaced is migrated by a migration compiled against the
@@ -737,8 +771,11 @@ reopened source; delivery uses a constant number of file descriptors. The receiv
 inventory and buffers before creating a fresh private directory. It creates and holds its own
 Kura store lock through publication so the stopped store can first open read-only for copied
 replay. The lock stays outside the transfer inventory. The receiver checks lengths and digests,
-rechecks the sealed destination bytes and local lock identity, and publishes the original
-transfer marker last.
+rechecks the sealed destination bytes, and waits for the source's final inventory check.
+The receiver checks the original deadline around each request and between verification
+chunks. A late response cannot authorize another write. The transport bounds blocking I/O.
+Before publishing the original transfer marker it checks every sealed file identity again,
+the local lock and the receiver's original deadline.
 Substitution, truncation, an unavailable source or original resource refusal cannot complete it.
 
 `[torii.runtime_checkpoint]` selects an optional already-exported `package_dir`. Without it the
@@ -996,6 +1033,59 @@ change before enactment can change the window selected at scheduling. The schedu
 then fixes both bounds. Certified one-time Taira plans and a change of the wallet ledger
 binding to Spartan use `W = 1`. Later ordinary changes on those roots use the committed window.
 
+## Founding a Global root with scheduled keyed State
+
+A **new** Global root may explicitly authorize the baseline-to-adoption-kernel and
+adoption-kernel-to-keyed-State changes in its original signed genesis. The founding key
+must be a single ML-DSA key distinct from all four fixed ML-DSA validators in the signed
+permissioned schedule. The ordinary crypto admission policy must allow ML-DSA. This choice
+does not grant the founding key a continuing role or change an existing network.
+
+Choose two increasing heights with room for the signed notice, committee support and real
+block production. The first must be at least 3 and the second below `u64::MAX`. Use distinct
+nonzero 32-byte digests of the release qualification evidence for kernel adoption and schema
+cutover. Include the following parameters once, in order, before signing with the genesis key.
+Here `builder` is an `iroha_genesis::GenesisBuilder` with its ordinary policies and topology.
+
+```rust
+use iroha_core::runtime::keyed_state::genesis_recipe;
+use iroha_data_model::parameter::{Parameter, RuntimeUpgradePolicyV1};
+
+let (recipe, expected_schema) = genesis_recipe(
+    [kernel_height, cutover_height],
+    [kernel_qualification, cutover_qualification],
+)?;
+let notice = RuntimeUpgradePolicyV1::default().to_custom_parameter()?;
+let builder = builder
+    .append_parameter(Parameter::Custom(notice))
+    .append_parameter(Parameter::Custom(recipe));
+```
+
+The canonical `runtime_upgrade_to_keyed_v1` JSON pins the baseline, both successors, both
+heights, both qualifications and the expected keyed schema. The final network identity hashes
+this signed input, so Core reconstructs the actual network-bound change sets during authenticated
+genesis execution. A later parameter write has no scheduling effect. Each change passes ordinary
+notice and provenance admission with an empty endorsement set. A genesis that includes a
+provenance policy must use a later endorsed proposal instead, since signatures over the eventual
+network-bound change IDs cannot be supplied inside genesis.
+
+Height one keeps the baseline and records both schedules with **zero** attestations. Check both
+IDs and their selections on `GET /v1/runtime/upgrades`. Before each effective height, obtain the
+signed instruction from each validator using `POST /v1/runtime/upgrades/attest/{id}` and submit it
+in a normal transaction through the universal lane with its Parliament governance module.
+The validator checks release support for the projected successor before signing. All four
+signatures and elapsed committed notice remain mandatory. A missed step lapses and the cutover
+cannot skip a missing predecessor. Verify both activation records and compare the active schema
+digest with `expected_schema` before relying on keyed State receipts.
+
+The [Parliament proof guide](../formal/lean/README.md#sora-parliament-and-governed-runtime-upgrades)
+describes the modeled validator support, notice, activation and lapse rules for scheduled rows.
+Its authorization proofs cover specific Parliament, bootstrap and child-root paths. They do
+not establish the authority of this new signed-genesis recipe, the binding of its transaction
+coordinates, or the derivation of its two schedules. The [genesis tests](../crates/iroha_core/src/block/genesis_keyed_state/tests.rs)
+and [recipe tests](../crates/iroha_core/src/runtime/keyed_state/genesis/tests.rs) exercise those
+boundaries in Rust.
+
 ## Provenance policy
 
 `runtime_provenance_policy_v1` is a custom parameter holding canonical JSON of
@@ -1028,8 +1118,9 @@ changes, role creation and role deletion retain the same owner check; a native h
 enforces it when a user executor dispatches the instruction. Ownership alone grants no read
 access, and existing tokens remain effective until revoked.
 
-The catalog compiles distinct successors for its exact baseline, lifecycle, Ironwood and
-Ironwood/lifecycle bundles. Each preserves its predecessor's interfaces, storage, services,
+The catalog compiles distinct successors for the exact baseline, lifecycle, Ironwood,
+Ironwood/lifecycle and signed child foundation bundles. The child composition retains
+the installed administrator service. Each preserves its predecessor's interfaces, storage, services,
 and containment. An unknown or partially rebound predecessor fails drafting. No storage is
 installed, no token is issued by activation, and a binary upgrade does not select the addition.
 Use the ordinary authenticated runtime draft, governance notice, provenance, validator
@@ -1077,7 +1168,7 @@ certified history from genesis through the registration block. Run the local qua
 | `POST /v1/runtime/upgrades/draft` | Body: `{ addition, effective_height, qualification_hex }`. Drafts, from the node's release catalog and the committed selection, the `ChangeSetV1` that activates that addition from `effective_height` (`iroha_core::runtime::draft_addition`), with its identity as `id_hex`; refused for a module the release does not add, naming those it adds, and for an activation that does not apply to the committed selection |
 | `POST /v1/runtime/upgrades/propose` | Body: `{ change_set, provenance }`, the `ChangeSetV1` and its `ChangeSetEndorsementV1`s (empty without a provenance policy). Drafts the `Schedule` proposal for local signing: the baseline proposal without endorsements, the endorsed proposal (a release addition) with them |
 | `POST /v1/runtime/upgrades/cancel/{id}` | Drafts the `Cancel` proposal for local signing |
-| `POST /v1/runtime/upgrades/attest/{id}` | The node signs with its validator key and drafts `AttestRuntimeSupportV1` only if its release executes the successor and its key is scheduled for the next block. Inclusion rechecks the actual carrier height. A statement first included at `h` can count from `h + 1` at the earliest because block start precedes transactions |
+| `POST /v1/runtime/upgrades/attest/{id}` | The node signs with its validator key and drafts `AttestRuntimeSupportV1` or `AttestChildRuntimeSupportV1` for the scheduled root only if its release executes the successor and its key is scheduled for the next block. Before relay the CLI checks the signature, network, requested change-set ID and instruction scope. Inclusion rechecks the actual carrier height. A statement first included at `h` can count from `h + 1` at the earliest because block start precedes transactions |
 | `GET /v1/runtime/release` | Build, release digest, and whether the release executes the committed selection and each scheduled successor, naming the first definition it lacks |
 | `GET /v1/runtime/containments` | Every containment record by authorization height |
 | `POST /v1/runtime/migrations/draft` | Body: `{ migration, step, effective_height, qualification_hex }`, `step` one of `start`, `cut_over`, `retire`. Drafts, from the node's release catalog and the committed selection, the change set of that step of a migration the release compiles, with its identity as `id_hex` |
@@ -1178,9 +1269,11 @@ without reading its runtime-signer descriptors.
 - The whole store (blocks, native execution context records, lane stores and geometry journals;
   every file but the store-root lock) is copied into a temporary directory, and the original is
   released. The State is built on the copy as a Strict startup builds it: restored from the
-  newest snapshot whose World the next stored block certifies (a snapshot at the tip has no
-  successor yet, so an older generation is used), or empty to re-execute signed genesis when none
-  restores. Blocks at or below `snapshot.upgrade_checkpoint` are never re-executed.
+  newest fresh snapshot whose complete State the next stored block authenticates. A tip
+  snapshot has no successor, so restore needs an earlier generation. A live State or the
+  published result of a previous replay cannot serve as a fresh snapshot claim. If no snapshot
+  restores, replay may start from signed genesis only where the authenticated history boundary
+  permits it. Blocks at or below `snapshot.upgrade_checkpoint` are never re-executed.
 - Every later block's certificate is verified and the block re-executed through the startup
   executor. The first block whose execution result differs from its certificate ends the check
   with `outcome: "diverged"`, naming the first differing commitment component in report order

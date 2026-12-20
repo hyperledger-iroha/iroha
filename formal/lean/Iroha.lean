@@ -548,6 +548,7 @@ import Iroha.Isi.Privacy.WalletPackInstall
 import Iroha.Isi.Privacy.WalletPackTypes
 import Iroha.Isi.Privacy.WalletPackage
 import Iroha.Isi.Privacy.WalletRecords
+import Iroha.Isi.Privacy.WalletRedemption
 import Iroha.Isi.Privacy.WalletRegister
 import Iroha.Isi.Privacy.WalletRequest
 import Iroha.Isi.Privacy.WorldAssets
@@ -906,6 +907,7 @@ import Iroha.Isi.SorafsPin.RepairReach
 import Iroha.Isi.SorafsPin.Soradns
 import Iroha.Isi.SorafsPin.SoradnsAdmin
 import Iroha.Isi.SorafsPin.SoradnsReach
+import Iroha.Isi.VotingUpgrade
 import Iroha.Isi.Witness.AccountAlias
 import Iroha.Isi.Witness.AccountCode
 import Iroha.Isi.Witness.AccountCodeBase
@@ -1088,5 +1090,6 @@ import Iroha.Isi.Witness.SortFuel
 import Iroha.Isi.Witness.Staking
 import Iroha.Isi.Witness.StakingBase
 import Iroha.Isi.Witness.StakingClaim
+import Iroha.Isi.Witness.StakingOpening
 import Iroha.Isi.Witness.VpnLease
 import Iroha.Isi.Witness.VpnString

@@ -1,7 +1,13 @@
 # Local Taira release preparation
 
-Build the four Linux executables and capture read-only copies through one
-maintained command. `prepare` defaults to `x86_64-unknown-linux-gnu` for OVH.
+Build the [nine Linux executables](taira_release_transfer.md) together and
+capture read-only copies with `scripts/taira_release.py prepare`. Every release
+includes the Taira launcher, CLI, Kagami, SoraFS node, attachment sanitizer,
+Connect relay, Bootle/Lantern broker, SoraFS governance tool and external
+software signer. Use a fresh preparation directory for the expanded inventory.
+A partial release cannot be transferred or installed.
+
+`prepare` defaults to `x86_64-unknown-linux-gnu` for OVH.
 `--target aarch64-unknown-linux-gnu` can produce ARM artifacts for independent
 build checks. OVH transfer and admission require x86_64. The selected target
 binds the build, cache, immutable request and capture. Every executable must
@@ -10,7 +16,7 @@ have the matching ELF64 little-endian machine and executable header.
 regression checks. Optional Basic, Full and focused diagnostics use `check`; none
 is a deployment prerequisite for Taira or production. This replaces per-release
 local build and capture scripts. Python 3.11+, Git, the repository Rust toolchain,
-cargo-zigbuild, Zig and an existing warm Cargo target directory are required.
+cargo-zigbuild, Zig and cached dependencies for offline Cargo builds are required.
 Native checks also require executable `lsof` at `/usr/sbin/lsof` on macOS or
 `/usr/bin/lsof` on Linux. Both full and focused gates reject a missing or
 nonexecutable inspector before compilation; install this prerequisite first.
@@ -54,7 +60,7 @@ the retained `bin/iroha` or `bin/musubi` executable for the public workflow;
 its package-version display alone does not prove source identity. This is an
 ordinary client build, with no network, keys, deployment or qualification step;
 Client selection does not compile the validator runtime. Musubi remains outside
-the four-binary validator import contract. Existing
+the validator import contract. Existing
 outputs are never replayed or overwritten. On failure, inspect the retained log
 and select a fresh observation directory while reusing the same Cargo lane.
 The native capture retains each original Cargo file and exclusively created copy
@@ -262,16 +268,19 @@ Cargo's profile locks remain held through artifact capture. The regression suite
 reproduces the stale host build script with two real source directories and proves
 the corrected build executes the new source.
 
-`check` defaults to the existing sibling `.taira-testnet-build-targets/routine`
+`check` defaults to the sibling `.taira-testnet-build-targets/routine`
 development lane. Set `TAIRA_TESTNET_CARGO_TARGET_DIR` or `--target-dir` to select
 another established development lane; when both are set, they must agree.
-`prepare` defaults to the checkout's existing `target/` release lane and ignores
+`prepare` defaults to the checkout's `target/` release lane and ignores
 the development-only environment override. Its `--target-dir` must select an
-established release lane. The commands enforce separate lane ownership: mutable
+pre-existing release directory. On first use the fixed defaults are created
+with mode `0700` under an owner-held parent. Release preparation verifies the
+signed source before creating `target/`. Existing directories keep their modes.
+The commands enforce separate lane ownership: mutable
 development checks cannot use a captured release lane, and authenticated
 preparation cannot use the routine development lane. Preparation uses the
-unchanged release profile and six jobs for exactly iroha3d_taira, iroha,
-sorafs-node and kagami. Preparation selects the Rust toolchain from the captured
+release profile and six jobs for the full inventory. Cargo uses package defaults
+plus `irohad/external-software-signer-bin` for the signer executable. Preparation selects the Rust toolchain from the captured
 `rust-toolchain.toml`, then runs Cargo from `/` with the captured manifest and
 `.cargo/config.toml` explicitly selected. A persistent config-free Cargo home
 under the project target reuses the existing registry and Git caches. Ancestor
@@ -295,9 +304,7 @@ the committed topology and transaction history survive restart and full replay.
 Both scopes also require the generated validator configuration projection and
 occupied-runtime recovery tests. The predecessor requires exactly five ordered
 runtime roles: `iroha3d`, `config`, `genesis`, `genesis_hash`, and `validator_unit`.
-Each has an explicit source revision, path, digest, size and mode. CLI, Kagami and
-SoraFS are not predecessor validator dependencies; an eight-role predecessor
-record is rejected. The configuration selector and exact process argv are bound
+Each has an explicit source revision, path, digest, size and mode. The predecessor record excludes every other candidate binary. The configuration selector and exact process argv are bound
 separately. An initialized installation may therefore retain artifacts from
 different releases without treating its configuration revision as its executable
 revision. Candidate artifacts still use one canonical release directory.
@@ -335,7 +342,7 @@ The standalone `check` command owns the native harness census and network
 fixtures described in [Taira CLI release checks](taira_release_check.md).
 It reports actual selected test outcomes; its failures do not become deployment
 admission gates. `prepare` reconciles the shipping binary table with the signed
-Cargo manifests and builds exactly the four shipping binaries from the captured
+Cargo manifests and builds all nine shipping binaries from the captured
 source. It writes no pre-network or independent-regression checkpoint.
 
 Rerun the exact same `prepare` command and output directory after interruption.
@@ -411,7 +418,7 @@ The output directory contains read-only `request.json`, `checks.json` with
 `passed: false`, and `result.json`, a persistent private
 `session.lock`, and numbered `attempts/`
 directories. Failed attempt logs and partial captures stay available. Successful
-captures contain four 0500 executables and a 0400 `capture.json`; its artifact paths
+captures contain nine 0500 executables and a 0400 `capture.json`; its artifact paths
 are returned in `result.json`. The successful attempt, capture and top-level output
 directories are 0500. The mutable Cargo binaries remain in place. Existing unrelated
 output directories cannot be adopted as resumable preparations.
@@ -435,7 +442,7 @@ Optional standalone selections and diagnostics are documented in
 ## Transferring a prepared release
 
 Use [the maintained transfer command](taira_release_transfer.md) to import a
-completed preparation's four binaries and exact signed source into the approved
+completed preparation's nine binaries and exact signed source into the approved
 OVH host. It validates the preparation and checks capacity on the destination
 filesystem before payload writes. Completed transfers are revalidated on
 retry; an SSH or storage failure does not require rebuilding unchanged artifacts.
@@ -562,8 +569,8 @@ Public validator client settings can reference the native-generated
 configuration parsing is needed to construct these public fields and file
 references; native loading validates the key pair.
 
-Each candidate validator includes eight exact artifact roles, including same-release
-Kagami and the `validator_unit` artifact at
+Each candidate validator has thirteen artifact roles. The nine same-release
+binaries accompany the configuration, genesis, genesis hash and `validator_unit` at
 `systemd/<systemd_unit>` with exact mode 0644. Assembly requires its bytes to
 match the explicit validator unit input and digest. Reset execution durably
 retains the prior unit, records publication intent, atomically installs the
@@ -648,37 +655,45 @@ completed `x86_64-unknown-linux-gnu` preparation. Its [OVH deployment
 record](taira_disk_capacity.md#routine-updater-binding-and-admission) binds
 the [OVH login and sudo roles](taira_retry.md#ovh-ssh-routes) on a single host,
 the network, retained directories and
-completed predecessor receipts. Keep that record outside Git and use one
-explicit fresh `update-<32hex>` operation for artifact preparation and apply.
-The update preserves validator signing custody. Scheduling epochs retain the
-incumbent authenticated authority; no separate key-renewal worker is required.
+completed predecessor receipts. Keep that record outside Git. Use this procedure
+only when the new daemon can replay the installed history. See the
+[account ID cutover](../../status.md) before selecting a candidate.
 
-Prepare the exact same-release daemon, CLI and Kagami at the operation's immutable
-release path:
+From the `optimizations` checkout, supply an existing deployment record, the
+completed [preparation](#local-taira-release-preparation) result and a new output
+directory under a mode 0700 parent. One command stages and verifies the entire
+release, checks capacity again, then applies it to the four validators.
 
-    python3 scripts/taira_update.py \
-      --prepare-artifacts \
+    python3 scripts/taira_update.py --deploy \
       --deployment /absolute/owner-private/taira/deployment.json \
       --prepared-result /absolute/completed-preparation/result.json \
-      --operation update-0123456789abcdef0123456789abcdef \
-      --output /absolute/owner-private/taira/artifact-output
-
-Review the deployment plan with `--plan-only`, then apply using the same
-operation and a fresh output path:
-
-    python3 scripts/taira_update.py \
-      --deployment /absolute/owner-private/taira/deployment.json \
-      --prepared-result /absolute/completed-preparation/result.json \
-      --operation update-0123456789abcdef0123456789abcdef \
       --output /absolute/owner-private/taira/update-output
 
-`--plan-only` writes the concrete plan locally without contacting the host.
-Artifact preparation creates the exact same-release daemon, CLI and Kagami
-without overwriting existing files. Apply requires all three prepared binaries
-and rechecks their x86_64 ELF headers, digests, sizes, source and root-owned
-mode 0755 custody. It never creates missing binaries or invokes Cargo. Configuration,
-validator credentials and ledger state remain under their native owners. The
-updater submits no transactions and accepts no retired worker plan fields.
+The command generates a fresh `update-<32hex>` operation ID. A transfer or
+verification failure stops before any service change. Keep the output for
+recovery. After success, use the reported `next_deployment` record for the next
+update. For the first update of an observed installation, supply the matching
+`--installed-observation` as well.
+
+For an offline preview, replace `--deploy` with `--plan-only` and give
+`--output` a new **file** path. This contacts no host. To install exactly that
+plan, use the printed `operation` and `plan_sha256` as `--operation` and
+`--expect-plan-sha256` on the deploy command. Use a fresh output directory.
+The controller rejects a changed plan before transfer.
+
+For separate maintenance windows use `--prepare-artifacts` followed by
+`--apply-prepared`, with the same explicit operation ID and a different output
+directory for each command. The first creates the immutable release and verifies
+it. The second requires all nine binaries and rechecks their x86_64 ELF headers,
+digests, sizes, source and root-owned mode 0755 custody. Neither phase builds
+code or overwrites an existing release.
+
+The updater preserves validator signing custody, committed configuration and
+ledger state. It submits no transactions. Scheduling epochs retain the incumbent
+authenticated authority. Helpers that run as separate services still need their
+own configuration, permissions and credentials. See the
+[Taira deployment notes](../../configs/soranexus/taira/README.md#update-an-existing-testnet).
+
 During guest apply, it reports the phase, elapsed time and owner-private attempt
 path to stderr at start and every 30 seconds. A failed or timed-out child reports
 that path without printing captured stderr; submission has one bounded timeout.

@@ -362,6 +362,22 @@ fn activate_keyed(
     ));
 }
 
+fn activate_retirement_roots(
+    parent: &mut CertifiedTestChain,
+    child: &mut CertifiedTestChain,
+    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+) {
+    // The parent's explicit approval fixture can publish only a World cut.
+    // Carry the approved retirement census across the governed keyed switch.
+    // The child schedules with signed admin instructions on the keyed root.
+    let parent_change = retirement_change(parent, aliases);
+    activate_parent(parent, parent_change);
+    activate_keyed(parent, activate_parent);
+    activate_keyed(child, activate_child);
+    let child_change = retirement_change(child, aliases);
+    activate_child(child, child_change);
+}
+
 fn retire(
     chain: &mut CertifiedTestChain,
     aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
@@ -781,7 +797,11 @@ fn verify_certified_join() {
 
     // The retained native file owner detects the changed custody before any digest comparison;
     // the join preserves that original I/O refusal, as the source-only recheck does.
-    std::fs::write(directory.path().join("handler.rs"), b"substituted").unwrap();
+    change_retained_source(
+        &sources,
+        directory.path().join("handler.rs"),
+        b"substituted",
+    );
     assert!(matches!(
         verify_source_candidate(&sources, &new_parent_cut, &new_child_cuts, &mut |_, _| {
             panic!("changed source refuses before receipt acquisition")

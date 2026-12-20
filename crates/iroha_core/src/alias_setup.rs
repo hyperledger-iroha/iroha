@@ -1496,7 +1496,7 @@ mod tests {
         let owner = account(21);
         let other = account(22);
         let world = world_with_accounts(&[owner.clone(), other.clone()]);
-        let grant = AliasDataspaceBootstrapGrantV1::try_new("bpng", owner.clone())
+        let grant = AliasDataspaceBootstrapGrantV1::try_new("public", owner.clone())
             .expect("canonical bootstrap grant");
         let intent = AliasIntentV1::Dataspace(AliasDataSpaceIntentV1 {
             dataspace: grant.dataspace.clone(),
@@ -1504,11 +1504,11 @@ mod tests {
         });
         let expanded_catalog = DataSpaceCatalog::new(vec![DataSpaceMetadata {
             id: grant.dataspace.dataspace_id,
-            alias: "bpng".to_owned(),
+            alias: "public".to_owned(),
             description: None,
             fault_tolerance: 1,
         }])
-        .expect("expanded BPNG catalog");
+        .expect("expanded public catalog");
         let error = classify_alias_intent(&world.view(), &expanded_catalog, &intent, 1)
             .expect_err("catalogued names remain protected without a grant");
         assert_eq!(error.code(), CATALOGUED_DATASPACE_BOOTSTRAP_REQUIRED_CODE);
@@ -1544,7 +1544,7 @@ mod tests {
             assert_eq!(error.code(), "alias.catalog.bootstrap_grant_conflict");
             let noncanonical = AliasIntentV1::Dataspace(AliasDataSpaceIntentV1 {
                 dataspace: ResolvedDataSpaceV1::new(
-                    "BPNG".parse().expect("noncanonical raw name"),
+                    "PUBLIC".parse().expect("noncanonical raw name"),
                     grant.dataspace.dataspace_id,
                 ),
                 owner: grant.owner.clone(),
@@ -1555,7 +1555,7 @@ mod tests {
         }
         let wrong_static_mapping = DataSpaceCatalog::new(vec![DataSpaceMetadata {
             id: DataSpaceId::new(10),
-            alias: "bpng".to_owned(),
+            alias: "public".to_owned(),
             description: None,
             fault_tolerance: 1,
         }])

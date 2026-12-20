@@ -14,7 +14,7 @@
 //! compromise. Rotation is a supervisor generation change: publish a bumped
 //! public provider-catalog revision with the matching replacement credential
 //! inventory, then restart the broker so the old process and shares are gone.
-//! Prepared rotation appends the target share while preserving the full incumbent inventory;
+//! Verified rotation adds the target share alongside the exact current share.
 //! a restart imports both, and only consensus chooses which session serves a pulse.
 //! There is no hot reload, and rolling back both catalog and credential rolls
 //! back this operational retirement. Core's committed-state retirement gates

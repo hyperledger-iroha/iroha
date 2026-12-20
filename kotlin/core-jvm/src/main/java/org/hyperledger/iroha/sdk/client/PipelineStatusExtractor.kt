@@ -17,8 +17,9 @@ internal object PipelineStatusExtractor {
     private const val NOT_FOUND = "pipeline_transaction_status_not_found"
     private const val NOT_FOUND_MAX_BYTES = 4096
 
-    /** Match Torii's exact PipelineTransactionStatusNotFoundV1 lookup inside the error envelope. */
-    fun isGlobalStatusMiss(body: ByteArray, expectedHash: String): Boolean {
+    /** Match the exact scoped absence and any rejection code supplied by the transport. */
+    fun isGlobalStatusMiss(body: ByteArray, expectedHash: String, rejectCodes: List<String>?): Boolean {
+        if (rejectCodes != null && rejectCodes.singleOrNull() != NOT_FOUND) return false
         if (body.size !in 1..NOT_FOUND_MAX_BYTES) return false
         val envelope = try {
             Json.parse(body) as? JsonObject ?: return false

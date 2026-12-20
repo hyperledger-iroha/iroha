@@ -259,6 +259,8 @@ __all__ = [
     "verify_ironwood_world_replay_v1",
     "StateProofSchemaV1",
     "verify_state_rows_v1",
+    "orchard_bootstrap_rows_v1",
+    "verify_orchard_bootstrap_rows_v1",
     "verify_ironwood_state_rows_v1",
     "verify_ironwood_payment_effect_from_rows_v1",
     "ironwood_pool_bootstrap_instruction_json_v1",
@@ -3280,6 +3282,82 @@ def verify_state_rows_v1(
     return _crypto.verify_state_rows_v1(
         proof, expected, schema, checkpoint_hex, proof_frames_hex, network_id_hex, height,
     )
+
+
+def _orchard_selection(chain_discriminant: int, pool_id_hex: str, asset_definition_id: str,
+                       reserve_account: str) -> None:
+    _require_chain_discriminant(chain_discriminant)
+    if not any(_decode_exact_lower_hex(pool_id_hex, "pool_id_hex", expected_bytes=32)):
+        raise ValueError("Orchard pool ID must be nonzero")
+    if (type(asset_definition_id) is not str or not 1 <= len(asset_definition_id) <= 512
+            or type(reserve_account) is not str or not 1 <= len(reserve_account) <= 1024):
+        raise ValueError("expected a bounded asset and reserve account")
+
+
+def orchard_bootstrap_rows_v1(*, chain_discriminant: int, pool_id_hex: str, asset_definition_id: str,
+                              reserve_account: str) -> list[dict[str, str]]:
+    """Derive the four exact State selectors for an independently selected Global Orchard pool."""
+    _orchard_selection(chain_discriminant, pool_id_hex, asset_definition_id, reserve_account)
+    request = json.loads(_crypto.orchard_bootstrap_rows_request_v1(
+        chain_discriminant, pool_id_hex, asset_definition_id, reserve_account,
+    ))
+    if type(request) is not dict or set(request) != {"rows"}:
+        raise ValueError("invalid native Orchard State request")
+    rows = request["rows"]
+    _validate_state_row_selectors(rows)
+    if [row["table"] for row in rows] != [
+        "world.privacy_commitments", "world.privacy_commitments",
+        "world.privacy_root_heads", "world.privacy_roots",
+    ] or any(not row["key_hex"] for row in rows):
+        raise ValueError("unexpected native Orchard State selectors")
+    return rows
+
+
+def verify_orchard_bootstrap_rows_v1(
+    proof: bytes, *, schema: StateProofSchemaV1, checkpoint_hex: str, proof_frames_hex: list[str],
+    network_id_hex: str, height: int, admission_height: int, chain_discriminant: int,
+    pool_id_hex: str, asset_definition_id: str, reserve_account: str,
+) -> dict[str, Any]:
+    """Verify an unadvanced Orchard bootstrap at one certified Global height.
+
+    Select the checkpoint, schema, admission height and public pool parameters independently.
+    A successful read does not attribute the bootstrap to any transaction.
+    """
+    _orchard_selection(chain_discriminant, pool_id_hex, asset_definition_id, reserve_account)
+    if (type(height) is not int or type(admission_height) is not int
+            or not 2 <= admission_height <= height < 2**64):
+        raise ValueError("expected ordered non-genesis admission and observation heights")
+    if type(proof) is not bytes or not 0 < len(proof) <= 32 * 1024 * 1024:
+        raise ValueError("expected an Orchard State proof of at most 32 MiB")
+    if type(schema) is not StateProofSchemaV1:
+        raise TypeError("expected a native State proof schema")
+    if _decode_exact_lower_hex(network_id_hex, "network_id_hex", expected_bytes=32)[-1] & 1 == 0:
+        raise ValueError("expected a marked network identity")
+    limit = 2 * 16 * 1024 * 1024
+    if (type(checkpoint_hex) is not str or not 0 < len(checkpoint_hex) <= limit
+            or type(proof_frames_hex) is not list or not 1 <= len(proof_frames_hex) <= 64
+            or any(type(frame) is not str or not frame for frame in proof_frames_hex)
+            or sum(map(len, proof_frames_hex)) > limit):
+        raise ValueError("Orchard finality page or checkpoint outside native bounds")
+    if any(len(frame) % 2 or not re.fullmatch("[0-9a-f]+", frame)
+           for frame in (checkpoint_hex, *proof_frames_hex)):
+        raise ValueError("expected canonical finality frames")
+    result = json.loads(_crypto.verify_orchard_bootstrap_rows_v1(
+        proof, schema, checkpoint_hex, proof_frames_hex, network_id_hex, height, admission_height,
+        chain_discriminant, pool_id_hex, asset_definition_id, reserve_account,
+    ))
+    expected = dict(network_id_hex=network_id_hex, height=height, admission_height=admission_height,
+                    chain_discriminant=chain_discriminant, pool_id_hex=pool_id_hex,
+                    asset_definition_id=asset_definition_id, reserve_account=reserve_account,
+                    public_balance_scope="Global", epoch=1, leaf_count=0)
+    hashes = {"root_hex", "bootstrap_digest_hex", "schema_hash_hex", "block_hash_hex"}
+    if (type(result) is not dict or set(result) != set(expected) | hashes
+            or any(type(result[k]) is not type(v) or result[k] != v for k, v in expected.items())):
+        raise ValueError("native Orchard result differs from the selected bootstrap")
+    for name in hashes:
+        if not any(_decode_exact_lower_hex(result[name], name, expected_bytes=32)):
+            raise ValueError("empty Orchard State identity")
+    return result
 
 
 def _require_ironwood_row_proofs(*frames: bytes) -> None:

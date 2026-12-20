@@ -1122,8 +1122,11 @@ fn poll_budgets_bound_liteserver_queries() {
             "no attempt past the budget"
         );
     }
-    // Without a deadline the query fails over as usual.
+    // A slow first server must not consume every subsequent poll.
+    assert_eq!(client.servers().preferred(), 1);
+    let first_queries = stalled.stats.queries().len();
     assert!(client.get_time().expect("second liteserver").now > 1_700_000_000);
+    assert_eq!(stalled.stats.queries().len(), first_queries);
 }
 
 #[test]

@@ -364,6 +364,8 @@ fn expected_inrou_http_deployment_bundle() -> SoraDeploymentBundleV1 {
     container.capabilities.network = SoraNetworkPolicyV1::Isolated;
     let mut service = expected_service_manifest();
     service.execution_plane = SoraServiceExecutionPlaneV1::HttpService;
+    // Keep every replica and disk quota case within the prepaid balance.
+    service.economics.lease_duration_blocks = NonZeroU64::new(5).expect("five-block lease");
     service.replicas = NonZeroU16::new(2).expect("nonzero");
     service.placement_targets = expected_inrou_placement_targets(service.replicas.get());
     service.state_bindings.clear();

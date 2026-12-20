@@ -167,6 +167,17 @@ def test_pipeline_bridge_root_cannot_be_its_source_or_output_namespace(tmp_path,
 
 
 if os.name=='nt':
+    def test_pipeline_refuses_cancellation_without_a_drive_before_entry(tmp_path, native_entry):
+        case = Pipeline(tmp_path, native_entry)
+        _add_original_bridge(case, tmp_path / 'native-bridge-parent' / 'bridge')
+        index = case.command.index('--cancel-request') + 1
+        marker = Path(case.command[index])
+        case.command[index] = str(marker)[len(marker.drive):]
+        result = case.run()
+        assert result.returncode == 2 and result.stdout == ''
+        assert 'normalized absolute spelling' in result.stderr
+        case.fixture.assert_no_entry()
+
     def test_pipeline_retains_registry_source_entry_and_bridge_until_descendant_release(tmp_path,native_entry):
         import errno
         import time

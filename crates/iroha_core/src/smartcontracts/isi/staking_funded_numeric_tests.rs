@@ -43,8 +43,9 @@ fn pending_slash_visits_original_key_order_and_retains_ineligible_and_unvisited_
             metadata: Metadata::default(),
         },
     )];
-    let amount = Quantity::from(15_u64);
-    slash_pending_unbonds(&mut shares[0].1, &amount, Some(2)).unwrap();
+    let amount = QuantityAccumulator::from_quantity(&Quantity::from(15_u64));
+    let budget = AllocationBudget::new(1024);
+    slash_pending_unbonds(&mut shares[0].1, amount, Some(2), &budget).unwrap();
     let pending = &shares[0].1.pending_unbonds;
     assert!(!pending.contains_key(&requests[0]));
     assert_eq!(pending[&requests[1]].amount, Quantity::from(10_u64));
@@ -80,7 +81,13 @@ fn pending_slash_visits_original_key_order_and_retains_ineligible_and_unvisited_
         },
     )];
     let later_before = satisfied[0].1.pending_unbonds[&later].clone();
-    slash_pending_unbonds(&mut satisfied[0].1, &Quantity::from(10_u64), Some(2)).unwrap();
+    slash_pending_unbonds(
+        &mut satisfied[0].1,
+        QuantityAccumulator::from_quantity(&Quantity::from(10_u64)),
+        Some(2),
+        &budget,
+    )
+    .unwrap();
     assert!(!satisfied[0].1.pending_unbonds.contains_key(&first));
     assert_eq!(satisfied[0].1.pending_unbonds[&later], later_before);
     // A slash that needs a malformed eligible request fails without any change.
@@ -91,8 +98,65 @@ fn pending_slash_visits_original_key_order_and_retains_ineligible_and_unvisited_
         .unwrap()
         .request_id = Hash::new(b"malformed");
     let before = shares.clone();
-    assert!(slash_pending_unbonds(&mut shares[0].1, &amount, Some(2)).is_err());
+    assert!(slash_pending_unbonds(&mut shares[0].1, amount, Some(2), &budget).is_err());
     assert_eq!(shares, before);
+}
+
+#[test]
+fn slash_lots_spends_whole_lots_inline_and_defers_a_split_on_the_original_pool() {
+    let debit: Quantity = "18446744073709551616.25".parse().unwrap();
+    let split = QuantityAccumulator::from_quantity(&debit);
+    let layout = split.admission_layout().unwrap();
+    let pool = AllocationBudget::new(layout.size());
+    let occupied = pool.try_reserve_bytes(1).unwrap();
+    let retained = debit.checked_add(&Quantity::one()).unwrap();
+    let mut lots = [
+        (1, Quantity::from(2_u64)),
+        (2, Quantity::from(3_u64)),
+        (3, retained.clone()),
+    ]
+    .into();
+    let mut debt = split;
+    debt.try_add(&Quantity::from(5_u64)).unwrap();
+    assert_eq!(
+        allocations_during(|| {
+            slash_lots(&mut lots, &mut debt, Some(2), &pool).unwrap();
+        }),
+        0
+    );
+    assert_eq!(debt, split);
+    assert_eq!(lots.len(), 1);
+    assert_eq!(lots[&3], retained);
+
+    let expected = pool.try_reserve(layout).unwrap_err();
+    assert!(
+        matches!(slash_lots(&mut lots, &mut debt, Some(3), &pool),
+            Err(Attempt::Deferred(original)) if original.allocation_refusal() == Some(&expected)),
+        "HC909 split debit must defer on the original execution pool"
+    );
+    assert_eq!(lots[&3], retained);
+    assert_eq!(debt, split);
+    assert_eq!(pool.reserved_bytes(), 1);
+    drop(occupied);
+    let (result, refused) =
+        refuse_one_layout_during(layout, || slash_lots(&mut lots, &mut debt, Some(3), &pool));
+    assert!(refused);
+    let Err(Attempt::Deferred(original)) = result else {
+        panic!("physical refusal must defer the split before editing the lot");
+    };
+    assert!(original.allocation_refusal().is_none());
+    assert!(matches!(
+        original.allocator_refusal().and_then(|cause| cause.buffer_error()),
+        Some(iroha_allocation::ChargedBufferError::Allocator { requested_bytes })
+            if *requested_bytes == layout.size()
+    ));
+    assert_eq!(lots[&3], retained);
+    assert_eq!(debt, split);
+    assert_eq!(pool.reserved_bytes(), 0);
+    slash_lots(&mut lots, &mut debt, Some(3), &pool).unwrap();
+    assert!(debt.is_zero());
+    assert_eq!(lots[&3], Quantity::one());
+    assert_eq!(pool.reserved_bytes(), 0);
 }
 
 #[test]

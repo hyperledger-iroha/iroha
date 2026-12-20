@@ -8,6 +8,11 @@ use url::Url;
 
 mod public;
 pub mod tls;
+#[cfg(any(
+    feature = "tls-rustls-native-roots",
+    feature = "tls-rustls-webpki-roots"
+))]
+pub use crate::http_default::scoped_tls::https_transport_with_root;
 pub use public::{MAX_PUBLIC_READ_BYTES, PublicHttpClient, PublicHttpError};
 
 /// Fully prepared HTTP request passed to an injected client transport.

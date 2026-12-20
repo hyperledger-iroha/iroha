@@ -16,6 +16,9 @@ pub enum ReleaseSupportError {
     /// An ordinary selected descriptor rejection remains typed.
     #[error("runtime support descriptor: {0}")]
     Rejected(#[source] iroha_data_model::isi::error::InstructionExecutionError),
+    /// Committed limits cannot cover all results the selection and its retained work may emit.
+    #[error("runtime output support: {0}")]
+    OutputSupport(String),
 }
 impl ReleaseSupportError {
     /// Preserve the original local retry owner; only completed observations become rejections.
@@ -94,7 +97,7 @@ pub fn release_support_with_definitions(
     Ok(ReleaseSupport::Supported)
 }
 
-/// Check the committed selection against the same World's original published definition table.
+/// Check the committed selection against the same World's definitions and result capacity.
 ///
 /// # Errors
 /// The original selection-aware support check refuses; no caller-supplied ID inventory is used.
@@ -102,11 +105,16 @@ pub fn committed_release_support(
     catalog: &ReleaseCatalog,
     world: &impl WorldReadOnly,
 ) -> Result<ReleaseSupport, ReleaseSupportError> {
-    release_support_with_definitions(
+    let support = release_support_with_definitions(
         catalog,
         world.runtime_selection(),
         &PublishedDefinitions(world.runtime_definitions()),
-    )
+    )?;
+    if support == ReleaseSupport::Supported {
+        super::super::lifecycle_support::projected_output_support(world, world.runtime_selection())
+            .map_err(ReleaseSupportError::OutputSupport)?;
+    }
+    Ok(support)
 }
 
 #[cfg(test)]

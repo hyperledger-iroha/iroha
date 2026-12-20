@@ -186,7 +186,7 @@ fn taira_profile_nexus_collections_deserialize_without_runtime_inputs() {
         (2, "zk", None),
         (3, "dpn", None),
         (4, "is2", None),
-        (5, "bpng", None),
+        (5, "public", None),
         (6, "cbsi", None),
         (7, "is", None),
     ]) {
@@ -211,7 +211,7 @@ fn taira_profile_nexus_collections_deserialize_without_runtime_inputs() {
             .iter()
             .map(|dataspace| dataspace.alias.as_deref())
             .collect::<Vec<_>>(),
-        ["universal", "dpn", "is2", "bpng", "cbsi", "is"].map(Some),
+        ["universal", "dpn", "is2", "public", "cbsi", "is"].map(Some),
     );
     assert_eq!(nexus.routing_policy.rules.len(), 6);
     assert_eq!(

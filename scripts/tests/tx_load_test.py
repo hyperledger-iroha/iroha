@@ -132,3 +132,32 @@ def test_torii_url_from_status_uses_host():
 def test_request_with_accept_sets_header():
     request = MODULE.request_with_accept("http://127.0.0.1:8080/status", "application/json")
     assert request.get_header("Accept") == "application/json"
+
+
+def test_sharded_ping_uses_local_genesis_and_fee_payer(tmp_path, monkeypatch):
+    import subprocess
+    import tomllib
+
+    def offline(*args, **kwargs):
+        raise OSError("no status in this offline test")
+
+    def ping(command, **kwargs):
+        assert command[3:7] == ["--fee-payer", "authority", "tx", "ping"]
+        cfg = Path(command[2])
+        assert cfg.stat().st_mode & 0o777 == 0o600
+        client = tomllib.loads(cfg.read_text())
+        assert (cfg.parent / client["network_id_file"]).read_text() == "network identity"
+        observed.add(client["torii_url"])
+        return subprocess.CompletedProcess(command, 0, "Submitted 1/1 ping transactions", "")
+
+    observed = set()
+    source = tmp_path / "client.toml"
+    source.write_text('network_id_file = "genesis.expected_hash"\ntorii_url = "http://127.0.0.1:8080/"\n')
+    (tmp_path / "genesis.expected_hash").write_text("network identity")
+    monkeypatch.setattr(MODULE.urllib.request, "urlopen", offline)
+    monkeypatch.setattr(MODULE.subprocess, "run", ping)
+    monkeypatch.setattr(sys, "argv", ["tx_load.py", "--client-config", str(source),
+                                      "--peer-count", "4", "--count", "4"])
+    assert MODULE.main() == 0
+    assert observed == {f"http://127.0.0.1:{8080 + i}/" for i in range(4)}
+    assert list(tmp_path.glob("*.toml")) == [source]

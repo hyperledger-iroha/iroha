@@ -17,11 +17,9 @@
 //! `0x` followed by an even number of digits; fixed-size data must have exactly
 //! its size. Anything else is an [`RpcError::InvalidResponse`].
 //!
-//! Every answer is decoded inside its attempt
-//! ([`HttpTransport::json_rpc_then`]) under its method's byte cap
-//! ([`crate::limits::json_rpc_response_cap`]), so an endpoint that answers
-//! with malformed data is discredited and the next call starts at the next
-//! endpoint.
+//! Every answer is decoded inside its attempt. Buffered requests use the
+//! [route limits](crate::limits). Single receipts are decoded incrementally
+//! under the request deadline, retained output budget and any explicit wire cap.
 
 use std::fmt;
 
@@ -31,6 +29,9 @@ use crate::http::{
     HttpTransport, JsonRpcCall, RpcError, expect_object, invalid_response, optional,
     optional_array, optional_str, required_array, required_str,
 };
+
+mod discovery;
+pub use discovery::{DestinationReceiptCursor, DestinationReceiptPage};
 
 /// Why a hex string was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +441,32 @@ pub struct EvmLog {
     pub removed: bool,
 }
 
+/// Maximum number of contiguous blocks in one destination log query.
+pub const MAX_DESTINATION_LOG_BLOCKS: u64 = 2_048;
+
+/// Which edge of a destination log query to keep when a response exceeds a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationLogDirection {
+    /// Start at the requested first block and scan towards the tip.
+    Forward,
+    /// End at the requested last block and scan towards genesis.
+    Backward,
+}
+
+/// One bounded destination response. A pending receipt cursor means the
+/// single named block is still incomplete, including when no logs matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationLogPage {
+    /// First block queried.
+    pub from: u64,
+    /// Last block queried.
+    pub through: u64,
+    /// Untrusted discovery data in the order returned by the endpoint.
+    pub logs: Vec<EvmLog>,
+    /// Receipt scan progress when even one block exceeded the log query limits.
+    pub receipts: Option<DestinationReceiptPage>,
+}
+
 /// Decode a published certificate for independent original-state verification.
 /// The endpoint and the decoded signature carry no authority on their own.
 ///
@@ -629,7 +656,80 @@ impl EvmClient {
         through: u64,
         topics: &[[u8; 32]],
     ) -> Result<Vec<EvmLog>, RpcError> {
-        if through.checked_sub(from).is_none_or(|range| range >= 2_048)
+        self.query_destination_logs(address, from, through, topics, false)?
+            .ok_or_else(|| invalid_response("destination log result exceeds bounds"))
+    }
+
+    /// Read a contiguous page from one edge of an inclusive destination range.
+    ///
+    /// If a response exceeds the log count, byte, JSON or 16-rotation limit,
+    /// or the provider explicitly reports too many results, retry the retained
+    /// half under the same transport budget. At most twelve queries reach a
+    /// single block. If that block is still too large,
+    /// walk its receipts in transaction order. Finish any continuation with
+    /// [`Self::resume_destination_log_page`] before advancing across the block.
+    ///
+    /// # Errors
+    /// Refuses invalid queries, inconsistent or missing receipts, malformed
+    /// answers and spent budgets. A caller-supplied response cap also applies
+    /// to streamed receipts.
+    pub fn destination_log_page(
+        &self,
+        address: [u8; 20],
+        mut from: u64,
+        mut through: u64,
+        topics: &[[u8; 32]],
+        direction: DestinationLogDirection,
+    ) -> Result<DestinationLogPage, RpcError> {
+        loop {
+            match self.query_destination_logs(address, from, through, topics, true) {
+                Ok(Some(logs)) => {
+                    // The monitor checks at most 16 installations on a pass.
+                    // Even a small response can exceed that inspection bound.
+                    let mut rotations = logs.iter().filter(|log| {
+                        log.topics.first()
+                            == Some(&iroha_sccp::v1::destination_abi::TOPIC_COMMITTEE_ROTATED)
+                    });
+                    if rotations.nth(16).is_none() {
+                        return Ok(DestinationLogPage {
+                            from,
+                            through,
+                            logs,
+                            receipts: None,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                // A later unavailable peer must not hide an earlier peer
+                // that could serve a smaller range. Never restart a spent poll.
+                Err(error) if discovery::log_capacity_error(&error) => {}
+                Err(error) => return Err(error),
+            }
+            if from == through {
+                return self.receipt_page(address, topics, from, None, discovery::LOGS_PER_PAGE);
+            }
+            // The difference is bounded and computing it first also works at u64::MAX.
+            let half = (through - from) / 2;
+            match direction {
+                DestinationLogDirection::Forward => through = from + half,
+                DestinationLogDirection::Backward => from = through - half,
+            }
+        }
+    }
+
+    // Only paginated callers can replace an overfull answer with a smaller
+    // query or a receipt walk. Exact requests still refuse inside the attempt.
+    fn query_destination_logs(
+        &self,
+        address: [u8; 20],
+        from: u64,
+        through: u64,
+        topics: &[[u8; 32]],
+        can_narrow: bool,
+    ) -> Result<Option<Vec<EvmLog>>, RpcError> {
+        if through
+            .checked_sub(from)
+            .is_none_or(|range| range >= MAX_DESTINATION_LOG_BLOCKS)
             || topics.is_empty()
             || topics.len() > 4
         {
@@ -652,8 +752,14 @@ impl EvmClient {
             .json_rpc_then("eth_getLogs", vec![Value::Object(filter)], |value| {
                 let values = value
                     .as_array()
-                    .filter(|logs| logs.len() <= 4_096)
                     .ok_or_else(|| invalid_response("destination log result exceeds bounds"))?;
+                if values.len() > 4_096 {
+                    return if can_narrow {
+                        Ok(None)
+                    } else {
+                        Err(invalid_response("destination log result exceeds bounds"))
+                    };
+                }
                 values
                     .iter()
                     .map(|value| {
@@ -667,7 +773,7 @@ impl EvmClient {
                                 .first()
                                 .is_some_and(|topic| topics.contains(topic))
                             || log.topics.len() > 4
-                            || log.data.len() > 4_096
+                            || log.data.len() > discovery::EVENT_DATA_LIMIT
                             || log.log_index.is_none()
                             || log.block_hash.is_none()
                         {
@@ -677,7 +783,8 @@ impl EvmClient {
                         }
                         Ok(log)
                     })
-                    .collect()
+                    .collect::<Result<_, _>>()
+                    .map(Some)
             })
     }
 
@@ -717,20 +824,17 @@ impl EvmClient {
     }
 
     /// `eth_getTransactionReceipt`; `None` for an unknown or pending
-    /// transaction.
+    /// transaction. The decoder charges retained log storage against
+    /// [`HttpConfig::buffer_limit`](crate::HttpConfig::buffer_limit) and skips
+    /// unknown metadata without buffering the body.
     ///
     /// # Errors
     /// Any [`RpcError`].
     pub fn transaction_receipt(&self, hash: &[u8; 32]) -> Result<Option<EvmReceipt>, RpcError> {
-        self.transport.json_rpc_then(
-            "eth_getTransactionReceipt",
-            vec![Value::from(format_data(hash))],
-            |value| {
-                if value.is_null() {
-                    return Ok(None);
-                }
-                parse_receipt(&value).map(Some)
-            },
+        self.transport.evm_stream(
+            crate::http::EvmStream::Receipt,
+            hash,
+            crate::receipt_stream::typed::decode,
         )
     }
 
@@ -751,7 +855,7 @@ impl EvmClient {
         limit: usize,
     ) -> Result<Option<Vec<u8>>, RpcError> {
         self.transport.evm_stream(
-            "eth_getRawTransactionByHash",
+            crate::http::EvmStream::RawTransaction,
             hash,
             |input, id, endpoint, cap| {
                 let raw = crate::receipt_stream::decode_raw_transaction(
@@ -804,7 +908,7 @@ impl EvmClient {
     /// The visitor can encode/hash each receipt and release its JSON/decoded graph before the
     /// next request. Every receipt is checked against the exact requested hash, block, index
     /// and cumulative gas progression; no missing receipt or reorganized response is skipped.
-    /// Individual answers retain the transaction-receipt route and transport limits.
+    /// Each typed answer fits its own retained log budget.
     /// # Errors
     /// Any transport, receipt consistency or visitor refusal. Callers must discard partial
     /// output on error; the complete receipt trie root remains a separate cryptographic check.
@@ -843,13 +947,11 @@ impl EvmClient {
     }
 
     /// Build the selected receipt proof while retaining only unrelated leaf hashes.
-    /// Receipt JSON is decoded incrementally under the transport's whole-response ceiling;
-    /// target canonical bytes and the final path also fit `max_proof_bytes`.
-    /// Each attempt retains the configured deadline and `HttpConfig::max_response_bytes`
-    /// ceiling (64 MiB by default), even without Content-Length. One receipt's canonical
-    /// RLP spool is released after its leaf is hashed; only the selected path and hashes
-    /// for the block's transactions survive the iteration. Transport limits can still
-    /// refuse a proof whose source receipt exceeds the configured ceiling.
+    /// Decode the receipt stream into one canonical RLP spool bounded by
+    /// [`HttpConfig::buffer_limit`](crate::HttpConfig::buffer_limit). Release it
+    /// after hashing each leaf. The target bytes and the final path must also
+    /// fit `max_proof_bytes`. The request deadline and any explicit wire limit
+    /// apply even when the endpoint omits Content-Length.
     /// # Errors
     /// Refuses incomplete, changed or over-budget receipts and a trie root mismatch.
     pub fn block_receipt_proof(
@@ -864,7 +966,7 @@ impl EvmClient {
         for (index, hash) in block.transactions.iter().enumerate() {
             let index = index as u64;
             let receipt = self.transport.evm_stream(
-                "eth_getTransactionReceipt",
+                crate::http::EvmStream::Receipt,
                 hash,
                 |input, id, endpoint, cap| {
                     crate::receipt_stream::decode(
@@ -1203,8 +1305,17 @@ fn parse_log(value: &Value) -> Result<EvmLog, RpcError> {
 }
 
 pub(crate) fn parse_receipt(value: &Value) -> Result<EvmReceipt, RpcError> {
+    let map = expect_object(value, "receipt")?;
+    let logs = required_array(map, "logs", "receipt")?
+        .iter()
+        .map(parse_log)
+        .collect::<Result<_, _>>()?;
+    parse_receipt_fields(map, logs)
+}
+
+/// Decode shared receipt metadata after collecting the ordered logs.
+pub(crate) fn parse_receipt_fields(map: &Map, logs: Vec<EvmLog>) -> Result<EvmReceipt, RpcError> {
     let what = "receipt";
-    let map = expect_object(value, what)?;
     let status = optional_hex_field(map, "status", what, parse_quantity_u64)?
         .map(|status| match status {
             0 => Ok(0),
@@ -1222,10 +1333,7 @@ pub(crate) fn parse_receipt(value: &Value) -> Result<EvmReceipt, RpcError> {
         state_root,
         cumulative_gas_used: hex_field(map, "cumulativeGasUsed", what, parse_quantity_u64)?,
         logs_bloom: hex_field(map, "logsBloom", what, parse_data_array::<256>)?,
-        logs: required_array(map, "logs", what)?
-            .iter()
-            .map(parse_log)
-            .collect::<Result<_, _>>()?,
+        logs,
         transaction_hash: hex_field(map, "transactionHash", what, parse_data_array::<32>)?,
         transaction_index: hex_field(map, "transactionIndex", what, parse_quantity_u64)?,
         block_hash: hex_field(map, "blockHash", what, parse_data_array::<32>)?,

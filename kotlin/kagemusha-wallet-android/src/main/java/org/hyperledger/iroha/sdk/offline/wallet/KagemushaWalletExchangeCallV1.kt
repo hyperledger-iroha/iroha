@@ -5,7 +5,7 @@ package org.hyperledger.iroha.sdk.offline.wallet
 import java.io.Closeable
 import org.hyperledger.iroha.sdk.client.ToriiKagemushaWalletLedgerSelectionV1
 
-/** Retain the managed transport ceiling even when the native certificate reader has more capacity. */
+/** Bound the retained copy by the same ledger frame limit as Torii and Native. */
 @JvmSynthetic
 internal fun suffixFinalityOriginal(finality: ByteArray): ByteArray {
     require(finality.size in 1..ToriiKagemushaWalletLedgerSelectionV1.FINALITY_MAXIMUM_BYTES) {
@@ -180,8 +180,10 @@ class KagemushaWalletExchangeCallV1 internal constructor(
         return result.bytes()
     }
 
-    /** Exact native signed CloseLoads frame for ledger submission, not closure confirmation.
-     * Reuse requestId for exact retries; use a fresh id after a preissued Load and new complete consumer. */
+    /** Exact signed CloseLoads frame for ledger submission. Confirmation requires ledger finality.
+     * Reuse requestId for exact retries. While a later operation is pending, only a signed
+     * closure without a Send can be replayed. A preissued Load and new complete consumer
+     * require a fresh id after pending work resolves. */
     fun closeLoads(requestId: ByteArray): ByteArray = task.useCall { closeLoadsAccepted(requestId) }
     private fun closeLoadsAccepted(requestId: ByteArray): ByteArray {
         val result = setup(KagemushaWalletSetupInputV1(19, identity = requestId))

@@ -58,11 +58,24 @@ fn with_chain_of(height: u64, check: fn(&CertifiedTestChain)) {
 
 #[test]
 fn finite_interval_projects_paid_transfer_targets_gaps_and_checkpoints() {
+    // QueryWireScope requires the exact same registry installation throughout a
+    // read. Other chains in this harness reinstall it even for identical defaults.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "sumeragi::finality::interval::tests::finite_interval_projects_paid_transfer_targets_gaps_and_checkpoints",
+    ) {
+        return;
+    }
     with_paid_transfer_chain(check_paid_transfer_projections);
 }
 
 #[test]
 fn finite_interval_replays_paid_transfer_checkpoint_after_quorum_replacement() {
+    // This projection count also requires an uninterrupted registry installation.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "sumeragi::finality::interval::tests::finite_interval_replays_paid_transfer_checkpoint_after_quorum_replacement",
+    ) {
+        return;
+    }
     with_paid_transfer_chain(check_paid_transfer_quorum_replacement);
 }
 

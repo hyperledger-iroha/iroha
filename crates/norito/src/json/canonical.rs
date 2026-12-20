@@ -5,8 +5,8 @@
 //! decoded key, whose owner remains alive until the next key is compared.
 
 use super::{
-    BoundedJsonError, Error, JsonSerialize, JsonWriteSink, KeyRef, MapVisitor, Number, Parser,
-    SeqVisitor, number,
+    BoundedJsonError, Error, JsonSerialize, JsonWriteSink, KeyRef, MapVisitor, Parser, SeqVisitor,
+    number,
 };
 
 /// Validate the exact compact, sorted-key JSON spelling with caller-owned scratch.
@@ -166,12 +166,7 @@ where
             }
             Some(b'-' | b'0'..=b'9') => {
                 let value = number::parse(parser, number::Target::Value)?;
-                emitted::<E>(match value {
-                    Number::I64(value) => value.json_serialize_to(output),
-                    Number::U64(value) => value.json_serialize_to(output),
-                    Number::U128(value) => value.json_serialize_to(output),
-                    Number::F64(value) => value.json_serialize_to(output),
-                })?;
+                emitted::<E>(super::bounded::write_number_to(value, output))?;
             }
             _ => return Err(parser.err_unexpected_char().into()),
         }

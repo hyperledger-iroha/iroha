@@ -163,8 +163,16 @@ impl NativeSupersededCutV1 {
     }
 }
 
-// One bounded call. A superseded cut is classified only for the typed caller; the original
-// methods refuse `Source` at the same point with identical retained progress and projection.
+// Only replay can select a historical receipt beneath a newer durable head.
+// It always carries an explicit target and has no current-result constructor.
+#[derive(Clone, Copy)]
+enum Observation {
+    Current,
+    CurrentOrSuperseded,
+    Historical(NonZeroU64),
+    PqReplay(NonZeroU64),
+}
+
 enum Advanced {
     At(Option<NativeFinalityAtHeightV1>),
     Superseded(NativeSupersededCutV1),
@@ -335,7 +343,7 @@ impl NativeFinalityCursorV1 {
         deadline: Instant,
         maximum_steps: NonZeroU16,
     ) -> Result<Option<NativeCurrentFinalityV1>> {
-        match self.advance_at(view, budget, deadline, maximum_steps, None, false)? {
+        match self.advance_at(view, budget, deadline, maximum_steps, Observation::Current)? {
             Advanced::At(at) => Ok(at.map(|at| NativeCurrentFinalityV1 { at })),
             Advanced::Superseded(_) => Err(Error::Source),
         }
@@ -358,7 +366,13 @@ impl NativeFinalityCursorV1 {
         maximum_steps: NonZeroU16,
     ) -> Result<NativeCurrentStepV1> {
         Ok(
-            match self.advance_at(view, budget, deadline, maximum_steps, None, true)? {
+            match self.advance_at(
+                view,
+                budget,
+                deadline,
+                maximum_steps,
+                Observation::CurrentOrSuperseded,
+            )? {
                 Advanced::At(Some(at)) => {
                     NativeCurrentStepV1::Current(NativeCurrentFinalityV1 { at })
                 }
@@ -385,37 +399,67 @@ impl NativeFinalityCursorV1 {
         deadline: Instant,
         maximum_steps: NonZeroU16,
     ) -> Result<Option<NativeFinalityAtHeightV1>> {
-        if height.get() < 2 {
-            return Err(Error::Source);
-        }
         match self.advance_at(
             view,
             budget,
             deadline,
             maximum_steps,
-            Some(height.get()),
-            false,
+            Observation::Historical(height),
         )? {
             Advanced::At(at) => Ok(at),
             Advanced::Superseded(_) => Err(Error::Source),
         }
     }
 
-    // `typed` only classifies a superseded captured cut; every transition is identical.
+    /// Authenticate one already-applied historical receipt during PQ beacon replay.
+    /// Kura can contain an unapplied suffix. In that case both entry and projection
+    /// must join the captured State tip to the durable journal at the same height.
+    /// Neither the suffix nor a claim about current finality is available here.
+    ///
+    /// # Errors
+    /// As for [`Self::advance_to_height`], except for a verified durable ancestor cut.
+    pub(crate) fn advance_pq_replay(
+        &mut self,
+        view: &impl StateReadOnly,
+        height: NonZeroU64,
+        budget: &AllocationBudget,
+        deadline: Instant,
+        maximum_steps: NonZeroU16,
+    ) -> Result<Option<NativeFinalityAtHeightV1>> {
+        match self.advance_at(
+            view,
+            budget,
+            deadline,
+            maximum_steps,
+            Observation::PqReplay(height),
+        )? {
+            Advanced::At(at) => Ok(at),
+            Advanced::Superseded(_) => Err(Error::Source),
+        }
+    }
+
     fn advance_at(
         &mut self,
         view: &impl StateReadOnly,
         budget: &AllocationBudget,
         deadline: Instant,
         maximum_steps: NonZeroU16,
-        requested: Option<u64>,
-        typed: bool,
+        observation: Observation,
     ) -> Result<Advanced> {
+        let requested = match observation {
+            Observation::Current | Observation::CurrentOrSuperseded => None,
+            Observation::Historical(height) | Observation::PqReplay(height) => {
+                if height.get() < 2 {
+                    return Err(Error::Source);
+                }
+                Some(height.get())
+            }
+        };
         check(deadline)?;
         if maximum_steps.get() > 64 {
             return Err(Error::Source);
         }
-        let current = match captured_cut(view, typed)? {
+        let current = match captured_cut(view, observation)? {
             Cut::Continue(height) => height,
             Cut::Break(cut) => return Ok(Advanced::Superseded(cut)),
         };
@@ -452,10 +496,11 @@ impl NativeFinalityCursorV1 {
             // A newer captured cut may arrive while an older final projection is deferred.
             // Complete that same original operation before advancing its native prefix.
             // Its historical result can never be returned as authority for the newer tip.
-            let completed = match original.finish_output(view, budget, deadline, current, typed)? {
-                Projection::Done(completed) => completed,
-                Projection::Superseded(cut) => return Ok(Advanced::Superseded(cut)),
-            };
+            let completed =
+                match original.finish_output(view, budget, deadline, current, observation)? {
+                    Projection::Done(completed) => completed,
+                    Projection::Superseded(cut) => return Ok(Advanced::Superseded(cut)),
+                };
             if original.native_height == target {
                 return Ok(Advanced::At(Some(completed)));
             }
@@ -492,7 +537,7 @@ impl NativeFinalityCursorV1 {
             return Ok(Advanced::At(None));
         }
         Ok(
-            match original.finish_output(view, budget, deadline, current, typed)? {
+            match original.finish_output(view, budget, deadline, current, observation)? {
                 Projection::Done(completed) => Advanced::At(Some(completed)),
                 Projection::Superseded(cut) => Advanced::Superseded(cut),
             },
@@ -674,7 +719,7 @@ impl Original {
         budget: &AllocationBudget,
         deadline: Instant,
         current: u64,
-        typed: bool,
+        observation: Observation,
     ) -> Result<Projection> {
         let bytes = self.checkpoint.as_ref().ok_or(Error::Source)?;
         if self.projecting.is_none() {
@@ -704,7 +749,7 @@ impl Original {
             budget,
             deadline,
             current,
-            typed,
+            observation,
         );
         #[cfg(all(test, sumeragi_core_mutation = "HC235"))]
         if matches!(&completed, Err(Error::Proof(ProofError::Deferred(_)))) {
@@ -915,7 +960,7 @@ impl OutputRead {
         budget: &AllocationBudget,
         deadline: Instant,
         current: u64,
-        typed: bool,
+        observation: Observation,
     ) -> Result<Option<NativeSupersededCutV1>> {
         let Self {
             output,
@@ -993,7 +1038,7 @@ impl OutputRead {
                 native.push_reserved(receipt);
             }
             let receipt = &native.as_slice()[0];
-            let cut = captured_cut(view, typed)?;
+            let cut = captured_cut(view, observation)?;
             let captured = match cut {
                 Cut::Continue(count) => count,
                 Cut::Break(cut) => cut.height,
@@ -1076,16 +1121,24 @@ fn coherent_height(view: &impl StateReadOnly) -> Result<u64> {
 // The original methods keep `coherent_height` unchanged. The typed caller also learns when
 // the refused cut is a durable ancestor: the driver appends a block durably before it
 // publishes that State, so a cut captured in between lies beneath a newer durable head.
-fn captured_cut(view: &impl StateReadOnly, typed: bool) -> Result<Cut> {
-    if !typed {
+fn captured_cut(view: &impl StateReadOnly, observation: Observation) -> Result<Cut> {
+    if matches!(
+        observation,
+        Observation::Current | Observation::Historical(_)
+    ) {
         return coherent_height(view).map(Cut::Continue);
     }
     let kura = view.kura();
     let durable = kura
         .exact_durable_blocks_count()
         .map_err(|_| Error::Source)?;
-    classify_cut(view.block_hashes(), durable, |tip| {
+    let cut = classify_cut(view.block_hashes(), durable, |tip| {
         kura.get_durable_block_hash(tip)
+    })?;
+    Ok(match (observation, cut) {
+        // Never adopt the durable height. Only the applied prefix is readable.
+        (Observation::PqReplay(_), Cut::Break(ancestor)) => Cut::Continue(ancestor.height),
+        (_, cut) => cut,
     })
 }
 // Equal counts are exact. A strictly newer durable count supersedes the cut only when its
@@ -1726,7 +1779,13 @@ mod tests {
             // Final projection: the entry cut H2 was exact; the durable count is now newer.
             let original = prefix.original.as_mut().unwrap();
             let Projection::Superseded(cut) = original
-                .finish_output(&captured, &budget, deadline(), 2, true)
+                .finish_output(
+                    &captured,
+                    &budget,
+                    deadline(),
+                    2,
+                    Observation::CurrentOrSuperseded,
+                )
                 .unwrap()
             else {
                 panic!("a projection beneath a newer durable head returns no output");
@@ -1734,7 +1793,7 @@ mod tests {
             assert_eq!((cut.height(), cut.durable_height()), (2, 3));
             assert!(original.projecting.is_some(), "retained as on refusal");
             assert!(matches!(
-                original.finish_output(&captured, &budget, deadline(), 2, false),
+                original.finish_output(&captured, &budget, deadline(), 2, Observation::Current),
                 Err(Error::Source)
             ));
             assert!(original.projecting.is_some());
@@ -1760,6 +1819,75 @@ mod tests {
             assert_eq!(current.native_block().block_hash(), head);
         }
         drop((prefix, entry));
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn pq_replay_authenticates_the_applied_prefix_without_promoting_the_durable_suffix() {
+        let mut chain =
+            CertifiedTestChain::start(TestChainConfig::new(World::default(), 10_000)).unwrap();
+        chain.commit_at(20_000, Vec::new());
+        let state = Arc::clone(chain.state());
+        let proposal = chain.proposal(Some(30_000), Vec::new());
+        let mut pending = chain.begin_proposal(proposal, Default::default()).unwrap();
+        pending.prepare(Signers::Quorum).unwrap();
+        pending.append_prepared().unwrap();
+        let budget = AllocationBudget::new(2 * 1024 * 1024 * 1024);
+        let mut cursor = NativeFinalityCursorV1::new(SumeragiRootScope::Global);
+        let applied = NonZeroU64::new(2).unwrap();
+        let suffix = NonZeroU64::new(3).unwrap();
+        {
+            let view = state.view();
+            assert_eq!(view.block_hashes().len(), 2);
+            assert_eq!(view.kura().exact_durable_blocks_count().unwrap(), 3);
+            for (height, steps) in [
+                (NonZeroU64::MIN, one()),
+                (suffix, one()),
+                (applied, NonZeroU16::new(65).unwrap()),
+            ] {
+                assert!(matches!(
+                    cursor.advance_pq_replay(&view, height, &budget, deadline(), steps),
+                    Err(Error::Source)
+                ));
+            }
+            assert!(cursor.original.is_none());
+            assert!(
+                cursor
+                    .advance_pq_replay(&view, applied, &budget, deadline(), one())
+                    .unwrap()
+                    .is_none()
+            );
+            let receipt = cursor
+                .advance_pq_replay(&view, applied, &budget, deadline(), one())
+                .unwrap()
+                .unwrap();
+            assert_eq!(receipt.block().height(), 2);
+            assert_eq!(
+                receipt.native_block().block_hash(),
+                *view.block_hashes().last().unwrap()
+            );
+            assert!(matches!(
+                cursor.advance_current(&view, &budget, deadline(), one()),
+                Err(Error::Source)
+            ));
+            assert!(matches!(
+                cursor.advance_to_height(&view, applied, &budget, deadline(), one()),
+                Err(Error::Source)
+            ));
+        }
+        pending.publish(Signers::Quorum).unwrap();
+        drop(pending);
+        let view = state.view();
+        let receipt = cursor
+            .advance_pq_replay(&view, suffix, &budget, deadline(), one())
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.block().height(), 3);
+        assert!(matches!(
+            cursor.advance_pq_replay(&view, applied, &budget, deadline(), one()),
+            Err(Error::Source)
+        ));
+        drop((cursor, receipt));
         assert_eq!(budget.reserved_bytes(), 0);
     }
 

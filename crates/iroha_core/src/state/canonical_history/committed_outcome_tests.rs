@@ -1065,6 +1065,8 @@ fn original_header_windows_fit_one_sccp_request_without_replenishing_its_owner()
     let owner = DecodeBudgetContext::new(limits);
     let history = view.canonical_history();
     let height = NonZeroUsize::new(2).unwrap();
+    let frame_bytes = chain.committed(2).block().encode_wire().unwrap().len() as u64;
+    chain.kura().reset_canonical_query_reads_for_test();
     for _ in 0..4096 {
         let actual = owner
             .with(|| history.original_consensus_header(height, &pool))
@@ -1074,6 +1076,12 @@ fn original_header_windows_fit_one_sccp_request_without_replenishing_its_owner()
         drop(actual);
         assert_eq!(pool.reserved_bytes(), 0);
     }
+    // A shared journal fence does not confer authority to prefetch any body.
+    // Frame head, four outer lengths, payload length, Iroha header, option,
+    // four certificate lengths and the exact native header are the only reads.
+    let (reads, bytes) = chain.kura().canonical_query_reads_for_test();
+    assert_eq!(reads, 13 * 4096);
+    assert!(bytes < frame_bytes * 4096);
     let spent = owner.consumed_allocated_bytes();
     assert!(spent > 0 && spent < allocated as u64);
     owner

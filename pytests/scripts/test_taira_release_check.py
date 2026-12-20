@@ -500,8 +500,17 @@ class BeaconGateTests(unittest.TestCase):
     def test_current_amx_owner_requires_funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_without_preview(self):
         self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_without_preview')
 
+    def test_current_amx_owner_requires_funded_native_leg_preserves_canonical_header_error_order_without_crc_preview(self):
+        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_canonical_header_error_order_without_crc_preview')
+
     def test_current_amx_owner_requires_funded_native_leg_destination_reset_retains_backing_and_rechecks_original_frame(self):
         self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_destination_reset_retains_backing_and_rechecks_original_frame')
+
+    def test_current_amx_owner_requires_partial_native_leg_rejects_substituted_frame_and_retains_original_graph_through_retry(self):
+        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::partial_native_leg_rejects_substituted_frame_and_retains_original_graph_through_retry')
+
+    def test_current_amx_owner_requires_partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_original_backing(self):
+        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_original_backing')
 
     def test_current_amx_owner_requires_completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund(self):
         self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund')
@@ -511,9 +520,6 @@ class BeaconGateTests(unittest.TestCase):
 
     def test_current_amx_owner_requires_borrowed_policy_validation_preserves_canonical_causes_and_member_storage(self):
         self.assert_current_amx_owner_control_required('data-model', 'account::controller::borrowed_validation_tests::borrowed_policy_validation_preserves_canonical_causes_and_member_storage')
-
-    def test_current_amx_owner_requires_funded_native_leg_preserves_canonical_header_error_order_without_crc_preview(self):
-        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_canonical_header_error_order_without_crc_preview')
 
     def test_current_amx_owner_requires_borrowed_public_key_recheck_preserves_canonical_limits_and_original_backing(self):
         self.assert_current_amx_owner_control_required('crypto', 'prepared_decode::tests::borrowed_public_key_recheck_preserves_canonical_limits_and_original_backing')
@@ -587,7 +593,7 @@ class BeaconGateTests(unittest.TestCase):
         self.assertRegex(mask(parent.read_text()), r'#\[cfg\(test\)\]\s+mod tests;')
         declared = re.findall(r'#\[test\]\s*fn\s+(\w+)\s*\(', mask(source.read_text()))
         prefix = 'sumeragi_amx::native::leg_decode::tests::'
-        self.assertEqual(len(declared), 8)
+        self.assertEqual(len(declared), 10)
         for scope in gate.QUALIFICATION_SCOPES:
             selected = [name for _, names in gate.qualification_stages(scope)['data-model']
                         for name in names if name.startswith(prefix)]
@@ -599,6 +605,13 @@ class BeaconGateTests(unittest.TestCase):
             with self.subTest(leaf=leaf):
                 self.assert_current_amx_owner_control_required(
                     'data-model', 'account::commitment_codec_tests::' + leaf)
+
+    def test_account_controller_canonical_decode_is_required_in_both_scopes(self):
+        for leaf in ('borrowed_account_payload_matches_the_owned_decoder_without_allocation',
+                     'multisig_direct_decode_validation_preserves_errors_and_recovers_across_layouts'):
+            with self.subTest(leaf=leaf):
+                self.assert_current_amx_owner_control_required(
+                    'data-model', 'account::controller::canonical_decode::tests::' + leaf)
 
     def assert_multisig_witness_required(self, leaf):
         root = SCRIPT.resolve().parents[1]
@@ -788,6 +801,7 @@ class BeaconGateTests(unittest.TestCase):
                 "validation_fee_rewards::tests::reward_restore_binds_journal_and_checkpoint_to_their_block",
                 "validation_fee_rewards::reconciliation::tests::restore_accepts_claim_before_same_block_recovery_but_rejects_a_later_claim",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_reward_stake_uses_eligible_principal_and_original_nomination_lots",
+                "validation_fee::tests::runtime_wrapper_tests::reward_tests::staking_fee_tests::staking_principal_and_distinct_retail_payment_enforce_signed_payer_bounds",
                 "validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_replays_two_validators_and_both_nominator_claims",
                 "state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts",
                 "state::deserialize::unclaimed_reward_owner_is_bound_to_both_snapshot_heights",
@@ -907,9 +921,30 @@ class BeaconGateTests(unittest.TestCase):
                     expected.append(prefix + name)
         self.assertEqual(registered, expected)
 
+    def test_beacon_codec_selector_binds_the_registered_epoch_tests(self):
+        root = SCRIPT.resolve().parents[1]
+        epoch = root / "crates/iroha_data_model/src/sumeragi/epoch"
+        mask = gate._native_inventory["rust_source_masker"](root)
+        source = (epoch / "authorization.rs").read_text()
+        self.assertRegex(source, r'#\[path = "authorization_tests.rs"\]\s+mod tests;')
+        declarations = re.findall(
+            r"#\[test\]\s*fn (\w+)\(",
+            mask((epoch / "authorization_tests.rs").read_text()),
+        )
+        prefix = "sumeragi::epoch::authorization::tests::"
+        expected = "beacon_epoch_binding_roundtrips_all_variants_and_registers_payload_schema"
+        for scope in gate.QUALIFICATION_SCOPES:
+            stages = gate.qualification_stages(scope)["data-model"]
+            selected = [name.removeprefix(prefix) for _, cases in stages
+                        for name in cases if name.startswith(prefix)]
+            self.assertEqual(selected.count(expected), 1)
+            for name in selected:
+                with self.subTest(scope=scope, name=name):
+                    self.assertEqual(declarations.count(name), 1)
+
     def test_current_runner_and_monetary_repairs_are_required_in_all_scopes(self):
         assert_native_coverage(self, ["native publication custody", "native durable archive recovery"])
-        required = {'data-model': ('sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_both_variants_and_registers_payload_schema', 'sumeragi::epoch::authorization::tests::epoch_decisions_roundtrip_all_discriminants_and_reject_untagged_json', 'sumeragi::epoch::authorization::tests::epoch_authorization_binding_keeps_fixed_width_identity', 'nexus::staking::monetary_codec_tests::monetary_variants_roundtrip_canonical_binary_and_tagged_json', 'nexus::staking::monetary_codec_tests::monetary_schema_names_every_variant_and_distinct_named_payload')}
+        required = {'data-model': ('sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_all_variants_and_registers_payload_schema', 'sumeragi::epoch::authorization::tests::epoch_decisions_roundtrip_all_discriminants_and_reject_untagged_json', 'sumeragi::epoch::authorization::tests::epoch_authorization_binding_keeps_fixed_width_identity', 'nexus::staking::monetary_codec_tests::monetary_variants_roundtrip_canonical_binary_and_tagged_json', 'nexus::staking::monetary_codec_tests::monetary_schema_names_every_variant_and_distinct_named_payload')}
         for scope in gate.QUALIFICATION_SCOPES:
             for harness, cases in required.items():
                 stages = gate.qualification_stages(scope)[harness]
@@ -1712,6 +1747,12 @@ class BasicReleaseQualificationTests(unittest.TestCase):
         writer = admission_source[body_start + 1:module_end - 1]
         ordinary = admission_source[:module_start] + admission_source[module_end:]
         checkpoint = names((root / "vendor/concread/src/internals/bptree/checkpoint_tests.rs").read_text())
+        for leaf in (
+            "deferred_checkpoint_refuses_the_same_final_generation_and_opens_at_first_edit",
+            "untouched_deferred_checkpoint_applies_and_aborts_without_changing_the_writer",
+            "deferred_checkpoint_edits_nesting_apply_and_abort_match_an_eager_checkpoint",
+        ):
+            self.assertEqual(checkpoint.count(leaf), 1, leaf)
         replacement = [name for name in names(
             (root / "crates/mv/src/storage/admitted_tests.rs").read_text()
         ) if name.startswith("admitted_replacement_")]
@@ -4491,10 +4532,10 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.kwargs["pass_fds"], (77,))
             self.assertIn("iroha3d_taira", spawn.call_args.args[0])
 
-    def test_focused_four_peer_build_omits_only_unused_sorafs_shipping_binary(self):
-        shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+    def test_focused_four_peer_build_omits_only_unused_shipping_binaries(self):
+        shipping = ShippingMetadataCheckTests.shipping
         for focused, expected_names in (
-            (False, {"iroha3d", "iroha", "iroha3d_taira", "sorafs-node", "kagami"}),
+            (False, {"iroha3d", *(gate.HARNESS_TARGETS[key][1] for key in shipping)}),
             (True, {"iroha3d", "iroha", "iroha3d_taira", "kagami"}),
         ):
             events = [{"reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
@@ -4519,6 +4560,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             self.assertEqual(built_names, expected_names)
             self.assertEqual(len(records), len(expected_names))
             self.assertEqual("-p" in command and "sorafs_node" in command, not focused)
+            self.assertEqual("irohad/external-software-signer-bin" in command, not focused)
 
     def test_beacon_fixture_broker_has_a_separate_explicit_feature_build(self):
         event = {"reason": "compiler-artifact", "target": {"name": "iroha_test_runtime_provider_broker", "kind": ["bin"]},
@@ -5675,7 +5717,8 @@ class NativeTestMetadataCheckTests(unittest.TestCase):
 class ShippingMetadataCheckTests(unittest.TestCase):
     env = NativeTestMetadataCheckTests.env
     process = NativeTestBatchBuildTests.process
-    shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+    shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami", "attachment-sanitizer",
+                "taira-connect", "taira-broker", "sorafs-governance", "sorafs-signer")
 
     @staticmethod
     def artifact(name, *, test=False, kind="bin"):
@@ -5684,7 +5727,7 @@ class ShippingMetadataCheckTests(unittest.TestCase):
             "profile": {"test": test}, "executable": None,
             "filenames": ["/warm/production.rmeta"]}) + "\n"
 
-    def test_shipping_metadata_uses_authoritative_default_feature_binaries_and_warm_custody(self):
+    def test_shipping_metadata_uses_authoritative_binaries_and_warm_custody(self):
         root = SCRIPT.parent.parent
         self.assertEqual(gate.shipping_harnesses(root), self.shipping)
         lines = "[cargo-fast] existing warm target\n" + "".join(self.artifact(name) for name in self.shipping)
@@ -5697,10 +5740,14 @@ class ShippingMetadataCheckTests(unittest.TestCase):
             "/fixed/cargo", "--config", str(root / ".cargo/config.toml"), "check", "--keep-going",
             "--manifest-path", str(root / "Cargo.toml"), "--locked", "--offline",
             "-p", "irohad", "-p", "iroha_cli", "-p", "sorafs_node", "-p", "iroha_kagami",
+            "-p", "iroha_torii",
             "--bin", "iroha3d_taira", "--bin", "iroha", "--bin", "sorafs-node", "--bin", "kagami",
+            "--bin", "attachment_sanitizer", "--bin", "iroha-taira-connect",
+            "--bin", "taira_bootle_lantern_broker", "--bin", "sorafs_governance_dag",
+            "--bin", "sorafs_external_software_signer", "--features", "irohad/external-software-signer-bin",
             "--message-format=json-render-diagnostics",
         ])
-        for forbidden in ("--profile", "--tests", "--test", "--lib", "--all-targets", "--features",
+        for forbidden in ("--profile", "--tests", "--test", "--lib", "--all-targets",
                           "--all-features", "--no-default-features", "--target-dir", "--jobs", "-j"):
             self.assertNotIn(forbidden, spawn.call_args.args[0])
         self.assertEqual(spawn.call_args.kwargs["cwd"], "/")

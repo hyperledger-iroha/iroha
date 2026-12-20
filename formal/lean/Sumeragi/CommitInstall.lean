@@ -346,6 +346,8 @@ private def controls : Prop :=
     (flush store [{entry with parent := ⟨100,99⟩}]).newHalt false = true ∧
     (flush store [{entry with parent := ⟨100,99⟩}]).newHalt true = false ∧
     (commitHeight env s false 5 .status false qc).isNone = true ∧
+    (commitHeight env s false 5 .qc false qc).isNone = true ∧
+    (commitHeight env s false 5 .qc true qc).isSome = true ∧
     (commitHeight env s false 5 .formed false qc).isSome = true ∧
     (commitHeight env s true 5 .formed true qc).isNone = true ∧
     (commitHeight env s false 6 .formed true qc).isNone = true ∧
@@ -361,7 +363,8 @@ def rustRules : List (String × String) := [
   ("commitInstallVerify", "if !via.trusted() && !self.verify_qc_cached(&c) { return; }"),
   ("commitInstallCall", "self.install_commit(c);"),
   ("commitInstallTrusted", "fn trusted(self) -> bool { matches!(self, Self::Formed | Self::Sync)
-      || (cfg!(sumeragi_mutation = \"MS21\") && matches!(self, Self::Status | Self::ParentQc)) }"),
+      || (cfg!(sumeragi_mutation = \"MS21\") && matches!(self, Self::Status | Self::ParentQc))
+      || (cfg!(sumeragi_mutation = \"MS21b\") && self == Self::Qc) }"),
   ("commitInstallSources", "fn signer_keys(&self, qc: &Qc) -> Vec<PublicKey> { self.config(qc.height)
       .and_then(|config| config.committee.keys_of(&qc.signers))
       .map(|keys| keys.into_iter().cloned().collect()).unwrap_or_default() }"),

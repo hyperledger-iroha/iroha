@@ -22,6 +22,7 @@ use iroha_sccp::v1::{
     finality::{SccpFinalityHeaderV1, checkpoint_id},
     proof::DestinationV1,
 };
+use iroha_sccp_rpc::evm::DestinationReceiptCursor;
 use std::{collections::BTreeMap, num::NonZeroU64};
 
 const WARNING_MS: u64 = 3 * 24 * 60 * 60 * 1000;
@@ -38,7 +39,7 @@ pub struct Args {
     /// Restrict to one revision; requires network.
     #[arg(long, requires = "network")]
     revision: Option<NonZeroU64>,
-    /// Exclusive EVM discovery cursor `BLOCK:LOG_INDEX`; requires one exact revision.
+    /// EVM `next_evm` string (exclusive `BLOCK:LOG_INDEX` or receipt continuation).
     #[arg(long, requires = "revision", conflicts_with = "ton_cursor")]
     evm_cursor: Option<String>,
     /// Next older TON transaction cursor LT:HASH; requires one exact revision.
@@ -52,6 +53,16 @@ pub struct EvmCursor {
     pub log_index: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvmResume {
+    Log(EvmCursor),
+    Receipt {
+        cursor: DestinationReceiptCursor,
+        // A formerly readable event range can require receipt paging when
+        // resumed. Keep its exclusive position until we see that certificate.
+        recheck: Option<u64>,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TonCursor {
     pub lt: u64,
     pub hash: [u8; 32],
@@ -59,9 +70,36 @@ pub struct TonCursor {
 
 // Print complete flag arguments. In particular the EVM end-of-range sentinel
 // and TON logical times can lose precision as JSON numbers.
-impl EvmCursor {
+impl EvmResume {
+    pub fn range_end(block: u64) -> Self {
+        Self::Log(EvmCursor {
+            block,
+            log_index: u64::MAX,
+        })
+    }
+
+    pub fn position(self) -> Option<EvmCursor> {
+        match self {
+            Self::Log(position) => Some(position),
+            Self::Receipt { cursor, recheck } => recheck.map(|log_index| EvmCursor {
+                block: cursor.block,
+                log_index,
+            }),
+        }
+    }
+
     fn argument(self) -> String {
-        format!("{}:{}", self.block, self.log_index)
+        match self {
+            Self::Log(position) => format!("{}:{}", position.block, position.log_index),
+            Self::Receipt {
+                cursor,
+                recheck: None,
+            } => cursor.to_string(),
+            Self::Receipt {
+                cursor,
+                recheck: Some(index),
+            } => format!("{cursor}:recheck:{index}"),
+        }
     }
 }
 
@@ -87,7 +125,7 @@ pub struct Discovery {
     // Only check an endpoint when the page actually spans it.
     pub includes_deployment: bool,
     pub includes_tip: bool,
-    pub next_evm: Option<EvmCursor>,
+    pub next_evm: Option<EvmResume>,
     pub next_ton: Option<TonCursor>,
     pub ton_history_complete: bool,
 }
@@ -118,7 +156,7 @@ impl Report {
         network: SccpNetworkV1,
         revision: u32,
         original_height: u64,
-        after_evm: Option<EvmCursor>,
+        after_evm: Option<EvmResume>,
         after_ton: Option<TonCursor>,
     ) -> Self {
         Self {
@@ -131,7 +169,7 @@ impl Report {
             suggested_action: None,
             page_inspection_complete: false,
             // Transport or parsing can fail before certificate inspection.
-            next_evm: after_evm.map(EvmCursor::argument),
+            next_evm: after_evm.map(EvmResume::argument),
             next_ton: after_ton.map(TonCursor::argument),
             observed_rotation_pairs_matching_native_history: None,
             ton_history_end_reached: false,
@@ -166,7 +204,7 @@ impl Report {
         self.page_inspection_complete = matches!(&page, Ok(Some(_)));
         match page {
             Ok(Some(discovery)) => {
-                self.next_evm = discovery.next_evm.map(EvmCursor::argument);
+                self.next_evm = discovery.next_evm.map(EvmResume::argument);
                 self.next_ton = discovery.next_ton.map(TonCursor::argument);
                 self.ton_history_end_reached = discovery.ton_history_complete;
             }
@@ -195,14 +233,33 @@ struct Observed {
     effective_pause: bool,
 }
 
-fn evm_cursor(text: &str) -> Result<EvmCursor> {
+fn evm_cursor(text: &str) -> Result<EvmResume> {
+    if text.starts_with("receipt:") {
+        let (position, recheck) = match text.split_once(":recheck:") {
+            Some((position, value)) => {
+                let index = decimal(value)?;
+                ensure!(
+                    index != u64::MAX && value == index.to_string(),
+                    "invalid EVM certificate index"
+                );
+                (position, Some(index))
+            }
+            None => (text, None),
+        };
+        let cursor: DestinationReceiptCursor = position.parse()?;
+        ensure!(
+            recheck.is_none_or(|index| index >= cursor.next_log_index()),
+            "receipt cursor passed the required certificate"
+        );
+        return Ok(EvmResume::Receipt { cursor, recheck });
+    }
     let (block, index) = text
         .split_once(':')
-        .ok_or_else(|| eyre!("EVM cursor is BLOCK:LOG_INDEX"))?;
-    Ok(EvmCursor {
+        .ok_or_else(|| eyre!("expected BLOCK:LOG_INDEX or a receipt continuation"))?;
+    Ok(EvmResume::Log(EvmCursor {
         block: decimal(block)?,
         log_index: decimal(index)?,
-    })
+    }))
 }
 fn ton_cursor(text: &str) -> Result<TonCursor> {
     let (lt, hash) = text
@@ -1087,6 +1144,40 @@ mod tests {
     }
 
     #[test]
+    fn receipt_cursor_roundtrips_and_preserves_failed_pages() {
+        let network = SccpNetworkV1::EthereumMainnet;
+        let base = format!("receipt:42:1:3:3:21000:{}", "12".repeat(32));
+        let partial = format!(
+            "receipt:42:1:3:8:21000:{}:{}",
+            "12".repeat(32),
+            "34".repeat(32)
+        );
+        for text in [
+            base.clone(),
+            format!("{base}:recheck:3"),
+            format!("{base}:recheck:123"),
+            partial.clone(),
+            format!("{partial}:recheck:8"),
+        ] {
+            let cursor = evm_cursor(&text).unwrap();
+            let mut report = Report::new(network, 1, 100, Some(cursor), None);
+            report.finish_page(Err(eyre!("receipt unavailable")));
+            assert!(!report.page_inspection_complete);
+            assert_eq!(report.next_evm.as_deref(), Some(text.as_str()));
+            let mut report = Report::new(network, 1, 100, None, None);
+            report.finish_page(Ok(Some(Discovery {
+                next_evm: Some(cursor),
+                ..Discovery::default()
+            })));
+            assert!(report.page_inspection_complete);
+            assert_eq!(report.next_evm.as_deref(), Some(text.as_str()));
+        }
+        for bad in ["", "2", "-3", "03", "18446744073709551615", "3:4"] {
+            assert!(evm_cursor(&format!("{base}:recheck:{bad}")).is_err());
+        }
+    }
+
+    #[test]
     fn page_completion_distinguishes_idle_polls_from_retries() {
         let network = SccpNetworkV1::EthereumMainnet;
         let cursor = evm_cursor("20:18446744073709551615").unwrap();
@@ -1120,10 +1211,7 @@ mod tests {
         let mut report = Report::new(SccpNetworkV1::EthereumMainnet, 1, 100, Some(start), None);
         report.finish_page(Err(eyre!("transport unavailable")));
         assert_eq!(report.next_evm.as_deref(), Some("12:7"));
-        let end = EvmCursor {
-            block: 20,
-            log_index: u64::MAX,
-        };
+        let end = EvmResume::range_end(20);
         report.finish_page(Ok(Some(Discovery {
             next_evm: Some(end),
             ..Discovery::default()
@@ -1158,10 +1246,10 @@ mod tests {
     fn cursors_are_exact_and_expiry_warning_includes_boundary() {
         assert_eq!(
             evm_cursor("12:7").unwrap(),
-            EvmCursor {
+            EvmResume::Log(EvmCursor {
                 block: 12,
                 log_index: 7
-            }
+            })
         );
         for malformed in ["", "12", "-1:0", "1:2:3", "1:+2", "1:18446744073709551616"] {
             assert!(evm_cursor(malformed).is_err());

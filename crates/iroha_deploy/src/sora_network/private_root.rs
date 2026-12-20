@@ -255,7 +255,9 @@ fn prepare_private_root_selected(
     }
     let mut prepared = prepare_fresh(name, directory, ports, spec, publication_root, amx)
         .map_err(|error| Error::Invalid(format!("private-root preparation failed: {error:#}")))?;
-    verify_retained(&directory.canonicalize()?, &prepared, spec)?;
+    // Bind fresh and reopened artifacts to the same private directory spelling.
+    let root = iroha_fs::PrivateDirectory::open(directory)?;
+    verify_retained(root.path(), &prepared, spec)?;
     if let Some(root) = publication_root {
         prepared.context.client_config = root.join("client.toml");
         for (index, peer) in prepared.peers.iter_mut().enumerate() {
@@ -266,7 +268,6 @@ fn prepare_private_root_selected(
         spec: spec.clone(),
         prepared: prepared.clone(),
     };
-    let root = iroha_fs::PrivateDirectory::open(directory)?;
     root.write_atomic(
         PREPARED,
         norito::json::to_json(&retained)
@@ -953,6 +954,34 @@ mod tests {
     }
 
     #[test]
+    fn parent_admission_is_excluded_from_private_root_genesis() {
+        let _author = ChainDiscriminantGuard::enter(753);
+        let chain = "disposable-child-localnet";
+        let signer =
+            iroha_crypto::KeyPair::from_seed(vec![0x6e; 32], iroha_crypto::Algorithm::Ed25519);
+        let key = signer.public_key();
+        let peers = build_peers(4, Some(chain.as_bytes()), 12000, 13000).unwrap();
+        // Use the private producer so the root has its own signed fee and staking policies.
+        let private = private_genesis(
+            &spec(),
+            chain,
+            key,
+            &AccountId::new(key.clone()),
+            &localnet_gas_account_id(key),
+            &peers,
+        )
+        .unwrap();
+        let private = append_private_root_admission_policy(private).unwrap();
+        assert!(
+            !private
+                .effective_parameters()
+                .unwrap()
+                .custom()
+                .contains_key(&PrivateDataspaceAdmissionPolicy::parameter_id())
+        );
+    }
+
+    #[test]
     fn private_genesis_authors_local_staking_once_without_public_currency() {
         let _author = ChainDiscriminantGuard::enter(753);
         let spec = spec();
@@ -1061,6 +1090,10 @@ mod tests {
         let ports = LocalnetPorts::reserve().unwrap();
         let spec = spec();
         let prepared = prepare_private_root("private", &directory, &ports, &spec).unwrap();
+        let directory = iroha_fs::PrivateDirectory::open(&directory)
+            .unwrap()
+            .path()
+            .to_path_buf();
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             369,
@@ -1069,14 +1102,11 @@ mod tests {
         assert_eq!(prepared.context.dataspace_id, spec.dataspace_id.as_u64());
         assert_eq!(
             prepared.build_cache_root(),
-            directory
-                .canonicalize()
-                .unwrap()
-                .join("runtime/build-cache")
+            directory.join("runtime/build-cache")
         );
         assert!(!prepared.build_cache_root().exists());
         assert_eq!(prepared.peers.len(), 4);
-        verify_retained(&directory.canonicalize().unwrap(), &prepared, &spec).unwrap();
+        verify_retained(&directory, &prepared, &spec).unwrap();
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             369,
@@ -1198,16 +1228,12 @@ mod tests {
         let reference = norito::core::DecodeBudgetContext::new(profile_limits(usize::MAX));
         let mut identity_debit = 0;
         reference.with(|| {
-            let discriminant =
-                iroha_data_model::account::address::AccountAddress::i105_discriminant(
-                    &prepared.context.account_id,
-                )
-                .unwrap();
-            let _address_profile = ChainDiscriminantGuard::enter(discriminant);
-            assert_eq!(
-                AccountId::parse_encoded(&prepared.context.account_id).unwrap(),
-                owner
-            );
+            let address = iroha_data_model::account::address::AccountAddress::parse_encoded(
+                &prepared.context.account_id,
+                Some(client.account_chain_discriminant),
+            )
+            .unwrap();
+            assert_eq!(address.to_account_id().unwrap(), owner);
             identity_debit = reference.consumed_allocated_bytes();
             iroha_primitives::json::Json::try_new(prepared.service_profile).unwrap();
         });
@@ -1244,6 +1270,7 @@ mod tests {
                 .is_err(),
             "signed profile JSON construction refusal must return without panicking"
         );
+        assert_eq!(partial.consumed_allocated_bytes(), identity_debit);
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             369
@@ -1436,14 +1463,14 @@ mod tests {
         )
         .unwrap();
         assert!(verify_private_credentials(&prepared).is_err());
-        assert!(verify_retained(&directory.canonicalize().unwrap(), &prepared, &spec).is_err());
+        assert!(verify_retained(&directory, &prepared, &spec).is_err());
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             369,
             "retained credential refusal restores the parent profile",
         );
         custody::replace(peer_path, bytes.as_slice()).unwrap();
-        verify_retained(&directory.canonicalize().unwrap(), &prepared, &spec).unwrap();
+        verify_retained(&directory, &prepared, &spec).unwrap();
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             369
@@ -1475,7 +1502,7 @@ mod tests {
             Hash::new(b"foreign parent"),
         ));
         assert!(prepare_private_root("private", &directory, &ports, &foreign).is_err());
-        assert!(verify_retained(&directory.canonicalize().unwrap(), &prepared, &foreign).is_err());
+        assert!(verify_retained(&directory, &prepared, &foreign).is_err());
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             369,

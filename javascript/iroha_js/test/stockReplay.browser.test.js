@@ -76,7 +76,7 @@ test("Stock checkpoint commits the five length-delimited native values and sourc
 
 test("Stock uses the exact compact game archives, fixed profile and one signature suite", () => {
   for (const [name, input] of Object.entries({
-    OpenGameSessionV1: { ...publicGame, manifest }, JoinGameSessionV1: join, CommitGameCheckpointV1: commit,
+    OpenGameSessionV1: { ...publicGame, manifest }, JoinGameSessionV1: join, CommitStockCheckpointV1: commit,
   })) {
     const bytes = encodeGameInstructionArchiveV1({ [name]: input });
     assert.deepEqual(decodeGameInstructionArchiveV1(bytes), { [name]: input });
@@ -90,10 +90,25 @@ test("Stock uses the exact compact game archives, fixed profile and one signatur
   }
   const native = encodeGameInstructionArchiveV1({ OpenGameSessionV1: publicGame });
   assert.ok(native.includes(Buffer.from(row("OpenGameSessionV1").framed_hex, "hex")));
-  const encode = value => noritoEncodeGameValueV1("SignedGameCheckpointV1", value);
+  const encode = value => noritoEncodeGameValueV1("SignedStockCheckpointV1", value);
   const bytes = encode({ ...signed, replay: parts.replay });
-  assert.deepEqual(noritoDecodeGameValueV1("SignedGameCheckpointV1", bytes), signed);
+  assert.deepEqual(noritoDecodeGameValueV1("SignedStockCheckpointV1", bytes), signed);
   assert.deepEqual(bytes, encode(signed));
+  const installed = row("SignedGameCheckpointV1");
+  assert.deepEqual(noritoEncodeGameValueV1(installed.name, installed.value), bare(installed.name));
+  assert.throws(() => noritoDecodeGameValueV1(installed.name, bytes));
+  assert.throws(() => noritoDecodeGameValueV1("SignedStockCheckpointV1", bare(installed.name)));
+  assert.throws(() => noritoEncodeGameValueV1(installed.name, { ...installed.value, replay: [] }));
+  assert.throws(() => noritoEncodeGameValueV1(installed.name, {
+    checkpoint: signed.checkpoint, signatures: signed.signatures,
+  }), /Ed25519/);
+  assert.throws(() => encodeGameInstructionArchiveV1({ CommitGameCheckpointV1: commit }));
+  assert.throws(() => encodeGameInstructionArchiveV1({ CommitStockCheckpointV1: {
+    ...commit, checkpoint: installed.value,
+  } }));
+  assert.throws(() => encodeGameInstructionArchiveV1({ CommitStockCheckpointV1: {
+    ...commit, checkpoint: { ...signed, replay: [] },
+  } }), /replay prefix/);
   assert.throws(() => encode({ ...signed, replay: new Uint8Array(512 * 1024 + 1) }), /512/);
   const classical = { slot: 1, signature: "AA".repeat(64) };
   assert.throws(() => encode({ ...signed, signatures: [classical] }), /ML-DSA-65/);
@@ -106,7 +121,7 @@ test("Stock uses the exact compact game archives, fixed profile and one signatur
     ...join, input_key: "ee01a00f" + "00".repeat(1952),
   } }), /nonzero/);
   assert.throws(() => noritoEncodeGameValueV1("GameManifestV1", { ...manifest, profile_id: publicGame.manifest.profile_id }), /profile/);
-  assert.throws(() => encodeGameInstructionArchiveV1({ CommitGameCheckpointV1: {
+  assert.throws(() => encodeGameInstructionArchiveV1({ CommitStockCheckpointV1: {
     ...commit, frontier: { ...row("GameCommitmentSetBodyV1").value, signatures: [classical] },
   } }), /same signature suite/);
   assert.throws(() => noritoEncodeGameValueV1("RaceSlotSignatureV1", signed.signatures[0]));
@@ -143,7 +158,7 @@ test("browser package verifies an ML-DSA-65 witness without loading the native r
   const settlement = { session_id: proof.statement.session_id, proof, outcome };
   for (const instruction of [
     { OpenGameSessionV1: { ...publicGame, manifest } }, { JoinGameSessionV1: join },
-    { CommitGameCheckpointV1: commit }, { SettleGameSessionV1: settlement },
+    { CommitStockCheckpointV1: commit }, { SettleGameSessionV1: settlement },
   ]) {
     const payloadBytes = sdk.buildBrowserInstructionTransactionPayload({
       ...identity, creationTimeMs: 1234, ttlMs: 60000, instructions: [instruction],

@@ -112,12 +112,15 @@ isi "iroha.set_parameter" / "Sumeragi" where
     "crates/iroha_core/src/smartcontracts/isi/sccp/keepalive.rs::pub(crate) fn checked_clock_parameters(",
     "crates/iroha_data_model/src/parameter/system.rs::pub fn validate_due_work_clock_policy(",
     "crates/iroha_sumeragi/src/pacemaker.rs::pub fn validate_chain(",
+    "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::pub(crate) fn preserve_sccp_service(",
+    "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::fn check_continuity(",
+    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events(",
     "crates/iroha_core/src/state/parameter_publication.rs::pub(crate) fn install_parameter_change("]
   model := setSumeragi
   characterization := [setSumeragi_ok]
   effects := [setSumeragi_within]
   authority := [setSumeragi_authority]
-  invariant := [setSumeragi_sound, sumeragi_sound]
+  invariant := [setSumeragi_sound, sumeragi_sound, setSumeragi_service]
   property := [setSumeragi_layout_counterexample]
 
 isi "iroha.set_parameter" / "Block" where
@@ -162,6 +165,7 @@ isi "iroha.set_parameter" / "Custom" where
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn admit_test_network_operator(",
     "crates/iroha_core/src/state/network_policy_routes.rs::pub(crate) fn for_transaction(",
     "crates/iroha_data_model/src/parameter/sccp_operator.rs::pub fn account_id(",
+    "crates/iroha_data_model/src/account/address.rs::pub(crate) fn parse_precharged_i105(",
     "crates/iroha_core/src/smartcontracts/isi/world/parameter_validation.rs::pub(super) fn prepare_private_settlement_parameter(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn admit_parameter(",
     "crates/iroha_core/src/runtime/committed_policy.rs::pub(crate) fn admit_parameter(",
@@ -171,12 +175,16 @@ isi "iroha.set_parameter" / "Custom" where
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_da_ingest_admission_policy(",
     "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::pub(crate) fn preserve_sccp_service(",
     "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::fn check_continuity(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn from_custom_parameter(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::fn validate(&self)",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn validate_publication(",
     "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events("]
   model := setCustom
   characterization := [setCustom_ok]
   effects := [setCustom_within]
   authority := [setCustom_authority]
   invariant := [custom_sound, setCustom_handshake, setCustom_npos, setCustom_reserved, setCustom_operator_once,
-    setCustom_fees_preserve_identity]
+    setCustom_fees_preserve_identity, setCustom_pq_genesis, setCustom_voting_order, setCustom_service]
 
 end Iroha.Isi.Runtime.Parameters

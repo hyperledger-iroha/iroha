@@ -34,11 +34,28 @@ private def slots (n prior incoming deadline atHeight state : Nat) : String :=
   let p : Participant := ⟨0, 0, tracker, prior, prepared, held, [], ⟨0⟩, []⟩
   toString (prepareSpace p incoming) ++ " " ++ toString (holdSpace p incoming)
 
+/-- Compare classification after certification, with the boundary predicate
+supplied as an input. Zero encodes an absent boundary. -/
+private def handoff (epoch height identity valid : Nat) : String :=
+  let context := fun (n id : Nat) => Epoch.mk n (10 * n + 1) (10 * (n + 1)) id
+  let t : Tracker := ⟨0, true, context 1 2, some (context 0 1)⟩
+  let p : Participant := ⟨0, 0, t, 10, [], [], [], ⟨0⟩, []⟩
+  let c : Crypto := ⟨fun _ => 0, fun _ _ _ _ => true, fun _ _ => false,
+                    fun _ => true, fun _ _ => valid == 1⟩
+  let next := if identity = 0 then none else some (context (epoch + 1) identity)
+  match Amx.DecisionContext.participantHandoff c p ⟨0, epoch, height, 0, next⟩ with
+  | none => "reject"
+  | some q => if q.tracker = t then "stale" else "advance " ++ toString q.tracker.current.id
+
 private def replay (line : String) : Except String String := do
   let tokens := line.trimAscii.toString.splitOn " "
   let capacity := tokens.head? == some "slots"
-  let words ← (if capacity then tokens.drop 1 else tokens).mapM fun word =>
+  let boundary := tokens.head? == some "handoff"
+  let words ← (if capacity || boundary then tokens.drop 1 else tokens).mapM fun word =>
     word.toNat?.elim (.error "invalid height") .ok
+  if boundary then
+    let [epoch, height, identity, valid] := words | throw "invalid handoff case"
+    return handoff epoch height identity valid
   if capacity then
     let [n, prior, incoming, deadline, atHeight, state] := words | throw "invalid slots case"
     return slots n prior incoming deadline atHeight state

@@ -54,19 +54,6 @@ struct BuildStats {
     source_bytes: usize,
     collection_elements: usize,
 }
-fn drain_json_values_stack_safe(values: &mut Vec<njson::Value>) {
-    let mut pending = core::mem::take(values);
-    while let Some(value) = pending.pop() {
-        match value {
-            njson::Value::Array(mut children) => pending.append(&mut children),
-            njson::Value::Object(object) => pending.extend(object.into_values()),
-            njson::Value::Null
-            | njson::Value::Bool(_)
-            | njson::Value::Number(_)
-            | njson::Value::String(_) => {}
-        }
-    }
-}
 // `norito::json::Value` has no custom destructor, so an owned deeply nested
 // array/object must be dismantled iteratively on every early-return path.
 #[derive(Debug)]
@@ -85,8 +72,7 @@ impl StackSafeJsonValue {
 impl Drop for StackSafeJsonValue {
     fn drop(&mut self) {
         if let Some(value) = self.0.take() {
-            let mut values = vec![value];
-            drain_json_values_stack_safe(&mut values);
+            njson::drop_json_value_iteratively(value);
         }
     }
 }
@@ -116,9 +102,45 @@ impl StackSafeJsonValues {
 }
 impl Drop for StackSafeJsonValues {
     fn drop(&mut self) {
-        drain_json_values_stack_safe(&mut self.0);
+        for value in self.0.drain(..) {
+            njson::drop_json_value_iteratively(value);
+        }
     }
 }
+// The enclosing decoder may refuse a valid JSON parse or checked write. Keep
+// that local cause separate from invalid guest data, just as for the frame.
+fn json_attempt<T>(operation: impl FnOnce() -> Result<T, norito::Error>) -> Result<T, VMError> {
+    norito::core::classify_decode_attempt(operation).map_err(|error| {
+        match error.into_local_refusal() {
+            Ok(cause) => VMError::Deferred(crate::error::VmDeferral::DecodeDeferred(cause)),
+            Err(_) => VMError::Trap(VmTrap::DecodeError),
+        }
+    })
+}
+
+/// Even an empty object's checked writer spends the caller's allocation budget.
+pub(crate) fn empty_object() -> Result<Json, VMError> {
+    json_attempt(|| Json::from_norito_value_ref(&njson::Value::Object(njson::Map::new())))
+}
+
+/// Decode the object and key before reading the field, in syscall order.
+/// A failed read or write must release the whole tree without recursive drop.
+pub(crate) fn set_object_field(
+    input: &Json,
+    key_payload: &[u8],
+    read_field: impl FnOnce() -> Result<njson::Value, VMError>,
+) -> Result<Json, VMError> {
+    let mut root = StackSafeJsonValue::new(json_attempt(|| input.try_into_any_norito())?);
+    let Some(njson::Value::Object(fields)) = root.0.as_mut() else {
+        return Err(VMError::Trap(VmTrap::DecodeError));
+    };
+    let key: Name = decode_canonical(key_payload)?;
+    if let Some(previous) = fields.insert(key.to_string(), read_field()?) {
+        njson::drop_json_value_iteratively(previous);
+    }
+    json_attempt(|| Json::from_norito_value_ref(root.value()))
+}
+
 fn json_from_value_ref(value: &njson::Value) -> Result<Json, VMError> {
     enum Task<'a> {
         Value {
@@ -197,7 +219,7 @@ fn json_from_value_ref(value: &njson::Value) -> Result<Json, VMError> {
     // `Value`; the only otherwise-invalid payloads (non-finite numbers and
     // excessive depth) were rejected explicitly. Avoid reparsing into another
     // deeply nested owned `Value` merely to validate and recursively drop it.
-    Json::from_raw_json(output).map_err(|_| VMError::Trap(VmTrap::DecodeError))
+    json_attempt(|| Json::from_raw_json(output))
 }
 fn load_tlv<'a>(
     vm: &'a dyn crate::host::SyscallContext,
@@ -377,8 +399,7 @@ fn convert_leaf(
         StateValueKindV1::Json => {
             let payload = pointer_leaf(vm, word, PointerType::Json, resolver, stats)?;
             let json: Json = decode_canonical(payload)?;
-            json.try_into_any_norito()
-                .map_err(|_| VMError::Trap(VmTrap::DecodeError))?
+            json_attempt(|| json.try_into_any_norito())?
         }
         StateValueKindV1::Bytes => {
             let payload = pointer_leaf(vm, word, PointerType::Blob, resolver, stats)?;
@@ -940,10 +961,6 @@ enum GetterPayload {
 fn getter_value(number: u32, field: &njson::Value) -> Option<GetterPayload> {
     use GetterPayload::{Pointer, Word};
     Some(match number {
-        syscalls::SYSCALL_JSON_GET_JSON => {
-            let json = json_from_value_ref(field).ok()?;
-            Pointer(PointerType::Json, encode_canonical_norito(&json).ok()?)
-        }
         syscalls::SYSCALL_JSON_GET_NAME => {
             let raw = field.as_str()?;
             let value = Name::from_str(raw).ok()?;
@@ -1012,14 +1029,17 @@ pub fn typed_getter(
     let key_tlv = load_tlv(vm, vm.public_register(11)?, PointerType::Name, resolver)?;
     let json: Json = decode_canonical(json_tlv.payload)?;
     let key: Name = decode_canonical(key_tlv.payload)?;
-    let value = StackSafeJsonValue::new(
-        json.try_into_any_norito()
-            .map_err(|_| VMError::Trap(VmTrap::DecodeError))?,
-    );
+    let value = StackSafeJsonValue::new(json_attempt(|| json.try_into_any_norito())?);
     let converted = match value.value().as_object() {
         None => Err(VMError::Trap(VmTrap::DecodeError)),
         Some(object) => match object.get(key.as_ref()) {
             None => Ok(None),
+            Some(field) if number == syscalls::SYSCALL_JSON_GET_JSON => {
+                let json = json_from_value_ref(field)?;
+                let bytes = encode_canonical_norito(&json)
+                    .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
+                Ok(Some(GetterPayload::Pointer(PointerType::Json, bytes)))
+            }
             Some(field) => getter_value(number, field)
                 .map(Some)
                 .ok_or(VMError::Trap(VmTrap::DecodeError)),
@@ -1083,6 +1103,50 @@ mod tests {
             Err(VMError::Trap(VmTrap::DecodeError))
         ));
     }
+    #[test]
+    fn object_update_defers_json_parser_refusal_before_reading_the_field() {
+        let input = Json::from_raw_json(r#"{"owner":[true]}"#.to_owned()).unwrap();
+        let key = encode_canonical_norito(&"owner".parse::<Name>().unwrap()).unwrap();
+        let limits =
+            norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let refused = norito::core::with_decode_limits_scope(limits, || {
+            set_object_field(&input, &key, || {
+                panic!("field read before object admission")
+            })
+        });
+        assert!(matches!(
+            refused,
+            Err(VMError::Deferred(crate::error::VmDeferral::DecodeDeferred(
+                _
+            )))
+        ));
+        let updated = set_object_field(&input, &key, || Ok(njson::Value::from(7_i64))).unwrap();
+        assert_eq!(updated.get(), r#"{"owner":7}"#);
+    }
+
+    #[test]
+    fn object_update_drops_replaced_retained_and_rejected_trees_on_a_small_stack() {
+        let levels = norito::core::MAX_VALUE_NESTING_DEPTH - 2;
+        let nested = format!("{}true{}", "[".repeat(levels), "]".repeat(levels));
+        let input = Json::from_raw_json(format!(r#"{{"a":{nested},"b":{nested}}}"#)).unwrap();
+        let key = encode_canonical_norito(&"a".parse::<Name>().unwrap()).unwrap();
+        std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let invalid_key = set_object_field(&input, b"NRT0", || panic!("invalid key"));
+                assert!(matches!(
+                    invalid_key,
+                    Err(VMError::Trap(VmTrap::DecodeError))
+                ));
+                let updated =
+                    set_object_field(&input, &key, || Ok(njson::Value::from(7_i64))).unwrap();
+                assert_eq!(updated.get(), &format!(r#"{{"a":7,"b":{nested}}}"#));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     const TWO_POW_200: &str = "1606938044258990275541962092341162602522202993782792835301376";
     const MAX_INT_V1: &str = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042047";
     const MIN_INT_V1: &str = "-6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042048";

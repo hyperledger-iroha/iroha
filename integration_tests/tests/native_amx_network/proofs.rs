@@ -532,7 +532,10 @@ pub struct Observer {
     verifier: SumeragiFinalityVerifier,
     global: AmxForeignInstanceV1,
     pub decision: Option<AmxOutcomeV1>,
+    /// Global execution coordinates from the certified decision, independent of bank delivery.
+    pub decision_at: Option<(u64, u64)>,
     pub preparation: Option<CarrierReceipt>,
+    pub(crate) prepare_source: Option<PrepareSource>,
     pub delivery: Option<CarrierReceipt>,
     pub decision_source: Option<iroha_data_model::sumeragi_amx::AmxCertifiedBlockV1>,
     pub delivery_result:
@@ -553,7 +556,9 @@ impl Observer {
                 CertifiedResultScope::TairaGlobal,
             )?,
             decision: None,
+            decision_at: None,
             preparation: None,
+            prepare_source: None,
             delivery: None,
             decision_source: None,
             delivery_result: None,
@@ -613,7 +618,7 @@ impl Observer {
                     } else {
                         continue;
                     };
-                    self.global.verify_record(source)?;
+                    let verified = self.global.verify_record(source)?;
                     let carrier = evidence(block.block(), index.try_into()?)?;
                     block.verify_transaction_execution(&root.network.network_id(), &carrier)?;
                     if carrier.output.result().is_ok() {
@@ -643,6 +648,11 @@ impl Observer {
                         };
                         let Some(outcome) = outcome else {
                             record_unique_delivery(&mut self.preparation, receipt)?;
+                            self.prepare_source = Some(PrepareSource {
+                                block_hash: block.core_hash().0,
+                                result: block.result().0,
+                                after_delivery: self.delivery.is_some(),
+                            });
                             continue;
                         };
                         if let Some(original) = self.decision {
@@ -650,6 +660,10 @@ impl Observer {
                         }
                         record_unique_delivery(&mut self.delivery, receipt)?;
                         self.decision = Some(outcome);
+                        self.decision_at = Some((
+                            verified.height,
+                            verified.certified_result().header().timestamp_ms(),
+                        ));
                         self.decision_source = Some(source.block.clone());
                         self.delivery_result = Some(iroha_crypto::HashOf::new(&carrier.output));
                         self.delivery_fee = Some(fee.clone());

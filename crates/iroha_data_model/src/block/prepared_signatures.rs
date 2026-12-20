@@ -609,6 +609,7 @@ impl PreparedSignedBlockSignaturesDecode {
         let mut destination = Fields {
             overlap_result,
             early_result: None,
+            result_input: None,
             parent_absent: &mut self.parent_absent,
             parent_pending: &mut self.parent_pending,
             parent_completed: &mut self.parent_completed,
@@ -665,6 +666,7 @@ impl PreparedSignedBlockSignaturesDecode {
 struct Fields<'a> {
     overlap_result: ResultOverlap<'a>,
     early_result: Option<parent_result::Candidate<'a>>,
+    result_input: Option<&'a [u8]>,
     parent_absent: &'a mut bool,
     parent_pending: &'a mut Option<PreparedParentServiceCommitQc>,
     parent_completed: &'a mut Option<NposParentServiceCommitQc>,
@@ -1319,9 +1321,12 @@ impl DecodeField<2, Option<BlockResult>> for Fields<'_> {
         let value = match self
             .early_result
             .take()
-            .and_then(|early| early.admit(field.bytes()))
+            .and_then(|early| early.admit_with_input(field.bytes()))
         {
-            Some(result) => Some(result),
+            Some((result, bytes)) => {
+                self.result_input = Some(bytes);
+                Some(result)
+            }
             None => field.decode_owned()?,
         };
         self.result = DecodedField::Decoded(value);
@@ -1450,7 +1455,7 @@ impl DecodeField<3, Option<CommitCertificate>> for Fields<'_> {
 struct Wire<'a> {
     signatures: OutputFieldRef<'a, BlockSignatures>,
     payload: OutputFieldRef<'a, BlockPayload>,
-    result: OutputFieldRef<'a, Option<BlockResult>>,
+    result: OutputFieldRef<'a, dyn SerializePayload + 'a>,
     commit_certificate: OutputFieldRef<'a, Option<CommitCertificate>>,
 }
 impl SerializePayload for Fields<'_> {
@@ -1460,27 +1465,32 @@ impl SerializePayload for Fields<'_> {
                 context: "unfinished original signature fields",
             });
         }
-        Wire {
-            signatures: OutputFieldRef(
-                self.completed
-                    .as_ref()
-                    .ok_or(norito::Error::LengthMismatch)?,
-            ),
-            payload: OutputFieldRef(self.payload.as_ref().ok_or(norito::Error::LengthMismatch)?),
-            result: OutputFieldRef(self.result.as_ref().ok_or(norito::Error::LengthMismatch)?),
-            commit_certificate: OutputFieldRef(
-                self.certificate
-                    .as_ref()
-                    .ok_or(norito::Error::LengthMismatch)?,
-            ),
-        }
-        .serialize(writer)
+        let signatures = self
+            .completed
+            .as_ref()
+            .ok_or(norito::Error::LengthMismatch)?;
+        let payload = self.payload.as_ref().ok_or(norito::Error::LengthMismatch)?;
+        let result = self.result.as_ref().ok_or(norito::Error::LengthMismatch)?;
+        let certificate = self
+            .certificate
+            .as_ref()
+            .ok_or(norito::Error::LengthMismatch)?;
+        parent_result::compare_with_payload(self.result_input, result, |result| {
+            Wire {
+                signatures: OutputFieldRef(signatures),
+                payload: OutputFieldRef(payload),
+                result: OutputFieldRef(result),
+                commit_certificate: OutputFieldRef(certificate),
+            }
+            .serialize(writer)
+        })
     }
 }
 impl PreparedRecordDestination<SignedBlock> for Fields<'_> {
     fn reset(&mut self) {
         self.signature_ready = false;
         self.early_result = None;
+        self.result_input = None;
         self.payload = DecodedField::Missing;
         self.result = DecodedField::Missing;
         self.certificate = DecodedField::Missing;

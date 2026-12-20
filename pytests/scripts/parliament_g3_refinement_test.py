@@ -42,6 +42,13 @@ def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatc
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):
         g3.lower({**source, "physical": extra})
 
+    # Only the transaction's pre-reserved observations may move into the block before apply.
+    handoff = ".append(pending_public_lane_slash_observability);"
+    assert source["prepared"].count(handoff) == 1
+    substituted = source["prepared"].replace(handoff, ".append(other_observations);")
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, "prepared": substituted})
+
 
 @pytest.mark.parametrize(("item", "before", "after"), [
     ("prepare", "sccp::authenticate(&mut tx, &attempt, id, at)?", "untrusted()"),

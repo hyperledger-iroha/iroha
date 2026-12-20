@@ -26,6 +26,17 @@ impl JsStockHistoryV1 {
     }
 }
 
+/// One opaque history handle and its authenticated witness interval.
+#[napi(object, object_from_js = false)]
+pub struct JsStockHistoryStartV1 {
+    /// Process-local verifier, never reconstructed from JS.
+    pub handle: External<JsStockHistoryV1>,
+    /// First height at which the pinned witnesses can authorize a row.
+    pub first_height: String,
+    /// Last height at which they can attest an execution receipt.
+    pub last_height: String,
+}
+
 /// Start at the locally pinned genesis. A saved position must be reproduced.
 #[napi(js_name = "createStockHistoryV1")]
 pub fn create_stock_history_v1(
@@ -34,16 +45,21 @@ pub fn create_stock_history_v1(
     prefix: f64,
     previous_height: String,
     previous_digest: Uint8Array,
-) -> napi::Result<External<JsStockHistoryV1>> {
-    let _guard = network_guard(prefix)?;
+) -> napi::Result<JsStockHistoryStartV1> {
+    let _guard = super::stock_policy_guard(&policy, prefix)?;
     let network = crate::parse_transaction_network_id_bytes(&network)?;
     let previous = stock_position(&previous_height, &previous_digest)?;
     let reader = StockHistoryV1::new(&policy, network, previous)
         .map_err(|e| invalid(format!("invalid Stock history pins: {e}")))?;
-    Ok(External::new(JsStockHistoryV1 {
-        reader: RefCell::new(reader),
-        prefix,
-    }))
+    let heights = reader.witness_heights();
+    Ok(JsStockHistoryStartV1 {
+        handle: External::new(JsStockHistoryV1 {
+            reader: RefCell::new(reader),
+            prefix,
+        }),
+        first_height: heights.start().to_string(),
+        last_height: heights.end().to_string(),
+    })
 }
 
 /// Isolate a read or retry from the calling wallet's accepted prefix.

@@ -391,10 +391,14 @@ The advertised layout determines every length prefix.
   or fallback decoder is admitted.
 - `Vec<u8>` and borrowed `&[u8]` use `[count][raw bytes]` in all layouts.
   Borrowed slices stream without copying their backing bytes.
+  In JSON, byte slices and vectors serialize as arrays of numbers. Fixed-size
+  `[u8; N]` values serialize as uppercase hexadecimal strings.
 - Other sequences use `[len][payload]` for each element, except for the
   [dense byte sequences](#dense-layout-header-minor-1) described above.
-  In dense layout, `write_element_slice` writes byte runs directly from the
-  source slice with the same write boundaries and charges as the iterator.
+  `write_element_slice` reads byte runs directly from the source slice.
+  Dense writes them raw. Minor 0 frames up to 256 bytes per write, using
+  the same length-one prefixes, write boundaries and charges as the iterator.
+  A full run includes the charge for the next byte when one is available.
   `SmallVec` always frames its elements, with fixed-width prefixes in both
   minor-0 layouts and varints in dense.
 
@@ -440,7 +444,9 @@ destination:
   after its exact prefix, so a wide compact length needs no payload shift.
   The encoder checks the actual byte count of each recorded child against
   its own length, even when changes to siblings would cancel out. The complete
-  field must also match its measurement. Larger fields stream
+  field must also match its measurement. If a serializer replaces the
+  destination of a measured field in scratch, the enclosing write fails
+  with `LengthMismatch` even if the serializer ignores the error. Larger fields stream
   through their measured bounds. Once the table fills, an unrecorded
   descendant can still use the shared slice. Its emitted byte count supplies
   the length prefix, and both prefix and payload must fit the enclosing
@@ -1108,8 +1114,9 @@ text that should become a JSON string uses `Json::new` or `Json::from`.
 Each generic or tape-first typed document entry point preflights the complete
 document's maximum value depth with an allocation-free, quote-aware scalar
 scan before generated `JsonDeserialize` or custom `FastFromJson` recursion
-begins. Fast entry checks depth before allocating the Stage-1 tape and retains
-the walker's cached-depth guard; constructing the walker scans depth again.
+begins. Fast entry checks depth before allocating the Stage-1 tape and gives
+the walker that same depth for its cached guard. A standalone
+`TapeWalker::new` computes its own depth once.
 Generic-to-tape adapters may validate the exact next subtree again to
 find its boundary, but construct their tape over only that non-overlapping
 slice and never rescan unrelated enclosing bytes. The security bound is
@@ -1117,6 +1124,15 @@ independent of the selected hardware Stage-1 tape, so every node reaches the
 same decision. Unknown fields then use the same strict iterative subtree
 grammar, so an individually valid subtree cannot exceed the global limit by
 hiding beneath a typed outer object or array.
+
+Lexical preflight keeps one fixed-stack entry per open array or object. Each
+entry records the container kind, starting offset and entry count. Document
+and single-value scans reject trailing commas immediately. When counting
+entries for a typed visitor, the scanner leaves that error to the visitor
+to report on the next entry request or when the visitor finishes.
+Preflight, the token reader and native value parsing share the number
+grammar. Range checks happen during conversion, so a reader can return
+the original spelling of a number outside the native range.
 
 JSON decoding also enforces every active `DecodeLimits` nesting budget against
 the complete structure before allocating decoder storage. The root requires no
@@ -1167,12 +1183,18 @@ Owned JSON cleanup threads parent ownership through existing child slots and
 releases only leaves or empty containers with ordinary drop. It therefore uses
 constant native stack space and allocates no cleanup storage, including for
 manually constructed branching trees beyond the parser's fixed depth ceiling.
+The native parser checks for a duplicate object key after decoding its
+complete value. On a duplicate, it reuses the stored key in the error and
+releases both the original and incoming subtrees iteratively.
 
 Checked JSON writers stream into the original `JsonWriteSink`. Every container
 they successfully enter is released when the write returns, including byte,
 depth and unsupported-leaf refusals. A refused entry never releases an inherited
 level. Partial bytes and the exact original error remain with the sink owner;
 cleanup does not retry through an unbounded string or grant allocation credit.
+The streaming base64 writers retain the first sink refusal even if the binary
+serializer ignores the I/O error. They stop before any further digits, padding
+or closing quote.
 Generated empty tuple enum variants retain their tuple pattern and canonical
 tag/content bytes.
 
@@ -1483,6 +1505,13 @@ hash and signatures; the CommitQC-certified execution result `R`
 transition. State's private execution seals
 are not additional proposal claims or a second finality authority.
 
+Sumeragi encodes each [signature and quorum signature](crates/iroha_sumeragi/src/types/signatures.rs)
+as a Norito sequence length followed by that many raw bytes. A BLS signature
+or aggregate occupies 96 payload bytes. An ML-DSA-65 signature occupies 3,309
+payload bytes. An ML-DSA-65 quorum bundle concatenates signatures in signer
+order, with at most 31 signatures. Verification checks the committee's suite
+and the exact signer count. This framing also applies inside stored CommitQCs.
+
 The complete network-input projection comes from physical external inputs,
 with no synthetic Time inputs. Physical `external_*` APIs keep their named
 payload-field semantics. The header input Merkle root remains physical external
@@ -1784,6 +1813,11 @@ zero at scale zero. `quantity` applies the same canonical representation and
 additionally requires a non-negative mantissa. Arithmetic never rounds unless
 an explicitly rounded operation supplies a scale and rounding mode.
 
+In JSON, `BigInt`, `Numeric` and their V1 wrappers use quoted canonical
+decimal text. The decoder compares the decoded string with the exact decimal
+spelling, including its sign and fractional digits. For example, `"1.25"`
+is a valid decimal, while `"1.250"`, `"+1.25"` and `"-0"` are rejected.
+
 Kotodama V1 numeric pointers carry one complete, uncompressed, schema-bound
 Norito frame. Numeric frames always use header flags `0`, compression `None`,
 and no alignment padding. Their payloads are:
@@ -1953,8 +1987,11 @@ limits. This JSON contract does not change the binary map layout above.
 Persisted MV maps use the distinct `norito::json::JsonKeyCodec` contract: its
 writer emits a complete quoted JSON key and its decoder receives unquoted text.
 Norito owns the single trait and primitive/tuple implementations; domain types
-own their implementations and MV owns only map serialization. Moving this
-contract does not change key spellings, decoding, or the map wire layout.
+own their implementations and MV owns only map serialization. Tuple components
+use the unit separator (U+001F). In `(K, u64, u64)` the first component is the
+complete quoted JSON key for `K`, escaped inside the outer string. The checked
+writer streams it directly. The ordinary writer buffers only that component
+so it can use a key that implements only ordinary output.
 
 
 ## Heap Encoding
@@ -2221,6 +2258,9 @@ occurrence before reading its value.
 Lexical preflight and unescaped key reads scan ordinary string content eight
 bytes at a time. Preflight limits each scan to the first byte that could exceed
 the decoded string budget, preserving the exact refusal offset and byte count.
+The parser measures a quoted string once before choosing its destination.
+Plain keys borrow the original UTF-8. Escaped keys and owned values use
+the measured decoded length to reserve their destination before writing.
 The ordinary string writer and both passes of the bounded writer process UTF-8
 runs up to the next ASCII escape, including in object keys. The portable scanner
 checks eight bytes at a time. NEON and AVX2 builds can skip larger blocks.

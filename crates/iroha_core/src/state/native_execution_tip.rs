@@ -12,12 +12,17 @@ use iroha_allocation::{AllocationBudget, AllocationCharge};
 use iroha_data_model::sumeragi_finality::KeyedStateRoot;
 use iroha_sumeragi::types::Hash32;
 
+mod taira;
+pub(in crate::state) use taira::TairaCertifiedBlock;
+
 /// One authenticated result observed during restoration, with its authority source explicit.
 pub(in crate::state) enum RestoredCertifiedBlock<'a> {
     /// Original complete native carrier and exact quorum.
     Native(&'a CertifiedBlock),
     /// Body-independent parent authenticated by the exact certified successor.
     Portable(&'a iroha_data_model::sumeragi_finality::PortableCertifiedBlockV1),
+    /// Genesis-rooted Taira decision, checked by the adoption walk.
+    Taira(TairaCertifiedBlock<'a>),
 }
 
 impl RestoredCertifiedBlock<'_> {
@@ -26,6 +31,7 @@ impl RestoredCertifiedBlock<'_> {
         match self {
             Self::Native(block) => block.height(),
             Self::Portable(block) => block.header().height().get(),
+            Self::Taira(block) => block.header().height().get(),
         }
     }
 }
@@ -239,6 +245,15 @@ impl NativeExecutionTipSnapshot {
         observe: &mut dyn FnMut(RestoredCertifiedBlock<'_>) -> Result<(), TipRestoreError>,
     ) -> Result<RestoredNativeTip, TipRestoreError> {
         let height = u64::try_from(hashes.len()).map_err(|error| error.to_string())?;
+        if kura.taira_origin().is_some()
+            && kura
+                .taira_encoding_boundary()
+                .is_none_or(|cut| height <= cut.last_archived)
+        {
+            return Err(
+                "Taira recovery requires a current snapshot above the archived prefix".into(),
+            );
+        }
         if height == 0 {
             if self.blocks.is_some() || self.revert.is_some() {
                 return Err("empty history cannot carry native execution tip or undo".into());
@@ -262,6 +277,9 @@ impl NativeExecutionTipSnapshot {
             .and_then(core::num::NonZeroUsize::new)
             .and_then(|successor| kura.get_block_hash(successor))
             .ok_or(TipRestoreError::SuccessorRequired { height })?;
+        if kura.taira_origin().is_some() {
+            return self.restore_taira(budget, chain_id, network, hashes, kura, observe);
+        }
         let mut observer_error = None;
         let portable =
             kura.walk_checkpoint_prefix(chain_id, *network, hashes, &mut |block| match observe(

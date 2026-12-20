@@ -143,26 +143,31 @@ impl<'a> CheckedWire<'a> {
         if self.preserve_charges() || self.block.lane_merge().is_some() {
             return proposal_wire(&self.block);
         }
-        let proposal = Self::projection(self.wire, false).map_err(malformed)?;
-        let payload_len = {
-            let _layout = core::DecodeFlagsGuard::enter(core::default_encode_flags());
-            core::encoded_payload_len(&proposal).map_err(malformed)?
-        };
-        // The process archive ceiling can change after decoding. Check it before reservation.
-        crate::block::enforce_payload_len_limit(payload_len).map_err(malformed)?;
-        let length = payload_len
-            .checked_add(1 + core::Header::SIZE)
-            .ok_or_else(|| malformed(Error::LengthMismatch))?;
-        collect_proposal(length, |bytes| {
-            core::write_canonical_with_checked_prefix(
-                &proposal,
-                bytes,
-                &[SignedBlock::WIRE_VERSION],
-                core::max_archive_len(),
-            )
-            .map(|_| ())
-        })
+        encode_proposal(&Self::projection(self.wire, false).map_err(malformed)?)
     }
+}
+
+pub(super) fn encode_proposal(
+    proposal: &impl norito::NoritoSerialize,
+) -> Result<Vec<u8>, FinalityReadError> {
+    let payload_len = {
+        let _layout = core::DecodeFlagsGuard::enter(core::default_encode_flags());
+        core::encoded_payload_len(proposal).map_err(malformed)?
+    };
+    // The process archive ceiling can change after decoding. Check it before reservation.
+    crate::block::enforce_payload_len_limit(payload_len).map_err(malformed)?;
+    let length = payload_len
+        .checked_add(1 + core::Header::SIZE)
+        .ok_or_else(|| malformed(Error::LengthMismatch))?;
+    collect_proposal(length, |bytes| {
+        core::write_canonical_with_checked_prefix(
+            proposal,
+            bytes,
+            &[SignedBlock::WIRE_VERSION],
+            core::max_archive_len(),
+        )
+        .map(|_| ())
+    })
 }
 
 /// A native receipt reader's immutable block and optional canonical wire measurements.
@@ -281,9 +286,9 @@ impl MeasuredBlockWire {
 
 // Norito supplies both absent fields and regenerates the length, checksum and frame header.
 // The result and certificate values are never allocated.
-struct Projection<'a> {
-    prefix: &'a [u8],
-    keep_result: bool,
+pub(super) struct Projection<'a> {
+    pub(super) prefix: &'a [u8],
+    pub(super) keep_result: bool,
 }
 
 impl NoritoSchema for Projection<'_> {

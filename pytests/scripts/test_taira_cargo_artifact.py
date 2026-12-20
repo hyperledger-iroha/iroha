@@ -48,6 +48,33 @@ class CargoArtifactTests(unittest.TestCase):
         self.assertEqual(output.read_bytes(), b'public executable bytes')
         self.assertEqual(self.alias.stat().st_nlink, 2)
 
+    def test_local_devnet_capture_is_disjoint_from_release_profiles(self):
+        self.pair()
+        with self.assertRaisesRegex(contract.ReleaseArtifactError, 'local-release devnet'):
+            cargo.capture_devnet_pair(self.binary)
+        self.profile.rename(self.root / 'local-release')
+        binary = self.root / 'local-release/kagami'
+        with self.assertRaisesRegex(contract.ReleaseArtifactError, 'debug/release'):
+            cargo.cargo_hash_path(binary, max_size=1024)
+        cargo.capture_devnet_pair(binary)
+        with tempfile.TemporaryFile() as output:
+            digest = cargo.capture_devnet_pair(binary, output=output)
+            output.seek(0)
+            self.assertEqual(output.read(), binary.read_bytes())
+        self.assertEqual(digest, hashlib.sha256(binary.read_bytes()).hexdigest())
+        os.link(binary, self.root / 'third')
+        with self.assertRaisesRegex(contract.ReleaseArtifactError, 'exactly two aliases'):
+            cargo.capture_devnet_pair(binary)
+
+    def test_devnet_capture_revalidates_source_after_copy(self):
+        self.pair()
+        self.profile.rename(self.root / 'local-release')
+        binary = self.root / 'local-release/kagami'
+        with tempfile.TemporaryFile() as output:
+            with patch.object(cargo, '_digest', side_effect=['a' * 64, 'b' * 64]):
+                with self.assertRaisesRegex(contract.ReleaseArtifactError, 'changed during devnet copy'):
+                    cargo.capture_devnet_pair(binary, output=output)
+
     def test_noncanonical_or_open_alias_topology_is_rejected(self):
         for variant in ('unknown', 'third', 'deps_source', 'short_hash', 'shared', 'symlink'):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as directory:

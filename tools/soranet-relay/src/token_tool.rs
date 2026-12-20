@@ -1,19 +1,24 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hex::FromHexError;
 use iroha_crypto::soranet::token::{self, AdmissionToken, MintError, compute_issuer_fingerprint};
+use iroha_fs::FileMetadata;
 use norito::{
     DecodeLimits,
     json::{self, Value},
 };
 use rand::{CryptoRng, Rng};
 use soranet_pq::MlDsaSuite;
+#[cfg(any(unix, test))]
+use std::fs;
 use std::{
     collections::{HashSet, TryReserveError},
-    fs::{self, File, Metadata as FsMetadata, OpenOptions},
-    io::{self, Read as _, Write as _},
-    path::{Path, PathBuf},
+    fs::{File, OpenOptions},
+    io::{self, Read as _},
+    path::Path,
     time::{Duration, SystemTime},
 };
+#[cfg(unix)]
+use std::{io::Write as _, path::PathBuf};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 /// First-release maximum number of revoked token identifiers retained in one list.
@@ -84,54 +89,30 @@ const REVOCATION_LIST_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
     ))
 ))]
 compile_error!("SoraNet revocation-list loading requires a defined no-follow flag");
-#[cfg(unix)]
-type RevocationFileIdentity = (u64, u64);
 #[cfg(windows)]
-type RevocationFileIdentity = (Option<u32>, Option<u64>);
-#[cfg(not(any(unix, windows)))]
-type RevocationFileIdentity = ();
-#[cfg(unix)]
-fn revocation_file_identity(metadata: &FsMetadata) -> RevocationFileIdentity {
-    use std::os::unix::fs::MetadataExt as _;
-    (metadata.dev(), metadata.ino())
-}
-#[cfg(windows)]
-fn revocation_file_identity(metadata: &FsMetadata) -> RevocationFileIdentity {
-    use std::os::windows::fs::MetadataExt as _;
-    (metadata.volume_serial_number(), metadata.file_index())
-}
-#[cfg(not(any(unix, windows)))]
-fn revocation_file_identity(_metadata: &FsMetadata) -> RevocationFileIdentity {}
-#[cfg(unix)]
-const fn revocation_file_identity_available(_identity: RevocationFileIdentity) -> bool {
-    true
-}
-#[cfg(windows)]
-const fn revocation_file_identity_available(identity: RevocationFileIdentity) -> bool {
-    identity.0.is_some() && identity.1.is_some()
-}
-#[cfg(not(any(unix, windows)))]
-const fn revocation_file_identity_available(_identity: RevocationFileIdentity) -> bool {
-    false
-}
-#[cfg(windows)]
-fn revocation_file_is_reparse_point(metadata: &FsMetadata) -> bool {
+fn revocation_file_is_reparse_point(metadata: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 #[cfg(not(windows))]
-fn revocation_file_is_reparse_point(_metadata: &FsMetadata) -> bool {
+fn revocation_file_is_reparse_point(_metadata: &FileMetadata) -> bool {
     false
 }
 fn validate_revocation_file_metadata(
-    metadata: &FsMetadata,
+    metadata: &FileMetadata,
     expected_owner: Option<u32>,
 ) -> io::Result<()> {
+    #[cfg(not(unix))]
+    if expected_owner.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "revocation-list owner checks require Unix custody",
+        ));
+    }
     if metadata.file_type().is_symlink()
         || revocation_file_is_reparse_point(metadata)
         || !metadata.file_type().is_file()
-        || !revocation_file_identity_available(revocation_file_identity(metadata))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -159,7 +140,7 @@ fn current_process_owner_uid() -> io::Result<u32> {
     Ok(tempfile::tempfile()?.metadata()?.uid())
 }
 #[cfg(unix)]
-fn validate_revocation_parent(metadata: &FsMetadata, owner: u32) -> io::Result<()> {
+fn validate_revocation_parent(metadata: &FileMetadata, owner: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
     if metadata.file_type().is_symlink()
         || !metadata.file_type().is_dir()
@@ -200,9 +181,9 @@ fn open_revocation_file_direct(_path: &Path) -> io::Result<File> {
     ))
 }
 #[cfg(unix)]
-fn revocation_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool {
+fn revocation_file_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
     use std::os::unix::fs::MetadataExt as _;
-    revocation_file_identity(left) == revocation_file_identity(right)
+    left.identity() == right.identity()
         && left.len() == right.len()
         && left.mtime() == right.mtime()
         && left.mtime_nsec() == right.mtime_nsec()
@@ -211,17 +192,17 @@ fn revocation_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> 
         && left.mode() == right.mode()
 }
 #[cfg(windows)]
-fn revocation_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool {
+fn revocation_file_metadata_unchanged(left: &FileMetadata, right: &FileMetadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
-    revocation_file_identity_available(revocation_file_identity(left))
-        && revocation_file_identity(left) == revocation_file_identity(right)
+    left.identity() == right.identity()
+        && left.links() == right.links()
         && left.file_size() == right.file_size()
         && left.last_write_time() == right.last_write_time()
         && left.creation_time() == right.creation_time()
         && left.file_attributes() == right.file_attributes()
 }
 #[cfg(not(any(unix, windows)))]
-fn revocation_file_metadata_unchanged(_left: &FsMetadata, _right: &FsMetadata) -> bool {
+fn revocation_file_metadata_unchanged(_left: &FileMetadata, _right: &FileMetadata) -> bool {
     false
 }
 #[cfg(test)]
@@ -250,7 +231,7 @@ fn read_revocation_file_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let expected_owner = Some(current_process_owner_uid()?);
     #[cfg(not(unix))]
     let expected_owner = None;
-    let before = match fs::symlink_metadata(path) {
+    let before = match FileMetadata::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -270,7 +251,7 @@ fn read_revocation_file_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
     #[cfg(test)]
     replace_revocation_file_for_test(path)?;
     let mut file = open_revocation_file_direct(path)?;
-    let opened = file.metadata()?;
+    let opened = FileMetadata::of(&file)?;
     validate_revocation_file_metadata(&opened, expected_owner)?;
     if !revocation_file_metadata_unchanged(&before, &opened) {
         return Err(io::Error::new(
@@ -306,8 +287,8 @@ fn read_revocation_file_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
             "revocation list grew while being read or exceeds its first-release limit",
         ));
     }
-    let after_file = file.metadata()?;
-    let after_path = fs::symlink_metadata(path)?;
+    let after_file = FileMetadata::of(&file)?;
+    let after_path = FileMetadata::symlink_metadata(path)?;
     validate_revocation_file_metadata(&after_file, expected_owner)?;
     validate_revocation_file_metadata(&after_path, expected_owner)?;
     if !revocation_file_metadata_unchanged(&opened, &after_file)
@@ -334,12 +315,12 @@ fn canonical_revocation_destination(path: &Path, owner: u32) -> io::Result<(Path
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(configured_parent)?;
     let parent = fs::canonicalize(configured_parent)?;
-    let named = fs::symlink_metadata(&parent)?;
+    let named = FileMetadata::symlink_metadata(&parent)?;
     validate_revocation_parent(&named, owner)?;
     let opened = File::open(&parent)?;
-    let opened_metadata = opened.metadata()?;
+    let opened_metadata = FileMetadata::of(&opened)?;
     validate_revocation_parent(&opened_metadata, owner)?;
-    if revocation_file_identity(&named) != revocation_file_identity(&opened_metadata) {
+    if named.identity() != opened_metadata.identity() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "revocation-list parent changed while being opened",
@@ -362,7 +343,7 @@ fn revocation_lock_path(destination: &Path) -> io::Result<PathBuf> {
     Ok(destination.with_file_name(file_name))
 }
 #[cfg(unix)]
-fn validate_revocation_lock_metadata(metadata: &FsMetadata, owner: u32) -> io::Result<()> {
+fn validate_revocation_lock_metadata(metadata: &FileMetadata, owner: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
     validate_revocation_file_metadata(metadata, Some(owner))?;
     if metadata.mode() & 0o077 != 0 {
@@ -372,6 +353,24 @@ fn validate_revocation_lock_metadata(metadata: &FsMetadata, owner: u32) -> io::R
         ));
     }
     Ok(())
+}
+// A new empty lock can become visible before its creator finishes the open.
+// On macOS that final step can advance ctime alone. The lock carries no list
+// data. Verify the original identity and custody on every lock observation.
+// The revocation list itself still requires an exact ctime match.
+#[cfg(unix)]
+fn revocation_lock_metadata_matches(before: &FileMetadata, opened: &FileMetadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    revocation_file_metadata_unchanged(before, opened)
+        || (before.len() == 0
+            && opened.len() == 0
+            && before.identity() == opened.identity()
+            && before.mode() == opened.mode()
+            && before.uid() == opened.uid()
+            && before.gid() == opened.gid()
+            && before.nlink() == opened.nlink()
+            && before.mtime() == opened.mtime()
+            && before.mtime_nsec() == opened.mtime_nsec())
 }
 #[cfg(unix)]
 struct RevocationFileLock {
@@ -397,11 +396,11 @@ impl RevocationFileLock {
                 )
             })?
             .to_path_buf();
-        let parent_opened = parent.metadata()?;
-        let parent_named = fs::symlink_metadata(&parent_path)?;
+        let parent_opened = FileMetadata::of(&parent)?;
+        let parent_named = FileMetadata::symlink_metadata(&parent_path)?;
         validate_revocation_parent(&parent_opened, owner)?;
         validate_revocation_parent(&parent_named, owner)?;
-        if revocation_file_identity(&parent_opened) != revocation_file_identity(&parent_named) {
+        if parent_opened.identity() != parent_named.identity() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "revocation-list parent changed before lock acquisition",
@@ -409,7 +408,7 @@ impl RevocationFileLock {
         }
 
         let lock_path = revocation_lock_path(&destination)?;
-        let before = match fs::symlink_metadata(&lock_path) {
+        let before = match FileMetadata::symlink_metadata(&lock_path) {
             Ok(metadata) => {
                 validate_revocation_lock_metadata(&metadata, owner)?;
                 Some(metadata)
@@ -424,20 +423,20 @@ impl RevocationFileLock {
             .mode(0o600)
             .custom_flags(REVOCATION_LIST_O_NOFOLLOW_FLAG)
             .open(&lock_path)?;
-        let opened = file.metadata()?;
+        let opened = FileMetadata::of(&file)?;
         validate_revocation_lock_metadata(&opened, owner)?;
         if before
             .as_ref()
-            .is_some_and(|metadata| !revocation_file_metadata_unchanged(metadata, &opened))
+            .is_some_and(|metadata| !revocation_lock_metadata_matches(metadata, &opened))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "revocation-list lock changed while being opened",
             ));
         }
-        let named = fs::symlink_metadata(&lock_path)?;
+        let named = FileMetadata::symlink_metadata(&lock_path)?;
         validate_revocation_lock_metadata(&named, owner)?;
-        if !revocation_file_metadata_unchanged(&opened, &named) {
+        if !revocation_lock_metadata_matches(&opened, &named) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "revocation-list lock path does not name the opened lock",
@@ -456,21 +455,21 @@ impl RevocationFileLock {
     }
 
     fn validate(&self) -> io::Result<()> {
-        let opened = self.file.metadata()?;
-        let named = fs::symlink_metadata(&self.path)?;
+        let opened = FileMetadata::of(&self.file)?;
+        let named = FileMetadata::symlink_metadata(&self.path)?;
         validate_revocation_lock_metadata(&opened, self.owner)?;
         validate_revocation_lock_metadata(&named, self.owner)?;
-        if !revocation_file_metadata_unchanged(&opened, &named) {
+        if !revocation_lock_metadata_matches(&opened, &named) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "revocation-list lock changed during the transaction",
             ));
         }
-        let parent_opened = self.parent.metadata()?;
-        let parent_named = fs::symlink_metadata(&self.parent_path)?;
+        let parent_opened = FileMetadata::of(&self.parent)?;
+        let parent_named = FileMetadata::symlink_metadata(&self.parent_path)?;
         validate_revocation_parent(&parent_opened, self.owner)?;
         validate_revocation_parent(&parent_named, self.owner)?;
-        if revocation_file_identity(&parent_opened) != revocation_file_identity(&parent_named) {
+        if parent_opened.identity() != parent_named.identity() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "revocation-list parent changed during the transaction",
@@ -489,12 +488,12 @@ fn write_revocation_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let owner = current_process_owner_uid()?;
     let (destination, parent) = canonical_revocation_destination(path, owner)?;
-    match fs::symlink_metadata(&destination) {
+    match FileMetadata::symlink_metadata(&destination) {
         Ok(metadata) => validate_revocation_file_metadata(&metadata, Some(owner))?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let parent_before = parent.metadata()?;
+    let parent_before = FileMetadata::of(&parent)?;
     validate_revocation_parent(&parent_before, owner)?;
     let destination_parent = destination.parent().ok_or_else(|| {
         io::Error::new(
@@ -505,15 +504,15 @@ fn write_revocation_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = tempfile::Builder::new()
         .prefix(".soranet-revocations-")
         .tempfile_in(destination_parent)?;
-    validate_revocation_file_metadata(&temporary.as_file().metadata()?, Some(owner))?;
+    validate_revocation_file_metadata(&FileMetadata::of(temporary.as_file())?, Some(owner))?;
     temporary.write_all(bytes)?;
     temporary.flush()?;
     temporary.as_file().sync_all()?;
     let persisted = temporary
         .persist(&destination)
         .map_err(|error| error.error)?;
-    let persisted_metadata = persisted.metadata()?;
-    let named = fs::symlink_metadata(&destination)?;
+    let persisted_metadata = FileMetadata::of(&persisted)?;
+    let named = FileMetadata::symlink_metadata(&destination)?;
     validate_revocation_file_metadata(&persisted_metadata, Some(owner))?;
     validate_revocation_file_metadata(&named, Some(owner))?;
     if !revocation_file_metadata_unchanged(&persisted_metadata, &named) {
@@ -523,9 +522,9 @@ fn write_revocation_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         ));
     }
     parent.sync_all()?;
-    let parent_after = parent.metadata()?;
+    let parent_after = FileMetadata::of(&parent)?;
     validate_revocation_parent(&parent_after, owner)?;
-    if revocation_file_identity(&parent_before) != revocation_file_identity(&parent_after) {
+    if parent_before.identity() != parent_after.identity() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "revocation-list parent changed while being persisted",
@@ -1140,7 +1139,17 @@ mod tests {
         let mut list = RevocationList::default();
         list.insert([0x11; 32]).expect("insert first token");
         list.insert([0x22; 32]).expect("insert second token");
+        #[cfg(unix)]
         list.write(&path).expect("write");
+        #[cfg(windows)]
+        {
+            assert!(matches!(
+                list.write(&path),
+                Err(TokenToolError::Io(error)) if error.kind() == io::ErrorKind::Unsupported
+            ));
+            assert!(!path.exists());
+            fs::write(&path, list.to_canonical_json_bytes().unwrap()).expect("write fixture");
+        }
         let loaded = RevocationList::load_or_default(&path).expect("load");
         assert_eq!(
             loaded.entries().map(hex::encode).collect::<Vec<_>>(),
@@ -1206,6 +1215,43 @@ mod tests {
         let metadata = fs::metadata(lock_path).expect("stable lock metadata");
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
         assert_eq!(metadata.nlink(), 1);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn opening_an_empty_lock_tolerates_only_a_change_time_tick() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let destination = dir.path().join("revocations.json");
+        let (path, lock) = RevocationFileLock::acquire(&destination).unwrap();
+        let before = FileMetadata::of(&lock.file).unwrap();
+        let permissions = before.permissions();
+        // Model the final metadata update of a concurrent creator without a
+        // scheduling dependency. No new writer receives access.
+        lock.file
+            .set_permissions(fs::Permissions::from_mode(0o400))
+            .unwrap();
+        assert!(!revocation_lock_metadata_matches(
+            &before,
+            &FileMetadata::of(&lock.file).unwrap()
+        ));
+        lock.file.set_permissions(permissions).unwrap();
+        let opened = FileMetadata::symlink_metadata(&lock.path).unwrap();
+        assert!(revocation_lock_metadata_matches(&before, &opened));
+        lock.validate().unwrap();
+
+        let replacement = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        assert!(!revocation_lock_metadata_matches(
+            &before,
+            &FileMetadata::of(replacement.as_file()).unwrap()
+        ));
+        let mut writer = &lock.file;
+        writer.write_all(b"changed").unwrap();
+        assert!(!revocation_lock_metadata_matches(
+            &before,
+            &FileMetadata::of(&lock.file).unwrap()
+        ));
+        assert!(!path.exists());
     }
     #[cfg(unix)]
     #[test]
@@ -1328,7 +1374,6 @@ mod tests {
         );
         assert!(!path.exists());
     }
-    #[cfg(unix)]
     #[test]
     fn revocation_list_rejects_path_replacement_race() {
         let dir = tempdir().expect("tmp");

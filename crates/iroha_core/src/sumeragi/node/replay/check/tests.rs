@@ -83,16 +83,52 @@ pub(super) fn inventory(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             if entry.file_type().unwrap().is_dir() {
                 visit(root, &entry.path(), files);
             } else if entry.file_type().unwrap().is_file() {
-                files.insert(
-                    entry.path().strip_prefix(root).unwrap().to_path_buf(),
-                    std::fs::read(entry.path()).unwrap(),
-                );
+                let relative = entry.path().strip_prefix(root).unwrap().to_path_buf();
+                // The root lock is empty in these fixtures. Windows enforces its byte-range
+                // lock on a second reader, even when reading at end of file.
+                #[cfg(windows)]
+                if relative == Path::new(crate::kura::STORE_ROOT_LOCK_FILE_NAME) {
+                    assert_eq!(entry.metadata().unwrap().len(), 0);
+                    files.insert(relative, Vec::new());
+                    continue;
+                }
+                files.insert(relative, std::fs::read(entry.path()).unwrap());
             }
         }
     }
     let mut files = BTreeMap::new();
     visit(root, root, &mut files);
     files
+}
+
+#[cfg(windows)]
+#[test]
+fn inventory_checks_the_locked_root_and_reads_nested_namesakes() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let name = crate::kura::STORE_ROOT_LOCK_FILE_NAME;
+    let lock = Kura::acquire_store_root_lock(root, true).unwrap();
+    let nested = Path::new("nested").join(name);
+    std::fs::create_dir(root.join("nested")).unwrap();
+    std::fs::write(root.join(&nested), b"nested bytes").unwrap();
+    assert_eq!(
+        inventory(root),
+        BTreeMap::from([
+            (PathBuf::from(name), Vec::new()),
+            (nested, b"nested bytes".to_vec())
+        ])
+    );
+    let destination = tempfile::tempdir().unwrap();
+    let mut copied = 0;
+    copy_tree(root, destination.path(), true, &mut copied, &mut |_| {}).unwrap();
+    assert_eq!(copied, 12);
+    assert!(!destination.path().join(name).exists());
+    let child = destination.path().join("nested");
+    iroha_fs::PrivateDirectory::open(&child).unwrap();
+    let file = std::fs::File::open(child.join(name)).unwrap();
+    iroha_fs::FileSnapshot::of(&file, true).unwrap();
+    assert_eq!(std::fs::read(child.join(name)).unwrap(), b"nested bytes");
+    drop(lock);
 }
 
 pub(super) fn index(height: u64) -> NonZeroUsize {
@@ -263,11 +299,15 @@ fn certified_result_this_build_does_not_reproduce_names_the_first_differing_comp
                 Some(norito::encode_canonical(&qc).unwrap()),
             )
             .unwrap();
-        let report = check_replay(
+        let (report, identity) = check_replay_with_identity(
             inputs(&seed, genesis_destination(&chain, &seed)),
             &mut |_, _| {},
         )
         .unwrap();
+        assert!(
+            identity.is_none(),
+            "a divergent execution cannot attest identity"
+        );
         assert_eq!(
             report,
             ReplayCheckReport {

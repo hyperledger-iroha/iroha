@@ -608,6 +608,7 @@ dependencies = [
  "ml-dsa",
  "norito",
  "qp-plonky2",
+ "rand",
  "rayon",
  "sha2",
  "zeroize",

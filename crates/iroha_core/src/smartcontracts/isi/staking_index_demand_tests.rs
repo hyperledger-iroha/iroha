@@ -64,19 +64,18 @@ fn stake_index_demand_compares_validator_totals_without_quantity_clones() {
 
 #[test]
 fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
-    // The configured capacity floor includes fixed headroom. Runtime admission
-    // accounts for the actual layouts retained by the selected rows.
+    // The three account commitments are inline in the two retained tuples.
     assert_eq!(
         std::mem::size_of::<PublicLaneStakeShareKey>()
             + std::mem::size_of::<IndexedValidatorStake>()
-            + 3 * (33 + std::mem::size_of::<AllocationCharge>())
             + 4 * std::mem::size_of::<AllocationCharge>()
             + 3 * std::mem::size_of::<usize>(),
         iroha_config::parameters::defaults::nexus::storage::CONSENSUS_STAKE_INDEX_MIN_BYTES,
-        "the configured stake-index capacity floor must remain unchanged"
+        "the minimum must fund all four descriptors and three nonzero magnitudes"
     );
     let first = stake_index_demand_account(0x11);
-    let second = stake_index_demand_account(0x22);
+    let pq = KeyPair::try_from_seed(vec![0x22; 32], Algorithm::MlDsa).unwrap();
+    let second = iroha_test_samples::sample_account_of(pq.public_key());
     let delegator = stake_index_demand_account(0x33);
     let mut rows = [
         stake_index_demand_row(LaneId::new(2), &first, &first),
@@ -89,8 +88,8 @@ fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
             .expect("canonical rows fit both groups");
     assert_eq!(demand.share_rows, 3);
     assert_eq!(demand.validator_groups, 2);
-    // Two inline AccountIds per key and one per group are already paid for
-    // by the three key slots and two group slots.
+    // Both account types occupy the same inline ID, already paid for by the
+    // key and group slots. Cloning one for admission allocates nothing.
     let allocations = crate::test_allocations::allocations_during(|| {
         for account in [&first, &second, &delegator] {
             let cloned = account.try_clone_for_admission().unwrap();
@@ -407,25 +406,27 @@ fn stake_index_partial_second_backing_refusal_refunds_original_pool() {
 fn stake_index_quantity_state(
     validator: &AccountId,
     bonded: Quantity,
-    pending: Quantity,
+    pending: Option<Quantity>,
 ) -> (State, PublicLaneStakeShareKey, PublicLaneStakeShare) {
     use iroha_data_model::IntoKeyValue as _;
     let state = setup_state();
     let (key, mut share) = stake_index_demand_row(LaneId::SINGLE, validator, validator);
     share.bonded = bonded.clone();
     share.lots = [(1, share.bonded.clone())].into();
-    let request = Hash::new(b"original index pending custody");
-    share.pending_unbonds.insert(
-        request,
-        PublicLaneUnbonding {
-            request_id: request,
-            lots: [(1, pending.clone())].into(),
-            amount: pending,
-            release_at_ms: 1,
-            slashable_through_height: 1,
-            liability_release_height: 2,
-        },
-    );
+    if let Some(pending) = pending {
+        let request = Hash::new(b"original index pending custody");
+        share.pending_unbonds.insert(
+            request,
+            PublicLaneUnbonding {
+                request_id: request,
+                lots: [(1, pending.clone())].into(),
+                amount: pending,
+                release_at_ms: 1,
+                slashable_through_height: 1,
+                liability_release_height: 2,
+            },
+        );
+    }
     {
         let mut accounts = state.world.accounts.block();
         let account = Account::new(validator.clone()).build(validator);
@@ -458,10 +459,48 @@ fn stake_index_quantity_state(
 }
 
 #[test]
+fn stake_index_demand_minimum_holds_one_self_bond_and_refunds_exactly() {
+    let validator = stake_index_demand_account(0x9f);
+    let (state, key, _) = stake_index_quantity_state(&validator, Quantity::one(), None);
+    let view = state.view();
+    let minimum =
+        iroha_config::parameters::defaults::nexus::storage::CONSENSUS_STAKE_INDEX_MIN_BYTES;
+    let short = AllocationBudget::new(minimum - 1);
+    let error = match PublicLaneStakeIndex::from_world(view.world(), 1, 0, &short) {
+        Ok(_) => panic!("one byte below the minimum cannot retain a unit self-bond"),
+        Err(error) => error,
+    };
+    assert!(matches!(
+        error.downcast_ref::<EvidencePreparationError>(),
+        Some(EvidencePreparationError::Admission(
+            iroha_allocation::AllocationRefusal::ExceedsLimit { requested_bytes, limit_bytes }
+        )) if *requested_bytes == minimum && *limit_bytes == minimum - 1
+    ));
+    assert_eq!(short.reserved_bytes(), 0);
+
+    let pool = AllocationBudget::new(minimum);
+    let index = PublicLaneStakeIndex::from_world(view.world(), 1, 0, &pool).unwrap();
+    assert_eq!(pool.reserved_bytes(), minimum);
+    assert_eq!(
+        index.share_keys(LaneId::SINGLE, &validator),
+        std::slice::from_ref(&key)
+    );
+    assert_eq!(
+        index.total_exposure(LaneId::SINGLE, &validator).unwrap(),
+        &Quantity::one()
+    );
+    drop(index);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn slash_row_array_uses_only_live_rows_and_preserves_original_refusals() {
     let validator = stake_index_demand_account(0x35);
-    let (state, key, share) =
-        stake_index_quantity_state(&validator, Quantity::from(1_000_u64), Quantity::from(9_u64));
+    let (state, key, share) = stake_index_quantity_state(
+        &validator,
+        Quantity::from(1_000_u64),
+        Some(Quantity::from(9_u64)),
+    );
     let view = state.view();
     let removed = (key.0, validator.clone(), stake_index_demand_account(0x36));
     let mut indexed = [key.clone(), removed];
@@ -513,8 +552,11 @@ fn slash_row_array_uses_only_live_rows_and_preserves_original_refusals() {
 #[test]
 fn stake_index_quantities_prepaid_and_borrowed_from_original_pool() {
     let validator = stake_index_demand_account(0x9a);
-    let (state, key, share) =
-        stake_index_quantity_state(&validator, Quantity::from(7_u64), Quantity::from(5_u64));
+    let (state, key, share) = stake_index_quantity_state(
+        &validator,
+        Quantity::from(7_u64),
+        Some(Quantity::from(5_u64)),
+    );
     let view = state.view();
     let demand =
         PublicLaneStakeIndexDemand::from_rows(view.world().public_lane_stake_shares().iter(), 1, 1)
@@ -522,6 +564,12 @@ fn stake_index_quantities_prepaid_and_borrowed_from_original_pool() {
     assert_eq!(demand.quantity_charges, 4);
     assert_eq!(demand.quantity_bytes, 4 * std::mem::size_of::<usize>());
     let (_, _, _, expected_bytes) = demand.checked_retained_layouts().unwrap();
+    // The pending amount adds one native word, with its descriptor already included.
+    assert_eq!(
+        expected_bytes,
+        iroha_config::parameters::defaults::nexus::storage::CONSENSUS_STAKE_INDEX_MIN_BYTES
+            + std::mem::size_of::<usize>()
+    );
     let original_pool = AllocationBudget::new(expected_bytes);
     let held = original_pool.try_reserve_bytes(1).unwrap();
     let error = match PublicLaneStakeIndex::from_world(view.world(), 1, 1, &original_pool) {
@@ -685,7 +733,7 @@ fn stake_index_exposure_overflow_preserves_canonical_index_and_read_refusal() {
     ))
     .unwrap();
     assert!(max.checked_add(&Quantity::one()).is_err());
-    let (state, key, share) = stake_index_quantity_state(&validator, max, Quantity::one());
+    let (state, key, share) = stake_index_quantity_state(&validator, max, Some(Quantity::one()));
     let view = state.view();
     let demand =
         PublicLaneStakeIndexDemand::from_rows(view.world().public_lane_stake_shares().iter(), 1, 1)

@@ -306,7 +306,7 @@ mod tests {
         RetailDailyLimitPolicyV1,
         KeyPair,
     ) {
-        let domain_id = DomainId::try_new("retail", "bpng").expect("test domain");
+        let domain_id = DomainId::try_new("retail", "bank").expect("test domain");
         let definition_id = AssetDefinitionId::derive_from_components(
             domain_id.clone(),
             "kina".parse().expect("asset name"),
@@ -357,7 +357,7 @@ mod tests {
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
                 id: DataSpaceId::new(7),
-                alias: "bpng".to_owned(),
+                alias: "bank".to_owned(),
                 description: None,
                 fault_tolerance: 1,
             },
@@ -373,7 +373,7 @@ mod tests {
                 LaneConfig::default(),
                 LaneConfig {
                     id: iroha_model_base::topology::LaneId::new(1),
-                    alias: "bpng".to_owned(),
+                    alias: "bank".to_owned(),
                     dataspace_id: DataSpaceId::new(7),
                     ..LaneConfig::default()
                 },
@@ -400,7 +400,7 @@ mod tests {
             policy.asset_definition_id.clone(),
             "Kina".to_owned(),
             AssetBalancePolicy::DataspaceRestricted,
-            Some(DomainId::try_new("retail", "bpng").expect("test domain")),
+            Some(DomainId::try_new("retail", "bank").expect("test domain")),
         );
         assert!(wrong_precision.execute(&ALICE_ID, &mut stx).is_err());
         assert!(

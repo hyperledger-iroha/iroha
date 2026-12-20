@@ -329,6 +329,8 @@ pub struct Checks {
     pub may_halt: Vec<usize>,
     /// Machine, instance and mandatory restart outcome for a targeted record fault.
     pub required_halt: Option<(usize, usize, crate::api::HaltReason)>,
+    /// Machine and instance pairs that must restart unanchored and recover via R2.
+    pub required_reanchor: Vec<(usize, usize)>,
     /// Machines allowed to report executor failures or mismatches (injected divergence,
     /// O-FAULT).
     pub may_fault: Vec<usize>,
@@ -352,6 +354,7 @@ impl Default for Checks {
             cq: false,
             may_halt: Vec::new(),
             required_halt: None,
+            required_reanchor: Vec::new(),
             may_fault: Vec::new(),
             no_view_change: false,
             stalled: Vec::new(),

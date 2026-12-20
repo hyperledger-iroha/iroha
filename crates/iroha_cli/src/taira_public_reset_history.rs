@@ -315,12 +315,35 @@ fn validate_inventory_custody(inventory: &TerminalInventory) -> Result<()> {
     let mut node_fingerprints = BTreeSet::new();
     let mut build_fingerprint = None;
     let mut config_fingerprint = None;
+    // Sealed inventories bind the role order of the completed deployment. Keep that
+    // proof readable only here; a new intent must replace all prior binary pins.
+    const SEALED_ROLES: [&str; 8] = [
+        "iroha3d",
+        "iroha_cli",
+        "kagami",
+        "sorafs_node",
+        "config",
+        "genesis",
+        "genesis_hash",
+        "validator_unit",
+    ];
+    let roles: &[&str] = if inventory.validators[0]
+        .artifacts
+        .iter()
+        .map(|artifact| artifact.role.as_str())
+        .eq(SEALED_ROLES)
+    {
+        &SEALED_ROLES
+    } else {
+        &VALIDATOR_ARTIFACT_ROLES
+    };
     for (validator, expected_slug) in inventory.validators.iter().zip(VALIDATOR_SLUGS) {
-        validate_validator(
+        validate_validator_binding(
             validator,
             expected_slug,
             &inventory.revision,
             inventory.qualification_scope,
+            roles,
         )?;
         if !node_fingerprints.insert(validator.node_fingerprint.clone()) {
             return Err(eyre!("validator node fingerprints must be distinct"));
@@ -795,6 +818,32 @@ mod tests {
             .unwrap()
             .insert("hostname".into(), Value::from("other-guest.example.org"));
         assert!(decode(&json::to_vec(&value).unwrap(), "historical").is_err());
+    }
+
+    #[test]
+    fn sealed_validator_artifacts_are_historical_proof_only() {
+        let mut original = sample_inventory_fixture();
+        let current = original.validators[1].artifacts.clone();
+        for validator in &mut original.validators {
+            validator.artifacts.retain(|entry| {
+                matches!(
+                    entry.role.as_str(),
+                    "iroha3d" | "iroha_cli" | "kagami" | "sorafs_node"
+                ) || VALIDATOR_SUPPORT_ROLES.contains(&entry.role.as_str())
+            });
+            validator.artifacts.swap(2, 3);
+        }
+        original.artifact_closure_sha256 = super::super::artifact_closure_sha256(&original);
+        let bytes = canonical_inventory_bytes(&original).unwrap();
+        let (sealed, _guard) = decode(&bytes, "sealed").unwrap();
+        let (authorization, trusted) = sign(&sealed, &bytes);
+        verify_authorization(&sealed, &sha256_hex(&bytes), &authorization, &trusted).unwrap();
+        assert!(validate_inventory_structure(&original).is_err());
+        let intent = sealed.topology_intent(&original.hosts).unwrap();
+        assert!(inputs::validate_topology_intent(&intent).is_err());
+        original.validators[1].artifacts = current;
+        original.artifact_closure_sha256 = super::super::artifact_closure_sha256(&original);
+        assert!(decode(&canonical_inventory_bytes(&original).unwrap(), "mixed").is_err());
     }
 
     #[test]

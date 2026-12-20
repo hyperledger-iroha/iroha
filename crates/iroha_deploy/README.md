@@ -112,8 +112,16 @@ What exists so far:
   source, bytecode and local-only packages keep lazy registry resolution.
 - `sora_network` and `genesis`: canonical configuration generation, independent private
   authority seeds, profile policy and genuine core genesis execution for Nexus, the public
-  Taira chain and the private dataspace presets (`kagami sora-network`), plus owner-private
-  roots. `network` signs genesis and writes the shared `network.toml` for validators that
+  Taira chain and the private data space presets (`kagami sora-network`), plus owner-private
+  roots. Fresh Taira genesis sets `private_dataspace_admission_v1` to the same limits
+  as disposable global roots (64 registrations overall, 8 per owner). Registration
+  requires an active SNS lease and its current owner. Private roots cannot admit
+  descendants. Updating binaries preserves the existing chain's committed policy.
+  Taira validators run Torii's ZK prover with inline registry keys or matching
+  files under each validator's `torii.data_dir/zk_prover/keys`. Attachment uploads
+  require the `attachment_sanitizer` executable beside `iroha3d_taira` and Bubblewrap
+  on Linux. Subprocess isolation remains enabled.
+  `network` signs genesis and writes the shared `network.toml` for validators that
   hold their own keys (`kagami network create`), with no Sora profile. `localnet` is the dedicated developer generator behind `kagami localnet generate`
   and `kagami localnet up`: it refuses public chain identities and Sora profiles, and emits
   peer configs limited to node essentials with no faucet, onboarding, fee sponsorship,

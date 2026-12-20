@@ -464,12 +464,21 @@ fn npos_localnet_registers_one_staked_validator_per_peer() {
 
 #[test]
 fn ml_dsa_bundle_authenticates_the_same_fixed_committee_on_every_node() {
+    check_ml_dsa_bundle(SumeragiConsensusMode::Permissioned);
+}
+
+#[test]
+fn ml_dsa_npos_bundle_registers_staked_native_validators() {
+    check_ml_dsa_bundle(SumeragiConsensusMode::Npos);
+}
+
+fn check_ml_dsa_bundle(mode: SumeragiConsensusMode) {
     let (_temporary, parent) = private_parent();
     let out_dir = parent.join("network");
-    let opts = options(out_dir.clone(), SumeragiConsensusMode::Permissioned);
+    let opts = options(out_dir.clone(), mode);
     let mut output = BufWriter::new(Vec::new());
     generate_localnet_with_validators(&opts, &mut output, None, None, Algorithm::MlDsa)
-        .expect("generate a permissioned ML-DSA committee");
+        .expect("generate an ML-DSA committee");
     let summary = String::from_utf8(output.into_inner().unwrap()).unwrap();
     assert!(
         summary
@@ -485,6 +494,26 @@ fn ml_dsa_bundle_authenticates_the_same_fixed_committee_on_every_node() {
     let policy = manifest.effective_parameters().unwrap().sumeragi;
     let validators = iroha_genesis::signed_genesis_validator_pops(&signed).unwrap();
     assert_eq!(validators.len(), 4);
+    assert_eq!(manifest.consensus_mode(), mode);
+    let npos = mode == SumeragiConsensusMode::Npos;
+    assert_eq!(guide.contains("threshold BLS beacon"), npos);
+    let registrations = manifest
+        .instructions()
+        .filter_map(|instruction| {
+            instruction
+                .as_any()
+                .downcast_ref::<RegisterPublicLaneValidator>()
+        })
+        .map(|registration| registration.peer_id.public_key().clone())
+        .collect::<BTreeSet<_>>();
+    if npos {
+        assert_eq!(
+            registrations,
+            validators.keys().cloned().collect::<BTreeSet<_>>()
+        );
+    } else {
+        assert!(registrations.is_empty());
+    }
     let client = iroha::config::Config::load(iroha::config::LoadPath::Explicit(
         out_dir.join("client.toml"),
     ))
@@ -537,10 +566,10 @@ fn ml_dsa_bundle_authenticates_the_same_fixed_committee_on_every_node() {
 }
 
 #[test]
-fn ml_dsa_requires_fixed_consensus_before_creating_a_developer_bundle() {
+fn unsupported_signing_suites_fail_before_creating_a_developer_bundle() {
     let (_temporary, parent) = private_parent();
     for (mode, algorithm) in [
-        (SumeragiConsensusMode::Npos, Algorithm::MlDsa),
+        (SumeragiConsensusMode::Npos, Algorithm::Ed25519),
         (SumeragiConsensusMode::Permissioned, Algorithm::Ed25519),
     ] {
         let opts = options(parent.join("invalid"), mode);
@@ -552,9 +581,7 @@ fn ml_dsa_requires_fixed_consensus_before_creating_a_developer_bundle() {
             algorithm,
         )
         .unwrap_err();
-        if mode == SumeragiConsensusMode::Npos {
-            assert!(error.to_string().contains("threshold beacon"));
-        }
+        assert!(error.to_string().contains("validator keys must use"));
         assert!(!opts.out_dir.exists());
     }
 }
@@ -840,7 +867,10 @@ fn managed_localnet_prepares_a_standard_generation_the_engine_accepts() {
         .load_operator_key_pair()
         .expect("Mochi's operator signer binds every validator");
     assert_genesis_applies(&directory);
-    let directory = directory.canonicalize().expect("canonical generation");
+    assert_eq!(
+        prepared.context.client_config,
+        directory.join("client.toml")
+    );
     for index in 0..4 {
         let table = assert_data_dir_form(&directory, &directory, index);
         assert_eq!(table["torii"]["mcp"]["enabled"].as_bool(), Some(true));

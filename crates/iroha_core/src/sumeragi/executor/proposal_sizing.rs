@@ -13,6 +13,8 @@ struct Observations {
     largest: (usize, Duration),
     slowest: (usize, Duration),
     shortest: Option<Duration>,
+    /// Longest call evicted from this rotation's eight-sample history.
+    evicted_longest: Duration,
 }
 
 /// Recent queue-only service across leader rotations. Retain counts and times,
@@ -84,7 +86,7 @@ impl ServiceHistory {
             // A nearly flat fit through an entire ring close to the
             // hint can jump well beyond every observed rate. Count
             // repeated misses within that projection as well.
-            saturated &= n > 1 && elapsed >= budget - budget / 4;
+            saturated &= n > 1 && elapsed >= budget.saturating_sub(budget / 4);
             if n <= 1 || elapsed.is_zero() {
                 continue;
             }
@@ -112,31 +114,47 @@ impl ServiceHistory {
     /// from two affordable executions. With a warm limit and spare time,
     /// two batches at the limit may support a small probe. Every miss
     /// also bounds that size by the rate it actually delivered.
-    fn confirmed(&self, seen: &Observations, budget: Duration, probe: Option<usize>) -> usize {
+    fn confirmed(
+        &self,
+        seen: &Observations,
+        budget: Duration,
+        current: usize,
+        allow_probe: bool,
+    ) -> usize {
         let count = usize::try_from(seen.blocks).unwrap_or(usize::MAX);
-        if count > HISTORY {
-            // The ring can no longer account for every miss in this rotation.
-            return 0;
+        let mut ceiling = usize::MAX;
+        let wrapped = count > HISTORY;
+        if wrapped {
+            // A long rotation under pressure can still confirm a size if every
+            // miss is in the ring. The last call must have served it with
+            // headroom. Charge that entire call to the old cap to limit growth
+            // to the measured spare fraction. No added probe on this evidence.
+            let (n, elapsed) = self.samples[(self.next + HISTORY - 1) % HISTORY];
+            if seen.largest.1 <= budget
+                || seen.evicted_longest > budget
+                || n <= current
+                || elapsed.is_zero()
+                || elapsed >= budget
+            {
+                return 0;
+            }
+            ceiling = n.min(capacity(current, elapsed.as_nanos(), budget));
         }
+        let probe = allow_probe && !wrapped;
+        let count = count.min(HISTORY);
         let mut best = 0;
         let mut second = 0;
         let mut largest_spare = 0;
         let mut best_rate = 0;
         let mut second_rate = 0;
-        let mut ceiling = usize::MAX;
         for age in 1..=count {
             let (n, elapsed) = self.samples[(self.next + HISTORY - age) % HISTORY];
             if elapsed > budget {
                 ceiling = ceiling.min(capacity(n, elapsed.as_nanos(), budget));
-            } else {
+            } else if !wrapped || !elapsed.is_zero() {
                 second = second.max(best.min(n));
                 best = best.max(n);
-                if let Some(current) = probe
-                    && n >= current
-                    && n > 1
-                    && !elapsed.is_zero()
-                    && elapsed < budget
-                {
+                if probe && n >= current && n > 1 && !elapsed.is_zero() && elapsed < budget {
                     let rate = capacity(n, elapsed.as_nanos(), budget);
                     largest_spare = largest_spare.max(n);
                     second_rate = second_rate.max(best_rate.min(rate));
@@ -144,19 +162,14 @@ impl ServiceHistory {
                 }
             }
         }
-        if let Some(current) = probe
-            && second == current
-        {
+        if probe && second == current {
             // Repeating the old cap can keep rotating leaders stuck there
             // indefinitely. Charge setup in both rates and spend one eighth
             // of the smaller of measured headroom and the current limit.
             let spare = second_rate.min(ceiling).saturating_sub(current);
             second = current.saturating_add(spare.min(current) / 8);
         }
-        if let Some(current) = probe
-            && second_rate > 0
-            && largest_spare > second
-        {
+        if probe && second_rate > 0 && largest_spare > second {
             // The current rotation served a larger batch but only once.
             // Older service may confirm a size, never an extrapolated rate.
             // Keep the ordinary probe independent of stale observations.
@@ -249,8 +262,14 @@ impl ServiceHistory {
         {
             return None;
         }
-        let first = (mid - short).as_nanos().div_ceil((middle - small) as u128);
-        let second = (long - mid).as_nanos().div_ceil((large - middle) as u128);
+        let first = mid
+            .checked_sub(short)?
+            .as_nanos()
+            .div_ceil((middle - small) as u128);
+        let second = long
+            .checked_sub(mid)?
+            .as_nanos()
+            .div_ceil((large - middle) as u128);
         let slope = first.max(second);
         let low = first.min(second);
         if slope - low > low / 8 {
@@ -262,14 +281,14 @@ impl ServiceHistory {
             if mid < budget {
                 return None;
             }
-            let excess = (long - budget).as_nanos().div_ceil(slope);
+            let excess = long.checked_sub(budget)?.as_nanos().div_ceil(slope);
             Some(large.saturating_sub(usize::try_from(excess).ok()?).max(1))
         } else {
             // All three measured sizes must have headroom.
             if long >= budget {
                 return None;
             }
-            let spare = (budget - long).as_nanos();
+            let spare = budget.checked_sub(long)?.as_nanos();
             let extra = usize::try_from(spare / slope).unwrap_or(usize::MAX);
             Some(large.saturating_add(extra))
         }
@@ -382,8 +401,13 @@ impl ProposalSizing {
         if inputs == 0 {
             return;
         }
-        self.history.record(inputs, elapsed);
         let seen = &mut self.observations;
+        if seen.blocks >= HISTORY as u64 {
+            seen.evicted_longest = seen
+                .evicted_longest
+                .max(self.history.samples[self.history.next].1);
+        }
+        self.history.record(inputs, elapsed);
         seen.shortest = Some(seen.shortest.map_or(elapsed, |old| old.min(elapsed)));
         seen.inputs = seen.inputs.saturating_add(inputs);
         seen.elapsed_ns = seen.elapsed_ns.saturating_add(elapsed.as_nanos());
@@ -442,9 +466,8 @@ impl ProposalSizing {
             // pressure require two affordable batches, honor all the current
             // rotation's rate bounds and allow at most twofold growth.
             let confirmed = if !busy && pending > current && seen.elapsed_ns <= rotation_ns {
-                let probe =
-                    (self.limit.is_some() && seen.elapsed_ns < rotation_ns).then_some(current);
-                self.history.confirmed(&seen, budget, probe)
+                let probe = self.limit.is_some() && seen.elapsed_ns < rotation_ns;
+                self.history.confirmed(&seen, budget, current, probe)
             } else {
                 0
             };
@@ -488,7 +511,7 @@ impl ProposalSizing {
             let double = current.saturating_mul(2);
             let adopted = if largest > current && seen.slowest.1 <= budget {
                 self.history
-                    .confirmed(&seen, budget, None)
+                    .confirmed(&seen, budget, current, false)
                     .clamp(current, double)
             } else {
                 current
@@ -565,6 +588,93 @@ impl ProposalSizing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_disjoint_rotation_recovers_only_the_latest_confirmed_headroom() {
+        // A follower first proposed at height 13 after twelve fresh calls
+        // (including two views at height 9). Use outer worker times.
+        let calls = [
+            (1, 21_828),
+            (250, 134_959),
+            (500, 253_339),
+            (1000, 377_700),
+            (962, 458_097),
+            (1856, 530_060),
+            (962, 345_658),
+            (1280, 403_458),
+            (1585, 400_936),
+            (2523, 612_059),
+            (2091, 777_448),
+            (1280, 468_423),
+        ];
+        for (busy, pending, expected) in [
+            // Floor of 250 × 500,000 / 468,423 despite two 1,280+ successes.
+            (false, 32_768, 266),
+            (true, 32_768, 250),
+            (false, 250, 250),
+        ] {
+            let mut sizing = ProposalSizing::default();
+            for (inputs, us) in calls {
+                sizing.observe(inputs, Duration::from_micros(us));
+            }
+            assert_eq!(sizing.input_limit(500, pending, busy), expected);
+            assert_eq!(sizing.input_limit(500, 32_768, false), expected);
+        }
+    }
+
+    #[test]
+    fn long_rotation_checks_evicted_pressure_and_retained_misses() {
+        let decide = |evicted_ms: u64, retained: (usize, u64), latest: (usize, u64)| {
+            let mut sizing = ProposalSizing::default();
+            sizing.observe(600, Duration::from_millis(evicted_ms));
+            sizing.observe(600, Duration::from_millis(100));
+            for _ in 0..HISTORY - 3 {
+                sizing.observe(600, Duration::from_millis(200));
+            }
+            for (n, ms) in [retained, (1000, 625), latest] {
+                sizing.observe(n, Duration::from_millis(ms));
+            }
+            sizing.input_limit(500, 32_768, false)
+        };
+        // Even when a newer evicted call was fast, losing any miss bars growth.
+        assert_eq!(decide(501, (352, 550), (600, 200)), 250);
+        assert_eq!(decide(500, (352, 550), (600, 200)), 320);
+        assert_eq!(decide(500, (600, 200), (600, 200)), 500);
+        assert_eq!(decide(500, (600, 200), (280, 200)), 280);
+        for last in [(600, 0), (600, 500), (600, 501), (249, 100)] {
+            assert_eq!(decide(400, (600, 200), last), 250);
+        }
+    }
+
+    #[test]
+    fn long_rotation_cannot_reuse_misses_from_a_previous_selection() {
+        let mut sizing = ProposalSizing::default();
+        for _ in 0..HISTORY + 1 {
+            sizing.observe(300, Duration::from_millis(600));
+        }
+        assert_eq!(sizing.input_limit(500, 32_768, false), 250);
+        for _ in 0..HISTORY - 1 {
+            sizing.observe(600, Duration::from_millis(200));
+        }
+        sizing.observe(1000, Duration::from_millis(625));
+        sizing.observe(600, Duration::from_millis(250));
+        assert_eq!(sizing.input_limit(500, 32_768, false), 500);
+    }
+
+    #[test]
+    fn recurring_long_rotations_adopt_but_do_not_exceed_confirmed_service() {
+        for (earlier_ms, expected) in [(300, [416, 600, 600]), (0, [250, 250, 250])] {
+            let mut sizing = ProposalSizing::default();
+            for next in expected {
+                for _ in 0..HISTORY {
+                    sizing.observe(600, Duration::from_millis(earlier_ms));
+                }
+                sizing.observe(1000, Duration::from_millis(625));
+                sizing.observe(600, Duration::from_millis(300));
+                assert_eq!(sizing.input_limit(500, 32_768, false), next);
+            }
+        }
+    }
 
     #[test]
     fn rotating_leader_recovers_only_a_corroborated_size_after_a_larger_miss() {

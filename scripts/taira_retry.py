@@ -45,6 +45,19 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+# This file also executes in isolation on the deployment host. Offline tests
+# check every role and filename against the native reset and release builder.
+BINARY_ROLES = {
+    "iroha3d": "iroha3d_taira",
+    "iroha_cli": "iroha",
+    "sorafs_node": "sorafs-node",
+    "kagami": "kagami",
+    "attachment_sanitizer": "attachment_sanitizer",
+    "iroha_taira_connect": "iroha-taira-connect",
+    "taira_bootle_lantern_broker": "taira_bootle_lantern_broker",
+    "sorafs_governance_dag": "sorafs_governance_dag",
+    "sorafs_external_software_signer": "sorafs_external_software_signer",
+}
 PLAN_SCHEMA = "taira.same-artifact-retry.v1"
 PROGRESS_SCHEMA = "taira.retry-progress.v1"
 RESULT_SCHEMA = "taira.retry-result.v1"
@@ -460,10 +473,10 @@ def validate_artifact_receipts(build, binary, source):
         and build["release_qualified"] is False,
         "successful maintained preparation required",
     )
-    names = {"iroha", "iroha3d_taira", "sorafs-node", "kagami"}
+    names = set(BINARY_ROLES.values())
     rows = {row["name"]: row for row in build["artifacts"]}
     require(
-        len(build["artifacts"]) == len(binary["artifacts"]) == 4
+        len(build["artifacts"]) == len(binary["artifacts"]) == len(names)
         and set(rows) == names
         and {row["name"] for row in binary["artifacts"]} == names
         and binary["commit"] == commit
@@ -1612,10 +1625,9 @@ def _retire_context_from_retained(g, args):
     )
     artifacts = manifest["artifacts"]
     _retire_need(
-        len(artifacts) == 4
-        and {row["name"] for row in artifacts}
-        == {"iroha", "iroha3d_taira", "sorafs-node", "kagami"},
-        "actual admitted artifact must contain all four binaries",
+        len(artifacts) == len(BINARY_ROLES)
+        and {row["name"] for row in artifacts} == set(BINARY_ROLES.values()),
+        "admitted artifact must contain the complete release",
     )
     row = next((row for row in artifacts if row["name"] == "iroha"))
     _retire_need(
@@ -1694,10 +1706,8 @@ def _retire_prune_scopes(g, context, inventory):
         _retire_prune_marker(g, host_stage, context, carrier["slug"], "inrou_stage")
         marker = host_stage / ".public-reset-generated-v1.json"
         protected[str(marker)] = list(identity(_retire_prune_info(marker)))
-    names = {"iroha_cli": ("iroha", "iroha"),
-             "iroha3d": ("artifact-iroha3d", "iroha3d_taira"),
-             "sorafs_node": ("artifact-sorafs_node", "sorafs-node"),
-             "kagami": ("artifact-kagami", "kagami")}
+    names = {role: ("iroha" if role == "iroha_cli" else "artifact-" + role, name)
+             for role, name in BINARY_ROLES.items()}
     for host in inventory["validators"] + [inventory["edge"]]:
         slug = host["slug"]
         for artifact in host["artifacts"]:
@@ -2176,7 +2186,7 @@ def _retire_import_admission(g, descriptor, current_inventory):
             "superseded import still has a live native journal")
     guards[str(terminal_path)] = retired["terminal_sha256"]
     binary, source = records["binary_manifest"], records["source_manifest"]
-    names = {"iroha", "iroha3d_taira", "sorafs-node", "kagami"}
+    names = set(BINARY_ROLES.values())
     require(binary.get("commit") == source.get("commit") == revision["commit"]
             and binary.get("all_hashes_verified") is True and binary.get("activated") is False
             and source.get("tree") == revision["tree"]
@@ -2184,7 +2194,7 @@ def _retire_import_admission(g, descriptor, current_inventory):
             and all(source.get(k) is True for k in ("clean", "signature_verified", "object_inventory_verified"))
             and all(source.get(k) is False for k in
                     ("activated", "runtime_files_transferred", "runtime_files_included", "history_included"))
-            and len(binary.get("artifacts", [])) == 4
+            and len(binary.get("artifacts", [])) == len(names)
             and {row["name"] for row in binary["artifacts"]} == names,
             "superseded public import provenance differs")
     artifacts = {row["name"]: row for row in binary["artifacts"]}
@@ -2196,8 +2206,7 @@ def _retire_import_admission(g, descriptor, current_inventory):
     require(bins.is_relative_to(RETIRE_RUNTIME)
             and Path(descriptor["binary_manifest"]["path"]) == bins.parent / "verified-manifest.json",
             "superseded binary namespace differs from its completed transfer")
-    roles = {"iroha_cli": "iroha", "iroha3d": "iroha3d_taira",
-             "sorafs_node": "sorafs-node", "kagami": "kagami"}
+    roles = BINARY_ROLES
     admitted_names = set()
     for host in inventory["validators"] + [inventory["edge"]]:
         for artifact in host["artifacts"]:
@@ -4144,12 +4153,7 @@ def require_same_inventory_artifacts(inventory, binary, source):
         "changed-artifact rollout requires the preparation/transfer workflow",
     )
     expected = {row["name"]: row["sha256"] for row in binary["artifacts"]}
-    roles = {
-        "iroha_cli": "iroha",
-        "iroha3d": "iroha3d_taira",
-        "sorafs_node": "sorafs-node",
-        "kagami": "kagami",
-    }
+    roles = BINARY_ROLES
     for host in inventory["validators"] + [inventory["edge"]]:
         for artifact in host["artifacts"]:
             if artifact["role"] in roles:

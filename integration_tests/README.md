@@ -75,8 +75,9 @@ This crate hosts cross-component tests for Iroha.
 - The child runtime administrator gate is
   `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api child_runtime_admin::four_validators_authorize_support_activate_and_restart_child_runtime -- --exact --nocapture --test-threads=1`.
   It starts four validators from signed child-foundation genesis, rejects a foreign
-  root and consumed nonce, schedules and cancels through threshold certificates,
-  proves that three validator support signatures lapse, and activates with all four.
+  root, a consumed nonce and an uncompiled restricted-read predecessor, then
+  schedules and cancels derived multisig registration through threshold certificates.
+  Support from three validators lapses and support from all four activates the change.
   It verifies the certified child history on every peer before and after restart,
   then exercises the persisted rotated administrator threshold. The test requires
   actual sockets and same-candidate daemon/client artifacts. Qualification requires
@@ -227,6 +228,12 @@ the transaction identifier and reject a second successful Prepare or Settle.
 The fee audit authenticates principal supply and checks the full inventory of
 asset keys for residual escrow or an unexpected holder.
 
+Cases decided by votes (paid PvP, the ten crash cuts and both refusal cases)
+sign `VOTED_DECISION_EXPIRY_SECS`, which outlasts every phase deadline before
+Global consumes the deciding vote. A slow host then fails at the phase that
+overran instead of letting signed time pass and turning the expected Commit or
+refusal into an expiry Abort. Only the silent-bank case signs a short expiry.
+
 The refusal case gives bank B an approved debit larger than its balance. It
 interrupts the resulting signed No while only two Global voters are available.
 Bank A replaces its grant with changed terms after Yes. Its escrow survives
@@ -239,8 +246,12 @@ owner consent while leaving its delivery route configured. It verifies bank A's 
 expiry, restarts the Global service before the signed time boundary, and requires
 the original Abort to come from its actual paid Expire carrier below the height
 deadline despite B's unavailable transport. It verifies the original escrow refund,
-then restarts bank B and requires delivery of that same decision. No unrelated
-transaction or empty block advances either test. Epoch handoff network qualification remains separate.
+then restarts bank B and requires delivery of that same decision. Before the
+final restart it waits for B's original authorized Prepare and its paid vote
+on Global. It checks the vote against B's independently certified Prepare
+block and result. A held Abort requires No. A Prepare executed first requires
+Yes for the exact funded leg followed by a refund. No unrelated transaction
+or empty block advances either test. Epoch handoff network qualification remains separate.
 
 The ignored `sumeragi_npos_committee_transition` case
 `amx_rotation::original_epoch_zero_commit_releases_paid_escrow_after_real_four_seven_four_rotation_and_restart`
@@ -296,7 +307,12 @@ A same-source daemon, the full-World disclosure containment gate and privileged
 bank roles are prerequisites. This source candidate is not network qualification
 or G3 State-proof readiness.
 
-The `sumeragi_npos_committee_transition` staking cases cover validator exits,
+The `sumeragi_npos_committee_transition` binary queues its live committee
+scenarios before network startup. The SCCP rotation spans real one-hour epochs.
+Waiting for another scenario in this binary does not consume the permit timeout
+for contention with other processes. Each scenario keeps its own deadlines.
+
+The staking cases cover validator exits,
 a finality-owned slash and withdrawals on actual peers. Every genesis signs a
 staking policy with a slash sink distinct from the stake escrow and a one-tenth
 slash fraction. Evidence has no HTTP, CLI or instruction entry, so the fixture
@@ -304,7 +320,10 @@ acts as the offending validator's operator: it stops one separately running,
 never-seated candidate process, runs the unchanged P2P stack under that
 process's own transport identity and configuration, and delivers to every other
 current voter two Prepare votes for the next uncommitted height, both signed
-with the offender's real consensus key. No daemon has a fault control.
+with the offender's real consensus key. The fixture signs once. It resends the
+same frames only to witnesses still in the vote window that have yet to report
+the conflict. The restarted candidate must serve HTTP using its retained
+genesis before the fixture proceeds. No daemon has a fault control.
 
 - `double_signing_voter_is_slashed_to_the_signed_sink_after_the_signed_delay`
   uses five processes (four bonded genesis voters and one candidate) and needs
@@ -318,7 +337,33 @@ with the offender's real consensus key. No daemon has a fault control.
   certified replacement and liability expiry, followed by all-seat restarts and
   consumed-plan rejection.
 
-Run one case with the daemon built first:
+Run all six staking scenarios on Unix from the workspace root with
+
+```bash
+python3 scripts/validator_staking_network.py
+```
+
+The runner builds the optimized daemon, ceremony executable, disposable broker
+and debug test harness in sequence with one Cargo job. It checks the identity
+of all four executables before and after the scenarios and rejects a changed
+binary. Each scenario uses its own network seed. The runner disables tracing
+on the test process and uses libtest output capture so network warnings cannot
+split a test name from its verdict. It runs the two cases above, retention
+with five and eleven candidates, missing incumbent custody with eight candidates,
+and missing target custody after successful DKG. The runner requires each exact
+test to execute and pass, uses a private temporary directory under the user's
+home for broker sockets, and removes the disposable state on exit.
+
+For a candidate run, use a dedicated clean checkout and pass
+`--require-commit "$CANDIDATE_SHA"` with the full lowercase commit ID.
+Use `--target-dir` to select a private Cargo output directory. The runner
+checks HEAD and Git status before the first build, after each build and
+after the scenarios. It checks Cargo's source and output paths and reports
+the four executable SHA-256 digests only after all six scenarios pass.
+Keep the checkout isolated throughout the run. Boundary checks cannot detect
+an edit reverted between checks.
+
+To diagnose the slash case alone with the daemon built first, run
 
 ```bash
 IROHA_TEST_SKIP_BUILD=1 IROHA_TEST_REQUIRE_NETWORK=1 TEST_NETWORK_BIN_IROHAD="$PWD/target/debug/iroha3d" scripts/cargo_fast.sh --stable-local-metadata --incremental -- test -p integration_tests --test sumeragi_npos_committee_transition double_signing_voter_is_slashed -- --test-threads=1 --nocapture
@@ -476,6 +521,14 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Compare the wallet times with 5,000 ms for diagnosis. The [registered
   performance campaign](../specs/private_settlement.md#leakage-and-performance)
   has separate workload, hardware, warmup and sampling requirements.
+- The twelve-validator `registered_expiry_recovers_unpublished_payment_after_cursor_failure`
+  smoke expires a funded private registration alongside public payment controls.
+  While the original signer is stopped, an in-process Torii worker opens the
+  parked job and cursor against a separate Core reader of that signer's frames.
+  A foreign refund leaves it waiting. One byte returned to its own pool wakes
+  the same task, which must refuse again without rereading the body. The worker
+  stops before publication. The replacement validator authenticates history
+  and completes delivery. Only the in-process worker experiences this pressure.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout
   with `--release --features test-network-private-settlement-route-control`.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon
@@ -516,32 +569,13 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Run it with the repository's ABI-23 native wheel installed in the selected
   Python environment. Missing native ownership is a failure, not a skipped gate.
 - `core_api::config::startup_configuration_is_read_only_on_four_validators` reads the explicit startup configuration through native operator authentication on four validators. It requires a signed POST to `/v1/configuration` to fail with HTTP 405 and `method_not_allowed`, and verifies that the complete effective configuration remains unchanged. Runtime HTTP configuration mutation is not supported.
-- Native BPNG alias bootstrap retained-Kura coverage lives in
-  `tests/alias_registry_bootstrap_network.rs` in `network_functional`. It requires
-  four real NPoS validators, native paid SNS quotes/leases routed through the
-  universal registry from genesis and an exact-owner bootstrap grant, then restarts the same peers
-  with snapshots disabled, Strict Kura and only an additive BPNG dataspace
-  catalog entry. It checks exact leases, domains, parameters, balances and
-  transaction results, plus original stored SignedBlock execution plans and
-  genuine three-of-four CommitQCs before/after replay. Every peer must also
-  demonstrate the live static-catalog addition through the SNS account-alias
-  parser and retain its exact validated lane catalog and incarnation roots.
-  After the second Strict restart it commits a new BPNG successor, proves the
-  predecessor hash/height and lane-incarnation link on all four peers, and
-  checks the stopped Kura/CommitQC evidence for exactly one appended certified
-  BPNG lane block. Missing binaries, networking or persisted evidence fail; no
-  success-by-skip is accepted.
-  The first paid universal-domain alias precedes the owner bootstrap grant;
-  paid dataspace and domain leases then execute before the private catalog entry
-  exists. No routing activation parameter or migration carriers are required. Ordinary
-  transaction fees are zero from the original test genesis to isolate real SNS
-  lease charges, so this is not production-fee qualification. Existing-file-only
-  Fast Kura inspection verifies finality without starting a writer; only the
-  actual Strict daemon restart qualifies replay.
-  The scenario requires a sealed release environment (`IROHA_RELEASE_*`) whose
-  previous release-gate runner was removed, so it fails closed until it is ported
-  together with the lane storage it inspects. The scenario neither builds child binaries
-  nor substitutes a fresh chain/store for retained replay.
+- The `network_functional` harness includes two offline suites.
+  [Retained Kura](tests/retained_kura.rs) checks anchor timestamps, original
+  lane frame identity, the published `blocks.count.norito` marker and each
+  durable block hash. Fast inspection must preserve any unpublished suffix.
+  [Staking genesis](tests/staking_genesis.rs) checks the signed election
+  schedule, fee asset, funded validator registrations and staking custody
+  for a four-validator NPoS genesis. Neither suite starts daemons.
 - Pipeline block rejection scaffold lives at `tests/pipeline_block_rejected.rs` inside the `core_api` harness and is `#[ignore]` until a deterministic trigger is available.
 - Canonical native Jindo actions use the default policy, then exercise signed
   future decreases and increases, malformed proofs, profile binding, atomic
@@ -618,9 +652,39 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Finalized ledger-state observations are retained under each peer's
   `game-finality-evidence/`.
   Run with `IROHA_TEST_REQUIRE_NETWORK=1 cargo iroha-fast -- test -p integration_tests --test core_api native_game_sessions::generic_game_pending_inputs_forfeit_and_restart_four_validators -- --exact --ignored --nocapture`.
+- To check paid Stock racing at 1 XOR per seat, build the test-only
+  `stock_pq_validator` example and set `TEST_NETWORK_BIN_IROHAD` to its
+  absolute path. Use a private temporary directory outside the checkout.
+  Run `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api native_game_sessions::stock_gate::ml_dsa_stock_one_xor_four_validators -- --exact --ignored --nocapture --test-threads=1`.
+  This disposable network commits a reduced root fee schedule with 0.0001
+  test XOR per instruction and 0.000000005 per gas unit. It checks six paid
+  game transactions, a validator restart, a separate bystander log fee and
+  the winner's net gain of at least 0.95 XOR against certified balances.
+  The desktop wallet can launch `desktop_wallet_enters_one_xor_four_validators`
+  with the same schedule and a private approval exchange. The direct 3 XOR
+  fixture keeps standard fees. Desktop deferred-delivery fixtures use the
+  lower rates so the original 6 XOR award fits the wallet's claim fee cap.
   A skipped sandbox is an error in this gate. Successful execution is still
   required; source presence does not qualify authenticated state-root
   convergence or proof-backed payouts.
+- To exercise a post-genesis fee change and exact rollback, use the same
+  disposable `stock_pq_validator` setup with the following test.
+
+  ```sh
+  IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked --offline -p integration_tests \
+    --test core_api native_game_sessions::stock_gate::custody::rollout::ml_dsa_stock_post_genesis_tariff_and_rollback \
+    -- --exact --ignored --nocapture --test-threads=1
+  ```
+
+  Four permissioned ML-DSA validators start with the standard Global fee
+  policy. A separate test authority changes only the instruction and gas
+  rates at height 4, then restores the exact original parameter at height
+  12. Both writes pay the predecessor tariff. The gate checks a 1 XOR
+  Stock race, its 2 XOR payout, an untouched observer balance and an
+  unrelated fee-paying transaction. The unrelated transaction also becomes
+  cheaper. Every Global user shares this schedule. The test never changes
+  a deployed network, proves no historical migration and grants no authority
+  to lower a public tariff.
 
 ### Parliament availability-isolation corridor
 
@@ -748,6 +812,11 @@ The Unix `sumeragi` target's
 `rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality`
 stops one voter before paid work, checks the surviving signers and each process's
 signed row custody, then verifies fresh row acquisition after the voter restarts.
+The test then stops a different voter and requires the returning voter to sign
+a funded transfer. All four validators restart on their own stores before a
+second transfer. Each prefix is checked against signed genesis. Peers must agree
+on the decision, inputs, execution results, balances and fee burns. The test
+compares certificate bytes only against the same peer's pre-restart block.
 Run `rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality`
 with `--ignored --exact --test-threads=1` and set
 `IROHA_RS16_QUALIFICATION_COMMITTEE` to one of 7, 10, 13, 16, 19, 22, 25, 28,
@@ -889,8 +958,8 @@ IROHA_RS16_QUALIFICATION_COMMITTEE=7 da_test sumeragi rs16_validator_loss::produ
 The Taira-only repair is specified in `specs/sorafs/taira_repair_v1.md`.
 Its deployment identity deliberately refuses a freshly generated test network.
 Focused Core tests cover the signed certificate boundary, original selection,
-SoraFS initialization, BPNG state preservation and rollback. These tests do not
-replace retained-history replay or actual client verification across the repair.
+SoraFS initialization, preservation of existing data space state and rollback.
+Retained-history replay and actual client verification across the repair remain separate.
 The retired lifecycle-carrier publication scenario is removed because its action
 changed an already selected immutable definition and was never deployed.
 
@@ -1138,15 +1207,22 @@ This fixture stops at Parliament approval (`ParliamentApprovalUnavailable`). The
 requires the Policy Jury's retired timed-OVN ballot and has no authority to bootstrap the
 anonymous family. Its draft includes the G3 result service and all five World tables.
 The four-validator control checks the draft and verifies that no node attests or changes
-selection without approval. The positive baseline activation test stays ignored. Run the
-control against a same-source `iroha3d` with
+selection without approval. Run the control against a same-source `iroha3d` with
 `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api governed_activation::governed_activation_reaches_parliament_and_schedules_nothing_without_it -- --exact`.
+
+The ignored `governed_activation::four_validators_activate_the_anonymous_ballot_candidate_and_replay`
+uses a separate disposable genesis grant, a four-signature candidate certificate, four
+node attestations, native DKG workers and the three ballot examples. That grant authorizes
+only the anonymous ballot candidate. Production ballot qualification and permission to
+enact other additions remain separate requirements.
 
 The [deployment-specific bootstrap](../specs/runtime/taira_parliament_bootstrap_v1.md)
 binds a proposer and enables runtime proposals only after activation. The Core
 `universal_g3_` tests use a local bootstrap certificate and compact ballot records for
 three separate additions (multisig registration, C10 and runtime lifecycle). Each test
 restores the same enacted G3 schedule twice to check lapse with three statements and
-activation with all four. Run `cargo test --locked -p iroha_core --lib universal_g3_`
+activation with all four. The delayed C10 case also restores three statements in a
+three-height window and checks last-height activation or lapse after a policy change.
+Run `cargo test --locked -p iroha_core --lib universal_g3_`
 for World snapshot and block-start coverage. Real-peer enactment and ballot qualification
 remain separate.

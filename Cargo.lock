@@ -4228,11 +4228,16 @@ name = "iroha_adoption_import"
 version = "2.0.0-rc.2.0"
 dependencies = [
  "hex",
+ "iroha_claim_issuer",
  "iroha_crypto",
  "iroha_data_model",
+ "iroha_fs",
  "iroha_primitives",
+ "iroha_sccp",
+ "iroha_sumeragi",
  "norito",
  "sha2 0.11.1",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -4255,6 +4260,21 @@ version = "2.0.0-rc.2.0"
 dependencies = [
  "iroha_schema",
  "opus",
+]
+
+[[package]]
+name = "iroha_claim_issuer"
+version = "2.0.0-rc.2.0"
+dependencies = [
+ "hex",
+ "iroha_crypto",
+ "iroha_data_model",
+ "iroha_fs",
+ "iroha_primitives",
+ "norito",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4648,6 +4668,7 @@ dependencies = [
  "iroha_aigis",
  "iroha_allocation",
  "iroha_fhe",
+ "iroha_fs",
  "iroha_primitives",
  "iroha_schema",
  "k256",
@@ -5440,6 +5461,7 @@ dependencies = [
  "iroha_core_zk",
  "iroha_crypto",
  "iroha_data_model",
+ "iroha_fs",
  "iroha_model_base",
  "iroha_parliament_ballot",
  "iroha_primitives",
@@ -5696,7 +5718,9 @@ dependencies = [
  "nix 0.31.3",
  "norito",
  "rand 0.10.3",
+ "rcgen",
  "tempfile",
+ "time",
  "tokio",
  "toml",
  "tracing",
@@ -5824,6 +5848,7 @@ dependencies = [
  "iroha_model_base",
  "iroha_primitives",
  "iroha_schema",
+ "ivm_abi",
  "norito",
  "rand 0.10.3",
  "reqwest",
@@ -5946,6 +5971,7 @@ dependencies = [
  "blake3",
  "bytes",
  "clap",
+ "crossbeam-epoch",
  "error-stack",
  "eyre",
  "fastpq_prover",
@@ -7158,6 +7184,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "url",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 
@@ -7174,6 +7201,7 @@ dependencies = [
  "hex",
  "iroha_crypto",
  "iroha_data_model",
+ "iroha_fs",
  "iroha_model_base",
  "iroha_primitives",
  "iroha_schema",
@@ -10225,6 +10253,7 @@ dependencies = [
  "hex",
  "iroha_crypto",
  "iroha_data_model",
+ "iroha_fs",
  "iroha_model_base",
  "iroha_primitives",
  "norito",

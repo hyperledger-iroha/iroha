@@ -198,6 +198,7 @@ isi "iroha.instruction.v1::staking::BondPublicLaneStake" where
     "crates/iroha_data_model/src/nexus/staking/lots.rs::pub fn add_bonded_lot(",
     "crates/iroha_data_model/src/nexus/staking/lots.rs::pub fn coalesce_bonded_lots(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn finalize_validator_lifecycle(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn persist_share(",
     "crates/iroha_core/src/smartcontracts/isi/staking_effects.rs::pub(super) fn verify_transfer_plan(",
@@ -305,6 +306,8 @@ isi "iroha.instruction.v1::staking::FinalizePublicLaneUnbond" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn prune_zero_custody_exited_validators(",
     "crates/iroha_core/src/smartcontracts/isi/staking_effects.rs::pub(super) fn verify_transfer_plan(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::pub(crate) fn execute_staking_unbond_transfer(",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl norito::NoritoSchema for StakingUnbondBindingRef",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs::impl norito::core::SerializePayload for StakingUnbondBindingRef",
     "crates/iroha_core/src/smartcontracts/isi/staking_custody.rs::pub fn prepare_stake_custody_debit("]
   model := finalizeUnbond
   characterization := [finalize_ok]

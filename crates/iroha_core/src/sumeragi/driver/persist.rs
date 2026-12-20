@@ -8,7 +8,7 @@
 //! the installation event of every `(instance, key)`.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
@@ -321,6 +321,8 @@ pub fn reconcile_store_id<R: RecordStore + ?Sized>(
 ///    `{instance, epoch: genesis_epoch, key, height: genesis_height}` is written first — only for a key generated on
 ///    this node or when the operator asserts it never signed for the instance
 ///    (`assert_fresh`), and never over an existing record file — then the entry.
+/// 4. read any omitted installation for this instance as a retired key,
+///    including an absent record. A historical entry never requests a seed.
 ///
 /// # Errors
 /// A store failure; the driver does not start.
@@ -423,6 +425,25 @@ pub(in crate::sumeragi) fn install_records_with<R: RecordStore + ?Sized>(
         }
         out.push((key.clone(), store.load(instance, key)?, *retired));
     }
+    // §7.4 Keys. Preserve the configured order and let Core reject
+    // duplicate input. Discover only additional same-instance keys, in
+    // log order, while the installation lock still covers both reads.
+    // One borrowed index entry per distinct key, regardless of retries
+    // or the number of unrelated lane incarnations in the shared log.
+    let mut seen: BTreeSet<_> = keys.iter().map(|(key, _)| key).collect();
+    for entry in &log {
+        if let LogEntry::Instance {
+            instance: owner,
+            key,
+            ..
+        } = entry
+            && owner == instance
+            && seen.insert(key)
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1008"))
+        {
+            out.push((key.clone(), store.load(instance, key)?, true));
+        }
+    }
     Ok(out)
 }
 
@@ -488,6 +509,68 @@ mod tests {
         assert_eq!(record.epoch, epoch);
         assert_eq!(record.height, 20);
         assert_eq!(record.instance, instance);
+    }
+
+    /// HC1008: a configuration change cannot turn an installed two-key
+    /// history into an apparently single-key restart.
+    #[test]
+    fn omitted_installations_restore_only_same_instance_retired_keys() {
+        let store = FakeRecords::default();
+        let crypto = FakeCrypto::new();
+        let instance = Hash32([0x41; 32]);
+        let other = Hash32([0x42; 32]);
+        let a = PublicKey::new(vec![1; 32]).unwrap();
+        let b = PublicKey::new(vec![2; 32]).unwrap();
+        let c = PublicKey::new(vec![3; 32]).unwrap();
+        let mut id = 0;
+        let mut install = |instance: &Hash32, keys: &[(PublicKey, bool)]| {
+            install_records(
+                &store,
+                &crypto,
+                instance,
+                iroha_sumeragi::testing::TEST_EPOCH.id,
+                keys,
+                0,
+                true,
+                &mut || {
+                    id += 1;
+                    id
+                },
+            )
+            .unwrap()
+        };
+        let prior = install(&instance, &[(a.clone(), false)]);
+        // A repeated log entry is still one historical key.
+        store
+            .append_log(store.log().unwrap().last().unwrap())
+            .unwrap();
+        install(&other, &[(c, false)]);
+        let active = [(b.clone(), false)];
+        install(&instance, &active);
+        let before = (
+            store.snapshot_log(),
+            store.store_id().unwrap(),
+            store.writes(),
+        );
+        let found = install(&instance, &active);
+        assert!(
+            found.len() == 2,
+            "an omitted installation must survive as a retired key"
+        );
+        let expected = vec![
+            (b.clone(), store.load(&instance, &b).unwrap(), false),
+            (a.clone(), prior[0].1.clone(), true),
+        ];
+        assert_eq!(found, expected);
+        assert_eq!(install(&instance, &[(b, false), (a, true)]), expected);
+        assert_eq!(
+            (
+                store.snapshot_log(),
+                store.store_id().unwrap(),
+                store.writes()
+            ),
+            before
+        );
     }
 
     #[test]

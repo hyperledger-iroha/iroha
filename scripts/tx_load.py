@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Submit transaction pings in parallel (optionally sharded).
+"""Submit transaction pings in parallel using the client authority for fees.
+
+Requires Python 3.11+, the matching Iroha CLI and a funded test client in a
+writable directory. Per-peer client files are owner-only and temporary.
 
 The script prefers to estimate admitted/committed throughput using `/status` and `/metrics`, but those
 endpoints may be operator-protected. When they are unavailable (for example HTTP 401/403), the script
@@ -504,28 +507,6 @@ def main() -> int:
     base_config_text = Path(args.client_config).read_text(encoding="utf-8")
     temp_configs: list[Path] = []
     shards: list[LoadShard] = []
-    for torii_url, count, parallel, batch_size in shard_specs:
-        rendered = render_client_config(base_config_text, torii_url)
-        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".toml") as handle:
-            handle.write(rendered)
-            temp_path = Path(handle.name)
-        temp_configs.append(temp_path)
-        shards.append(
-            LoadShard(
-                torii_url=torii_url,
-                status_url=urllib.parse.urljoin(torii_url, "status"),
-                count=count,
-                parallel=parallel,
-                batch_size=batch_size,
-                batch_interval=args.batch_interval,
-                client_config=temp_path,
-                baseline_queue_size=baseline_queue_by_peer.get(
-                    torii_url,
-                    baseline_status["queue_size"] if baseline_status is not None else 0,
-                ),
-            )
-        )
-
     queue_gating_disabled: set[str] = set()
 
     def wait_for_queue(shard: LoadShard) -> bool:
@@ -607,6 +588,8 @@ def main() -> int:
             args.iroha_bin,
             "--config",
             str(shard.client_config),
+            "--fee-payer",
+            "authority",
             "tx",
             "ping",
             "--msg",
@@ -752,10 +735,36 @@ def main() -> int:
             timed_out=timed_out,
         )
 
-    submit_start = time.monotonic()
     results = []
     submit_failed = False
     try:
+        for torii_url, count, parallel, batch_size in shard_specs:
+            rendered = render_client_config(base_config_text, torii_url)
+            # Preserve the generated client's relative genesis.expected_hash binding.
+            with tempfile.NamedTemporaryFile(
+                "w", dir=Path(args.client_config).parent, delete=False, suffix=".toml",
+                encoding="utf-8",
+            ) as handle:
+                temp_path = Path(handle.name)
+                temp_configs.append(temp_path)
+                handle.write(rendered)
+            shards.append(
+                LoadShard(
+                    torii_url=torii_url,
+                    status_url=urllib.parse.urljoin(torii_url, "status"),
+                    count=count,
+                    parallel=parallel,
+                    batch_size=batch_size,
+                    batch_interval=args.batch_interval,
+                    client_config=temp_path,
+                    baseline_queue_size=baseline_queue_by_peer.get(
+                        torii_url,
+                        baseline_status["queue_size"] if baseline_status is not None else 0,
+                    ),
+                )
+            )
+
+        submit_start = time.monotonic()
         with ThreadPoolExecutor(max_workers=len(shards)) as executor:
             for result in executor.map(run_ping_shard, shards):
                 results.append(result)

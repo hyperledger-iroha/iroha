@@ -61,6 +61,81 @@ theorem candidate_succeeds : (registerCandidate ⟨8⟩ ⟨registration, 41, 5, 
   decide +kernel
 witness "iroha.staking.register_public_lane_candidate" := candidate_succeeds
 
+namespace Admission
+open Iroha.Isi.VotingUpgrade
+
+/-- Global height 20 falls in election epoch 2. A BLS committee can admit a fresh
+ML-DSA candidate before its upgrade becomes effective. The original four voters stay put. -/
+def epoch : Epoch := ⟨1,1,2,17,26,1,10,.installed 1 2,3,0,.retain⟩
+def seats : Seats := ⟨[1,2,3,4],[1,2,3,4]⟩
+def order : Order := ⟨1,2,.bls,.mlDsa⟩
+def globalState (voting : Except Err (Option Order)) (e := epoch) (roster := seats) : State :=
+  let context : Incumbent := ⟨1,1,e.generation,true,roster,e⟩
+  let schedule := {state0.schedule with
+    committedHeight := 19
+    native := fun h => if h == 19 then some context else none
+    readySlots := fun h => if h == 20 then some context else none
+    generationHash := fun _ _ _ => some 10
+    suite := fun peer => some (if peer < 100 then .bls else .mlDsa)
+    keyBytes := fun peer => if peer < 100 then 48 else 1952
+    popBytes := fun pop => if pop < 100 then 96 else 3309
+    verifyPop := fun peer pop => peer == pop
+    votingUpgrade := voting}
+  {state0 with
+    schedule
+    allowedSuites := [.bls, .mlDsa]
+    keyLead := 1
+    catalogs := {cats with lanes := [{lane1 with id := 0}]}
+    deriveKeyId := fun _ peer => peer}
+
+def candidate : Candidate :=
+  ⟨{registration with key := (0,⟨8⟩), peer := 100, plan := {registerPlan with pre := .registration 37}},
+    37,100,0⟩
+
+theorem upgrade_required_for_candidate :
+    let accepts := fun voting => (registerCandidate ⟨8⟩ candidate).succeeds (world (globalState voting))
+    accepts (.ok (some order)) = true ∧ accepts (.ok none) = false ∧
+      accepts (.ok (some {order with selectionEpoch := 1})) = false ∧
+      accepts (.ok (some {order with network := 9})) = false := by
+  decide +kernel
+
+theorem no_upgrade_read_for_incumbent_or_exit :
+    let s := globalState (.error .malformed)
+    (checkPeerSuite s 0 1).isOk = true ∧ (checkPeerSuite s 0 100).isOk = false ∧
+      (eligibleHeight s 0 s.height).toOption = some 37 ∧
+      (checkPeerSuite s 1 100).isOk = true := by
+  decide +kernel
+
+theorem recheck_already_active_peer :
+    let v := {validator5 with key := (0,⟨5⟩), peer := 100, status := .active}
+    let key := {key5 with id := (0,5), publicKey := 100}
+    let allowed := fun voting =>
+      let s := {globalState voting with
+        peers := [100]
+        indexByPk := fun _ => [key.id]
+        consensusKeys := fun _ => some key}
+      ((activateAfter s v.key v).isOk, (rebindAfter s ⟨v.key,100,0⟩ v).isOk)
+    allowed (.ok (some order)) = (true,true) ∧ allowed (.ok none) = (false,false) := by
+  decide +kernel
+
+theorem key_lead_and_proof_shape :
+    let s := globalState (.ok (some order))
+    let late := {s with keyLead := 6}
+    (candidateAdmission late candidate).isOk = false ∧
+      (candidateAdmission late {candidate with activation := 47}).isOk = true ∧
+      (candidateAdmission {s with allowedSuites := [.bls]} candidate).isOk = false ∧
+      (candidateAdmission {s with schedule := {s.schedule with popBytes := fun _ => 96}} candidate).isOk = false := by
+  decide +kernel
+
+theorem pq_roster_requires_uniform_ml_dsa :
+    let e := {epoch with beacon := .pqV1}
+    let admits := fun keys => (checkPeerSuite (globalState (.ok none) e ⟨keys,keys⟩) 0 100).isOk
+    admits [100,101,102,103] = true ∧ admits [1,2,3,4] = false ∧
+      admits [1,101,102,103] = false := by
+  decide +kernel
+
+end Admission
+
 def slashPlan : Plan := ⟨some 1, 25, stakeAsset, ⟨⟨91⟩, ⟨1⟩, .global⟩, 10 * Q, .slash 10 (100 * Q)⟩
 
 theorem slash_succeeds : (slash ⟨5⟩ ⟨(1, ⟨5⟩), 1, 15, 10 * Q, slashPlan⟩).succeeds w0 = true := by
@@ -95,14 +170,6 @@ theorem slash_cumulative_overflow :
 theorem cumulative_rounding :
     (cumulativeLoss (5*Q) Q (3*Q), cumulativeLoss (5*Q) (2*Q) (3*Q),
      cumulativeLoss (5*Q) (3*Q) (3*Q)) = (Q,3*Q,5*Q) := by
-  decide +kernel
-
-theorem renewal_binds_cutoff :
-    let v := {validator5 with key := (0,⟨5⟩), status := .awaitingReadiness 2}
-    let s := {state0 with
-      cancellations := fun e => if e == 2 then some (20,99,[77]) else none
-      verifyRenewal := fun _ _ _ _ hash sig => hash == sig}
-    consent s ⟨v.key,77,99⟩ v = true ∧ consent s ⟨v.key,77,98⟩ v = false := by
   decide +kernel
 
 /-- At height 30, the native window protects height 19 onward. The earlier

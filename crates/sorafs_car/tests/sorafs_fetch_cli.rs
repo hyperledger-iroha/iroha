@@ -29,6 +29,23 @@ const TEST_NETWORK_ID_ARG: &str =
 fn sorafs_fetch_cmd() -> AssertCommand {
     AssertCommand::new(env!("CARGO_BIN_EXE_sorafs_fetch"))
 }
+
+#[test]
+fn release_help_writes_usage_to_stdout_and_rejects_invalid_arguments() {
+    let help = sorafs_fetch_cmd().arg("--help").assert().success();
+    assert!(help.get_output().stderr.is_empty());
+    assert!(
+        help.get_output()
+            .stdout
+            .starts_with(b"usage: sorafs_fetch ")
+    );
+    sorafs_fetch_cmd().assert().failure();
+    sorafs_fetch_cmd()
+        .args(["--help", "--invalid"])
+        .assert()
+        .failure();
+}
+
 fn unix_time_now() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -25,6 +25,29 @@ test("rejection observer opens before returning and keeps only the requested tra
   await observer.close();
 });
 
+test("event and explorer diagnostics only report exact positive u64 block heights", async () => {
+  for (const [block, expected] of [
+    [null, null], ["7", null], [0, null], [1.5, null], [-1n, null],
+    [Number.MAX_SAFE_INTEGER + 1, null], [1n << 64n, null],
+    [7, 7], [0xffff_ffff_ffff_ffffn, 0xffff_ffff_ffff_ffffn],
+  ]) {
+    const frame = event();
+    frame.data.block_height = block;
+    const observer = await observeTransactionRejection(async function* (_signal, ready) {
+      ready();
+      yield frame;
+    }, HASH);
+    const details = await observer.read();
+    await observer.close();
+    assert.equal(details.blockHeight, expected);
+    const durable = await readExplorerTransactionRejection(async () => ({
+      hash: `hash:${HASH}#2B05`, status: "Rejected", block,
+      rejection_reason: { message: "Instruction execution failed." },
+    }), HASH);
+    assert.equal(durable.blockHeight, expected);
+  }
+});
+
 test("rejection observer fails if subscription never opens", async () => {
   await assert.rejects(observeTransactionRejection(async function* () {
     yield { event: "stream_error", data: {} };

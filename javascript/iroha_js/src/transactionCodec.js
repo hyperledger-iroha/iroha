@@ -2687,7 +2687,8 @@ export function _inspectStockWalletPayloadV1(signable, assetDefinitionId, maxAmo
     if (destination.algorithm !== "ml-dsa") {
       fail(UNSUPPORTED_ALGORITHM, "Stock payout owner must use ML-DSA-65");
     }
-  } else if (!["SettleGameSessionV1", "OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitGameCheckpointV1"].includes(operation)) {
+  } else if (!["SettleGameSessionV1", "OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitStockCheckpointV1",
+    "AdvanceGameDeadlineV1", "ExpireGameSessionV1", "ChallengeGameSessionV1", "CommitGameInputsV1", "RevealGameInputsV1"].includes(operation)) {
     fail(UNSUPPORTED_INSTRUCTION, "Unsupported Stock wallet operation");
   }
   const instruction = decodeGameInstructionArchiveV1(archive, destination);
@@ -3029,6 +3030,23 @@ export function buildBrowserExecutableBatchPayload(input) {
  */
 export function browserTransactionPayloadHashHex(payloadBytes, networkPrefix, options = {}) {
   return withBrowserWireOptions(options, false, () => transactionPayloadHashHexWithLayout(payloadBytes, networkPrefix));
+}
+
+/**
+ * Compute the external entrypoint ID directly from an unsigned transaction
+ * payload. Callers must separately validate the payload and prove execution.
+ * This is never the digest to present for a controller signature.
+ * @param {ArrayBufferView | ArrayBuffer | Buffer} payloadBytes
+ * @param {number} networkPrefix
+ * @param {{layout?: "current" | "dense"}} [options]
+ * @returns {string}
+ */
+export function browserTransactionIntentHashHex(payloadBytes, networkPrefix, options = {}) {
+  return withBrowserWireOptions(options, false, () => {
+    const payload = bytes(payloadBytes, "payloadBytes", { maxBytes: MAX_EXECUTION_PAYLOAD_BYTES });
+    assertTransactionPayloadByteBound(payload, networkPrefix);
+    return transactionHashFromPayload(payload).toString(HEX_ENCODING);
+  });
 }
 
 function transactionPayloadHashHexWithLayout(payloadBytes, networkPrefix) {

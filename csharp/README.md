@@ -143,10 +143,17 @@ accept `Filter`, `Select` (through `.Rows`), `Limit` and `Cursor`, and reject
 Explorer pages at 100. An empty page with a cursor still has more work; iterators
 follow it. Detail and event stream methods remain separate.
 
-Reads are public; when credentials are configured the request is signed, which only widens
-visibility into restricted dataspaces. Row identity fields (`Id`; `AccountId`, `Asset`,
-`Scope` and `Quantity` for balances; `EntrypointHash`, `BlockHeight` and `BlockIndex` for
-transactions) are always present; every other field may be `null`.
+Reads are public. Configuring credentials signs each request and can widen visibility
+into restricted data spaces. Full rows always include their identity fields, such as
+`AccountId`, `Asset`, `Scope` and `Quantity` for balances and `EntrypointHash`,
+`BlockHeight` and `BlockIndex` for transactions.
+
+`AccountRow` and `ToriiExplorerAccount` expose the canonical I105 address in `Id`.
+Their required `Controller` reports `recorded` with the record, `absent` if no
+record exists, or `too_large` when the record exceeds the route's response limit.
+`AssetDefinitionRow` and `ToriiExplorerAssetDefinition` expose a direct data space
+ID as `OwningDataspace` (`ulong?`). Torii encodes this ID as exact decimal text
+and sends `null` for domain-owned and global definitions.
 
 ```csharp
 using Hyperledger.Iroha.Query;
@@ -313,6 +320,25 @@ Console.WriteLine(submission.Transaction.TransactionHashHex);
 Do not mutate and reuse a builder as shared concurrent state. The guided flow protects
 an in-flight operation by taking its own snapshot, but a builder remains a simple
 single-operation construction object.
+
+The ledger checks `Timeout` and `PollInterval` before requesting a quote or
+submitting a transaction. Both must fit the timer range of 1 to 4,294,967,294
+whole milliseconds. The polling deadline starts when the wait begins. A response
+that arrives at or after the deadline cannot establish finality.
+
+`SubmitTransactionAsync` snapshots the signed bytes before the capabilities
+check. A direct HTTP 202 must have a single `x-iroha-entrypoint-hash` and
+`x-iroha-signed-transaction-hash`, both matching the submitted transaction.
+For SoraFS pin registration the admission identifies the transaction in
+`tx_hash_hex` and any supplied hash headers must agree. A rejection header
+contradicts either admission. Reconcile an ambiguous outcome using the original
+transaction hash before considering another submission.
+
+`GetPipelineTransactionStatusAsync` returns `null` only for an HTTP 404 JSON
+envelope with code `pipeline_transaction_status_not_found` and the exact
+requested hash and scope in its details. Any rejection header must agree.
+Other 404s surface as errors. Status JSON is limited to 64 KiB and absence
+envelopes to 4096 bytes.
 
 ## Errors, cancellation, and transport ownership
 

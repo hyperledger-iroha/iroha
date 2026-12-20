@@ -38,7 +38,7 @@ The UTF-8 JSON plan has exactly these fields:
 | `deployment` | Local bound-deployment `{path, sha256}` |
 | `current_inventory` | Guest current `assemblyN/inventory.json` `{path, sha256}` |
 | `units` | Four ordered canonical validator unit `{path, sha256}` references |
-| `releases` | One to twelve explicit release descriptors, below |
+| `releases` | One to five explicit release descriptors, below |
 
 Each release descriptor contains exactly `inventory`, `terminal`,
 `binary_manifest`, and `source_manifest`, each an absolute `{path, sha256}`
@@ -49,11 +49,14 @@ No glob, inferred release range, private config path, or source-tree deletion
 is accepted. The native rolled-back record must satisfy the current native
 contract; older incompatible records are ineligible.
 
-The owner joins native runtime roles for `iroha3d_taira`, `iroha`, and
-`sorafs-node` to the completed four-artifact binary receipt. `kagami` is the
-fourth receipt artifact, rather than an invented native runtime role. Source
-receipts establish the signed commit/tree join; source payloads remain unread.
-Every bin directory has exactly these four public files before archive.
+The owner matches all nine native inventory roles to the
+[ordered transfer receipt](taira_release_transfer.md#prepared-taira-transfer).
+Every binary must match its exact path, size and hash. Each `bin` directory
+must contain exactly those nine files before archive. The 48-file bound
+allows up to five complete releases per plan. Source receipts establish the
+signed commit and tree without reading source payloads. The separate
+[source retirement](taira_retained_source.md) command checks the same release
+authority. An incomplete receipt cannot authorize deletion of binaries or source.
 
 ## Two phases
 

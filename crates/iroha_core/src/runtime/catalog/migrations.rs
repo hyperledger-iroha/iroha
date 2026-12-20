@@ -13,7 +13,7 @@
 //!
 //! The catalog publishes one migration definition per declaration and execution services
 //! profile it compiles, so a root running any of them can activate the migration. The successor
-//! storage is storage an addition adds (`super::additions`); this release declares none.
+//! storage is storage an addition adds (`super::additions`); Stock replay uses a distinct session layout.
 //! Callbacks receive only pre-bound storage capabilities from an engine-owned typed adapter
 //! ([`crate::runtime::migration::storage`]). The first adapter supports one source and one
 //! successor table. Declaring another field or shape fails before the code can run; no callback
@@ -59,7 +59,7 @@ pub struct DrainOutcome {
 }
 
 /// The native migrations of this release.
-pub const MIGRATIONS: &[MigrationAddition] = &[];
+pub const MIGRATIONS: &[MigrationAddition] = &[crate::runtime::stock_replay::PROGRAM];
 
 /// A migration of a hypothetical later release, over World fields the real baseline holds.
 #[cfg(test)]

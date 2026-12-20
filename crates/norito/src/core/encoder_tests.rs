@@ -1169,6 +1169,35 @@ fn recorded_prefixes_retain_exact_offsets_and_reject_changed_children() {
 }
 
 #[test]
+fn immutable_sequence_rejects_a_replaced_field_destination_even_if_ignored() {
+    struct Redirect;
+    impl SerializePayload for Redirect {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            writer.write_all(&[42])?;
+            *writer = Encoder::new(Box::leak(Box::new(io::sink())));
+            Ok(())
+        }
+    }
+    struct IgnoreError(VecDeque<Redirect>);
+    impl SerializePayload for IgnoreError {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            let _ = self.0.serialize(writer);
+            Ok(())
+        }
+    }
+
+    let value = IgnoreError(VecDeque::from([Redirect]));
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        let mut out = Vec::new();
+        let result = Encoder::new(&mut out).write_immutable_payload(&value);
+        assert!(matches!(result, Err(Error::LengthMismatch)));
+        // Only the count and field prefix reached the caller.
+        assert_eq!(out.len(), seq_len_prefix_len(1) + len_prefix_len(1));
+    }
+}
+
+#[test]
 fn immutable_field_scratch_backpatches_after_the_preorder_table_is_full() {
     struct FieldRows(Vec<Vec<u8>>);
     impl SerializePayload for FieldRows {

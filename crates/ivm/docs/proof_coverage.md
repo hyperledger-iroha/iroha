@@ -94,6 +94,10 @@ origin through which its construction sites are reachable, never fewer:
   type, such as the executor-upgrade instruction or a local diagnostic check. It
   is never an invocation outcome.
 
+During JSON argument preparation, malformed input produces a prepare rejection.
+An unfinished read preserves the local codec refusal as `DecodeDeferred` and
+has no provable execution outcome.
+
 `DecodeDeferred` retains the canonical decoder's original non-wire refusal through
 metadata, literal and argument admission, VM errors and Core attempt boundaries.
 Its opaque scope is preserved after the caller's decode scope retires. It carries
@@ -115,6 +119,18 @@ of a run outside the dispatch arms. The terminal block also returns results
 without `?` (the recorded contract abort), so the
 tests pin its complete call surface.
 
+## Exact VRF epoch reads
+
+`VRF_EPOCH_SEED` resolves the requested epoch only. Missing or conflicting
+valid pulses produce a null pointer and the absence gas charge. A later
+valid epoch cannot fill that gap. The State projection depends on committed
+epoch length, the complete pulse scan, canonical boundary anchors, active
+sessions and final signatures. The seeded host differential
+`vrf_epoch_seed_differential_denies_cross_epoch_fallback` checks 10,000
+lookups against an eager reference across two State snapshots. The relation
+still needs authenticated coverage of the complete read set and a current
+State recheck before any effects. This test produces no invocation proof.
+
 ## Coverage status
 
 - `uncovered`: no proof code holds a relation.
@@ -134,8 +150,10 @@ segment. `IvmProved` verification rejects unconditionally.
 Completion stays open until a relation is registered, every opcode, syscall, trap
 kind, fault code and invocation obligation is complete, `open_semantics` is empty
 and the default syscall exclusion list is still empty. `completion_blockers`
-evaluates each condition on its own, so registering a relation cannot close
-coverage while a semantic is open or an entry is incomplete.
+compares reported totals with the typed tables, checks for contradictory
+status counts and requires each reviewed invocation obligation exactly once
+with complete status. Removing a row and lowering both counts keeps coverage
+open. The relation identifier must contain a non-whitespace character.
 
 ## Location
 
@@ -155,6 +173,32 @@ token scans; a referenced constant is not a coverage claim and the scans are not
 behavioural proof-coverage verification. `crates/ivm` cannot depend on the proof
 crate, so the proof crate's own tests remain the evidence that a component accepts
 what it claims.
+
+## Scalar and control differential
+
+Run `cargo test -p ivm --test ivm_group_07 scalar_control_parity:: -- --nocapture`
+for 4,096 programs with eight gas units, then the same programs with seven.
+Use the following separate run for all one million programs at eight gas units.
+The smaller run repeats the prefix of this corpus.
+
+```sh
+cargo test -p ivm --test ivm_group_07 -- --ignored --exact scalar_control_parity::multiply_branch_million_programs --test-threads=1 --nocapture
+```
+
+Seed `0x6d756c6800000001` follows an edge corpus of 11 × 11 input pairs.
+Distinct source and destination field combinations give distinct program
+bytes. Every program multiplies two words with `MUL` and one of `MULH`,
+`MULHU` and `MULHSU`, then branches over an optional `XOR`. The reference
+uses four 32-bit limb products with explicit carries and sign corrections.
+All six conditional branches must take both paths for each product variant.
+Checks compare all 32 registers, gas, completed cycles, terminal PC and
+the fetched PCs. An unpaid `XOR` appears in the PC trace without retiring
+or writing a register. These interpreter checks leave the native proof
+relation open.
+
+The same test group checks `sha256_compress` and `sha3_absorb_block` against
+independent references over 100,000 inputs each. These are library helper
+checks and do not contribute to opcode coverage.
 
 ## Changing the inventory
 

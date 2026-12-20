@@ -4,7 +4,7 @@ use super::*;
 use iroha_allocation::RetainedPayload;
 use iroha_primitives::numeric::{ChargedQuantity, QuantityAccumulator};
 
-/// Move-only action vector and every nested key, account and quantity allocation.
+/// Move-only action vector and its nested peer key and quantity allocations.
 pub struct FundedPenaltyActions(RetainedPayload<Vec<NposPenaltyAction>>);
 
 impl FundedPenaltyActions {
@@ -77,23 +77,10 @@ impl ActionDemand {
         Ok(())
     }
 
-    fn slash(&mut self, validator: &AccountId) -> Result<(), EvidencePreparationError> {
+    fn slash(&mut self) -> Result<(), EvidencePreparationError> {
         self.marker()?;
         // One peer key and one native quantity backing, including zero-sized digits.
         self.nested_charges = self.nested_charges.checked_add(2).ok_or_else(overflow)?;
-        let mut failed = false;
-        validator
-            .for_each_admission_clone_layout(|_| {
-                if let Some(count) = self.nested_charges.checked_add(1) {
-                    self.nested_charges = count;
-                } else {
-                    failed = true;
-                }
-            })
-            .map_err(|_| EvidencePreparationError::Invariant)?;
-        if failed {
-            return Err(overflow());
-        }
         Ok(())
     }
 
@@ -118,14 +105,14 @@ impl ActionDemand {
                     .find(|row| row.key == pending.0.0)
                     .ok_or_else(|| eyre!("SCCP evidence cannot use native penalty metadata"))?;
                 let material = sccp::material(&original.key, &original.record)?;
-                for offender in &material.offenders {
-                    demand.slash(&offender.validator)?;
+                for _ in &material.offenders {
+                    demand.slash()?;
                 }
             } else if let Some((_, peer, _, _)) = &pending.0.5
                 && let Some(locators) = snapshot.validator_map.get(peer.public_key())
             {
-                for locator in locators {
-                    demand.slash(locator.validator())?;
+                for _ in locators {
+                    demand.slash()?;
                 }
             }
         }
@@ -288,36 +275,18 @@ impl ActionBuilder {
             return Err(EvidencePreparationError::Invariant);
         }
         let key_layout = fields.peer_id.public_key().retained_allocation_layout();
-        let mut bytes = key_layout.size();
-        let mut slots = 2_usize;
-        let mut failed = false;
-        fields
-            .validator
-            .for_each_admission_clone_layout(|layout| {
-                match (bytes.checked_add(layout.size()), slots.checked_add(1)) {
-                    (Some(next_bytes), Some(next_slots)) => {
-                        bytes = next_bytes;
-                        slots = next_slots;
-                    }
-                    _ => failed = true,
-                }
-            })
-            .map_err(|_| EvidencePreparationError::Invariant)?;
-        if failed {
-            return Err(overflow());
-        }
-        // Keep one ledger slot for the final action-vector backing move.
-        if slots.checked_add(1).ok_or_else(overflow)?
-            > self
-                .charges
-                .capacity()
-                .saturating_sub(self.charges.as_slice().len())
+        // The validator ID is inline. Keep slots for the peer key, the
+        // quantity and the final action-vector backing.
+        if 3 > self
+            .charges
+            .capacity()
+            .saturating_sub(self.charges.as_slice().len())
         {
             return Err(EvidencePreparationError::Invariant);
         }
         let mut reservation = self
             .budget
-            .try_reserve_bytes(bytes)
+            .try_reserve_bytes(key_layout.size())
             .map_err(EvidencePreparationError::Admission)?;
         let key_charge = reservation
             .try_split(key_layout)
@@ -334,8 +303,7 @@ impl ActionBuilder {
                 },
                 _ => EvidencePreparationError::Invariant,
             })?;
-        let validator =
-            clone_locator_account(fields.validator, &mut reservation, &mut self.charges)?;
+        let validator = fields.validator.clone();
         // SAFETY: fixed slots were checked before extraction. The exact key, account
         // and native digits enter this immutable graph and retire before its ledger.
         let (peer, key_charge) = unsafe { peer.into_allocation_parts() };

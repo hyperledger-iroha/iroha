@@ -355,6 +355,18 @@ def test_client_dataspace_smoke_rejects_wrong_expected_dataspace_id() -> None:
         client.smoke_dataspace("is", expected_dataspace_id=42, status=status)
 
 
+def test_get_health_uses_the_public_plain_text_route() -> None:
+    healthy = response(200)
+    healthy._content = b"Healthy"
+    healthy.headers["Content-Type"] = "text/plain; charset=utf-8"
+    session = FakeSession([healthy])
+    client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)
+
+    assert client.get_health() == "Healthy"
+    assert [(call["method"], call["path"]) for call in session.calls] == [("GET", "/health")]
+    assert session.calls[0]["headers"]["Accept"] == "text/plain"
+
+
 def test_get_status_rejects_missing_canonical_route_without_fallback() -> None:
     session = FakeSession([response(404)])
     client = ToriiClient("http://torii.example", session=session, max_retries=0, chain_discriminant=753)

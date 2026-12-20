@@ -49,8 +49,12 @@ timeout fence plus one.
    loan of the tracked places, and fails unless each writer it reaches belongs
    to one of the `Seg` families (`CompiledSigningTraceProgram.frameWriters`),
    each joined unit reaches signer writes only through its modeled calls, and
-   own votes and timeouts are released only by `route`, `sign_timeout` and
-   `rebroadcast`.
+   current-view vote and timeout releases go through `route`, `sign_timeout`
+   and `rebroadcast`. The additional release site `replay_prepare` uses a
+   previously acknowledged or R4-verified Prepare. Its original and newer
+   collectors, dispatch and aggregation conditions are checked separately
+   in `PrepareReplay`. No
+   new signing event is inferred from that retransmission.
 4. *Scope.* Restart (`restore`, `restore_round`, `take_restore`) and the
    durable acknowledgement barrier are excluded. `enter_height` ends the
    sequence: a trace is the prefix of reducer writes before the next height

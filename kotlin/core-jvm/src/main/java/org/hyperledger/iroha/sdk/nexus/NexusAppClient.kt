@@ -9,6 +9,7 @@ import java.util.concurrent.CompletionException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicReference
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressErrorCode
 import org.hyperledger.iroha.sdk.address.AccountAddressException
@@ -16,6 +17,7 @@ import org.hyperledger.iroha.sdk.address.AccountIdCodec
 import org.hyperledger.iroha.sdk.address.AccountIdCommitment
 import org.hyperledger.iroha.sdk.client.ClientResponse
 import org.hyperledger.iroha.sdk.client.IrohaClient
+import org.hyperledger.iroha.sdk.client.PipelineStatusExtractor
 import org.hyperledger.iroha.sdk.client.PipelineStatusOptions
 import org.hyperledger.iroha.sdk.client.TransactionFinality
 import org.hyperledger.iroha.sdk.core.model.DEFAULT_TRANSACTION_TTL_MS
@@ -259,7 +261,7 @@ class NexusAppClient @JvmOverloads constructor(
             transactionHashHex,
             options,
             submit = { client.submitTransaction(signed) },
-            waitForStatus = { client.waitForTransactionStatus(transactionHashHex, options.pipelineStatusOptions) },
+            waitForStatus = { client.waitForTransactionStatus(transactionHashHex, it) },
         )
         return NexusTransferReceipt(transactionHashHex, signed, submission, finalStatus)
     }
@@ -451,7 +453,7 @@ internal fun submitNexusTransaction(
     transactionHashHex: String,
     options: NexusFinalizeOptions,
     submit: () -> CompletableFuture<ClientResponse>,
-    waitForStatus: () -> CompletableFuture<Map<String, Any>>,
+    waitForStatus: (PipelineStatusOptions?) -> CompletableFuture<Map<String, Any>>,
 ): Pair<ClientResponse, Map<String, Any>?> {
     val submission = clientOperation(
         transactionHashHex, "submit_failed", "failed to submit signed transfer to Torii",
@@ -490,7 +492,30 @@ internal fun submitNexusTransaction(
         transactionHashHex, "status_wait_failed", "failed while waiting for Torii pipeline status",
     ) {
         remainingNanos()
-        val observation = awaitNexusResult(waitForStatus(), ::remainingNanos)
+        val polling = options.pipelineStatusOptions
+        val observer = AtomicReference(polling?.observer)
+        val caller = Thread.currentThread()
+        fun observing(): Boolean = observer.get() != null && !caller.isInterrupted &&
+            (timeout == null || System.nanoTime() - started < timeout)
+        // A delegated client can reuse a mutable observation as its final result.
+        // Give application code the same immutable snapshots as the built-in poller.
+        val delegated = if (polling?.observer == null) polling else PipelineStatusOptions(
+            polling.intervalMillis, polling.timeoutMillis, polling.maxAttempts,
+        ) { kind, payload, attempt ->
+            if (observing()) {
+                val snapshot = if (payload.isEmpty()) {
+                    emptyMap()
+                } else {
+                    PipelineStatusExtractor.normalizeGlobalStatus(payload, transactionHashHex)
+                }
+                if (observing()) observer.get()?.onStatus(kind, snapshot, attempt)
+            }
+        }
+        val observation = try {
+            awaitNexusResult(waitForStatus(delegated), ::remainingNanos, onCancel = { observer.set(null) })
+        } finally {
+            observer.set(null)
+        }
         remainingNanos()
         val snapshot = try {
             TransactionFinality.appliedSnapshot(observation, transactionHashHex)
@@ -517,12 +542,15 @@ private fun checkNexusInterruption() {
 private fun <T> awaitNexusResult(
     pending: CompletableFuture<T>,
     remainingNanos: () -> Long? = { null },
+    onCancel: () -> Unit = {},
 ): T {
     try {
         val remaining = remainingNanos()
         return if (remaining == null) pending.get() else pending.get(remaining, TimeUnit.NANOSECONDS)
     } catch (failure: Exception) {
         if (failure is InterruptedException || failure is TimeoutException) {
+            // get() clears the interrupt flag. Stop callbacks before cancel() can re-enter the waiter.
+            onCancel()
             try {
                 pending.cancel(false)
             } catch (cleanup: Exception) {

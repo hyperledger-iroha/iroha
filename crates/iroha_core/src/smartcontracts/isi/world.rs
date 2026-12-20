@@ -10800,6 +10800,10 @@ pub mod isi {
             .get(owner)
             .copied()
             .is_some_and(crate::state::ParliamentMemberReferenceCountsV1::retains_citizenship_bond)
+            || crate::state::parliament_anonymous_tables::retains_citizenship_bond(
+                &state_transaction.world,
+                owner,
+            )
         {
             return Err(InstructionExecutionError::InvariantViolation(
                 "citizenship bond cannot be released while retained by an active or certified Parliament attempt"
@@ -11328,11 +11332,17 @@ pub mod isi {
                         "threshold-key lifecycle certificate authentication failed",
                     )
                 })?;
-            crate::state::verify_threshold_key_lifecycle_certificate_v1(
+            let upgrade = crate::state::FrozenLifecycleTarget::from_world(
+                &state_transaction.world,
+                current_height,
+                &certificate,
+            );
+            crate::state::verify_lifecycle_certificate_with_target_v1(
                 &certificate,
                 &state_transaction.network_id,
                 current_height,
                 &ordered_roster,
+                upgrade,
             )
             .map_err(|_| {
                 threshold_key_lifecycle_error_v1(
@@ -23133,9 +23143,12 @@ AccountEvent::PermissionRemoved(change))
                 )
                 .expect("derive reviewed contract address");
                 let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed reviewed contract subject");
+                crate::smartcontracts::isi::domain::isi::create_contract_subject(
+                    &ALICE_ID,
+                    &mut seed,
+                    &contract_address,
+                )
+                .expect("create the contract subject through its lifecycle");
                 let mut binding = crate::smartcontracts::code::ContractSubjectBinding::new_direct(
                     &contract_address,
                     ALICE_ID.clone(),
@@ -32074,7 +32087,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             );
             assert_contains!(
                 smart_contract_instruction_error_message(error),
-                "invalid BLS proof-of-possession"
+                "invalid consensus proof-of-possession"
             );
             assert!(stx.world.peers().iter().all(|peer| peer != &peer_id));
             assert!(
@@ -33205,7 +33218,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             let msg = smart_contract_error_message(err);
             assert_eq!(
                 msg,
-                "consensus key algorithm ed25519 is not allowed; allowed: [bls_normal]"
+                "consensus key algorithm ed25519 is not allowed; allowed: [bls_normal, ml-dsa]"
             );
         });
         world_test!(register_consensus_key_persists_in_authoritative_world_state {
@@ -33683,7 +33696,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             use iroha_data_model::alias_setup::AliasDataspaceBootstrapGrantV1;
 
             component_alice_state_transaction!(state, block, state_block, stx);
-            let grant = AliasDataspaceBootstrapGrantV1::try_new("bpng", ALICE_ID.clone())
+            let grant = AliasDataspaceBootstrapGrantV1::try_new("bank", ALICE_ID.clone())
                 .expect("canonical bootstrap grant");
             let parameter_id = grant.parameter_id().expect("canonical grant key");
             let custom = grant.clone().into_custom_parameter().expect("grant parameter");
@@ -33703,7 +33716,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 .expect_execute(&ALICE_ID, &mut stx, "install exact bootstrap grant");
             SetParameter::new(Parameter::Custom(custom.clone()))
                 .expect_execute(&ALICE_ID, &mut stx, "identical governance retry is idempotent");
-            let changed = AliasDataspaceBootstrapGrantV1::try_new("bpng", absent_owner)
+            let changed = AliasDataspaceBootstrapGrantV1::try_new("bank", absent_owner)
                 .expect("syntactically valid owner replacement");
             let error = SetParameter::new(Parameter::Custom(changed.into_custom_parameter().expect("grant parameter")))
                 .expect_execute_err(&ALICE_ID, &mut stx, "grant owner cannot be replaced");
@@ -33718,13 +33731,13 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             use iroha_data_model::alias_setup::AliasDataspaceBootstrapGrantV1;
 
             component_alice_state_transaction!(state, block, state_block, stx);
-            let grant = AliasDataspaceBootstrapGrantV1::try_new("bpng", ALICE_ID.clone())
+            let grant = AliasDataspaceBootstrapGrantV1::try_new("bank", ALICE_ID.clone())
                 .expect("canonical bootstrap grant");
             let parameter_id = grant.parameter_id().expect("canonical grant key");
             stx.nexus.dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![
                 iroha_data_model::nexus::DataSpaceMetadata {
                     id: iroha_model_base::topology::DataSpaceId::new(10),
-                    alias: "bpng".to_owned(),
+                    alias: "bank".to_owned(),
                     description: None,
                     fault_tolerance: 1,
                 },
@@ -33741,7 +33754,7 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             use iroha_data_model::alias_setup::{AliasDataspaceBootstrapGrantV1, AliasTargetV1};
 
             component_alice_state_transaction!(state, block, state_block, stx);
-            let grant = AliasDataspaceBootstrapGrantV1::try_new("bpng", ALICE_ID.clone())
+            let grant = AliasDataspaceBootstrapGrantV1::try_new("bank", ALICE_ID.clone())
                 .expect("canonical bootstrap grant");
             let parameter_id = grant.parameter_id().expect("canonical grant key");
             let target = AliasTargetV1::Dataspace(grant.dataspace.clone());

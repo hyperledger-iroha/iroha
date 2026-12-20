@@ -22,10 +22,10 @@ def handle : EventTag → Bool → List Op
   | _, true => [.clock, .observe, .serve, .take]
 
 def finish : Bool → Bool → List Maintenance
-  | false, false => [.observe, .processSync, .requestSync, .observe, .requestProposal, .driveControl]
-  | false, true => [.observe, .processSync, .requestSync, .observe]
-  | true, false => [.observe, .observe, .requestProposal, .driveControl]
-  | true, true => [.observe, .observe]
+  | false, false => [.observe, .processSync, .requestSync, .observe, .requestProposal, .driveControl, .retirePrepareReplay]
+  | false, true => [.observe, .processSync, .requestSync, .observe, .retirePrepareReplay]
+  | true, false => [.observe, .observe, .requestProposal, .driveControl, .retirePrepareReplay]
+  | true, true => [.observe, .observe, .retirePrepareReplay]
 
 def halt : Bool → List HaltOp
   | false => [.observe, .saveReason, .publishHalt]

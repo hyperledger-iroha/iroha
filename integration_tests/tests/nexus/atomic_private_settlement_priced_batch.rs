@@ -475,7 +475,7 @@ fn authenticate(
             network,
             runtime,
             at,
-            FinalityObservationV1::LiveTransport,
+            FinalityObservationV1::LiveTransport(None),
             None,
             |index, peer, pid, client| {
                 let mut slot = histories[index]

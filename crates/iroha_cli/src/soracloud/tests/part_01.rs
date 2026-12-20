@@ -742,7 +742,7 @@ fn taira_inrou_canary_bundle_payload_rejects_byte_tampering() {
         .expect_err("trailing archive bytes must fail");
 }
 fn taira_inrou_canary_python_command() -> Command {
-    let mut command = Command::new("python3");
+    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
     command
         .arg("-I")
         .arg(

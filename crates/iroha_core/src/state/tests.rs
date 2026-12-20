@@ -1566,20 +1566,24 @@ ledger::nft::create_for_all_users();
         iroha_genesis::GENESIS_DOMAIN_ID.clone(),
         Domain::new(iroha_genesis::GENESIS_DOMAIN_ID.clone()).build(&contract_authority),
     );
+    let artifact = iroha_data_model::smart_contract::ContractArtifactId::new(DataSpaceId::UNIVERSAL, code_hash);
+    state_transaction.world.contract_code.insert(artifact, program);
+    state_transaction.world.contract_manifests.insert(artifact, manifest.try_signed(manifest_signing.context(), manifest_signing.max_frame_bytes(), &ALICE_KEYPAIR).expect("sign bounded fixture manifest"));
+    // The contract lifecycle creates the protocol account and its reverse binding.
+    state_transaction.world.bind_active_contract_subject_for_testing(
+        contract_address.clone(),
+        code_hash,
+    );
+    assert!(state_transaction.world.accounts.get(&contract_authority).is_some());
+    assert_eq!(
+        state_transaction.world.contract_subject_addresses.get(&contract_authority),
+        Some(&contract_address)
+    );
     let_row! { entrypoint_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanUseContractPermission {
         contract: contract_address.clone(), permission: "CanInvokeContractEntrypoint".parse().expect("valid contract permission name"),
     }.into() };
     state_transaction.world.account_permissions.insert(
         contract_authority.clone(), BTreeSet::from([entrypoint_permission]),
-    );
-    let artifact = iroha_data_model::smart_contract::ContractArtifactId::new(DataSpaceId::UNIVERSAL, code_hash);
-    state_transaction.world.contract_code.insert(artifact, program);
-    state_transaction.world.contract_manifests.insert(artifact, manifest.try_signed(manifest_signing.context(), manifest_signing.max_frame_bytes(), &ALICE_KEYPAIR).expect("sign bounded fixture manifest"));
-    // The contract-call fixture needs a canonical active lifecycle and bound
-    // subject, not an orphan instance entry rejected by State initialization.
-    state_transaction.world.bind_active_contract_subject_for_testing(
-        contract_address.clone(),
-        code_hash,
     );
     let_row! { invocation = ContractInvocation { contract_address, expected_code_hash: code_hash, entrypoint: "run".to_owned(), arguments: None, } };
     let_row! { executable = ExecutableRef::Batch(ConstVec::from(vec![ ExecutableBatchItem::ContractCall(invocation.clone()), ExecutableBatchItem::ContractCall(invocation), ])) };
@@ -4208,7 +4212,7 @@ state_test! { sync state_json_rejects_autoscale_committee_with_misaligned_pop
     assert!(
         error
             .to_string()
-            .contains("invalid BLS proof-of-possession"),
+            .contains("invalid validator proof-of-possession"),
         "unexpected snapshot rejection: {error}"
     );
 }
@@ -14174,7 +14178,13 @@ state_test! { sync same_dataspace_manifest_authority_projects_to_policy_only_sib
 
     let source_lane = LaneId::SINGLE;
     let target_lane = LaneId::new(1);
-    let (mut validators, keypairs) = bls_accounts_in("validators", 4);
+    // These four keys put the account commitments and peer identities in different orders.
+    let keypairs = (1_u8..=4)
+        .map(|seed| {
+            KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
+                .expect("deterministic sibling lane validator")
+        })
+        .collect::<Vec<_>>();
     seed_consensus_keys_with_pops(&state, &keypairs);
     install_lane_manifest_registry(
         &state,
@@ -14188,15 +14198,26 @@ state_test! { sync same_dataspace_manifest_authority_projects_to_policy_only_sib
         ],
     );
 
-    let mut expected_peers = keypairs
+    // Transport retains account-to-peer pairs in validator account order. Only the
+    // committee is ordered by peer identity (specs/sumeragi_lanes.md §1).
+    let mut expected_bindings = keypairs
         .iter()
-        .map(|keypair| PeerId::new(keypair.public_key().clone()))
+        .map(|keypair| ManifestValidatorBinding {
+            validator: AccountId::new(keypair.public_key().clone()),
+            peer_id: peer_id_for_keypair(keypair),
+            torii_url: None,
+        })
         .collect::<Vec<_>>();
+    expected_bindings.sort_by(|lhs, rhs| lhs.validator.cmp(&rhs.validator));
+    let mut expected_peers = keypairs.iter().map(peer_id_for_keypair).collect::<Vec<_>>();
     expected_peers.sort();
-    validators.sort();
+    assert!(
+        !expected_bindings.iter().map(|binding| &binding.peer_id).eq(&expected_peers),
+        "the fixture must distinguish account order from committee order"
+    );
     assert_eq!(
         state.authoritative_lane_validator_accounts(target_lane),
-        validators
+        expected_bindings.iter().map(|binding| binding.validator.clone()).collect::<Vec<_>>()
     );
     assert_eq!(
         state
@@ -14206,16 +14227,12 @@ state_test! { sync same_dataspace_manifest_authority_projects_to_policy_only_sib
             )
             .expect("shared-dataspace manifest authority must resolve")
             .into_validators(),
-        expected_peers.clone()
+        expected_peers
     );
     assert_eq!(
-        state
-            .manifest_lane_validator_bindings(target_lane)
-            .into_iter()
-            .map(|binding| binding.peer_id)
-            .collect::<Vec<_>>(),
-        expected_peers,
-        "transport bindings must follow the same effective dataspace manifest authority"
+        state.manifest_lane_validator_bindings(target_lane),
+        expected_bindings,
+        "a policy-only sibling inherits the exact validator-to-peer bindings"
     );
 }
 
@@ -15785,7 +15802,7 @@ state_test! { sync autoscale_committee_rejects_misaligned_pinned_pop_without_liv
             false,
             true,
         ),
-        Err(LaneLifecycleError::InvalidAutoscaleManagedLane { reason: "autoscale committee contains an invalid BLS proof-of-possession", .. })
+        Err(LaneLifecycleError::InvalidAutoscaleManagedLane { reason: "autoscale committee contains an invalid validator proof-of-possession", .. })
     ));
     assert_eq!(state.nexus_snapshot().lane_catalog, catalog_before);
 }
@@ -16427,21 +16444,27 @@ state_test! { sync authoritative_lane_validator_accounts_use_explicit_manifest_p
         .iter()
         .map(|keypair| PeerId::new(keypair.public_key().clone()))
         .collect::<Vec<_>>();
-    let (mut validators, validator_keypairs) = bls_accounts_in("validators", 4);
+    let (validators, validator_keypairs) = bls_accounts_in("validators", 4);
+    let bindings = validators
+        .iter()
+        .zip(&bound_peers)
+        .map(|(validator, peer_id)| ManifestValidatorBinding {
+            validator: validator.clone(),
+            peer_id: peer_id.clone(),
+            torii_url: None,
+        })
+        .collect::<Vec<_>>();
     install_lane_manifest_registry_with_bindings(
         &state,
         lane_id,
         dataspace_id,
-        &(validators.clone()),
-        validators
-            .iter()
-            .zip(&bound_peers)
-            .map(|(validator, peer_id)| ManifestValidatorBinding {
-                validator: validator.clone(),
-                peer_id: peer_id.clone(),
-                torii_url: None,
-            })
-            .collect(),
+        &validators,
+        bindings.clone(),
+    );
+    assert_eq!(
+        state.manifest_lane_validator_bindings(lane_id),
+        bindings,
+        "explicit peer assignments must stay paired with their validator accounts"
     );
     bound_peers.sort();
     assert_eq!(
@@ -16455,11 +16478,9 @@ state_test! { sync authoritative_lane_validator_accounts_use_explicit_manifest_p
         bound_peers,
         "explicit manifest binding should supply the authoritative peer"
     );
-    let mut actual_validators = state.authoritative_lane_validator_accounts(lane_id);
-    actual_validators.sort();
-    validators.sort();
     assert_eq!(
-        actual_validators, validators,
+        state.authoritative_lane_validator_accounts(lane_id),
+        validators,
         "account authority must follow explicit manifest peer bindings instead of inferring the validator account signatory as a peer"
     );
     assert!(
@@ -23832,137 +23853,137 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
                 .expect("hosted-service reporter placement"),
             placement_reconciled_at_ms: reporter_placement.reconciled_at_ms,
         };
-    let mut pre_rollover_lease = deployment
+    // A stateful Inrou slot keeps its exact placement for the whole lease, and
+    // the manifest admits only Alice, so every reporting row belongs to its own
+    // retained revision of that one slot. Revision `index` opens and finalizes
+    // its reporter; the revision after the last full row opens the next epoch.
+    let checkpoint_limit =
+        iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1;
+    let revisions = (0..=checkpoint_limit)
+        .map(|index| {
+            let mut revision = bundle.clone();
+            if index > 0 {
+                revision.service.service_version =
+                    format!("{}-r{index:04}", bundle.service.service_version);
+            }
+            revision
+        })
+        .collect::<Vec<_>>();
+    let assignment_for = |revision: &SoraDeploymentBundleV1| {
+        let mut assignment = reporter_assignment.clone();
+        assignment
+            .service_version
+            .clone_from(&revision.service.service_version);
+        assignment
+    };
+    let mut lease = deployment
         .service_lease
         .clone()
         .expect("hosted-service fixture lease");
     let mut rollover_history = vec![deploy_event.clone()];
-    // The manifest admits only Alice. Vary the placement incarnation and keep
-    // the original validator, peer and guest image for every checkpoint.
-    let mut historical_incarnations =
-        (0..iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1)
-            .map(|index| {
-                Hash::new(
-                    u64::try_from(index)
-                        .expect("checkpoint index fits u64")
-                        .to_le_bytes(),
-                )
-            })
-            .collect::<Vec<_>>();
-    historical_incarnations.sort_unstable();
-    for (index, incarnation) in historical_incarnations.into_iter().enumerate() {
-        let mut assignment = reporter_assignment.clone();
-        assignment.placement.placement_incarnation = incarnation;
-        let index = u64::try_from(index).expect("checkpoint index fits u64");
-        let block_height = 2_u64
-            .checked_add(index)
-            .expect("fixture block height");
-        let open_sequence = 2_u64
-            .checked_add(index.checked_mul(2).expect("fixture audit sequence"))
-            .expect("fixture audit sequence");
-        pre_rollover_lease.egress_reporter_checkpoints.push(
-            iroha_data_model::soracloud::SoraServiceLeaseEgressCheckpointV1 {
-                reporting_epoch: 1,
-                assignment: assignment.clone(),
-                accounted_egress_bytes: 0,
-                last_updated_height: block_height,
-                finalize_reporter: false,
-            },
-        );
-        pre_rollover_lease
-            .refresh_accounted_egress_bytes()
-            .expect("historical reporter aggregate");
-        let mut open_event = deploy_event.clone();
-        open_event.sequence = open_sequence;
-        open_event.block_height = block_height;
-        open_event.block_timestamp_ms = block_height.saturating_mul(1_000);
-        open_event.action =
-            iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseUsage;
-        open_event.from_version = Some(bundle.service.service_version.clone());
-        open_event.lease_usage = Some(
-            iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
-                schema_version:
-                    iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
-                reporting_epoch: 1,
-                assignment: assignment.clone(),
-                replica_accounted_egress_bytes: 0,
-                finalize_reporter: false,
-            },
-        );
-        open_event.service_lease_commitment = Some(
-            iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(
-                &pre_rollover_lease,
-            ),
-        );
-        open_event
-            .validate()
-            .expect("historical reporter opener audit fixture");
-        rollover_history.push(open_event);
-
-        let checkpoint = pre_rollover_lease
-            .egress_reporter_checkpoints
-            .iter_mut()
-            .find(|checkpoint| checkpoint.assignment == assignment)
-            .expect("newly opened historical reporter checkpoint");
+    let mut sequence = 1_u64;
+    let mut last_rollout = None;
+    for (index, revision) in revisions.iter().enumerate() {
+        let version = &revision.service.service_version;
+        let generation = u64::try_from(index + 1).expect("fixture process generation");
+        if index > 0 {
+            sequence += 1;
+            let baseline_version = &revisions[index - 1].service.service_version;
+            let mut upgrade = sample_snapshot_service_audit_event(revision, sequence);
+            upgrade.action = iroha_data_model::soracloud::SoraServiceLifecycleActionV1::Upgrade;
+            upgrade.from_version = Some(baseline_version.clone());
+            upgrade.process_generation = generation;
+            upgrade.service_lease_commitment = Some(
+                iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(&lease),
+            );
+            upgrade.rollout_state = Some(iroha_data_model::soracloud::SoraServiceRolloutStateV1 {
+                schema_version: iroha_data_model::soracloud::SORA_SERVICE_ROLLOUT_STATE_VERSION_V1,
+                rollout_handle: format!("{}:rollout:{sequence}", revision.service.service_name),
+                baseline_version: baseline_version.clone(),
+                candidate_version: version.clone(),
+                canary_percent: 0,
+                traffic_percent: 100,
+                stage: iroha_data_model::soracloud::SoraRolloutStageV1::Promoted,
+                health_failures: 0,
+                max_health_failures: revision.service.rollout.automatic_rollback_failures.get(),
+                health_window_secs: revision.service.rollout.health_window_secs.get(),
+                created_sequence: sequence,
+                updated_sequence: sequence,
+            });
+            upgrade.validate().expect("promoted revision upgrade audit fixture");
+            last_rollout.clone_from(&upgrade.rollout_state);
+            rollover_history.push(upgrade);
+        }
+        if index == checkpoint_limit {
+            break;
+        }
+        let assignment = assignment_for(revision);
         let terminal_bytes = u64::from(index == 0);
-        let terminal_block_height = block_height
-            .checked_add(1)
-            .expect("fixture terminal block height");
-        checkpoint.accounted_egress_bytes = terminal_bytes;
-        checkpoint.finalize_reporter = true;
-        checkpoint.last_updated_height = terminal_block_height;
-        pre_rollover_lease
-            .refresh_accounted_egress_bytes()
-            .expect("historical terminal reporter aggregate");
-        let mut terminal_event = deploy_event.clone();
-        terminal_event.sequence = open_sequence
-            .checked_add(1)
-            .expect("fixture terminal audit sequence");
-        terminal_event.block_height = terminal_block_height;
-        terminal_event.block_timestamp_ms = terminal_block_height.saturating_mul(1_000);
-        terminal_event.action =
-            iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseUsage;
-        terminal_event.from_version = Some(bundle.service.service_version.clone());
-        terminal_event.lease_usage = Some(
-            iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
-                schema_version:
-                    iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
+        for terminal in [false, true] {
+            sequence += 1;
+            if terminal {
+                let checkpoint = lease
+                    .egress_reporter_checkpoints
+                    .last_mut()
+                    .expect("this revision's open reporter checkpoint");
+                checkpoint.accounted_egress_bytes = terminal_bytes;
+                checkpoint.finalize_reporter = true;
+                checkpoint.last_updated_height = sequence;
+            } else {
+                lease.egress_reporter_checkpoints.push(
+                    iroha_data_model::soracloud::SoraServiceLeaseEgressCheckpointV1 {
+                        reporting_epoch: 1,
+                        assignment: assignment.clone(),
+                        accounted_egress_bytes: 0,
+                        last_updated_height: sequence,
+                        finalize_reporter: false,
+                    },
+                );
+            }
+            lease
+                .refresh_accounted_egress_bytes()
+                .expect("historical reporter aggregate");
+            let mut usage = sample_snapshot_service_audit_event(revision, sequence);
+            usage.action = iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseUsage;
+            usage.from_version = Some(version.clone());
+            usage.process_generation = generation;
+            usage.lease_usage = Some(iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
+                schema_version: iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
                 reporting_epoch: 1,
-                assignment,
-                replica_accounted_egress_bytes: terminal_bytes,
-                finalize_reporter: true,
-            },
-        );
-        terminal_event.service_lease_commitment = Some(
-            iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(
-                &pre_rollover_lease,
-            ),
-        );
-        terminal_event
-            .validate()
-            .expect("historical reporter terminal audit fixture");
-        rollover_history.push(terminal_event);
+                assignment: assignment.clone(),
+                replica_accounted_egress_bytes: if terminal { terminal_bytes } else { 0 },
+                finalize_reporter: terminal,
+            });
+            usage.service_lease_commitment = Some(
+                iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(&lease),
+            );
+            usage.validate().expect("historical reporter usage audit fixture");
+            rollover_history.push(usage);
+        }
     }
-    let rollover_height = 2_u64
-        .checked_add(
-            u64::try_from(
-                iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
-            )
-            .expect("checkpoint limit fits u64"),
-        )
-        .expect("rollover fixture block height");
-    let mut rolled_deployment = deployment;
-    let lease = rolled_deployment
+    assert_eq!(lease.egress_reporter_checkpoints.len(), checkpoint_limit);
+    let active = revisions.last().expect("the successor revision");
+    let active_generation =
+        u64::try_from(revisions.len()).expect("fixture process generation");
+    sequence += 1;
+    let rollover_height = sequence;
+    let mut rolled_deployment = sample_snapshot_hosted_service_deployment(active);
+    rolled_deployment.revision_count =
+        u32::try_from(revisions.len()).expect("fixture revision count");
+    rolled_deployment.process_generation = active_generation;
+    rolled_deployment.process_started_sequence = rollover_height - 1;
+    rolled_deployment.last_rollout = last_rollout;
+    let rolled_lease = rolled_deployment
         .service_lease
         .as_mut()
         .expect("hosted-service fixture lease");
-    lease.reporting_epoch = 2;
-    lease.settled_egress_bytes = settled_egress_bytes;
-    lease.accounted_egress_bytes = settled_egress_bytes;
-    lease.egress_reporter_checkpoints = vec![
+    rolled_lease.reporting_epoch = 2;
+    rolled_lease.settled_egress_bytes = settled_egress_bytes;
+    rolled_lease.accounted_egress_bytes = settled_egress_bytes;
+    rolled_lease.egress_reporter_checkpoints = vec![
         iroha_data_model::soracloud::SoraServiceLeaseEgressCheckpointV1 {
             reporting_epoch: 2,
-            assignment: reporter_assignment.clone(),
+            assignment: assignment_for(active),
             accounted_egress_bytes: 0,
             last_updated_height: rollover_height,
             finalize_reporter: false,
@@ -23971,28 +23992,17 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
     rolled_deployment
         .validate()
         .expect("post-rollover deployment fixture remains valid");
-    let mut rollover_event = deploy_event.clone();
-    rollover_event.sequence = 2_u64
-        .checked_add(
-            u64::try_from(
-                iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
-            )
-            .expect("checkpoint limit fits u64")
-            .checked_mul(2)
-            .expect("rollover fixture audit sequence"),
-        )
-        .expect("rollover audit sequence");
-    rollover_event.block_height = rollover_height;
-    rollover_event.block_timestamp_ms = rollover_height.saturating_mul(1_000);
+    let mut rollover_event = sample_snapshot_service_audit_event(active, rollover_height);
     rollover_event.action =
         iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseReportingEpochRollover;
-    rollover_event.from_version = Some(bundle.service.service_version.clone());
+    rollover_event.from_version = Some(active.service.service_version.clone());
+    rollover_event.process_generation = active_generation;
     rollover_event.lease_usage = Some(
         iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
             schema_version:
                 iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
             reporting_epoch: 2,
-            assignment: reporter_assignment,
+            assignment: assignment_for(active),
             replica_accounted_egress_bytes: 0,
             finalize_reporter: false,
         },
@@ -24013,13 +24023,11 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
             previous_reporting_epoch: 1,
             new_reporting_epoch: 2,
             reporter_account_id: ALICE_ID.clone(),
-            active_service_version: bundle.service.service_version.clone(),
+            active_service_version: active.service.service_version.clone(),
             replica_slot: 1,
             placement_incarnation: Hash::new(b"placement-1"),
-            finalized_checkpoint_count: u32::try_from(
-                iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
-            )
-            .expect("checkpoint limit fits u32"),
+            finalized_checkpoint_count: u32::try_from(checkpoint_limit)
+                .expect("checkpoint limit fits u32"),
             settled_egress_bytes_delta: settled_egress_bytes,
             settled_egress_bytes,
         },
@@ -24027,8 +24035,22 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
     rollover_event
         .validate()
         .expect("canonical rollover audit fixture remains valid");
+    let world_with_revisions = |deployment: SoraServiceDeploymentStateV1,
+                                events: Vec<iroha_data_model::soracloud::SoraServiceAuditEventV1>| {
+        let mut world = world_with(deployment, events);
+        for revision in &revisions {
+            world.soracloud_service_revisions.insert(
+                (
+                    revision.service.service_name.as_ref().to_owned(),
+                    revision.service.service_version.clone(),
+                ),
+                revision.clone(),
+            );
+        }
+        world
+    };
     rollover_history.push(rollover_event.clone());
-    let canonical_rollover = norito::json::to_value(&snapshot_state_from_world(world_with(
+    let canonical_rollover = norito::json::to_value(&snapshot_state_from_world(world_with_revisions(
         rolled_deployment.clone(),
         rollover_history.clone(),
     )))
@@ -24042,7 +24064,7 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
         .expect("hosted-service fixture lease")
         .egress_reporter_checkpoints
         .clear();
-    let missing_opener = norito::json::to_value(&snapshot_state_from_world(world_with(
+    let missing_opener = norito::json::to_value(&snapshot_state_from_world(world_with_revisions(
         rolled_deployment,
         rollover_history,
     )))
@@ -28089,6 +28111,11 @@ state_test! { sync raw_ivm_trigger_enforces_entrypoint_authorization_before_argu
             contract_address.clone(),
             ALICE_ID.clone(),
         );
+        assert!(stx.world.accounts.get(&contract_subject).is_some());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&contract_subject),
+            Some(&contract_address)
+        );
         activate_instance(&ALICE_ID, contract_address.clone(), 1, code_hash, &mut stx)
             .expect("activate raw trigger contract");
         let mut callback_metadata = Metadata::default();
@@ -28574,6 +28601,11 @@ state_test! { sync contract_call_trigger_enforces_entrypoint_and_hold_before_arg
             contract_address.clone(),
             ALICE_ID.clone(),
         );
+        assert!(stx.world.accounts.get(&contract_subject).is_some());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&contract_subject),
+            Some(&contract_address)
+        );
         activate_instance(&ALICE_ID, contract_address.clone(), 1, code_hash, &mut stx)
             .expect("activate contract instance");
         let callback = stx.world.triggers.by_call_triggers().get(&trigger_id)
@@ -28884,6 +28916,11 @@ state_test! { sync execute_data_trigger_supports_alias_resolve_and_json_amount_t
         stx.world.bind_inactive_contract_subject_for_testing(
             contract_address.clone(),
             ALICE_ID.clone(),
+        );
+        assert!(stx.world.accounts.get(&contract_subject).is_some());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&contract_subject),
+            Some(&contract_address)
         );
         activate_instance(&ALICE_ID, contract_address.clone(), 1, code_hash, &mut stx)
             .expect("activate alias-transfer callback contract");

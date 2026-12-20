@@ -191,42 +191,22 @@ pub(crate) fn priced_signature_preimage<T: norito::NoritoSerialize>(
 
 /// JSON codec of a fixed two-element array.
 ///
-/// Norito's general JSON array implementation is byte-specific. The binary
-/// and Rust representations stay fixed at two, and a different JSON arity is
-/// refused before any item is parsed.
+/// Write the pair as a JSON array and reject any other length before parsing
+/// either item. The binary representation stays fixed at two.
 pub(crate) mod two_items_json {
     use norito::json::{
         BoundedJsonError, Error, JsonDeserialize, JsonSerialize, JsonWriteSink, Parser,
     };
 
     pub(crate) fn serialize<T: JsonSerialize>(values: &[T; 2], out: &mut String) {
-        out.push('[');
-        for (index, value) in values.iter().enumerate() {
-            if index != 0 {
-                out.push(',');
-            }
-            value.json_serialize(out);
-        }
-        out.push(']');
+        values.as_slice().json_serialize(out);
     }
 
     pub(crate) fn serialize_bounded<T: JsonSerialize>(
         values: &[T; 2],
         out: &mut dyn JsonWriteSink,
     ) -> Result<(), BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| {
-            out.push('[')?;
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    out.push(',')?;
-                }
-                value.json_serialize_to(out)?;
-            }
-            out.push(']')
-        })();
-        out.end_container();
-        result
+        values.as_slice().json_serialize_to(out)
     }
 
     pub(crate) fn deserialize<T: JsonDeserialize>(

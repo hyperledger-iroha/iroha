@@ -208,6 +208,7 @@ impl<V: ClusterRoster> Cluster<V> {
             Box::new(self.v.crypto().clone()),
             node.budget.clone(),
             self.now,
+            &[],
         )
         .expect("valid configuration");
         self.nodes[i].core = Some(core);

@@ -1023,11 +1023,10 @@ async fn check_last_dispatch(cause: ApprovalFailure) {
                 "preflight changed the seventh uncertain dispatch"
             );
         }
-        // The local refusal defers the last dispatch by one turn.
-        let expected = if turn == bound {
-            bound - 1
-        } else {
-            turn.min(bound)
+        let expected = match turn.cmp(&bound) {
+            std::cmp::Ordering::Less => turn,
+            std::cmp::Ordering::Equal => bound - 1,
+            std::cmp::Ordering::Greater => bound,
         };
         assert_eq!(operation.attempts[0].dispatch_ordinal, expected);
         assert_eq!(operation.attempts[0].possible_admissions, expected);

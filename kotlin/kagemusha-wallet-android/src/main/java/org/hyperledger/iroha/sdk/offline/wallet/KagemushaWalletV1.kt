@@ -392,6 +392,11 @@ class KagemushaWalletV1 internal constructor(handle: Long) : Closeable, Kagemush
         if (retained.status == 32) return null
         return setup(retained.feeClaimInput(beneficiary)).feeClaimOriginal()
     }
+    /** Convert an already held Payment and completed Request for the historical beneficiary.
+     * Native checks their exact bindings. This reads no retained fee claim and submits nothing. */
+    fun heldFeeClaimTransport(payment: ByteArray, request: ByteArray, beneficiary: ByteArray): ByteArray =
+        setup(KagemushaWalletSetupInputV1(60, first = payment, second = request, third = beneficiary)).feeClaimOriginal()
+
     /** Protected native Load epoch, retaining older committees for delayed receipts. */
     fun epochProgress(): KagemushaWalletEpochProgressV1 =
         KagemushaWalletEpochProgressV1(setup(KagemushaWalletSetupInputV1(52)))

@@ -155,8 +155,6 @@ pub enum SoraProfile {
     PrivateSbp,
     /// Central Bank of the UAE restricted dataspace defaults.
     PrivateCbuae,
-    /// Bank of Papua New Guinea restricted local dataspace defaults.
-    PrivateBpng,
     /// Public dataspace (Nexus) defaults.
     Nexus,
 }
@@ -324,9 +322,6 @@ pub(crate) const LOCALNET_NEXUS_DOMAIN: &str = "nexus.universal";
 const LOCALNET_IVM_DOMAIN: &str = "ivm.universal";
 const LOCALNET_UNIVERSAL_DOMAIN: &str = "universal.universal";
 const LOCALNET_REQUESTED_ASSET_INITIAL_QUANTITY: u64 = 1_000_000_000;
-const LOCALNET_BPNG_DATASPACE_ID: u64 = 8_648_377_547_929_788_715;
-/// Isolated private-BPNG localnet placement, matching the public Taira BPNG lane.
-const LOCALNET_BPNG_LANE_INDEX: u32 = 5;
 /// Fresh SORA Taira catalog: universal lanes 0-2 plus one lane per participant dataspace.
 const TAIRA_LANE_COUNT: i64 = 8;
 /// How one fresh SORA Taira participant lane admits its validators.
@@ -383,15 +378,15 @@ const TAIRA_PARTICIPANT_LANES: [TairaParticipantLane; 5] = [
         dataspace_description: "Bank of Israel mobile-wallet restricted dataspace",
         lane_description: "Bank of Israel mobile-wallet restricted lane",
     },
-    // BPNG is public: it has no manifest or account route, and its traffic routes by target
-    // dataspace to its own stake-elected validator pool.
+    // The open test data space has its own stake-elected pool and routes by target.
+    // Existing networks keep their committed catalog and signed data space identities.
     TairaParticipantLane {
-        alias: "bpng",
-        lane_index: LOCALNET_BPNG_LANE_INDEX,
+        alias: "public",
+        lane_index: 5,
         admission: TairaLaneAdmission::Public,
         account_route: false,
-        dataspace_description: "Bank of Papua New Guinea public dataspace",
-        lane_description: "Bank of Papua New Guinea public lane",
+        dataspace_description: "Public test data space",
+        lane_description: "Public test lane",
     },
     TairaParticipantLane {
         alias: "cbsi",
@@ -521,28 +516,7 @@ const CBUAE_TRANSFER_ROUTES: &[PrivateDataspaceRoute] = &[PrivateDataspaceRoute 
     matcher: "transfer::asset@cbuae",
     description: "Route transfer destination alias scope cbuae to the CBUAE lane",
 }];
-const BPNG_ACCOUNT_ROUTES: &[PrivateDataspaceRoute] = &[
-    PrivateDataspaceRoute {
-        matcher: "*@bpng",
-        description: "Route BPNG authority traffic to the BPNG lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "*@mibank.bpng",
-        description: "Route MiBank alias-scope traffic inside the BPNG dataspace to the BPNG lane",
-    },
-];
-const BPNG_TRANSFER_ROUTES: &[PrivateDataspaceRoute] = &[
-    PrivateDataspaceRoute {
-        matcher: "transfer::asset@bpng",
-        description: "Route transfer destination alias scope bpng to the BPNG lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "transfer::asset@mibank.bpng",
-        description: "Route transfer destination alias scope mibank.bpng inside the BPNG dataspace to the BPNG lane",
-    },
-];
 const SBP_BOOTSTRAP_DOMAINS: &[&str] = &["hbl.sbp", "ubl.sbp"];
-const BPNG_BOOTSTRAP_DOMAINS: &[&str] = &["mibank.bpng"];
 fn private_dataspace_spec(sora_profile: Option<SoraProfile>) -> Option<PrivateDataspaceSpec> {
     match sora_profile? {
         SoraProfile::Dataspace => Some(PrivateDataspaceSpec {
@@ -572,15 +546,6 @@ fn private_dataspace_spec(sora_profile: Option<SoraProfile>) -> Option<PrivateDa
             account_routes: CBUAE_ACCOUNT_ROUTES,
             transfer_routes: CBUAE_TRANSFER_ROUTES,
         }),
-        SoraProfile::PrivateBpng => Some(PrivateDataspaceSpec {
-            alias: "bpng",
-            id: LOCALNET_BPNG_DATASPACE_ID,
-            lane_index: LOCALNET_BPNG_LANE_INDEX,
-            dataspace_description: "Bank of Papua New Guinea dataspace",
-            lane_description: "Bank of Papua New Guinea private lane",
-            account_routes: BPNG_ACCOUNT_ROUTES,
-            transfer_routes: BPNG_TRANSFER_ROUTES,
-        }),
         SoraProfile::Nexus => None,
     }
 }
@@ -592,7 +557,6 @@ fn localnet_uses_alias_multilane_catalog(sora_profile: Option<SoraProfile>) -> b
                 | SoraProfile::Dataspace
                 | SoraProfile::PrivateSbp
                 | SoraProfile::PrivateCbuae
-                | SoraProfile::PrivateBpng
         )
     )
 }
@@ -977,7 +941,7 @@ pub fn generate_network_with_faucet<T: Write>(
         &chain_id,
         localnet_staking_policy(&genesis_public_key, Some(sora_profile), taira)?,
     )?;
-    genesis = append_localnet_private_root_admission_policy(genesis, &chain_id)?;
+    genesis = append_private_root_admission_policy(genesis)?;
     genesis = append_localnet_service_accounts(
         genesis,
         &[
@@ -1054,7 +1018,7 @@ pub fn generate_network_with_faucet<T: Write>(
         localnet_alias_setup_request(&genesis_account_id, &client_identity.account_id, taira)?;
     let append_alias_setup_to_current_transaction = matches!(
         sora_profile,
-        SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae | SoraProfile::PrivateBpng
+        SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae
     );
     genesis = append_localnet_alias_setup(
         genesis,
@@ -1501,12 +1465,7 @@ fn localnet_dataspace_catalog(
                 "Nexus service alias dataspace",
             ),
         ],
-        Some(
-            SoraProfile::Dataspace
-            | SoraProfile::PrivateSbp
-            | SoraProfile::PrivateCbuae
-            | SoraProfile::PrivateBpng,
-        )
+        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
         | None => Vec::new(),
     };
     if let Some(spec) = private_dataspace_spec(sora_profile) {
@@ -1636,7 +1595,7 @@ fn localnet_lane_catalog(
     }
     let private_profile = matches!(
         sora_profile,
-        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae | SoraProfile::PrivateBpng)
+        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
     );
     let mut lane_specs = if private_profile {
         vec![
@@ -1732,12 +1691,7 @@ fn localnet_lane_catalog(
             ]);
             LOCALNET_NEXUS_ALIAS_LANE_COUNT
         }
-        Some(
-            SoraProfile::Dataspace
-            | SoraProfile::PrivateSbp
-            | SoraProfile::PrivateCbuae
-            | SoraProfile::PrivateBpng,
-        ) => {
+        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae) => {
             let spec = private_dataspace_spec(sora_profile)
                 .expect("private dataspace profile must have a typed specification");
             lane_specs.push((
@@ -1870,7 +1824,7 @@ fn localnet_routing_policy(sora_profile: Option<SoraProfile>, taira: bool) -> Op
             }));
             rules
         }
-        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae | SoraProfile::PrivateBpng) => {
+        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae) => {
             let spec = private_dataspace_spec(sora_profile)
                 .expect("private dataspace profile must have a typed specification");
             let mut rules = spec
@@ -1946,12 +1900,7 @@ fn localnet_public_validator_lanes(sora_profile: Option<SoraProfile>, taira: boo
             lanes.push(LaneId::new(LOCALNET_PAYNET_ALIAS_LANE_INDEX));
             lanes.push(LaneId::new(LOCALNET_CBUAE_ALIAS_LANE_INDEX));
         }
-        Some(
-            SoraProfile::Dataspace
-            | SoraProfile::PrivateSbp
-            | SoraProfile::PrivateCbuae
-            | SoraProfile::PrivateBpng,
-        )
+        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
         | None => {}
     }
     lanes
@@ -2737,10 +2686,22 @@ fn render_peer_config(
                 .expect("LOCALNET_TORII_MAX_CONTENT_LEN fits i64"),
         ),
     );
-    // Generated localnet and prepared-Compose bundles do not yet project an
-    // immutable prover-key directory into every validator container.
-    // TODO: enable this profile once the key directory is captured and mounted.
-    torii.insert("zk_prover_enabled".into(), Value::Boolean(false));
+    // Native Taira can use registry keys immediately. Keep any file-backed
+    // keys under the same peer-specific root as the worker's reports.
+    // Prepared Compose has no immutable key mount for its localnet peers.
+    torii.insert("zk_prover_enabled".into(), Value::Boolean(taira));
+    if taira {
+        torii.insert(
+            "zk_prover_keys_dir".into(),
+            Value::String(
+                storage_paths
+                    .torii
+                    .join("zk_prover/keys")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        );
+    }
     if mcp_enabled {
         let mut mcp = Table::new();
         mcp.insert("enabled".into(), Value::Boolean(true));
@@ -3048,16 +3009,12 @@ pub(crate) fn localnet_npos_stake_amount(
         .map_or_else(|| requested.clone(), |params| params.min_self_bond);
     Ok(requested.max(min_self_bond).max(Quantity::from(1_u64)))
 }
-fn append_localnet_private_root_admission_policy(
+fn append_private_root_admission_policy(
     genesis: RawGenesisTransaction,
-    chain_id: &str,
 ) -> Result<RawGenesisTransaction> {
-    // Parent admission is explicitly enabled only on disposable global localnets.
-    // Public Taira requires its own qualified operator release; child roots cannot
-    // admit descendants through the global parent registry.
-    if chain_id == PUBLIC_TAIRA_CHAIN_ID
-        || genesis.sumeragi_context_parameters().root_scope != SumeragiRootScope::Global
-    {
+    // Fresh Taira and disposable global roots share the same bounded registry.
+    // Private roots cannot admit descendants.
+    if genesis.sumeragi_context_parameters().root_scope != SumeragiRootScope::Global {
         return Ok(genesis);
     }
     let policy = PrivateDataspaceAdmissionPolicy {
@@ -3216,7 +3173,7 @@ pub(crate) fn append_peer_pop(
 /// Every non-zero catalog lane becomes a fixed native lane of its catalog dataspace, served by
 /// the complete genesis topology (canonical committee order, genesis `PoPs`). Only the catalog's
 /// account-matcher routes are carried over; instruction-only routes are not, and a dataspace
-/// without an account route (the Public BPNG dataspace) routes by target dataspace. Without
+/// without an account route routes by target dataspace. Without
 /// this policy a dataspace-targeted transaction has no execution route, and light clients
 /// refuse a genesis that does not set exactly one policy (`verify_genesis_dataspace_v1`).
 /// Single-lane catalogs and private roots are unchanged.
@@ -3941,7 +3898,6 @@ fn append_private_dataspace_genesis_bootstrap_for_client(
     let domains: &[&str] = match sora_profile {
         Some(SoraProfile::PrivateSbp) => SBP_BOOTSTRAP_DOMAINS,
         Some(SoraProfile::PrivateCbuae) => &[],
-        Some(SoraProfile::PrivateBpng) => BPNG_BOOTSTRAP_DOMAINS,
         _ => return Ok(genesis),
     };
     let spec = private_dataspace_spec(sora_profile)
@@ -4564,6 +4520,7 @@ fn generated_config_parameter_name(id: &iroha_config::base::ParameterId) -> Opti
                 "api_high_load_tx_threshold",
                 "max_content_len",
                 "zk_prover_enabled",
+                "zk_prover_keys_dir",
             ],
         ),
         (
@@ -4990,6 +4947,7 @@ fn validate_private_beacon_state(
                 .as_ref()
                 == paths.soranet_ticket_revocations.to_string_lossy()
             && config.torii.data_dir == paths.torii
+            && config.torii.zk_prover_keys_dir == paths.torii.join("zk_prover/keys")
             && config.torii.da_ingest.replay_cache_store_dir == paths.torii_da_replay_cache
             && config.torii.da_ingest.manifest_store_dir == paths.torii_da_manifests
             && config.torii.sorafs_storage.data_dir == paths.sorafs
@@ -5008,6 +4966,7 @@ fn validate_private_beacon_state(
         &paths.da_store,
         &paths.streaming_sessions,
         &paths.torii,
+        &config.torii.zk_prover_keys_dir,
         &paths.torii_da_replay_cache,
         &paths.torii_da_manifests,
         &paths.sorafs,
@@ -5472,12 +5431,16 @@ mod private_beacon_launch_tests {
             .into_owned()
             .into();
         config.torii.data_dir = paths.torii.clone();
+        config.torii.zk_prover_keys_dir = paths.torii.join("zk_prover/keys");
         config.torii.da_ingest.replay_cache_store_dir = paths.torii_da_replay_cache.clone();
         config.torii.da_ingest.manifest_store_dir = paths.torii_da_manifests.clone();
         config.torii.sorafs_storage.data_dir = paths.sorafs.clone();
         config.torii.sorafs_por.state_dir = paths.sorafs_por.clone();
         *config.snapshot.store_dir.value_mut() = paths.kura.join("snapshot");
         validate_private_beacon_state(&config, &network, 0).unwrap();
+        config.torii.zk_prover_keys_dir = paths.state.join("other-keys");
+        assert!(validate_private_beacon_state(&config, &network, 0).is_err());
+        config.torii.zk_prover_keys_dir = paths.torii.join("zk_prover/keys");
         config.sumeragi.records_dir = PathBuf::from("/var/lib/taira/serving/sumeragi-records");
         assert!(validate_private_beacon_state(&config, &network, 0).is_err());
         config.sumeragi.records_dir = paths.state.join(LOCALNET_SUMERAGI_RECORDS_DIR);
@@ -7136,7 +7099,7 @@ pub(crate) fn localnet_ephemeral_identity(
     )
 }
 
-fn localnet_identity_with_algorithm(
+pub(crate) fn localnet_identity_with_algorithm(
     base_seed: Option<&[u8]>,
     identity_label: &[u8],
     algorithm: iroha_crypto::Algorithm,

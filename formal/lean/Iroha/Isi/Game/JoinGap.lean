@@ -53,7 +53,7 @@ def crypto : Crypto where
 
 def kernel : Kernel Unit := ⟨fun _ _ _ => ([], ()), fun _ _ _ _ => true, fun _ _ _ => (),
   fun _ _ _ => true⟩
-def ctx : Ctx Unit := ⟨10, 0, crypto, kernel, host, none⟩
+def ctx : Ctx Unit := ⟨10, 0, crypto, kernel, host, ⟨none, .dormant⟩⟩
 
 def manifest : Manifest :=
   ⟨1, 0, 0, [], 2, 4, 1, 1, 1, 1, .anyone, .noPayout⟩

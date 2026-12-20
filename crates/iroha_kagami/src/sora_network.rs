@@ -77,8 +77,6 @@ pub enum PrivateDataspaceArg {
     Sbp,
     /// Central Bank of the UAE dataspace (id 12, lane 4).
     Cbuae,
-    /// Bank of Papua New Guinea local dataspace (id 8648377547929788715, lane 5).
-    Bpng,
 }
 fn resolve_sora_profile(
     profile: SoraProfileArg,
@@ -90,9 +88,6 @@ fn resolve_sora_profile(
         (SoraProfileArg::Dataspace, Some(PrivateDataspaceArg::Sbp)) => Ok(SoraProfile::PrivateSbp),
         (SoraProfileArg::Dataspace, Some(PrivateDataspaceArg::Cbuae)) => {
             Ok(SoraProfile::PrivateCbuae)
-        }
-        (SoraProfileArg::Dataspace, Some(PrivateDataspaceArg::Bpng)) => {
-            Ok(SoraProfile::PrivateBpng)
         }
         (SoraProfileArg::Nexus, Some(_)) => Err(eyre!(
             "`--private-dataspace` requires `--profile dataspace`"
@@ -245,7 +240,6 @@ mod tests {
         for (name, expected) in [
             ("sbp", SoraProfile::PrivateSbp),
             ("cbuae", SoraProfile::PrivateCbuae),
-            ("bpng", SoraProfile::PrivateBpng),
         ] {
             let parsed = TestArgs::try_parse_from([
                 "kagami-sora-network-test",

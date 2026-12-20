@@ -542,6 +542,184 @@ fn funded_native_leg_destination_reset_retains_backing_and_rechecks_original_fra
 }
 
 #[test]
+fn partial_native_leg_rejects_substituted_frame_and_retains_original_graph_through_retry() {
+    let original = leg(single(1), multisig(3), Quantity::from(u128::MAX));
+    let mut frame = norito::encode_canonical(&original).unwrap();
+    let identity = (frame.as_ptr() as usize, frame.len());
+    let graph = exact_retained(&original);
+    let pool = AllocationBudget::new(controls() + graph);
+    let foreign = AllocationBudget::new(pool.limit_bytes());
+    // Both 50-byte commitments are inline. The first allocation after the
+    // workspace is the exact native backing for the amount's digits.
+    let blocker = pool.try_reserve_bytes(graph).unwrap();
+    let mut pending = PendingAmxTransferLegDecodeV1::new(&frame, &pool);
+    let Err(Error::Allocation(ChargedBufferError::Admission(refusal))) = pending.decode(&frame)
+    else {
+        panic!("expected an original-pool refusal at the amount");
+    };
+    let digits = original.amount.admission_clone_layout().unwrap();
+    assert_eq!(refusal, pool.try_reserve(digits).unwrap_err());
+    let replacement = frame.clone();
+    for substitute in [&replacement[..], &frame[..frame.len() - 1]] {
+        assert!(matches!(
+            pending.decode(substitute),
+            Err(Error::Invariant("original native AMX leg source changed"))
+        ));
+    }
+    // The same address and length are insufficient if the bytes changed.
+    *frame.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        pending.decode(&frame),
+        Err(Error::Invariant("original native AMX leg source changed"))
+    ));
+    *frame.last_mut().unwrap() ^= 1;
+    assert_eq!(pending.original_source_identity(), identity);
+    assert_eq!(
+        pending.destination.source.complete.as_ref(),
+        Some(&original.source)
+    );
+    assert_eq!(
+        pending.destination.receiver.as_ref(),
+        Some(&original.destination)
+    );
+    assert!(pending.destination.amount.is_none());
+    assert!(pending.destination.complete.is_none());
+    assert!(pending.belongs_to(&pool));
+    assert!(!pending.belongs_to(&foreign));
+    assert_eq!(pool.try_reserve(digits).unwrap_err(), refusal);
+    drop(blocker);
+
+    pending.decode(&frame).unwrap();
+    assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+    // A refund and reacquisition would change this generation even if the
+    // byte total stayed identical. Keep the digits and controls through handoff.
+    let occupied = pool.try_reserve(digits).unwrap_err();
+    assert!(matches!(
+        pending.try_decode_retained(&replacement),
+        Err(Error::Invariant("original native AMX leg source changed"))
+    ));
+    let complete = pending.try_decode_retained(&frame).unwrap();
+    drop(pending);
+    assert_eq!(complete.canonical(), &original);
+    assert!(complete.belongs_to(&pool));
+    assert!(!complete.belongs_to(&foreign));
+    assert_eq!(complete.allocation_bytes(), Some(graph + controls()));
+    assert_eq!(pool.try_reserve(digits).unwrap_err(), occupied);
+    drop(complete);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_original_backing() {
+    let original = leg(multisig(1), single(5), Quantity::from(u128::MAX));
+    let frame = norito::encode_canonical(&original).unwrap();
+    let limits = norito::canonical_decode_limits(frame.len());
+    let (ordinary, census) = ncore::with_decode_limits_measured(limits, || {
+        norito::decode_canonical::<AmxTransferLegV1>(&frame)
+    });
+    assert_eq!(ordinary.unwrap(), original);
+    let graph = exact_retained(&original);
+    let context_bytes = DecodeBudgetContext::allocation_layout().size();
+    let pool = AllocationBudget::new(context_bytes + controls() + graph);
+    let outer = DecodeBudgetContext::try_new_owned(
+        DecodeLimits::new(
+            limits.max_sequence_elements(),
+            limits.max_field_bytes(),
+            limits.max_total_elements().checked_mul(4).unwrap(),
+            limits.max_total_allocated_bytes().checked_mul(4).unwrap(),
+            limits.max_nesting_depth(),
+        ),
+        &pool,
+    )
+    .unwrap();
+    let remaining = || {
+        outer.with(|| {
+            ncore::active_decode_limits_remaining()
+                .unwrap()
+                .max_total_elements()
+        })
+    };
+    let blocker = pool.try_reserve_bytes(graph).unwrap();
+    let mut pending = PendingAmxTransferLegDecodeV1::new(&frame, &pool);
+    let before = remaining();
+    let refusal = outer.with(|| pending.decode(&frame)).unwrap_err();
+    let Error::Allocation(ChargedBufferError::Admission(AllocationRefusal::Capacity {
+        release,
+        ..
+    })) = refusal
+    else {
+        panic!("digits must refuse after both original accounts");
+    };
+    assert_eq!(before - remaining(), census.total_elements());
+    let mut waiter = registration();
+    let mut context = Context::from_waker(Waker::noop());
+    assert_eq!(waiter.poll_wait(&release, &mut context), Poll::Pending);
+
+    // Revisit the root field, the nested source account and the cumulative
+    // element ceiling after the first 50-byte commitment, even on cached input.
+    for ceiling in [
+        DecodeLimits::new(
+            usize::MAX,
+            0,
+            usize::MAX,
+            usize::MAX,
+            limits.max_nesting_depth(),
+        ),
+        DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 2),
+        DecodeLimits::new(
+            usize::MAX,
+            usize::MAX,
+            50,
+            usize::MAX,
+            limits.max_nesting_depth(),
+        ),
+    ] {
+        let expected = ncore::with_decode_limits_scope(ceiling, || {
+            norito::decode_canonical_for_admission::<AmxTransferLegV1>(&frame, limits)
+        })
+        .unwrap_err();
+        let actual = outer
+            .with(|| ncore::with_decode_limits_scope(ceiling, || pending.decode(&frame)))
+            .unwrap_err();
+        let Error::Decode(actual) = actual else {
+            panic!("cached boundary must refuse before digit allocation");
+        };
+        assert_eq!(actual.kind(), ncore::DecodeAttemptErrorKind::EnclosingLimit);
+        assert_eq!(actual.kind(), expected.kind());
+        assert_eq!(
+            actual.into_error().decode_resource_error(),
+            expected.into_error().decode_resource_error()
+        );
+        assert_eq!(
+            pending.destination.source.complete.as_ref(),
+            Some(&original.source)
+        );
+        assert_eq!(
+            pending.destination.receiver.as_ref(),
+            Some(&original.destination)
+        );
+        assert!(pending.belongs_to(&pool));
+        assert_eq!(pool.reserved_bytes(), pool.limit_bytes());
+        assert_eq!(waiter.poll_wait(&release, &mut context), Poll::Pending);
+    }
+    assert!(before - remaining() >= census.total_elements() + 50);
+    drop(blocker);
+    assert_eq!(waiter.poll_wait(&release, &mut context), Poll::Ready(()));
+    waiter.cancel();
+    let before_retry = remaining();
+    let complete = outer.with(|| pending.try_decode_retained(&frame)).unwrap();
+    assert_eq!(before_retry - remaining(), census.total_elements());
+    assert_eq!(complete.canonical(), &original);
+    assert!(complete.belongs_to(&pool));
+    assert_eq!(pool.reserved_bytes(), context_bytes + graph + controls());
+    drop(complete);
+    drop(pending);
+    assert_eq!(pool.reserved_bytes(), context_bytes);
+    drop(outer);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
 fn completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund() {
     let original = leg(multisig(1), multisig(5), Quantity::from(u128::MAX));
     let frame = norito::encode_canonical(&original).unwrap();

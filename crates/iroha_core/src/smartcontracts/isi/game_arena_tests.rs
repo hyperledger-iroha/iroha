@@ -2,7 +2,7 @@
 use super::super::tests::{fixture, refresh_fixture_admission};
 use super::*;
 use iroha_crypto::Hash;
-use iroha_data_model::game::{GameCheckpointV1, SignedGameCheckpointV1};
+use iroha_data_model::game::{GameCheckpointV1, SignedStockCheckpointV1};
 use norito::codec::Encode;
 
 fn quantity(amount: &str) -> Quantity {
@@ -44,7 +44,7 @@ fn result(awards: &[(u8, &str)]) -> Vec<u8> {
 }
 
 fn admission(first: &str, second: &str) -> GameAdmissionBodyV1 {
-    let mut roster = GameAdmissionBodyV1::from_session(&fixture());
+    let mut roster = GameAdmissionBodyV1::from_replay_session(&fixture());
     roster.participants[0].application_data = seat(first);
     roster.participants[1].application_data = seat(second);
     roster
@@ -152,7 +152,7 @@ fn checked_pool_and_claim_recovery_reject_overflow_and_entitlement_changes() {
     pool.check_claims(None, &refunds, pool.total()).unwrap();
 }
 
-fn settlement_candidate() -> (GameSessionRecordV1, ExecutionProofEnvelopeV1, GameOutcomeV1) {
+fn settlement_candidate() -> (ReplayGameSessionV1, ExecutionProofEnvelopeV1, GameOutcomeV1) {
     let mut session = fixture();
     session.manifest.application_parameters = terms("1");
     session.manifest.max_participant_data_bytes = 4096;
@@ -162,7 +162,7 @@ fn settlement_candidate() -> (GameSessionRecordV1, ExecutionProofEnvelopeV1, Gam
     session.payout_scale = 2;
     session.phase = GamePhaseV1::AwaitingProof;
     let transcript_root = Hash::new(b"Arena test transcript");
-    session.checkpoint = Some(SignedGameCheckpointV1 {
+    session.checkpoint = Some(SignedStockCheckpointV1 {
         replay: Vec::new(),
         checkpoint: GameCheckpointV1 {
             session_id: session.session_id,
@@ -175,7 +175,7 @@ fn settlement_candidate() -> (GameSessionRecordV1, ExecutionProofEnvelopeV1, Gam
         signatures: vec![],
     });
     session.next_tick = 6;
-    session.dispute_root = game_dispute_root_v1(&session);
+    session.dispute_root = replay_game_dispute_root_v1(&session);
     refresh_fixture_admission(&mut session);
     let outcome = GameOutcomeV1 {
         terminal_tick: 6,
@@ -233,7 +233,7 @@ fn exact_authorization_bytes_bind_the_statement_but_never_grant_a_proof() {
 #[test]
 fn recomputed_commitments_cannot_repair_an_impossible_settlement_context() {
     let (session, proof, outcome) = settlement_candidate();
-    let check = |mut changed: GameSessionRecordV1| {
+    let check = |mut changed: ReplayGameSessionV1| {
         refresh_fixture_admission(&mut changed);
         let mut rebound = proof.clone();
         rebound.statement.manifest_hash = changed.manifest_hash;

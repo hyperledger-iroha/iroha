@@ -111,6 +111,11 @@ name = "iroha-verify-iso-native-payment"
 path = "src/bin/iroha-verify-iso-native-payment.rs"
 required-features = ["iso-native-payment-verifier"]
 
+[[bin]]
+name = "iroha-taira-connect"
+path = "src/bin/iroha-taira-connect.rs"
+required-features = ["connect"]
+
 [dependencies]
 zeroize = { workspace = true }
 iroha_allocation = { workspace = true }
@@ -202,6 +207,9 @@ rustix = { version = "1.1.4", features = ["fs", "process"] }
 bytes = { workspace = true, optional = true, features = ["std"] }
 
 [dev-dependencies]
+# The shared paid-recovery replay asserts the exact committed QC via the
+# simulator's read-only oracle, including in isolated Torii test builds.
+iroha_sumeragi = { workspace = true, features = ["sim"] }
 iroha_data_model = { workspace = true, default-features = false, features = ["identity-probe"] }
 crossbeam-epoch = "0.9.20"
 tracing-subscriber = { workspace = true, features = ["fmt", "json"] }

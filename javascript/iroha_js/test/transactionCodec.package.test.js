@@ -16,6 +16,7 @@ const EXPECTED_EXPORTS = [
   "BrowserTransactionCodecError",
   "browserSignedTransactionHashHex",
   "browserTransactionCodec",
+  "browserTransactionIntentHashHex",
   "browserTransactionPayloadHashHex",
   "buildBrowserExecutableBatchPayload",
   "buildBrowserTransferPayload",

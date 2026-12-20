@@ -22,42 +22,69 @@ thread_local! {
     pub(super) static MEASURED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Remeasure the retained rows independently of the producer's byte counter.
-/// Nonnegative checked sums are independent of grouping. On any refusal, replay
-/// the immutable rows in order so the original first error is preserved.
-pub(super) fn retained_row_bytes(
+/// Independent checked traversal over exactly the retained output slice.
+pub(super) fn retained_row_bytes(rows: &[ExecutionOutputV1]) -> Result<u64, String> {
+    rows.iter().try_fold(0_u64, |total, row| {
+        #[cfg(test)]
+        MEASURED_ROWS.set(MEASURED_ROWS.get() + 1);
+        let bytes = norito::canonical_frame_len(row).map_err(|error| error.to_string())?;
+        total
+            .checked_add(u64::try_from(bytes).map_err(|_| "row length exceeds u64")?)
+            .ok_or_else(|| "retained row bytes overflow".to_owned())
+    })
+}
+
+/// Overlap only the immutable recount with the owner's final inventory work.
+/// The caller still selects the inventory error first. A worker refusal, a
+/// checked sum overflow, or a nested codec replays the ordered traversal here.
+pub(super) fn recount_during_inventory<T, E>(
     rows: &[ExecutionOutputV1],
     pool: Option<&rayon::ThreadPool>,
-) -> Result<u64, String> {
+    finish: impl FnOnce() -> Result<T, E>,
+) -> Result<(T, Result<u64, String>), E> {
+    use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
     use rayon::prelude::*;
 
-    let measure = |chunk: &[ExecutionOutputV1]| {
-        chunk.iter().try_fold(0_u64, |total, row| {
-            #[cfg(test)]
-            MEASURED_ROWS.set(MEASURED_ROWS.get() + 1);
-            let bytes = norito::canonical_frame_len(row).map_err(|error| error.to_string())?;
-            total
-                .checked_add(u64::try_from(bytes).map_err(|_| "row length exceeds u64")?)
-                .ok_or_else(|| "retained row bytes overflow".to_owned())
-        })
+    let eligible = || {
+        norito::core::unmetered_encode_root() && norito::core::effective_decode_flags().is_none()
     };
     if rows.len() >= 256
-        && norito::core::unmetered_encode_root()
+        && eligible()
         && let Some(pool) = pool.filter(|pool| pool.current_num_threads() > 1)
-        && let Some(total) = pool.install(|| {
-            rows.par_chunks(64)
-                .map(|chunk| {
-                    if !norito::core::unmetered_encode_root() {
-                        return None;
-                    }
-                    measure(chunk).ok()
-                })
-                .try_reduce(|| 0_u64, u64::checked_add)
-        })
+        // Rejects and callbacks can embed instruction writers that consult a
+        // replaceable registry. Only closed network successes may run early.
+        && rows.iter().all(|output| matches!(output, ExecutionOutputV1::Network(row)
+            if matches!(&*row.result, Ok(steps) if steps.is_empty())
+                && row.result.batch_transfer_outcomes().is_empty()
+                && row.result.contract_events().is_empty()
+                && row.completions.is_empty()))
     {
-        return Ok(total);
+        let chain = chain_discriminant();
+        let mut total = None;
+        let inventory = pool.in_place_scope(|scope| {
+            scope.spawn(|_| {
+                total = rows
+                    .par_chunks(64)
+                    .map(|chunk| {
+                        if !eligible() {
+                            return None;
+                        }
+                        let _guard = ChainDiscriminantGuard::enter(chain);
+                        retained_row_bytes(chunk).ok()
+                    })
+                    .try_reduce(|| 0_u64, u64::checked_add);
+            });
+            finish()
+        })?;
+        if let Some(bytes) = total
+            && eligible()
+            && chain_discriminant() == chain
+        {
+            return Ok((inventory, Ok(bytes)));
+        }
+        return Ok((inventory, retained_row_bytes(rows)));
     }
-    measure(rows)
+    Ok((finish()?, retained_row_bytes(rows)))
 }
 
 /// Block validation supplies the actual fragment count before attachment.
@@ -773,10 +800,31 @@ impl StateBlock<'_> {
         ) -> Result<ExecutionOutputSealMetadata, E>,
         mut amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
     ) -> Result<Option<(u64, Hash)>, ExecutionOutputSealError<E>> {
-        let block = ProposalRef::Exclusive(&proposal);
-        self.reserve_proposal_outputs(block)?;
-        let execution =
-            self.execute_ordinary_output_plan_with_amx(block, genesis, amx_legs.as_deref_mut());
+        let mut proposal = proposal;
+        self.reserve_proposal_outputs(ProposalRef::Exclusive(&proposal))?;
+        let pool = self.state_ref.pipeline_parallelism().pool();
+        // The exact proposal owner retains the result. The worker can only
+        // complete an immutable traversal. Join even on an early refusal and
+        // keep error selection and all mutable work on the calling thread.
+        let execution = proposal.prepare_ordered_digest_during(|original, job| {
+            let mut execute = || {
+                self.execute_ordinary_output_plan_with_amx(
+                    ProposalRef::Exclusive(original),
+                    genesis,
+                    amx_legs.as_deref_mut(),
+                )
+            };
+            if let Some(job) = job
+                && let Some(pool) = pool.as_deref().filter(|p| p.current_num_threads() > 1)
+            {
+                pool.in_place_scope(|scope| {
+                    scope.spawn(move |_| job());
+                    execute()
+                })
+            } else {
+                execute()
+            }
+        });
         self.require_storage_admission()
             .map_err(ExecutionOutputSealError::Storage)?;
         execution?;
@@ -933,25 +981,32 @@ impl StateBlock<'_> {
                         other => ExecutionOutputSealError::Owner(other.to_string()),
                     })?;
             }
-            let tx_set = iroha_data_model::nexus::axt_ordered_transaction_slice_digest_v1(
-                block.external_entrypoints_slice(),
-            )
-            .map_err(|error| error.to_string())?;
+            let tx_set = proposal
+                .ordered_transaction_digest()
+                .map_err(|error| error.to_string())?;
             state.set_fastpq_tx_set_hash(tx_set.into());
             let pending = state.submit_transfer_transcript_digest_batch();
-            state.finalize_owned_fastpq_source_inventory_with_pending(&sources, pending)?;
-            // The inventory has verified or filled every singleton on this same
-            // exclusive owner. Hand those exact transcripts to the witness.
-            crate::exec_witness::synchronize_fastpq_transcripts(&state.fastpq_transcripts);
-            let transcripts = std::mem::take(&mut state.fastpq_transcripts);
-            let envelopes = state.drain_axt_envelopes();
-            let policy = state.axt_policy_snapshot();
-            let transitions = state.axt_authorization_transitioned().clone();
-            let limits = state.frozen_output_capacity()?.policy.limits();
-            let measured = retained_row_bytes(
-                &retained.rows,
-                state.state_ref.pipeline_parallelism().pool().as_deref(),
-            )?;
+            let pool = state.state_ref.pipeline_parallelism().pool();
+            let ((transcripts, envelopes, policy, transitions, limits), measured) =
+                recount_during_inventory(&retained.rows, pool.as_deref(), || {
+                    state.finalize_owned_fastpq_source_inventory_with_pending(&sources, pending)?;
+                    // The inventory has verified or filled every singleton on this same
+                    // exclusive owner. Hand those exact transcripts to the witness.
+                    crate::exec_witness::synchronize_fastpq_transcripts(&state.fastpq_transcripts);
+                    let transcripts = std::mem::take(&mut state.fastpq_transcripts);
+                    let envelopes = state.drain_axt_envelopes();
+                    let policy = state.axt_policy_snapshot();
+                    let transitions = state.axt_authorization_transitioned().clone();
+                    let limits = state.frozen_output_capacity()?.policy.limits();
+                    Ok::<_, ExecutionOutputSealError<E>>((
+                        transcripts,
+                        envelopes,
+                        policy,
+                        transitions,
+                        limits,
+                    ))
+                })?;
+            let measured = measured?;
             if measured != retained.row_bytes {
                 return Err("retained rows differ from their consumed output budget".into());
             }

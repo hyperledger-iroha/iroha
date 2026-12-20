@@ -918,8 +918,9 @@ impl RetainedBenchmarkNetwork {
     pub(super) fn verify_signed_rs16_finality(
         &self,
         height: u64,
+        fees: Option<&registered_fees::Expected>,
     ) -> Result<SignedRs16FinalityObservationsV1> {
-        super::verify_signed_rs16_finality(&self.network, &self.runtime, height)
+        super::verify_signed_rs16_finality(&self.network, &self.runtime, height, fees)
     }
 
     /// A later inventory (before each attempt, in each attempt's setup before

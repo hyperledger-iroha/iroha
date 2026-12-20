@@ -9,11 +9,12 @@ use crate::{
     block::{BlockHeader, SignedBlock},
     isi::SetParameter,
     parameter::{
-        Parameter,
+        CustomParameter, Parameter,
         system::{ConsensusMode, SumeragiNposParameters},
     },
     sumeragi::epoch::{
-        ValidatorCommitteeMemberV1, ValidatorEpochAuthorizationV1, ValidatorEpochContextV1,
+        BeaconEpochBindingV1, ValidatorCommitteeMemberV1, ValidatorEpochAuthorizationV1,
+        ValidatorEpochContextV1,
     },
     transaction::{
         Executable, TransactionDomain,
@@ -22,6 +23,20 @@ use crate::{
 };
 use iroha_crypto::{Hash, HashOf, PublicKey};
 use iroha_model_base::peer::PeerId;
+
+const PQ_BEACON_PARAMETER_ID: &str = "sumeragi_pq_beacon";
+
+/// Exact opt-in for the Global NPoS hash-commitment beacon. Include it once
+/// among the original signed genesis instructions to select the V1 policy.
+#[must_use]
+pub fn pq_beacon_parameter_v1() -> CustomParameter {
+    CustomParameter::new(
+        PQ_BEACON_PARAMETER_ID
+            .parse()
+            .expect("fixed PQ beacon parameter id"),
+        iroha_primitives::json::Json::new("v1"),
+    )
+}
 
 /// An invalid signed genesis or its original, unfinished JSON decoding attempt.
 ///
@@ -221,6 +236,7 @@ fn authenticate_with_policy<P: PolicySource>(
         .verify_hash(signer, genesis.hash())
         .map_err(|error| P::Error::from(GenesisReadError::from_crypto(error)))?;
     let mut npos_seen = false;
+    let mut pq_beacon = false;
     for (transaction_index, transaction) in genesis.external_transactions().enumerate() {
         if transaction.authority().bind_signer_key(signer).is_err()
             || transaction.domain() != &TransactionDomain::Genesis
@@ -240,6 +256,15 @@ fn authenticate_with_policy<P: PolicySource>(
             let Parameter::Custom(custom) = set.inner() else {
                 continue;
             };
+            if custom.id().name().as_ref() == PQ_BEACON_PARAMETER_ID {
+                // Compare the exact canonical JSON text without reparsing
+                // a potentially unbounded or ambiguous policy object.
+                if pq_beacon || custom.payload().get() != r#""v1""# {
+                    return Err("duplicate or invalid signed PQ beacon policy".into());
+                }
+                pq_beacon = true;
+                continue;
+            }
             if custom.id() != &SumeragiNposParameters::parameter_id() {
                 continue;
             }
@@ -255,6 +280,14 @@ fn authenticate_with_policy<P: PolicySource>(
         return Err("genesis metadata does not bind the current native protocol".into());
     }
     let mode = ConsensusMode::from(metadata.mode);
+    if pq_beacon
+        && (mode != ConsensusMode::Npos
+            || metadata.sumeragi_context.root_scope
+                != crate::block::consensus::SumeragiRootScope::Global
+            || signer.try_algorithm() != Ok(iroha_crypto::Algorithm::MlDsa))
+    {
+        return Err("PQ beacon requires ML-DSA signed Global NPoS genesis".into());
+    }
     let network_id = NetworkId::from_genesis_hash(genesis.hash());
     let (last_height, leader_seed) = match mode {
         ConsensusMode::Permissioned => (
@@ -285,9 +318,12 @@ fn authenticate_with_policy<P: PolicySource>(
         )
         .collect();
     // Generation zero is the signed registered roster itself; no separate key template exists.
-    let authorization =
+    let mut authorization =
         ValidatorEpochAuthorizationV1::genesis_from_committee(network_id, &committee, last_height)
             .map_err(|error| error.to_string())?;
+    if pq_beacon {
+        authorization.beacon = BeaconEpochBindingV1::PqV1;
+    }
     let epoch = ValidatorEpochContextV1 {
         da_layout: metadata.sumeragi_context.da_layout,
         version: 1,
@@ -708,7 +744,7 @@ pub fn authenticate_signed_genesis_v1(
         let _ = authenticated_genesis(&block)?;
     }
     super::authenticated_genesis_instance(
-        &block,
+        block.hash(),
         &pins.chain_id,
         &validators,
         &crypto,
@@ -723,6 +759,130 @@ pub fn authenticate_signed_genesis_v1(
         epoch,
         validators,
     })
+}
+
+#[cfg(all(test, feature = "pqc"))]
+mod pq_policy_tests {
+    use super::*;
+    use crate::{
+        account::AccountId,
+        block::consensus::SumeragiRootScope,
+        isi::InstructionBox,
+        parameter::system::{SumeragiConsensusMode, consensus_metadata},
+        sumeragi_finality::test_fixtures::NativeFinalityFixture,
+        transaction::TransactionBuilder,
+    };
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_primitives::json::Json;
+
+    fn resign(
+        fixture: &NativeFinalityFixture,
+        signer: Algorithm,
+        change: impl FnOnce(&mut Vec<InstructionBox>),
+    ) -> SignedBlock {
+        let source = fixture.genesis().external_transactions().next().unwrap();
+        let Executable::Instructions(instructions) = source.instructions() else {
+            panic!("explicit fixture instructions");
+        };
+        let mut instructions = instructions.to_vec();
+        change(&mut instructions);
+        let authority = KeyPair::from_seed(vec![41; 32], signer);
+        let mut builder = TransactionBuilder::new_genesis(
+            AccountId::new(authority.public_key().clone()),
+            source.fee_payment_intent().clone(),
+        );
+        builder.set_creation_time(source.creation_time());
+        let signed = builder
+            .with_instructions(instructions)
+            .sign(authority.private_key());
+        SignedBlock::try_genesis(vec![signed], authority.private_key(), None, None).unwrap()
+    }
+
+    fn set_parameter(value: CustomParameter) -> InstructionBox {
+        SetParameter::new(Parameter::Custom(value)).into()
+    }
+
+    fn is_parameter(
+        instruction: &InstructionBox,
+        id: &crate::parameter::CustomParameterId,
+    ) -> bool {
+        instruction
+            .as_any()
+            .downcast_ref::<SetParameter>()
+            .is_some_and(
+                |set| matches!(set.inner(), Parameter::Custom(custom) if custom.id() == id),
+            )
+    }
+
+    #[test]
+    fn pq_beacon_is_selected_by_one_exact_signed_parameter_only() {
+        let fixture = NativeFinalityFixture::start_pq_beacon("signed-beacon-policy");
+        let parameter = pq_beacon_parameter_v1();
+        assert_eq!(parameter.payload().get(), r#""v1""#);
+        let selected = authenticated_genesis(fixture.genesis())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert_eq!(selected.authorization.beacon, BeaconEpochBindingV1::PqV1);
+        let without = resign(&fixture, Algorithm::MlDsa, |body| {
+            body.retain(|i| !is_parameter(i, parameter.id()));
+        });
+        let ordinary = authenticated_genesis(&without).unwrap().into_parts().0;
+        assert_eq!(ordinary.committee, selected.committee);
+        assert_eq!(
+            ordinary.authorization.beacon,
+            BeaconEpochBindingV1::Bootstrap
+        );
+        let duplicate = resign(&fixture, Algorithm::MlDsa, |body| {
+            body.push(set_parameter(parameter.clone()));
+        });
+        assert!(authenticated_genesis(&duplicate).is_err());
+        for invalid in [Json::new("v2"), Json::new(1_u32), Json::new(true)] {
+            let changed = resign(&fixture, Algorithm::MlDsa, |body| {
+                let entry = body
+                    .iter_mut()
+                    .find(|i| is_parameter(i, parameter.id()))
+                    .unwrap();
+                *entry = set_parameter(CustomParameter::new(parameter.id().clone(), invalid));
+            });
+            assert!(authenticated_genesis(&changed).is_err());
+        }
+    }
+
+    #[test]
+    fn pq_beacon_rejects_wrong_root_mode_signer_committee_and_short_genesis() {
+        let fixture = NativeFinalityFixture::start_pq_beacon("signed-beacon-root");
+        let root = authenticated_genesis(fixture.genesis()).unwrap();
+        let mut permissioned = root.metadata();
+        permissioned.mode = SumeragiConsensusMode::Permissioned;
+        let mut private = root.metadata();
+        private.sumeragi_context.root_scope = SumeragiRootScope::Dataspace {
+            parent_network_id: fixture.network_id(),
+            dataspace_id: iroha_model_base::topology::DataSpaceId::new(7),
+        };
+        for metadata in [permissioned, private] {
+            let changed = resign(&fixture, Algorithm::MlDsa, |body| {
+                let id = consensus_metadata::handshake_meta_id();
+                let entry = body.iter_mut().find(|i| is_parameter(i, &id)).unwrap();
+                *entry = set_parameter(CustomParameter::new(id, Json::new(metadata)));
+            });
+            assert!(authenticated_genesis(&changed).is_err());
+        }
+        let classical = resign(&fixture, Algorithm::Ed25519, |_| {});
+        assert!(authenticated_genesis(&classical).is_err());
+        let bls =
+            NativeFinalityFixture::start_with_mode("other-voters", SumeragiConsensusMode::Npos);
+        let wrong_roster = resign(&bls, Algorithm::MlDsa, |body| {
+            body.push(set_parameter(pq_beacon_parameter_v1()));
+        });
+        assert!(authenticated_genesis(&wrong_roster).is_err());
+        let mut epoch = root.into_parts().0;
+        epoch.authorization.last_height = 3;
+        assert!(epoch.validate().is_err());
+        epoch.authorization.last_height = 4;
+        epoch.mode = ConsensusMode::Permissioned;
+        assert!(epoch.validate().is_err());
+    }
 }
 
 #[cfg(test)]

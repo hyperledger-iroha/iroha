@@ -8,20 +8,19 @@ import org.hyperledger.iroha.sdk.address.AccountIdBytes
 import org.hyperledger.iroha.sdk.client.JsonEncoder
 import org.hyperledger.iroha.sdk.client.JsonParser
 
-/** Exercise the shared Rust level-M symbols and Torii's seven-field response. */
-class ExplorerAccountQrSnapshotTest {
+/** Build Torii responses from the Rust-produced QR module matrices for both JVM languages. */
+object ExplorerAccountQrFixtures {
     private val fixture = generateSequence(File(".").canonicalFile) { it.parentFile }
         .map { File(it, "fixtures/account/id_commitment_qr_vectors.json") }
         .first(File::isFile).let { JsonParser.parse(it.readText()) as Map<*, *> }
     private val sample = fixture["svg_sample"] as Map<*, *>
-    private val sampleSvg = sample["svg"] as String
-    private val symbols = (fixture["symbols"] as List<*>).map { it as Map<*, *> }
-    private val sampleSymbol = symbols.single {
+    val sampleSvg = sample["svg"] as String
+    val symbols = (fixture["symbols"] as List<*>).map { it as Map<*, *> }
+    val sampleSymbol = symbols.single {
         it["case_id"] == sample["case_id"] && it["sentinel"] == sample["sentinel"]
     }
-    private val address = sampleSymbol["literal"] as String
 
-    private fun response(symbol: Map<*, *>, svg: String): Map<String, Any?> {
+    fun response(symbol: Map<*, *>, svg: String): Map<String, Any?> {
         val prefix = when (val sentinel = symbol["sentinel"] as String) {
             "dev" -> 0
             "sora" -> 753
@@ -35,7 +34,7 @@ class ExplorerAccountQrSnapshotTest {
         )
     }
 
-    private fun render(symbol: Map<*, *>): String {
+    fun render(symbol: Map<*, *>): String {
         val width = (symbol["width"] as Number).toInt()
         val path = buildString {
             for ((y, row) in (symbol["modules"] as List<*>).withIndex()) {
@@ -51,13 +50,27 @@ class ExplorerAccountQrSnapshotTest {
             """<rect width="100%" height="100%" fill="#FFFFFF"/><path d="$path" fill="#000000"/></svg>"""
     }
 
+    @JvmStatic
+    fun responseFor(caseId: String, sentinel: String): Map<String, Any?> {
+        val symbol = symbols.single { it["case_id"] == caseId && it["sentinel"] == sentinel }
+        return response(symbol, render(symbol))
+    }
+}
+
+/** Exercise the shared Rust level-M symbols and Torii's seven-field response. */
+class ExplorerAccountQrSnapshotTest {
+    private val sampleSvg = ExplorerAccountQrFixtures.sampleSvg
+    private val sampleSymbol = ExplorerAccountQrFixtures.sampleSymbol
+    private val address = sampleSymbol["literal"] as String
+
     @Test
     fun everySharedSymbolAcceptsItsExactAddressAndVersionIncludingDev() {
+        val symbols = ExplorerAccountQrFixtures.symbols
         assertEquals(50, symbols.size)
-        assertEquals(sampleSvg, render(sampleSymbol))
+        assertEquals(sampleSvg, ExplorerAccountQrFixtures.render(sampleSymbol))
         for (symbol in symbols) {
-            val svg = render(symbol)
-            val record = response(symbol, svg)
+            val svg = ExplorerAccountQrFixtures.render(symbol)
+            val record = ExplorerAccountQrFixtures.response(symbol, svg)
             val literal = symbol["literal"] as String
             val qr = ExplorerAccountQrSnapshot.decode(JsonEncoder.encode(record).toByteArray(), literal)
             assertEquals(literal, qr.canonicalId)
@@ -72,7 +85,7 @@ class ExplorerAccountQrSnapshotTest {
 
     @Test
     fun refusesAlternateContractsAndWrongRequestedAccount() {
-        val body = response(sampleSymbol, sampleSvg)
+        val body = ExplorerAccountQrFixtures.response(sampleSymbol, sampleSvg)
         for (record in listOf(
             body - "literal", body + ("address_format" to "i105"), body + ("network_prefix" to 0),
             body + ("network_prefix" to 753.0), body + ("network_prefix" to 4294968049L),

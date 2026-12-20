@@ -56,6 +56,43 @@ pub(super) fn seal_public_transcripts(
     )
 }
 
+/// Reconcile the original calls on the owner while one worker streams the
+/// immutable, finalized transcript map. No worker can retain or publish a
+/// source. A refused census takes precedence, including on the serial path.
+pub(super) fn seal_during_census<T>(
+    transcripts: &BTreeMap<Hash, Vec<TransferTranscript>>,
+    pool: Option<&rayon::ThreadPool>,
+    census: impl FnOnce() -> Result<T, String>,
+) -> Result<(T, SourceTranscriptSeal), String> {
+    use iroha_data_model::account::address::{ChainDiscriminantGuard, chain_discriminant};
+
+    let mut ready = None;
+    let checked = if let Some(pool) = pool
+        && transcripts.len() >= 128
+        && pool.current_num_threads() > 1
+        && norito::core::unmetered_encode_root()
+    {
+        let profile = chain_discriminant();
+        let output = &mut ready;
+        pool.in_place_scope(|scope| {
+            scope.spawn(move |_| {
+                let _profile = ChainDiscriminantGuard::enter(profile);
+                if norito::core::unmetered_encode_root() {
+                    *output = Some(seal_public_transcripts(transcripts));
+                }
+            });
+            census()
+        })
+    } else {
+        census()
+    }?;
+    let seal = match ready {
+        Some(result) => result?,
+        None => seal_public_transcripts(transcripts)?,
+    };
+    Ok((checked, seal))
+}
+
 #[cfg(test)]
 thread_local! {
     pub(super) static BUNDLE_SEAL_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

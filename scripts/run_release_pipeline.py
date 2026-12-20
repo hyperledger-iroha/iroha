@@ -7,17 +7,10 @@ builders for the canonical Iroha 3 profile, aggregates checksums,
 produces the canonical manifest, and optionally stages publication commands
 for release targets (SoraFS/SoraNet gateways or other URIs).
 
-Example:
-    ./scripts/run_release_pipeline.py \\
-        --version <release-version> \\
-        --previous-tag <previous-release-tag> \\
-        --output-dir artifacts/releases/<release-version> \\
-        --external-signer /opt/iroha/bin/authenticated-external-software-ed25519-sign \\
-        --signing-public-key /run/iroha-release/ed25519-public.raw \\
-        --trusted-signing-fingerprint <reviewed-lowercase-sha256> \\
-        --release-manifest-verifier /opt/iroha/bin/iroha \\
-        --trusted-release-manifest-verifier-sha256 <reviewed-lowercase-sha256> \\
-        --publish-target iroha3=sorafs://releases/iroha3/v<release-version>
+Inspect the required tools and reviewed inputs with
+`python3 -I -S scripts/run_release_pipeline.py --help`. The coordinator appends
+the version to the output root. See specs/release_runbook.md for the release
+matrix, signing and publication arguments.
 """
 from __future__ import annotations
 
@@ -42,13 +35,13 @@ from urllib import request as urllib_request
 _SCRIPT_DIRECTORY = Path(os.path.abspath(__file__)).parent
 _MAX_BOOTSTRAP_MODULE_BYTES = 2 * 1024 * 1024
 _BOOTSTRAP_RELEASE_MODULE_SHA256 = {
-    "release_artifact_contract": "6210cb7f51dc1c6c4975d531de12a03dcf61bb01ccaf666121860f303f9aea8c",
+    "release_artifact_contract": "4af801342419bef279ccab40a01bdc67febe6aac03de57a15fb76cab8fadb09f",
     "release_manifest_signing": "528d7e145be55ac512d2a9bb9269347b7ab5326963e3abc255bed80b2ebc9fb4",
     "publish_plan": "a9d15abb6eaea794f4c8fa27283667b5d75165fee60cd081a1373dab00257d70",
     # This source owns the reviewed surface seal. Its one literal digest is
     # normalized before hashing so resealing does not create a hash cycle with
     # this pipeline's bootstrap trust anchor.
-    "check_release_feature_graph": "7d3293fd952243da815ce5947c8079fc39bd12d047325c61fab3c6b8bf5b2b87",
+    "check_release_feature_graph": "5056e215b4862d9397994463578959674f78b582eb1a4c096093fb3852db8b90",
 }
 
 
@@ -379,7 +372,7 @@ class ReviewedRegistry:
     def __exit__(self, kind, error, traceback):
         return self.stack.__exit__(kind, error, traceback)
 
-_NATIVE_PREPARATION_MODULE_SHA256 = {'workspace_source_keeper.py': 'e5441ed759ad012b4310249517e1ae1883aba0fee8c38125bd7dbfdaa2b38bf0', 'workspace_source_keeper_windows.py': '8dea082905fca974c65cb44731c2c4a3411dbb4f2a46c0d63bd08627c525d3a2', 'compute_workspace_source_manifest.py': '8c0508c5a4ab38692faedf9eae17712b7f1bf0bc1df1525f53705d5d283b5517', 'sumeragi_prebuilt_bundle.py': '427b2eeaafe69e050b57971bc15a3a40cdeaa60520e15583577e7e2326215478', 'release_entry_owner.py': '4e3e0142434c28ce489fffc829469666311582c8c05933516552e499c056c050', 'release_process_bridge.py': '13796955c7cd0215df4cc62a33e9de0c4df45446a78096f18151ef5781da1710', 'release_bridge_admission.py': 'fe47ddde0cb35c5a35620ff8c312334f6c878d2cbe80a4a29399d538b430e6c9', 'environment-policy.json': 'dd7ea93cde4e2a6fa3c1564b0fca87e4357e1273bb6384d318d6c2d49eed13b8'}
+_NATIVE_PREPARATION_MODULE_SHA256 = {'workspace_source_keeper.py': 'e5441ed759ad012b4310249517e1ae1883aba0fee8c38125bd7dbfdaa2b38bf0', 'workspace_source_keeper_windows.py': '8dea082905fca974c65cb44731c2c4a3411dbb4f2a46c0d63bd08627c525d3a2', 'compute_workspace_source_manifest.py': 'd01ffe1cf4103c1e5421e2b0c264a193db87bc96a741cbbfe93a8eb7c8ba0adf', 'sumeragi_prebuilt_bundle.py': '568c058a314ed7bb10af5f804ecf0ee2d95acbe180b597901cc1a7b26bfd4db2', 'release_entry_owner.py': '4e3e0142434c28ce489fffc829469666311582c8c05933516552e499c056c050', 'release_process_bridge.py': '13796955c7cd0215df4cc62a33e9de0c4df45446a78096f18151ef5781da1710', 'release_bridge_admission.py': 'fe47ddde0cb35c5a35620ff8c312334f6c878d2cbe80a4a29399d538b430e6c9', 'environment-policy.json': 'dd7ea93cde4e2a6fa3c1564b0fca87e4357e1273bb6384d318d6c2d49eed13b8'}
 
 
 def _prepare_sumeragi_programs(arguments):
@@ -780,6 +773,7 @@ def build_evidence_artifacts(
     zstd_path: str,
     trusted_zstd_sha256: str,
     dry_run: bool,
+    trusted_zstd_dylib_sha256: str | None = None,
 ) -> list[str]:
     """Normalize and archive all generated evidence before aggregate closure."""
 
@@ -843,6 +837,10 @@ def build_evidence_artifacts(
     inventory = {
         "schema": "iroha.release_evidence_inventory",
         "schema_version": 1,
+        "compressor": {
+            "sha256": trusted_zstd_sha256,
+            "dylib_sha256": trusted_zstd_dylib_sha256,
+        },
         "version": version,
         "commit": commit,
         "source_date_epoch": source_date_epoch,
@@ -870,6 +868,8 @@ def build_evidence_artifacts(
         "--trusted-zstd-sha256",
         trusted_zstd_sha256,
     ]
+    if trusted_zstd_dylib_sha256 is not None:
+        archive_command.extend(["--trusted-zstd-dylib-sha256", trusted_zstd_dylib_sha256])
     for relative in normalized_paths:
         archive_command.extend(["--file", relative])
     run(archive_command)
@@ -1065,6 +1065,10 @@ def main() -> int:
             "Reviewed SHA256 of the exact zstd executable used by bundle "
             "and evidence builders."
         ),
+    )
+    parser.add_argument(
+        "--trusted-zstd-dylib-sha256",
+        help="Reviewed SHA256 of ../lib/libzstd.1.dylib for loader-relative macOS zstd.",
     )
     parser.add_argument(
         "--image-platform",
@@ -1313,6 +1317,12 @@ def main() -> int:
             "bundle/evidence lanes require absolute --zstd and "
             "--trusted-zstd-sha256 as 64 lowercase hex"
         )
+    if args.trusted_zstd_dylib_sha256 is not None and (
+        sys.platform != "darwin"
+        or re.fullmatch(r"[0-9a-f]{64}", args.trusted_zstd_dylib_sha256) is None
+        or (args.skip_bundles and not evidence_requested)
+    ):
+        raise PipelineError("--trusted-zstd-dylib-sha256 requires macOS archive output and 64 lowercase hex")
     bundle_prebuilt_dirs: Dict[str, Tuple[str, str]] = {}
     if not args.skip_bundles:
         bundle_prebuilt_dirs = parse_bundle_prebuilt_dirs(
@@ -1603,6 +1613,8 @@ def main() -> int:
                     "--trusted-prebuilt-provenance-sha256",
                     bundle_prebuilt_dirs[target_triple][1],
                 ]
+                if args.trusted_zstd_dylib_sha256 is not None:
+                    bundle_cmd.extend(["--trusted-zstd-dylib-sha256", args.trusted_zstd_dylib_sha256])
                 if args.dry_run:
                     print(
                         f"[release-pipeline] (dry-run) "
@@ -1737,6 +1749,8 @@ def main() -> int:
             matrix_output = artifact_dir / matrix_name
             matrix_cmd = [
                 str(REPO_ROOT / "ci" / "release_bundle_inventory.sh"),
+                "--zstd",
+                str(args.zstd),
                 "--output",
                 str(matrix_output),
                 "--expect-version",
@@ -1985,6 +1999,7 @@ def main() -> int:
                 source_date_epoch=source_date_epoch,
                 zstd_path=str(args.zstd),
                 trusted_zstd_sha256=args.trusted_zstd_sha256,
+                trusted_zstd_dylib_sha256=args.trusted_zstd_dylib_sha256,
                 dry_run=args.dry_run,
             )
         )

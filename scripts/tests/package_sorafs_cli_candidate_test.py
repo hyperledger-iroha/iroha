@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+from typing import BinaryIO
 
 import pytest
 
@@ -385,9 +386,9 @@ def test_candidate_archive_refuses_concurrently_published_destination(
     destination = output / f"sorafs-cli-{VERSION}-{WINDOWS_TARGET}{suffix}"
     original_hash = candidate._sha256
 
-    def publish_during_hash(path: Path) -> str:
+    def publish_during_hash(staged: BinaryIO) -> str:
         destination.write_bytes(b"concurrent output")
-        return original_hash(path)
+        return original_hash(staged)
 
     monkeypatch.setattr(candidate, "_sha256", publish_during_hash)
     with pytest.raises(FileExistsError):
@@ -402,7 +403,7 @@ def test_metadata_write_failure_leaves_no_archive_and_can_retry(
     source = tmp_path / "candidate"
     output = tmp_path / "out"
     _write_candidate(source, target=WINDOWS_TARGET)
-    write = candidate._write_exclusive
+    write = candidate.exclusive_write_bytes
 
     def fail_last_write(path: Path, payload: bytes) -> None:
         if path.name.endswith(".manifest.json.sha256"):
@@ -411,7 +412,7 @@ def test_metadata_write_failure_leaves_no_archive_and_can_retry(
         write(path, payload)
 
     with monkeypatch.context() as patch:
-        patch.setattr(candidate, "_write_exclusive", fail_last_write)
+        patch.setattr(candidate, "exclusive_write_bytes", fail_last_write)
         with pytest.raises(OSError, match="interrupted checksum"):
             _package(source, output, target=WINDOWS_TARGET)
     assert not list(output.iterdir())
@@ -427,13 +428,14 @@ def test_changed_manifest_aborts_publication_without_deleting_another_writers_fi
     staging.mkdir()
     manifest, checksum, archive = (tmp_path / name for name in ("manifest", "sha", "archive"))
     outputs = (manifest, checksum, archive)
-    for path in outputs:
+    for path in (manifest, checksum):
         (staging / path.name).write_bytes(b"verified")
-    operation = "rename" if os.name == "nt" else "link"
-    publish = getattr(os, operation)
+    publisher = candidate.windows if os.name == "nt" else os
+    operation = "_publish_original" if os.name == "nt" else "link"
+    publish = getattr(publisher, operation)
     link = os.link
 
-    def swap_manifest(source: Path, destination: Path) -> None:
+    def swap_manifest(source: Path | int, destination: Path) -> None:
         if destination == archive:
             assert manifest.read_bytes() == checksum.read_bytes() == b"verified"
             if change == "replace":
@@ -448,9 +450,10 @@ def test_changed_manifest_aborts_publication_without_deleting_another_writers_fi
                 manifest.unlink()
         publish(source, destination)
 
-    monkeypatch.setattr(os, operation, swap_manifest)
+    monkeypatch.setattr(publisher, operation, swap_manifest)
     with pytest.raises(candidate.CandidateError, match="changed during publication"):
-        candidate._publish_candidate(staging, outputs)
+        with candidate._publish_candidate(staging, outputs) as staged:
+            staged.write(b"verified")
     assert not archive.exists() and not checksum.exists()
     if change == "hardlink":
         assert not manifest.exists()
@@ -459,6 +462,53 @@ def test_changed_manifest_aborts_publication_without_deleting_another_writers_fi
         assert not manifest.exists()
     else:
         assert manifest.read_bytes() == (b"replaced" if change == "replace" else b"changed")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires NTFS creator custody")
+def test_windows_archive_retains_verified_bytes_until_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "candidate"
+    output = tmp_path / "配布"
+    _write_candidate(source, target=WINDOWS_TARGET)
+    original_hash = candidate._sha256
+
+    def check_verified_bytes(archive: BinaryIO) -> str:
+        digest = original_hash(archive)
+        staged, = output.glob("*.tmp")
+        with pytest.raises(PermissionError):
+            staged.write_bytes(b"post-verification replacement")
+        with pytest.raises(PermissionError):
+            staged.rename(output / "displaced")
+        return digest
+
+    monkeypatch.setattr(candidate, "_sha256", check_verified_bytes)
+    summary = _package(source, output, target=WINDOWS_TARGET)
+    published = output / str(summary["archive"])
+    assert hashlib.sha256(published.read_bytes()).hexdigest() == summary["archive_sha256"]
+    assert not list(output.glob("*.tmp"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires NTFS creator custody")
+def test_windows_archive_failure_discards_only_its_creator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "candidate"
+    output = tmp_path / "out"
+    _write_candidate(source, target=WINDOWS_TARGET)
+
+    def refuse_smoke(*args: object, **kwargs: object) -> None:
+        staged, = output.glob("*.tmp")
+        with pytest.raises(PermissionError):
+            staged.unlink()
+        raise candidate.CandidateError("fixture refusal")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(candidate, "_safe_extract_and_smoke", refuse_smoke)
+        with pytest.raises(candidate.CandidateError, match="fixture refusal"):
+            _package(source, output, target=WINDOWS_TARGET)
+    assert not list(output.iterdir())
+    assert _package(source, output, target=WINDOWS_TARGET)["status"] == "verified"
 
 
 def test_candidate_packager_rejects_overlapping_output(tmp_path: Path) -> None:

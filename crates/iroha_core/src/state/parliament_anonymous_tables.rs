@@ -157,6 +157,25 @@ pub(crate) fn meets_citizenship_bond(record: &CitizenshipRecord, minimum_bond: &
     record.amount >= *minimum_bond
 }
 
+/// Check the current transaction's anonymous bond obligations before a release or rekey.
+/// Only the bounded live index is relevant, including a registration earlier in the same
+/// transaction. An oversized index or a dangling live row cannot authorize release.
+pub(crate) fn retains_citizenship_bond(
+    world: &WorldTransaction<'_, '_>,
+    member: &AccountId,
+) -> bool {
+    let due = &world.parliament_anonymous_due;
+    due.len() > usize::from(ParliamentBallotParametersV1::MAX_NONTERMINAL_ATTEMPTS)
+        || due.iter().any(|(id, _)| {
+            world
+                .parliament_anonymous_attempts
+                .get(id)
+                .is_none_or(|attempt| {
+                    attempt.attempt().id != *id || attempt.retains_citizenship_bond(member)
+                })
+        })
+}
+
 /// The citizens whose bond is at least `minimum_bond`, in account order: the candidate snapshot
 /// of an anonymous attempt's sortition registrations and of its Confirmation generation
 /// (design §8.1). Enrollment and restore keep the registry within the V1 citizen cap, and the
@@ -167,7 +186,9 @@ pub(crate) fn eligible_citizens(
 ) -> Vec<AccountId> {
     let mut eligible: Vec<AccountId> = citizens
         .iter()
-        .filter(|(_, record)| meets_citizenship_bond(record, minimum_bond))
+        .filter(|(account, record)| {
+            record.owner == **account && meets_citizenship_bond(record, minimum_bond)
+        })
         .map(|(account, _)| account.clone())
         .collect();
     eligible.sort_unstable();

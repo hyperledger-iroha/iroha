@@ -354,3 +354,145 @@ fn crash_after_publication_replays_from_the_older_snapshot_not_the_tip_claim() {
     interrupt(Profile::WorldOnly, Seam::Published);
     interrupt(Profile::Keyed, Seam::Published);
 }
+
+/// Keep a registered two-leg barrier live during a funded transfer. The transfer has
+/// independent authorization. Neither a local refusal nor a restart may spend or
+/// release the locked notes, manufacture a private receipt or duplicate the transfer.
+#[test]
+fn keyed_payment_retries_kura_and_reauthenticates_after_restart_with_live_custody() {
+    use crate::{
+        execution_attempt::ExecutionAttemptError,
+        private_settlement::global_state::tests::prepared_world_fixture,
+        state::{FinalizedEventReadError, StateViewError, WorldReadOnly as _},
+        sumeragi::node::replay::tests::fixture_with_world,
+    };
+    use mv::storage::StorageReadOnly as _;
+    run(|| {
+        let mut world = prepared_world_fixture();
+        let (bundle, locks) = {
+            let owners = world.private_settlement_lock_counts.view();
+            assert_eq!(owners.len(), 1);
+            let (&id, &count) = owners.first_key_value().unwrap();
+            assert!(count > 1);
+            (id, count)
+        };
+        crate::runtime::keyed_state::install_for_test(&mut world);
+        let (mut chain, mut seeds, asset) = fixture_with_world(world, 1);
+        let seed = seeds.pop().unwrap();
+        transfer(&mut chain, &asset, 1_200);
+        let snapshot = CapturedStateSnapshot::capture(chain.state()).unwrap();
+        transfer(&mut chain, &asset, 1_300);
+        let state = Arc::clone(chain.state());
+        let kura = Arc::clone(chain.kura());
+        let recipient = AssetId::new(asset.definition().clone(), BOB_ID.clone());
+        let payment = chain.sign(
+            &ALICE_KEYPAIR,
+            [Transfer::asset_quantity(asset.clone(), 1_u32, BOB_ID.clone()).into()],
+            1_399,
+        );
+        let entrypoint = payment.hash_as_entrypoint();
+        let inspect = |state: &State, paid: bool| {
+            let view = state.view();
+            assert_eq!(view.has_entrypoint(entrypoint), paid);
+            let world = view.world();
+            let units = u32::from(paid);
+            assert_eq!(
+                *world.assets().get(&asset).unwrap().as_ref(),
+                (95_u32 - units).into()
+            );
+            assert_eq!(
+                *world.assets().get(&recipient).unwrap().as_ref(),
+                (15_u32 + units).into()
+            );
+            assert_eq!(
+                world.private_settlement_lock_counts.get(&bundle),
+                Some(&locks)
+            );
+            assert_eq!(world.private_settlement_staged_locks.len(), locks);
+            assert_eq!(world.private_settlement_lock_expiries.len(), 1);
+            assert!(world.private_settlement_receipts.get(&bundle).is_none());
+            assert!(world.private_settlement_aborts.get(&bundle).is_none());
+            assert_eq!(world.private_settlement_nullifiers.len(), 0);
+            assert_eq!(world.private_settlement_outputs.len(), 0);
+            world
+                .private_settlement_pools
+                .iter()
+                .map(|(key, pool)| (*key, pool.clone()))
+                .collect::<Vec<_>>()
+        };
+        let heads = inspect(&state, false);
+        assert_eq!(heads.len(), 2);
+        let proposal = chain.proposal(Some(1_400), vec![payment]);
+        let mut pending = chain.begin_proposal(proposal, Default::default()).unwrap();
+        pending.prepare(Signers::Quorum).unwrap();
+        kura.fail_next_store_for_tests();
+        assert!(pending.append_prepared().is_err());
+        assert_eq!(kura.exact_durable_blocks_count().unwrap(), 4);
+        assert_eq!(inspect(&state, false), heads);
+        pending
+            .append_prepared()
+            .expect("retry with the same QC and staged body");
+        assert_eq!(kura.exact_durable_blocks_count().unwrap(), 5);
+        assert_eq!(inspect(&state, false), heads);
+        let image = crash_image(&kura, &seed);
+        let committed = pending.publish(Signers::Quorum).unwrap();
+        let retry = pending.publish(Signers::Quorum).unwrap();
+        assert_eq!(committed.block_hash(), retry.block_hash());
+        assert_eq!(committed.result(), retry.result());
+        drop(pending);
+        assert_eq!(inspect(&state, true), heads);
+        let published_root = complete(&state).0;
+        drop((chain, state));
+        let recovered = restart(
+            Profile::Keyed,
+            &image,
+            &seed,
+            snapshot.as_json(),
+            PAYMENT_HEIGHT,
+        );
+        assert_eq!(inspect(&recovered, true), heads);
+        assert_eq!(complete(&recovered).0, published_root);
+
+        // The consumer lost its old operation. Authenticate the prefix again, retain it
+        // across capacity and publication pressure, and release only the original H5.
+        let pool = recovered.ivm_execution_budget();
+        let mut read = recovered
+            .begin_finalized_execution_carrier_read(index(PAYMENT_HEIGHT))
+            .unwrap();
+        assert!(read.advance().unwrap().is_none());
+        let charged = pool.reserved_bytes();
+        let pressure = pool
+            .try_reserve_bytes(pool.limit_bytes() - charged)
+            .unwrap();
+        assert!(matches!(
+            read.advance(),
+            Err(FinalizedEventReadError::Execution(
+                ExecutionAttemptError::Deferred(_)
+            ))
+        ));
+        drop(pressure);
+        assert_eq!(inspect(&recovered, true), heads);
+        recovered.with_held_view_publication_for_reader_test(|owner| {
+            assert!(matches!(read.advance(),
+                Err(FinalizedEventReadError::StateView(StateViewError::Busy(wait))) if wait == owner));
+        });
+        assert!(read.advance().unwrap().is_none());
+        let carrier = read.advance().unwrap().unwrap();
+        assert_eq!(carrier.block().hash(), committed.block_hash());
+        assert_eq!(
+            carrier
+                .block()
+                .commit_certificate()
+                .unwrap()
+                .result_preimage(),
+            committed
+                .block()
+                .commit_certificate()
+                .unwrap()
+                .result_preimage()
+        );
+        assert_eq!(inspect(&recovered, true), heads);
+    });
+}
+
+mod expiry;

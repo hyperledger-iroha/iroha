@@ -328,16 +328,17 @@ def generate_snapshot_clone(mir):
         "prepare": "Option<safety::RecordedVote>", "prepare_signature": "Option<types::signatures::IndividualWire>",
         "timeout": "Option<safety::RecordedTimeout>", "lock": "Option<message::Qc>",
         "high_tc": "Option<message::TimeoutCert>",
+        "first_prepare": "Option<(safety::RecordedVote, types::signatures::IndividualWire)>",
     }
     def require(condition, reason):
         if not condition:
             raise Unsupported(f"SafetyRecord::clone: {reason}")
     require(set(layout.values()) == set(expected), "changed record members")
-    require(set(graph) == set(range(20)), "unexpected basic block set")
+    require(set(graph) == set(range(22)), "unexpected basic block set")
 
     # The first three field clones cannot require dropping an earlier field.
     # Subsequent unwinds enter exactly the destructor chain emitted by rustc.
-    unwinds = [None, None, None, 18, 17, 16, 15, 15, 14, 13, 12]
+    unwinds = [None, None, None, 20, 19, 18, 17, 17, 16, 15, 14, 13]
     refs, values = {}, {}
     for pc, unwind in enumerate(unwinds):
         cleanup, shape, successors = graph[pc]
@@ -373,7 +374,7 @@ def generate_snapshot_clone(mir):
                 f"wrong unwind at bb{pc}")
         values[dst] = field
 
-    cleanup, shape, successors = graph[11]
+    cleanup, shape, successors = graph[12]
     aggregate = re.fullmatch(r"_0 = SafetyRecord \{ (.+) \}; return;", shape)
     require(not cleanup and successors == () and aggregate is not None, "bad aggregate/return")
     sources = {}
@@ -388,18 +389,18 @@ def generate_snapshot_clone(mir):
     # fields and the two QCs are pairwise type-compatible but semantically distinct.
     for dest, source in sources.items():
         require(dest == source, f"{dest} cloned from {source}")
-    for pc, field in enumerate(("lock", "timeout", "prepare_signature", "proposal_signature",
-                                "proposal", "parent_commit_qc", "key"), 12):
+    for pc, field in enumerate(("high_tc", "lock", "timeout", "prepare_signature",
+                                "proposal_signature", "proposal", "parent_commit_qc", "key"), 13):
         cleanup, shape, successors = graph[pc]
         drop = re.fullmatch(r"drop\((_\d+)\) -> \[return: @, unwind terminate\(cleanup\)\];", shape)
         require(cleanup and successors == (pc + 1,) and drop is not None and
                 values.get(drop[1]) == field, f"unsupported cleanup bb{pc}")
-    require(graph[19] == (True, "resume;", ()), "unsupported cleanup return")
+    require(graph[21] == (True, "resume;", ()), "unsupported cleanup return")
     visible = {"prepare": "prepare", "prepare_signature": "signature", "lock": "lock",
                "timeout": "timeout", "high_tc": "highTc"}
     result = ", ".join("r." + visible[sources[field]] for field in visible)
     return f"""
-/-- Copy the retained record into Core::persist's box. Each of its twelve
+/-- Copy the retained record into Core::persist's box. Each of its thirteen
 aggregate operands comes from the corresponding field of the borrowed record. -/
 abbrev cloneSnapshot (r : RecordImage) : RecordImage :=
   ⟨{result}, r.other⟩
@@ -410,7 +411,8 @@ RECORD_TYPES = """
 inductive Phase where | prepare | commit
   deriving DecidableEq, Repr
 
-/-- Projection of the boxed SafetyRecord. other identifies the remaining fields collectively. -/
+/-- Projection at Core::persist. The opaque `other` includes the copied `first_prepare`
+field. The driver may add replay evidence later, at dispatch. -/
 structure RecordImage where
   prepare : Option PrepareReservation.Vote := none
   signature : Option Nat := none

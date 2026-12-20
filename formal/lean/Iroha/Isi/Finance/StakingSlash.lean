@@ -126,7 +126,11 @@ def slashChanges (s : State) (x : SlashRequest) (boundary : Nat) (m : MoneyPolic
   let totalStake ← subQuantity v.totalStake d.bonded
   let selfStake ← subQuantity v.selfStake d.ownBonded
   let v' ← deactivate {v with totalStake, selfStake} boundary (v.key.1 == 0)
-  return ⟨{v' with status := .slashed x.id},d.rows,src,dst,exposed,m.bps⟩
+  let replacement := {v' with status := .slashed x.id}
+  -- This transaction always carries a signed monetary plan. Native consensus
+  -- penalties are determined by the parent block on their own path.
+  check (preservesOpening s v replacement)
+  return ⟨replacement,d.rows,src,dst,exposed,m.bps⟩
 
 def publishSlash (s : State) (key : VKey) (p : SlashPlan) : State :=
   p.rows.foldl (init := setValidator s key p.validator) (fun acc (k,sh) => storeShare acc k sh)
@@ -179,6 +183,16 @@ theorem slash_bounded (a x) {w w' : World State} (h : (slash a x).run w = .ok ((
       x.amount <= n ∧ x.amount*10000 <= n*m.bps := by
   obtain ⟨_,s,hs,_,_,_,b,m,v,src,dst,rs,n,hi,hr,hb,_⟩ := (slash_ok ..).mp h
   exact ⟨s,b,m,v,src,dst,rs,n,hs,hi,hb,hr⟩
+
+theorem slash_preserves_opening (a x) {w w' : World State} (h : (slash a x).run w = .ok ((),w')) :
+    ∃ s b m v src dst rs n p, lifecycle w.fam = .ok s ∧
+      inspectSlash s w.ledger x = .ok (b,m,v,src,dst,rs,n) ∧
+      slashChanges s x b m v src dst rs n = .ok p ∧ preservesOpening s v p.validator := by
+  obtain ⟨_,s,hs,_,_,_,b,m,v,src,dst,rs,n,hi,_,_,p,_,hp,_,_⟩ := (slash_ok ..).mp h
+  refine ⟨s,b,m,v,src,dst,rs,n,p,hs,hi,hp,?_⟩
+  simp only [slashChanges, exceptBindOk, Pure.pure, Except.pure, Except.ok.injEq] at hp
+  obtain ⟨_,_,_,_,_,_,_,_,_,_,_,hg,rfl⟩ := hp
+  simpa [check] using hg
 
 theorem slash_conservation (a x) {w w' : World State} (h : (slash a x).run w = .ok ((),w')) :
     w'.ledger.supply = w.ledger.supply := (slash_within a x).supply_eq rfl rfl rfl h

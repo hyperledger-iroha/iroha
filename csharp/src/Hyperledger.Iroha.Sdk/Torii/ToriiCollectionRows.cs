@@ -45,12 +45,19 @@ public sealed class AccountRow
     /// <summary>Account metadata.</summary>
     public JsonObject? Metadata { get; init; }
 
+    /// <summary>The controller record or the reason this row omits it.</summary>
+    public required ToriiAccountControllerRead Controller { get; init; }
+
     internal static AccountRow Read(JsonElement row, string context) => new()
     {
         Id = RowJson.RequiredString(row, "id", context),
         Label = RowJson.OptionalString(row, "label", context),
         Uaid = RowJson.OptionalString(row, "uaid", context),
         Metadata = RowJson.OptionalObject(row, "metadata", context),
+        Controller = row.TryGetProperty("controller", out var controller)
+            && controller.ValueKind == JsonValueKind.Object
+            ? controller.Deserialize(ToriiJsonSerializerContext.Default.ToriiAccountControllerRead)!
+            : throw new JsonException($"{context}.controller must be an object."),
     };
 }
 
@@ -114,6 +121,9 @@ public sealed class AssetDefinitionRow
     /// <summary>The owning domain.</summary>
     public string? OwningDomain { get; init; }
 
+    /// <summary>The definition's direct data space ID, absent for a domain or global definition.</summary>
+    public ulong? OwningDataspace { get; init; }
+
     /// <summary>The mintability policy.</summary>
     public string? Mintable { get; init; }
 
@@ -142,6 +152,7 @@ public sealed class AssetDefinitionRow
         Alias = RowJson.OptionalString(row, "alias", context),
         OwnedBy = RowJson.OptionalString(row, "owned_by", context),
         OwningDomain = RowJson.OptionalString(row, "owning_domain", context),
+        OwningDataspace = RowJson.ParseOwningDataspace(RowJson.OptionalString(row, "owning_dataspace", context), context),
         Mintable = RowJson.OptionalString(row, "mintable", context),
         Description = RowJson.OptionalString(row, "description", context),
         Logo = RowJson.OptionalString(row, "logo", context),
@@ -523,6 +534,19 @@ public sealed class SubscriptionRow
 
 internal static class RowJson
 {
+    internal static ulong? ParseOwningDataspace(string? text, string context)
+    {
+        if (text is null)
+        {
+            return null;
+        }
+
+        return ToriiIdentifierJson.IsCanonicalUnsignedDecimalText(text)
+            && ulong.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var id)
+            ? id
+            : throw new JsonException($"{context}.owning_dataspace must be canonical unsigned 64-bit decimal text.");
+    }
+
     internal static string RequiredString(JsonElement row, string name, string context)
     {
         RequireObject(row, context);

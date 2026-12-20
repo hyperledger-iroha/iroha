@@ -1874,11 +1874,10 @@ pub mod isi {
         participants: impl IntoIterator<Item = (&'a AccountId, Option<DataSpaceId>)>,
         amount: Option<&Quantity>,
     ) -> Result<(), Error> {
-        let definition = state_transaction
-            .world
-            .asset_definition(definition_id)
-            .map_err(Error::from)?;
-        let policy = load_issuer_usage_policy(&state_transaction.world, &definition)?;
+        let definition =
+            crate::state::stored_asset_definition(&state_transaction.world, definition_id)
+                .map_err(Error::from)?;
+        let policy = load_issuer_usage_policy(&state_transaction.world, definition)?;
         for (subject, dataspace) in participants {
             ensure_subject_usage_policy(
                 state_transaction,
@@ -4831,6 +4830,92 @@ pub mod isi {
         Ok(())
     }
 
+    /// Canonical withdrawal purpose, including both parties and the original request.
+    type StakingUnbondBindingFields = (
+        LaneId,
+        AccountId,
+        AccountId,
+        Hash,
+        AssetId,
+        AssetId,
+        Quantity,
+    );
+
+    /// Borrow the verified fields while preserving the owned tuple's schema and
+    /// archive alignment. The zero-length marker owns no account or amount.
+    struct StakingUnbondBindingRef<'a> {
+        _alignment: [StakingUnbondBindingFields; 0],
+        lane_id: LaneId,
+        validator: &'a AccountId,
+        staker: &'a AccountId,
+        request_id: Hash,
+        source: &'a AssetId,
+        destination: &'a AssetId,
+        amount: &'a Quantity,
+    }
+    impl norito::NoritoSchema for StakingUnbondBindingRef<'_> {
+        fn nominal_name() -> String {
+            <StakingUnbondBindingFields as norito::NoritoSchema>::nominal_name()
+        }
+        fn frame_name() -> String {
+            <StakingUnbondBindingFields as norito::NoritoSchema>::frame_name()
+        }
+    }
+    impl norito::core::SerializePayload for StakingUnbondBindingRef<'_> {
+        fn serialize(&self, out: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+            use norito::core::PayloadRef;
+            norito::core::SerializePayload::serialize(
+                &(
+                    self.lane_id,
+                    PayloadRef(self.validator),
+                    PayloadRef(self.staker),
+                    self.request_id,
+                    PayloadRef(self.source),
+                    PayloadRef(self.destination),
+                    PayloadRef(self.amount),
+                ),
+                out,
+            )
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn borrowed_unbond_binding_preserves_exact_canonical_frame_and_alignment() {
+        use iroha_test_samples::{ALICE_ID, BOB_ID, CARPENTER_ID};
+
+        let definition = iroha_data_model::parameter::system::SumeragiNposParameters::default()
+            .xor_asset_definition_id;
+        let original: StakingUnbondBindingFields = (
+            LaneId::new(17),
+            ALICE_ID.clone(),
+            BOB_ID.clone(),
+            Hash::new(b"borrowed-unbond-binding"),
+            AssetId::new(definition.clone(), CARPENTER_ID.clone()),
+            AssetId::new(definition, BOB_ID.clone()),
+            "18446744073709551616.000000001".parse().unwrap(),
+        );
+        let (lane_id, validator, staker, request_id, source, destination, amount) = &original;
+        let borrowed = StakingUnbondBindingRef {
+            _alignment: [],
+            lane_id: *lane_id,
+            validator,
+            staker,
+            request_id: *request_id,
+            source,
+            destination,
+            amount,
+        };
+        assert_eq!(
+            norito::core::archived_payload_align::<StakingUnbondBindingFields>(),
+            norito::core::archived_payload_align::<StakingUnbondBindingRef<'_>>()
+        );
+        assert_eq!(
+            canonical_numeric_movement_binding(&borrowed).unwrap(),
+            canonical_numeric_movement_binding(&original).unwrap()
+        );
+    }
+
     /// Release one exact matured public-lane unbonding record.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_staking_unbond_transfer(
@@ -4876,15 +4961,16 @@ pub mod isi {
                 "staking unbond movement does not match its exact matured retained record".into(),
             ));
         }
-        let binding = canonical_numeric_movement_binding(&(
+        let binding = canonical_numeric_movement_binding(&StakingUnbondBindingRef {
+            _alignment: [],
             lane_id,
-            validator.clone(),
-            staker.clone(),
+            validator,
+            staker,
             request_id,
-            source_id.clone(),
-            destination_id.clone(),
-            amount.clone(),
-        ))?;
+            source: &source_id,
+            destination: &destination_id,
+            amount: &amount,
+        })?;
         let custody = crate::smartcontracts::isi::staking::prepare_stake_custody_debit(
             &state_transaction.world,
             lane_id,
@@ -7153,15 +7239,7 @@ pub mod isi {
         use crate::smartcontracts::isi::game::VerifiedGameMovementPurpose;
         use iroha_data_model::game::GamePhaseV1;
         let (session_id, authority, purpose, legs) = authorization.into_parts();
-        let session = state_transaction
-            .world
-            .game_sessions
-            .get(&session_id)
-            .ok_or_else(|| {
-                InstructionExecutionError::InvariantViolation(
-                    "session movement has no retained session".into(),
-                )
-            })?;
+        let session = crate::smartcontracts::isi::game::get(state_transaction, &session_id)?;
         let expected_custody = crate::smartcontracts::isi::game::game_custody_account_v1(
             state_transaction.network_id(),
             &session_id,
@@ -9276,10 +9354,11 @@ pub mod isi {
                     *source_id.scope(),
                     "explicit bilateral transfer",
                 )?;
-                let definition = state_transaction
-                    .world
-                    .asset_definition(source_id.definition())
-                    .map_err(Error::from)?;
+                let definition = crate::state::stored_asset_definition(
+                    &state_transaction.world,
+                    source_id.definition(),
+                )
+                .map_err(Error::from)?;
                 let explicit_dataspace = match definition.balance_scope_policy() {
                     AssetBalancePolicy::Global => None,
                     AssetBalancePolicy::DataspaceRestricted => {

@@ -75,6 +75,7 @@ fn kernel_start(
         recent_headers: Vec::new(),
     };
     let start = KernelStart {
+        body_custody: crate::sumeragi::driver::custody::BodyCustody::unbounded(),
         allocation_budget,
         local: LocalParams::default(),
         init,
@@ -581,6 +582,142 @@ fn release_follows_its_lock_record() {
     assert_eq!(released, vec![(3, vec![hash(&body)])]);
     assert_eq!(kernel.body_custody().released(), 1);
     assert_eq!(kernel.body_custody().total(), 0);
+}
+
+/// R4 keeps the maximum of an unsigned proposal and a Prepare
+/// reservation. No ceiling is inferred from a missing or second key.
+#[test]
+fn sole_verified_record_bounds_restored_body_views() {
+    use iroha_sumeragi::safety::{RecordedProposal, RecordedVote};
+    let (mut start, vals) = kernel_start(0, super::test_budget());
+    let mut record = SafetyRecord::fresh(
+        INSTANCE,
+        iroha_sumeragi::testing::TEST_EPOCH.id,
+        vals.key(0),
+        1,
+        None,
+    );
+    record.proposal = Some(RecordedProposal {
+        view: 0,
+        block_hash: Hash32([11; 32]),
+        justify: None,
+    });
+    record.prepare = Some(RecordedVote {
+        view: 4,
+        block_hash: Hash32([12; 32]),
+        result: Hash32([13; 32]),
+    });
+    start.init.records[0].1 = RecordState::Present(record.encode(&vals.crypto).unwrap());
+    let (mut kernel, _) = Kernel::start(start).unwrap();
+    assert_eq!(kernel.core().restored_body_signing_ceiling(), Some((1, 4)));
+    kernel.set_body_custody(BodyCustody {
+        capacity: BodyCapacity::fixed(u64::MAX),
+        stored: vec![(1, Hash32([10; 32]), 10), (2, Hash32([20; 32]), 10)],
+    });
+    for view in [4, 5] {
+        record.lock = Some(vals.qc(
+            VoteKind::Prepare,
+            &INSTANCE,
+            1,
+            view,
+            &Hash32([17; 32]),
+            &Hash32([18; 32]),
+            &[1, 2, 3],
+        ));
+        kernel.route(vec![Action::PersistSafety(Box::new(record.clone()))]);
+        settle(&mut kernel);
+        assert_eq!(kernel.body_custody().holds(1, &Hash32([10; 32])), view == 4);
+        assert!(kernel.body_custody().holds(2, &Hash32([20; 32])));
+    }
+    let (mut start, vals) = kernel_start(0, super::test_budget());
+    start.init.records[0].1 = RecordState::Present(record.encode(&vals.crypto).unwrap());
+    let retired = SafetyRecord::fresh(
+        INSTANCE,
+        iroha_sumeragi::testing::TEST_EPOCH.id,
+        vals.key(1),
+        0,
+        None,
+    );
+    start.init.records.push((
+        vals.key(1),
+        RecordState::Present(retired.encode(&vals.crypto).unwrap()),
+        true,
+    ));
+    let (kernel, _) = Kernel::start(start).unwrap();
+    assert_eq!(kernel.core().restored_body_signing_ceiling(), None);
+    let (fresh, _) = start_kernel(0);
+    assert_eq!(fresh.core().restored_body_signing_ceiling(), None);
+}
+
+/// The actual installation result, including a retired key omitted
+/// from configuration, must reach R1/R2 and the restored custody check.
+#[test]
+fn retired_installation_disables_ceiling_and_retains_restart_checks() {
+    use super::{
+        super::{persist::install_records, traits::RecordStore as _},
+        fakes::FakeRecords,
+    };
+    use iroha_sumeragi::{api::HaltReason, safety::RecordedVote};
+
+    let store = FakeRecords::default();
+    let (mut start, vals) = kernel_start(0, super::test_budget());
+    let (active, retired) = (vals.key(0), vals.key(1));
+    let mut id = 0;
+    let mut install = |key, fresh| {
+        install_records(
+            &store,
+            &vals.crypto,
+            &INSTANCE,
+            iroha_sumeragi::testing::TEST_EPOCH.id,
+            &[(key, false)],
+            0,
+            fresh,
+            &mut || {
+                id += 1;
+                id
+            },
+        )
+        .unwrap()
+    };
+    // A was imported without a record. B's first installation may seed
+    // B only. On restart even an operator assertion cannot recreate A.
+    assert_eq!(install(retired.clone(), false)[0].1, RecordState::Absent);
+    let _ = install(active.clone(), true);
+    let mut reserved = record(1, &vals);
+    reserved.prepare = Some(RecordedVote {
+        view: 4,
+        block_hash: Hash32([12; 32]),
+        result: Hash32([13; 32]),
+    });
+    store
+        .write(&INSTANCE, &active, &reserved.encode(&vals.crypto).unwrap())
+        .unwrap();
+    let original = store.snapshot_log();
+    start.init.records = install(active.clone(), true);
+    assert_eq!(
+        start.init.records.get(1),
+        Some(&(retired.clone(), RecordState::Absent, true)),
+        "a missing retired record still participates in R2"
+    );
+    assert!(store.bytes(&INSTANCE, &retired).is_none());
+    let (kernel, actions) = Kernel::start(start).unwrap();
+    let status = kernel.core().status();
+    assert_eq!(status.signer.as_ref(), Some(&active));
+    assert!(status.unanchored && status.halted.is_none());
+    assert!(actions.contains(&Action::LocalFault(LocalFault::RecordMissing)));
+    assert_eq!(kernel.core().restored_body_signing_ceiling(), None);
+
+    // An unreadable encoding is never treated as absent or ignored.
+    store.write(&INSTANCE, &retired, &[0xff]).unwrap();
+    let (mut start, _) = kernel_start(0, super::test_budget());
+    start.init.records = install(active, false);
+    let (kernel, _) = Kernel::start(start).unwrap();
+    assert_eq!(
+        kernel.core().status().halted,
+        Some(HaltReason::SafetyRecordCorrupt)
+    );
+    assert_eq!(kernel.core().restored_body_signing_ceiling(), None);
+    assert_eq!(store.snapshot_log(), original);
 }
 
 /// A kernel at genesis that wants the body of height 1, named by a `CommitQC` it holds, and
@@ -1428,4 +1565,47 @@ fn contradiction_refuses_restart_until_quarantine() {
     let (kernel, _) = Kernel::start(start).unwrap();
     let status = kernel.core().status();
     assert!(status.unanchored && status.signer.is_none() && status.halted.is_none());
+}
+
+#[test]
+fn startup_retains_only_the_verified_prepare_with_its_stored_body() {
+    use iroha_sumeragi::safety::RecordedVote;
+
+    for (signed, held) in [(true, false), (false, true), (true, true)] {
+        let (mut start, validators) = kernel_start(0, super::test_budget());
+        let own = validators.vote(
+            VoteKind::Prepare,
+            0,
+            &INSTANCE,
+            1,
+            0,
+            &Hash32([11; 32]),
+            &Hash32([12; 32]),
+        );
+        let mut record = SafetyRecord::fresh(INSTANCE, own.epoch, validators.key(0), 1, None);
+        record.prepare = Some(RecordedVote {
+            block_hash: own.block_hash,
+            result: own.result,
+            view: own.view,
+        });
+        record.prepare_signature = signed.then(|| own.sig.clone());
+        record.high_tc = Some(validators.tc(&INSTANCE, 1, 1, &[(1, None), (2, None), (3, None)]));
+        start.init.records[0].1 = RecordState::Present(record.encode(&validators.crypto).unwrap());
+        if held {
+            start.body_custody.stored.push((1, own.block_hash, 128));
+        }
+        let (mut kernel, _) = Kernel::start(start).unwrap();
+        assert_eq!(kernel.core().status().view, 2);
+        kernel.core.request_prepare_replay();
+        let ops = run(&mut kernel, 500);
+        let sent = ops.iter().any(|op| {
+            matches!(
+                op, Op::Send { msg: WireMessage::Vote(vote), .. } if vote == &own
+            )
+        });
+        assert!(
+            sent == (held && signed),
+            "restart must replay exactly the durable Prepare with its body"
+        );
+    }
 }

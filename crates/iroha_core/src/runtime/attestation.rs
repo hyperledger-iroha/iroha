@@ -3,8 +3,9 @@
 //!
 //! Whether a validator supports a change set is a property of its release, so the node decides
 //! it, not its operator: it resolves the successor selection the change set produces from
-//! committed State and checks that this release implements every definition the selection
-//! relies on. Only then does it sign the attestation with its own validator key. An operator
+//! committed State, checks that this release implements every required definition and
+//! checks the output capacity for that selection. Only then does it sign the attestation
+//! with its own validator key. An operator
 //! relays the signed attestation on chain in `AttestRuntimeSupportV1`; the key never leaves the
 //! node. The same check tells an operator, before the boundary, which scheduled selection this
 //! release cannot execute and which definition it lacks.
@@ -99,6 +100,9 @@ pub enum NodeAttestationError {
     /// The original selected carrier capability check failed.
     #[error(transparent)]
     Support(#[from] ReleaseSupportError),
+    /// The successor cannot execute within the committed output and source policies.
+    #[error("successor output support failed: {0}")]
+    OutputSupport(String),
     /// The release catalog cannot be built (a build defect).
     #[error(transparent)]
     Catalog(#[from] CatalogError),
@@ -217,19 +221,11 @@ fn successor_projection(
     Ok((record, projection))
 }
 
-/// Resolve and check a scheduled successor against its original projected publications.
-///
-/// # Errors
-/// Original projection/qualification failure, capability rejection, or an unchanged local
-/// codec refusal. A local refusal is never an unresolved or missing-definition verdict.
-pub fn successor_release_support(
+/// The operator observation and validator signature require the same executable successor.
+fn projected_release_support(
     world: &impl WorldReadOnly,
-    id: ChangeSetId,
-) -> Result<
-    (ChangeSetRecordV1, RootSelectionV1, ReleaseSupport),
-    ExecutionAttemptError<NodeAttestationError>,
-> {
-    let (record, projection) = successor_projection(world, id)?;
+    projection: &SuccessorProjection,
+) -> Result<ReleaseSupport, ExecutionAttemptError<NodeAttestationError>> {
     let catalog = release_catalog().map_err(NodeAttestationError::from)?;
     let support = release_support_with_definitions(
         catalog,
@@ -241,6 +237,28 @@ pub fn successor_release_support(
             .into_attempt()
             .map_rejection(NodeAttestationError::Support)
     })?;
+    if support == ReleaseSupport::Supported {
+        super::lifecycle_support::projected_output_support(world, &projection.selection)
+            .map_err(NodeAttestationError::OutputSupport)?;
+    }
+    Ok(support)
+}
+
+/// Resolve and check a scheduled successor against its original projected publications.
+///
+/// # Errors
+/// Original projection/qualification failure, insufficient output capacity, capability
+/// rejection, or an unchanged local codec refusal. A local refusal is never an unresolved
+/// or missing-definition verdict.
+pub fn successor_release_support(
+    world: &impl WorldReadOnly,
+    id: ChangeSetId,
+) -> Result<
+    (ChangeSetRecordV1, RootSelectionV1, ReleaseSupport),
+    ExecutionAttemptError<NodeAttestationError>,
+> {
+    let (record, projection) = successor_projection(world, id)?;
+    let support = projected_release_support(world, &projection)?;
     Ok((record, projection.selection, support))
 }
 
@@ -287,10 +305,12 @@ fn schedule_attempt_error(
 /// while its key is a member of `committee`. The attestation names this validator, not the
 /// committee, so it keeps counting across committee changes while the validator stays a member.
 /// Sign the full frozen interval so that the statement also counts after a delayed start.
+/// A transaction in the next block needs at least one later block start before expiry.
 ///
 /// # Errors
 /// The change set is not scheduled or no longer applies, this node is not in the committee,
-/// this release cannot execute the successor, or the attestation cannot be signed.
+/// no usable carrier remains, this release cannot execute the successor, or the
+/// attestation cannot be signed or would regress previously admitted support.
 pub fn sign_support(
     world: &impl WorldReadOnly,
     committee: &[PublicKey],
@@ -305,17 +325,7 @@ pub fn sign_support(
         return Err(NodeAttestationError::NotInCommittee.into());
     }
     let change_set = &record.change_set;
-    let catalog = release_catalog().map_err(NodeAttestationError::from)?;
-    let support = release_support_with_definitions(
-        catalog,
-        &projection.selection,
-        &projection.definitions(&PublishedDefinitions(world.runtime_definitions())),
-    )
-    .map_err(|original| {
-        original
-            .into_attempt()
-            .map_rejection(NodeAttestationError::Support)
-    })?;
+    let support = projected_release_support(world, &projection)?;
     if let ReleaseSupport::Missing(definition) = support {
         return Err(NodeAttestationError::Unsupported {
             selection: change_set.successor,
@@ -324,7 +334,21 @@ pub fn sign_support(
         .into());
     }
     let effective_height = change_set.effective_height;
-    SupportAttestationV1 {
+    let valid_until = record.support_window_end().ok_or_else(|| {
+        NodeAttestationError::NoLongerApplies("support window end overflows".into())
+    })?;
+    // Block start precedes transactions. A statement first carried at tip + 1
+    // can count no earlier than tip + 2, even for a single-height window.
+    if committed_height
+        .checked_add(2)
+        .is_none_or(|start| start >= valid_until)
+    {
+        return Err(NodeAttestationError::NoLongerApplies(
+            "the next carrier leaves no block start before the support window closes".into(),
+        )
+        .into());
+    }
+    let signed = SupportAttestationV1 {
         network: change_set.network,
         root: change_set.root,
         change_set: id,
@@ -335,15 +359,17 @@ pub fn sign_support(
         // the successor against.
         tested_checkpoint: committed_height,
         valid_from: effective_height,
-        valid_until: record.support_window_end().ok_or_else(|| {
-            NodeAttestationError::NoLongerApplies("support window end overflows".into())
-        })?,
+        valid_until,
         release,
         validator,
     }
     .sign(key_pair.private_key())
-    .map_err(NodeAttestationError::from)
-    .map_err(ExecutionAttemptError::Rejected)
+    .map_err(NodeAttestationError::from)?;
+    // An earlier statement can have a later expiry. Apply the same retained
+    // order as admission before returning a draft for the operator to relay.
+    super::change_set::check_attestation(&record, id, &signed, committee)
+        .map_err(|error| NodeAttestationError::NoLongerApplies(error.to_string()))?;
+    Ok(signed)
 }
 
 #[cfg(test)]

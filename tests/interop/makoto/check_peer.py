@@ -10,7 +10,6 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
-HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT.parent / "iroha-makoto/bins/iroha3_peer"))
 import sync
 
@@ -46,16 +45,24 @@ def main():
     parser.add_argument("--binary", type=Path, default=sync.HERE / "target/debug/iroha3_peer")
     parser.add_argument("--adapter", type=Path, default=ROOT / "target/debug/examples/makoto_peer_loopback")
     args = parser.parse_args()
-    checkpoint_file = HERE / "observer_checkpoint.json"
-    checkpoint = sync.Checkpoint(json.loads(checkpoint_file.read_text()))
+    manifest = json.loads((ROOT / "fixtures/core/first_release_history/manifest.json").read_bytes())
+    anchor = manifest["observer_checkpoint"]
+    checkpoint = sync.Checkpoint(anchor)
+    genesis = manifest["blocks"][0]["block_hash"]
+    if (checkpoint.tip.height != 1 or checkpoint.tip.block_hash.hex() != genesis
+            or anchor["genesis_hash"] != genesis or anchor["wire_profile"] != 2
+            or anchor["chain_id_hex"] != manifest["chain_id"].encode().hex()):
+        raise ValueError("observer checkpoint and stored history disagree on chain, genesis or profile")
     with tempfile.TemporaryDirectory(prefix="makoto-peer-check-") as work:
+        checkpoint_file = Path(work) / "observer_checkpoint.json"
+        checkpoint_file.write_text(json.dumps(anchor))
         store = Path(work) / "observer"
         options = argparse.Namespace(store=store, binary=args.binary, checkpoint=checkpoint_file,
                                      transport=["--", str(args.adapter.resolve())], through=2, follow=False)
         second = sync.run(options)
         options.through = 3
         tip = sync.run(options)  # restart from disk with a new connection and worker
-        rust = json.loads((ROOT / "fixtures/core/first_release_history/manifest.json").read_text())["execution_tip"]
+        rust = manifest["execution_tip"]
         if (tip.height != rust["height"] or tip.block_hash.hex() != rust["core_hash"].lower()
                 or tip.execution_result.hex() != rust["result"].lower()):
             raise AssertionError("tip differs from Rust's captured execution tip")

@@ -10,22 +10,65 @@ keys. Runtime credentials and signing inputs stay outside the repository.
 Until that bundle and the single supported node-init command are shipped, do
 not present the local harness below as a public-network join procedure.
 
-The repository's disposable four-validator harness is a local qualification
-network. It is not the public Taira network and is not part of ordinary public
-node onboarding. Its path is one command with an explicit prepared Inrou guest
-workspace:
+## Update an existing testnet
+
+**Check history compatibility first.** The [account ID cutover](../../../status.md)
+requires a fresh Taira genesis under the signed reset procedure. The updater
+preserves the existing ledger, signing custody, genesis and committed catalog.
+It cannot perform the cutover.
+
+For a compatible candidate, [prepare the signed Linux release](../../../docs/source/taira_release.md)
+and run this from the `optimizations` checkout with a fresh output path under a
+private directory (mode 0700).
+
+```sh
+python3 scripts/taira_update.py --deploy \
+  --deployment /absolute/private/taira/deployment.json \
+  --prepared-result /absolute/private/build/result.json \
+  --output /absolute/private/taira/update-output
+```
+
+The updater stages and verifies [all nine executables](../../../docs/source/taira_release_transfer.md)
+before changing validator services. Replace `--deploy` with `--plan-only` and
+use a new file path to preview without SSH. See [update and recovery](../../../docs/source/taira_release.md#updating-an-initialized-testnet)
+for the first installation observation, pinning a preview or splitting staging and apply.
+
+## Feature coverage on a fresh network
+
+Use `qualification_scope = "full_inrou"` for a public Taira rollout with guest
+workloads. Supply the host runtime, guest image and signed inputs described
+below. Both scopes install the complete release. The narrower `core_testnet`
+scope explicitly omits the guest workload.
+
+- Fresh global genesis enables private data space registration with SNS
+  ownership checks and limits of 64 total and eight per owner. Existing
+  networks keep their committed admission policy.
+- Generated Taira peers enable the Torii ZK prover. It can use registry keys
+  or matching keys under each peer's `torii/zk_prover/keys`. Attachment
+  processing requires the adjacent `attachment_sanitizer` and working Linux
+  `bwrap` isolation.
+- Configure the Connect relay, Bootle/Lantern broker and SoraFS signer with
+  their own operator inputs. Installing the programs does not create service
+  credentials, grant issuer authority or register storage providers. See
+  [SoraFS on Taira](#sorafs-on-taira) and the edge options below.
+
+## Disposable four-validator guest rehearsal
+
+Run this local qualification harness with a prepared Inrou guest workspace.
 
 ```bash
 python3 scripts/taira_devnet.py up \
   --inrou-canary-dir /private/runtime/taira-inrou-canary
 ```
 
-It builds the current `kagami`, `iroha3d_taira`, `iroha`, and `sorafs-node`
-binaries, replaces
-the previous script-owned bundle under `/var/lib/iroha-taira-devnet/` by
-default, generates exactly four fresh-key NPoS validators for the canonical
-Taira chain, with Kagami directly owning the exact storage and closed egress
-profile. It validates every base configuration, then the compiled
+It builds `kagami`, `iroha3d_taira`, `iroha`, `sorafs-node` and
+`attachment_sanitizer` from the current sources. Torii runs the ZK prover
+and uses the adjacent sanitizer under Bubblewrap for attachment uploads.
+The harness checks all five binaries before replacing its previous bundle,
+which defaults to `/var/lib/iroha-taira-devnet/`. Kagami generates four
+fresh-key NPoS validators for the canonical Taira chain with the required
+storage and closed egress profile. The harness validates each configuration,
+then the compiled
 `iroha taira inrou-stage` command stages the trusted guest and, through the
 required `--bind-validator-config-dir`, atomically binds each peer to the
 complete first-release Inrou backend: one
@@ -46,6 +89,12 @@ ambient target-dir, target, compiler/wrapper, incremental, and build-identity
 environment overrides, and selects only
 `<target-dir>/<triple>/local-release` outputs from a direct owner-controlled
 tree disjoint from the disposable network. It never accepts prebuilt binaries.
+When Cargo links a published binary to its matching
+`deps/<crate_name>-<16hex>` file, the devnet pins both names under Cargo's
+profile lock and verifies a separate copy before replacing the published
+link. The cached file stays intact. Every executable used for qualification
+must have exactly one link. Preflight checks both Kagami reset options before
+stopping a running cohort.
 It records the exact `optimizations` HEAD plus a collision-safe pre/post
 observation of the tracked diff and non-ignored untracked files. That observation
 is a race detector, not proof of which source Cargo consumed. It requires all
@@ -63,7 +112,7 @@ signed immutable release corridor.
 
 `up` is an Inrou startup-boundary and guest-workload qualification command. It
 fails before building
-or replacing a cohort unless the host is Linux AArch64, the command starts as
+or replacing a cohort unless the host is Linux x86_64, the command starts as
 uid 0, and `/dev/kvm` exposes KVM API version 12. The daemon then remains the
 authority for the root-custodied runtime closure, locked service identities,
 private namespaces, cgroup-v2 limits, anonymous QMP, and firewall posture.
@@ -115,7 +164,7 @@ Expand and qualify the actual guest only through the reviewed deployment
 procedure; never use compressed size or sparse current usage as the permitted
 full growth budget.
 
-Public-reset V1 supports exactly one Linux/AArch64 host running all four
+Public-reset V1 supports exactly one Linux/x86_64 host running all four
 validators and the edge. Inventory admission rejects a dedicated edge or any
 validator on a different authenticated SSH host-key identity before opening
 deployment credentials or materializing artifacts. The host dispatcher applies
@@ -134,10 +183,10 @@ accounts or persist deployment credentials.
 
 ### Prepare the fixed Inrou host runtime
 
-On each native AArch64 Linux validator, install packages that provide
+On each native x86_64 Linux validator, install packages that provide
 root-owned, single-link executables at these exact paths:
 
-- `/usr/bin/qemu-system-aarch64`
+- `/usr/bin/qemu-system-x86_64`
 - `/usr/bin/setpriv`
 - `/usr/bin/ldd`
 - `/usr/bin/bwrap`
@@ -151,7 +200,7 @@ before packaging the closure:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -t trixie-backports qemu-system-arm qemu-utils
+sudo apt-get install -t trixie-backports qemu-system-x86 qemu-utils
 ```
 
 The packager probes the exact executable with `-run-with help` and requires
@@ -176,7 +225,7 @@ sudo -- python3 scripts/ci/package_inrou_runtime_v1.py
 The packager has no destination option. It atomically creates the previously
 absent `/opt/iroha/inrou-runtime-v1/` with `root/` and `manifest.sha256`, and
 fails if that destination already exists. Its only source overrides are
-canonical absolute `--qemu`, `--setpriv`, and `--ldd` paths; this Taira AArch64
+canonical absolute `--qemu`, `--setpriv`, and `--ldd` paths; this Taira x86_64
 posture uses the defaults.
 
 The daemon startup boundary additionally requires direct root-custodied
@@ -198,7 +247,7 @@ volume multiple or a host-side fixed ext4 feature profile. The selected 64 MiB
 app-data volume must pass actual guest format, write and restart qualification.
 
 Every successful run must prove a real guest launch, four placements, and the
-public route. Prepare verified AArch64 assets, generate the exact deploy
+public route. Prepare verified x86_64 assets, generate the exact deploy
 workspace with the same-revision compiled CLI, and pass that workspace to the
 devnet:
 
@@ -238,7 +287,7 @@ The `--output-dir` must not exist: `inrou-workspace` creates one direct,
 effective-user-owned mode `0700` directory and never reuses it. It emits only
 the exact deploy-mode `container_manifest.json`, `service_manifest.json`, and
 deterministic embedded-Python `bundle.tgz`, plus mode `0700`
-`inrou/aarch64/` directories containing direct, single-link mode `0600`
+`inrou/x86_64/` directories containing direct, single-link mode `0600`
 `vmlinux`, `rootfs.ext4`, and `initrd.img` copies. Every emitted file is
 effective-user-owned mode `0600`. The compiled generator validates the final
 bundle with the canonical Taira canary validator before reporting success.
@@ -313,7 +362,7 @@ reused numeric PID cannot satisfy it. It reads the Torii base port from the gene
 repeated port argument. It also requires and strictly validates the owner-only
 V1 guest qualification record, including the canonical four-replica canary
 receipt and input digest. It rehashes the retained input snapshot, requires the
-recorded `optimizations` revision and Linux/AArch64 target on every validator,
+recorded `optimizations` revision and Linux/x86_64 target on every validator,
 rehashes and executes only the recorded qualifying CLI, revalidates the exact
 retained stage, and invokes one `iroha taira inrou-check --mode deploy`. The
 compiled check performs an account-signed status read, compares the live
@@ -382,52 +431,32 @@ explicitly authenticated source and same-release artifacts. The CLI requires its
 exact compiled commit and a clean `optimizations` source closure; routine
 `local-fast-build` binaries cannot assemble release inputs.
 
-Set `TAIRA_RESET_CLI` to the exact `path` in the completed authenticated
-preparation's `[taira-check] isolated native artifact` JSON observation with
-`selection: "iroha"` and `cargo_artifact.profile.test: false`. Retain that
-observation and check its `sha256` and `size` against the selected file. The gate
-keeps this owner-only host-native CLI snapshot after its checks. Its
-`cargo_artifact.executable` is the mutable Cargo output, and selection `cli` is a
-test harness; neither is the operator path. A resumed preparation can reuse its
-native checks, so use the observation from the original successful check.
-`result.json.artifacts` instead lists AArch64 Linux deployment binaries; it does
-not provide a host-native CLI field. Do not infer an operator path from
-`target/release/iroha` or substitute an unrelated diagnostic snapshot.
+For local preparation on macOS, select the retained `bin/iroha` from
+[`prepare-client --bin iroha`](../../../docs/source/taira_release.md) for the
+same signed revision. Verify its path, digest and size against the authenticated
+client result. Set `TAIRA_RESET_CLI` to the verified executable for the current
+host. SSH preflight and apply require a Linux controller. The OVH deployment
+artifacts target x86_64 Linux.
 
-The following examples use the selected host-native CLI on the operator host.
-Admit the complete input closure locally before the read-only host preflight:
-
-```bash
-: "${TAIRA_RESET_CLI:?Set this to the retained shipping-native iroha observation path}"
-"$TAIRA_RESET_CLI" taira public-reset preflight \
-  --inventory /private/runtime/taira-public-reset/inventory.json \
-  --authorization /private/runtime/taira-public-reset/authorization.json \
-  --trusted-public-key /private/runtime/taira-public-reset/trusted-public-key.json \
-  --ssh-identity /private/runtime/taira-public-reset/id_ed25519 \
-  --known-hosts /private/runtime/taira-public-reset/known_hosts
-```
-
-Before preflight, use the same compiled CLI to create the inventory and owner
-signature locally. `assemble --intent PATH` accepts the closed
+Prepare the inventory and owner signature locally before SSH preflight.
+`assemble --intent PATH` accepts the closed
 `iroha.taira.public-reset.topology-intent.v1` document with explicit approved
 endpoints and host pins, target occupancy, previous genesis anchor,
 source/artifact paths, onboarding request, faucet/fee intent, nonce and timeouts.
 Computed release/config/artifact pins, administrator identity, and generated
-beacon/supervisor plans are not intent fields. Native preparation derives them
+beacon plans are not intent fields. Native preparation derives them
 from the actual inputs. Do not copy a predecessor's generated plans into the intent.
-The required `qualification_scope` is `core_testnet` for basic Taira/BPNG
-testing or `full_inrou` for the additional VM workload qualification. Core scope
-runs the onboarding, faucet and write canaries during fresh beacon provisioning,
-installs the certified session and all four providers, then checks convergence and
-one validator restart followed by the same three canaries, and public Torii/MCP
-checks. Inrou scope exercises all four restart waves and adds its four
-prepared mutations and live workload checks. Inventory, authorization, journal
-and report bind the same scope; recovery cannot change it. A core result does
-not establish Inrou workload readiness. Both scopes retain the installation
-barrier and host rollback plan; only full scope adds Preseed.
+The required `qualification_scope` is `core_testnet` for basic Taira testing
+or `full_inrou` for the additional Inrou workload. Both scopes use onboarding,
+faucet funding and a write during beacon bootstrap, install the certified
+session and all four providers, check convergence and verify the edge.
+Only `full_inrou` requires Inrou preseed before startup. Separate diagnostic
+canaries and restart proofs are optional. The inventory, authorization,
+journal and report bind the selected scope through recovery. Both scopes
+retain the installation barrier and host rollback plan.
 Render initial validator units using the authenticated same-revision
-`scripts/taira_validator_unit.py`, then bind those bytes into the eight validator
-artifact roles, including same-release Kagami. The separately rendered final
+`scripts/taira_validator_unit.py`, then bind those bytes into the thirteen validator
+artifact roles with all nine same-release binaries, config, genesis and genesis hash. The separately rendered final
 beacon units select `beacon.toml` and FD200 custody. Type=exec waits for the inline signer custody launcher; native
 checks still require the actual daemon and readiness. Native assembly fills
 derived hashes, sizes, modes, source/stage identities and validator fingerprints
@@ -487,9 +516,10 @@ and the independently selected topology before the second command:
   --output /private/runtime/taira-public-reset/beacon-inputs.json
 ```
 
-The five-file public bundle includes the raw `genesis.json` and its authenticated
-manifest hash. Incomplete four-file bundles are rejected; prepare a fresh complete
-bundle. The second command derives the request and four ordered final-unit inputs
+The six-file public bundle contains `genesis.json`, `genesis.signed.nrt`,
+`genesis.hash`, `nexus-amx-context.v1.bin`, `canary-onboarding-request.json`
+and `public-inputs.json`. Prepare a fresh bundle if any file is missing.
+The second command derives the request and four ordered final-unit inputs
 from native-validated genesis and the intent's nonce. Use each returned
 `credential_path` unchanged with the authenticated renderer's
 `--global-beacon-credential` and `--config-file beacon.toml`, preserving the initial
@@ -520,7 +550,7 @@ reset_context_inputs=(
     /private/runtime/taira-public-reset/initial-units/iroha3d-taira-validator-2.service
     /private/runtime/taira-public-reset/initial-units/iroha3d-taira-validator-3.service
     /private/runtime/taira-public-reset/initial-units/iroha3d-taira-validator-4.service
-  --edge-unit /private/runtime/taira-public-reset/edge.service
+  --native-edge-capability /private/runtime/taira-public-reset/native-edge-capability.json
   --known-hosts /private/runtime/taira-public-reset/known_hosts
 )
 reset_local_inputs=(
@@ -582,6 +612,19 @@ accepted only when their signer, transfer asset, amount, fee closure, and
 instruction bytes all match these independently admitted values; no value is
 learned from the envelope being authenticated.
 
+On the Linux controller, select the authenticated Linux `iroha` for the
+same signed revision. Check the approved paths before contacting the hosts.
+
+```bash
+: "${TAIRA_RESET_CLI:?Set this to the verified Linux iroha path}"
+"$TAIRA_RESET_CLI" taira public-reset preflight \
+  --inventory /private/runtime/taira-public-reset/inventory.json \
+  --authorization /private/runtime/taira-public-reset/authorization.json \
+  --trusted-public-key /private/runtime/taira-public-reset/trusted-public-key.json \
+  --ssh-identity /private/runtime/taira-public-reset/id_ed25519 \
+  --known-hosts /private/runtime/taira-public-reset/known_hosts
+```
+
 `iroha taira public-reset preflight` admits the signed local inputs and then
 contacts all four validators and the edge through their exact pinned SSH endpoints
 for read-only host admission. Run it from the Linux controller before `apply`.
@@ -590,17 +633,14 @@ creates no journal, host lease, lock, progress or durable receipt. Each host che
 uses the signed install timeout. A failed host check fails the command and names
 the target. `apply` repeats host preflight to detect changes since that check.
 `iroha taira public-reset apply` is the live mutating operation. Apply requires
-explicit owner-private, runtime-only authorization, SSH, and canary inputs. Each
-forward apply and RestartProof recovery also requires `--validator-operator-key`
-pointing at the same dedicated operator credential admitted during assembly.
-The coordinator passes it to signed status children through a retained read-only
-descriptor. Each
-admitted host must already have the trusted compiled dispatcher and reset guard
-provisioned independently of the candidate. The public coordinator requires the
-actual cohort's exact durable Inrou preseed qualifications before startup, then
-runs public canary and restart proofs. The disposable `local-release` devnet is a
-separate development test command; it is not public-reset admission evidence or
-a prerequisite to a fresh public reset. Never
+explicit owner-private, runtime-only authorization, SSH, and canary inputs. Forward
+apply and Canary recovery require `--validator-operator-key` pointing at
+the dedicated operator credential admitted during assembly. The coordinator
+passes it to signed status children through a retained read-only descriptor.
+Each admitted host must already have the trusted compiled dispatcher and reset
+guard provisioned independently of the candidate. The disposable
+`local-release` devnet is an optional development check and supplies no
+public-reset admission evidence. Never
 persist those inputs in the repository, let the candidate bootstrap its own
 host authority, or introduce a Python alias or parallel V1 schema.
 
@@ -614,9 +654,7 @@ actual prior configuration commit, canonical `releases/<commit>` directory, and
 exactly five ordered runtime artifacts: `iroha3d`, `config`, `genesis`,
 `genesis_hash`, and `validator_unit`. Each artifact independently binds its source
 revision, path, hash, size and mode; the daemon may come from a different pinned
-release. Candidate validators still require all eight artifacts. Prior CLI/Kagami
-for an occupied epoch supervisor remain pinned by that supervisor's own signed
-plan, whose tool release is protected from cleanup alongside the validator roots.
+release. Candidate validators require all thirteen artifacts.
 Every occupied validator record also requires `service_state`: explicitly
 `running` with null content, or `stopped` with the independently selected state
 root's `device` and nonzero `inode`. Missing state has no default. Running requires
@@ -626,7 +664,8 @@ or failed unit with no job/PID/cgroup members or escaped state references, and t
 signed state directory identity. This is occupied state, never vacancy or a claim
 that the predecessor is healthy. A vacant
 target still requires independent trusted dispatcher/guard provisioning,
-Linux/AArch64, and validator KVM API 12; it requires no running predecessor.
+Linux/x86_64 and no running predecessor. Core validators may report KVM API 0
+or 12. Only `full_inrou` requires KVM API 12. The edge reports 0.
 The network's `previous_genesis_hash` remains the actual public reset anchor,
 including when the admitted Linux target namespaces are new.
 
@@ -639,9 +678,9 @@ empty cgroup membership, and bounded process/file/mount-namespace references
 before accepting vacancy. Service, state, guard, and first-edge route roots
 must share the filesystem used for atomic rollback quarantine.
 
-The canonical plan starts all validators, runs native beacon bootstrap and
-canaries, then convergence and restart proofs before staging and activating the
-edge. The signed initial epoch must accommodate the actual execution blocks
+The coordinator starts all validators, completes native beacon bootstrap
+and checks convergence before staging, activating and verifying the edge.
+The signed initial epoch must accommodate the actual execution blocks
 before exact-height threshold-key installation and signer activation.
 Native bootstrap records authenticated committed heights, including jumps
 between useful operations. It never advances phases with empty blocks.
@@ -833,31 +872,43 @@ which re-signing rewrites. Hand each key to a distinct live participant, never
 commit it, and destroy the directory with the network. Anyone can join later
 with an ordinary `RegisterCitizen` at the configured bond.
 
-The command edits `genesis.json` and the validator configs only; re-sign
-genesis with the same-release Kagami before anything consumes it. Kagami never
-replaces a different published network identity and `peer0.toml` still reads
-the pre-seating one while signing, so publish the seated identity beside it and
-rename it over the old one afterwards (`scripts/taira_devnet.py` does the same):
+Seat Parliament before any validator starts. The command edits `genesis.json`
+and the validator configs. Re-sign the seated genesis with the same-release
+Kagami before distributing it.
+
+#### Disposable devnet example
+
+Use this example only for a freshly generated, unstarted disposable Taira
+network. Set `network` to its absolute directory without a trailing slash.
+Kagami recorded the initial identity in the sibling `sccp-reset-history`
+directory. Keep that history and reserve a fresh nonce for the seated genesis,
+as `scripts/taira_devnet.py` does. The peer config still reads the initial
+identity during signing, so use a fresh `genesis.expected_hash.next` path and
+rename it only after signing succeeds. Never use this procedure for a public
+deployment or a retained-state update.
 
 ```bash
-iroha --config <network>/client.toml taira seat-parliament --localnet-dir <network>
-kagami genesis sign <network>/genesis.json \
-  --private-key-file <network>/genesis.private_key \
-  --config <network>/peer0.toml \
-  --out-file <network>/genesis.signed.nrt \
-  --bound-manifest-out <network>/genesis.json \
-  --nexus-context-output <network>/nexus-amx-context.v1.bin \
-  --expected-hash-out <network>/genesis.expected_hash.next
-mv <network>/genesis.expected_hash.next <network>/genesis.expected_hash
+network=/private/workspace/network
+iroha --config "$network/client.toml" taira seat-parliament --localnet-dir "$network" &&
+kagami genesis sign "$network/genesis.json" \
+  --private-key-file "$network/genesis.private_key" \
+  --config "$network/peer0.toml" \
+  --out-file "$network/genesis.signed.nrt" \
+  --bound-manifest-out "$network/genesis.json" \
+  --nexus-context-output "$network/nexus-amx-context.v1.bin" \
+  --sccp-reset-history "${network%/*}/sccp-reset-history" \
+  --fresh-sccp-reset-nonce \
+  --expected-hash-out "$network/genesis.expected_hash.next" &&
+mv "$network/genesis.expected_hash.next" "$network/genesis.expected_hash"
 ```
 
-### Reset checklist
+### Public reset checklist
 
 1. Before the reset, enact one Parliament proposal that pauses every live SCCP
    revision (`SetDestinationPaused`, `SetTairaPaused`) and apply the controls on
    the destinations (§4.18); plan for at least one Parliament round.
-2. Generate the four-validator Taira network with Kagami, then seat the
-   Parliament and re-sign genesis as above.
+2. Generate the four-validator Taira network with Kagami. Follow the approved
+   public reset procedure to seat Parliament and re-sign genesis before startup.
 3. Continue with `materialize-validator-config`, `prepare-public-inputs`
    (which refuses an unseated network) and the rest of the public reset.
 4. Distribute the citizen keys to distinct participants.
@@ -1054,13 +1105,13 @@ authorization headers in this repository.
 
 ## SoraFS on Taira
 
-Taira validators do not run the embedded SoraFS storage provider. The
-`iroha3d_taira` launcher refuses `sorafs.storage.enabled = true`, and Inrou V1
-hosting, which every Taira validator runs, requires the provider to stay
-disabled. The SoraFS routes are present, but the storage-backed ones (for
-example `/v1/sorafs/capacity/state`) answer `feature_disabled` with HTTP 404.
+The Taira launcher accepts the regular 4 GiB disk budget with a 2.5 GiB
+storage cap and the provider profile with a 12 GiB budget and a 7.5 GiB cap.
+Inrou V1 requires its own preseeded store and disallows running the embedded
+provider on the same validator. On these validators, storage-backed endpoints
+such as `/v1/sorafs/capacity/state` return HTTP 404 with `feature_disabled`.
 
-Serving SoraFS content on Taira therefore needs separate provider nodes and:
+To serve content alongside Inrou, provision separate provider nodes with
 
 - provider admission in finalized chain state, either the genesis
   `InitializeSorafsProviderAdmissionV1` instruction or Parliament
@@ -1103,14 +1154,21 @@ publication assertions.
   fixed public Torii origin, and `toriiForceBaseUrl: true`; retired feature
   flags are not accepted by the first-release Explorer.
 - `validator_roster.example.toml`, the edge renderer, nginx template, and edge
-  installer remain the public-ingress configuration surface. The production
-  `taira-explorer.sora.org` TLS vhost serves only the Explorer release symlink
-  at `/Users/administrator/dev/iroha2-block-explorer-web/dist`; it does not
-  proxy `/status` or `/v1`. Both Torii CORS and the public-edge CORS map admit
+  installer manage public ingress. The `taira-explorer.sora.org` TLS vhost
+  serves static files from `/var/www/taira-explorer` by default. Pass
+  `--explorer-root` for a different absolute path. Keep `/status` and `/v1`
+  on the Torii host. Both Torii CORS and the public-edge CORS map admit
   the exact `https://taira-explorer.sora.org` browser origin.
   The public Torii virtual host streams request bodies to its selected peer
   with `proxy_request_buffering off`, so signed fee quotes and transaction
   bodies do not depend on nginx client-body temporary-directory permissions.
+
+The edge upgrades WebSockets for Connect, events, block streams and SoraFS
+orderbook, reputation and reserve events. The installer accepts
+`--public-upstream-validator`, repeated `--sorafs-site` and
+`--soracloud-alias-route` bindings, and `--taira-mlkem-loopback-port` for a
+running Connect relay. Supply every binding on each render. Site verification
+contacts the selected origins even without `--install`.
 
 The edge renderer's `--validator-listeners-only` scope emits only the four peer
 upstreams and TLS listeners. It requires explicit `--validator-listen-address`
@@ -1140,8 +1198,7 @@ and reload. Rollback never overwrites a changed target; it retains the
 owner-only recovery copy for explicit operator handling. Executable overrides
 and Homebrew-specific target discovery are intentionally not supported.
 
-The retired Python reset, release, evidence, host-supervision, and soak
-controllers are intentionally gone. The compiled `iroha taira public-reset`
+The compiled `iroha taira public-reset`
 preflight/apply pair is the sole reset surface; there is no compatibility alias
 or parallel schema. Keep `scripts/taira_devnet.py` limited to disposable
 process orchestration and end-to-end smoke verification.

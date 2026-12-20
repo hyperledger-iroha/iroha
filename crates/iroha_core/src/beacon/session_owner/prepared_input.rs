@@ -6,7 +6,9 @@
 //! and extraction follows complete framed canonical comparison only.
 
 use super::*;
-use iroha_crypto::{PreparedCryptoDecodeError, PreparedPublicKeyDecode, PreparedSignatureDecode};
+use iroha_crypto::{
+    Algorithm, PreparedCryptoDecodeError, PreparedPublicKeyDecode, PreparedSignatureDecode,
+};
 use iroha_data_model::consensus::GlobalThresholdBeaconDkgConstantProofV1;
 use norito::core::{
     CanonicalField, DecodeField, DecodeIntoError, DecodeRecordFields, Encoder, FieldDestination,

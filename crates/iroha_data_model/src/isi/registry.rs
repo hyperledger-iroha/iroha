@@ -82,9 +82,13 @@ pub fn is_instruction_wire_id_registered(wire_id: &str) -> bool {
 /// catalog's interface descriptors name only the payload's nominal type.
 #[cfg(test)]
 pub(super) fn payload_layout<T: iroha_schema::IntoSchema>() -> String {
+    schema_layout(&T::schema())
+}
+
+#[cfg(test)]
+fn schema_layout(schema: &iroha_schema::MetaMap) -> String {
     use iroha_schema::{FloatMode, IntMode, Metadata};
     use sha2::{Digest, Sha256};
-    let schema = T::schema();
     let ids: std::collections::BTreeMap<core::any::TypeId, &str> = schema
         .iter()
         .map(|(rust_type_id, entry)| (*rust_type_id, entry.type_id.as_str()))
@@ -493,10 +497,13 @@ mod tests {
             expected.len()
         );
     }
+
+    const BASELINE_LAYOUTS: &str =
+        include_str!("../../../../specs/runtime_baseline_instruction_layouts.tsv");
+
     #[test]
     fn source_has_one_bounded_typed_codec_registration_inventory() {
-        // 410 frozen assignments and 54 additions with tolerant decoding.
-        const EXPECTED_TYPED_CODEC_REGISTRARS: usize = 464;
+        let expected_registrars = BASELINE_LAYOUTS.lines().count() + EXPECTED_ADDED_WIRE_IDS.len();
         let registry_source = include_str!("registry.rs");
         let production = registry_source
             .split("\n#[cfg(test)]\nmod tests")
@@ -511,16 +518,16 @@ mod tests {
             .expect("single inventory boundary");
         assert_eq!(
             inventory.matches("_wire_id!(").count(),
-            EXPECTED_TYPED_CODEC_REGISTRARS,
-            "typed codec registrations changed; update the canonical inventory and this bound together"
+            expected_registrars,
+            "typed codec registrations must cover the frozen baseline and approved additions"
         );
         assert_eq!(
-            EXPECTED_TYPED_CODEC_REGISTRARS,
+            expected_registrars,
             wire_ids::ALL.len(),
             "typed codec and wire-ID inventories must remain one-to-one"
         );
         assert_eq!(
-            EXPECTED_TYPED_CODEC_REGISTRARS,
+            expected_registrars,
             inventory.matches("built_in_wire_id!(").count()
                 + inventory.matches("governance_wire_id!(").count(),
             "source inventory and complete compiled inventory length diverged"
@@ -551,32 +558,56 @@ mod tests {
 
     #[test]
     fn baseline_instruction_layouts_stay_frozen() {
-        // A network that installed the baseline decodes and executes these payloads forever
-        // (`specs/live_runtime_upgrades.md` §3.1, §12). The catalog's interface descriptors name
-        // only the payload's nominal type, so this pin is what refuses a changed layout under an
-        // unchanged wire ID; new behaviour ships as an addition under its own wire ID. The pin
-        // holds the baseline layouts this release brings to a network founded on the baseline.
-        const PINNED: &str =
-            include_str!("../../../../specs/runtime_baseline_instruction_layouts.tsv");
-        let actual = baseline_instruction_layouts();
-        let pinned: std::collections::BTreeMap<&str, &str> = PINNED
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .collect();
-        let changed: Vec<&str> = actual
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .filter(|(wire_id, layout)| pinned.get(wire_id) != Some(layout))
-            .map(|(wire_id, _)| wire_id)
-            .collect();
-        assert!(
-            changed.is_empty() && actual == PINNED,
-            "baseline instruction layouts changed for {changed:?}: restore the layout, or ship the \
-             change as a release addition under its own wire ID \
-             (`iroha_core::runtime::catalog::additions`); re-pin with \
-             `print_baseline_instruction_layouts` only for an identical encoding, such as a \
-             renamed type, or a change the owner accepts into the baseline"
+        use sha2::{Digest, Sha256};
+
+        // Every installed row remains frozen, including the original game checkpoint.
+        assert_eq!(
+            hex::encode(Sha256::digest(BASELINE_LAYOUTS.as_bytes())),
+            "ce3d0d145ece20967bb4e7a7757d142395a313b0bec2a5bf58b03fc9f3c00a3f",
+            "preserve the original baseline instruction inventory"
         );
+        let mut installed = BASELINE_LAYOUTS.lines();
+        for row in baseline_instruction_layouts().lines() {
+            let (wire_id, layout) = row.split_once('\t').expect("instruction layout");
+            let (id, original) = installed
+                .next()
+                .expect("unexpected baseline instruction")
+                .split_once('\t')
+                .expect("pinned instruction layout");
+            assert_eq!(wire_id, id, "baseline instruction list changed");
+            assert_eq!(
+                layout, original,
+                "unexpected layout for {id}. A live network requires a governed addition under a distinct wire ID"
+            );
+        }
+        assert!(installed.next().is_none(), "missing baseline instruction");
+    }
+
+    #[test]
+    fn only_the_stock_checkpoint_addition_carries_replay() {
+        use crate::game::{SignedGameCheckpointV1, SignedStockCheckpointV1};
+        use iroha_schema::{IntoSchema, Metadata};
+
+        let installed = game::CommitGameCheckpointV1::schema();
+        let stock = game::CommitStockCheckpointV1::schema();
+        assert_ne!(schema_layout(&installed), schema_layout(&stock));
+        assert!(installed.get::<SignedStockCheckpointV1>().is_none());
+        assert!(stock.get::<SignedGameCheckpointV1>().is_none());
+        let Some(Metadata::Struct(original)) = installed.get::<SignedGameCheckpointV1>() else {
+            panic!("the installed instruction must contain a signed game checkpoint");
+        };
+        let Some(Metadata::Struct(extended)) = stock.get::<SignedStockCheckpointV1>() else {
+            panic!("the addition must contain a signed Stock checkpoint");
+        };
+        assert_eq!(original.declarations.len(), 2);
+        assert_eq!(extended.declarations.len(), 3);
+        for (left, right) in original.declarations.iter().zip(&extended.declarations) {
+            assert_eq!(left.name, right.name);
+            assert_eq!(left.ty, right.ty);
+        }
+        let replay = &extended.declarations[2];
+        assert_eq!(replay.name, "replay");
+        assert_eq!(replay.ty, core::any::TypeId::of::<Vec<u8>>());
     }
 
     #[test]
@@ -631,67 +662,69 @@ mod tests {
             .collect();
         added.sort_unstable();
         assert_eq!(
-            added,
-            [
-                crate::isi::account_signing_key::SetAccountSigningKeyV1::WIRE_ID,
-                "iroha.game_partition.acknowledge_import.v1",
-                "iroha.game_partition.advance.v1",
-                "iroha.game_partition.cancel_export_request.v1",
-                "iroha.game_partition.cancel_import_reservation.v1",
-                "iroha.game_partition.export.v1",
-                "iroha.game_partition.export_reserved.v1",
-                "iroha.game_partition.import.v1",
-                "iroha.game_partition.import_reserved.v1",
-                "iroha.game_partition.install.v1",
-                "iroha.game_partition.register_peer.v1",
-                "iroha.game_partition.request_export.v1",
-                "iroha.game_partition.reserve_import.v1",
-                "iroha.game_partition.seed.v1",
-                crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1::WIRE_ID,
-                crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1::WIRE_ID,
-                crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1::WIRE_ID,
-                crate::governance::anonymous_ballot::RegisterParliamentCredentialV1::WIRE_ID,
-                "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal",
-                crate::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1::WIRE_ID,
-                crate::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1::WIRE_ID,
-                crate::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1::WIRE_ID,
-                privacy::BootstrapPrivacyIronwoodPoolV1::WIRE_ID,
-                privacy::SchedulePrivacyIronwoodLimitsUpdateV1::WIRE_ID,
-                privacy::SubmitPrivacyIronwoodProofV1::WIRE_ID,
-                crate::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1::WIRE_ID,
-                crate::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1::WIRE_ID,
-                crate::isi::private_swap::RecordPricedSettlementCommitV1::WIRE_ID,
-                crate::isi::private_swap::RegisterPrivateSwapPoolV1::WIRE_ID,
-                crate::isi::private_swap::RegisterPricedSettlementPrepareV1::WIRE_ID,
-                crate::isi::private_swap::ReleaseExpiredPricedSettlementV1::WIRE_ID,
-                crate::isi::private_swap::UpdatePrivateSwapPoolV1::WIRE_ID,
-                crate::isi::runtime_boundary::RatifyRuntimeAdoptionAnchorV1::WIRE_ID,
-                crate::isi::runtime_boundary::RaiseRuntimeStartupFloorV1::WIRE_ID,
-                "iroha.runtime.child_admin.attest.v1",
-                "iroha.runtime.child_admin.authorize.v1",
-                crate::isi::runtime_deferred::ProposeCurrentBindingMultisigV1::WIRE_ID,
-                crate::isi::runtime_deferred::RegisterCurrentBindingTriggerV1::WIRE_ID,
-                "iroha.runtime.generic_carrier.stage_artifact.v1",
-                crate::isi::runtime_obligation::CompleteRuntimeObligationV1::WIRE_ID,
-                crate::isi::runtime_obligation::RegisterContractRuntimeObligationV1::WIRE_ID,
-                crate::isi::runtime_obligation::RegisterRuntimeObligationV1::WIRE_ID,
-                crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1::WIRE_ID,
-                crate::isi::runtime_retirement::RetireRuntimeDefinitionV1::WIRE_ID,
-                "iroha.runtime.taira_keyed_state.schedule.v1",
-                "iroha.runtime.taira_parliament_bootstrap.schedule.v1",
-                "iroha.runtime.taira_read_scope.schedule.v1",
-                "iroha.runtime.taira_time_ironwood.schedule.v1",
-                crate::isi::sccp::FundSccpReconciliationV1::WIRE_ID,
-                crate::isi::sccp::ProveSccpRotationV1::WIRE_ID,
-                crate::ivm_c10::RegisterSmartContractCodeC10V1::WIRE_ID,
-                "iroha.sorafs.authority.attempt.create.v1",
-                "iroha.sorafs.authority.propose.v1",
-                "iroha.sorafs.bootstrap.repair.apply.v1",
-                crate::ivm_c10::RegisterTriggerC10V1::WIRE_ID,
-            ],
+            added, EXPECTED_ADDED_WIRE_IDS,
             "instructions added after the frozen baseline changed"
         );
     }
+
+    const EXPECTED_ADDED_WIRE_IDS: &[&str] = &[
+        crate::isi::account_signing_key::SetAccountSigningKeyV1::WIRE_ID,
+        "iroha.game_partition.acknowledge_import.v1",
+        "iroha.game_partition.advance.v1",
+        "iroha.game_partition.cancel_export_request.v1",
+        "iroha.game_partition.cancel_import_reservation.v1",
+        "iroha.game_partition.export.v1",
+        "iroha.game_partition.export_reserved.v1",
+        "iroha.game_partition.import.v1",
+        "iroha.game_partition.import_reserved.v1",
+        "iroha.game_partition.install.v1",
+        "iroha.game_partition.register_peer.v1",
+        "iroha.game_partition.request_export.v1",
+        "iroha.game_partition.reserve_import.v1",
+        "iroha.game_partition.seed.v1",
+        crate::governance::anonymous_ballot::CreateAnonymousParliamentAttemptV1::WIRE_ID,
+        crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1::WIRE_ID,
+        crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1::WIRE_ID,
+        crate::governance::anonymous_ballot::RegisterParliamentCredentialV1::WIRE_ID,
+        game::CommitStockCheckpointV1::WIRE_ID,
+        "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal",
+        crate::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1::WIRE_ID,
+        crate::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1::WIRE_ID,
+        crate::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1::WIRE_ID,
+        privacy::BootstrapPrivacyIronwoodPoolV1::WIRE_ID,
+        privacy::SchedulePrivacyIronwoodLimitsUpdateV1::WIRE_ID,
+        privacy::SubmitPrivacyIronwoodProofV1::WIRE_ID,
+        crate::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1::WIRE_ID,
+        crate::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1::WIRE_ID,
+        crate::isi::private_swap::RecordPricedSettlementCommitV1::WIRE_ID,
+        crate::isi::private_swap::RegisterPrivateSwapPoolV1::WIRE_ID,
+        crate::isi::private_swap::RegisterPricedSettlementPrepareV1::WIRE_ID,
+        crate::isi::private_swap::ReleaseExpiredPricedSettlementV1::WIRE_ID,
+        crate::isi::private_swap::UpdatePrivateSwapPoolV1::WIRE_ID,
+        crate::isi::runtime_boundary::RatifyRuntimeAdoptionAnchorV1::WIRE_ID,
+        crate::isi::runtime_boundary::RaiseRuntimeStartupFloorV1::WIRE_ID,
+        "iroha.runtime.child_admin.attest.v1",
+        "iroha.runtime.child_admin.authorize.v1",
+        crate::isi::runtime_deferred::ProposeCurrentBindingMultisigV1::WIRE_ID,
+        crate::isi::runtime_deferred::RegisterCurrentBindingTriggerV1::WIRE_ID,
+        "iroha.runtime.generic_carrier.stage_artifact.v1",
+        crate::isi::runtime_obligation::CompleteRuntimeObligationV1::WIRE_ID,
+        crate::isi::runtime_obligation::RegisterContractRuntimeObligationV1::WIRE_ID,
+        crate::isi::runtime_obligation::RegisterRuntimeObligationV1::WIRE_ID,
+        crate::isi::parliament_candidate_activation::ScheduleParliamentCandidateActivationV1::WIRE_ID,
+        crate::isi::runtime_retirement::RetireRuntimeDefinitionV1::WIRE_ID,
+        "iroha.runtime.taira_keyed_state.schedule.v1",
+        "iroha.runtime.taira_parliament_bootstrap.schedule.v1",
+        "iroha.runtime.taira_read_scope.schedule.v1",
+        "iroha.runtime.taira_time_ironwood.schedule.v1",
+        crate::isi::sccp::FundSccpReconciliationV1::WIRE_ID,
+        crate::isi::sccp::ProveSccpRotationV1::WIRE_ID,
+        crate::ivm_c10::RegisterSmartContractCodeC10V1::WIRE_ID,
+        "iroha.sorafs.authority.attempt.create.v1",
+        "iroha.sorafs.authority.propose.v1",
+        "iroha.sorafs.bootstrap.repair.apply.v1",
+        crate::ivm_c10::RegisterTriggerC10V1::WIRE_ID,
+    ];
 
     #[test]
     fn governance_instruction_wire_ids_are_exact_and_manual_council_stays_retired() {

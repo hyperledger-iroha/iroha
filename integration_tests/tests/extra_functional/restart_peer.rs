@@ -558,9 +558,11 @@ async fn restarted_peer_with_mismatched_genesis_pubkey_is_rejected() -> Result<(
     }
     let config_layers: Vec<_> = network.config_layers().collect();
     let wrong_genesis_pubkey = KeyPair::random().public_key().to_string();
+    let expected = format!("does not match configured genesis.public_key `{wrong_genesis_pubkey}`");
     let override_layer = Table::new().write(["genesis", "public_key"], wrong_genesis_pubkey);
     let genesis = network.genesis();
     network.shutdown().await;
+    let first_run_log = peer.latest_stderr_log_path();
     let start_result = timeout(network.peer_startup_timeout(), async {
         peer.start_checked(
             config_layers
@@ -597,8 +599,15 @@ async fn restarted_peer_with_mismatched_genesis_pubkey_is_rejected() -> Result<(
             "sandboxed network restriction detected while restarting peer with mismatched genesis pubkey: {reason}"
         )));
     }
+    // The bounded startup preview can contain only the tail of a large public
+    // key. Check the complete diagnostic from this restart, including the key.
+    let restart_log = peer
+        .latest_stderr_log_path()
+        .filter(|path| Some(path) != first_run_log.as_ref())
+        .ok_or_else(|| eyre!("missing restart stderr log: {rejection:?}"))?;
+    let stderr = tokio::fs::read_to_string(restart_log).await?;
     assert!(
-        format!("{rejection:?}").contains("does not match configured genesis.public_key"),
+        stderr.contains(&expected),
         "restart failed for an unexpected reason: {rejection:?}"
     );
     network.shutdown().await;

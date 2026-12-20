@@ -53,6 +53,51 @@ fn with_asset_snapshot<T>(
 }
 
 #[test]
+fn snapshot_visit_moves_the_response_once_and_releases_before_retry() {
+    let (chain, _) = asset_chain();
+    // Keep unrelated generation retirement out of the exact refund assertions.
+    let _epoch = crossbeam_epoch::pin();
+    let state = chain.state();
+    let tip = chain.committed(chain.height());
+    let execution = state.ivm_execution_budget();
+    let baseline = execution.reserved_bytes();
+    let request = AllocationBudget::new(32 << 20);
+    let called = Cell::new(0);
+    let response = Box::new(41_u64);
+    let address = std::ptr::from_ref(&*response);
+    for reject in [true, false] {
+        let result =
+            state.with_native_world_state_snapshot_cut_v1(&tip, None, &request, |snapshot, _| {
+                called.set(called.get() + 1);
+                assert_eq!(
+                    tip.commitment().execution.world_state_root,
+                    snapshot.root().unwrap()
+                );
+                assert!(execution.reserved_bytes() > baseline);
+                assert!(request.reserved_bytes() > 0);
+                if reject {
+                    return Err("consumer refused".into());
+                }
+                Ok(())
+            });
+        if reject {
+            assert!(matches!(result, Err(WorldStateSnapshotError::Invalid(_))));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(request.reserved_bytes(), 0);
+        assert_eq!(execution.reserved_bytes(), baseline);
+    }
+    assert_eq!(called.get(), 2);
+    let output = state
+        .with_native_world_state_snapshot_cut_v1(&tip, None, &request, |_, _| Ok(response))
+        .unwrap();
+    assert_eq!(std::ptr::from_ref(&*output), address);
+    assert_eq!(request.reserved_bytes(), 0);
+    assert_eq!(execution.reserved_bytes(), baseline);
+}
+
+#[test]
 fn snapshot_reader_refusal_preserves_original_source_and_does_not_call_consumer() {
     let (chain, asset) = asset_chain();
     let state = chain.state();

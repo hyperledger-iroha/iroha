@@ -29,10 +29,8 @@ use std::os::unix::fs::PermissionsExt as _;
 use zeroize::Zeroizing;
 
 fn config(role: Role, seed: u8) -> (tempfile::TempDir, ConfiguredBinding) {
-    let directory = tempfile::Builder::new()
-        .prefix(".native-sorafs-credential-")
-        .tempdir_in(std::env::current_dir().unwrap())
-        .unwrap();
+    let directory =
+        crate::runtime_credential::credential_fixture_directory(".native-sorafs-credential-");
     let private = PrivateDirectory::open_or_create(directory.path().join("private")).unwrap();
     let path = private.path().join("credential");
     let key = Fixture::key(seed);

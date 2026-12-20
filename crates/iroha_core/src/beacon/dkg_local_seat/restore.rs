@@ -7,7 +7,7 @@ impl PreparedLocalGlobalThresholdBeaconDkgSeatV1 {
     ///
     /// The caller retains the original funded canonical publication decoder and
     /// encrypted source. This method authenticates their exact original bytes,
-    /// both contextual BLS signatures and the dealer Schnorr proof before any
+    /// both contextual validator signatures and the dealer Schnorr proof before any
     /// public row is copied. No RNG, signing, reproof, output admission or owned
     /// decoder is invoked. The first checkpoint bank keeps its exact ciphertext
     /// for the next phase's authenticated previous-checkpoint relation.

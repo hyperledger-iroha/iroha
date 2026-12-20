@@ -41,7 +41,7 @@ inductive Family where
   deriving DecidableEq, Repr
 
 /-- Every function reached from `Core::handle` (cut at `enter_height`) that writes or
-mutably borrows the signer state, with its family. 374 functions are reached. -/
+mutably borrows the signer state, with its family. 385 functions are reached. -/
 def frameWriters : List (String × Family) := [
     ("advance_to", .advance),
     ("on_qc", .learn),
@@ -64,7 +64,7 @@ def dynamicCallees : List (String × String) := [
     ("sign", "<dyn Signer as Signer>::sign")]
 
 /-- Constructors of released own votes and timeouts, and the callers of `route`. -/
-def voteReleases : List String := ["route"]
+def voteReleases : List String := ["replay_prepare", "route"]
 def timeoutReleases : List String := ["rebroadcast", "sign_timeout"]
 def routeCallers : List String := ["cast_vote", "raise_stage", "retransmit_tick"]
 

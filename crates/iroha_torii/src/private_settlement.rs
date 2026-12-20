@@ -14,6 +14,10 @@ pub use context::handler as handler_context;
 #[path = "private_settlement_priced.rs"]
 pub(crate) mod priced;
 
+#[cfg(feature = "test-network-private-settlement-route-control")]
+#[path = "private_settlement_transparent.rs"]
+pub(crate) mod transparent;
+
 use crate::{JsonBody, NoritoJson, SharedAppState, app_auth::VerifiedCanonicalRequest};
 use axum::{
     Extension,

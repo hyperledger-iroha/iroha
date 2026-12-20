@@ -21,6 +21,7 @@ use std::{
 use iroha_core::sumeragi::{
     finality::pq::{
         PqFinalitySignerV1, archive::PqFinalityArchiveV1, publisher::PqFinalityPublisherV1,
+        service::RecoveredGenesisV1,
     },
     node::NodeIdentity,
 };
@@ -49,11 +50,12 @@ fn refused(reason: &'static str) -> io::Error {
 // The harness can obtain the original height-one execution only after the
 // native validators start. Wait outside consensus and only after recovery.
 fn commission(
-    network: NetworkId,
+    recovered: &RecoveredGenesisV1,
     identity: &NodeIdentity,
     stop: mpsc::Receiver<()>,
     done: mpsc::Sender<()>,
 ) -> io::Result<PqFinalityArchiveV1> {
+    let network = recovered.network;
     let cwd = std::env::current_dir()?;
     let environment = OwnerDirectory::open(
         cwd.parent()
@@ -83,6 +85,7 @@ fn commission(
     };
     if policy.network != network
         || policy.chain != TEST_CHAIN
+        || policy.chain != recovered.chain
         || policy.initial.len() != SEATS
         || policy.initial_keys.len() != SEATS
         || proof.height() != 1
@@ -121,9 +124,19 @@ fn commission(
         policy.initial_keys,
     )
     .map_err(|_| refused("invalid Stock test Global trust anchors"))?;
-    verifier
+    let mut expected = verifier.clone();
+    expected
         .verify_genesis(&proof)
         .map_err(|_| refused("invalid Stock test height-one execution"))?;
+    verifier
+        .verify_genesis(&recovered.proof)
+        .map_err(|_| refused("invalid local height-one execution"))?;
+    if verifier.tip_digest() != expected.tip_digest() {
+        return Err(refused(
+            "Stock test proof differs from local genesis execution",
+        ));
+    }
+    drop(expected);
 
     if verifier.keys().get(slot) != Some(&finality) {
         return Err(refused("Stock signing key differs from the pinned slot"));
@@ -207,8 +220,8 @@ fn main() {
     let build = iroha_core::compiled_build_metadata!();
     let (shutdown, stop) = mpsc::channel();
     let (done, exited) = mpsc::channel();
-    let runtime = PqFinalityArchiveV1::deferred(move |network, identity| {
-        commission(network, identity, stop, done)
+    let runtime = PqFinalityArchiveV1::deferred(move |genesis, identity| {
+        commission(genesis, identity, stop, done)
     });
     let outcome = irohad::run_with_sumeragi_pq_finality(build, None, runtime);
     drop(shutdown);

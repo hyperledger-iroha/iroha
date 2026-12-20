@@ -1,6 +1,6 @@
 {
   "command": "python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md",
-  "total_refs": 1376,
+  "total_refs": 1374,
   "unique_vars": 386,
   "variables": {
     "ACCOUNT_QR_PROOF_CLASSES": {
@@ -768,7 +768,7 @@
         "build": 4,
         "example": 2,
         "prod": 53,
-        "test": 603,
+        "test": 602,
         "tool": 6
       },
       "paths": [
@@ -3768,11 +3768,6 @@
           "scope": "test"
         },
         {
-          "context": "let repo_root = PathBuf::from(env!(\"CARGO_MANIFEST_DIR\"))",
-          "path": "integration_tests/tests/alias_registry_bootstrap_network.rs",
-          "scope": "test"
-        },
-        {
           "context": "let repository = Path::new(env!(\"CARGO_MANIFEST_DIR\"))",
           "path": "integration_tests/tests/kagemusha_network_setup/continuation/issuer/provisioning.rs",
           "scope": "test"
@@ -6452,17 +6447,12 @@
     },
     "IROHA_TEST_SKIP_BUILD": {
       "counts": {
-        "test": 2
+        "test": 1
       },
       "paths": [
         {
           "context": "std::env::var(\"IROHA_TEST_SKIP_BUILD\").ok().as_deref(),",
           "path": "integration_tests/src/binary_resolver.rs",
-          "scope": "test"
-        },
-        {
-          "context": "std::env::var(\"IROHA_TEST_SKIP_BUILD\").as_deref() == Ok(\"1\"),",
-          "path": "integration_tests/tests/alias_registry_bootstrap_network.rs",
           "scope": "test"
         }
       ]

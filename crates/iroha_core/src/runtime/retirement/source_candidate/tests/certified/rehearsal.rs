@@ -184,6 +184,10 @@ fn keep(chain: &CertifiedTestChain, directory: &Path) {
 // Strict initialization closes the private copy, the candidate must obtain its own actual
 // stopped-store lock through Fast admission; it has no fixture lock bypass.
 fn copy_store_files(from: &Path, to: &Path) {
+    #[cfg(windows)]
+    let input = iroha_fs::OwnerDirectory::open(from).unwrap();
+    #[cfg(windows)]
+    let output = iroha_fs::OwnerDirectory::open(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         if entry.file_name() == crate::kura::STORE_ROOT_LOCK_FILE_NAME {
@@ -191,14 +195,43 @@ fn copy_store_files(from: &Path, to: &Path) {
         }
         let metadata = entry.file_type().unwrap();
         assert!(!metadata.is_symlink());
+        #[cfg(not(windows))]
         let destination = to.join(entry.file_name());
         if metadata.is_dir() {
-            std::fs::create_dir(&destination).unwrap();
-            copy_store_files(&entry.path(), &destination);
-            std::fs::set_permissions(&destination, entry.metadata().unwrap().permissions())
-                .unwrap();
+            #[cfg(windows)]
+            {
+                let child = output.create_private_child(entry.file_name()).unwrap();
+                copy_store_files(&entry.path(), child.path());
+                child.revalidate().unwrap();
+            }
+            #[cfg(not(windows))]
+            {
+                std::fs::create_dir(&destination).unwrap();
+                copy_store_files(&entry.path(), &destination);
+                std::fs::set_permissions(&destination, entry.metadata().unwrap().permissions())
+                    .unwrap();
+            }
         } else {
             assert!(metadata.is_file());
+            #[cfg(windows)]
+            {
+                // Ordinary NTFS copies inherit the destination DACL. Create each journal
+                // private from the first byte, as the Strict replay copier does.
+                let name = entry.file_name();
+                let mut source = input.open_regular_optional(&name).unwrap().unwrap();
+                let before = iroha_fs::FileSnapshot::of(&source, false).unwrap();
+                let mut slot = None;
+                output.create_private_file_into(&name, &mut slot).unwrap();
+                let mut target = slot.unwrap();
+                let copied = std::io::copy(&mut source, &mut target).unwrap();
+                target.sync_all().unwrap();
+                output.require_same_lock(&name, &target).unwrap();
+                input.require_same_regular_file(&name, &source).unwrap();
+                assert_eq!(iroha_fs::FileSnapshot::of(&source, false).unwrap(), before);
+                assert_eq!(copied, source.metadata().unwrap().len());
+                assert_eq!(target.metadata().unwrap().len(), copied);
+            }
+            #[cfg(not(windows))]
             std::fs::copy(entry.path(), destination).unwrap();
         }
     }
@@ -237,6 +270,10 @@ fn copied_store_requires_ordinary_strict_initialization_before_fast_custody() {
         chain.commit(Vec::new());
         let directory = tempfile::tempdir().unwrap();
         copy_store_files(&chain.kura().store_root(), directory.path());
+        let lock = directory
+            .path()
+            .join(crate::kura::STORE_ROOT_LOCK_FILE_NAME);
+        assert!(!lock.try_exists().unwrap());
         let configuration = kura_config(directory.path());
         let nexus = chain.state().nexus_snapshot();
         assert!(
@@ -248,6 +285,7 @@ fn copied_store_requires_ordinary_strict_initialization_before_fast_custody() {
             .is_err(),
             "Fast must not create the omitted producer lock"
         );
+        assert!(!lock.try_exists().unwrap());
         initialize_copied_store(&chain, directory.path());
         let (source, _) = Kura::new_with_configured_lane_catalog(
             &configuration,

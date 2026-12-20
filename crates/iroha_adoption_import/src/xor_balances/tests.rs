@@ -114,7 +114,7 @@ fn d18_source_must_be_exactly_representable_in_network_xor() {
         assert!(matches!(
             remap_xor_balances(&accounts, &xor, &total, [row.clone()]),
             Err(XorBalanceError::Precision { asset, amount })
-                if asset == target[0].0 && amount == precise && amount.scale() == 18
+                if *asset == target[0].0 && amount == precise && amount.scale() == 18
         ));
         let observed = Quantity::from_canonical_numeric(precise.clone()).unwrap();
         assert!(matches!(

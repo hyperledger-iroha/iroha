@@ -46,6 +46,8 @@ mod tests {
     };
     use iroha_model_base::metadata::Metadata;
 
+    #[cfg(windows)]
+    use crate::tests::PrivateTestDir as TempDir;
     use iroha_primitives::numeric::Numeric;
     use norito::codec::Encode;
     use rand::{SeedableRng, rngs::StdRng};
@@ -58,7 +60,9 @@ mod tests {
         sync::Arc,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
-    use tempfile::{NamedTempFile, TempDir};
+    use tempfile::NamedTempFile;
+    #[cfg(not(windows))]
+    use tempfile::TempDir;
     #[cfg(unix)]
     use tokio::net::UnixListener;
     use tokio::{
@@ -105,10 +109,16 @@ mod tests {
         }
     }
     fn secure_test_tempfile() -> NamedTempFile {
+        #[cfg(windows)]
+        return crate::tests::private_test_tempfile();
+        #[cfg(not(windows))]
         NamedTempFile::new_in(std::env::current_dir().expect("current test directory"))
             .expect("create private test file")
     }
     fn secure_test_tempdir() -> TempDir {
+        #[cfg(windows)]
+        return crate::tests::private_test_tempdir_in(std::env::temp_dir());
+        #[cfg(not(windows))]
         crate::tests::private_test_tempdir_in(
             std::env::current_dir().expect("current test directory"),
         )
@@ -123,15 +133,10 @@ mod tests {
         )
     }
     fn test_settlement_store(directory: &TempDir) -> Arc<VpnSettlementStore> {
-        let spool_dir = std::fs::canonicalize(directory.path()).expect("canonical spool directory");
-        let owner_lock = open_private_vpn_spool_lock(&spool_dir.join(VPN_SETTLEMENT_OWNER_LOCK_V1))
-            .expect("test settlement owner lock");
-        Arc::new(VpnSettlementStore {
-            spool_dir,
-            _owner_lock: owner_lock,
-            operation: StdMutex::new(VpnSettlementOperationState::default()),
-            poisoned: AtomicBool::new(false),
-        })
+        Arc::new(
+            VpnSettlementStore::acquire_owner(directory.path())
+                .expect("test settlement owner lock"),
+        )
     }
     fn signed_usage_voucher(key_pair: &KeyPair, body: VpnUsageVoucherBodyV1) -> VpnUsageVoucherV1 {
         VpnUsageVoucherV1::try_sign(body, key_pair.private_key())
@@ -351,6 +356,14 @@ mod tests {
             helper_ticket.client_ipv6_address
         );
         assert_eq!(decoded.bootstrap.session_routes.len(), 2);
+    }
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn vpn_backend_connection_requires_unix_peer_credentials() {
+        let error = connect_authenticated_vpn_backend(Path::new("backend.sock"), 0, 0)
+            .await
+            .expect_err("even pinned root credentials require a Unix socket");
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -1300,6 +1313,8 @@ mod tests {
             assert_eq!(metadata.nlink(), 1);
             assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
         }
+        #[cfg(windows)]
+        iroha_fs::RetainedFile::open_private(&path).expect("protected single-link settlement");
         assert!(encoded.len() <= VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1);
         let record: VpnSettlementSpoolRecord =
             norito::json::from_slice(&encoded).expect("settlement artifact json");
@@ -1461,6 +1476,57 @@ mod tests {
         );
         drop(recovered_store);
     }
+    #[cfg(windows)]
+    #[test]
+    fn vpn_settlement_native_owner_reconciles_only_its_bounded_staging_directory() {
+        let spool = secure_test_tempdir();
+        let store = test_settlement_store(&spool);
+        let pending = ".iroha-fs-1-0.tmp";
+        for directory in [&store.directory, &store.staging] {
+            directory
+                .write_atomic(pending, b"pending", iroha_fs::PublishMode::CreateNew)
+                .expect("crash fixture");
+        }
+        let staging = store.staging.path().to_owned();
+        drop(store);
+        let store = test_settlement_store(&spool);
+        assert!(!staging.join(pending).exists());
+        assert_eq!(
+            std::fs::read(spool.path().join(pending)).unwrap(),
+            b"pending"
+        );
+        store
+            .staging
+            .write_atomic("unknown", b"unexpected", iroha_fs::PublishMode::CreateNew)
+            .expect("foreign file in staging");
+        drop(store);
+        assert!(VpnSettlementStore::acquire_owner(spool.path()).is_err());
+        assert_eq!(
+            std::fs::read(staging.join("unknown")).unwrap(),
+            b"unexpected"
+        );
+    }
+    #[cfg(windows)]
+    #[test]
+    fn vpn_settlement_native_publication_refuses_collisions_and_unsafe_replacement() {
+        let spool = secure_test_tempdir();
+        let store = test_settlement_store(&spool);
+        let path = spool.path().join("test.wal");
+        store.publish(&path, b"first", false).expect("new WAL");
+        assert!(store.publish(&path, b"duplicate", false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        store
+            .publish(&path, b"updated", true)
+            .expect("replace private WAL");
+        let alias = spool.path().join("alias");
+        std::fs::hard_link(&path, &alias).expect("unsafe second link");
+        assert!(store.publish(&path, b"invalid", true).is_err());
+        assert!(store.remove_wal(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"updated");
+        std::fs::remove_file(alias).expect("remove second link");
+        store.remove_wal(&path).expect("remove original WAL");
+        assert!(store.remove_wal(&path).is_err());
+    }
     #[test]
     fn vpn_settlement_spool_entry_limit_accepts_exact_and_rejects_plus_one() {
         let spool_dir = secure_test_tempdir();
@@ -1513,10 +1579,9 @@ mod tests {
     fn vpn_settlement_persistence_failure_poison_closes_future_service() {
         let spool_dir = secure_test_tempdir();
         let store = test_settlement_store(&spool_dir);
-        let lock_error =
-            open_private_vpn_spool_lock(&store.spool_dir.join(VPN_SETTLEMENT_OWNER_LOCK_V1))
-                .expect_err("a live settlement spool owner must exclude a second relay");
-        assert!(lock_error.to_string().contains("exclusive"));
+        let lock_error = VpnSettlementStore::acquire_owner(&store.spool_dir)
+            .expect_err("a live settlement spool owner must exclude a second relay");
+        assert!(lock_error.contains("exclusive"), "{lock_error}");
         let now_ms = unix_time_ms(SystemTime::now());
         let mut helper_ticket = sample_helper_ticket([0xC2; 16]);
         helper_ticket.valid_after_ms = now_ms.saturating_sub(1_000);
@@ -2436,6 +2501,15 @@ mod tests {
         config: RelayConfig,
         _replay_directory: TempDir,
     }
+    fn fixture_path_json(path: &Path) -> String {
+        norito::json::to_json(path.to_str().expect("UTF-8 test path")).expect("encode path")
+    }
+    #[test]
+    fn config_fixture_paths_preserve_windows_separators() {
+        let path = r"C:\relay\new\test.pem";
+        let json = fixture_path_json(Path::new(path));
+        assert_eq!(norito::json::from_str::<String>(&json).unwrap(), path);
+    }
     fn load_config(json: &str) -> LoadedTestConfig {
         let file = secure_test_tempfile();
         std::fs::write(file.path(), json).expect("write config");
@@ -2633,11 +2707,11 @@ mod tests {
         fn certificate_config_json(&self) -> String {
             format!(
                 r#"{{
-                    "bundle_path": "{}",
+                    "bundle_path": {},
                     "issuer_ed25519_hex": "{}",
                     "issuer_mldsa_hex": "{}"
                 }}"#,
-                self.bundle_file.path().display(),
+                fixture_path_json(self.bundle_file.path()),
                 self.issuer_ed25519_hex,
                 self.issuer_mldsa_hex,
             )
@@ -2645,10 +2719,10 @@ mod tests {
         fn handshake_config_json(&self, manifest_path: &Path) -> String {
             format!(
                 r#"{{
-                    "descriptor_manifest_path": "{}",
+                    "descriptor_manifest_path": {},
                     "certificate": {}
                 }}"#,
-                manifest_path.display(),
+                fixture_path_json(manifest_path),
                 self.certificate_config_json(),
             )
         }
@@ -3547,6 +3621,11 @@ mod tests {
         let error = RelayRuntime::load_certificates(&certificate_path)
             .expect_err("max+1 certificates must fail");
         assert!(error.to_string().contains("certificate limit"), "{error}");
+        #[cfg(windows)]
+        drop(
+            iroha_fs::RetainedFile::create_new_private(&private_key_path)
+                .expect("private key file"),
+        );
         std::fs::write(&private_key_path, signing_key.serialize_pem()).expect("write private key");
         #[cfg(unix)]
         {
@@ -3580,6 +3659,11 @@ mod tests {
         let certificate_path = directory.path().join("relay-chain.pem");
         let private_key_path = directory.path().join("relay-key.pem");
         std::fs::write(&certificate_path, cert.pem()).expect("write certificate");
+        #[cfg(windows)]
+        drop(
+            iroha_fs::RetainedFile::create_new_private(&private_key_path)
+                .expect("private key file"),
+        );
         std::fs::write(&private_key_path, signing_key.serialize_pem()).expect("write private key");
         #[cfg(unix)]
         {
@@ -3592,17 +3676,17 @@ mod tests {
                 "mode": "Entry",
                 "listen": "127.0.0.1:0",
                 "tls": {{
-                    "certificate_path": "{}",
-                    "private_key_path": "{}"
+                    "certificate_path": {},
+                    "private_key_path": {}
                 }},
                 "guard_directory": {{
-                    "snapshot_path": "{}",
+                    "snapshot_path": {},
                     "expected_snapshot_digest_hex": "{}"
                 }}
             }}"#,
-            certificate_path.display(),
-            private_key_path.display(),
-            directory.path().join("directory.norito").display(),
+            fixture_path_json(&certificate_path),
+            fixture_path_json(&private_key_path),
+            fixture_path_json(&directory.path().join("directory.norito")),
             "11".repeat(32),
         ));
         let matching = CertificateTestFixture::with_spki(leaf_spki);
@@ -4006,16 +4090,16 @@ mod tests {
                 "mode": "Entry",
                 "listen": "127.0.0.1:0",
                 "handshake": {{
-                    "descriptor_manifest_path": "{manifest}",
+                    "descriptor_manifest_path": {manifest},
                     "certificate": {{
-                        "bundle_path": "{bundle}",
+                        "bundle_path": {bundle},
                         "issuer_ed25519_hex": "{issuer_ed}",
                         "issuer_mldsa_hex": "{issuer_mldsa}"
                     }}
                 }}
             }}"#,
-            manifest = fixture.manifest_file.path().display(),
-            bundle = fixture.bundle_file.path().display(),
+            manifest = fixture_path_json(fixture.manifest_file.path()),
+            bundle = fixture_path_json(fixture.bundle_file.path()),
             issuer_ed = fixture.issuer_ed25519_hex,
             issuer_mldsa = fixture.issuer_mldsa_hex,
         );
@@ -4036,16 +4120,16 @@ mod tests {
                 "mode": "Entry",
                 "listen": "127.0.0.1:0",
                 "handshake": {{
-                    "descriptor_manifest_path": "{manifest}",
+                    "descriptor_manifest_path": {manifest},
                     "certificate": {{
-                        "bundle_path": "{bundle}",
+                        "bundle_path": {bundle},
                         "issuer_ed25519_hex": "{issuer_ed}",
                         "issuer_mldsa_hex": "{issuer_mldsa}"
                     }}
                 }}
             }}"#,
-            manifest = fixture.manifest_file.path().display(),
-            bundle = fixture.bundle_file.path().display(),
+            manifest = fixture_path_json(fixture.manifest_file.path()),
+            bundle = fixture_path_json(fixture.bundle_file.path()),
             issuer_ed = fixture.issuer_ed25519_hex,
             issuer_mldsa = fixture.issuer_mldsa_hex,
         );
@@ -4068,17 +4152,17 @@ mod tests {
                 "mode": "Entry",
                 "listen": "127.0.0.1:0",
                 "handshake": {{
-                    "descriptor_manifest_path": "{manifest}",
+                    "descriptor_manifest_path": {manifest},
                     "descriptor_commit_hex": "{mismatch}",
                     "certificate": {{
-                        "bundle_path": "{bundle}",
+                        "bundle_path": {bundle},
                         "issuer_ed25519_hex": "{issuer_ed}",
                         "issuer_mldsa_hex": "{issuer_mldsa}"
                     }}
                 }}
             }}"#,
-            manifest = fixture.manifest_file.path().display(),
-            bundle = fixture.bundle_file.path().display(),
+            manifest = fixture_path_json(fixture.manifest_file.path()),
+            bundle = fixture_path_json(fixture.bundle_file.path()),
             issuer_ed = fixture.issuer_ed25519_hex,
             issuer_mldsa = fixture.issuer_mldsa_hex,
             mismatch = mismatch_hex,
@@ -4103,15 +4187,15 @@ mod tests {
                 "mode": "Entry",
                 "listen": "127.0.0.1:0",
                 "handshake": {{
-                    "descriptor_manifest_path": "{manifest}",
+                    "descriptor_manifest_path": {manifest},
                     "certificate": {{
-                        "bundle_path": "{bundle}",
+                        "bundle_path": {bundle},
                         "issuer_ed25519_hex": "{issuer_ed}"
                     }}
                 }}
             }}"#,
-            manifest = fixture.manifest_file.path().display(),
-            bundle = fixture.bundle_file.path().display(),
+            manifest = fixture_path_json(fixture.manifest_file.path()),
+            bundle = fixture_path_json(fixture.bundle_file.path()),
             issuer_ed = fixture.issuer_ed25519_hex,
         );
         let file = secure_test_tempfile();
@@ -4303,11 +4387,11 @@ mod tests {
                     "difficulty": 6,
                     "max_future_skew_secs": 120,
                     "min_ticket_ttl_secs": 10,
-                    "revocation_store_path": "{}"
+                    "revocation_store_path": {}
                 }}
             }}"#,
             fixture.handshake_config_json(fixture.manifest_file.path()),
-            replay_path.display()
+            fixture_path_json(&replay_path)
         );
         let config = load_config(&json);
         let runtime = RelayRuntime::new_for_test(config.config).expect("runtime");
@@ -4336,11 +4420,11 @@ mod tests {
                     "difficulty": 6,
                     "max_future_skew_secs": 120,
                     "min_ticket_ttl_secs": 10,
-                    "revocation_store_path": "{}"
+                    "revocation_store_path": {}
                 }}
             }}"#,
             fixture.handshake_config_json(fixture.manifest_file.path()),
-            replay_path.display()
+            fixture_path_json(&replay_path)
         );
         let config = load_config(&json);
         match RelayRuntime::new_for_test(config.config) {

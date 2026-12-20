@@ -36,7 +36,7 @@ from iroha_python.validator_staking import (
 def _rows():
     lines = (
         (Path(__file__).resolve().parents[3] / "fixtures/validator_staking/norito_v1.tsv")
-        .read_text()
+        .read_text(encoding="utf-8")
         .splitlines()
     )
     return {
@@ -125,6 +125,36 @@ def test_staking_preconditions_bind_real_xor_and_exact_tenure():
     for bad in (-1, 1 << 64, True, 1.0):
         with pytest.raises(ValueError):
             replace(_plan(), valid_until_height=bad)
+
+
+def test_monetary_plans_require_active_tenure_and_sufficient_slashable_exposure():
+    for name in ("monetary_plan", "monetary_bond_plan", "monetary_unbond_plan", "monetary_slash_plan"):
+        plan = _plan(name)
+        with pytest.raises(ValueError, match="invalid staking monetary plan"):
+            replace(plan, precondition=replace(plan.precondition, activation_height=0))
+        fields = _fields(plan.to_norito())
+        binding = _fields(_fields(fields[5][4:])[0])
+        binding[0] = bytes(8)
+        fields[5] = fields[5][:4] + _record([_record(binding)])
+        with pytest.raises(ValueError, match="invalid staking monetary plan"):
+            StakingMonetaryPlanV1.from_norito(_record(fields))
+
+    slash = _plan("monetary_slash_plan")
+    wide = "1" + "0" * 120
+    for amount, exposure in (("1.01", "1.01"), ("1.01", "2"), ("1", "1.01"), (wide, wide)):
+        valid = replace(
+            slash,
+            amount=KotodamaQuantity(amount),
+            precondition=replace(slash.precondition, slashable_exposure=KotodamaQuantity(exposure)),
+        )
+        assert StakingMonetaryPlanV1.from_norito(valid.to_norito()) == valid
+    for amount, exposure in (("1", "0"), ("1", "0.99"), ("1.01", "1"), (wide + ".000000001", wide)):
+        with pytest.raises(ValueError, match="slash exceeds retained exposure"):
+            replace(
+                slash,
+                amount=KotodamaQuantity(amount),
+                precondition=replace(slash.precondition, slashable_exposure=KotodamaQuantity(exposure)),
+            )
 
 
 def test_staking_transfers_and_fee_claims_require_whole_xor_minor_units():

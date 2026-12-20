@@ -219,6 +219,40 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 /// Registration rejects excess work before it can acquire an autonomous progress obligation.
 pub const MAX_TIME_TRIGGERS_TOTAL: usize = 4_096;
 
+/// A signed billing date can elapse while the owner signs the draft, or while
+/// an earlier charge is waiting for a block. Match that one occurrence in the
+/// interval containing registration. Never change the signed accounting date,
+/// re-open a previously eligible interval, or introduce same-block execution.
+pub(crate) fn effective_time_filter(action: &LoadedAction<TimeEventFilter>) -> TimeEventFilter {
+    use iroha_torii_shared::subscriptions::SUBSCRIPTION_BILLING_PROGRAM;
+    use std::sync::LazyLock;
+
+    static BILLING: LazyLock<HashOf<IvmBytecode>> = LazyLock::new(|| {
+        HashOf::new(&IvmBytecode::from_compiled(
+            SUBSCRIPTION_BILLING_PROGRAM.to_vec(),
+        ))
+    });
+
+    let ExecutionTime::Schedule(mut schedule) = action.filter.0 else {
+        return action.filter;
+    };
+    if schedule.period_ms.is_some()
+        || action.repeats != Repeats::Exactly(1)
+        || action.retry_policy.is_some()
+        || action.extract_blob_hash() != Some(*BILLING)
+    {
+        return action.filter;
+    }
+    if let Some(registered) = action
+        .metadata()
+        .get("__registered_at_ms")
+        .and_then(|value| value.try_into_any_norito::<u64>().ok())
+    {
+        schedule.start_ms = schedule.start_ms.max(registered);
+    }
+    TimeEventFilter(ExecutionTime::Schedule(schedule))
+}
+
 /// Earliest candidate block time that includes an original scheduled invocation.
 /// Scheduled intervals are right-open; retries use their inclusive persisted deadline.
 /// A height of zero denotes a fee classification over an already captured parent.
@@ -230,7 +264,7 @@ fn scheduled_progress_at_ms<'a>(
     actions
         .filter_map(|action| {
             scheduled_action_deadline(
-                &action.filter,
+                &effective_time_filter(action),
                 action.metadata(),
                 action.repeats,
                 action.retry_state.map(|retry| retry.next_retry_at_ms),
@@ -295,7 +329,7 @@ pub(crate) fn time_trigger_action_is_due(
         return false;
     }
     action.retry_state.map_or_else(
-        || action.filter.count_matches(event) > 0,
+        || effective_time_filter(action).count_matches(event) > 0,
         |retry_state| current_block_time_ms >= retry_state.next_retry_at_ms,
     )
 }
@@ -2306,7 +2340,7 @@ pub trait SetReadOnly {
             {
                 continue;
             }
-            let mut count = action.filter.count_matches(&event);
+            let mut count = effective_time_filter(action).count_matches(&event);
             if let Repeats::Exactly(repeats) = action.repeats {
                 count = min(repeats, count);
             }

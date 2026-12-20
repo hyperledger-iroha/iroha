@@ -17,6 +17,7 @@ fn rotation_rejects_unadmitted_evidence_before_opening_custody() {
     limits.allocated_bytes = 0;
     let proof = RotationProofArgs {
         selection_evidence: PathBuf::from("/must-not-open/unadmitted-evidence"),
+        history: HistoryPageArgs::default(),
         network_id: test_network(),
         chain_id: ChainId::from("rotation-phase-test"),
         finality_limits: limits,
@@ -173,6 +174,15 @@ fn rotation_seat_parser_requires_independent_pins_and_private_identity() {
         "/tmp/owner-journal".into(),
     ]);
     assert!(Args::try_parse_from(&seat).is_ok());
+    let mut paged = seat.clone();
+    paged.extend(["--history-page".into(), "first.norito".into()]);
+    assert!(Args::try_parse_from(&paged).is_err());
+    paged.extend(["--history-max-bytes".into(), "0".into()]);
+    assert!(Args::try_parse_from(&paged).is_err());
+    *paged.last_mut().unwrap() = "1048576".into();
+    assert!(Args::try_parse_from(without_argument(&paged, "--history-page")).is_err());
+    paged.extend(["--history-page".into(), "second.norito".into()]);
+    assert!(Args::try_parse_from(&paged).is_ok());
     assert!(Args::try_parse_from(without_argument(&seat, "--chain-id")).is_err());
     let mut retired_pin = seat.clone();
     retired_pin.extend([
@@ -206,6 +216,32 @@ fn rotation_seat_parser_requires_independent_pins_and_private_identity() {
         "rotation-bundle.json".into(),
     ]);
     assert!(Args::try_parse_from(&assemble_dkg).is_ok());
+    let Command::AssembleRotationDkg {
+        proof,
+        public_session,
+        provider,
+        certificate_height,
+        output,
+        ..
+    } = Args::try_parse_from(&assemble_dkg).unwrap().command
+    else {
+        unreachable!()
+    };
+    for count in [0, 1, 2, 4] {
+        let paths = vec![PathBuf::from("/must-not-open/phase"); count];
+        assert!(matches!(
+            rotation_seat::assemble_rotation_dkg_command(
+                &proof,
+                &public_session,
+                &paths,
+                &provider,
+                certificate_height,
+                &output,
+                &iroha_allocation::AllocationBudget::new(64 * 1024 * 1024),
+            ),
+            Err(Error::Height)
+        ));
+    }
     assert!(Args::try_parse_from(without_argument(&assemble_dkg, "--provider")).is_err());
 
     let mut sign = base.clone();
@@ -377,7 +413,12 @@ fn each_seat_credential_binds_exact_public_session_and_private_share() {
 #[test]
 fn rotation_config_descriptor_uses_only_exact_native_consensus_identity() {
     let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
-    let key = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
+    for algorithm in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+        check_rotation_config_identity(KeyPair::try_from_seed(vec![71; 32], algorithm).unwrap());
+    }
+}
+
+fn check_rotation_config_identity(key: KeyPair) {
     let network = test_network();
     let literal = Zeroizing::new(
         ExposedPrivateKey(key.private_key().clone())
@@ -416,6 +457,16 @@ fn rotation_config_descriptor_uses_only_exact_native_consensus_identity() {
         .expect("private test root");
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("private root");
     let path = fs::canonicalize(root.path()).expect("canonical root");
+    let key_path = path.join("lifecycle-key");
+    let line = Zeroizing::new(format!("{}\n", literal.as_str()));
+    write_new(&key_path, line.as_bytes(), true).expect("private key record");
+    let key_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&key_path)
+        .unwrap();
+    let loaded = load_lifecycle_key(key_file).expect("exact canonical lifecycle key");
+    assert_eq!(loaded.public_key(), key.public_key());
     for unlinked in [false, true] {
         for (name, bytes, success) in [
             ("valid", config.as_bytes(), true),

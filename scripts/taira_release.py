@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Check and prepare local Taira binaries without deployment authority.
 
-Requires Python 3.11+, Git, the repository Rust toolchain, a warm Cargo target,
+Requires Python 3.11+, Git, the repository Rust toolchain, cached offline dependencies,
 and explicitly hash-pinned Zig/cargo-zigbuild executables. Optional `check` runs
-development diagnostics in the existing sibling .taira-testnet-build-targets/routine
+development diagnostics in the sibling .taira-testnet-build-targets/routine
 lane (override with --target-dir or TAIRA_TESTNET_CARGO_TARGET_DIR; both must agree).
 `prepare` keeps repo target/ by default, ignoring the development-only environment
-selector, and builds the four Linux release binaries for --target
+selector. The fixed default directories are created privately on first use.
+Explicit target directories must already exist. Preparation builds the complete
+Linux release for --target
 (x86_64-unknown-linux-gnu for OVH by default, or an explicit artifact target)
 from one fixed Git-object source capture with six jobs and captures read-only
 copies. Explicit --source-mode canonical-checkout instead compiles the selected
@@ -110,8 +112,17 @@ from taira_cargo_artifact import cargo_hash_path, cargo_open_relative
 
 # The existing explicit CLI default; helpers always receive the selected target.
 TARGET = "x86_64-unknown-linux-gnu"
-BINARIES = (("iroha3d_taira", "irohad"), ("iroha", "iroha_cli"),
-            ("sorafs-node", "sorafs_node"), ("kagami", "iroha_kagami"))
+BINARIES = (
+    ("iroha3d_taira", "irohad"),
+    ("iroha", "iroha_cli"),
+    ("sorafs-node", "sorafs_node"),
+    ("kagami", "iroha_kagami"),
+    ("attachment_sanitizer", "iroha_torii"),
+    ("iroha-taira-connect", "iroha_torii"),
+    ("taira_bootle_lantern_broker", "irohad"),
+    ("sorafs_governance_dag", "irohad"),
+    ("sorafs_external_software_signer", "irohad"),
+)
 NATIVE_RUNTIME_BINARIES = (
     ("iroha", "iroha_cli", "crates/iroha_cli/bins/Cargo.toml", "crates/iroha_cli/bins/src/bin/iroha.rs"),
     ("kagami", "iroha_kagami", "crates/iroha_kagami/Cargo.toml", "crates/iroha_kagami/src/main.rs"),
@@ -1152,11 +1163,14 @@ def isolated_cargo_environment(root: Path, source: Path, env: dict[str, str]) ->
         require(info.mode & stat.S_IXUSR, "selected Rust tool is not executable")
         tools.append({"name": name, "path": str(path), "sha256": info.sha256, "size": info.size})
     original = Path(env.get("CARGO_HOME", str(Path(env["HOME"]) / ".cargo")))
-    home = root / "target/taira-release-cargo-home"
-    home.mkdir(mode=0o700, exist_ok=True)
-    real_path(home)
-    require(home.stat().st_uid == os.geteuid() and stat.S_IMODE(home.stat().st_mode) == 0o700,
-            "isolated Cargo home must remain owner-private")
+    # External build directories still share this checkout's isolated cache.
+    # Preserve an existing owner-held target/ and create missing components
+    # privately, checking the parent before writing through it.
+    target = root / "target"
+    home = ensure_private_directory(
+        target / "taira-release-cargo-home",
+        anchor=target if os.path.lexists(target) else root,
+    )
     cache_files = {".package-cache", ".package-cache-mutate", ".global-cache", ".global-cache-shm", ".global-cache-wal"}
     for path in home.iterdir():
         if path.name in ("registry", "git"):
@@ -1204,8 +1218,11 @@ def build_command(root: Path, target_dir: Path, cargo: str, target: str) -> list
     command = [cargo, "zigbuild", "--config", str(root / ".cargo/config.toml"),
                "--manifest-path", str(root / "Cargo.toml"), "--target-dir", str(target_dir), "--locked", "--offline",
                "--profile", "release", "--target", target]
-    for name, package in BINARIES:
-        command.extend(("-p", package, "--bin", name))
+    for package in dict.fromkeys(package for _, package in BINARIES):
+        command.extend(("-p", package))
+    command.extend(("--features", "irohad/external-software-signer-bin"))
+    for name, _ in BINARIES:
+        command.extend(("--bin", name))
     return command
 
 
@@ -1477,14 +1494,19 @@ def routine_target(root: Path) -> Path:
 
 
 def development_target(root: Path, requested: Path | None, inherited: dict[str, str]) -> Path:
-    """Select an existing lane; ambient CARGO_TARGET_DIR never selects authority."""
+    """Initialize only the fixed diagnostic directory. Explicit overrides must exist."""
     configured = inherited.get("TAIRA_TESTNET_CARGO_TARGET_DIR")
     require(configured is None or bool(configured), "TAIRA_TESTNET_CARGO_TARGET_DIR must not be empty")
     explicit = real_path(requested) if requested is not None else None
     environment = real_path(Path(configured)) if configured is not None else None
     require(explicit is None or environment is None or explicit == environment,
             "--target-dir conflicts with TAIRA_TESTNET_CARGO_TARGET_DIR")
-    return explicit or environment or real_path(routine_target(root))
+    if explicit is not None or environment is not None:
+        return explicit if explicit is not None else environment
+    default = routine_target(real_path(root))
+    if not os.path.lexists(default):
+        ensure_private_directory(default, anchor=root.parent)
+    return real_path(default)
 
 
 @contextlib.contextmanager
@@ -2370,7 +2392,7 @@ def parser() -> argparse.ArgumentParser:
     for name in ("check", "prepare"):
         command = commands.add_parser(name)
         command.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[1])
-        command.add_argument("--target-dir", type=Path, help="existing warm Cargo lane (check: sibling routine lane; prepare: repo target/)")
+        command.add_argument("--target-dir", type=Path, help="existing Cargo directory override (default created on first use: sibling routine for check, repo target/ for prepare)")
         if name == "check":
             command.add_argument("--native-check-scope", choices=("basic", "full"), default="basic",
                                  help="optional development diagnostics: basic regressions (default) or full census; neither is a preparation or deployment prerequisite")
@@ -2448,7 +2470,15 @@ def main() -> int:
                 options["focused_regressions"] = tuple(args.focus_regression)
             development_check(args.repo_root, args.target_dir, dict(os.environ), **options)
         else:
-            args.target_dir = args.target_dir or args.repo_root / "target"
+            if args.target_dir is None:
+                root = real_path(args.repo_root)
+                args.target_dir = root / "target"
+                if not os.path.lexists(args.target_dir):
+                    # Authenticate before the first write. Preparation rechecks
+                    # the same source under its normal directory locks.
+                    preflight_preparation_tmpdir(dict(os.environ))
+                    verify_signed_source(root, args.expected_commit, args.expected_signer)
+                    ensure_private_directory(args.target_dir, anchor=root)
             prepared = prepare(args)
             print(f"[taira-release] prepared {prepared['commit']}: {args.output_dir / 'result.json'}", flush=True)
     except (PrepareError, ReleaseArtifactError, OSError, ValueError, subprocess.SubprocessError) as error:

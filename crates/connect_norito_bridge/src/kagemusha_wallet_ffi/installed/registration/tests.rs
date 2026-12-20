@@ -5,7 +5,11 @@ use iroha_core_zk::kagemusha_wallet_registration_v1::RegistrationInventoryV1;
 fn source() -> RegistrationSourceV1 {
     RegistrationSourceV1 {
         version: 1,
-        originals_root: r"C:\operator\registration\originals".into(),
+        originals_root: if cfg!(windows) {
+            "/operator/registration/originals".into()
+        } else {
+            r"C:\operator\registration\originals".into()
+        },
         inventory: RegistrationInventoryV1 {
             version: 1,
             asset_digest: [1; 32],
@@ -17,20 +21,8 @@ fn source() -> RegistrationSourceV1 {
     }
 }
 fn private() -> (tempfile::TempDir, String) {
-    let temp = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let path = temp
-        .path()
-        .canonicalize()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
-    (temp, path)
+    let (temp, root) = super::super::tests::private_registration_root();
+    (temp, root.path().to_str().unwrap().to_owned())
 }
 fn original(source: &RegistrationSourceV1) -> Vec<u8> {
     norito::encode_canonical(source).unwrap()
@@ -40,6 +32,7 @@ fn original(source: &RegistrationSourceV1) -> Vec<u8> {
 fn foreign_platform_path_is_relocated_without_changing_unverified_inventory() {
     let (_temp, root) = private();
     let before = source();
+    assert!(!std::path::Path::new(&before.originals_root).is_absolute());
     let reply = relocate_registration_source(&original(&before), root.as_bytes()).unwrap();
     assert_eq!(reply.kind, 12);
     let after = RegistrationSourceV1::decode_canonical(&reply.bytes).unwrap();
@@ -115,6 +108,18 @@ fn relocation_retains_private_no_follow_directory_custody() {
             .status,
         ARTIFACTS_UNAVAILABLE
     );
+    #[cfg(windows)]
+    {
+        // An ordinary temp directory inherits its DACL. A private child cannot
+        // confer its custody on that parent.
+        let parent = std::path::Path::new(&root).parent().unwrap();
+        assert_eq!(
+            relocate_registration_source(&source, parent.to_str().unwrap().as_bytes())
+                .unwrap_err()
+                .status,
+            CUSTODY_LOST
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt as _, symlink};

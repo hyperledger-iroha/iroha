@@ -121,6 +121,9 @@ fn observe_committee<W: WorldReadOnly>(
             native_execution_tip::RestoredCertifiedBlock::Portable(block) => {
                 progress.observe_portable(block)
             }
+            native_execution_tip::RestoredCertifiedBlock::Taira(block) => {
+                progress.observe_taira(block)
+            }
         }
         .map_err(|error| committee_refusal(field, error)),
         _ => Ok(()),

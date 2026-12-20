@@ -62,9 +62,11 @@ authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with
 one mandatory exact funded XOR payment, and peer rebinding. Its Rust-authored fixture is
 `fixtures/validator_staking/norito_v1.tsv`; the consumer tests also reject
-truncated records, malformed peer bindings, invalid withdrawal hash widths or markers,
-retired reward-plan layouts, invalid fee custody and
-noncanonical quantity decimals. Decoding preserves exact
+truncated records, malformed peer bindings, empty or all-zero signatures,
+invalid withdrawal hash widths or markers,
+retired reward-plan layouts, malformed beneficiary account IDs, invalid fee custody
+and noncanonical quantity decimals. Monetary plans require a positive activation
+height and a slash amount no greater than the declared exposure. Decoding preserves exact
 Norito bytes but does not verify signatures, custody, or committee activation.
 Unsigned 64-bit fields retain their complete wire bits in `Long`, including
 staking-plan expiry heights; compare them as unsigned values. Collection and
@@ -416,7 +418,7 @@ pins, proof verdicts or payment-key replacement.
 Native artifact builds select their application release authority with the paired
 public inputs `MOBILE_SDK_WALLET_RUNTIME_AUTHORITY` and
 `MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX`. The authority is exactly
-`bpng-taira-v7`, `boi-taira-v1`, `cbsi-release-v1` or `application-release-v1`; the key is the independently selected,
+`boi-taira-v1`, `cbsi-release-v1` or `application-release-v1`. The key is the independently selected,
 nonzero lowercase Ed25519 public-key hex. Provenance retains
 `wallet_runtime_authority` and `wallet_runtime_trust_ed25519_hex`. Authenticated
 artifact builds require both and the embedding app verifies its exact product
@@ -592,8 +594,10 @@ the local transaction to reconcile, even when the response was lost or carried
 a different hash. Check that identity before signing a replacement. The hash
 alone does not prove admission. A delegated client must return HTTP `202`
 without a rejection code. When final status is requested, the facade checks
-and retains the same global, state-resolved `Applied` observation. The polling
-budget starts after admission and includes time spent inside the delegated
+and retains the same global, state-resolved `Applied` observation. Status observers
+receive immutable snapshots, even if a delegated client reuses a mutable map for
+its final result. The facade ignores retained callbacks after the wait has ended.
+The polling budget starts after admission and includes time spent inside the delegated
 waiter. The facade cancels a pending future on timeout and discards a late
 result if the waiter blocked before returning its future.
 An interrupted caller skips dispatch if the interrupt is already set. During
@@ -607,6 +611,11 @@ including in a request observer, prevents the POST. After dispatch, cancellation
 leaves the outcome uncertain. Retain the local hash for reconciliation.
 The capabilities check and all four submission forms reject redirects,
 conflicting response URLs and success responses carrying a rejection header.
+Pipeline submissions and status reads accept a base URI with a path prefix.
+They reject a base query or fragment before dispatch, because either would
+prevent the pipeline route from reaching the server as part of the path.
+These calls set their own `Accept` header, and submissions also set `Content-Type`.
+Omit those headers from the client defaults.
 
 If `submitTransaction` cannot obtain an authoritative admission result, it fails with
 `AmbiguousTransactionSubmissionException`. Use its `hashHex` or `reconcileWith(client)` to query
@@ -653,7 +662,10 @@ and rejects observations carrying `x-iroha-reject-code` on that status.
 An HTTP `404` counts as a pending observation
 only for an `application/json` error envelope of at most 4,096 bytes with code
 `pipeline_transaction_status_not_found` and matching `hash` and `global` scope in
-`details.pipeline_transaction_status_not_found`. Other responses fail the wait.
+`details.pipeline_transaction_status_not_found`. If present, the rejection header
+must name that same code exactly once. For both `200` and `404`, a supplied
+`Content-Length` must match the response bytes and only JSON whitespace
+may surround the document. Other responses fail the wait.
 Only state-resolved `Applied`, `Rejected` and `Expired` end polling. Queue and cache
 observations remain progress.
 
@@ -662,6 +674,7 @@ polling intervals. Zero expires before dispatch and `null` disables the deadline
 cancellation stops the current read and any scheduled retry. A zero polling interval schedules
 each retry immediately so even a synchronously completing transport returns a cancellable wait.
 The deadline runs separately so it can expire while a retry or its observer is blocked.
+If a wait expires or is cancelled during telemetry, the SDK skips the status callback.
 Negative intervals and timeouts are rejected. Detailed transaction reads require an involved
 account or operator to send a one-shot canonical signed `FindTransactions` query bound to the
 exact genesis-derived `NetworkId`. Kotlin intentionally exposes no details helper until its
@@ -1353,7 +1366,9 @@ a `ToriiEvent`: `Transaction` (`TransactionEventStatus` plus
 `TransactionRejectionCode` and the public `rejectionReason` when rejected),
 `Block` (`BlockEventStatus`, block `rejectionCode`), `Warning`, `Witness`,
 `ProofVerified`/`ProofRejected`/`ProofPruned`, `DataChange` (`DataEventKind`
-plus a diagnostic `summary`) and `Other`. Payloads with an unknown `event` or
+plus a diagnostic `summary`) and `Other`. Rejections with `ivm_fault` and
+`anonymous_ballot` are transaction events with codes `IVM_FAULT` and
+`ANONYMOUS_BALLOT`. Payloads with an unknown `event` or
 status arrive as `ToriiEvent.Unknown` and never fail the stream; a terminal
 `stream_error` frame reaches `onStreamError`. `openEventStream(filter,
 listener)` delivers the raw `ServerSentEvent`s instead
@@ -1966,8 +1981,15 @@ serve other clients. Closing a client rejects subsequent network operations.
 disposes the response and completes caller cancellation without `onError` or
 `onClosed` callbacks. Blocking SSE reads run on the client's own reader executor;
 `Builder.setReaderExecutor(...)` explicitly borrows an application executor.
-Listeners may close the client from `onOpen`; response ownership is established
-before callbacks run.
+Listeners may close the client from `onOpen`. The client owns the response
+before invoking listeners. Stream completion and error notification are
+separate signals. Code that needs the listener's result must wait for
+`onError` as well as exceptional completion.
+
+Each reconnecting subscription owns its default scheduler. A scheduler passed
+to `setExecutor` remains caller-owned. Closing the subscription cancels retries
+and closes any stream that finishes opening later. A synchronous opening
+failure follows the same retry policy as a later stream failure.
 
 WebSockets use `NettyWebSocketConnector`, injected through
 `ToriiWebSocketClient.builder().setWebSocketConnector(connector)`.

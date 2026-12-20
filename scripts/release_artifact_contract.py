@@ -1444,7 +1444,7 @@ def read_reviewed_cuda_bundle_pins(repository: Path) -> ReviewedCudaBundlePins |
 def require_release_cuda_source_inputs(
     repository: Path, target: str,
 ) -> ReviewedCudaBundlePins | None:
-    """Compare held source identities to approval; absent CUDA cannot ship.
+    """Require an approved bundle or a source tree with no CUDA artifacts.
 
     This preserves the closed prebuilt record, not a second bundle codec. Exact
     signature, PTX and generation verification remains solely Rust admission.
@@ -1453,7 +1453,32 @@ def require_release_cuda_source_inputs(
     if release_ivm_backend(target) == "metal":
         return None
     if pins is None:
-        _fail("shipping CUDA requires source-approved REVIEWED_CUDA_BUNDLE_PINS; current None is unqualified")
+        # Only the source-owned None selection permits CPU execution. Inspect
+        # directory entries, including dangling links, before accepting absence.
+        # A source seal and the native builder still authenticate the .cu files.
+        fd, _, before = _open_absolute_directory(repository / "crates/ivm/cuda", "CUDA source")
+        try:
+            entries = os.listdir(fd)
+            if any(name.endswith(".ptx") or name.startswith("provenance") for name in entries):
+                _fail("shipping CUDA requires source-approved REVIEWED_CUDA_BUNDLE_PINS; current None is unqualified")
+            sources = {name for name in entries if name.endswith(".cu")}
+            expected = {
+                "aes.cu", "bitonic_sort.cu", "bn254.cu", "poseidon.cu", "sha256.cu",
+                "sha256_leaves.cu", "sha256_pairs_reduce.cu", "sha3.cu", "signature.cu", "vector.cu",
+            }
+            if sources != expected or any(
+                not stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode)
+                for name in sources
+            ):
+                _fail("CPU release requires the ten regular IVM CUDA source files")
+            after = os.fstat(fd)
+            if (before.st_mtime_ns, before.st_ctime_ns) != (after.st_mtime_ns, after.st_ctime_ns):
+                _fail("CUDA source inventory changed during preflight")
+        except OSError as error:
+            raise ReleaseArtifactError("cannot verify CUDA source inventory") from error
+        finally:
+            os.close(fd)
+        return None
     bundle_info, _ = stable_read_relative(
         repository, "crates/ivm/cuda/provenance.v1",
         max_size=16 * 1024, return_payload=False,
@@ -1530,6 +1555,12 @@ def validate_release_acceleration(
     if not required.issubset(features):
         raise ReleaseArtifactError("release IVM features omit a mandatory target backend")
     if backend == "cuda":
+        # Linux and Windows compile the driver interface even in CPU-only
+        # builds. The source selection and the signed record must agree.
+        if trusted_cuda_key_sha256 is None and cuda_bundle_sha256 is None:
+            if record["cuda_trusted_key_sha256"] is not None or record["cuda_bundle_sha256"] is not None:
+                _fail("CPU-only source cannot admit a prebuilt CUDA bundle")
+            return
         for label, value in (("trusted CUDA key", trusted_cuda_key_sha256),
                              ("CUDA bundle", cuda_bundle_sha256)):
             if (not isinstance(value, str) or _HEX_SHA256_RE.fullmatch(value) is None

@@ -123,7 +123,7 @@ test("resolveAlias normalises IBAN input and requires canonical alias responses"
 
 test("resolveAlias attaches canonical auth when provided", async () => {
   const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 12) });
-  const signerAccountAlias = "operator-1@mibank.paynet";
+  const signerAccountAlias = "operator-1@banka.paynet";
   let lastRequest = null;
   const fetchImpl = async (input, init) => {
     lastRequest = { input, init };

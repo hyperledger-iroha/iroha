@@ -1,4 +1,4 @@
-//! Actual eight-original balance histories, error phases and retained output custody.
+//! Actual ten-original balance histories, error phases and retained output custody.
 use super::*;
 use crate::{
     kura::Kura,
@@ -328,7 +328,7 @@ fn ordinary_partition_domain_migration_insert_delete_noop_and_absent_history_ret
     assert_eq!(current, bytes);
 }
 #[test]
-fn replace_retains_exact_rewound_eight_owner_images_and_modes() {
+fn replace_retains_exact_rewound_ten_owner_images_and_modes() {
     let mut world = initial();
     {
         let mut rows = world.assets.block();
@@ -374,6 +374,8 @@ fn replace_retains_exact_rewound_eight_owner_images_and_modes() {
     freeze(&mut block);
     let original = Original::retain(&block).unwrap();
     for mode in [
+        original.homes.mode(),
+        original.incarnations.mode(),
         original.rows.mode(),
         original.definitions.mode(),
         original.domains.mode(),
@@ -623,8 +625,8 @@ fn matching_image_definition_domain_and_restricted_source_errors_remain_exact() 
     }
 }
 #[test]
-fn each_of_eight_foreign_released_partial_and_mixed_balance_sources_refuses() {
-    for source in 0..8 {
+fn each_of_ten_foreign_released_partial_and_mixed_balance_sources_refuses() {
+    for source in 0..10 {
         for mixed in [false, true] {
             let state = state(initial());
             let foreign = self::state(initial());
@@ -650,13 +652,15 @@ fn each_of_eight_foreign_released_partial_and_mixed_balance_sources_refuses() {
                 5 => replace!(assets_by_domain),
                 6 => replace!(asset_definition_holders),
                 7 => replace!(asset_definition_nonzero_holders),
+                8 => replace!(asset_definition_direct_homes),
+                9 => replace!(axt_asset_incarnations),
                 _ => unreachable!(),
             }
             freeze(&mut block);
             assert!(capture(&block, limits(), 0).unwrap().is_none());
         }
     }
-    for source in 0..8 {
+    for source in 0..10 {
         let state = state(initial());
         let mut block = state.block(header());
         freeze(&mut block);
@@ -672,6 +676,8 @@ fn each_of_eight_foreign_released_partial_and_mixed_balance_sources_refuses() {
                 .world
                 .asset_definition_nonzero_holders
                 .release_writers(),
+            8 => block.world.asset_definition_direct_homes.release_writers(),
+            9 => block.world.axt_asset_incarnations.release_writers(),
             _ => unreachable!(),
         }
         assert!(capture(&block, limits(), 0).unwrap().is_none());
@@ -740,7 +746,7 @@ fn original_asset_pool_work_row_payload_retry_and_final_output_owner_refund() {
 }
 #[test]
 fn later_equal_or_changed_publications_cannot_refresh_any_asset_original() {
-    for source in 0..8 {
+    for source in 0..10 {
         for changed in [false, true] {
             let state = state(initial());
             let mut block = state.block(header());
@@ -758,6 +764,9 @@ fn later_equal_or_changed_publications_cannot_refresh_any_asset_original() {
                     target.commit();
                 }};
             }
+            let incarnation =
+                AxtAssetIncarnationV1::try_from_bytes(iroha_crypto::Hash::new([99]).into())
+                    .unwrap();
             match source {
                 0 => publish!(
                     assets,
@@ -794,6 +803,19 @@ fn later_equal_or_changed_publications_cannot_refresh_any_asset_original() {
                     asset_definition_nonzero_holders,
                     (fixture::definition("absent"), ALICE_ID.clone()),
                     ()
+                ),
+                8 => publish!(
+                    asset_definition_direct_homes,
+                    fixture::definition("absent"),
+                    AssetDefinitionDirectHomeV1 {
+                        incarnation,
+                        dataspace_id: iroha_model_base::topology::DataSpaceId::new(7),
+                    }
+                ),
+                9 => publish!(
+                    axt_asset_incarnations,
+                    fixture::definition("absent"),
+                    incarnation
                 ),
                 _ => unreachable!(),
             }

@@ -39,6 +39,17 @@ use iroha_allocation::{AllocationBudget, ChargedShared};
 
 /// The global chain as a lane executor sees it: anchors, and a way to wait for one.
 pub trait AnchorSource: AnchorView + Send + Sync {
+    /// Check the applied hash and the original incarnation's lifetime together.
+    /// An unapplied anchor has no verdict yet.
+    ///
+    /// # Errors
+    /// Preserve publication refusals or a retired worker's lost authority for local retry.
+    fn admits_applied_anchor(
+        &self,
+        record: &SumeragiLaneRecord,
+        height: u64,
+        expected: HashOf<BlockHeader>,
+    ) -> Result<Option<bool>, PublicationError>;
     /// Block until the node has applied global height `height` or `timeout` passes; whether it
     /// has.
     fn wait_for(&self, height: u64, timeout: Duration) -> bool;
@@ -163,7 +174,7 @@ struct Executed {
     height: u64,
     parent: Hash32,
     result: Hash32,
-    admission: ExecutionAdmission,
+    admission: ChargedShared<LanePrepareAdmission>,
     state: ChainState,
 }
 
@@ -172,6 +183,8 @@ struct Executed {
 // The concrete owner itself remains charged to that original lane's execution pool.
 #[derive(Debug)]
 struct LanePrepareAdmission {
+    // Retain the original applied anchor in the same charged allocation as the verdict.
+    anchor_hash: HashOf<BlockHeader>,
     instance: Hash32,
     epoch: EpochId,
     height: u64,
@@ -660,6 +673,22 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
         }
     }
 
+    // A cache hit skips decoding and execution. It cannot authorize another verdict
+    // after the driver loses this incarnation, even before its next shutdown poll.
+    fn check_cached_anchor(&self, executed: &Executed) -> Result<(), PublicationError> {
+        // SPEC: §13.4 HC1037 — the cached result retains its original anchor and charge.
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1037"))
+            && self.anchors.admits_applied_anchor(
+                &self.record,
+                executed.state.anchor,
+                executed.admission.anchor_hash,
+            )? != Some(true)
+        {
+            return Err("the original cached lane anchor is unavailable".into());
+        }
+        Ok(())
+    }
+
     fn parent_state(&self, block: &AvailableBody) -> Option<ChainState> {
         let parent = block.header().parent_hash;
         if parent == self.applied.block_hash && block.header().height == self.applied.height + 1 {
@@ -677,7 +706,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
         block_hash: &Hash32,
         parent: &ChainState,
         certified: bool,
-    ) -> Result<ExecOutcome, AdmissionAttemptError> {
+    ) -> Result<ExecOutcome, PublicationError> {
         if !block.admitted_to(&self.budget)
             || block.source().instance() != self.instance
             || block.source().config() != &self.config
@@ -693,8 +722,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             self.admission = None;
             let batch = match LaneBatch::from_payload(block.payload().as_slice()) {
                 Ok(batch) => batch,
-                Err(AdmissionAttemptError::Rejected(_)) => return Ok(ExecOutcome::Invalid),
-                Err(error) => return Err(error),
+                Err(error) => return admission_failure(error),
             };
             self.admission = Some(LaneAdmission {
                 block_hash: *block_hash,
@@ -704,55 +732,49 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             });
         }
         let original = self.admission.as_mut().expect("original lane admission");
-        // Applied anchor identity is permanent protocol state. Rejoin it even after an
-        // earlier successful history read; local clock waits grant no new source authority.
-        if original.admitted.is_some() {
-            match self.anchors.applied_hash(original.batch.anchor_height) {
-                Some(hash) if hash == original.batch.anchor_hash => {}
-                None => {
-                    return Ok(ExecOutcome::Failed(
-                        "the lane block's anchor is not applied yet".into(),
-                    ));
-                }
-                Some(_) => {
-                    self.admission = None;
-                    return Ok(ExecOutcome::Invalid);
-                }
+        // The worker pins its committee at startup, but Global may subsequently close
+        // that incarnation. Rejoin both facts after waiting, including on clock retries.
+        let check_anchor = || {
+            self.anchors.admits_applied_anchor(
+                &self.record,
+                original.batch.anchor_height,
+                original.batch.anchor_hash,
+            )
+        };
+        let mut anchor = check_anchor()?;
+        if anchor.is_none()
+            && self
+                .anchors
+                .wait_for(original.batch.anchor_height, self.anchor_wait)
+        {
+            anchor = check_anchor()?;
+        }
+        match anchor {
+            Some(true) => {}
+            Some(false) => {
+                self.admission = None;
+                return Ok(ExecOutcome::Invalid);
             }
+            None => return Err("the lane block's anchor is not applied yet".into()),
         }
         if original.admitted.is_none() {
-            let admit_original = || {
-                admit_decoded(
-                    &self.record,
-                    &*self.anchors,
-                    &parent.view(),
-                    &self.checks,
-                    &self.config,
-                    &original.batch,
-                    original.body.payload().as_slice().len(),
-                )
-            };
-            let mut outcome = admit_original();
-            if matches!(outcome, Ok(None))
-                && self
-                    .anchors
-                    .wait_for(original.batch.anchor_height, self.anchor_wait)
-            {
-                outcome = admit_original();
-            }
-            match outcome {
+            match admit_decoded(
+                &self.record,
+                &*self.anchors,
+                &parent.view(),
+                &self.checks,
+                &self.config,
+                &original.batch,
+                original.body.payload().as_slice().len(),
+            ) {
                 Ok(Some(admitted)) => original.admitted = Some(admitted),
-                Ok(None) => {
-                    return Ok(ExecOutcome::Failed(
-                        "the lane block's anchor is not applied yet".into(),
-                    ));
-                }
+                Ok(None) => return Err("the lane block's anchor is not applied yet".into()),
                 Err(AdmissionAttemptError::Rejected(error)) => {
                     iroha_logger::debug!(lane = %self.record.lane, %error, "lane block is not admissible");
                     self.admission = None;
                     return Ok(ExecOutcome::Invalid);
                 }
-                Err(error) => return Err(error),
+                Err(error) => return admission_failure(error),
             }
         }
         if !certified
@@ -765,7 +787,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
                 .saturating_sub(self.time_source.now())
                 > self.record.params.max_clock_drift()
         {
-            return Ok(ExecOutcome::Failed("ClockAhead".into()));
+            return Err("ClockAhead".into());
         }
         // Reserve before consuming the retained decoded admission. A local shortage
         // leaves the same original available body and admitted batch ready to retry.
@@ -774,7 +796,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             .try_reserve_bytes(ChargedShared::<LanePrepareAdmission>::allocation_layout().size())
             .map_err(|error| {
                 let reason = crate::execution_attempt::ExecutionDeferred::from(error);
-                AdmissionAttemptError::ResourceDeferred(reason)
+                PublicationError::Deferred(reason.into())
             })?;
         let shell = ChargedShared::<LanePrepareAdmission>::reserve_from(&mut reservation).map_err(
             |error| {
@@ -786,7 +808,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
                         ivm::ExecutionDeferral::ActiveMemoryCapacity.into()
                     }
                 };
-                AdmissionAttemptError::ResourceDeferred(reason)
+                PublicationError::Deferred(reason.into())
             },
         )?;
         let original = self
@@ -798,19 +820,19 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             .expect("authenticated lane time is bounded to u64 milliseconds");
         let result = admitted.result;
         let r = result.hash();
+        let owner = shell.initialize(LanePrepareAdmission {
+            anchor_hash: original.batch.anchor_hash,
+            instance: self.instance,
+            epoch: self.config.epoch.id,
+            height: block.header().height,
+            block_hash: *block_hash,
+            result: r,
+            block_time_ms,
+            max_clock_drift_ms: self.record.params.max_clock_drift_ms(),
+            time_source: self.time_source.clone(),
+        });
         let admission = ExecutionAdmission::from_owner(
-            shell
-                .initialize(LanePrepareAdmission {
-                    instance: self.instance,
-                    epoch: self.config.epoch.id,
-                    height: block.header().height,
-                    block_hash: *block_hash,
-                    result: r,
-                    block_time_ms,
-                    max_clock_drift_ms: self.record.params.max_clock_drift_ms(),
-                    time_source: self.time_source.clone(),
-                })
-                .project::<dyn PrepareAdmission>(|value| value),
+            owner.clone().project::<dyn PrepareAdmission>(|value| value),
         );
         let state = parent.after(result.anchor_height, result.tx_hashes);
         self.cache.insert(
@@ -819,7 +841,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
                 height: block.header().height,
                 parent: block.header().parent_hash,
                 result: r,
-                admission: admission.clone(),
+                admission: owner,
                 state,
             },
         );
@@ -827,6 +849,19 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> LaneExecu
             result: r,
             admission,
         })
+    }
+}
+
+/// Preserve the original refusal in both speculative and certified execution.
+fn admission_failure(error: AdmissionAttemptError) -> Result<ExecOutcome, PublicationError> {
+    match error {
+        AdmissionAttemptError::Rejected(_) => Ok(ExecOutcome::Invalid),
+        AdmissionAttemptError::ResourceDeferred(reason) => {
+            Err(PublicationError::Deferred(reason.into()))
+        }
+        AdmissionAttemptError::Deferred(original) => Err(PublicationError::Deferred(
+            crate::execution_attempt::ExecutionDeferred::from(original).into(),
+        )),
     }
 }
 
@@ -994,27 +1029,21 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
             return Ok(Some(ExecOutcome::Invalid));
         }
         if let Some(executed) = self.cache.get(block_hash) {
+            self.check_cached_anchor(executed)?;
             return Ok(Some(ExecOutcome::Valid {
                 result: executed.result,
-                admission: executed.admission.clone(),
+                admission: ExecutionAdmission::from_owner(
+                    executed
+                        .admission
+                        .clone()
+                        .project::<dyn PrepareAdmission>(|owner| owner),
+                ),
             }));
         }
         let Some(parent) = self.parent_state(block) else {
             return Ok(None);
         };
-        match self.run(block, block_hash, &parent, certified) {
-            Ok(ExecOutcome::Failed(reason)) => Err(PublicationError::Retryable(reason)),
-            Ok(outcome) => Ok(Some(outcome)),
-            Err(AdmissionAttemptError::ResourceDeferred(original)) => {
-                Err(PublicationError::Deferred(original.into()))
-            }
-            Err(AdmissionAttemptError::Deferred(original)) => Err(PublicationError::Deferred(
-                crate::execution_attempt::ExecutionDeferred::from(original).into(),
-            )),
-            Err(AdmissionAttemptError::Rejected(_)) => {
-                unreachable!("completed rejection is Invalid")
-            }
-        }
+        self.run(block, block_hash, &parent, certified).map(Some)
     }
 
     fn discard(&mut self, height: u64, keep: &[Hash32]) {
@@ -1050,6 +1079,7 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
         if let Some(executed) = self.cache.get(&hash)
             && executed.parent == self.applied.block_hash
         {
+            self.check_cached_anchor(executed)?;
             return Ok((executed.result == commit_qc.result).then_some(executed.result));
         }
         let Some(parent) = self.parent_state(block) else {
@@ -1057,21 +1087,10 @@ impl<A: AnchorSource, C: TransactionCheck + Send, T: LaneTransactions> Executor
                 "the committed lane block's parent is not applied".into(),
             ));
         };
-        match self.run(block, &hash, &parent, true) {
-            Ok(ExecOutcome::Valid { result, .. }) => {
-                Ok((result == commit_qc.result).then_some(result))
-            }
-            Ok(ExecOutcome::Invalid | ExecOutcome::Cancelled) => Ok(None),
-            Ok(ExecOutcome::Failed(reason)) => Err(PublicationError::Retryable(reason)),
-            Err(AdmissionAttemptError::ResourceDeferred(reason)) => {
-                Err(PublicationError::Deferred(reason.into()))
-            }
-            Err(AdmissionAttemptError::Deferred(original)) => Err(PublicationError::Deferred(
-                crate::execution_attempt::ExecutionDeferred::from(original).into(),
-            )),
-            Err(AdmissionAttemptError::Rejected(_)) => {
-                unreachable!("completed rejection is Invalid")
-            }
+        match self.run(block, &hash, &parent, true)? {
+            ExecOutcome::Valid { result, .. } => Ok((result == commit_qc.result).then_some(result)),
+            ExecOutcome::Invalid | ExecOutcome::Cancelled => Ok(None),
+            ExecOutcome::Failed(reason) => Err(PublicationError::Retryable(reason)),
         }
     }
 
@@ -1291,6 +1310,17 @@ mod tests {
     }
 
     impl AnchorSource for Global {
+        fn admits_applied_anchor(
+            &self,
+            record: &SumeragiLaneRecord,
+            height: u64,
+            expected: HashOf<BlockHeader>,
+        ) -> Result<Option<bool>, PublicationError> {
+            Ok(self
+                .applied_hash(height)
+                .map(|hash| hash == expected && record.admits_anchor(height)))
+        }
+
         fn wait_for(&self, height: u64, _timeout: Duration) -> bool {
             height <= self.applied.load(Ordering::SeqCst)
         }

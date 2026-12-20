@@ -98,9 +98,7 @@ fn queue() -> Arc<Queue> {
     ))
 }
 fn credentials() -> (tempfile::TempDir, SorafsStreamTokenGatewayNativeConfig) {
-    let parent = std::env::current_dir().unwrap().join("target");
-    fs::create_dir_all(&parent).unwrap();
-    let dir = tempfile::tempdir_in(parent).unwrap();
+    let dir = crate::runtime_credential::credential_fixture_directory(".stream-token-gateway-");
     let private =
         iroha_fs::PrivateDirectory::open_or_create(dir.path().join("credentials")).unwrap();
     let root = private.path().to_path_buf();
@@ -1406,6 +1404,9 @@ fn native_gateway_consume_refusal_retries_original_check_before_one_capture_sign
     use iroha_core::execution_attempt::ExecutionAttemptError;
     use std::cell::Cell;
 
+    // The pool also accounts for retired fixture and admission snapshots.
+    // Keep them alive across both samples so only this Check can release bytes.
+    let retirement = crossbeam_epoch::pin();
     let fixture = Fixture::new();
     let state = fixture.chain.state().clone();
     let (_dir, config) = credentials();
@@ -1508,6 +1509,7 @@ fn native_gateway_consume_refusal_retries_original_check_before_one_capture_sign
         pool.reserved_bytes() < retained,
         "consumed Check releases its last original binding owner"
     );
+    drop(retirement);
     submits.set(submits.get() + 1);
     runtime
         .transactions

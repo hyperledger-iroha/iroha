@@ -6,7 +6,7 @@ use iroha_data_model::{prelude::*, validation_fee::*};
 use iroha_model_base::{domain::DomainId, metadata::Metadata, state_path::StatePath};
 use mv::storage::StorageReadOnly;
 
-const START: u64 = 1_793_451_600_000;
+pub(crate) const START: u64 = 1_793_451_600_000;
 
 #[test]
 fn native_conversion_exemption_consumes_only_the_exact_leg_before_customer_pricing() {
@@ -97,7 +97,7 @@ pub fn fixture_block(
         },
     );
 }
-fn install_retail_policy_fixture(
+pub(crate) fn install_retail_policy_fixture(
     stx: &mut StateTransaction<'_, '_>,
     deployer: &AccountId,
     code: &[u8],

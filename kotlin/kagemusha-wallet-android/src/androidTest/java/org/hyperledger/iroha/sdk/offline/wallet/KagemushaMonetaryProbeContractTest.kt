@@ -50,6 +50,7 @@ class KagemushaMonetaryProbeContractTest {
         refused { command("observe-credited", setOf("credited")) }
         refused { command("review-unload", setOf("request-id", "amount", "quote", "certificates")) }
         assertEquals(36 * 1024 * 1024, KagemushaMonetaryProbeManifest.maximum("finality"))
+        assertEquals(1_048_576, KagemushaMonetaryProbeManifest.maximum("boundary"))
     }
     @Test fun conditionalReviewCommandsRetainExactInputsAndNeverAcceptHostPermission() {
         for (family in listOf("send", "unload")) {

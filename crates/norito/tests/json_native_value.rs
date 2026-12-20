@@ -1,3 +1,4 @@
+//! Native JSON values, including keyed access and JSON pointer navigation.
 #![cfg(feature = "json")]
 use norito::json::native::Value;
 #[test]
@@ -40,10 +41,14 @@ fn value_get_helpers() {
 #[test]
 fn value_get_mut_helpers() {
     let mut value = norito::json!({ "numbers": [1, 2, 3] });
-    if let Some(elem) = value.get_mut("numbers").and_then(|v| v.get_mut(0)) {
-        *elem = Value::from(9u64);
-    }
+    let numbers = value.get_mut(String::from("numbers")).unwrap();
+    *numbers.get_mut(0).unwrap() = Value::from(9u64);
+    assert_eq!(value["numbers"][0], Value::from(9u64));
     assert_eq!(value.pointer("/numbers/0").and_then(Value::as_u64), Some(9));
+    assert!(value["numbers"][3].is_null());
+    assert!(value["numbers"]["0"].is_null());
+    assert!(value[0].is_null());
+    assert!(value["missing"].is_null());
 }
 #[test]
 fn value_pointer_navigation() {
@@ -77,6 +82,27 @@ fn value_pointer_mut_allows_updates() {
         *slot = Value::from(11u64);
     }
     assert_eq!(value.pointer("/scores/2").and_then(Value::as_u64), Some(11));
+}
+#[test]
+fn pointer_reads_and_writes_decode_keys_once() {
+    let mut value = norito::json!({ "": { "λ/β": [{ "~1": 7u64 }] } });
+    let original = value.clone();
+    assert_eq!(value.pointer_mut("").unwrap(), &original);
+    assert_eq!(value.pointer("/"), value.get(""));
+    let path = "//λ~1β/0/~01";
+    assert_eq!(value.pointer(path).and_then(Value::as_u64), Some(7));
+    *value.pointer_mut(path).unwrap() = Value::from(8u64);
+    assert_eq!(value[""]["λ/β"][0]["~1"].as_u64(), Some(8));
+}
+#[test]
+fn pointer_reads_and_writes_reject_the_same_invalid_paths() {
+    let mut value = norito::json!({ "a": [1], "~": true, "~2": false });
+    for path in [
+        "a", "/~", "/~2", "/a/", "/a/-", "/a/1", "/a/0/x", "/missing",
+    ] {
+        assert!(value.pointer(path).is_none(), "{path}");
+        assert!(value.pointer_mut(path).is_none(), "{path}");
+    }
 }
 #[test]
 fn value_take_resets_to_null() {

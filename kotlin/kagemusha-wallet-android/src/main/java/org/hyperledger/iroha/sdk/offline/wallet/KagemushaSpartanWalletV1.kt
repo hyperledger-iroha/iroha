@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package org.hyperledger.iroha.sdk.offline.wallet
 
+import org.hyperledger.iroha.sdk.client.ToriiKagemushaWalletLedgerSelectionV1
 import org.hyperledger.iroha.sdk.offline.IrohaPeerContentEncodingV1
 import org.hyperledger.iroha.sdk.offline.IrohaPeerNfcV1
 import org.hyperledger.iroha.sdk.offline.IrohaPeerPayloadProfile
@@ -43,7 +44,8 @@ class KagemushaSpartanWalletV1 internal constructor(
 
     /** Issue or retrieve the receiver's exact signed Request for one offline exchange. */
     @JvmOverloads fun unloadSettlement(operationId: ByteArray, signedTransaction: ByteArray, finality: ByteArray = byteArrayOf()): KagemushaSpartanUnloadSettlementV1 {
-        require(!retainedOutputsOnly && operationId.size == 32 && signedTransaction.size in 1..65536 && finality.size <= 1_327_104)
+        require(!retainedOutputsOnly && operationId.size == 32 && signedTransaction.size in 1..65536 &&
+            finality.size <= ToriiKagemushaWalletLedgerSelectionV1.FINALITY_MAXIMUM_BYTES)
         val handle = owner.exchangeHandle()
         val op = operationId.copyOf()
         val signed = signedTransaction.copyOf()
@@ -54,7 +56,8 @@ class KagemushaSpartanWalletV1 internal constructor(
 
     /** Native's durable activation decision for exactly these account-signed bytes. */
     @JvmOverloads fun activationSettlement(signedTransaction: ByteArray, finality: ByteArray = byteArrayOf()): KagemushaSpartanActivationSettlementV1 {
-        require(!retainedOutputsOnly && signedTransaction.size in 1..65_536 && finality.size <= 1_327_104)
+        require(!retainedOutputsOnly && signedTransaction.size in 1..65_536 &&
+            finality.size <= ToriiKagemushaWalletLedgerSelectionV1.FINALITY_MAXIMUM_BYTES)
         val signed = signedTransaction.copyOf()
         val proof = finality.copyOf()
         return KagemushaSpartanActivationSettlementV1(call {
@@ -65,7 +68,8 @@ class KagemushaSpartanWalletV1 internal constructor(
     fun epochProgress(): KagemushaWalletEpochProgressV1 = exchangeEpoch(0, byteArrayOf())
 
     fun ingestEpochBoundary(expectedEpoch: java.math.BigInteger, original: ByteArray): KagemushaWalletEpochProgressV1 {
-        require(expectedEpoch.signum() >= 0 && expectedEpoch.bitLength() <= 64 && original.size in 1..262144)
+        require(expectedEpoch.signum() >= 0 && expectedEpoch.bitLength() <= 64 &&
+            original.size in 1..ToriiKagemushaWalletLedgerSelectionV1.EPOCH_MAXIMUM_BYTES)
         return exchangeEpoch(expectedEpoch.toLong(), original.copyOf())
     }
 

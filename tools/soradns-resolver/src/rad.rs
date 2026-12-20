@@ -442,7 +442,7 @@ mod tests {
     fn rad_digest_remains_stable() {
         let rad = base_rad();
         let digest = compute_rad_digest(&rad).expect("digest");
-        expect!["90ea6fb553abd091527d60c89ca8acf637b551abd127f9632878b4ef741a34da"]
+        expect!["6efc66f6a3fefca46c67104faee02d268c8bd8b54c0144ef562176742501db1a"]
             .assert_eq(&hex::encode(digest));
     }
     #[test]

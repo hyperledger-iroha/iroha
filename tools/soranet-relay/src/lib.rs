@@ -49,8 +49,12 @@ pub(crate) fn checked_ed25519_verifying_key_from_bytes(
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
+    pub(super) type PrivateTestDir = tempfile::TempDir;
+
     /// Create an owner-private directory for fixtures whose readers verify ancestor custody.
-    pub(super) fn private_test_tempdir_in(base: std::path::PathBuf) -> tempfile::TempDir {
+    #[cfg(not(windows))]
+    pub(super) fn private_test_tempdir_in(base: std::path::PathBuf) -> PrivateTestDir {
         let mut builder = tempfile::Builder::new();
         builder.prefix("soranet-relay-test-");
         #[cfg(unix)]
@@ -61,6 +65,63 @@ mod tests {
         builder
             .tempdir_in(base)
             .expect("create private test directory")
+    }
+
+    #[cfg(windows)]
+    pub(super) struct PrivateTestDir {
+        _root: tempfile::TempDir,
+        path: std::path::PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl PrivateTestDir {
+        pub(super) fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn private_test_tempdir_in(base: std::path::PathBuf) -> PrivateTestDir {
+        let root = tempfile::Builder::new()
+            .prefix("soranet-relay-test-")
+            .tempdir_in(base)
+            .expect("create test directory");
+        // The random parent owns cleanup. The fixture itself needs a protected DACL.
+        let path = root.path().join("private");
+        iroha_fs::PrivateDirectory::open_or_create(&path).expect("create private test directory");
+        PrivateTestDir { _root: root, path }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn private_test_tempfile_in(base: &std::path::Path) -> tempfile::NamedTempFile {
+        tempfile::Builder::new()
+            .prefix("soranet-relay-test-")
+            .make_in(base, |path| {
+                // Secure readers refuse outstanding writers, including a writable NamedTempFile.
+                drop(iroha_fs::RetainedFile::create_new_private(path)?);
+                std::fs::File::open(path)
+            })
+            .expect("create private test file")
+    }
+
+    #[cfg(windows)]
+    pub(super) fn private_test_tempfile() -> tempfile::NamedTempFile {
+        private_test_tempfile_in(&std::env::temp_dir())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn private_fixtures_reopen_with_protected_custody() {
+        let directory = private_test_tempdir_in(std::env::temp_dir());
+        let owner = iroha_fs::PrivateDirectory::open(directory.path()).expect("private directory");
+        for file in [
+            private_test_tempfile(),
+            private_test_tempfile_in(directory.path()),
+        ] {
+            std::fs::write(file.path(), b"fixture").expect("write test file");
+            iroha_fs::RetainedFile::open_private(file.path()).expect("private file");
+        }
+        owner.revalidate().expect("unchanged directory");
     }
 
     const SMALL_ORDER_ED25519_POINT: [u8; ed25519_dalek::PUBLIC_KEY_LENGTH] = [

@@ -878,6 +878,9 @@ mod tests {
                     .eq(genesis_routes.iter().map(|(key, route)| (key, route))),
                 "dropping the transaction restores every empty genesis route"
             );
+            assert_eq!(leaves::leaf_count_at(&block.world, 5), 0);
+            assert!(store::outbound_messages::is_empty(&block.world));
+            assert!(store::outbound_by_nonce::is_empty(&block.world));
             assert!(
                 store::fast_pauses::is_empty(&block.world),
                 "retained pause rolls back with its transaction"

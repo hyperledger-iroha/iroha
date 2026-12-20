@@ -1,13 +1,13 @@
 //! Portable Stock reads. Only the policy comes from the wallet's trust store.
 //! A publisher can be an untrusted cache of publicly verifiable artifacts.
 use super::{
-    CommittedTransaction, GameSessionRecordV1, Hash, HashOf, NetworkId, PublicKey,
+    CommittedTransaction, Hash, HashOf, NetworkId, PublicKey, ReplayGameSessionV1,
     SettleGameSessionV1, Signature, StockMembershipV1, StockStatePolicyV1, StockTrustV1,
     SumeragiFinalityProof, SumeragiPqVerifierV1, TransactionEntrypoint, VerifiedStockReadV1,
     VerifiedSumeragiBlock,
 };
 use eyre::{Result, ensure, eyre};
-use iroha_data_model::{block::decode_framed_signed_block, sumeragi_finality::FinalityValidator};
+use iroha_data_model::sumeragi_finality::FinalityValidator;
 use norito::codec::Encode;
 use std::sync::Arc;
 
@@ -16,7 +16,8 @@ use std::sync::Arc;
 #[derive(Clone, norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_wallet::stock::StockFinalityPolicyV1")]
 pub struct StockFinalityPolicyV1 {
-    /// Original signed genesis frame.
+    /// Original signed genesis frame for strict deployments. The separately
+    /// tagged Taira archive carries the complete proof at height one here.
     pub genesis: Vec<u8>,
     /// Expected genesis-derived network.
     pub network: NetworkId,
@@ -24,7 +25,7 @@ pub struct StockFinalityPolicyV1 {
     pub chain: String,
     /// Initial Global validators in native order, with proofs of possession.
     pub initial: Vec<FinalityValidator>,
-    /// One dedicated ML-DSA-65 finality key for each initial validator.
+    /// Initial ML-DSA-65 execution keys in voting order. Taira starts these at the handoff.
     pub initial_keys: Vec<PublicKey>,
     /// Selected State commitment and schema.
     pub schema: StockStatePolicyV1,
@@ -36,7 +37,7 @@ pub struct StockFinalityPolicyV1 {
     pub witnesses: Vec<(PublicKey, PublicKey)>,
 }
 
-/// A complete original successor with exactly one ordered post-quantum quorum.
+/// An original successor. Only the pinned historical Taira prefix has no execution votes.
 #[derive(Clone, norito::Encode, norito::Decode, norito::NoritoSchema)]
 #[norito_schema(name = "iroha_wallet::stock::StockSuccessorV1")]
 pub struct StockSuccessorV1 {
@@ -46,6 +47,9 @@ pub struct StockSuccessorV1 {
     pub next_keys: Option<Vec<PublicKey>>,
     /// Exact n − f ML-DSA-65 signatures in increasing slot order.
     pub votes: Vec<(u8, Signature)>,
+    /// Original certified freeze at B−2 or public openings at B−1 of a
+    /// signed PQ epoch. Absent everywhere else, including historical Taira.
+    pub beacon: Option<Vec<u8>>,
 }
 
 /// Public, self-contained evidence from the pinned genesis through a single tip.
@@ -58,7 +62,7 @@ pub struct StockEvidenceV1 {
     /// All decisions from height two through the claimed tip inclusive.
     pub successors: Vec<StockSuccessorV1>,
     /// Original game session.
-    pub session: GameSessionRecordV1,
+    pub session: ReplayGameSessionV1,
     /// State membership proof for the exact canonical session.
     pub membership: StockMembershipV1,
     /// Canonical, individually signed Stock witness frames.
@@ -82,8 +86,10 @@ pub struct StockSourceV1 {
     /// Creation time of the authenticated block for the caller's freshness policy.
     pub creation_time_ms: u64,
     /// Session authenticated at that height.
-    pub session: GameSessionRecordV1,
+    pub session: ReplayGameSessionV1,
     block: VerifiedSumeragiBlock,
+    trust_profile: super::StockTrustProfileV1,
+    last_witness_height: u64,
     settlement: Option<SettleGameSessionV1>,
 }
 
@@ -129,7 +135,7 @@ impl StockFinalityPolicyV1 {
     }
 }
 
-fn decode_frame<T>(frame: &[u8]) -> Result<T>
+pub(super) fn decode_frame<T>(frame: &[u8]) -> Result<T>
 where
     T: norito::NoritoSerialize + for<'de> norito::NoritoDeserialize<'de>,
 {
@@ -160,7 +166,7 @@ pub struct StockHistoryPageV1 {
 #[norito_schema(name = "iroha_wallet::stock::StockObservationV1")]
 pub struct StockObservationV1 {
     /// Original game session.
-    pub session: GameSessionRecordV1,
+    pub session: ReplayGameSessionV1,
     /// State membership proof for the exact canonical session.
     pub membership: StockMembershipV1,
     /// Canonical, individually signed Stock witness frames.
@@ -288,7 +294,7 @@ impl StockEvidenceV1 {
 }
 
 impl StockHistoryV1 {
-    /// Start with the wallet's independently pinned native ML-DSA deployment.
+    /// Start with the wallet's independently pinned deployment policy.
     /// A previous position is enforced at its exact height during replay.
     ///
     /// # Errors
@@ -298,40 +304,14 @@ impl StockHistoryV1 {
         network: NetworkId,
         previous: Option<StockPositionV1>,
     ) -> Result<Self> {
-        ensure!(
-            (1..=StockFinalityPolicyV1::MAX_POLICY_BYTES).contains(&policy.len()),
-            "invalid Stock policy size"
-        );
-        let pins: StockFinalityPolicyV1 = norito::decode_canonical_with_limits(
-            policy,
-            norito::canonical_decode_limits(policy.len()),
-        )?;
+        let pins = super::StockDeploymentPolicyV1::decode_frame(policy)?;
         ensure!(network == pins.network, "wrong Stock deployment network");
         ensure!(
-            previous.is_none_or(|p| (2..=pins.last).contains(&p.height)),
+            previous.is_none_or(|p| (2..=pins.last).contains(&p.height)
+                && pins.activation_height().is_none_or(|h| p.height > h)),
             "invalid previous Stock position"
         );
-        let trust = StockTrustV1::from_pinned_roster(
-            network,
-            pins.chain,
-            pins.schema,
-            pins.first..=pins.last,
-            pins.witnesses,
-        )?;
-        let genesis = decode_framed_signed_block(&pins.genesis)
-            .map_err(|_| eyre!("invalid Stock genesis"))?;
-        let verifier = SumeragiPqVerifierV1::new(
-            &genesis,
-            network,
-            &trust.chain,
-            pins.initial,
-            pins.initial_keys,
-        )
-        .map_err(|_| eyre!("invalid Stock trust anchors"))?;
-        ensure!(
-            verifier.native_is_mldsa(),
-            "Stock requires native ML-DSA finality"
-        );
+        let (trust, verifier) = pins.checked_parts()?;
         Ok(Self {
             trust: Arc::new(trust),
             previous,
@@ -340,6 +320,13 @@ impl StockHistoryV1 {
             proof: None,
             approval: None,
         })
+    }
+
+    /// Inclusive witness interval from the verified local policy. This is
+    /// independent of both replay progress and any mirror-supplied height.
+    #[must_use]
+    pub fn witness_heights(&self) -> std::ops::RangeInclusive<u64> {
+        self.trust.heights.clone()
     }
 
     /// Last processed height. Zero means empty and one is only a genesis seed.
@@ -387,10 +374,27 @@ impl StockHistoryV1 {
                 .map_err(|_| eyre!("invalid Stock genesis decision"))?;
         }
         for step in page.successors {
+            if self.verifier.uses_taira_archive(step.proof.height()) {
+                ensure!(
+                    step.next_keys.is_none() && step.votes.is_empty() && step.beacon.is_none(),
+                    "historical Taira decision cannot carry execution assignments or votes"
+                );
+                self.verifier
+                    .verify_taira_archive_step(&step.proof)
+                    .map_err(|_| eyre!("invalid Taira archive decision"))?;
+                continue;
+            }
             let block = self
                 .verifier
-                .verify(&step.proof, step.next_keys.as_deref(), &step.votes)
+                .verify_with_beacon(
+                    &step.proof,
+                    step.next_keys.as_deref(),
+                    &step.votes,
+                    step.beacon.as_deref(),
+                )
                 .map_err(|_| eyre!("invalid Stock finality successor"))?;
+            self.trust
+                .check_verified_step(&self.verifier, &block, step.next_keys.as_deref())?;
             if let Some(prior) = self.previous.filter(|p| p.height == block.height()) {
                 ensure!(
                     self.verifier.tip_digest() == Some(&prior.digest),
@@ -463,6 +467,8 @@ impl StockHistoryV1 {
             tip: StockPositionV1 { height, digest },
             creation_time_ms,
             block: verified.block,
+            trust_profile: verified.trust_profile,
+            last_witness_height: verified.last_witness_height,
             settlement: verified.settlement,
             session: observation.session,
         })
@@ -533,6 +539,9 @@ impl StockSourceV1 {
         let committed = self.committed(expected)?;
         let source = prior.verified();
         let result = self.verified();
+        if result.verify_recovery(&source, expected, &committed)? {
+            return Ok(());
+        }
         if matches!(
             source.session.phase,
             super::GamePhaseV1::Lobby | super::GamePhaseV1::Playing
@@ -551,6 +560,8 @@ impl StockSourceV1 {
         VerifiedStockReadV1 {
             session: &self.session,
             block: self.block.clone(),
+            trust_profile: self.trust_profile,
+            last_witness_height: self.last_witness_height,
             settlement: self.settlement.clone(),
         }
     }

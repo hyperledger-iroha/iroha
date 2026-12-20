@@ -10,8 +10,8 @@ use iroha_data_model::{
     game::{
         GameAccessV1, GameAdmissionBodyV1, GameCheckpointV1, GameForcedBatchV1, GameManifestV1,
         GameParticipantV1, GamePayoutClaimV1, GameTranscriptAnchorV1, GameTranscriptV1,
-        SignedGameCheckpointV1, game_custody_account_v1, game_dispute_root_v1,
-        game_message_hash_v1, game_roster_hash_v1,
+        SignedStockCheckpointV1, game_custody_account_v1, game_message_hash_v1,
+        game_roster_hash_v1, replay_game_dispute_root_v1,
     },
     sumeragi_finality::{keyed_state::KeyedStateTreeV1, test_fixtures::NativeFinalityFixture},
     transaction::{FeePaymentIntent, TransactionBuilder},
@@ -22,7 +22,7 @@ pub(super) fn key(seed: u8) -> KeyPair {
     KeyPair::try_from_seed(vec![seed ^ 0x80; 32], Algorithm::MlDsa).unwrap()
 }
 
-pub(super) fn synthetic_record(network_id: NetworkId) -> GameSessionRecordV1 {
+pub(super) fn synthetic_record(network_id: NetworkId) -> ReplayGameSessionV1 {
     let session_id = Hash::new(b"stock-wallet-synthetic-record");
     let profile_id = stock_replay_profile_id_v1();
     let asset_definition = AssetDefinitionId::derive_from_components(
@@ -43,7 +43,7 @@ pub(super) fn synthetic_record(network_id: NetworkId) -> GameSessionRecordV1 {
         access: GameAccessV1::Public,
         payout_policy: GamePayoutPolicyV1::NoPayout,
     };
-    GameSessionRecordV1 {
+    ReplayGameSessionV1 {
         version: 1,
         network_id,
         session_id,
@@ -91,14 +91,18 @@ impl std::ops::Deref for TestRow {
     }
 }
 
-pub(super) fn snapshot(session: &GameSessionRecordV1) -> TestRow {
+pub(super) fn snapshot(session: &ReplayGameSessionV1) -> TestRow {
+    keyed_row(session, "world.replay_game_sessions")
+}
+
+fn keyed_row(session: &ReplayGameSessionV1, table: &str) -> TestRow {
     let schema_hash = [0x51; 32];
     let mut tree = KeyedStateTreeV1::new(
         schema_hash,
         &iroha_allocation::AllocationBudget::new(16 * 1024 * 1024),
     );
     let position = StateKeyV1 {
-        table: "world.game_sessions".into(),
+        table: table.into(),
         key: session.session_id.encode(),
     };
     let value = Some(session.encode());
@@ -111,14 +115,18 @@ pub(super) fn snapshot(session: &GameSessionRecordV1) -> TestRow {
     }
 }
 
-pub(super) fn baseline(session: &GameSessionRecordV1) -> TestRow {
+pub(super) fn baseline(session: &ReplayGameSessionV1) -> TestRow {
+    world_row(session, "world.replay_game_sessions")
+}
+
+fn world_row(session: &ReplayGameSessionV1, table: &str) -> TestRow {
     use iroha_data_model::sumeragi_finality::{
         WorldStateElementKindV1, WorldStateSnapshotEntryV1, world_state_value_hash_v1,
     };
     let snapshot = WorldStateSnapshotV1 {
         schema_hash: Hash::new(b"synthetic schema"),
         entries: vec![WorldStateSnapshotEntryV1 {
-            field_id: "world.game_sessions".into(),
+            field_id: table.into(),
             kind: WorldStateElementKindV1::Table,
             key_hash: Some(world_state_value_hash_v1(&session.session_id).unwrap()),
             value_hash: world_state_value_hash_v1(session).unwrap(),
@@ -175,7 +183,7 @@ pub(super) fn advance(
 
 /// Force removals before the first tick without a voluntary checkpoint signature.
 /// One remaining slot wins. If both miss their reveal the two stakes are refunded.
-pub(super) fn forced_source(network: NetworkId, dnf_slots: &[u8]) -> GameSessionRecordV1 {
+pub(super) fn forced_source(network: NetworkId, dnf_slots: &[u8]) -> ReplayGameSessionV1 {
     let mut row = synthetic_record(network);
     row.manifest.payout_policy = GamePayoutPolicyV1::EqualWinnersOrRefund;
     row.manifest_hash = game_message_hash_v1(&network, "session-manifest", &row.manifest);
@@ -192,7 +200,7 @@ pub(super) fn forced_source(network: NetworkId, dnf_slots: &[u8]) -> GameSession
     row.roster_hash = game_roster_hash_v1(
         &network,
         &row.session_id,
-        &GameAdmissionBodyV1::from_session(&row),
+        &GameAdmissionBodyV1::from_replay_session(&row),
     );
     let transcript_root = game_message_hash_v1(
         &network,
@@ -202,7 +210,7 @@ pub(super) fn forced_source(network: NetworkId, dnf_slots: &[u8]) -> GameSession
             dnf_events: Vec::new(),
         },
     );
-    row.checkpoint = Some(SignedGameCheckpointV1 {
+    row.checkpoint = Some(SignedStockCheckpointV1 {
         checkpoint: GameCheckpointV1 {
             session_id: row.session_id,
             tick: 0,
@@ -235,12 +243,12 @@ pub(super) fn forced_source(network: NetworkId, dnf_slots: &[u8]) -> GameSession
     row.epoch = 1;
     row.next_tick = 6;
     row.phase = GamePhaseV1::AwaitingProof;
-    row.dispute_root = game_dispute_root_v1(&row);
+    row.dispute_root = replay_game_dispute_root_v1(&row);
     execution_proofs::validate_retained_stock_history_v1(&row).unwrap();
     row
 }
 
-pub(super) fn partially_paid(source: &GameSessionRecordV1) -> GameSessionRecordV1 {
+pub(super) fn partially_paid(source: &ReplayGameSessionV1) -> ReplayGameSessionV1 {
     let (proof, outcome) = execution_proofs::derive_stock_settlement_v1(source).unwrap();
     assert_eq!(outcome.terminal_tick, 0);
     assert_eq!(outcome.winner_slots, [0]);
@@ -262,7 +270,7 @@ pub(super) fn partially_paid(source: &GameSessionRecordV1) -> GameSessionRecordV
         remaining: 2_u32.into(),
     }];
     row.revision += 2;
-    row.dispute_root = game_dispute_root_v1(&row);
+    row.dispute_root = replay_game_dispute_root_v1(&row);
     execution_proofs::validate_retained_stock_history_v1(&row).unwrap();
     row
 }
@@ -295,6 +303,37 @@ pub(super) fn committed_at(read: &VerifiedStockReadV1<'_>, position: u32) -> Com
         output_hash: HashOf::new(&output),
         output_proof: block.output_proof(index).unwrap(),
         output,
+    }
+}
+
+#[test]
+fn stock_rejects_certified_identical_bytes_under_the_installed_game_table() {
+    for snapshot in [keyed_row, world_row] {
+        let mut chain = NativeFinalityFixture::start_pq("stock-finality");
+        let source = forced_source(chain.network_id(), &[1]);
+        let world = snapshot(&source, "world.game_sessions");
+        let block = chain.block_with_submitted_work(chain.next_header());
+        let proof = chain.certify_with_world_root(block, world.root);
+        let validators = proof
+            .committee
+            .iter()
+            .enumerate()
+            .map(|(i, v)| (v.public_key.clone(), key(i as u8).public_key().clone()))
+            .collect();
+        let trust = StockTrustV1::from_pinned_roster(
+            source.network_id,
+            "stock-finality".into(),
+            world.schema_hash,
+            2..=3,
+            validators,
+        )
+        .unwrap();
+        let verifier = pq_verifier(&chain, &[&proof]);
+        let error = trust
+            .prepare(&verifier, &proof, &world, source.session_id, &source)
+            .err()
+            .expect("the original table cannot authenticate the replay row");
+        assert!(error.to_string().contains("differs from authenticated"));
     }
 }
 
@@ -440,7 +479,7 @@ fn stock_requires_authenticated_world_exact_witnesses_and_successful_transaction
     );
 }
 
-fn synthetic_award(network: NetworkId) -> GameSessionRecordV1 {
+fn synthetic_award(network: NetworkId) -> ReplayGameSessionV1 {
     let mut row = forced_source(network, &[0, 1]);
     let (proof, outcome) = execution_proofs::derive_stock_settlement_v1(&row).unwrap();
     assert!(outcome.winner_slots.is_empty());
@@ -466,7 +505,7 @@ fn synthetic_award(network: NetworkId) -> GameSessionRecordV1 {
     row
 }
 
-fn payment(row: &GameSessionRecordV1, slot: u8, amount: u32) -> ClaimGamePayoutV1 {
+fn payment(row: &ReplayGameSessionV1, slot: u8, amount: u32) -> ClaimGamePayoutV1 {
     ClaimGamePayoutV1::new(
         row.session_id,
         slot,
@@ -603,21 +642,21 @@ fn stock_payout_checks_original_receipt_full_balance_and_all_rows() {
     verify_claim_transition(&old, &paid, &claim).unwrap();
 
     for change in [
-        |s: &mut GameSessionRecordV1| s.revision -= 1,
-        |s: &mut GameSessionRecordV1| s.revision += 1,
-        |s: &mut GameSessionRecordV1| s.phase = GamePhaseV1::Cancelled,
-        |s: &mut GameSessionRecordV1| s.verification_id = None,
-        |s: &mut GameSessionRecordV1| s.verification_id = Some(Hash::new(b"other receipt")),
-        |s: &mut GameSessionRecordV1| s.result.as_mut().unwrap().result.push(7),
-        |s: &mut GameSessionRecordV1| s.terminal_at_height = Some(3),
-        |s: &mut GameSessionRecordV1| s.payout_scale = 1,
-        |s: &mut GameSessionRecordV1| s.roster_hash = Hash::new(b"other roster"),
-        |s: &mut GameSessionRecordV1| s.participants.swap(0, 1),
-        |s: &mut GameSessionRecordV1| s.payout_claims.swap(0, 1),
-        |s: &mut GameSessionRecordV1| s.payout_claims.clear(),
-        |s: &mut GameSessionRecordV1| s.payout_claims[0].remaining = 1_u32.into(),
-        |s: &mut GameSessionRecordV1| s.payout_claims[1].amount = 4_u32.into(),
-        |s: &mut GameSessionRecordV1| s.liability = 4_u32.into(),
+        |s: &mut ReplayGameSessionV1| s.revision -= 1,
+        |s: &mut ReplayGameSessionV1| s.revision += 1,
+        |s: &mut ReplayGameSessionV1| s.phase = GamePhaseV1::Cancelled,
+        |s: &mut ReplayGameSessionV1| s.verification_id = None,
+        |s: &mut ReplayGameSessionV1| s.verification_id = Some(Hash::new(b"other receipt")),
+        |s: &mut ReplayGameSessionV1| s.result.as_mut().unwrap().result.push(7),
+        |s: &mut ReplayGameSessionV1| s.terminal_at_height = Some(3),
+        |s: &mut ReplayGameSessionV1| s.payout_scale = 1,
+        |s: &mut ReplayGameSessionV1| s.roster_hash = Hash::new(b"other roster"),
+        |s: &mut ReplayGameSessionV1| s.participants.swap(0, 1),
+        |s: &mut ReplayGameSessionV1| s.payout_claims.swap(0, 1),
+        |s: &mut ReplayGameSessionV1| s.payout_claims.clear(),
+        |s: &mut ReplayGameSessionV1| s.payout_claims[0].remaining = 1_u32.into(),
+        |s: &mut ReplayGameSessionV1| s.payout_claims[1].amount = 4_u32.into(),
+        |s: &mut ReplayGameSessionV1| s.liability = 4_u32.into(),
     ] {
         let mut altered = paid.clone();
         change(&mut altered);
@@ -656,10 +695,8 @@ fn stock_payout_checks_original_receipt_full_balance_and_all_rows() {
     verify_claim_transition(&old, &concurrent, &claim).unwrap();
 }
 
-#[test]
-fn stock_entry_verifies_public_terms_and_disjoint_spending_and_play_keys() {
-    let chain = NativeFinalityFixture::start_pq("stock-entry");
-    let mut row = forced_source(chain.network_id(), &[1]);
+pub(super) fn started(network: NetworkId) -> ReplayGameSessionV1 {
+    let mut row = forced_source(network, &[1]);
     row.phase = GamePhaseV1::Playing;
     row.next_tick = 0;
     row.epoch = 0;
@@ -667,8 +704,15 @@ fn stock_entry_verifies_public_terms_and_disjoint_spending_and_play_keys() {
     row.forced_batches.clear();
     row.transcript_anchors.clear();
     row.participants[1].dnf_at_tick = None;
-    row.dispute_root = game_dispute_root_v1(&row);
+    row.dispute_root = replay_game_dispute_root_v1(&row);
     validate_stock_lobby_v1(&row).unwrap();
+    row
+}
+
+#[test]
+fn stock_entry_verifies_public_terms_and_disjoint_spending_and_play_keys() {
+    let chain = NativeFinalityFixture::start_pq("stock-entry");
+    let mut row = started(chain.network_id());
     assert!(stock_checkpoint_result_v1(&row, row.checkpoint.as_ref().unwrap()).is_err());
     row.phase = GamePhaseV1::Lobby;
     row.revision = 3;
@@ -676,17 +720,17 @@ fn stock_entry_verifies_public_terms_and_disjoint_spending_and_play_keys() {
     row.checkpoint = None;
     row.input_commitments.clear();
     row.input_reveals.clear();
-    row.dispute_root = game_dispute_root_v1(&row);
+    row.dispute_root = replay_game_dispute_root_v1(&row);
     validate_stock_lobby_v1(&row).unwrap();
     let mut bad = row.clone();
     bad.participants[0].input_key = key(33).public_key().clone();
-    bad.dispute_root = game_dispute_root_v1(&bad);
+    bad.dispute_root = replay_game_dispute_root_v1(&bad);
     assert!(validate_stock_lobby_v1(&bad).is_err());
     let mut bad = row.clone();
     bad.participants[0].application_data = vec![6];
-    bad.dispute_root = game_dispute_root_v1(&bad);
+    bad.dispute_root = replay_game_dispute_root_v1(&bad);
     assert!(validate_stock_lobby_v1(&bad).is_err());
     row.liability = Quantity::zero();
-    row.dispute_root = game_dispute_root_v1(&row);
+    row.dispute_root = replay_game_dispute_root_v1(&row);
     assert!(validate_stock_lobby_v1(&row).is_err());
 }

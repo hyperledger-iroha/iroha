@@ -1,7 +1,7 @@
 import { sha256 as hashBytes } from "@noble/hashes/sha2.js";
 import { networkIdBytes } from "./networkId.js";
 import { accountControllerReadKind, normalizeAccountControllerRead } from "./accountControllerRead.js";
-import { getCurveEntryById } from "./curveRegistry.js";
+import { AccountIdBytes, AccountIdClass } from "./accountIdCommitment.js";
 
 const RESPONSE_KEYS = ["schema", "requestId", "nonce", "actorAccountId", "actorPublicKeyHex", "intentSha256", "requestSha256", "inspection"];
 const INSPECTION_KEYS = ["schema", "networkId", "accountId", "publicKeyHex", "scope"];
@@ -86,7 +86,6 @@ const TORII_INSPECTION_RESPONSE_KEYS = [
   "version", "network_id", "request_id", "nonce", "account_id", "account_id_hex", "kind",
   "curve_id", "algorithm", "controller",
 ];
-const TORII_INSPECTION_KINDS = ["single_key", "multisig", "protocol"];
 
 /** @internal Exact transport origin binding; no account codec is implemented here. */
 export function nativeInspectionBaseUrl(value) {
@@ -101,11 +100,11 @@ export function nativeInspectionBaseUrl(value) {
 
 /**
  * Consume a bounded response from the supplied Torii native inspection transport.
- * The transport must authenticate the configured HTTPS service; it receives no
- * secret and performs no ledger lookup. Only this function creates the opaque
- * identity used by browser Connect and canonical-request signing.
+ * The transport must authenticate the configured HTTPS service. Torii inspects
+ * the literal and reads its controller. Only a response consistent with the
+ * requested commitment and optional network prefix creates an opaque identity.
  */
-export async function inspectToriiAccountIdentityViaNativeTransport(input, transport) {
+export async function inspectToriiAccountIdentityViaNativeTransport(input, transport, networkPrefix = undefined) {
   object(input, ["networkId", "baseUrl", "accountId"], "Torii native account input");
   networkIdBytes(input.networkId, "Torii native account networkId");
   const networkId = input.networkId.toString();
@@ -129,30 +128,19 @@ export async function inspectToriiAccountIdentityViaNativeTransport(input, trans
       || response.nonce !== nonce || response.account_id !== accountId) {
     throw new TypeError("Torii native account inspection differs from its exact request binding");
   }
-  // These are response-shape checks only. Rust owns the I105 codec; the ID
-  // carries no key, and the controller comes from the account's record
-  // (`specs/account_id_commitment.md` section 6.3).
-  const canonicalHex = response.account_id_hex;
-  if (typeof canonicalHex !== "string" || canonicalHex.length > 2 + 2 * 16384
-      || !/^0x(?:[0-9a-f]{2})+$/u.test(canonicalHex)) {
-    throw new TypeError("Torii native account account_id_hex must be bounded exact lowercase hex");
-  }
-  const kind = response.kind;
-  if (!TORII_INSPECTION_KINDS.includes(kind)) {
-    throw new TypeError("Torii native account kind must be single_key, multisig or protocol");
-  }
-  const curveId = response.curve_id;
-  const algorithm = response.algorithm;
-  if (kind === "single_key") {
-    // `algorithm` is null for a curve byte no algorithm has.
-    const entry = Number.isInteger(curveId) && curveId >= 0 && curveId <= 0xff
-      ? getCurveEntryById(curveId) : null;
-    if (!Number.isInteger(curveId) || curveId < 0 || curveId > 0xff
-        || (algorithm === null ? entry !== null : entry?.algorithm !== algorithm)) {
-      throw new TypeError("Torii native account curve_id and algorithm must name the account's curve");
-    }
-  } else if (curveId !== null || algorithm !== null) {
-    throw new TypeError("Torii native account curve_id and algorithm must be null unless single key");
+  // A native reply is mandatory. Check that the bytes consumed by Connect
+  // and transaction signing describe the exact I105 echoed by Torii, including
+  // its class and clear curve byte (specs/account_id_commitment.md §6.3).
+  const id = networkPrefix === undefined
+    ? AccountIdBytes.fromI105(accountId).id
+    : AccountIdBytes.fromI105ForDiscriminant(accountId, networkPrefix);
+  const canonicalHex = id.canonicalHex;
+  const kind = id.accountClass === AccountIdClass.SINGLE_KEY ? "single_key" : id.accountClass.name;
+  const curveId = id.curveId ?? null;
+  const algorithm = id.singleKeyAlgorithm ?? null;
+  if (canonicalHex !== response.account_id_hex || kind !== response.kind
+      || curveId !== response.curve_id || algorithm !== response.algorithm) {
+    throw new TypeError("Torii native account response differs from the requested account commitment");
   }
   const controller = normalizeAccountControllerRead(response.controller, "Torii native account controller");
   if (controller.status === "recorded" && accountControllerReadKind(controller) !== kind) {

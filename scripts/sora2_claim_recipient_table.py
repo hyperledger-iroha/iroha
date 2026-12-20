@@ -28,15 +28,14 @@ Payability
     A row is payable (`payable: true`) only when its burn is not consumed at H, it
     is not listed for review, and nothing holds it.
 
-    Review (`review_code`, `review_reason`), checked in this order, as the adoption
-    import's `recipient_table` checks it: several burns in one SORA 2 transaction
-    (a claim names only the transaction hash); a burn before SORA 2 block
-    25,867,650, from which each burned XOR reserves one Minamoto XOR, so its
-    eligibility and amount are established by review; an amount that is not a
-    network XOR quantity (more than nine fractional digits); a remark that is not
-    exactly one claim object; the recipient (below); then, for a version 1
-    recipient that would be paid, a derived table `D` without inventory evidence
-    (`derived_inventory_unattested`, below).
+    Review (`review_code`, `review_reason`) follows the adoption import's
+    `recipient_table` order. First check for several burns in one SORA 2
+    transaction, since a claim names only the transaction hash. Next review
+    burns before SORA 2 block 25,867,650, when one burned XOR began reserving
+    one Minamoto XOR. Check zero amounts (`zero_amount`) and amounts beyond
+    network precision (more than nine fractional digits) before checking the
+    remark and recipient. Finally, a version 1 recipient that would be paid
+    requires inventory evidence for `D` (`derived_inventory_unattested`).
 
     Holds (`payment_holds`): an applied claim of the hash above H; a store record
     that marks the hash claimed while no applied claim at or below H does; a store
@@ -123,10 +122,11 @@ Amounts
     trailing zeros are removed and a mantissa below 2^511, checked on the digits
     after leading zeros are removed, so the interpreter's integer conversion
     limit never changes what is accepted. They are compared and written exactly,
-    with integers, never through a decimal context. A burn is paid only in an
-    amount the network XOR quantity represents (`XorQuantity`, at most nine
-    fractional digits); another burn amount goes to review
-    (`amount_not_xor_quantity`) and is written exactly.
+    with integers, never through a decimal context. A zero burn stays in
+    review with its original decimal spelling. A positive burn can be paid
+    only if the network XOR quantity represents it exactly (`XorQuantity`,
+    at most nine fractional digits). Other amounts are recorded exactly
+    for review (`amount_not_xor_quantity`).
 
 Inputs (JSON files without repeated keys; see `build_table` for the record fields)
     --burns   SORA 2 burn records
@@ -790,11 +790,13 @@ def _burns(burns: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
         if (tx_hash, index) in seen:
             raise InputError(f"{what}: burn {tx_hash} index {index} repeats")
         seen.add((tx_hash, index))
+        amount = canonical_amount(burn.get("amount"), what)
         record = {
             "sora2_tx_hash": tx_hash,
             "burn_index": index,
             "block": _integer(burn, "block", what),
-            "amount": canonical_amount(burn.get("amount"), what),
+            "amount": amount,
+            "amount_literal": burn["amount"] if amount[0] == 0 else amount_text(amount),
             "remark": None,
             "remark_review": None,
         }
@@ -983,10 +985,12 @@ def _digest(records: Any) -> str:
 
 
 def _input_view(burns: List[Dict[str, Any]], claims: List[Dict[str, Any]]) -> Tuple[Any, Any]:
-    burn_view = [{**b, "amount": amount_text(b["amount"]),
+    burn_view = [{**b,
                   "remark": None if b["remark"] is None else escaped(b["remark"]),
                   "remark_review": None if b["remark_review"] is None else b["remark_review"].reason}
                  for b in burns]
+    for row in burn_view:
+        row["amount"] = row.pop("amount_literal")
     claim_view = [{key: (amount_text(value) if key == "amount" else value) for key, value in c.items()}
                   for c in claims]
     return burn_view, claim_view
@@ -1034,6 +1038,8 @@ def _row_review(burn: Mapping[str, Any], burns_in_tx: int, d_index: Mapping[str,
         held = ("before_reservation_start", f"burned before SORA 2 block {RESERVATION_START_BLOCK:,}, "
                                             "from which each burned XOR reserves one Minamoto XOR: "
                                             "eligibility and amount need review")
+    elif burn["amount"][0] == 0:
+        held = ("zero_amount", "a zero burn reserves no XOR")
     elif not is_xor_quantity(burn["amount"]):
         held = ("amount_not_xor_quantity", f"amount {amount_text(burn['amount'])} has {burn['amount'][1]} "
                                            f"fractional digits; network XOR has {XOR_QUANTITY_SCALE}")
@@ -1127,7 +1133,7 @@ def build_table(
             "sora2_tx_hash": tx_hash,
             "burn_index": burn["burn_index"],
             "block": burn["block"],
-            "amount": amount_text(burn["amount"]),
+            "amount": burn["amount_literal"],
             "before_reservation_start_block": burn["block"] < RESERVATION_START_BLOCK,
             "consumed": consumed_here,
             "consumed_by": [c["minamoto_tx_hash"] for c in tx_claims],

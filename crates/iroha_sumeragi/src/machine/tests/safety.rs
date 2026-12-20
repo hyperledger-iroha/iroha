@@ -988,6 +988,31 @@ fn det_s21_forged_commitqc_via_parent_qc() {
     );
 }
 
+/// SR21 at a set-B member, which signs nothing in view 0 (the F24 seed 266 victim role). It
+/// applies a block it never voted for only after the `CommitQC` of a `Qc` message verifies.
+#[test]
+fn det_s21_set_b_member_applies_only_a_verified_commitqc_message() {
+    let mut h = H::new(4, pick::set_b(0));
+    let b = h.block(0, b"B");
+    h.bodies.insert(h.bh(&b), b.clone());
+    let bad = forged(h.qc_q(VoteKind::Commit, 0, &b));
+    qc_msg(&mut h, bad);
+    assert_eq!(h.core.tip.height, 0, "a forged CommitQC commits nothing");
+    assert!(h.store.is_empty(), "a forged CommitQC applies nothing");
+    let good = h.qc_q(VoteKind::Commit, 0, &b);
+    qc_msg(&mut h, good);
+    assert_eq!(h.core.tip.height, 1);
+    assert_eq!(
+        h.store.len(),
+        1,
+        "the verified CommitQC applies the held body"
+    );
+    assert_eq!(h.store[0].1.block_hash, h.bh(&b));
+    assert!(!h.all.iter().any(is_persist), "the member signed nothing");
+    assert!(votes_of(&h.all, VoteKind::Prepare).is_empty());
+    assert!(votes_of(&h.all, VoteKind::Commit).is_empty());
+}
+
 #[test]
 fn det_s22_sync_forged_block() {
     let mut h = H::new(4, pick::set_a(0));

@@ -13,15 +13,56 @@ use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::transaction::TransactionEntrypoint;
 use iroha_data_model::{
     execution_proofs::ExecutionProofEnvelopeV1,
-    game::{GameOutcomeV1, GamePayoutPolicyV1, GameSessionRecordV1, game_winner_amounts_v1},
+    game::{GameOutcomeV1, GamePayoutPolicyV1, ReplayGameSessionV1, game_winner_amounts_v1},
 };
 use iroha_primitives::numeric::Quantity;
-use iroha_wallet::stock::{StockFinalityPolicyV1, StockPositionV1, StockSourceV1};
+use iroha_wallet::stock::{
+    StockDeploymentPolicyV1, StockFinalityPolicyV1, StockPositionV1, StockSourceV1,
+};
 use napi::bindgen_prelude::Uint8Array;
 use napi_derive::napi;
 use norito::codec::{Decode, Encode};
 
 use super::{hash_literal, invalid, network_guard};
+
+fn stock_policy_guard(policy: &[u8], prefix: f64) -> napi::Result<super::ChainDiscriminantGuard> {
+    let prefix = iroha_js_codec::checked_network_prefix(prefix).map_err(super::codec_to_napi)?;
+    StockDeploymentPolicyV1::check_network_prefix(policy, prefix)
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(super::ChainDiscriminantGuard::enter(prefix))
+}
+
+/// Authenticate a locally pinned public NPoS policy for the release check.
+/// This checks the signed root and key assignments only. A reader must
+/// still replay every decision and both frames at each later election.
+#[napi(js_name = "verifyStockPqBeaconPolicyV1")]
+pub fn verify_stock_pq_beacon_policy_v1(
+    policy: Uint8Array,
+    network: Uint8Array,
+    prefix: f64,
+) -> napi::Result<bool> {
+    use iroha_data_model::{
+        block::decode_framed_signed_block, parameter::system::ConsensusMode,
+        sumeragi::epoch::BeaconEpochBindingV1, sumeragi_finality::authenticated_genesis,
+    };
+    let _guard = stock_policy_guard(&policy, prefix)?;
+    let network = crate::parse_transaction_network_id_bytes(&network)?;
+    let pins = StockDeploymentPolicyV1::decode_frame(&policy)
+        .map_err(|_| invalid("invalid Stock deployment"))?;
+    if pins.network != network || !matches!(pins, StockDeploymentPolicyV1::Strict(_)) {
+        return Err(invalid("expected the pinned strict Stock network"));
+    }
+    pins.checked_parts()
+        .map_err(|_| invalid("invalid strict Stock trust anchors"))?;
+    let genesis =
+        decode_framed_signed_block(&pins.genesis).map_err(|_| invalid("invalid Stock genesis"))?;
+    let epoch = authenticated_genesis(&genesis)
+        .map_err(|_| invalid("unauthenticated Stock genesis"))?
+        .into_parts()
+        .0;
+    Ok(epoch.mode == ConsensusMode::Npos
+        && epoch.authorization.beacon == BeaconEpochBindingV1::PqV1)
+}
 
 fn canonical<T: Decode + Encode>(bytes: &[u8], limit: usize) -> napi::Result<T> {
     if bytes.is_empty() || bytes.len() > limit {
@@ -46,7 +87,7 @@ pub fn canonical_stock_session_v1(
     if record_json.is_empty() || record_json.len() > 8 * 1024 * 1024 {
         return Err(invalid("Stock session JSON is outside its wire bound"));
     }
-    let session: GameSessionRecordV1 = norito::json::from_str(&record_json)
+    let session: ReplayGameSessionV1 = norito::json::from_str(&record_json)
         .map_err(|_| invalid("invalid Torii game session JSON"))?;
     if session.profile_id != iroha_data_model::game::stock_replay_profile_id_v1()
         || session.manifest.application_id
@@ -62,7 +103,7 @@ pub fn canonical_stock_session_v1(
     Ok(Uint8Array::from(bytes))
 }
 
-fn source(bytes: &[u8]) -> napi::Result<GameSessionRecordV1> {
+fn source(bytes: &[u8]) -> napi::Result<ReplayGameSessionV1> {
     canonical(bytes, 4 * 1024 * 1024)
 }
 
@@ -222,11 +263,17 @@ pub fn verify_stock_claim_v1(
     }
     let slot = slot as u8;
     let session = source(session_record_bytes.as_ref())?;
-    if session.phase != GamePhaseV1::Settled {
-        return Err(invalid("Stock claim requires a settled session"));
+    match session.phase {
+        GamePhaseV1::Settled => execution_proofs::validate_retained_stock_history_v1(&session)
+            .map_err(|error| invalid(error.to_string()))?,
+        GamePhaseV1::Cancelled => iroha_wallet::stock::validate_stock_refund_v1(&session)
+            .map_err(|error| invalid(error.to_string()))?,
+        _ => {
+            return Err(invalid(
+                "Stock claim requires a settled or refunded session",
+            ));
+        }
     }
-    execution_proofs::validate_retained_stock_history_v1(&session)
-        .map_err(|error| invalid(error.to_string()))?;
     let claim = session
         .payout_claims
         .iter()
@@ -330,7 +377,7 @@ fn verify_source(
     previous_digest: Uint8Array,
     receipt: Option<(Option<Uint8Array>, Uint8Array)>,
 ) -> napi::Result<String> {
-    let _network = network_guard(network_prefix)?;
+    let _network = stock_policy_guard(policy.as_ref(), network_prefix)?;
     let network = crate::parse_transaction_network_id_bytes(network.as_ref())?;
     let session = stock_session_id(session_id)?;
     let previous = stock_position(&previous_height, &previous_digest)?;
@@ -480,6 +527,11 @@ pub fn inspect_stock_lobby_v1(
     let _network = network_guard(network_prefix)?;
     let row = source(session_record_bytes.as_ref())?;
     iroha_wallet::stock::validate_stock_lobby_v1(&row).map_err(|e| invalid(e.to_string()))?;
+    norito::json::to_json(&stock_terms(&row)?).map_err(|e| invalid(e.to_string()))
+}
+
+fn stock_terms(row: &ReplayGameSessionV1) -> napi::Result<Lobby> {
+    use iroha_data_model::game::GamePhaseV1;
     let entrants = row
         .participants
         .iter()
@@ -489,7 +541,7 @@ pub fn inspect_stock_lobby_v1(
             car: p.application_data[0],
         })
         .collect();
-    norito::json::to_json(&Lobby {
+    Ok(Lobby {
         network_id: row.network_id.to_string(),
         session_id: hash_literal(&row.session_id)?,
         manifest_hash: hash_literal(&row.manifest_hash)?,
@@ -498,13 +550,76 @@ pub fn inspect_stock_lobby_v1(
         stake: row.stake.to_string(),
         revision: row.revision.to_string(),
         deadline_height: row.deadline_height.to_string(),
-        phase: if row.phase == iroha_data_model::game::GamePhaseV1::Lobby {
-            "lobby"
-        } else {
-            "playing"
+        phase: match row.phase {
+            GamePhaseV1::Lobby => "lobby",
+            GamePhaseV1::Playing => "playing",
+            GamePhaseV1::SelectingCheckpoint => "selecting_checkpoint",
+            GamePhaseV1::ForcedCommit => "forced_commit",
+            GamePhaseV1::ForcedReveal => "forced_reveal",
+            _ => return Err(invalid("unexpected Stock review phase")),
         }
         .to_owned(),
         entrants,
+    })
+}
+
+#[derive(norito::derive::JsonSerialize)]
+struct RecoveryReview {
+    lobby: Lobby,
+    epoch: String,
+    next_tick: u32,
+    missing_slots: Vec<u8>,
+}
+
+/// Validate the exact proposed forced-input or refund operation at a wallet's
+/// authenticated tip. No unverified endpoint projection enters this review.
+#[napi(js_name = "inspectStockRecoveryV1")]
+pub fn inspect_stock_recovery_v1(
+    session_record_bytes: Uint8Array,
+    operation: String,
+    instruction: Uint8Array,
+    height: String,
+    network_prefix: f64,
+) -> napi::Result<String> {
+    use iroha_data_model::game::GamePhaseV1;
+    use iroha_wallet::stock::StockRecoveryV1;
+    let _network = network_guard(network_prefix)?;
+    let row = source(session_record_bytes.as_ref())?;
+    let tip: u64 = height.parse().map_err(|_| invalid("invalid Stock tip"))?;
+    if tip == 0 || tip.to_string() != height {
+        return Err(invalid("invalid Stock height"));
+    }
+    let bytes = instruction.as_ref();
+    let action = match operation.as_str() {
+        "ChallengeGameSessionV1" => StockRecoveryV1::Challenge(canonical(bytes, 8192)?),
+        "CommitGameInputsV1" => StockRecoveryV1::Commit(canonical(bytes, 8192)?),
+        "RevealGameInputsV1" => StockRecoveryV1::Reveal(canonical(bytes, 8192)?),
+        "ExpireGameSessionV1" => StockRecoveryV1::Expire(canonical(bytes, 8192)?),
+        "AdvanceGameDeadlineV1" => StockRecoveryV1::Advance(canonical(bytes, 8192)?),
+        _ => return Err(invalid("unknown Stock recovery action")),
+    };
+    action
+        .validate(&row, tip)
+        .map_err(|e| invalid(e.to_string()))?;
+    let missing_slots = row
+        .participants
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, p)| {
+            (p.dnf_at_tick.is_none()
+                && match row.phase {
+                    GamePhaseV1::ForcedCommit => row.input_commitments[slot].is_none(),
+                    GamePhaseV1::ForcedReveal => row.input_reveals[slot].is_none(),
+                    _ => false,
+                })
+            .then_some(slot as u8)
+        })
+        .collect();
+    norito::json::to_json(&RecoveryReview {
+        lobby: stock_terms(&row)?,
+        epoch: row.epoch.to_string(),
+        next_tick: row.next_tick,
+        missing_slots,
     })
     .map_err(|e| invalid(e.to_string()))
 }
@@ -532,4 +647,108 @@ pub fn verify_stock_checkpoint_v1(
         winner_slots: outcome.winner_slots,
     })
     .map_err(|e| invalid(e.to_string()))
+}
+
+#[cfg(test)]
+#[test]
+fn stock_session_codec_requires_the_selected_checkpoint_shape() {
+    use iroha_data_model::{
+        NetworkId,
+        asset::AssetDefinitionId,
+        execution_proofs::RaceTrackV1,
+        game::{
+            GameAccessV1, GameCheckpointV1, GameManifestV1, GamePhaseV1, GameSessionRecordV1,
+            SignedStockCheckpointV1, game_custody_account_v1, game_message_hash_v1,
+            replay_game_dispute_root_v1, stock::stock_application_id_v1,
+            stock_replay_profile_id_v1,
+        },
+    };
+    let network_id = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"stock-host-network",
+    )));
+    let session_id = Hash::new(b"stock-host-session");
+    let asset_definition = AssetDefinitionId::derive_from_components(
+        iroha_model_base::domain::DomainId::try_new("session", "universal").unwrap(),
+        "xor".parse().unwrap(),
+    );
+    let profile_id = stock_replay_profile_id_v1();
+    let manifest = GameManifestV1 {
+        version: 1,
+        application_id: stock_application_id_v1(),
+        profile_id,
+        application_parameters: RaceTrackV1::NeonTokyo.encode(),
+        min_participants: 2,
+        max_participants: 2,
+        batch_ticks: 6,
+        max_ticks: 8100,
+        max_input_bytes: 12,
+        max_participant_data_bytes: 1,
+        access: GameAccessV1::Public,
+        payout_policy: GamePayoutPolicyV1::EqualWinnersOrRefund,
+    };
+    let mut row = ReplayGameSessionV1 {
+        version: 1,
+        network_id,
+        session_id,
+        profile_id,
+        manifest_hash: game_message_hash_v1(&network_id, "session-manifest", &manifest),
+        manifest,
+        custody: game_custody_account_v1(&network_id, &session_id, &asset_definition),
+        asset_definition,
+        stake: 3_u32.into(),
+        payout_scale: 0,
+        liability: Quantity::zero(),
+        payout_claims: vec![],
+        item_stakes: vec![],
+        resources: vec![],
+        participants: vec![],
+        roster_hash: Hash::new([]),
+        phase: GamePhaseV1::Lobby,
+        revision: 1,
+        epoch: 0,
+        deadline_height: 100,
+        checkpoint: None,
+        pending_certificate: None,
+        next_tick: 0,
+        input_commitments: vec![],
+        input_reveals: vec![],
+        transcript_anchors: vec![],
+        forced_batches: vec![],
+        dispute_root: Hash::new([]),
+        verification_id: None,
+        terminal_at_height: None,
+        result: None,
+    };
+    row.dispute_root = replay_game_dispute_root_v1(&row);
+    let terms = inspect_stock_lobby_v1(Uint8Array::from(row.encode()), 753.0).unwrap();
+    let terms: norito::json::Value = norito::json::from_str(&terms).unwrap();
+    assert_eq!(terms["phase"].as_str(), Some("lobby"));
+
+    // Encoding verifies the shape and profile only. Even a zero-length replay
+    // must be present in the selected row's checkpoint.
+    row.checkpoint = Some(SignedStockCheckpointV1 {
+        checkpoint: GameCheckpointV1 {
+            session_id,
+            epoch: 0,
+            tick: 0,
+            transcript_root: Hash::new([]),
+            state_root: Hash::new([]),
+            terminal: false,
+        },
+        signatures: vec![],
+        replay: vec![],
+    });
+    let json = {
+        let _guard = network_guard(753.0).unwrap();
+        norito::json::to_json(&row).unwrap()
+    };
+    let bytes = canonical_stock_session_v1(json, 753.0).unwrap();
+    assert_eq!(source(bytes.as_ref()).unwrap(), row);
+    let ordinary = GameSessionRecordV1::try_from(row).unwrap();
+    assert!(source(&ordinary.encode()).is_err());
+    let json = {
+        let _guard = network_guard(753.0).unwrap();
+        norito::json::to_json(&ordinary).unwrap()
+    };
+    assert!(canonical_stock_session_v1(json, 753.0).is_err());
 }

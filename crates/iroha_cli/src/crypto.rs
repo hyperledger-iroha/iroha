@@ -1,4 +1,4 @@
-//! SM cryptography helpers exposed via the CLI.
+//! Offline account and voting policy preparation and SM cryptography helpers.
 use crate::{Run, RunContext};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use clap::{Args, Subcommand};
@@ -17,6 +17,13 @@ enum PrivateInput {
 }
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Prepare one unsigned SetParameter instruction adding account signing algorithms.
+    ///
+    /// Verify the current policy independently before use and again before approval.
+    /// This offline command neither signs nor submits. Validator voting keys are unchanged.
+    PrepareAddAlgorithms(PrepareAddAlgorithmsArgs),
+    /// Prepare an unsigned governance proposal for one BLS-normal to ML-DSA-65 NPoS election.
+    PrepareVotingUpgrade(PrepareVotingUpgradeArgs),
     /// SM2 key management helpers.
     #[command(subcommand)]
     Sm2(Sm2Command),
@@ -30,10 +37,95 @@ pub enum Command {
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
+            Command::PrepareAddAlgorithms(args) => args.run(context),
+            Command::PrepareVotingUpgrade(args) => args.run(context),
             Command::Sm2(cmd) => cmd.run(context),
             Command::Sm3(cmd) => cmd.run(context),
             Command::Sm4(cmd) => cmd.run(context),
         }
+    }
+}
+#[derive(Args, Debug)]
+pub struct PrepareVotingUpgradeArgs {
+    /// Independently verified network id from the existing signed genesis.
+    #[arg(long, value_name = "NETWORK_ID")]
+    network_id: iroha_data_model::NetworkId,
+    /// Future NPoS epoch E at whose final boundary to select the E+2 voting committee.
+    #[arg(long, value_name = "EPOCH")]
+    selection_epoch: u64,
+}
+impl Run for PrepareVotingUpgradeArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        use iroha_data_model::{
+            isi::{InstructionBox, SetParameter},
+            parameter::Parameter,
+            sumeragi::epoch::ValidatorVotingUpgradeV1,
+        };
+        eyre::ensure!(
+            !context.input_instructions(),
+            "cannot merge a voting upgrade with other instructions"
+        );
+        let order = ValidatorVotingUpgradeV1 {
+            network_id: self.network_id,
+            selection_epoch: self.selection_epoch,
+            source: Algorithm::BlsNormal,
+            target: Algorithm::MlDsa,
+        };
+        for algorithm in [order.source, order.target] {
+            algorithm
+                .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
+                .wrap_err("local CLI cannot verify both NPoS algorithms")?;
+        }
+        let instruction = SetParameter::new(Parameter::Custom(order.into_custom_parameter()?));
+        context.print_data(&vec![InstructionBox::from(instruction)])
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct PrepareAddAlgorithmsArgs {
+    /// Operator-verified current crypto_admission_policy_v1 payload as JSON.
+    #[arg(long, value_name = "PATH")]
+    current_policy: PathBuf,
+    /// Canonical algorithm name to add. Repeat for multiple distinct new algorithms.
+    #[arg(long, required = true, value_name = "ALGORITHM")]
+    add: Vec<Algorithm>,
+}
+impl Run for PrepareAddAlgorithmsArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        use iroha_data_model::{
+            crypto_admission_policy::CryptoAdmissionPolicyV1,
+            isi::{InstructionBox, SetParameter},
+        };
+
+        eyre::ensure!(
+            !context.input_instructions(),
+            "cannot combine an account signing policy update with --stdin-instructions"
+        );
+        eyre::ensure!(!self.add.is_empty(), "supply at least one --add algorithm");
+        let source =
+            crate::read_cli_text_file_bounded(&self.current_policy, "current crypto policy")?;
+        let current: CryptoAdmissionPolicyV1 = crate::parse_json(&source)
+            .wrap_err("invalid current crypto_admission_policy_v1 payload")?;
+        let mut algorithms = current.allowed_algorithms().to_vec();
+        for algorithm in self.add {
+            match algorithms.binary_search(&algorithm) {
+                Ok(_) if current.allows(algorithm) => {
+                    eyre::bail!("algorithm {algorithm} is already enabled")
+                }
+                Ok(_) => eyre::bail!("duplicate --add algorithm {algorithm}"),
+                Err(index) => algorithms.insert(index, algorithm),
+            }
+        }
+        let successor = CryptoAdmissionPolicyV1::new(algorithms)?;
+        for algorithm in successor.allowed_algorithms() {
+            algorithm
+                .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
+                .wrap_err("local CLI cannot verify every proposed signing algorithm")?;
+        }
+        let instruction = SetParameter::new(successor.into_parameter()?);
+        let instructions = vec![InstructionBox::from(instruction)];
+        // Never route this offline preparation through RunContext::finish, which can submit.
+        context.print_data(&instructions)
     }
 }
 #[derive(Subcommand, Debug)]
@@ -939,6 +1031,141 @@ mod tests {
     use rand::rand_core::{TryCryptoRng, TryRng};
     use std::fmt;
     use url::Url;
+
+    #[test]
+    fn voting_upgrade_prepares_one_network_bound_order_without_signing() {
+        use iroha_data_model::{
+            NetworkId, parameter::Parameter, sumeragi::epoch::ValidatorVotingUpgradeV1,
+        };
+        let network_id =
+            NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+                iroha_crypto::Hash::new(b"original NPoS genesis"),
+            ));
+        let mut ctx = TestContext::new();
+        for selection_epoch in [0, u64::MAX] {
+            assert!(
+                PrepareVotingUpgradeArgs {
+                    network_id,
+                    selection_epoch
+                }
+                .run(&mut ctx)
+                .is_err()
+            );
+        }
+        assert!(ctx.json_outputs.is_empty());
+        PrepareVotingUpgradeArgs {
+            network_id,
+            selection_epoch: 7,
+        }
+        .run(&mut ctx)
+        .unwrap();
+        assert_eq!(ctx.json_outputs.len(), 1);
+        let actual: Vec<InstructionBox> = crate::parse_json(&ctx.json_outputs[0]).unwrap();
+        let expected = ValidatorVotingUpgradeV1 {
+            network_id,
+            selection_epoch: 7,
+            source: Algorithm::BlsNormal,
+            target: Algorithm::MlDsa,
+        }
+        .into_custom_parameter()
+        .unwrap();
+        assert_eq!(
+            actual,
+            vec![InstructionBox::from(SetParameter::new(Parameter::Custom(
+                expected
+            )))]
+        );
+    }
+
+    #[test]
+    fn prepare_add_algorithms_emits_one_unsigned_canonical_superset() {
+        use clap::Parser;
+        use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+
+        let policy = tempfile::NamedTempFile::new().unwrap();
+        let source = r#"{"allowed_algorithms":["ed25519","bls_normal"]}"#;
+        fs::write(policy.path(), source).unwrap();
+        let args = crate::Args::try_parse_from([
+            "iroha",
+            "tools",
+            "crypto",
+            "prepare-add-algorithms",
+            "--current-policy",
+            policy.path().to_str().unwrap(),
+            "--add",
+            "ml-dsa",
+            "--add",
+            "secp256k1",
+        ])
+        .unwrap();
+        assert!(args.command.allows_fallback_config());
+        let mut ctx = TestContext::new();
+        args.command.run(&mut ctx).unwrap();
+        assert_eq!(fs::read_to_string(policy.path()).unwrap(), source);
+        assert_eq!(ctx.json_outputs.len(), 1);
+        assert!(ctx.lines.is_empty());
+        let actual: Vec<InstructionBox> = crate::parse_json(&ctx.json_outputs[0]).unwrap();
+        let expected = CryptoAdmissionPolicyV1::new(vec![
+            Algorithm::Ed25519,
+            Algorithm::Secp256k1,
+            Algorithm::BlsNormal,
+            Algorithm::MlDsa,
+        ])
+        .unwrap();
+        let instruction = SetParameter::new(expected.into_parameter().unwrap());
+        assert_eq!(actual, vec![InstructionBox::from(instruction)]);
+    }
+
+    #[test]
+    fn prepare_add_algorithms_requires_current_policy_and_known_additions() {
+        use clap::Parser;
+
+        for options in [
+            vec!["--add", "ed25519"],
+            vec!["--current-policy", "current.json"],
+            vec!["--current-policy", "current.json", "--add", "ml-kem-768"],
+        ] {
+            let command = ["iroha", "tools", "crypto", "prepare-add-algorithms"];
+            assert!(crate::Args::try_parse_from(command.into_iter().chain(options)).is_err());
+        }
+    }
+
+    #[test]
+    fn prepare_add_algorithms_refuses_invalid_sources_and_repeats_without_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("current.json");
+        let mut ctx = TestContext::new();
+        let run = |ctx: &mut TestContext, add| {
+            PrepareAddAlgorithmsArgs {
+                current_policy: path.clone(),
+                add,
+            }
+            .run(ctx)
+        };
+        assert!(run(&mut ctx, vec![Algorithm::MlDsa]).is_err());
+        for invalid in [
+            "{}",
+            r#"{"allowed_algorithms":[]}"#,
+            r#"{"allowed_algorithms":["unsupported"]}"#,
+            r#"{"allowed_algorithms":["ed25519","ed25519"]}"#,
+            r#"{"allowed_algorithms":["bls_normal","ed25519"]}"#,
+            r#"{"allowed_algorithms":["ed25519"],"allowed_algorithms":["bls_normal"]}"#,
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(run(&mut ctx, vec![Algorithm::MlDsa]).is_err(), "{invalid}");
+        }
+        fs::write(&path, r#"{"allowed_algorithms":["ed25519"]}"#).unwrap();
+        for additions in [
+            vec![],
+            vec![Algorithm::MlDsa, Algorithm::Ed25519],
+            vec![Algorithm::MlDsa, Algorithm::MlDsa],
+        ] {
+            assert!(run(&mut ctx, additions).is_err());
+        }
+        assert!(ctx.json_outputs.is_empty());
+        assert!(ctx.lines.is_empty());
+    }
+
     struct FailingSm2SeedRng;
     #[derive(Debug)]
     struct FailingSm2SeedRngError;

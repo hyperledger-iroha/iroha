@@ -883,7 +883,7 @@ test("ToriiBrowserClient preserves exact direct asset homes and rejects malforme
     assert.equal(typeof page.items[0].owning_dataspace, "string");
     assert.equal(page.items[0].owning_domain, null);
   }
-  for (const owningDomain of [null, "treasury.bpng"]) {
+  for (const owningDomain of [null, "banka.paynet"]) {
     const page = await read({ ...item, owning_domain: owningDomain });
     assert.equal(page.items[0].owning_domain, owningDomain);
     assert.equal(page.items[0].owning_dataspace, null);
@@ -895,7 +895,7 @@ test("ToriiBrowserClient preserves exact direct asset homes and rejects malforme
     await assert.rejects(read({ ...item, owning_dataspace: home }), /owning_dataspace/u);
   }
   await assert.rejects(
-    read({ ...item, owning_domain: "treasury.bpng", owning_dataspace: "7" }),
+    read({ ...item, owning_domain: "banka.paynet", owning_dataspace: "7" }),
     /cannot carry both domain and dataspace homes/u,
   );
   for (const field of ["owning_domain", "owning_dataspace"]) {
