@@ -147,7 +147,8 @@ fn fixture_with_transaction_network(
             fee_amount: Quantity::from(2_u32),
             settlement: NexusFeeSettlementV1::Burn,
             schedule: NexusFeeScheduleInputs {
-                tx_bytes_len: norito::canonical_frame_len(transaction.payload()).unwrap() as u64,
+                tx_bytes_len: iroha_data_model::transaction::fee_metered_bytes(&transaction)
+                    .unwrap() as u64,
                 instruction_count: 1,
                 gas_used: 0,
                 base_fee: Quantity::from(2_u32),

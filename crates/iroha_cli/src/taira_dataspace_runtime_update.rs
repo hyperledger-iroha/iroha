@@ -1562,6 +1562,7 @@ pub(super) fn test_transition_trust() -> DeploymentTrustV1 {
             .unwrap()
     };
     DeploymentTrustV1 {
+        parent_tls: None,
         chain: "fc56984b-2be7-431d-840e-21514d1883f0".into(),
         account_chain_discriminant: 369,
         genesis_public_key: key(9).public_key().clone(),

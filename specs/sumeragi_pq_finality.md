@@ -13,7 +13,7 @@ The protocol contract is [`sumeragi.md`](sumeragi.md). The open goal is
 ## 1. Current truth
 
 Production consensus uses the BLS12-381 min-pk suite of [`sumeragi.md`](sumeragi.md) §1 item 6.
-The node adapter (`crates/iroha_core/src/sumeragi/crypto.rs`) and the portable reader
+The live node path (`crates/iroha_core/src/sumeragi/crypto.rs`) and the portable reader
 (`ProofCrypto` in `crates/iroha_data_model/src/sumeragi_finality.rs`) refuse every other
 algorithm. The following are classical:
 
@@ -351,6 +351,18 @@ high PrepareQC, lock, high TC and its high PrepareQC occupy seven list positions
 certificates at each position. At `q = 21`, the proposal and Prepare successes bring
 the signature count to `7 × 21 + 2 = 149`.
 
+For a change of committee, the raw ML-DSA-65 increment of a proposal
+carrying all three lists is `3309 × (2 × q_current + q_parent + 2)` bytes.
+The TC and its high use the current quorum. The parent CommitQC uses
+the parent quorum. With 31 members followed by four the result is 95,961
+bytes. With four in both committees it is 36,399 bytes. The maximum
+remains 215,085 bytes before metadata and framing. The Lean models
+[`HybridAccounting`](../formal/lean/Sumeragi/HybridAccounting.lean) and
+[`HybridGroups`](../formal/lean/Sumeragi/HybridGroups.lean) check these
+counts and the BLS timeout message grouping under the stated list and
+committee assumptions. Actual wire sizing and the compiled paired adapter
+still require verification.
+
 The stage-0 height count is: 30 proposals × 23 signatures, 40 votes, and 60 certificate sends
 × 21 signatures.
 
@@ -419,6 +431,81 @@ about 6.6 MB of consensus metadata per committed height at n = 31, idle keepaliv
 | R8 | Bandwidth: `Status` carries the CommitQC by reference, and timeouts stop repeating high PrepareQCs | A liveness seed that fails before and passes after, plus a mutation. |
 | R9 | Delete BLS-only certificate verification below the anchors | Floors and checkpoints at or above every anchor. |
 | R10 | Qualification | Frame, CPU, restart and view-change measurements at 4 and 31 validators. |
+
+### Isolated R3b verification
+
+`pq::HybridVerifier` takes one externally authenticated instance, height, epoch,
+committee, suite and ordered ML-DSA roster. The production adapter checks admission of
+every BLS key and the fixed ML-DSA-65 key encoding, including seats absent from a
+certificate. R5 still has to authenticate the binding, rotation and selection in the
+epoch context. A peer cannot supply these authority inputs.
+
+The candidate checks paired Prepare and Commit votes, exact-quorum QCs and their
+digests, and timeout votes with any carried high PrepareQC. Formation requires exactly
+`q` verified inputs, sorts the list by seat and, for a TC, copies the list belonging
+to the selected high QC. Before returning either pair, formation verifies the
+backend's new BLS aggregate against the scheduled keys and the assembled
+certificate. For a TC this also rechecks the carried high QC's aggregate.
+The checked ML-DSA signatures are reordered by seat without any new ML-DSA
+operation. MQ7 removes the QC list check from the paired verdict. MQ8 and MQ9
+omit the respective QC and TC aggregate output checks.
+
+The standalone TC verifier takes the certificate, the ordered timeout list and
+an optional high-QC list. It obtains group messages directly from successful BLS
+multi-aggregate verification and maps them to entries using the authenticated
+committee keys. The verifier accepts no message map from a peer. At most 21
+distinct preimages are retained for one check. The carried list must be present
+exactly when a high QC is present. After checking both lists the verifier replaces
+the canonical tagged high digest with the paired digest and appends the timeout
+list. A mismatched terminal field in the internally encoded frame is an error.
+
+The paired proposal check derives the current leader from the authenticated
+height configuration and demotions supplied by the committed prefix. Its
+separate inputs are the trusted tip and genesis height, a historical hybrid
+verifier for every non-genesis parent, and borrowed ML-DSA signatures and
+lists. It checks exact parent CommitQC and view-change evidence and uses
+`TAG_ATT ‖ opt(paired_tc_digest) ‖ opt(paired_parent_digest)` for both leader
+signatures. An unchanged authority generation cannot switch its ML-DSA
+mapping. A proposed hybrid child of a classical parent still needs a separate
+authenticated transition rule under R6.
+
+The original manifest author can differ from the reproposing leader. The
+candidate calls the existing original-pool verifier, which checks the full
+BLS table including every row. It additionally requires the original
+author's ML-DSA signature on the same canonical manifest statement. This
+returns only a block hash. Actual payload custody remains separate. The
+echo check binds both signatures to the outstanding nonce, reported
+height, epoch and exact seat. The recovery reducer still owns freshness
+and the thresholds for anchoring.
+
+### Isolated first signatures
+
+`pq::HybridSigner` binds one local BLS signer and one ML-DSA signer to the
+same seat in a `HybridVerifier`. The node's `MlDsaSigner` borrows a dedicated
+ML-DSA-65 key. It uses the existing deterministic consensus context, refuses
+non-consensus inputs and excludes RS16 row statements. The BLS table
+continues to cover every row. Account signing remains hedged.
+
+The first Prepare uses the Core request and original execution admission.
+A fresh proposal reuses the reader's checks of the leader, signed manifest,
+parent and timeout attachments. It requires the exact paired digest on the
+Core request, original funded payload, matching commitment and original
+publication admission. The leader signature is separate from the borrowed
+attachments. Only the newly returned pair can be used on a draft. Neither
+entry point accepts a certified exception on the strength of a classical
+record. Each rechecks both signatures against the enrolled seat and same
+preimage. On a local refusal it returns neither signature. The original
+caller keeps its reservation and must recheck admission on retry.
+
+Only the simulator and tests compile the paired first-signature producer.
+The production reducer keeps its closed set of signing sites. Adoption requires
+an explicit extension of the compiled signing model and its proof before the
+producer can enter the reducer. The caller must still authenticate the
+suite and roster. Wire integration, certified reproposals, the remaining
+signing paths, durable paired successes, slashing evidence, the reducer and
+compiled-verifier correspondence remain open. The standalone Lean list
+origin theorem assumes the authority and per-signature premise. It does
+not establish those integrations.
 
 ## 14. Rejected alternatives
 

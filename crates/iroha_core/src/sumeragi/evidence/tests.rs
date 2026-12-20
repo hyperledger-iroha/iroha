@@ -953,6 +953,8 @@ fn original_signed_evidence_root_scope_refusal_stays_local_and_retries_same_stat
     use crate::sumeragi::{evidence_history, lanes::routing};
     use ivm::error::ExecutionDeferral;
 
+    // Separate constructor refunds from the verified attribution's exact charge.
+    let _fixture_retirement = crossbeam_epoch::pin();
     // Genesis execution and this genuinely signed QC pair precede any caller limit.
     let chain = chain();
     let state = chain.state();
@@ -966,6 +968,7 @@ fn original_signed_evidence_root_scope_refusal_stays_local_and_retries_same_stat
     let preparation_pool = state.evidence_preparation_budget();
     let execution_reserved = execution_pool.reserved_bytes();
     let preparation_reserved = preparation_pool.reserved_bytes();
+    crate::unit_test_support::exercise_fixture_reclamation();
     let root = routing::read_routing_root_scope(view.world())
         .unwrap()
         .unwrap();
@@ -1144,6 +1147,7 @@ fn original_root_observation_refusal_keeps_pending_bytes_and_same_state_retry() 
 
 #[test]
 fn global_verified_offender_graph_retains_original_pool_through_closed_move() {
+    let _fixture_retirement = crossbeam_epoch::pin();
     let mut chain = chain();
     chain.commit(Vec::new());
     let native = conflict(&chain, 2);

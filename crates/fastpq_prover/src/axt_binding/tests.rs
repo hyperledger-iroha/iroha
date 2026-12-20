@@ -1501,42 +1501,66 @@ fn remote_spend_claim_rejects_alias_account_text() {
 #[test]
 fn canonical_remote_account_preserves_enclosing_parse_allocation_budget() {
     let literal = iroha_test_samples::ALICE_ID.canonical_i105().unwrap();
-    let unrestricted =
-        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 32);
-    let (parsed, usage) = norito::core::with_decode_limits_measured(unrestricted, || {
-        AccountId::parse_encoded(&literal)
+    let limits = |bytes| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, 32);
+    // The fixed-width ID itself carries no decode charge. Its borrowed text
+    // decoder reserves scratch for radix conversion before parsing the ID.
+    let expected =
+        norito::core::with_decode_limits_scope(limits(0), || AccountId::parse_encoded(&literal))
+            .expect("canonical account parses");
+    let (parsed, usage) = norito::core::with_decode_limits_measured(limits(usize::MAX), || {
+        <AccountId as norito::json::JsonObjectKeyOwned>::from_json_key_text(&literal)
     });
-    let expected = parsed.expect("canonical account parses");
-    assert!(usage.total_allocated_bytes() > 0);
-    let exact_parse = norito::DecodeLimits::new(
-        usize::MAX,
-        usize::MAX,
-        usize::MAX,
-        usage.total_allocated_bytes(),
-        32,
-    );
-    assert!(
-        norito::core::with_decode_limits_scope(exact_parse, || AccountId::parse_encoded(&literal))
-            .is_ok()
-    );
-    let result = norito::core::with_decode_limits_scope(exact_parse, || {
-        canonical_remote_account(&literal, "from")
+    assert_eq!(parsed.unwrap(), expected);
+    let required = usage.total_allocated_bytes();
+    assert!(required > 0);
+    let ((from, to), charged) = norito::core::with_decode_limits_measured(limits(required), || {
+        (
+            canonical_remote_account(&literal, "from"),
+            canonical_remote_account(&literal, "to"),
+        )
     });
-    assert_eq!(
-        result.expect("exact inbound parse budget is sufficient"),
-        expected
-    );
-    let exhausted = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32);
-    let rejected = norito::core::with_decode_limits_scope(exhausted, || {
-        canonical_remote_account(&literal, "from")
-    });
-    assert!(
-        matches!(rejected, Err(Error::InvalidAxtBinding { details }) if details.contains("is not canonical I105"))
-    );
+    assert_eq!(from.expect("exact parse budget is sufficient"), expected);
+    assert_eq!(charged.total_allocated_bytes(), required);
+    assert!(matches!(
+        to,
+        Err(Error::InvalidAxtBinding { details }) if details.contains("to account is not canonical I105")
+    ));
+    for bytes in [0, required - 1] {
+        let rejected = norito::core::with_decode_limits_scope(limits(bytes), || {
+            canonical_remote_account(&literal, "from")
+        });
+        assert!(matches!(
+            rejected,
+            Err(Error::InvalidAxtBinding { details }) if details.contains("from account is not canonical I105")
+        ));
+    }
     assert_eq!(
         canonical_remote_account(&literal, "from").unwrap(),
         expected
     );
+}
+
+#[test]
+fn canonical_remote_account_accepts_only_literal_i105() {
+    let id = &*iroha_test_samples::ALICE_ID;
+    let literal = id.canonical_i105().unwrap();
+    let other_chain = iroha_data_model::account::address::chain_discriminant().wrapping_add(1);
+    let mut checksum = literal.clone();
+    let last = checksum.pop().unwrap();
+    checksum.push(if last == '1' { '2' } else { '1' });
+    let mut chars = literal.chars();
+    let first = u32::from(chars.next().unwrap());
+    for invalid in [
+        format!("\"{literal}\""),
+        format!("\\u{first:04x}{}", chars.as_str()),
+        checksum,
+        id.to_i105_for_discriminant(other_chain).unwrap(),
+    ] {
+        assert!(matches!(
+            canonical_remote_account(&invalid, "to"),
+            Err(Error::InvalidAxtBinding { .. })
+        ));
+    }
 }
 
 #[test]

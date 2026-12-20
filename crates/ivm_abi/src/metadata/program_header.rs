@@ -132,6 +132,15 @@ pub(super) fn parse(
     if image_len > MAX_PROGRAM_IMAGE_BYTES_V1 {
         return Err(VMError::Trap(VmTrap::InvalidMetadata));
     }
+    // This trigger has one complete image. Check it before any section decoding,
+    // including the fixed-header path used for contract dispatch.
+    if syscall_policy == crate::SyscallPolicy::AbiV1SubscriptionBilling
+        && (mode != 0
+            || max_cycles != 0
+            || bytes[HEADER_SIZE..] != crate::syscalls::SUBSCRIPTION_BILLING_CODE)
+    {
+        return Err(VMError::Trap(VmTrap::InvalidMetadata));
+    }
     // This is the C10 parser: the header belongs to the C10 profile of the policy, whatever
     // engine `IvmProfileId::of_policy` binds that policy to.
     let profile = crate::IvmProfileId::of_engine_policy(crate::IvmEngine::C10, syscall_policy)

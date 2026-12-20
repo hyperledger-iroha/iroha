@@ -939,6 +939,7 @@ mod deployment_prefix {
     fn trust() -> TrustV1 {
         let fixture = fixture();
         TrustV1 {
+            parent_tls: None,
             chain: "fc56984b-2be7-431d-840e-21514d1883f0".into(),
             account_chain_discriminant: 369,
             genesis_public_key: fixture.genesis.public_key().clone(),

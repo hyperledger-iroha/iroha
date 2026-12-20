@@ -52,6 +52,10 @@ use super::{
     traits::{PublicationDeferral, PublicationError},
 };
 
+#[cfg(test)]
+#[path = "native_append.rs"]
+pub(in crate::sumeragi) mod native_append;
+
 // Every execution queue retains its own preadmitted release custody. Shared wire
 // ingress admission and nested execution-graph funding have separate owners.
 

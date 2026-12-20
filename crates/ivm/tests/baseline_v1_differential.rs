@@ -979,7 +979,7 @@ fn differences(path: &str, expected: &Value, actual: &Value, out: &mut Vec<Strin
 }
 
 #[path = "fixtures/baseline_cutover/mod.rs"]
-mod cutover;
+pub(crate) mod cutover;
 
 /// Use the original case inputs and an independently rebound program, except
 /// for the nine programs that encode account constants in their literal pools.

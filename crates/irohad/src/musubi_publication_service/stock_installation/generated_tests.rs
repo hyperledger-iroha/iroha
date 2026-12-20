@@ -5,7 +5,10 @@
 //! provider Serving, full managed bootstrap, or cold-package release qualification.
 
 use super::*;
-use iroha_config::node_config::{NodeConfigOptions, NodeFile, open_node_config};
+use iroha_config::{
+    node_config::{NodeConfigOptions, NodeFile, open_node_config},
+    parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+};
 use iroha_core::{
     query::stream_token_custody::read_stream_token_custody_control_at_v1,
     queue::Queue,
@@ -126,7 +129,7 @@ impl Generated {
         let config = first.unwrap();
         assert_eq!(
             config.pipeline.ivm_execution_max_bytes,
-            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES
+            IVM_EXECUTION_MAX_BYTES
         );
         let storage_root = config.torii.sorafs_storage.data_dir.clone();
         let genesis = iroha_genesis::validate_prepared_genesis_bundle(
@@ -156,11 +159,11 @@ impl Generated {
         assert_eq!(chain.network_id(), manager.network_id);
         assert_eq!(
             chain.state().ivm_execution_budget().limit_bytes(),
-            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES
+            IVM_EXECUTION_MAX_BYTES
         );
         assert_eq!(
             chain.state().ivm_execution_budget().limit_bytes(),
-            1024 * 1024 * 1024
+            2 * 1024 * 1024 * 1024
         );
         drop(ports);
         Self {
@@ -465,7 +468,7 @@ fn generated_stock_callback_and_tls_seed_ingress_use_original_native_owners() {
     for (index, plan) in plans.iter().enumerate() {
         fixture.refresh_adverts(&cache);
         let current = discovery(plan.provider_id()).expect(
-            "stock current callback must fit the original 1 GiB pool and verify native authority",
+            "stock current callback must fit the original execution pool and verify native authority",
         );
         originals[index].authenticate_current(&current).unwrap();
         assert_eq!(
@@ -473,7 +476,7 @@ fn generated_stock_callback_and_tls_seed_ingress_use_original_native_owners() {
             &policies[index].binding.public_key
         );
         assert_eq!(current.token_key_revision(), 1);
-        assert_eq!(budget.limit_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(budget.limit_bytes(), IVM_EXECUTION_MAX_BYTES);
     }
     // The advert check sees the original transport used for the first provider request.
     // A refusal must perform no provider I/O or second native discovery.
@@ -664,5 +667,5 @@ fn generated_stock_callback_and_tls_seed_ingress_use_original_native_owners() {
     let (retained_plan, retained_car) = seed.read_staged_car(&receipt, &commitment).unwrap();
     assert_eq!(retained_plan, plan);
     assert_eq!(retained_car, car);
-    assert_eq!(budget.limit_bytes(), 1024 * 1024 * 1024);
+    assert_eq!(budget.limit_bytes(), IVM_EXECUTION_MAX_BYTES);
 }

@@ -11,9 +11,20 @@ use crate::state::{
 use iroha_data_model::account::{AccountAlias, AccountRekeyRecord, AccountValue};
 const TABLE: &str = "world.account_rekey_records";
 const INDEX: &str = "world.account_rekey_records_by_account";
-/// Local reference: two Single accounts, label255/domain255 and one reassignment, no undo.
-/// This is neither a worst-case bound, physical allowance nor a validity rule.
-pub(in crate::state) const ACCOUNT_REKEY_WORK_PER_ROW: u64 = 19_078;
+/// Local work for two accounts and one reassignment of a 255-byte label with a
+/// 255-byte domain. Both images have two occurrence buckets and no undo rows.
+/// Longer histories may need more local work without changing ledger validity.
+pub(in crate::state) const ACCOUNT_REKEY_WORK_PER_ROW: u64 = {
+    // One iterator advance plus the full comparison of both operands.
+    let account = 1 + 2 * iroha_data_model::account::commitment::ACCOUNT_ID_LEN as u64;
+    let alias = 1 + 2 * (255 + 1 + 255 + 8);
+    let provenance = 16 + 5;
+    let records = alias + 255 + 2 * account + provenance + 2 * (1 + 2 * account + alias);
+    let bindings = 3 * account + alias;
+    let occurrences = 2 * (3 + alias + 2 * account);
+    let ambiguity = 2 * (2 + alias + provenance);
+    2 * (records + bindings + occurrences + ambiguity)
+};
 /// Canonical histories with their original four reference/occurrence owners.
 pub(in super::super) struct CheckedAccountRekeys<'world> {
     world: &'world World,

@@ -14,7 +14,8 @@ fn state() -> State {
 fn limits() -> LeafLimits {
     LeafLimits {
         max_tables: 1,
-        max_rows: 2,
+        // The single fully populated fixture must fit one row of local work.
+        max_rows: 1,
         max_payload_bytes: 16384,
         max_ordered_table_bytes: 32768,
         max_streamed_value_bytes: 65536,

@@ -8434,6 +8434,7 @@ impl NetworkPeer {
                 .ok_or_else(|| eyre!("peer launch did not retain its shutdown input pipe"))?,
         );
         let pid = child.id();
+        let stdout_exit = Arc::new(PeerExitStdout::default());
         let stderr_log_ready = Arc::new(Notify::new());
         let (fatal_tx, fatal_rx) = watch::channel(false);
         self.is_running.store(true, Ordering::Relaxed);
@@ -8450,9 +8451,18 @@ impl NetworkPeer {
             let file = File::create(&stdout_path)
                 .await
                 .wrap_err("failed to create stdout log file")?;
+            let exit = Arc::clone(&stdout_exit);
             tasks.spawn(async move {
-                drain_log_lines(output, file, fatal_rx, is_running, |_| {}, None, "stdout").await;
-                // stdout logs are best-effort; no synchronization needed.
+                drain_log_lines(
+                    output,
+                    file,
+                    fatal_rx,
+                    is_running,
+                    |line| exit.observe(line),
+                    Some(Arc::clone(&exit.ready)),
+                    "stdout",
+                )
+                .await;
             });
         }
         {
@@ -8501,6 +8511,7 @@ impl NetworkPeer {
             events: self.events.clone(),
             block_height: self.block_height.clone(),
             fatal_rx: fatal_rx.clone(),
+            stdout_exit,
             stderr_log_ready,
             stderr_live: self.stderr_live.clone(),
         };
@@ -10023,6 +10034,49 @@ fn summarize_peer_stderr(buffer: &str) -> Option<StderrSummary> {
         return None;
     }
     let total_lines = trimmed.lines().count();
+    // The daemon's error-stack attachment is independent of log filters and
+    // terminal color. Keep its bounded fields even when shutdown noise would
+    // push them out of the tail. Never copy neighboring payloads or panic text.
+    if trimmed.contains("[supervisor child=") {
+        let mut records = trimmed
+            .lines()
+            .rev()
+            .filter_map(|line| {
+                let (_, fields) = line.rsplit_once("[supervisor child=")?;
+                let (fields, _) = fields.split_once(']')?;
+                let (child, reason) = fields.split_once(" reason=")?;
+                if !(1..=48).contains(&child.len())
+                    || !child
+                        .bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+                    || !matches!(
+                        (child, reason),
+                        (
+                            _,
+                            "returned_before_shutdown" | "cancelled_before_shutdown" | "panicked"
+                        ) | (
+                            "torii",
+                            "server_start_failed" | "server_exit_failed" | "server_error"
+                        )
+                    )
+                {
+                    return None;
+                }
+                Some(format!("[supervisor child={child} reason={reason}]"))
+            })
+            .take(2)
+            .collect::<Vec<_>>();
+        records.reverse();
+        return Some(StderrSummary {
+            preview: if records.is_empty() {
+                "supervisor exit details unavailable".to_owned()
+            } else {
+                records.join("\n")
+            },
+            truncated: true,
+            total_lines,
+        });
+    }
     let start_line = total_lines.saturating_sub(PEER_STDERR_PREVIEW_MAX_LINES);
     let mut truncated = start_line > 0;
     let mut preview = trimmed
@@ -10130,6 +10184,41 @@ impl Drop for PeerStderrBuffer {
 }
 #[cfg(test)]
 include!("lib/peer_runtime_tests.rs");
+// Keep a single fixed label for this boot. Stdout can contain private values.
+// These observations explain log activity only. The process status is authoritative.
+#[derive(Default)]
+struct PeerExitStdout {
+    ready: Arc<Notify>,
+    marker: OnceLock<&'static str>,
+}
+
+impl PeerExitStdout {
+    fn observe(&self, line: &str) {
+        if self.marker.get().is_some() || !line.contains("ERROR") {
+            return;
+        }
+        let marker = if line.contains("Panic occurred, shutting down Iroha gracefully...") {
+            "panic_shutdown"
+        } else if line.contains("Some task panicked, shutting down everything...") {
+            "supervisor_panic"
+        } else if line.contains("Some task exited unexpectedly, shutting down everything...") {
+            "supervisor_unexpected_exit"
+        } else if line.contains("Torii failed to terminate gracefully") {
+            "torii_failure"
+        } else if line.contains("sumeragi: the instance halted") {
+            "sumeragi_instance_halted"
+        } else if line.contains("sumeragi driver thread stopped; the instance stops")
+            || line
+                .contains("sumeragi: a worker stopped and the instance with it; a restart recovers")
+        {
+            "sumeragi_worker_stopped"
+        } else {
+            return;
+        };
+        let _ = self.marker.set(marker);
+    }
+}
+
 struct PeerExit {
     child: Child,
     #[cfg(windows)]
@@ -10140,11 +10229,13 @@ struct PeerExit {
     events: broadcast::Sender<PeerLifecycleEvent>,
     block_height: watch::Sender<Option<BlockHeight>>,
     fatal_rx: watch::Receiver<bool>,
+    stdout_exit: Arc<PeerExitStdout>,
     stderr_log_ready: Arc<Notify>,
     stderr_live: Arc<StdMutex<LiveStderrState>>,
 }
 impl PeerExit {
     async fn monitor(mut self, shutdown: oneshot::Receiver<()>) -> Result<()> {
+        let pid = self.child.id();
         let status = if *self.fatal_rx.borrow() {
             self.span
                 .in_scope(|| debug!("forcing peer shutdown after fatal signal"));
@@ -10161,17 +10252,24 @@ impl PeerExit {
                 }
             }
         };
-        self.await_log_flushes().await;
+        self.await_log_flushes(status.success()).await;
         println!("TEST_NETWORK peer exited with status {status:?}");
-        self.dump_last_stderr();
+        self.dump_last_stderr(pid, status);
         self.span.in_scope(|| info!(%status, "Peer terminated"));
         let _ = self.events.send(PeerLifecycleEvent::Terminated { status });
         self.is_running.store(false, Ordering::Relaxed);
         self.block_height.send_modify(|x| *x = None);
         Ok(())
     }
-    async fn await_log_flushes(&self) {
-        self.wait_log(&self.stderr_log_ready, "stderr").await;
+    async fn await_log_flushes(&self, success: bool) {
+        let stderr = self.wait_log(&self.stderr_log_ready, "stderr");
+        if success {
+            stderr.await;
+        } else {
+            // Both drains share the same timeout window. A fast stderr EOF must
+            // not stop the stdout reader before it observes the last line.
+            tokio::join!(stderr, self.wait_log(&self.stdout_exit.ready, "stdout"));
+        }
     }
     async fn wait_log(&self, notify: &Arc<Notify>, label: &'static str) {
         if (timeout(LOG_FLUSH_TIMEOUT, notify.notified()).await).is_err() {
@@ -10297,11 +10395,22 @@ impl PeerExit {
             .wrap_err("child did not terminate after forced shutdown")?
             .wrap_err("wait failure")
     }
-    fn dump_last_stderr(&self) {
+    fn dump_last_stderr(&self, pid: Option<u32>, status: ExitStatus) {
         let guard = self
             .stderr_live
             .lock()
             .expect("stderr live buffer should not be poisoned");
+        if !status.success() {
+            eprintln!(
+                "TEST_NETWORK abnormal peer exit pid={pid:?} run={:?} status={status:?} stdout_marker={}",
+                guard.run_id,
+                self.stdout_exit
+                    .marker
+                    .get()
+                    .copied()
+                    .unwrap_or("unobserved"),
+            );
+        }
         if guard.buffer.is_empty() {
             eprintln!("TEST_NETWORK peer stderr was empty before exit");
             return;
@@ -10309,7 +10418,10 @@ impl PeerExit {
         let preview = summarize_peer_stderr(&guard.buffer)
             .map(|summary| summary.preview)
             .unwrap_or_else(|| "<stderr summary unavailable>".to_string());
-        eprintln!("TEST_NETWORK peer stderr tail:\n{preview}");
+        eprintln!(
+            "TEST_NETWORK peer stderr tail: pid={pid:?} run={:?}\n{preview}",
+            guard.run_id
+        );
     }
 }
 fn pipeline_dirs(storage_dir: &Path) -> Vec<PathBuf> {
@@ -12309,6 +12421,35 @@ mod tests {
     fn summarize_peer_stderr_ignores_empty_input() {
         assert!(summarize_peer_stderr("").is_none());
         assert!(summarize_peer_stderr("\n\n").is_none());
+    }
+    #[test]
+    fn summarize_peer_stderr_keeps_bounded_supervisor_details_without_payloads() {
+        let returned = "[supervisor child=network_relay reason=returned_before_shutdown]";
+        let cancelled = "[supervisor child=live_queries reason=cancelled_before_shutdown]";
+        let panic = "[supervisor child=torii reason=panicked]";
+        let malformed = "[supervisor child=invalid label reason=panicked]";
+        let input = format!(
+            "{returned}\nprivate details\n\x1b[1m{cancelled}\x1b[0m\n{panic} secret\n{malformed}\n{}",
+            "shutdown noise\n".repeat(100)
+        );
+        let summary = summarize_peer_stderr(&input).expect("supervisor report");
+        assert_eq!(summary.preview, format!("{cancelled}\n{panic}"));
+        assert_eq!(summary.total_lines, 105);
+        assert!(summary.truncated);
+        for reason in ["server_start_failed", "server_exit_failed", "server_error"] {
+            let marker = format!("[supervisor child=torii reason={reason}]");
+            let input = format!("private request details\n{marker}\n");
+            assert_eq!(summarize_peer_stderr(&input).unwrap().preview, marker);
+        }
+        for invalid in [
+            malformed.to_owned(),
+            "[supervisor child=kura reason=server_start_failed]".to_owned(),
+            "[supervisor child=torii reason=private]".to_owned(),
+            format!("[supervisor child={} reason=panicked]", "s".repeat(49)),
+        ] {
+            let summary = summarize_peer_stderr(&invalid).expect("sanitized fallback");
+            assert_eq!(summary.preview, "supervisor exit details unavailable");
+        }
     }
     #[test]
     fn summarize_peer_stderr_truncates_to_tail_lines() {

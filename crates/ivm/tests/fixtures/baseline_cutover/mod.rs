@@ -5,7 +5,7 @@
 use norito::core::{Header, crc64_fallback};
 
 #[path = "../../../../iroha_data_model/tests/fixtures/abi_v1_hash.rs"]
-mod golden;
+pub(crate) mod golden;
 
 pub(crate) fn source(mut original: String) -> String {
     for row in include_str!("accounts.tsv").lines() {

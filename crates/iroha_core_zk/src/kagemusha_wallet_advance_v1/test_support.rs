@@ -397,6 +397,29 @@ pub(super) fn bootstrap_capsule_variant(
     capsule_for(f, statement, [0; 32], 0x61)
 }
 
+/// Structural Send used only for provider publication and recovery tests.
+#[cfg(test)]
+pub(super) fn send_after_bootstrap(
+    fixture: &WalletFixtureV1,
+    bootstrap: &KagemushaWalletRecoveryCapsuleV1,
+) -> KagemushaWalletRecoveryCapsuleV1 {
+    let mut statement = next_capsule(fixture, bootstrap).body().statement;
+    // Send consumes the actual predecessor lineage, unlike the ArchiveSent seed.
+    statement.lineage_pending_outgoing_root =
+        bootstrap.body().successor_state.core.pending_outgoing_root;
+    statement.effect = KagemushaWalletEffectV1::Send {
+        credit_id: field_value(7),
+        receiver_wallet_id: [9; 32],
+        send_ordinal: 0,
+        amount: 1,
+        fee: 0,
+        request: field_value(8),
+        accepted_lower_ms: 0,
+        accepted_upper_ms: 0,
+    };
+    capsule_for(fixture, statement, bootstrap.custody_digest(), 5)
+}
+
 /// `ArchiveSent` capsule following `previous`.
 pub(super) fn next_capsule(
     f: &WalletFixtureV1,
@@ -486,6 +509,8 @@ pub(super) enum AnchorWriteV1 {
     reason = "Independent simulator fault switches compose across custody failure scenarios."
 )]
 pub(super) struct FakeStateV1 {
+    #[cfg(test)]
+    pub(super) model_irreversible_send: bool,
     /// Payment keys by slot.
     pub(super) keys: BTreeMap<KagemushaWalletSlotIdV1, SigningKey>,
     /// Seed of the next generated key.
@@ -581,10 +606,19 @@ pub struct FakePlatformV1 {
 }
 
 impl FakePlatformV1 {
+    /// Explicit premise of the host-only positive monetary journey.
+    #[cfg(test)]
+    pub(crate) fn with_irreversible_send_model(self) -> Self {
+        self.with(|state| state.model_irreversible_send = true);
+        self
+    }
+
     /// Fake platform with `policy` whose next generated key is `signing_key(next_key_seed)`.
     pub fn new(policy: KagemushaWalletAnchorPolicyV1, next_key_seed: u8) -> Self {
         Self {
             state: Arc::new(Mutex::new(FakeStateV1 {
+                #[cfg(test)]
+                model_irreversible_send: false,
                 keys: BTreeMap::new(),
                 next_key_seed,
                 anchors: BTreeMap::new(),
@@ -626,6 +660,32 @@ impl FakePlatformV1 {
                 guard: None,
             })),
         }
+    }
+
+    /// Arm a one-shot signing refusal after real selection, without failing the key probe.
+    #[cfg(test)]
+    pub(crate) fn refuse_next_signature(&self) {
+        self.with(|state| state.sign_fault_at = Some(state.sign_calls));
+    }
+
+    /// Count successful and refused signature attempts on this simulated platform.
+    #[cfg(test)]
+    pub(crate) fn signature_attempts(&self) -> usize {
+        self.with(|state| state.sign_calls)
+    }
+
+    /// Simulate an equally new but conflicting keychain item on an isolated device copy.
+    #[cfg(test)]
+    pub(crate) fn conflicting_anchor_copy(&self, slot: &KagemushaWalletSlotIdV1) -> Self {
+        let copy = self.fork(None);
+        copy.with(|state| {
+            let bytes = state.anchors.get_mut(slot).expect("anchored slot");
+            let mut anchor = super::anchor::KagemushaWalletAnchorV1::decode(bytes).unwrap();
+            assert!(anchor.named);
+            anchor.marker_file_digest[0] ^= 1;
+            *bytes = anchor.encode().unwrap();
+        });
+        copy
     }
 
     /// Keychain power-loss model: the last applied anchor write of every slot is lost, as if
@@ -735,6 +795,10 @@ impl FakePlatformV1 {
 }
 
 impl KagemushaWalletPlatformV1 for FakePlatformV1 {
+    #[cfg(test)]
+    fn models_irreversible_send(&self) -> bool {
+        self.with(|state| state.model_irreversible_send)
+    }
     fn key_recover_generation_reply(
         &self,
         slot: &KagemushaWalletSlotIdV1,

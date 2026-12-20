@@ -1214,10 +1214,43 @@ def test_crypto_dispatch_is_optional_and_macos_only() -> None:
     """Only parallel crypto needs the macOS synchronous work queue."""
     crypto = _guarded_document("iroha_crypto")
     assert _guarded_errors("iroha_crypto", crypto) == []
-    assert crypto["features"]["rayon"] == ["dep:rayon", "dep:dispatch"]
+    assert crypto["features"]["rayon"] == ["dep:rayon", "dep:dispatch", "soranet_pq/rayon"]
+    changed = copy.deepcopy(crypto)
+    changed["features"]["rayon"].remove("soranet_pq/rayon")
+    assert any(
+        "feature `rayon` must be" in error and "soranet_pq/rayon" in error
+        for error in _guarded_errors("iroha_crypto", changed)
+    )
     assert "dispatch" not in crypto["dependencies"]
     macos = crypto["target"]['cfg(target_os = "macos")']["dependencies"]
     assert macos["dispatch"]["optional"] is True
+
+
+def test_mldsa_metal_is_an_explicit_daemon_opt_in() -> None:
+    """Keep the Apple backend behind the daemon's explicit Metal aggregate."""
+    crypto = _guarded_document("iroha_crypto")
+    assert _guarded_errors("iroha_crypto", crypto) == []
+    assert "mldsa-metal" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_crypto"]
+    assert "iroha_crypto/mldsa-metal" in _guarded_document("irohad_lib")["features"]["accel-metal"]
+    apple = crypto["target"]['cfg(all(target_os = "macos", target_arch = "aarch64"))']
+    for name in ("objc2", "objc2-foundation", "objc2-metal"):
+        assert name not in crypto["dependencies"]
+        assert apple["dependencies"][name]["optional"] is True
+
+    for member in ("pqc", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"):
+        changed = copy.deepcopy(crypto)
+        changed["features"]["mldsa-metal"].remove(member)
+        assert any(
+            "feature `mldsa-metal` must be" in error
+            for error in _guarded_errors("iroha_crypto", changed)
+        ), member
+
+    changed = copy.deepcopy(crypto)
+    changed["features"]["node-crypto"].append("mldsa-metal")
+    assert any(
+        "explicit opt-in feature `mldsa-metal` is reachable from `default`" in error
+        for error in _guarded_errors("iroha_crypto", changed)
+    )
 
 
 def test_bls_requires_explicit_arrayvec_dependency_forwarding() -> None:

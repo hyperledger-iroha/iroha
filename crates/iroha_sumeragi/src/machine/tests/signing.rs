@@ -185,6 +185,7 @@ fn det_prepare_context_restart_reservation_alone_is_uncertified() {
         Box::new(h.v.crypto.clone()),
         h.budget.clone(),
         h.now,
+        &[],
     )
     .unwrap();
     assert!(signer.prepares.lock().unwrap().is_empty());
@@ -1037,4 +1038,37 @@ fn det_ct3_genuine_matching_pqc_reproposes_without_fresh_clock_owner() {
         action,
         Action::BuildPayload { .. } | Action::RecoverProposalAdmission { .. }
     )));
+}
+
+#[test]
+fn delayed_prepare_replay_retries_aggregation_refusal() {
+    let mut h = H::new(4, pick::set_a(0));
+    let block = h.block(0, b"held");
+    let proposal = h.proposal(0, &block, None);
+    h.deliver(h.leader(0), WireMessage::Proposal(Box::new(proposal)));
+    let own = votes_of(&h.exec_all(), VoteKind::Prepare)[0];
+    h.core.acknowledge_prepare(own);
+    h.enter_view(2);
+    for peer in h.others(2, &[]) {
+        h.deliver(
+            peer,
+            WireMessage::Vote(h.vote(VoteKind::Prepare, peer, 0, &block)),
+        );
+    }
+    assert_eq!(h.core.prepare_replay.votes.len(), 3);
+    h.core.crypto = Box::new(RefusingAggregation(h.v.crypto.clone()));
+    let actions = h.tick(500);
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        Action::LocalFault(LocalFault::AggregationFailed { view: 0, .. })
+    )));
+    assert!(
+        !sent(&actions)
+            .iter()
+            .any(|(_, m)| matches!(m, WireMessage::Qc(_)))
+    );
+    assert_eq!(h.core.prepare_replay.votes.len(), 3);
+    h.core.crypto = Box::new(h.v.crypto.clone());
+    assert!(sent(&h.tick(500)).iter().any(|(_, m)| matches!(m,
+        WireMessage::Qc(qc) if qc.view == 0 && qc.value() == own.value())));
 }

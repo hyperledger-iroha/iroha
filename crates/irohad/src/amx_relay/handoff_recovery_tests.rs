@@ -538,3 +538,487 @@ async fn fresh_relayer_recovers_independent_native_handoffs_after_two_epochs_and
         "recovery requires no unrelated successor block"
     );
 }
+
+#[tokio::test]
+async fn cold_later_reservation_allows_read_only_reauthentication_of_prior_handoff() {
+    use crate::amx_relay::{CustodyError, HandoffOrder, ScanPosition};
+
+    let (mut global, mut target) = roots();
+    let original = |chain: &CertifiedTestChain, height| {
+        let view = chain.state().view();
+        let mut job = amx_relays(&view, height).unwrap();
+        let intent = job.complete_next().unwrap().unwrap();
+        let hash = instruction_digest(intent.instruction()).unwrap();
+        let position = ScanPosition::from_descriptor(intent.descriptor(), hash).unwrap();
+        assert!(position.boundary);
+        (position, hash, intent.into_parts().1)
+    };
+    let (early, early_hash, first) = original(&global, 10);
+    let signed = target.sign(&payer(), [first.clone()], 2_999);
+    assert_eq!(target.commit_at(3_000, vec![signed]), vec![true]);
+    global.advance_to_npos_pre_boundary_fixture();
+    global.commit(Vec::new());
+    let (late, late_hash, second) = original(&global, 20);
+    let early_effect = handoff_effect(&first).unwrap();
+    let late_effect = handoff_effect(&second).unwrap();
+    // Interrupt after reserving both slots for the later boundary, before its
+    // workflow has signed anything. Neither slot can be evicted on cold start.
+    let writer = recovery_ledger(&target, 1);
+    drop(
+        writer
+            .begin_observation(
+                late.identity,
+                late_hash,
+                None,
+                late_effect,
+                Observation::Admit,
+            )
+            .unwrap(),
+    );
+    let mut reader = recovery_ledger(&target, 1);
+    reader.custody = writer.custody.reopen_for_test();
+    drop(writer);
+    let later_records = || {
+        let effect = late_effect.unwrap();
+        [
+            PendingKind::HandoffCarrier(effect),
+            PendingKind::Handoff(effect),
+        ]
+        .map(|kind| {
+            let key = PendingKey {
+                source_plan: late.identity,
+                instruction: late_hash,
+                kind,
+            };
+            let record = reader.custody.load(&Slot::Pending(key)).unwrap().unwrap();
+            assert_eq!(record.progress, Progress::Reserved);
+            record.digest
+        })
+    };
+    let saved = later_records();
+    let mut order = HandoffOrder::default();
+    let mut scan = HistoricalHandoff::default();
+    // The first read authenticates only genesis. The next pass authenticates
+    // the original successful transaction at height two under the same genesis.
+    for observed in [false, true] {
+        order.restart_scan();
+        assert!(order.permits(early));
+        assert!(
+            !reader
+                .has_pending(early.identity, early_hash, early_effect)
+                .unwrap()
+        );
+        let refused = reader
+            .begin_observation(
+                early.identity,
+                early_hash,
+                None,
+                early_effect,
+                Observation::Admit,
+            )
+            .err()
+            .expect("later handoff occupies both slots");
+        assert!(matches!(
+            refused.downcast_ref::<CustodyError>(),
+            Some(CustodyError::Capacity)
+        ));
+        let applied = scan.applied(&reader, early.identity, &first).await.unwrap();
+        assert_eq!(
+            applied, observed,
+            "cold route must reauthenticate the earlier successful handoff without evicting the later pair"
+        );
+        order.observed(early, applied);
+        assert_eq!(order.permits(late), observed);
+        assert_eq!(later_records(), saved);
+        assert!(reader.source_plan.lock().unwrap().is_none());
+    }
+    assert!(scan.0.is_none());
+    assert!(
+        !reader
+            .has_pending(early.identity, early_hash, early_effect)
+            .unwrap()
+    );
+    assert!(!scan.applied(&reader, late.identity, &second).await.unwrap());
+    let resumed = reader
+        .begin_observation(
+            late.identity,
+            late_hash,
+            None,
+            late_effect,
+            Observation::Reopen,
+        )
+        .unwrap();
+    assert!(
+        scan.applied(&reader, early.identity, &first).await.is_err(),
+        "an active original owner excludes a second observer"
+    );
+    drop(resumed);
+    assert_eq!(later_records(), saved);
+    assert_eq!(
+        participant_epoch(&target),
+        1,
+        "observation never submits the later carrier"
+    );
+    assert_eq!(target.height(), 2);
+
+    // A fresh volatile scan must not infer a successful effect from an unrelated
+    // certified height, from the upper scan bound or from the local reservation.
+    let mut foreign =
+        iroha_data_model::sumeragi_finality::test_fixtures::NativeFinalityFixture::start(
+            "foreign-prior-handoff",
+        );
+    let body = foreign.block_with_submitted_work(foreign.next_header());
+    let bad = foreign.certify(body);
+    let genesis = build_proof(&target.state().view(), 1).unwrap();
+    reader.source = Arc::new(NativeSource([(1, genesis), (2, bad)].into()));
+    assert!(!scan.applied(&reader, early.identity, &first).await.unwrap());
+    assert!(scan.applied(&reader, early.identity, &first).await.is_err());
+    assert!(scan.0.is_none());
+}
+
+// Use real source coordinates for the interrupted Settle and the earlier Prepare
+// competing for its slot. A target filter must yield exactly one delivery per cut.
+fn delivery(
+    source: &CertifiedTestChain,
+    height: u64,
+    target: &CertifiedTestChain,
+) -> iroha_core::query::native_receipts::NativeAmxRelayIntentV1 {
+    let view = source.state().view();
+    let mut read =
+        iroha_core::query::native_receipts::amx_relays_to(&view, height, target.network_id())
+            .unwrap();
+    let intent = read.complete_next().unwrap().unwrap();
+    assert_eq!(intent.descriptor().target_instance(), target.instance().0);
+    assert!(read.complete_next().unwrap().is_none());
+    intent
+}
+
+const BANKS: [DataSpaceId; 2] = [FIRST, DataSpaceId::new((1_u64 << 40) + 118)];
+
+#[inline(never)]
+fn paid_decision() -> (CertifiedTestChain, [CertifiedTestChain; 2]) {
+    use iroha_data_model::{
+        isi::{Log, sumeragi_amx::BeginAmxV1},
+        sumeragi_amx::{AmxLegV1, AmxTransactionV1, AmxTransferLegV1},
+    };
+    let owner = global_config().genesis_key;
+    let mut global = CertifiedTestChain::start(global_config()).unwrap();
+    let bootstrap = global.sign(
+        &owner,
+        [Log::new(
+            iroha_logger::Level::INFO,
+            "authenticate Global genesis".into(),
+        )
+        .into()],
+        1_499,
+    );
+    assert_eq!(global.commit_at(1_500, vec![bootstrap]), vec![true]);
+    let mut banks = BANKS.map(|id| CertifiedTestChain::start(private_config(&global, id)).unwrap());
+    assert_ne!(banks[0].network_id(), banks[1].network_id());
+    let registrations = BANKS.into_iter().zip(&banks).map(|(dataspace, bank)| {
+        RegisterAmxDataspaceV1 {
+            dataspace,
+            instance: bank.instance().0,
+            anchor: norito::encode_canonical(
+                &authenticated_genesis(bank.genesis())
+                    .unwrap()
+                    .into_parts()
+                    .0,
+            )
+            .unwrap(),
+        }
+        .into()
+    });
+    let register = global.sign(&owner, registrations, 1_999);
+    assert_eq!(global.commit_at(2_000, vec![register]), vec![true]);
+
+    let asset = |id| {
+        AssetId::with_scope(
+            principal(),
+            account(&payer()),
+            AssetBalanceScope::Dataspace(id),
+        )
+    };
+    let transaction = AmxTransactionV1 {
+        legs: BANKS
+            .into_iter()
+            .map(|dataspace| AmxLegV1 {
+                dataspace,
+                payload: norito::encode_canonical(&AmxTransferLegV1 {
+                    source: asset(dataspace),
+                    destination: account(&receiver()),
+                    amount: 100_u32.into(),
+                })
+                .unwrap(),
+            })
+            .collect(),
+        deadline: global.height() + 20,
+        expires_at_ms: global
+            .committed(global.height())
+            .block_time_ms()
+            .checked_add(
+                iroha_data_model::sumeragi_amx::amx_max_time_window_ms(
+                    global
+                        .state()
+                        .view()
+                        .world()
+                        .parameters()
+                        .sumeragi()
+                        .block_cadence_ms()
+                        .get(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        nonce: [0xA9; 32],
+    };
+    let transaction_id = transaction.id().unwrap();
+    for (dataspace, bank) in BANKS.into_iter().zip(&mut banks) {
+        let approval = AmxDebitApprovalV1 {
+            global_network: global.network_id(),
+            participant_network: bank.network_id(),
+            participant_instance: bank.instance().0,
+            dataspace,
+            transaction_id,
+            debited_asset: asset(dataspace),
+        };
+        let grant = Grant::account_permission(approval.permission().unwrap(), account(&receiver()));
+        let signed = bank.sign(&payer(), [grant.into()], 2_499);
+        assert_eq!(bank.commit_at(2_500, vec![signed]), vec![true]);
+    }
+    let begin = global.sign(&owner, [BeginAmxV1 { transaction }.into()], 2_999);
+    assert_eq!(
+        global.commit_at(3_000, vec![begin]),
+        vec![true],
+        "Global Begin: {:?}",
+        global
+            .committed(4)
+            .block()
+            .network_output_at(0)
+            .map(|(_, output)| &output.result)
+    );
+    for bank in &mut banks {
+        let prepare = delivery(&global, 4, bank);
+        let signed = bank.sign(&receiver(), [prepare.into_parts().1], 3_999);
+        assert_eq!(
+            bank.commit_at(4_000, vec![signed]),
+            vec![true],
+            "Prepare: {:?}",
+            bank.committed(3)
+                .block()
+                .network_output_at(0)
+                .map(|(_, output)| &output.result)
+        );
+    }
+    let prepared = banks
+        .iter()
+        .map(|bank| delivery(bank, 3, &global).into_parts().1);
+    let decision = global.sign(&owner, prepared, 4_999);
+    assert_eq!(
+        global.commit_at(5_000, vec![decision]),
+        vec![true],
+        "Global Decision: {:?}",
+        global
+            .committed(5)
+            .block()
+            .network_output_at(0)
+            .map(|(_, output)| &output.result)
+    );
+    (global, banks)
+}
+
+// The locator supplies only a height. Every successful outcome must come from the
+// original proof stream, one certified block at a time, without another dispatch.
+struct SettlementHistory {
+    history: Arc<dyn Source>,
+    carrier: HashOf<SignedTransaction>,
+    height: u64,
+    reads: Arc<Mutex<Vec<u64>>>,
+}
+impl Source for SettlementHistory {
+    fn locate(&self, hash: HashOf<SignedTransaction>) -> WorkflowFuture<'_, Result<Location>> {
+        assert_eq!(hash, self.carrier);
+        Box::pin(async { Ok(Location::Observed(Some(self.height))) })
+    }
+    fn applied_height(&self) -> WorkflowFuture<'_, Result<u64>> {
+        self.history.applied_height()
+    }
+    fn proof(&self, height: NonZeroU64) -> WorkflowFuture<'_, Result<ProofInput>> {
+        self.reads.lock().unwrap().push(height.get());
+        self.history.proof(height)
+    }
+}
+
+fn assert_payment(bank: &CertifiedTestChain, dataspace: DataSpaceId, settled: bool) {
+    use iroha_core::state::StorageReadOnly;
+    use iroha_data_model::{nexus::FeeDebitSource, sumeragi_amx::AmxOutcomeV1};
+    let view = bank.state().view();
+    let world = view.world();
+    let native = norito::encode_canonical(world.sumeragi_amx_participant()).unwrap();
+    let native = norito::decode_canonical::<Option<NativeAmxParticipantStateV1>>(&native)
+        .unwrap()
+        .unwrap();
+    assert_eq!(native.escrows.len(), 1);
+    assert_eq!(
+        native.escrows[0].settled,
+        settled.then_some(AmxOutcomeV1::Commit)
+    );
+    let balance = |definition, owner| {
+        let id = AssetId::with_scope(definition, owner, AssetBalanceScope::Dataspace(dataspace));
+        world
+            .assets()
+            .get(&id)
+            .map_or_else(Quantity::zero, |a| a.as_ref().clone())
+    };
+    assert_eq!(balance(principal(), account(&payer())), 900_u32.into());
+    assert_eq!(
+        balance(principal(), native.custody),
+        Quantity::from(if settled { 0_u32 } else { 100 })
+    );
+    assert_eq!(
+        balance(principal(), account(&receiver())),
+        Quantity::from(if settled { 100_u32 } else { 0 })
+    );
+    assert_eq!(bank.height(), if settled { 4 } else { 3 });
+    // The receiver carries Prepare and Settle. Only the owner pays for the grant.
+    let mut expected = Quantity::from(1_000_000_u32);
+    for height in 3..=bank.height() {
+        let block = bank.committed(height);
+        let (_, output) = block.block().network_output_at(0).unwrap();
+        let fee = output.result.nexus_fee_receipt().unwrap();
+        fee.validate_for_network_input(block.block().network_entrypoint_at(0).unwrap(), height)
+            .unwrap();
+        assert_eq!(
+            fee.debit_source,
+            FeeDebitSource::Account(account(&receiver()))
+        );
+        assert_eq!(fee.fee_asset_id, fee_asset());
+        let charge = Quantity::from(2_u64.checked_add(fee.schedule.gas_used).unwrap());
+        assert_eq!(fee.fee_amount, charge);
+        expected = expected.checked_sub(&charge).unwrap();
+    }
+    assert_eq!(balance(fee_asset(), account(&receiver())), expected);
+}
+
+#[tokio::test]
+async fn paid_settlement_reopens_under_single_slot_backpressure() {
+    use crate::amx_relay::{CustodyError, debit_approval, plan};
+    let (global, [mut first, mut second]) = paid_decision();
+    assert_payment(&first, FIRST, false);
+    assert_payment(&second, BANKS[1], false);
+    let original = |height| {
+        let intent = delivery(&global, height, &first);
+        let digest = instruction_digest(intent.instruction()).unwrap();
+        let id = plan(intent.descriptor(), digest)
+            .unwrap()
+            .request_context_digest;
+        let approval = debit_approval(intent.descriptor(), intent.instruction()).unwrap();
+        (id, digest, approval, intent.into_parts().1)
+    };
+    let (pending, prepare, approval, _) = original(4);
+    assert!(approval.is_some());
+    let (plan_id, settle, none, instruction) = original(5);
+    assert!(none.is_none());
+    let mut writer = recovery_ledger(&first, 1);
+    writer.custody =
+        PendingCustody::for_test_with_capacity(&writer.original, writer.authority.clone(), 1);
+    let lease = writer
+        .begin_observation(plan_id, settle, None, None, Observation::Admit)
+        .unwrap();
+    let signed = first.sign(&receiver(), [instruction], 5_999);
+    writer.fee_payment = signed.fee_payment_intent().clone();
+    let identity = |tx: &SignedTransaction| TransactionIdentityV1 {
+        signed_transaction_hash: *Hash::from(tx.hash()).as_ref(),
+        entrypoint_hash: *Hash::from(tx.hash_as_entrypoint()).as_ref(),
+    };
+    let id = identity(&signed);
+    writer
+        .check_signed(&signed.encode_wire_v1().unwrap(), &id)
+        .unwrap();
+    writer.select_carrier_identity(&id).await.unwrap();
+    assert_eq!(first.commit_at(6_000, vec![signed]), vec![true]);
+    // Interrupt after actual execution, before a single destination proof reaches the owner.
+    drop(lease);
+    let mut custody = writer.custody.reopen_for_test();
+    drop(writer);
+
+    // The other participant can finish while the first route's only slot is held.
+    let other = delivery(&global, 5, &second);
+    let signed = second.sign(&receiver(), [other.into_parts().1], 5_999);
+    assert_eq!(second.commit_at(6_000, vec![signed]), vec![true]);
+    assert_payment(&second, BANKS[1], true);
+
+    let mut restored = CertifiedTestChain::start(private_config(&global, FIRST)).unwrap();
+    restored.replay_from(&first).unwrap();
+    assert_payment(&restored, FIRST, true);
+    // The older Prepare was independently delivered. Re-observe it only after
+    // the original Settle has authenticated and retired its own signed slot.
+    for (height, key, instruction, consent) in [
+        (4, plan_id, settle, None),
+        (3, pending, prepare, approval.clone()),
+    ] {
+        let committed = restored.committed(height);
+        let carrier = committed.block().external_transactions().next().unwrap();
+        let expected = identity(carrier);
+        if height == 4 {
+            assert_eq!(expected, id);
+        }
+        for next in 1..=height {
+            let mut ledger = recovery_ledger(&restored, 1);
+            ledger.custody = custody;
+            ledger.fee_payment = carrier.fee_payment_intent().clone();
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            ledger.source = Arc::new(SettlementHistory {
+                history: ledger.source,
+                carrier: carrier.hash(),
+                height,
+                reads: reads.clone(),
+            });
+            if height == 4 {
+                let error = ledger
+                    .begin_observation(pending, prepare, approval.clone(), None, Observation::Admit)
+                    .unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<CustodyError>(),
+                    Some(CustodyError::Capacity)
+                ));
+                assert!(!ledger.has_pending(pending, prepare, None).unwrap());
+            }
+            let mode = if height == 3 && next == 1 {
+                Observation::Admit
+            } else {
+                Observation::Reopen
+            };
+            let lease = ledger
+                .begin_observation(key, instruction, consent.clone(), None, mode)
+                .unwrap();
+            let outcome = ledger.committed_outcome(&expected).await;
+            assert_eq!(*reads.lock().unwrap(), [next], "{outcome:?}");
+            assert_eq!(
+                ledger.authorize_new_identity().await.unwrap_err().code,
+                WorkflowErrorCode::EvidenceUnavailable
+            );
+            if next < height {
+                assert!(
+                    matches!(outcome, CommittedOutcome::ReadFailed { .. }),
+                    "{outcome:?}"
+                );
+                assert!(ledger.finish_observation(&lease).await.is_err());
+                assert!(ledger.has_pending(key, instruction, None).unwrap());
+            } else {
+                assert_eq!(
+                    outcome,
+                    CommittedOutcome::Applied {
+                        block_height: Some(height)
+                    }
+                );
+                ledger.finish_observation(&lease).await.unwrap();
+                assert!(!ledger.has_pending(key, instruction, None).unwrap());
+            }
+            drop(lease);
+            custody = ledger.custody.reopen_for_test();
+        }
+    }
+    assert_payment(&restored, FIRST, true);
+    assert_eq!(global.height(), 5);
+}

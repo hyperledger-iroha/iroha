@@ -266,8 +266,9 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "KAGEMUSHA Spartan module name, instruction wire IDs and Norito payload schema names for verifier installation, activation and Unload.",
+        reason: "KAGEMUSHA ordinary redemption and Spartan module names, instruction wire IDs and Norito payload schema names for verifier installation, activation and Unload.",
         literals: &[
+            r"iroha.kagemusha.redemption.v1",
             r"iroha.kagemusha.spartan.Activate.v1",
             r"iroha.kagemusha.spartan.InstallPrograms.v1",
             r"iroha.kagemusha.spartan.Unload.v1",
@@ -785,6 +786,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         ],
     },
     OtherDomains {
+        usage: Use::Record,
+        reason: "The redemption attribution digest binds one canonical payout to its scheme, asset and scoped reserve. The World ledger authenticates the row.",
+        literals: &[r"iroha:kagemusha:redemption-attribution:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "The redemption count namespace addresses a single root-local ledger row. Its value is independent of the row contents.",
+        literals: &[r"iroha:kagemusha:redemption-count:v1\0"],
+    },
+    OtherDomains {
         usage: Use::Seed,
         reason: "KAGEMUSHA ledger lookup identifiers: a fixed custody-index key, receipt-indexed ordinary Load event paths, and derived reserve-asset and reserve-definition keys. They address exact identities in the committed ledger; they neither commit State contents nor establish finality, signing authority or completion",
         literals: &[
@@ -792,6 +803,14 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:kagemusha:ordinary-load-event-path:v1\0",
             r"iroha:kagemusha:reserve-asset:v1\0",
             r"iroha:kagemusha:reserve-definition:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Fixed subscription identifiers. The NFT and nominal due time identify one settlement reference across retries. The one-shot trigger also binds the subscriber, plan, billing period, wake time and failure count.",
+        literals: &[
+            r"iroha:subscription:fixed:receipt:v1",
+            r"iroha:subscription:fixed:trigger:v1",
         ],
     },
     OtherDomains {

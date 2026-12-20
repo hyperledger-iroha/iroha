@@ -277,6 +277,32 @@ pub fn verify_private_swap_stark_v1(
     verify_proof_managed_note_stark_v1(&Adapter::new(resolved.statement()), proof)
 }
 
+#[test]
+#[ignore = "programmable-oracle privacy experiment for the two public swap schedules"]
+fn apx1_full_transcript_model_replay() {
+    use super::{ledger, relation};
+    use iroha_private_swap_math::Direction;
+
+    for (direction, visits, label) in [
+        (Direction::BaseIn, PROFILE_MAX_VISITS_V1, "APX1 base in"),
+        (Direction::QuoteIn, 1, "APX1 quote in"),
+    ] {
+        let (statement, _) = relation::tests::fixture_v1(direction, visits);
+        let (input, config) = ledger::tests::ledger_inputs_v1(&statement);
+        let resolved = ledger::resolve_private_swap_statement_v1(&input, &config)
+            .expect("ledger resolves the public swap");
+        let adapter = Adapter::new(resolved.statement());
+        quotient_mask_audit::assert_public_only_simulation_with_verifier_v1(
+            &adapter,
+            label,
+            |bytes| {
+                assert_eq!(bytes.len(), 2_529_520);
+                verify_private_swap_stark_v1(&resolved, bytes)
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 pub(super) fn trace_rows_v1(
     s: &PrivateSwapStatementV1,

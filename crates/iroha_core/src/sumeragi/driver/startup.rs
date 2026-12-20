@@ -554,6 +554,7 @@ where
                                 return;
                             };
                             let kernel = Kernel::start(KernelStart {
+                                body_custody,
                                 local: start.local,
                                 init: start.init,
                                 allocation_budget: start.allocation_budget,
@@ -567,7 +568,6 @@ where
                             drop(startup);
                             match kernel {
                                 Ok((mut kernel, _)) => {
-                                    kernel.set_body_custody(body_custody);
                                     kernel
                                         .exec
                                         .bind_release_waker(shared.wake.clone().into_waker());

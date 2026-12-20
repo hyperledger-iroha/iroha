@@ -14,6 +14,8 @@ pub(crate) mod profile;
 pub(crate) mod projection;
 /// Exact, privacy-safe public return decoding.
 pub mod return_value;
+/// Governed fixed-price subscription callbacks.
+pub mod subscription_billing;
 use crate::state::WorldReadOnly;
 use iroha_crypto::Hash;
 use iroha_data_model::{

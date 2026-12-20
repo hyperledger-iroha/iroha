@@ -70,10 +70,8 @@ pub(super) fn fixture_with_world(
     world: World,
     seed_count: usize,
 ) -> (CertifiedTestChain, Vec<NativeReplaySeed>, AssetId) {
-    assert!(seed_count > 0);
     let mut config = TestChainConfig::new(world, 1_000);
     config.clock_bootstrap_in_genesis = true;
-    let genesis_account = AccountId::new(config.genesis_key.public_key().clone());
     let domain =
         iroha_model_base::domain::DomainId::try_new("replay-principal", "universal").unwrap();
     let definition =
@@ -94,6 +92,23 @@ pub(super) fn fixture_with_world(
         Mint::asset_quantity(100_u32, asset.clone()).into(),
         Mint::asset_quantity(10_u32, AssetId::new(definition, BOB_ID.clone())).into(),
     ];
+    let (mut chain, seeds) = chain_with_seeds(config, seed_count);
+    let transaction = chain.sign(
+        &ALICE_KEYPAIR,
+        [Transfer::asset_quantity(asset.clone(), 3_u32, BOB_ID.clone()).into()],
+        1_099,
+    );
+    assert_eq!(chain.commit_at(1_100, vec![transaction]), [true]);
+    (chain, seeds, asset)
+}
+
+/// Capture replay inputs on the original pre-genesis State, before executing any payment.
+pub(super) fn chain_with_seeds(
+    config: TestChainConfig,
+    seed_count: usize,
+) -> (CertifiedTestChain, Vec<NativeReplaySeed>) {
+    assert!(seed_count > 0);
+    let genesis_account = AccountId::new(config.genesis_key.public_key().clone());
     let prepared = CertifiedTestChain::prepare(config).unwrap();
     let seeds = (0..seed_count)
         .map(|_| {
@@ -106,14 +121,7 @@ pub(super) fn fixture_with_world(
             .unwrap()
         })
         .collect();
-    let mut chain = CertifiedTestChain::from_prepared(prepared).unwrap();
-    let transaction = chain.sign(
-        &ALICE_KEYPAIR,
-        [Transfer::asset_quantity(asset.clone(), 3_u32, BOB_ID.clone()).into()],
-        1_099,
-    );
-    assert_eq!(chain.commit_at(1_100, vec![transaction]), [true]);
-    (chain, seeds, asset)
+    (CertifiedTestChain::from_prepared(prepared).unwrap(), seeds)
 }
 fn inventory(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {

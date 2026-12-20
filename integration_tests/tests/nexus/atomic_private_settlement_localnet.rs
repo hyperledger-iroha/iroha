@@ -77,7 +77,7 @@ use iroha::{
         },
         parameter::{FastpqSourcePolicyV1, Parameter, system::SumeragiParameters},
         permission::Permission,
-        prelude::{FindAssetById, FindAssets, FindPermissionsByAccountId},
+        prelude::{FindAssetById, FindPermissionsByAccountId},
         privacy::{
             IVM_PRIVATE_NOTE_MAX_INPUTS_V1, IVM_PRIVATE_NOTE_MAX_OUTPUTS_V1,
             IvmPrivateNoteLimitsV1, PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1,
@@ -87,7 +87,6 @@ use iroha::{
             PrivacyRuntimeProtocolIdV1, PrivacyRuntimeProtocolLimitsV1,
             PrivateSettlementPolicyUpdateV1, PrivateSettlementPolicyV1,
         },
-        query::block::prelude::FindBlocks,
         sumeragi_lanes::{SumeragiFixedLane, SumeragiLaneMember, SumeragiLanePolicy},
         transaction::{
             FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction,
@@ -4075,7 +4074,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             &network,
             &runtime,
             receipt.finalized_height,
-            FinalityObservationV1::LiveTransport,
+            FinalityObservationV1::LiveTransport(None),
             Some((&evidence_root, "finality-before")),
         )?;
         evidence_files.extend(files);
@@ -4275,7 +4274,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             &network,
             &runtime,
             receipt.finalized_height,
-            FinalityObservationV1::Restored(finality.anchor),
+            FinalityObservationV1::Restored(&finality.anchor),
             Some((&evidence_root, "finality-after")),
         )?;
         ensure!(

@@ -14459,20 +14459,46 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             })
         });
         value_to_instruction(canonical).expect("parse canonical account registration");
+        for field in [
+            "id",
+            "controller",
+            "metadata",
+            "label",
+            "uaid",
+            "opaque_ids",
+        ] {
+            let mut incomplete = account_json.clone();
+            incomplete
+                .as_object_mut()
+                .expect("account JSON object")
+                .remove(field)
+                .expect("required canonical field");
+            let error = value_to_instruction(norito_json!({
+                "Register": norito_json!({
+                    "Account": incomplete
+                })
+            }))
+            .expect_err("missing account field must be rejected");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert_eq!(
+                error.reason,
+                format!("invalid Register.Account: JSON error: missing field `{field}`")
+            );
+        }
         let account_id = account_json
             .get("id")
             .cloned()
             .expect("serialized account id");
-        let defaults = norito_json!({
+        let id_only = norito_json!({
             "Register": norito_json!({
                 "Account": norito_json!({
                     "id": account_id
                 })
             })
         });
-        let error = value_to_instruction(defaults).expect_err("native account requires metadata");
+        let error = value_to_instruction(id_only)
+            .expect_err("an account id alone cannot register an account");
         assert_eq!(error.status, napi::Status::InvalidArg);
-        assert!(error.reason.contains("metadata"));
         let mut unknown_account_json = account_json.clone();
         unknown_account_json
             .as_object_mut()

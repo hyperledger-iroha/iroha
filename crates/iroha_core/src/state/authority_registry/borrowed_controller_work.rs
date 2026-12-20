@@ -19,6 +19,22 @@ pub(in crate::state) fn prepay_account_id<E>(
     prepay(ACCOUNT_ID_LEN)
 }
 
+/// A well-formed single-key commitment with an unassigned curve byte.
+/// Ownership checks can compare the ID without admitting a signing algorithm.
+#[cfg(test)]
+pub(in crate::state) fn unassigned_curve_account() -> AccountId {
+    use iroha_data_model::account::{AccountAlgorithmError, AccountIdBytes};
+
+    let mut bytes = iroha_test_samples::ALICE_ID.id_bytes().to_array();
+    bytes[1] = 0xff;
+    let account = AccountId::from_id_bytes(AccountIdBytes::parse(&bytes).unwrap());
+    assert_eq!(
+        account.single_key_algorithm(),
+        Err(AccountAlgorithmError::UnassignedCurve(0xff))
+    );
+    account
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -40,12 +56,31 @@ mod tests {
     }
 
     #[test]
+    fn unassigned_curve_fixture_changes_only_the_clear_curve_byte() {
+        let account = unassigned_curve_account();
+        assert_eq!(
+            account.class(),
+            iroha_data_model::account::AccountClass::SingleKey
+        );
+        assert_eq!(account.curve_id(), Some(0xff));
+        assert_ne!(account, *ALICE_ID);
+        let mut bytes = account.id_bytes().to_array();
+        bytes[1] = ALICE_ID.curve_id().unwrap();
+        assert_eq!(bytes, ALICE_ID.id_bytes().to_array());
+    }
+
+    #[test]
     fn account_work_is_one_fixed_prepayment_for_every_class() {
         let protocol = AccountId::protocol(
             iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
             &[b"borrowed controller work"],
         );
-        for account in [ALICE_ID.clone(), multisig(), protocol] {
+        for account in [
+            ALICE_ID.clone(),
+            multisig(),
+            protocol,
+            unassigned_curve_account(),
+        ] {
             let mut total = 0;
             let mut calls = 0;
             assert_eq!(

@@ -88,7 +88,7 @@ fn asset_home_starts_for_test(
                         asset_definition_id: asset_definition_id.clone(),
                         account_id: wallet.clone(),
                         amount: Quantity::from(5_u32),
-                        expected_link_revision: 1,
+                        expected_link_revision: 2,
                         expected_policy_revision: 1,
                     },
                     fi_account_id: fi.clone(),
@@ -908,7 +908,7 @@ fn seed_asset_home_fi_rows_for_test(
         reference_digest: [9; 32],
         fi_revision: 1,
         attestation_revision: 1,
-        revision: 1,
+        revision: 2,
         enabled: true,
         controller: None,
         waterfall: false,
@@ -929,6 +929,22 @@ fn seed_asset_home_fi_rows_for_test(
         daily_spend_limit: Some(Quantity::from(5_u32)),
         daily_outgoing_limit: Some(Quantity::from(7_u32)),
     };
+    // The original transfer used the revision-one waterfall controller.
+    // Keep its full execution frame even after the wallet switches to a
+    // direct link. Both read products must still exceed one source row.
+    let address = iroha_data_model::smart_contract::ContractAddress::derive(
+        app.state.network_id_ref(),
+        wallet,
+        911,
+        DataSpaceId::UNIVERSAL,
+    )
+    .expect("original FI controller address");
+    let original_link = AssetFiLinkV1 {
+        controller: Some(address.clone()),
+        waterfall: true,
+        revision: 1,
+        ..link.clone()
+    };
     let receipt = AssetFiTransferReceiptV1 {
         asset_incarnation: incarnation,
         network: *app.state.network_id_ref(),
@@ -938,11 +954,17 @@ fn seed_asset_home_fi_rows_for_test(
                 .expect("canonical FI transfer"),
         ),
         instruction,
-        authority: wallet.clone(),
-        controller: None,
+        authority: address.subject_id(),
+        controller: Some(
+            iroha_data_model::asset::fi_link::AssetFiTransferControllerV1 {
+                subject: address.subject_id(),
+                address,
+                entrypoint: "settle".into(),
+            },
+        ),
         fi: fi_row.clone(),
         attestation: attestation.clone(),
-        link: link.clone(),
+        link: original_link,
         uid: [7; 32],
         uid_policy_revision: 1,
         uid_policy_hash: Hash::new(b"torii::asset-home-uid-policy"),

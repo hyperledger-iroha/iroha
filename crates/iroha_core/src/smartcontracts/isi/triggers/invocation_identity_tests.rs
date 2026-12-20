@@ -501,7 +501,7 @@ fn trigger_use_commits_complete_declared_contract_invocation() {
 #[test]
 fn trigger_use_authority_rekey_changes_action_and_calls_without_growing_descriptor() {
     use iroha_data_model::{
-        account::{MultisigMember, MultisigPolicy},
+        account::{AccountController, MultisigMember, MultisigPolicy},
         block::{
             BlockHeader,
             execution_output::{PipelineEventPositionV1, PipelineInvocationV1, TimeInvocationV1},
@@ -540,27 +540,32 @@ fn trigger_use_authority_rekey_changes_action_and_calls_without_growing_descript
         .execution_call_hash(proposal)
         .unwrap()
     };
+    let key = |seed| {
+        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone()
+    };
+    let single = AccountController::single(key(0x31));
     let members = [0x61, 0x62]
         .into_iter()
-        .map(|seed| {
-            MultisigMember::new(
-                KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
-                    .public_key()
-                    .clone(),
-                1,
-            )
-            .unwrap()
-        })
+        .map(|seed| MultisigMember::new(key(seed), 1).unwrap())
         .collect();
-    let replacement = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());
+    let multisig = AccountController::multisig(MultisigPolicy::new(2, members).unwrap());
+    // A larger controller still commits to a fixed-width trigger authority.
     assert!(
+        norito::encode_canonical(&multisig).unwrap().len()
+            > norito::encode_canonical(&single).unwrap().len()
+    );
+    let original = single.account_id().unwrap();
+    let replacement = multisig.account_id().unwrap();
+    assert_ne!(original, replacement);
+    assert_eq!(
+        norito::encode_canonical(&original).unwrap().len(),
         norito::encode_canonical(&replacement).unwrap().len()
-            > norito::encode_canonical(&authority(0x31)).unwrap().len()
     );
     // Exercise the actual Set rekey mutation, not a fabricated descriptor hash.
     // Account rekey authorization remains the enclosing State instruction's job.
-    tx.replace_account_id(&authority(0x31), &replacement)
-        .unwrap();
+    tx.replace_account_id(&original, &replacement).unwrap();
     tx.replace_account_id(&authority(0x32), &replacement)
         .unwrap();
     assert_eq!(tx.time_triggers.get(&time).unwrap().authority, replacement);

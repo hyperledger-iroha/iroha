@@ -1,4 +1,6 @@
 //! Subscription metadata schemas for trigger-based billing.
+pub mod fixed;
+
 use crate::{
     AssetDefinitionId, DeriveJsonDeserialize, DeriveJsonSerialize, account::AccountId, nft::NftId,
     trigger::TriggerId,

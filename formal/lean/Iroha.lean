@@ -546,6 +546,7 @@ import Iroha.Isi.Privacy.WalletPackInstall
 import Iroha.Isi.Privacy.WalletPackTypes
 import Iroha.Isi.Privacy.WalletPackage
 import Iroha.Isi.Privacy.WalletRecords
+import Iroha.Isi.Privacy.WalletRedemption
 import Iroha.Isi.Privacy.WalletRegister
 import Iroha.Isi.Privacy.WalletRequest
 import Iroha.Isi.Privacy.WorldAssets

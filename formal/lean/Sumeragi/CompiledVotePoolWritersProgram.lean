@@ -57,6 +57,6 @@ def poolInsertCallers : List (String × Insert) := [
 ]
 
 /-- The functions that borrow `Core.votes` immutably (reads; `pool_insert` also writes). -/
-def readers : List String := ["intake.rs::proposal_evidence", "votes.rs::on_vote", "votes.rs::pool_insert", "votes.rs::try_form_qc", "votes.rs::retry_certificates", "mod.rs::footprint"]
+def readers : List String := ["intake.rs::proposal_evidence", "votes.rs::on_vote", "votes.rs::pool_insert", "votes.rs::try_form_qc", "votes.rs::retry_certificates", "mod.rs::footprint", "prepare_replay.rs::dispatched_prepare", "prepare_replay.rs::acknowledge_prepare"]
 
 end Sumeragi.CompiledVotePoolWritersProgram

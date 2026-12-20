@@ -731,16 +731,43 @@ fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
     use crate::gossiper::{GossipRoute, GossipTransaction};
     use crate::queue::{RoutingDecision, RoutingPlan};
     use iroha_crypto::{Algorithm, CryptoOperation};
-    use iroha_data_model::transaction::TransactionEntrypoint;
+    use iroha_data_model::{
+        account::{Account, AccountController},
+        isi::{InstructionBox, Register, frame_instruction_payload, framed_instruction_payload},
+        transaction::{FeePaymentIntent, TransactionBuilder, TransactionEntrypoint},
+    };
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
     use norito::{codec::Encode as _, core as ncore};
 
-    let (signed, _) = crate::gossiper::tests::build_transaction("unavailable gossip key parser");
-    let item = GossipTransaction::from(signed);
-    let original_frame = item.payload();
-    let view = ncore::from_bytes_view(&original_frame).unwrap();
+    // The authority is a commitment. An explicit registration carries a
+    // typed key that the actual lazy transaction decoder must parse.
+    let key = BOB_KEYPAIR.public_key();
+    let registration: InstructionBox = Register::account(
+        Account::new((*BOB_ID).clone())
+            .with_controller(Some(AccountController::single(key.clone()))),
+    )
+    .into();
+    let (wire_id, instruction) = framed_instruction_payload(&registration).unwrap();
+    let signed = TransactionBuilder::new(
+        crate::gossiper::tests::test_network_id(),
+        (*ALICE_ID).clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([registration.clone()])
+    .sign(ALICE_KEYPAIR.private_key());
+    let original_frame = GossipTransaction::from(signed).payload();
+    let outer = ncore::from_bytes_view(&original_frame).unwrap();
+    let view = ncore::from_bytes_view(&instruction).unwrap();
     let flags = view.flags();
     assert_eq!(flags, ncore::default_encode_flags());
-    let key = iroha_test_samples::ALICE_KEYPAIR.public_key();
+    assert_eq!(outer.flags(), flags);
+    let mut frames = outer
+        .as_bytes()
+        .windows(instruction.len())
+        .enumerate()
+        .filter_map(|(i, bytes)| (bytes == instruction).then_some(i));
+    let start = frames.next().expect("the signed registration frame");
+    assert!(frames.next().is_none());
     let encoded_key = key.encode();
     let (_, key_payload) = key.try_to_bytes().unwrap();
     let mut algorithm_offset = None;
@@ -756,17 +783,17 @@ fn actual_lazy_gost_decode_preserves_capability_outcome_and_source_ownership() {
         .enumerate()
         .filter_map(|(offset, bytes)| (bytes == encoded_key).then_some(offset))
         .collect::<Vec<_>>();
-    assert!(
-        !matches.is_empty(),
-        "fixture must reach the actual authority key decoder"
-    );
+    assert_eq!(matches.len(), 1, "one typed controller key");
     let reframe = |tag| {
         let mut payload = view.as_bytes().to_vec();
-        for &offset in &matches {
-            payload[offset + algorithm_offset] = tag;
-        }
-        ncore::frame_bare_with_header_flags::<TransactionEntrypoint>(&payload, flags).unwrap()
+        payload[matches[0] + algorithm_offset] = tag;
+        let replacement = frame_instruction_payload(wire_id, &payload).unwrap();
+        assert_eq!(replacement.len(), instruction.len());
+        let mut entrypoint = outer.as_bytes().to_vec();
+        entrypoint[start..start + instruction.len()].copy_from_slice(&replacement);
+        ncore::frame_bare_with_header_flags::<TransactionEntrypoint>(&entrypoint, flags).unwrap()
     };
+    assert_eq!(reframe(key.algorithm() as u8), *original_frame);
     // The unchanged lengths and fresh checksum form an actual canonical codec input.
     // Parser availability precedes cryptographic key validation; no validity of the
     // deliberately retagged key or its signature is claimed by this readiness test.

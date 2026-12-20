@@ -13,7 +13,7 @@
 //! The [`BodyLedger`] counts the exact stored record bytes of every body of an unapplied height
 //! (the store's own measure) and splits the capacity by [`CustodyClass`], the core's answer:
 //! - `Proposal` (wanted, named by no certificate) uses the capacity less a reserve of
-//!   [`RESERVE_RECORDS`] maximum records kept free for certificate-named bodies;
+//!   [`RESERVE_RECORDS`] maximum records and leaves that many entry slots for certified bodies;
 //! - `Certified` and `Committed` use the whole capacity;
 //! - the `Committed` body of the next height to apply may exceed it by one record, so the node
 //!   can always apply, and applying prunes.
@@ -32,8 +32,9 @@
 //! unsigned. To bound the history of released bodies, newly stored bodies inherit the highest
 //! signed view forgotten at their height. Bodies already held retain their individual signed-view
 //! bounds. The views come from every routed `PersistSafety`
-//! (a reservation counts, signed or not). A body the store held at start counts as signed at
-//! an unknown view and is kept until apply. The release is queued only once the record is
+//! (a reservation counts, signed or not). A restored body counts as signed at an unknown view
+//! unless the sole signing key's authenticated record bounds all reservations at its height.
+//! The release is queued only once the record is
 //! durable, so a crash never leaves this node a signer above its durable lock without the body.
 //! Every later lock certifies a committed block (§7.5), so its commit-view Prepare signers never
 //! release it (`formal/lean/Sumeragi/BodyRetention.lean`).
@@ -256,7 +257,7 @@ impl BodyLedger {
     /// The ledger of a store holding `custody`.
     pub fn new(custody: BodyCustody) -> Self {
         let mut ledger = Self {
-            capacity: custody.capacity,
+            capacity: custody.capacity.clone(),
             record: 0,
             entries: BTreeMap::new(),
             total: 0,
@@ -266,12 +267,31 @@ impl BodyLedger {
             locks: BTreeMap::new(),
             released: 0,
         };
-        for (height, hash, bytes) in custody.stored {
-            ledger.store(height, hash, bytes);
-            // A restarted node no longer knows at which views it signed these bodies.
-            ledger.signed.insert((height, hash), UNKNOWN_VIEW);
-        }
+        ledger.attach(custody, None);
         ledger
+    }
+
+    /// Attach the files found at startup to the already routed Core actions. A
+    /// checked ceiling covers the files of one height, including a deleted file
+    /// that might be fetched again. Neither attachment nor a ceiling releases a
+    /// body. Only a subsequent durable decision can do that.
+    pub(super) fn attach(&mut self, custody: BodyCustody, ceiling: Option<(u64, u64)>) {
+        self.capacity = custody.capacity;
+        #[cfg(all(test, sumeragi_core_mutation = "HC992"))]
+        self.locks.clear();
+        let ceiling = ceiling.filter(|_| !cfg!(all(test, sumeragi_core_mutation = "HC991")));
+        if let Some((height, view)) = ceiling {
+            let absent = self.absent_signed.entry(height).or_insert(view);
+            *absent = (*absent).max(view);
+        }
+        for (height, hash, bytes) in custody.stored {
+            self.store(height, hash, bytes);
+            let view = ceiling
+                .filter(|(h, _)| *h == height)
+                .map_or(UNKNOWN_VIEW, |(_, view)| view);
+            let bound = self.signed.entry((height, hash)).or_insert(view);
+            *bound = (*bound).max(view);
+        }
     }
 
     /// Size the capacity for the committed `max_block_bytes` (a sized store's limit only
@@ -311,7 +331,17 @@ impl BodyLedger {
         }
         #[cfg(all(test, sumeragi_core_mutation = "HC823"))]
         let _ = next;
-        if self.entries.len() >= MAX_STORED_BODIES {
+        // Even very small proposals must leave enough *entries* to use the byte
+        // reserve. Keep the slots independent of certificate churn and provenance:
+        // a recovered file of unknown signing view may survive until application.
+        let entries = if class == CustodyClass::Proposal
+            && !cfg!(all(test, sumeragi_core_mutation = "HC990"))
+        {
+            MAX_STORED_BODIES - RESERVE_RECORDS as usize
+        } else {
+            MAX_STORED_BODIES
+        };
+        if self.entries.len() >= entries {
             return false;
         }
         let cap = self.cap();
@@ -898,6 +928,44 @@ mod tests {
         );
     }
 
+    /// A restored Commit may already have routed a record before the
+    /// inventory is attached. Its failed reservations must still be fenced.
+    #[test]
+    fn attach_preserves_startup_barriers_and_failed_reservations() {
+        let mut ledger = BodyLedger::default();
+        let (old, reserved, active, other) = (h(1), h(2), h(3), h(4));
+        let record = record(5, Some((9, reserved)), Some((8, active)));
+        route(&mut ledger, 17, None, &record);
+        ledger.attach(
+            BodyCustody {
+                capacity: BodyCapacity::fixed(1000),
+                stored: vec![(5, old, 10), (5, reserved, 10), (6, other, 10)],
+            },
+            Some((5, 9)),
+        );
+        assert_eq!(
+            ledger.awaited_locks(),
+            1,
+            "attachment must preserve queued record sequences"
+        );
+        assert!(ledger.durable(16, 0, |_, _| false).is_empty());
+        assert!(ledger.durable(17, 0, |_, _| false).is_empty());
+        let mut next = record;
+        next.lock = Some(qc(5, 10, active));
+        route(&mut ledger, 18, None, &next);
+        assert_eq!(
+            ledger.durable(18, 0, |_, _| false),
+            vec![(5, vec![old, reserved])],
+            "a strictly higher durable lock clears the verified restart ceiling"
+        );
+        assert_eq!(ledger.total(), 10);
+        assert!(ledger.holds(6, &other));
+        ledger.store(5, old, 10);
+        next.lock = Some(qc(5, 9, active));
+        route(&mut ledger, 19, None, &next);
+        assert!(ledger.durable(19, 0, |_, _| false).is_empty());
+    }
+
     /// A single stalled height can release arbitrarily many signed candidates. A later
     /// acquisition must respect their forgotten views without keeping one entry per hash.
     #[test]
@@ -961,6 +1029,44 @@ mod tests {
         ledger.store(5, kept, 10);
         route(&mut ledger, 516, None, &record(5, None, None));
         assert_eq!(ledger.durable(516, 0, |_, _| false), vec![(5, vec![kept])]);
+    }
+
+    /// HC990: tiny signed proposals cannot consume the six slots needed to receive
+    /// certificate-named bodies. Restart restores the exact count even without provenance.
+    #[test]
+    fn fresh_entries_leave_certified_slots_across_restart() {
+        let mut ledger = ledger(u64::MAX);
+        let fresh = MAX_STORED_BODIES - usize::try_from(RESERVE_RECORDS).unwrap();
+        for i in 0..fresh {
+            let mut bytes = [0; 32];
+            bytes[..8].copy_from_slice(&u64::try_from(i).unwrap().to_le_bytes());
+            assert!(ledger.admits(CustodyClass::Proposal, false, 1, 0));
+            ledger.store(2, Hash32(bytes), 1);
+        }
+        let mut restarted = BodyLedger::new(BodyCustody {
+            capacity: BodyCapacity::fixed(u64::MAX),
+            stored: ledger
+                .entries
+                .iter()
+                .map(|(&(height, hash), &len)| (height, hash, len))
+                .collect(),
+        });
+        restarted.record = M;
+        for state in [&mut ledger, &mut restarted] {
+            assert!(
+                !state.admits(CustodyClass::Proposal, false, 1, 0),
+                "tiny fresh proposals must leave six certified entries"
+            );
+            for i in 0..RESERVE_RECORDS {
+                assert!(state.admits(CustodyClass::Certified, false, M, i * M));
+                state.store(3, h(u8::try_from(i).unwrap()), M);
+            }
+            assert_eq!(state.len(), MAX_STORED_BODIES);
+            assert!(!state.admits(CustodyClass::Certified, false, 1, 0));
+            assert!(state.admits(CustodyClass::Committed, true, M, 0));
+            state.retire_through(2);
+            assert!(state.admits(CustodyClass::Proposal, false, M, 0));
+        }
     }
 
     /// Tiny bodies cannot grow the ledger without bound; the next applied body is exempt.

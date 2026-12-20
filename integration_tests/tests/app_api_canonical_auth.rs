@@ -1,5 +1,5 @@
 //! App API canonical request auth smoke test: GET + POST endpoints accept the canonical signed
-//! header set (`X-Iroha-Account`/`X-Iroha-Signature`/`X-Iroha-Timestamp-Ms`/`X-Iroha-Nonce`) over
+//! account, signer public key, signature, timestamp and nonce headers over
 //! the exact-network canonical method/path/query/body envelope plus freshness metadata.
 use eyre::Result;
 use integration_tests::sandbox;
@@ -7,8 +7,9 @@ use iroha_crypto::Signature;
 use iroha_test_network::NetworkBuilder;
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR};
 use iroha_torii::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method, Uri,
-    canonical_network_request_signature_message, filter::ListQuery, signature_header_value,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
+    Uri, canonical_network_request_signature_message, canonical_public_key_header_value,
+    filter::ListQuery, signature_header_value,
 };
 use norito::json::Value as JsonValue;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -37,6 +38,11 @@ fn app_api_accepts_canonical_headers_for_get_and_post() -> Result<()> {
     let http = integration_tests::http::client();
     let account_literal = ALICE_ID.to_string();
     let account_header = ALICE_ID.to_canonical_hex()?;
+    let signer_header = canonical_public_key_header_value(ALICE_KEYPAIR.public_key())?;
+    assert_eq!(
+        signer_header,
+        iroha::client::canonical_request_public_key_header_value(ALICE_KEYPAIR.public_key())?
+    );
     assert!(account_header.is_ascii());
     assert!(account_header.starts_with("0x"));
     assert!(
@@ -78,6 +84,10 @@ fn app_api_accepts_canonical_headers_for_get_and_post() -> Result<()> {
     assets_headers.insert(
         HeaderName::from_bytes(HEADER_ACCOUNT.as_bytes())?,
         HeaderValue::from_str(&account_header)?,
+    );
+    assets_headers.insert(
+        HeaderName::from_bytes(HEADER_PUBLIC_KEY.as_bytes())?,
+        HeaderValue::from_str(&signer_header)?,
     );
     assets_headers.insert(
         HeaderName::from_bytes(HEADER_SIGNATURE.as_bytes())?,
@@ -140,6 +150,10 @@ fn app_api_accepts_canonical_headers_for_get_and_post() -> Result<()> {
     tx_headers.insert(
         HeaderName::from_bytes(HEADER_ACCOUNT.as_bytes())?,
         HeaderValue::from_str(&account_header)?,
+    );
+    tx_headers.insert(
+        HeaderName::from_bytes(HEADER_PUBLIC_KEY.as_bytes())?,
+        HeaderValue::from_str(&signer_header)?,
     );
     tx_headers.insert(
         HeaderName::from_bytes(HEADER_SIGNATURE.as_bytes())?,

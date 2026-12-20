@@ -13,6 +13,7 @@ Canonical codec, signature, hash, capacity arithmetic, and filesystem operations
 can refuse are input boundaries. A failed visit grants no authority to dispatch. -/
 
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn begin_observation(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::pub(super) fn has_pending(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) enum PendingKind {
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn handoff_group(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn admit(&mut self, key:
@@ -145,6 +146,35 @@ theorem batch_quota {cap inv r next} (before : Quota cap inv)
     | some mid =>
       have second : admit cap mid (.handoff g) = some next := by simpa [stage,keys,first] using ok
       exact retained_quota (retained_quota before first) second
+
+/-- An observation holds the original route lease. The inventory is read under
+that lease. Earlier discovery is a scheduling hint and supplies no presence
+evidence. Either member suffices to repair an interrupted handoff pair. -/
+def reopen (cap : Nat) (inv : List Key) (r : Request) : Option (List Key) :=
+  if (keys r).any (fun k => decide (k ∈ inv)) then stage cap inv r else none
+
+/-- A retired group cannot consume a fresh slot on the pending pass. Every
+successful reopening has a present original and satisfies the usual quota. -/
+theorem reopen_original {cap inv r next} (before : Quota cap inv)
+    (ok : reopen cap inv r = some next) :
+    (∃ k ∈ keys r, k ∈ inv) ∧ Quota cap next := by
+  unfold reopen at ok
+  split at ok
+  next held =>
+    refine ⟨?_, batch_quota before ok⟩
+    simpa using held
+  next => contradiction
+
+theorem reopen_ordinary (cap : Nat) (inv : List Key) (s : Source) :
+    reopen cap inv (.ordinary s) =
+      if Key.ordinary s ∈ inv then some inv else none := by
+  by_cases h : Key.ordinary s ∈ inv <;> simp [reopen, stage, keys, admit, h]
+
+theorem reopen_pair (cap : Nat) (inv : List Key) (g : Group) :
+    reopen cap inv (.pair g) =
+      if Key.carrier g ∈ inv ∨ Key.handoff g ∈ inv then stage cap inv (.pair g) else none := by
+  simp only [reopen, keys, List.any_cons, List.any_nil, Bool.or_false,
+    Bool.or_eq_true, decide_eq_true_eq]
 
 /-- Existing ordinary slots, including a full pool, cannot consume either reserved
 handoff place. Each subset of the exact original pair also passes the dry run. -/

@@ -7,7 +7,8 @@ key/trust and collision-resistant hashes. The cut model uses same-directory Unix
 It distinguishes a process exit from loss of unsynced directory metadata. Its persistence
 assumption is atomic old-or-new replacement of an existing previously durable file,
 and durability after successful file and directory sync. Media loss and hostile rollback
-are outside those assumptions. -/
+are outside those assumptions. The native step gates the attempt before inventory.
+RelayHistoricalHandoff.publication_gate models this shared check. -/
 
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn open(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn read_body(
@@ -20,6 +21,8 @@ are outside those assumptions. -/
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn bind_signed_identity(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::pub(super) fn rebind_after_durable_rejected_attempt(
 -- Rust: crates/irohad/src/amx_relay/pending_custody.rs::fn publish_body(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn decode_checked(
+-- Rust: crates/irohad/src/amx_relay/ledger.rs::fn verify_step(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn advance_native(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn carrier_block(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn select_carrier_identity_native(

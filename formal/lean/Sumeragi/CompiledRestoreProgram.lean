@@ -4,7 +4,7 @@ import Sumeragi.TipWindow
 dev-profile MIR. Do not edit.
 
 `Core::restore` and the pure helpers it and `restore_round` call. The record's
-signing payload (`proposal_signature`, `prepare`, `prepare_signature`) is not
+signing payload (`proposal_signature`, `prepare`, `prepare_signature`, `first_prepare`) is not
 read by these functions except through the signature observations of
 `CoreView`; it is the type parameter `σ`. -/
 namespace Sumeragi.CompiledRestore
@@ -41,7 +41,7 @@ structure RecordedTimeout where
   deriving DecidableEq, Repr
 
 /-- `safety::SafetyRecord` with the fields read here in Rust order; `signing`
-holds `proposal_signature`, `prepare` and `prepare_signature`. -/
+holds `proposal_signature`, `prepare`, `prepare_signature` and `first_prepare`. -/
 structure Record (σ : Type) where
   instanceId : Nat
   epoch : Nat

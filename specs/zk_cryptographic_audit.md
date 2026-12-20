@@ -1118,6 +1118,293 @@ identities. Use the new identities at fresh genesis. A network that already
 selects an earlier definition requires a new governed definition and selection.
 The rotated profiles still require source-bound network qualification.
 
+#### Repeated-use review contract for ZK-AUDIT-37
+
+Fix a finite attempt budget A and a total classical oracle-query budget q
+across all attempts, including preparatory queries, aborted attempts and
+retries. Count a fresh proving call once, even when its witness, statement
+or caller repeats. Retransmission of identical completed bytes is publicly
+linkable and uses the original transcript. Allow the observer to choose the
+next valid statement after each response. Auxiliary information may depend
+on witnesses and prior views but must be supplied to both experiments with
+the same joint law and no access to fresh or future prover coins. Compare
+histories with equal public inputs and permitted auxiliary information.
+
+* Public inputs include the exact compiled relation, layout, statement,
+  chain and consensus binding, exposed counts, commitments, roots,
+  nullifiers, fees and ciphertexts where present. APZ1 binds the manifest
+  intent and leg context. APX1 publishes its visit schedule. PQA1 separately
+  exposes the authorization key, digest and signature discussed in finding 38.
+  These fields can link attempts. This experiment makes no claim about the
+  hiding of the public inputs themselves.
+* In order, replay the geometry and statement binding, base root, copy and
+  profile challenges, auxiliary root, constraint weights, composition and
+  offset roots, DEEP point and translated openings, DEEP mixing weights,
+  FRI roots and folding challenges, terminal, grinding and distinct queries.
+  Reuse coincident trace rows and authenticate each minimal frontier. Derive
+  every FRI answer and the entire terminal from one masked batch polynomial.
+  The four private roots require consistent answers to old and new oracle
+  queries. See `apz1_simulator.rs` and `quotient_mask_audit.rs` in
+  `crates/iroha_core_privacy/src/privacy_engines`. The two-seed IPS1, PQS1,
+  APZ1 and APX1 replays verify both proofs against one extended table and
+  refuse altered offset answers. Successful verification must use all four
+  distinct programmed inputs per proof. APZ1 uses its public intent verifier.
+  APX1 uses its public verifier on ledger-resolved statements for a four-visit
+  base input and a one-visit quote input, each with its own two-proof history.
+  The first seed is replayed on the same public input before programming.
+  The bytes and all four input-answer pairs must match. APZ1's public
+  statement can change between runs because its audit capsule uses fresh
+  hybrid encryption randomness. The replay reports the public input digest.
+  A single model experiment owns the table through its fixed-hash controls.
+  The test-only `apz1_rom_model/history.rs` charges aborted
+  and successful attempts and repeated observer queries. A separate forced
+  prequery at one final compression must reject the whole proposed set of
+  four answers. The table holds at most 4A + q answers. It models explicit
+  observer calls at final private compressions only. It does not track
+  arbitrary internal queries of a SHA3 implementation.
+* For each fixed set of k distinct positions, k ≤ 137, the three
+  Vandermonde maps have rank k each. At x the last three block shifts
+  are triangular in the boundary evaluations with diagonal −1, so rank
+  is 3k. The first block is fixed by the AIR sum and those three shifts.
+  At k = 137 this leaves 414 − 411 = 3 dimensions. A fresh direct sum
+  across attempts gives rank 3Σkᵢ, conditional on recomposed answers for
+  exogenous positions. A repeat of the same masks at the same positions
+  gives no additional rank. This linear calculation alone cannot condition
+  on hashes, a success event or Fiat–Shamir choices depending on the masks.
+* Each caller must provide a private independent cryptographic stream per
+  concurrent attempt, or consume successive unused portions of one secure
+  stream serially. A retry must never restore a pre-attempt RNG snapshot.
+  The health check examines an initial 64-byte block and poisons a failed
+  stream. It cannot recognize a repeated healthy seed. Expose no partial
+  transcript on failure. Include observable failure classes, retry counts,
+  lengths and scheduling in the observer view. Charge any difference in
+  their distributions, including witness-dependent failures, to the bound.
+
+#### Conditional adaptive opening argument
+
+Condition on a common public observer tape. Consider **only** a sequence
+of openings chosen from previous openings, with the same recomposed value
+at every queried point in the two experiments. A query identifies a
+prover invocation and point. Within an invocation the raw answers at a
+repeated position must agree. The points need not be fixed in advance.
+
+For point x, put t = x^18294. Write Δⱼ for the right raw block minus the
+left raw block. To translate left masks into right masks set
+
+```text
+d₂ = Δ₃
+d₁ = Δ₂ + t d₂
+d₀ = Δ₁ + t d₁
+```
+
+Adding these amounts to the three mask evaluations adjusts the right
+answers by (t d₀, t d₁ − d₀, t d₂ − d₁, −d₂). The common recomposition
+gives Δ₀ + t d₀ = 0. For each invocation independently, interpolate
+the d values at its at most 137 distinct positions and pad the resulting
+polynomials with zeros to 138 coefficients. The correction depends on the
+selected path and the two fixed raw response functions. It cannot depend
+on hidden mask coefficients in any other way. Swapping experiments
+negates the correction on that same path.
+
+[The Lean replay and coupling lemmas](../formal/lean/Iroha/Privacy/AdaptiveOpenings.lean)
+prove that path agreement forces the same later choices and that the
+path-dependent translations are mutual inverses given those local
+hypotheses. Thus independent uniform coefficient tapes have identical
+opening views in this restricted experiment. [The executable Fp4 replay](../scripts/formal/note_adaptive_openings.py)
+instantiates the correction on synthetic answers for two interleaved
+attempts, each with a repeated opening, 136 distinct coset positions and
+one extension point. Reusing the mask tape instead exposes the raw
+difference at a shared position. The replay does not instantiate an AIR.
+Neither result couples a commitment or a Fiat–Shamir challenge chosen
+from data outside this restricted view.
+
+If each fresh programming input has at least m bits of conditional
+min-entropy given the observer's entire prior history and the previous
+programmed inputs, its chance of matching a particular prior input is
+at most 2^−m. A union bound over four private roots per attempted proof
+charges at most min(1, 4A(q + 4A − 1)2^−m) for these collisions when A ≥ 1.
+The experiment must count all inputs to the relevant oracle, including
+internal queries made before programming. The bound concerns prior
+queries only. The 48-byte label size alone supplies no such conditional
+entropy guarantee. Later queries into unopened subtrees require their
+own analysis.
+
+The [per-attempt inventory](../crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark/mask_inventory.rs)
+charges separate canonical draws for the base and auxiliary trace,
+the adjacent boundaries and the independent FRI offset. Each budget is
+consumed once. Boundary accounting observes samples **after** XOR with
+the profile stream. It charges rejections against the per-element
+attempt cap without treating them as coefficients. Returning a phase
+with fewer draws or consuming another draw after exhaustion fails before
+a candidate is issued. Both prover and verifier check the 136 derived
+post-grinding indices for distinctness and domain membership and check
+the reserved mask dimension. The aggregate verifier still checks the
+actual proof against this schedule, including its Merkle openings.
+The DEEP point is derived separately and excluded from the coset.
+
+For native widths b and a the successful release-profile draw count in
+base-field elements is
+
+```text
+N = 976(b + a) + 4(3 × 138 + 18,431) = 976(b + a) + 75,380.
+```
+
+The source supplies at most 64 + 8 × 16 × N bytes to these samplers
+including the independent SHAKE seed, before any reservoir rounding.
+PQA1 requests another 64 bytes for the authorization hedge.
+Condition on independent uniform input words even after the prior
+history and whitening seed. Each rejection then has probability
+(2³²−1)/2⁶⁴. A union bound for exhausting the 16 attempts for any
+of N elements in each of A attempts is at most min(1, A N 2⁻⁵¹²).
+This concerns field sampling alone. Health checks, grinding,
+transcript rejection, host failures and selective aborts need separate
+accounting. Counting draws cannot detect a cloned or rewound source,
+prove independence, or attest how a remote proof was produced.
+
+The initial health test conditions the actual mask tape. The first
+64 bytes are replayed as draws. In PQA1 a second healthy block, different
+from the first, is reserved for the authorization hedge before that replay.
+For independent uniform source bytes let H = 2²⁵⁶ be the number of possible
+halves, M = H² and c = 256. There are 2cH − c² prefixes with a constant
+half. Every prohibited period divides 32, and period 32 itself is prohibited.
+This excludes exactly H − c further prefixes with equal nonconstant halves.
+With G = M − (2cH − c² + H − c), the refusal probabilities are
+
+```text
+h  = 1 − G/M                       for one health test
+h₂ = 1 − G(G − 1)/M²               for the PQA1 pair
+```
+
+The pair test alone leaves G − 1 partners per healthy first block.
+PQA1 also rejects a zero derived seed. Let Z count the healthy hedge
+blocks with a zero digest under the selected purpose. The complete
+number of accepted ordered pairs is (G − Z)(G − 1). A first block
+whose own digest is zero has G − Z eligible partners and another
+healthy first block has G − Z − 1. Uniformity over accepted first
+blocks cannot be inferred from the pair test alone. The [finite tape
+model](../formal/lean/Iroha/Privacy/NoteSampler.lean) proves this
+total in `hedgeMass` and gives a small nonuniform example. It leaves
+Z symbolic.
+
+Couple an unfiltered, uncapped sampler and the checked sampler on the
+same fresh raw stream with the same allocation of the SHAKE seed and
+any hedge block. Up to refusal or exhaustion they use identical bytes.
+For A invocations with at most N draws each, a one-sided union bound
+before release selection is min(1, A(h₂ + Z(G − 1)/M² + N 2⁻⁵¹²)).
+Include this term for each side using the replacement. It covers
+neither other aborts nor oracle behavior.
+
+The inventory excludes the first eight accepted base-field coefficients
+from its spare-dimension check. Each accepted coefficient needs at least
+one 64-bit word. After those eight, the checked 64-byte prefix is spent,
+including when some words were rejected. Fix all eight values. The
+remaining 968 terms multiply X⁸ times the trace vanishing polynomial.
+Both factors are nonzero on the evaluation coset and the admitted DEEP
+points, including the next-row translates. For fixed public points,
+interpolation over the base field requires at most 272 coset coordinates
+and two extension-field values of degree at most four each. Equivalently,
+reduce modulo the distinct minimal polynomials of all points. Multiplication
+by the two factors is a unit in that quotient. Repeated positions and
+conjugate points impose dependent values. The quotient dimension is at
+most 280 and a spare coordinate remains. The [rank replay](../scripts/formal/note_adaptive_openings.py)
+checks 280 independent coordinates and one additional free coordinate
+on a public instance.
+
+The sampler model starts with independent uniform residual words even
+given the consumed prefix and all earlier history. `whiteningBijection`
+allows the XOR pad to depend on previous transformed words.
+`suffixCount` and `exactConditional` give the joint uniform law for
+successful field draws under per-position stopping constraints of
+positive mass. `capLoss` bounds exhaustion on a fresh tape. None of
+these statements conditions on proof release, observed commitments
+or an adaptive choice of openings in the actual transcript.
+
+The same model links rejection sampling to repeated attempts through
+`Fresh.coupled`. In each round use a fresh residual tape, paired on the
+transformed words actually tested for field membership. Each side acts
+on its own history and that tape. Require the two transitions to preserve
+the relation on **every tape that completes all draws**, from every
+related history. The caller must establish this premise independently.
+One failed draw consumes the loss allowance for that tape even if no
+external response is sent. For A attempts with at most 735,156 field
+elements each and a 16-word cap per element, `Fresh.registeredRetries`
+bounds the resulting unmatched fraction by A · 2⁻⁴⁹². This is the
+same field-exhaustion contribution as above. Count it once. The bound
+applies before release selection, excludes the conditioned prefix and
+does not pay for other failures, oracle programming or generator reuse.
+
+The full-domain IPS1 and PQA1 facade tests use two successive portions of
+one deterministic source per profile. Their fixtures consume 5,873,536
+and 5,873,600 bytes per call respectively, including reservoir rounding.
+Other tapes can require further rejection draws. Both PQA1 wrappers
+disclose the same public key. Replacing the inner proof of one with the
+other valid proof fails authorization under that key.
+
+The shared mask stream erases a partially filled destination and poisons
+the attempt if the source returns an error or unwinds. Dropping an
+unverified proof candidate erases its encoded buffer. Successful
+verification moves that buffer to the caller. These are local buffer
+guarantees and leave snapshot reuse and host leakage as separate risks.
+
+For a conditional composition bound, let εᵢ be an upper bound on the
+statistical distance of the next complete response **and residual oracle
+state needed by the continuation**, uniformly over reachable matching
+histories. Include adaptive interleaved queries and failures in that step,
+and pad an early stop by identical empty responses. Coupling until the first
+different step gives distance at most min(1, Σ εᵢ) by the union bound.
+For concurrent sessions the step must include every open session affected
+by programming, or use an equivalent interleaving argument. Replacing
+ideal private coins requires an additional joint generator advantage.
+This is a reduction with an unresolved hypothesis. The single-proof
+estimate in the private-note profile does not supply εᵢ.
+
+[The finite repeated-attempt proof](../formal/lean/Iroha/Privacy/AdaptiveOpenings.lean)
+uses dᵢ equiprobable tickets per round, including padding after a public
+stop. A joint transition must give each experiment its own prescribed
+distribution at every state pair, up to reordering the tickets. At every
+matched pair it may lose the relation on at most bᵢ tickets. Include the
+whole visible history in that relation as well as the residual state
+needed for future calls. The observer can choose each next call from that
+history. With D = ∏ dᵢ, `pairedMass` gives each experiment D tickets.
+Every still-matched history has at least max(0, dᵢ − bᵢ) matched
+continuations. The induction in `survivingTickets` therefore guarantees
+S = ∏ max(0, dᵢ − bᵢ) matched terminal tickets. No independence between
+attempts is required. The hypothesis must hold conditionally at every
+matched pair. For B = D − S, `adaptiveGap` bounds the absolute difference
+of terminal event counts by B. The `improvesUnion` theorem checks
+B ≤ Σ bᵢ (D/dᵢ).
+
+Conditioning on successful release or a selected stopping time can amplify
+the difference. Let one common visible rule retain m and n tickets and
+let x and y count hits among retained tickets. Applying the event bound
+also to complementary hits in the opposite direction gives
+|xn − ym| ≤ B min(m,n). Thus `selectedGap` bounds the conditional
+probability gap by min(1, B/max(m,n)) when both retained counts are
+positive. With zero retained tickets the conditional law is undefined.
+In the retry control, two rounds with four tickets and one possible
+mismatch per round leave nine matched tickets. Exactly seven of sixteen
+tickets stop with a disclosure, attaining the bound 7/16 before selection
+and 1 among successes. In another control, three and two tickets are
+retained with one mismatch. The conditional gap attains 1/3.
+A separate two-bit control distinguishes reuse despite identical
+single-call marginals. Neither control assigns the real prover any bᵢ
+or establishes a coupling of its hash or oracle state.
+
+Independent review must check the following before assigning a concrete bound.
+
+1. Couple unopened leaves, frontier labels and all previous oracle answers
+   through the first concealed query, including repeated and interleaved
+   statements. Bound conditioning on the complete FRI terminal and grinding.
+2. Bound sampling truncation, aborts, selective retries and all observable
+   errors. Verify host entropy isolation across concurrent calls, forks,
+   snapshots and restart. Audit timing, buffers, diagnostics and erasure
+   independently.
+3. Review the classical programmable-oracle argument separately from
+   concrete SHA3/SHAKE assumptions and quantum superposition queries.
+   Check exact compiled protocol and manifest admission, descriptor and
+   mask-domain substitutions, real repeated proofs, tampering, backend
+   parity and resource ceilings on the same source revision.
+
 ### ZK-AUDIT-38. PQ-MASP spends disclose a stable authorization key
 
 **Open for transaction-graph privacy (Medium).** PQA1 has no quotient of its

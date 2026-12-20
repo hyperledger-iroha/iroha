@@ -322,6 +322,9 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
         task::{Context, Waker},
     };
 
+    // A whole-pool wait also observes retired setup generations. Pin before
+    // with_worker constructs State so only the operation can wake this probe.
+    let _state_retirement = crossbeam_epoch::pin();
     publication_tests::with_worker(move |chain, worker, blocks, events| {
         let state = Arc::clone(&worker.context.state);
         let budget = state.ivm_execution_budget();
@@ -371,6 +374,13 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
                         .is_pending()
                 );
             }
+            crate::unit_test_support::exercise_fixture_reclamation();
+            assert!(
+                registrations[0]
+                    .poll_wait(&original_sources[0], &mut Context::from_waker(&wakers[0]))
+                    .is_pending(),
+                "setup reclamation must not satisfy the execution refund wait"
+            );
             sources = Some(original_sources);
             assert!(matches!(
                 overlay.try_publish_with_queue_fees(fees),

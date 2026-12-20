@@ -5,18 +5,14 @@ use std::{num::NonZeroUsize, time::Duration};
 
 use crate::{
     smartcontracts::isi::sccp::test_support::{
-        authority, blank_state, generation_fixture_data, header, sample_route,
+        authority, blank_state, generation_fixture_data, header, sample_route, start_sccp_chain,
     },
     state::World,
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
-use iroha_data_model::{
-    isi::sccp::InitializeSccpV1,
-    parameter::{Parameter, SumeragiParameter, system::SumeragiNposParameters},
-    sccp::{
-        outbound::{SccpOutboundMessageRecordV1, SccpOutboundStatusV1},
-        params::SccpParametersV1,
-    },
+use iroha_data_model::sccp::{
+    outbound::{SccpOutboundMessageRecordV1, SccpOutboundStatusV1},
+    params::SccpParametersV1,
 };
 use iroha_sccp::v1::{
     finality::verify_certificate,
@@ -49,56 +45,8 @@ pub(super) fn active_chain() -> CertifiedTestChain {
 // Every existing caller retains its original signed one-second cadence.
 fn active_chain_with_cadence(cadence: NonZeroU64) -> CertifiedTestChain {
     let mut config = TestChainConfig::new(World::new(), 1_000);
-    config.consensus_mode = iroha_data_model::parameter::system::SumeragiConsensusMode::Npos;
     config.genesis_block_cadence_ms = cadence;
-    // Preserve SCCP's original one-hour epoch duration in both signed cadence fixtures.
-    let epoch_ms = iroha_data_model::sccp::params::SCCP_MIN_EPOCH_MS_V1;
-    let epoch_length_blocks = NonZeroU64::new(epoch_ms / cadence.get()).unwrap();
-    assert_eq!(
-        epoch_length_blocks.get().checked_mul(cadence.get()),
-        Some(epoch_ms)
-    );
-    let npos = SumeragiNposParameters {
-        epoch_length_blocks,
-        max_validators: 4,
-        ..SumeragiNposParameters::default()
-    };
-    config.genesis_parameters.extend([
-        Parameter::Sumeragi(SumeragiParameter::EpochLengthBlocks(
-            npos.epoch_length_blocks,
-        )),
-        Parameter::Custom(npos.into_custom_parameter()),
-    ]);
-    let mut staking = crate::sumeragi::test_chain::staking_fixture_policy(
-        SumeragiNposParameters::default().xor_asset_definition_id,
-    );
-    staking.unbonding_delay_ms =
-        crate::smartcontracts::isi::sccp::test_support::SCCP_UNBONDING_DELAY_MS;
-    staking.max_slash_bps = 1;
-    crate::smartcontracts::isi::sccp::forgery::tests::replace_original_staking_parameter(
-        &mut config,
-        &staking,
-    );
-    let keys = crate::smartcontracts::isi::sccp::forgery::tests::keys();
-    config.validator_keys = Some(keys.clone());
-    crate::smartcontracts::isi::sccp::forgery::tests::register_genesis_members(
-        &mut config,
-        &keys,
-        &staking,
-    );
-    config.genesis_instructions.push(
-        InitializeSccpV1 {
-            parameters: SccpParametersV1::taira_default(),
-            reset_nonce: [0x5a; 32],
-        }
-        .into(),
-    );
-    let chain = CertifiedTestChain::start(config).expect("original signed SCCP genesis");
-    assert_eq!(
-        chain.state().view().world().parameters().staking_policy(),
-        Some(&staking)
-    );
-    chain
+    start_sccp_chain(config)
 }
 
 #[test]

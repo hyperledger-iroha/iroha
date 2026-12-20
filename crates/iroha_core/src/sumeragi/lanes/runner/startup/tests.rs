@@ -246,6 +246,71 @@ fn changed_original_directory_custody_is_terminal_without_native_retry() {
 }
 
 #[test]
+fn lane_restart_reads_omitted_key_without_reseed_or_cross_incarnation_authority() {
+    use crate::sumeragi::records::{FreshKeyAssertion, install};
+    use iroha_sumeragi::testing::{FakeCrypto, TEST_EPOCH};
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = FileRecordStore::open(
+        directory.path().join("records"),
+        directory.path().join("installation.log"),
+    )
+    .unwrap();
+    let crypto = FakeCrypto::new();
+    let (global, lane, other) = (Hash32([1; 32]), Hash32([2; 32]), Hash32([3; 32]));
+    let a = PublicKey::new(vec![1; 32]).unwrap();
+    let b = PublicKey::new(vec![2; 32]).unwrap();
+    let epoch = TEST_EPOCH.id;
+    let asserted = FreshKeyAssertion::from_operator_flag(true);
+    let start = |instance: &Hash32, key: &PublicKey| {
+        install_records_with(
+            &store,
+            &crypto,
+            instance,
+            epoch,
+            &[(key.clone(), false)],
+            0,
+            |log, candidate, _| {
+                assert_eq!(candidate, key, "only the configured key may request a seed");
+                may_seed_lane(log, candidate, global, Some(1), 3)
+            },
+            &mut fresh_store_id,
+        )
+    };
+    for key in [&a, &b] {
+        install(
+            &store,
+            &crypto,
+            &global,
+            epoch,
+            &[(key.clone(), false)],
+            1,
+            asserted.as_ref(),
+        )
+        .unwrap();
+    }
+    let original = start(&lane, &a).unwrap();
+    assert!(matches!(original[0].1, RecordState::Present(_)));
+    let next = start(&lane, &b).unwrap();
+    assert_eq!(next.len(), 2);
+    assert_eq!(next[1], (a.clone(), original[0].1.clone(), true));
+    assert_eq!(start(&other, &b).unwrap().len(), 1);
+    let log = store.log().unwrap();
+    let path = store.record_path(&lane, &a);
+    std::fs::remove_file(&path).unwrap();
+    let missing = start(&lane, &b).unwrap();
+    assert_eq!(missing[0], next[0]);
+    assert_eq!(missing[1], (a, RecordState::Absent, true));
+    assert!(!path.exists());
+    std::fs::create_dir(path).unwrap();
+    assert!(
+        start(&lane, &b).is_err(),
+        "a failed retired read must stop startup"
+    );
+    assert_eq!(store.log().unwrap(), log);
+}
+
+#[test]
 fn only_a_later_activation_with_continuous_global_installation_may_seed() {
     use crate::sumeragi::records::{FreshKeyAssertion, install, register_generated_key};
     use iroha_sumeragi::testing::{FakeCrypto, TEST_EPOCH};

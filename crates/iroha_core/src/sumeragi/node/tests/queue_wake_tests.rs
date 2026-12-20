@@ -13,7 +13,6 @@ fn accepted_log(
     state: &State,
     message: &str,
 ) -> AcceptedTransaction<'static> {
-    let network = NetworkId::from_genesis_hash(chain.genesis.hash());
     let instruction = InstructionBox::from(Log::new(Level::INFO, message.to_owned()));
     let fees = state
         .view()
@@ -23,40 +22,8 @@ fn accepted_log(
         .expect("original signed queue fixture fee policy")
         .clone();
     assert!(fees.per_byte_fee.is_zero(), "fixed fixture has no byte fee");
-    let gas = crate::gas::meter_instruction(&instruction, &crate::gas::DEFAULT_ZK_GAS)
-        .expect("complete Log gas quote");
-    let fee = crate::executor::compute_nexus_fee_amount(&fees, 0, 1, gas)
-        .expect("exact signed Log charge");
-    assert!(
-        !fee.is_zero(),
-        "ordinary queue progress pays its committed fee"
-    );
-    let signed = TransactionBuilder::new(
-        network,
-        ALICE_ID.clone(),
-        FeePaymentIntent::authority(
-            vec![FeeChargeLimit::new(
-                FeeChargeKind::Nexus,
-                fees.fee_asset_id,
-                fee,
-            )],
-            None,
-        ),
-    )
-    .with_instructions([instruction])
-    .sign(ALICE_KEYPAIR.private_key());
-    AcceptedTransaction::accept(
-        signed,
-        &network,
-        Duration::from_secs(10),
-        TransactionParameters::default(),
-        &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
-            iroha_crypto::Algorithm::Ed25519,
-            iroha_crypto::Algorithm::Secp256k1,
-        ])
-        .expect("this stateless fixture explicitly selects Ed25519 and Secp256k1"),
-    )
-    .expect("original accepted native input")
+    // Quote any authority controller record write as well as Log gas.
+    accepted_instruction(chain, state, &ALICE_KEYPAIR, instruction)
 }
 
 fn enqueue_only(

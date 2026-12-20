@@ -1511,9 +1511,31 @@ impl OwnerDirectory {
     /// # Errors
     /// Refuses unsafe or changed files/ancestors and native removal/durability errors.
     pub fn remove_regular(&self, name: impl AsRef<OsStr>) -> io::Result<bool> {
-        let name = checked_name(name.as_ref())?;
+        self.remove_regular_checked(name.as_ref(), None)
+    }
+
+    /// Remove a regular file only if the original still matches the supplied snapshot.
+    /// Obtain the snapshot from the retained regular reader with [`FileSnapshot::of`].
+    /// Only absence at the first native open returns `false`.
+    ///
+    /// # Errors
+    /// Refuses invalid names, changed snapshots or custody and native removal errors.
+    pub fn remove_regular_if_snapshot(
+        &self,
+        name: impl AsRef<OsStr>,
+        expected: &FileSnapshot,
+    ) -> io::Result<bool> {
+        self.remove_regular_checked(name.as_ref(), Some(&expected.inner))
+    }
+
+    fn remove_regular_checked(
+        &self,
+        name: &OsStr,
+        expected: Option<&platform::FileSnapshot>,
+    ) -> io::Result<bool> {
+        let name = checked_name(name)?;
         self.revalidate()?;
-        let result = self.inner.remove_regular_native(name);
+        let result = self.inner.remove_regular_native(name, expected);
         self.revalidate()?;
         result
     }

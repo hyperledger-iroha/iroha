@@ -4931,7 +4931,8 @@ mod dto_tests {
         });
         let copied = copied.unwrap().unwrap();
         let exact = usage.total_allocated_bytes();
-        assert!(exact > source.trigger_id().unwrap().name().as_ref().len());
+        // The authority is an inline AccountId. Only the long trigger name needs storage.
+        assert_eq!(exact, source.trigger_id().unwrap().name().as_ref().len());
         assert_eq!(norito::encode_canonical(&copied).unwrap(), original);
         let exact_copy = with_decode_limits_measured(limits(exact), || {
             BorrowedTriggerFilter::ExecuteTrigger(&source).try_own_without_staging()

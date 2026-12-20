@@ -10458,6 +10458,33 @@
     "catalog_row": {"path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs", "symbol": "private_settlement.test_network.state_commitment"}
    },
    {
+    "id": "private_settlement.test_network.transparent_balance_commitment",
+    "method": "POST",
+    "path": "/v1/nexus/private-settlements/test-network/transparent-balance-commitment",
+    "surface": "diagnostic",
+    "effect": "read",
+    "sdk": "false",
+    "product": "atomic_settlement",
+    "does": "Read a single committed transparent balance digest on the local matched benchmark validator.",
+    "operations": [],
+    "handler": {"path": "crates/iroha_torii/src/private_settlement_transparent.rs", "symbol": "async fn handler("},
+    "sdk_literal": "/v1/nexus/private-settlements/test-network/transparent-balance-commitment",
+    "sdk_files": {
+     "rust": [
+      {"path": "crates/iroha/src/client/private_settlement/test_network_balances.rs", "via": ["route_path"]}
+     ],
+     "kotlin_java_android": [],
+     "swift": [],
+     "javascript": [],
+     "python": [],
+     "csharp": []
+    },
+    "catalog_row": {
+     "path": "crates/iroha_torii_shared/src/route_catalog/private_settlement.rs",
+     "symbol": "private_settlement.test_network.transparent_balance_commitment"
+    }
+   },
+   {
     "id": "proof.read",
     "method": "GET",
     "path": "/v1/proofs/{id}",
@@ -13721,6 +13748,12 @@
     "path": "crates/iroha/src/client/private_settlement/operation.rs",
     "product": "atomic_settlement",
     "symbols": ["private_settlement"]
+   },
+   {
+    "family": "rust",
+    "path": "crates/iroha/src/client/private_settlement/test_network_balances.rs",
+    "product": "atomic_settlement",
+    "symbols": ["private_settlement_test_network_transparent_balance_commitment_v1", "private_settlement_test_network_transparent_balance_digest_v1"]
    },
    {
     "family": "rust",

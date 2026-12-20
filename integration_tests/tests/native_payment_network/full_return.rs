@@ -162,9 +162,7 @@ fn paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_ne
         let original_gateway =
             network.validators()[0].client_for(&payer, key(0x76).private_key().clone());
         ensure!(
-            rt.block_on(original_gateway.client().status().get())?
-                .blocks
-                == 1,
+            status_poll::read_client(&rt, &original_gateway)?.blocks == 1,
             "the original must follow signed genesis without preparatory traffic"
         );
         let request = NativePaymentRequest::new(
@@ -412,7 +410,7 @@ fn paid_full_return_preserves_original_and_recovers_both_at_final_tip_without_ne
         check_balances(&network, &payer, &recipient, true)?;
         for peer in network.validators() {
             ensure!(
-                rt.block_on(peer.client().client().status().get())?.blocks == 3,
+                status_poll::read_client(&rt, &peer.client())?.blocks == 3,
                 "return recovery must require neither successor traffic nor another paid effect"
             );
         }

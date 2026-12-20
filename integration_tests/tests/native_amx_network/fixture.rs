@@ -226,6 +226,33 @@ pub enum BankFeeProfile {
     Metered,
     UnfundedRelay,
 }
+
+fn relay_registration(index: usize, fees: BankFeeProfile) -> iroha_data_model::account::NewAccount {
+    let key = relay(index);
+    let registration = Account::new(account(&key));
+    match fees {
+        BankFeeProfile::Metered => registration,
+        // Bank B gets exactly the instruction fee after the first failed dispatch.
+        // Record its controller in genesis so the original Prepare needs no extra
+        // first-use write. The relay still receives no genesis fee balance.
+        BankFeeProfile::UnfundedRelay => registration.with_controller(Some(
+            iroha_data_model::account::AccountController::single(key.public_key().clone()),
+        )),
+    }
+}
+
+#[test]
+fn unfunded_rotation_relay_records_its_controller_before_prepare() {
+    let key = relay(2);
+    let registration = relay_registration(2, BankFeeProfile::UnfundedRelay);
+    let ordinary = relay_registration(2, BankFeeProfile::Metered);
+    let expected = iroha_data_model::account::AccountController::single(key.public_key().clone());
+    assert_eq!(registration.id, account(&key));
+    assert_eq!(ordinary.id, registration.id);
+    assert!(ordinary.controller().is_none());
+    assert_eq!(registration.controller(), Some(&expected));
+}
+
 pub struct Root {
     pub network: Network,
     pub scope: SumeragiRootScope,
@@ -267,7 +294,7 @@ impl Root {
             AssetBalanceScope::Dataspace(DATASPACES[bank])
         });
         let mut instructions: Vec<InstructionBox> = vec![
-            Register::account(Account::new(account(&relay(index)))).into(),
+            Register::account(relay_registration(index, fees)).into(),
             Register::domain(Domain::new(domain.clone())).into(),
             Register::asset_definition(AssetDefinition::numeric(
                 fee_asset(),

@@ -21,6 +21,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import org.hyperledger.iroha.sdk.client.CanonicalRequestSigner
 import org.hyperledger.iroha.sdk.client.LocalSigningContext
@@ -535,7 +536,7 @@ class ToriiEventStreamClientTest {
 
     @Test
     fun oversizedLinesFailTheStream() {
-        val failure = AtomicReference<Throwable?>()
+        val listenerError = CompletableFuture<Throwable>()
         val client = ToriiEventStreamClient(
             baseUri = URI.create("http://example.com/base"),
             transport = object : TransportExecutor {
@@ -555,12 +556,17 @@ class ToriiEventStreamClientTest {
                 override fun onEvent(event: ServerSentEvent) = Unit
 
                 override fun onError(error: Throwable) {
-                    failure.set(error)
+                    listenerError.complete(error)
                 }
             },
         )
-        assertFailsWith<ExecutionException> { stream.completion().get(5, TimeUnit.SECONDS) }
-        assertContains(assertNotNull(failure.get()).cause?.message.orEmpty(), "exceeds")
+        val failure = assertFailsWith<ExecutionException> {
+            stream.completion().get(5, TimeUnit.SECONDS)
+        }
+        // The reader can complete the stream before it invokes onError.
+        val observed = listenerError.get(5, TimeUnit.SECONDS)
+        assertSame(failure.cause, observed)
+        assertContains(observed.cause?.message.orEmpty(), "exceeds")
     }
 
     private fun collectEvents(body: String): List<ServerSentEvent> {

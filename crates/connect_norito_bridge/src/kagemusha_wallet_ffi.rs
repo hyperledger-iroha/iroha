@@ -965,7 +965,7 @@ fn setup_priority(input: &setup::Setup) -> Priority {
         // Collection uses the same background scheduler as folding. A payment reservation
         // here would make its own scheduler start return Idle forever; real payments still
         // cancel/join collection before acquiring this wallet mutex.
-        S::CollectRetained { .. } | S::Bootstrap => Priority::None,
+        S::CollectRetained { .. } | S::Bootstrap | S::PendingCloseLoads { .. } => Priority::None,
         S::ActivationOutcome(_)
         | S::UnloadOutcome { .. }
         | S::LedgerStatus
@@ -984,6 +984,7 @@ fn setup_priority(input: &setup::Setup) -> Priority {
         | S::FeeClaim { .. }
         | S::FeeOriginal { .. }
         | S::FeeClaimTransport { .. }
+        | S::HeldFeeClaimTransport { .. }
         | S::Transport { .. }
         | S::PaymentCompanion { .. }
         | S::CreditedOriginal { .. }
@@ -1024,15 +1025,27 @@ pub(crate) fn setup(
     if matches!(input, setup::Setup::DrainDeferredArchive) {
         return maintenance::drain(invocation);
     }
-    if matches!(
-        input,
+    let input = match input {
         setup::Setup::Request { .. }
-            | setup::Setup::RequestWithFeePolicy { .. }
-            | setup::Setup::Activation
-            | setup::Setup::CloseLoads { .. }
-    ) {
-        maintenance::require_fresh(invocation)?;
-    }
+        | setup::Setup::RequestWithFeePolicy { .. }
+        | setup::Setup::Activation => {
+            maintenance::require_fresh(invocation)?;
+            input
+        }
+        setup::Setup::CloseLoads { id } => {
+            match maintenance::await_selection(
+                invocation,
+                maintenance::PendingAction::ReplayClosure,
+            )? {
+                None => input,
+                Some(state::DeferredArchiveWaitV1::SelectedPending) => {
+                    setup::Setup::PendingCloseLoads { id }
+                }
+                Some(_) => return Err(Failure::code(UNCERTAIN)),
+            }
+        }
+        _ => input,
+    };
     if terminal::is_terminal_input(&input) {
         return terminal::dispatch(invocation, input, delivery);
     }

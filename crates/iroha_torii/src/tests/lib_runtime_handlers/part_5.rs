@@ -1069,8 +1069,15 @@ async fn account_read_for_routes_skips_route_unavailable_until_success() {
     let keypair =
         checked_torii_test_ed25519_keypair(0x2c, "derive Torii routed account-read fixture key");
     let account_id = AccountId::new(keypair.public_key().clone());
-    let (app, local_route, stale_route) =
-        native_account_read_with_stale_route_for_test(world_with_account(&account_id));
+    let uaid = UniversalAccountId::from_hash(Hash::new(b"torii::routed-account-read"));
+    let world = world_with_account_bound_to_dataspace(&account_id, uaid, DataSpaceId::new(10));
+    let (app, local_route, stale_route) = native_account_read_with_stale_route_for_test(world);
+    assert!(
+        super::torii_target_account_routes(&app, &account_id)
+            .expect("resolve the account's routes")
+            .contains(&local_route),
+        "the restricted local route must belong to the account's scope",
+    );
     let memory = super::try_acquire_query_fanout_memory(&app)
         .expect("the original query pool admits the complete fanout");
     let response = super::COLLECTION_READ_MEMORY_RESERVATION

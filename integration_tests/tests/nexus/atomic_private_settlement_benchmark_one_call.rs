@@ -50,6 +50,7 @@ fn measured_run_options() -> PrivateSettlementRunOptions {
 #[derive(Default)]
 struct Marks {
     proved: Option<Instant>,
+    register: Option<iroha::workflow::TransactionIdentityV1>,
     steps: [Option<Instant>; 5],
 }
 
@@ -125,6 +126,15 @@ impl ObservedJournal {
                         .map_err(|_| eyre!("benchmark auditors stopped before availability"))?;
                 }
                 1..=3 => {
+                    if index == 2 {
+                        // Record only the identity from the completed durable transaction.
+                        // The all-peer postcheck authenticates its actual output independently.
+                        marks.register = step
+                            .transaction
+                            .as_ref()
+                            .and_then(|tx| tx.attempts.last())
+                            .and_then(|attempt| attempt.identity);
+                    }
                     // The independent observer owns all peer I/O. Its failure is
                     // reported separately and never stalls the wallet's next step.
                     let _ = self.checkpoints.send(index);
@@ -381,10 +391,7 @@ impl Case {
         let TransactionEntrypoint::External(transaction) = receipt.evidence().entrypoint() else {
             return Err(eyre!("verified original Finalize was not external"));
         };
-        ensure!(
-            transaction.hash() == receipt.transaction_hash()
-                && receipt.nexus_fee_receipt().is_some()
-        );
+        ensure!(transaction.hash() == receipt.transaction_hash());
         let submit = PrivateSettlementBundleSubmitRequestV1 {
             transaction: transaction.clone(),
         };
@@ -427,6 +434,17 @@ impl Case {
             "committee observations fell outside the measured proof-through-receipt window"
         );
         Ok(PrivateBenchmarkExecution {
+            fees: registered_fees::Expected {
+                register: marks
+                    .register
+                    .ok_or_else(|| eyre!("missing durable Register identity"))?,
+                finalize: receipt.transaction_hash(),
+                sdk_charge: receipt
+                    .nexus_fee_receipt()
+                    .ok_or_else(|| eyre!("missing SDK Finalize charge"))?
+                    .clone(),
+                bundle: receipt.receipt().manifest.bundle_id,
+            },
             receipt: receipt.receipt().clone(),
             submit,
             fee_before_finalization,

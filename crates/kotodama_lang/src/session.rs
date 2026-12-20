@@ -450,11 +450,14 @@ impl CompilerSession {
         let policy = match self.options.host_policy {
             crate::SyscallPolicy::AbiV1 => baseline,
             crate::SyscallPolicy::AbiV1RuntimeLifecycle
-            | crate::SyscallPolicy::AbiV1GenericCarrier => iroha_crypto::Hash::new_from_chunks(&[
-                b"kotodama-compiler-named-host-policy-v1\0",
-                baseline.as_ref(),
-                &crate::syscalls::compute_abi_hash(self.options.host_policy),
-            ]),
+            | crate::SyscallPolicy::AbiV1GenericCarrier
+            | crate::SyscallPolicy::AbiV1SubscriptionBilling => {
+                iroha_crypto::Hash::new_from_chunks(&[
+                    b"kotodama-compiler-named-host-policy-v1\0",
+                    baseline.as_ref(),
+                    &crate::syscalls::compute_abi_hash(self.options.host_policy),
+                ])
+            }
         };
         // The baseline engine emits different bytes for the same source, and its header carries
         // the cycle ceiling; neither may share a cache entry with a C10 build.
