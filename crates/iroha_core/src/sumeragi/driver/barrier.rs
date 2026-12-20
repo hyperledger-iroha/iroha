@@ -133,6 +133,12 @@ impl Barrier {
         self.pending = Some(seq);
     }
 
+    /// A queued body write `seq` that the next gated effect must follow (§7.4 body
+    /// durability): it and every later gated effect wait for it as for a record.
+    pub fn awaiting(&mut self, seq: u64) {
+        self.pending = Some(self.pending.map_or(seq, |pending| pending.max(seq)));
+    }
+
     /// The record `old` was superseded by the newer record `new` of the same key (and will
     /// never be written): whatever was emitted after `old` now waits for `new` at least.
     pub fn superseded(&mut self, old: u64, new: u64) {

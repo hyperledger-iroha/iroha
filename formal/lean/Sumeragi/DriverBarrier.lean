@@ -60,6 +60,9 @@ private def releaseOrder := Comparison.le
 
 def persisting (s : State) (seq : Nat) := {s with pending := some seq}
 
+/-- A queued body write that the next gated effect must follow (§7.4 body durability). -/
+def awaiting (s : State) (seq : Nat) := {s with pending := some (s.pending.elim seq (max · seq))}
+
 def later (old new seq : Nat) := if remapOrder.test seq old then max seq new else seq
 
 def superseded (s : State) (old new : Nat) : State :=
@@ -248,6 +251,16 @@ theorem persistingInvariant (s : State) (seq : Nat) (inv : Invariant s)
   intro e he
   obtain ⟨last, h, upper⟩ := inv.waiting e he
   exact ⟨seq, rfl, Nat.le_trans upper (newest _ (by simp [h]))⟩
+
+theorem awaitingInvariant (s : State) (seq : Nat) (inv : Invariant s) :
+    Invariant (awaiting s seq) := by
+  refine ⟨inv.ordered, ?_⟩
+  intro e he
+  obtain ⟨last, h, upper⟩ := inv.waiting e he
+  exact ⟨max last seq, by simp [awaiting, h], Nat.le_trans upper (Nat.le_max_left _ _)⟩
+
+theorem awaiting_pending (s : State) (seq : Nat) :
+    (awaiting s seq).pending = some (s.pending.elim seq (max · seq)) := rfl
 
 theorem supersededInvariant (s : State) (old new : Nat) (inv : Invariant s) :
     Invariant (superseded s old new) := by
@@ -545,6 +558,8 @@ def gatedRust := "pub fn gated(action: &Action) -> bool { !matches!(action, " ++
 def droppableRust := "pub fn droppable(action: &Action) -> bool { matches!(action, " ++ alternatives droppableKinds ++ ") }"
 
 def persistingRust := "pub fn persisting(&mut self, seq: u64) { self.pending = Some(seq); }"
+def awaitingRust := "pub fn awaiting(&mut self, seq: u64) {
+  self.pending = Some(self.pending.map_or(seq, |pending| pending.max(seq))); }"
 def supersededRust := "pub fn superseded(&mut self, old: u64, new: u64) {
   let later = |seq: u64| if seq" ++ remapOrder.rust ++ "old { seq.max(new) } else { seq };
   for (seq, _) in &mut self.held { *seq = later(*seq); }
@@ -608,6 +623,7 @@ private def payloadBytesRust := "fn payload_bytes(action: &Action) -> u64 { matc
 
 def rustRules : List (String × String) :=
   [("gated", gatedRust), ("droppable", droppableRust), ("persisting", persistingRust),
+   ("awaiting", awaitingRust),
    ("superseded", supersededRust), ("admit", admitRust), ("hold", holdRust), ("release", releaseRust),
    ("messagePayloadBytes", messagePayloadBytesRust), ("payloadBytes", payloadBytesRust)]
 

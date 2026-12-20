@@ -120,7 +120,7 @@ inductive Trace (c : Config α ε σ) (stored : Entry → Prop) (origin : Nat)
       Trace c stored origin before request s (DriverPipeline.completeOk d seq).1
   | err {s d} (past : Trace c stored origin before request s d) (seq : Nat) (w : Write) (full : Bool) (now : Time)
       (returned : ReturnedWrite d.writes seq w) :
-      Trace c stored origin before request s (DriverPipeline.completeErr d seq w full now)
+      Trace c stored origin before request s (DriverPipeline.completeErr d seq w full now).1
   | restore {s d} (past : Trace c stored origin before request s d) (n contents : Nat)
       (answer : Nat → SignFields Nat ε → Option σ)
       (file : lastFile c.owner d.receipts = some ⟨n, .record c.owner contents⟩)

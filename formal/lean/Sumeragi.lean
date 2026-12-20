@@ -68,6 +68,10 @@ import Sumeragi.CompiledFormTcWitness
 import Sumeragi.CompiledTimeoutPoolProgram
 import Sumeragi.CompiledTimeoutPool
 import Sumeragi.TcRouteBound
+import Sumeragi.CompiledVerifiedTcProgram
+import Sumeragi.CompiledVerifiedTc
+import Sumeragi.TcOverflow
+import Sumeragi.TcOverflowWitness
 import Sumeragi.CompiledTimeoutPoolWitness
 import Sumeragi.CompiledRecordCheckProgram
 import Sumeragi.CompiledRecordCheck

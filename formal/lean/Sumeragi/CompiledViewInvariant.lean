@@ -47,7 +47,10 @@ stretch is `Neutral` and changes neither.
   `on_verified_tc` calls `advance_to(tc.view + 1, true)` if `tc.view ≥ view` and
   `!awaiting`. The invariant is restored if `high_pqc.view ≤ tc.view` (the TC
   verifier's `HqAboveView` check, premise `qcBound`) and `tc.view + 1` does not overflow
-  (premise `finite`). Without `finite` the invariant fails (`tc_overflow`).
+  (premise `finite`). Without `finite` this step breaks the invariant (`tc_overflow`).
+  The compiled `on_verified_tc` never takes it: it computes `tc.view.checked_add(1)`
+  first and drops a TC at `u64::MAX` before `on_qc`, so a call that reaches `on_qc`
+  meets `finite`, and the other call has no effect (`TcOverflow.compiled_vstep`).
 -/
 
 namespace Sumeragi.CompiledViewInvariant
@@ -204,7 +207,9 @@ inductive VStep : VState → List (Event × List Event) → VState → Prop wher
   /-- `on_verified_tc(tc, _)` from its `on_qc(tc.high_pqc, Tc)` call to its advance.
   `qcBound`: the TC verifier rejects `high_pqc.view > tc.view` (`HqAboveView`).
   `awStore`: no `awaiting` write lies between `on_qc`'s read and bb14 (translator).
-  `finite`: `tc.view + 1` does not overflow (see `tc_overflow`). -/
+  `finite`: `tc.view + 1` does not overflow; the compiled call returns before `on_qc`
+  otherwise (`CompiledVerifiedTc.effects_overflow`), and `tc_overflow` shows this step
+  needs it. -/
   | verifiedTc (s : VState) (t : View) (q : Option LockInput) (aw : Bool)
       (route : ∀ i, q = some i → i.via = .tc)
       (high : ∀ i, q = some i → i.high = s.sig.high)
@@ -470,14 +475,18 @@ theorem fresh_follows (i : CompiledEnter.Inputs) (c : AppliedNotice.Config) (t :
   have run := follows' idle (SigningTraceEntry.entry_matches i c t other σ noneDue) inv₀ vt
   exact ⟨run.1, run.2.1, run.2.2.1, (project inv₀ vt).2⟩
 
-/-! ## The overflow counterexample -/
+/-! ## Why `VStep.verifiedTc` needs `finite` -/
 
-/-- **`finite` is needed.** A verified TC at view `u64::MAX` whose high PrepareQC is above
-the current view: `on_qc(_, Tc)` stores the lock, `checked_add(tc.view, 1)` fails, so
-`on_verified_tc` returns without an advance. The invariant is then false, and a later
-`sign_timeout` from `on_tick` (argument `view`) would sign at a view below the lock, so its
-`bounded` premise fails. Every other premise of `VStep.verifiedTc` holds. This needs a TC
-at view `2^64 - 1`. -/
+/-- **`finite` is needed by the model step.** At a TC view `2^64 - 1` with an attached
+PrepareQC above the current view, the model's verified-TC functions (`tcSig`, `tcView`)
+store the lock and do not advance. The invariant is then false, and a later `sign_timeout`
+from `on_tick` (argument `view`) would sign at a view below the lock, so its `bounded`
+premise fails. Every other premise of `VStep.verifiedTc` holds.
+
+This is a statement about the model, not about the compiled program: the compiled
+`on_verified_tc` computes `tc.view.checked_add(1)` before its high-TC write and its `on_qc`
+call and returns on `None`, so it never takes this step (`CompiledVerifiedTc.effects_overflow`,
+`TcOverflow.compiled_vstep`). It is why that order is required. -/
 theorem tc_overflow :
     ∃ (s : VState) (t : View) (i : LockInput),
       Inv s ∧ t.val + 1 = 2 ^ 64 ∧ i.via = .tc ∧ i.high = s.sig.high ∧ i.candidate.view ≤ t ∧

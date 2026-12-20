@@ -165,6 +165,7 @@ _RULES = {
     "gated": (BARRIER, None, "pub fn gated("),
     "droppable": (BARRIER, None, "pub fn droppable("),
     "persisting": (BARRIER, "Barrier", "pub fn persisting("),
+    "awaiting": (BARRIER, "Barrier", "pub fn awaiting("),
     "superseded": (BARRIER, "Barrier", "pub fn superseded("),
     "admit": (BARRIER, "Barrier", "pub fn admit("),
     "hold": (BARRIER, "Barrier", "fn hold("),
@@ -180,6 +181,10 @@ _RULES = {
     "bodyResolved": (DRIVER, "Kernel", "fn body_resolved("),
     "bodiesApplied": (DRIVER, "Kernel", "fn bodies_applied("),
     "signsUnstored": (DRIVER, "Kernel", "fn signs_unstored("),
+    "signedBlock": (DRIVER, "Kernel", "fn signed_block("),
+    "bodyBound": (DRIVER, "Kernel", "fn body_bound("),
+    "refusedRows": (DRIVER, "Kernel", "fn refused_rows("),
+    "cancelledAnswer": (DRIVER, "Kernel", "fn cancelled("),
     "backoffDelay": (PERSIST, "Backoff", "pub fn delay("),
 }
 
@@ -399,6 +404,8 @@ _ARMS = {
     "routeRecord": ("route", "Action::PersistSafety(record) => {"),
     "routeHeld": ("route", "gated => {"),
     "routeStoreBody": ("route", "Action::StoreBody { block } => {"),
+    "routeBodyBound": ("route", "if let Some(seq) = self.body_bound(&action) {"),
+    "routeExecute": ("route", "Action::Execute { block, req, certified, } => {"),
     "completeAck": ("complete", "Ok(()) => {"),
     "completeFailure": ("complete", "Err(failed) => match self.persist.failed(seq, failed, now) {"),
 }

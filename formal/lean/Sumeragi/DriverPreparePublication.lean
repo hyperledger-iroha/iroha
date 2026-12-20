@@ -11,7 +11,7 @@ theorem polledPrepare {c : DriverPrepare.Config α σ} (codec : DriverFileWorker
     (log : List DriverFileWorker.Invocation) {origin before service i routing sig dst s d}
     (history : DriverPrepare.Trace c (DriverFileWorker.Written codec.encode log) origin before service i routing sig dst s d)
     (job : DriverFileWorker.Completion) (seen : job.observed log) (flight : d.writes.flight = some job.entry)
-    (now : Time)
+    (kept : job.full = false ∨ job.ok codec.encode = true) (now : Time)
     (pre post : List DriverBarrier.Action) (out : (job.finish codec.encode d now).2 = pre ++ dst.action :: post)
     (own : List Nat) (targets : DriverBarrier.Action → List Nat) (other : DriverBarrier.Action → List Op)
     (old : List Op) (loads : List (List Op)) (remote : recipients own dst.peers ≠ [])
@@ -31,7 +31,7 @@ theorem polledPrepare {c : DriverPrepare.Config α σ} (codec : DriverFileWorker
       (i.candidate.view = snap.reservation.view →
         i.candidate.value = snap.reservation.value ∧ snap.signature = some sig) := by
   have member' : dst.action ∈ (job.finish codec.encode d now).2 := by rw [out]; simp
-  obtain ⟨done,ack⟩ := DriverFileWorker.Completion.releasing seen flight member'
+  obtain ⟨done,ack⟩ := DriverFileWorker.Completion.releasing seen flight kept member'
   rw [done] at out ⊢
   have pass : ToEffect (DriverFileWorker.Written codec.encode log) d dst.action (completeOk d job.entry.seq).1.receipts :=
     .released job.entry.seq ack (by rw [out]; simp)

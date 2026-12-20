@@ -88,9 +88,10 @@ use iroha_allocation::{
 use iroha_sumeragi::{
     Core,
     api::{
-        Action, CommittedTip, ConfigError, CoreStatus, Event, HaltReason, Init, LocalFault,
-        LocalParams,
+        Action, CommittedTip, ConfigError, CoreStatus, Event, ExecOutcome, HaltReason, Init,
+        LocalFault, LocalParams,
     },
+    availability::AvailableBody,
     crypto::{Crypto, Signer},
     message::{ByteAdmissionError, Evidence, TrafficClass, VoteKind, WireMessage},
     pacemaker::FRAME_OVERHEAD,
@@ -514,6 +515,12 @@ impl Kernel {
             if let Some(metrics) = self.metrics.as_mut() {
                 metrics.action(self.now, &action);
             }
+            // §7.4 body durability: a proposal of a block, a Prepare vote for it and the
+            // dissemination of its rows wait for every queued write of its body (a recorded
+            // proposal or vote re-sent after a restart follows no record).
+            if let Some(seq) = self.body_bound(&action) {
+                self.barrier.awaiting(seq);
+            }
             match action {
                 Action::PersistSafety(record) => {
                     let (seq, superseded) = self.persist.push_record(record);
@@ -537,7 +544,20 @@ impl Kernel {
                     certified,
                 } => {
                     let block_hash = block.hash(&*self.hasher);
-                    self.exec.execute(req, block_hash, block, certified);
+                    // §7.4 body durability: a block whose body the store refused is not run
+                    // again; the core learns that it cannot vote for it now and retries after
+                    // its backoff (§13.4 HC825 runs it).
+                    if self.unstored.contains_key(&block_hash)
+                        && !cfg!(all(test, sumeragi_core_mutation = "HC825"))
+                    {
+                        self.local.push_back(Event::Executed {
+                            block_hash,
+                            req,
+                            outcome: ExecOutcome::Cancelled,
+                        });
+                    } else {
+                        self.exec.execute(req, block_hash, block, certified);
+                    }
                 }
                 Action::DiscardExecution { height, keep } => {
                     self.exec.discard(height, keep.clone());
@@ -587,22 +607,68 @@ impl Kernel {
         self.collect();
     }
 
+    /// The block that `msg` signs as a proposal of it or a Prepare vote for it.
+    fn signed_block(&self, msg: &WireMessage) -> Option<Hash32> {
+        match msg {
+            WireMessage::Proposal(p) => Some(p.proposal.header.hash(&*self.hasher)),
+            WireMessage::Vote(vote) if vote.kind == VoteKind::Prepare => Some(vote.block_hash),
+            _ => None,
+        }
+    }
+
     /// Whether `msg` is a proposal of, or a Prepare vote for, a block whose body the store
     /// refused for capacity (§7.4 body durability: such a signature never leaves this node).
     fn signs_unstored(&self, msg: &WireMessage) -> bool {
         if self.unstored.is_empty() || cfg!(all(test, sumeragi_core_mutation = "HC819")) {
             return false;
         }
-        let block_hash = match msg {
-            WireMessage::Proposal(p) => p.proposal.header.hash(&*self.hasher),
-            WireMessage::Vote(vote) if vote.kind == VoteKind::Prepare => vote.block_hash,
-            _ => return false,
+        self.signed_block(msg)
+            .is_some_and(|block_hash| self.unstored.contains_key(&block_hash))
+    }
+
+    /// Whether `body` is a block whose body the store refused for capacity (§7.4 body
+    /// durability: its rows are not disseminated; §13.4 HC824 sends them).
+    fn refused_rows(&self, body: &AvailableBody) -> bool {
+        !cfg!(all(test, sumeragi_core_mutation = "HC824"))
+            && self.unstored.contains_key(&body.hash(&*self.hasher))
+    }
+
+    /// The latest queued write of the body of the block that `action` signs or disseminates
+    /// (§7.4 body durability: that effect waits for it).
+    fn body_bound(&self, action: &Action) -> Option<u64> {
+        if self.body_writes.is_empty() || cfg!(all(test, sumeragi_core_mutation = "HC823")) {
+            return None;
+        }
+        let block_hash = match action {
+            Action::Send { msg, .. } | Action::Broadcast { msg, .. } => self.signed_block(msg)?,
+            Action::DisseminatePayload { body, .. } => body.hash(&*self.hasher),
+            _ => return None,
         };
-        self.unstored.contains_key(&block_hash)
+        self.body_writes
+            .iter()
+            .filter(|(_, (pending, _))| *pending == block_hash)
+            .map(|(seq, _)| *seq)
+            .max()
+    }
+
+    /// The `Executed` answer for a block that cannot be voted for now: `Cancelled`, which the
+    /// core retries after its backoff and does not count as a slow execution (§9.2).
+    fn cancelled(event: Event) -> Event {
+        match event {
+            Event::Executed {
+                block_hash, req, ..
+            } => Event::Executed {
+                block_hash,
+                req,
+                outcome: ExecOutcome::Cancelled,
+            },
+            other => other,
+        }
     }
 
     /// The body write `seq` is resolved: durable (`stored`), refused or dropped. The `Executed`
-    /// answers that waited for it go to the core if it is durable, and are dropped otherwise.
+    /// answers that waited for it go to the core as they are if it is durable, and as
+    /// `Cancelled` otherwise.
     fn body_resolved(&mut self, seq: u64, stored: bool) -> Option<(Hash32, u64)> {
         let (block_hash, height) = self.body_writes.remove(&seq)?;
         if self
@@ -612,10 +678,12 @@ impl Kernel {
         {
             return Some((block_hash, height));
         }
-        if let Some(events) = self.awaiting_body.remove(&block_hash)
-            && stored
-        {
-            self.local.extend(events);
+        if let Some(events) = self.awaiting_body.remove(&block_hash) {
+            if stored {
+                self.local.extend(events);
+            } else if !cfg!(all(test, sumeragi_core_mutation = "HC825")) {
+                self.local.extend(events.into_iter().map(Self::cancelled));
+            }
         }
         Some((block_hash, height))
     }
@@ -672,6 +740,7 @@ impl Kernel {
                 self.out.push_back(Op::Report(Report::Evidence(evidence)));
             }
             Action::Halt(reason) => self.out.push_back(Op::Report(Report::Halt(reason))),
+            Action::DisseminatePayload { body, .. } if self.refused_rows(&body) => {}
             other => match ServeRequest::from_action(other) {
                 Ok(request) => {
                     self.serve.push(request, self.now);
@@ -739,6 +808,9 @@ impl Kernel {
                     continue;
                 }
                 if self.unstored.contains_key(block_hash) {
+                    if !cfg!(all(test, sumeragi_core_mutation = "HC825")) {
+                        self.local.push_back(Self::cancelled(event));
+                    }
                     continue;
                 }
             }
@@ -771,6 +843,11 @@ impl Kernel {
                             self.out.push_back(Op::Report(Report::Fault(
                                 LocalFault::BodyStoreFull { height, block_hash },
                             )));
+                        }
+                        // Every earlier write is resolved, and the effects that waited for
+                        // this body go on (a proposal or vote of it is dropped by `send`).
+                        for effect in self.barrier.release(seq) {
+                            self.effect(effect);
                         }
                     }
                     Failure::Retried | Failure::Unknown => {}

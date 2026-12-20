@@ -48,6 +48,7 @@ def main : IO Unit := do
     ("dispatchTick", DriverTick.dispatchTickRust),
     ("actionInventory", String.intercalate " " DriverBarrier.actionNames),
     ("routeRecord", DriverPipeline.routeRecordRust), ("routeHeld", DriverPipeline.routeHeldRust),
+    ("routeBodyBound", DriverPipeline.routeBoundRust),
     ("completeAck", DriverPipeline.completeOkRust), ("completeFailure", DriverPipeline.completeErrRust),
     ("installHighQC", DriverCommitLock.installRust),
     ("localKey", DriverOutbox.localKeyRust), ("timeoutRecipients", DriverOutbox.membersRust),

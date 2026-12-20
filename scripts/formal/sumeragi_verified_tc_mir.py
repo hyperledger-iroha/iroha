@@ -4,16 +4,17 @@
 `on_verified_tc(tc, justify)` (`machine/timeout.rs`) is the TC handler after verification. It
 runs, in this order:
 
-1. bb0-bb5: `Core.high_tc = Some(tc.clone())` when `high_tc.is_none_or(|x| tc.view > x.view)`;
-2. bb7-bb9: `on_qc(qc, PqcVia::Tc)` on `tc.high_pqc`, if it is `Some(qc)`;
-3. bb10-bb11, bb13: `tc.view.checked_add(1)`; on `None` it drops `tc` and returns;
-4. bb12, bb14: the advance guard `tc.view >= self.view && !self.awaiting`;
-5. bb15-bb24: the forward branch, `send(member_key(leader), WireMessage::Tc(tc))` when the
+1. bb0-bb2: `tc.view.checked_add(1)`; on `None` it drops `tc` and returns (bb2) before any
+   other effect;
+2. bb3-bb8: `Core.high_tc = Some(tc.clone())` when `high_tc.is_none_or(|x| tc.view > x.view)`;
+3. bb9-bb11: `on_qc(qc, PqcVia::Tc)` on `tc.high_pqc`, if it is `Some(qc)`;
+4. bb12-bb13: the advance guard `tc.view >= self.view && !self.awaiting`;
+5. bb14-bb23: the forward branch, `send(member_key(leader), WireMessage::Tc(tc))` when the
    next view's leader is another member with a key and `justify` is false;
-6. bb25: `advance_to(next, true)`.
+6. bb24: `advance_to(next, true)`.
 
-So the lock step of the TC route runs even when `tc.view + 1` overflows. This translator
-checks, against the retained or freshly compiled reducer MIR:
+So a TC at `u64::MAX` has no effect at all: no high-TC write, no lock step, no send and no
+advance. This translator checks, against the retained or freshly compiled reducer MIR:
 
 * the complete normal blocks of `on_verified_tc` and of its closure (the newer-TC test)
   against the reviewed templates of `sumeragi_learn_mir.py` (reused, not copied); the
@@ -37,8 +38,8 @@ checks, against the retained or freshly compiled reducer MIR:
   `CompiledViewInvariantProgram.tcNext` and `advanceView`) carry the comparisons read here.
 
 Generated: `formal/lean/Sumeragi/CompiledVerifiedTcProgram.lean`, the normal-return projection
-of one call as its ordered effects. Results of calls and reads of `Core` fields are
-observations. Trusted: `u64::checked_add` is `Some` of the sum exactly when the sum is below
+of one call as its ordered effects (none when `checked_add` returns `None`). Results of calls
+and reads of `Core` fields are observations. Trusted: `u64::checked_add` is `Some` of the sum exactly when the sum is below
 `2^64`, the `Option` combinators (`as_ref`, `is_none_or`, `clone`) and derived `Clone` of
 `TimeoutCert` and `Qc` have their library semantics, and `discriminant` is the variant index.
 Debug-scope and storage markers are skipped; cleanup blocks and unwind edges are not
@@ -223,23 +224,24 @@ import Sumeragi.CompiledTcVerifierProgram
 The normal-return projection of the reviewed MIR of `Core::on_verified_tc(tc, justify)`
 (`machine/timeout.rs`) as the ordered effects of one call:
 
-1. bb0–bb5: `Core.high_tc = Some(tc.clone())` when `high_tc.is_none_or(|x| tc.view > x.view)`
+1. bb0–bb2: `tc.view.checked_add(1)`; on `None` the call drops `tc` and returns (bb2) before any
+   other effect: no high-TC write, no `on_qc`, no send and no advance;
+2. bb3–bb8: `Core.high_tc = Some(tc.clone())` when `high_tc.is_none_or(|x| tc.view > x.view)`
    (`CompiledLearnProgram.newerTc`; the newer test `{_OPS[found['newer']]}` is read from the MIR);
-2. bb7–bb9: `on_qc(qc, PqcVia::Tc)` on `tc.high_pqc`, if it is `Some(qc)`;
-3. bb10–bb11, bb13: `tc.view.checked_add(1)`; on `None` the call drops `tc` and returns;
-4. bb12, bb14: `tc.view ≥ Core.view` and `!Core.awaiting` (the test `{_OPS[found['tc']]}` is read from
+3. bb9–bb11: `on_qc(qc, PqcVia::Tc)` on `tc.high_pqc`, if it is `Some(qc)`;
+4. bb12–bb13: `tc.view ≥ Core.view` and `!Core.awaiting` (the test `{_OPS[found['tc']]}` is read from
    the MIR); with the checked sum this is `CompiledViewInvariantProgram.tcNext`;
-5. bb15–bb24: the forward branch, `send(member_key(leader), WireMessage::Tc(tc))` when the next
+5. bb14–bb23: the forward branch, `send(member_key(leader), WireMessage::Tc(tc))` when the next
    view's leader is another member with a key and `justify` is false; `my_index`,
    `member_key` and `send` (`forwardWindow`) write none of the view, the lock, the awaiting
    flag and `Core.high_tc`;
-6. bb25: `advance_to(next, true)` (its guard `{_OPS[found['advance']]}` is read from the MIR,
+6. bb24: `advance_to(next, true)` (its guard `{_OPS[found['advance']]}` is read from the MIR,
    `CompiledViewInvariantProgram.advanceView`).
 
-`tc` is the parameter `_2`, never assigned or mutably borrowed; each read of `tc.view` (bb1,
-bb10, bb12) and `tc.high_pqc` (bb7) is of it. `on_qc` on the TC route returns before any call
+`tc` is the parameter `_2`, never assigned or mutably borrowed; each read of `tc.view` (bb0,
+bb4, bb12) and `tc.high_pqc` (bb9) is of it. `on_qc` on the TC route returns before any call
 that changes the view or the awaiting flag, so `Core.view` and `Core.awaiting` read at bb12
-and bb14 are those at entry. Results of calls and reads of `Core` fields are the observations
+and bb13 are those at entry. Results of calls and reads of `Core` fields are the observations
 in `Call`. Trusted: `u64::checked_add` is `Some` of the sum exactly when it is below `2^64`. -/
 namespace Sumeragi.CompiledVerifiedTcProgram
 
@@ -249,53 +251,59 @@ open SigningRefinement (View)
 structure Call where
   tc : CompiledTcVerifierProgram.TimeoutCert
   justify : Bool
-  /-- `Core.high_tc` mapped to its view, read at bb0. -/
+  /-- `Core.high_tc` mapped to its view, read at bb3. -/
   highTc : Option UInt64
   /-- `Core.view`, read at bb12. -/
   view : UInt64
-  /-- `Core.awaiting`, read at bb14. -/
+  /-- `Core.awaiting`, read at bb13. -/
   awaiting : Bool
-  /-- `Some(topo.leader(next)) != my_index()` (bb15–bb18). -/
+  /-- `Some(topo.leader(next)) != my_index()` (bb14–bb17). -/
   otherLeader : Bool
-  /-- `member_key(leader)` is `Some` (bb20–bb21). -/
+  /-- `member_key(leader)` is `Some` (bb19–bb20). -/
   leaderKey : Bool
   deriving DecidableEq
 
 /-- What one call does, in order. -/
 inductive Effect where
-  /-- `Core.high_tc = Some(tc.clone())` (bb5). -/
+  /-- `Core.high_tc = Some(tc.clone())` (bb8). -/
   | storeTc
-  /-- `on_qc(qc, PqcVia::Tc)` (bb9). -/
+  /-- `on_qc(qc, PqcVia::Tc)` (bb11). -/
   | onQc (qc : CompiledVerifierProgram.Qc)
-  /-- `send(to, WireMessage::Tc(tc))` (bb23). -/
+  /-- `send(to, WireMessage::Tc(tc))` (bb22). -/
   | send
-  /-- `advance_to(w, true)` (bb25). -/
+  /-- `advance_to(w, true)` (bb24). -/
   | advance (w : View)
   deriving DecidableEq
 
-/-- The high-TC guard (bb0–bb2). -/
+/-- `tc.view.checked_add(1)` is `Some` (bb0–bb1): `tc.view` is below `u64::MAX`. On `None`
+the call returns at bb2. -/
+def finite (c : Call) : Bool := decide (c.tc.view.toNat + 1 < 2 ^ 64)
+
+/-- The high-TC guard (bb3–bb5). -/
 def stores (c : Call) : Bool := CompiledLearnProgram.newerTc c.highTc c.tc.view
 
 /-- The argument of `advance_to(_, true)`, if the call reaches it: `checked_add(tc.view, 1)`
-(bb10–bb11; `None` returns at bb13), then the guard (bb12, bb14). -/
+(bb0–bb1; `None` returns at bb2), then the guard (bb12, bb13). -/
 def next (c : Call) : Option View :=
   CompiledViewInvariantProgram.tcNext c.tc.view.toFin c.view.toFin c.awaiting
 
-/-- The forward test (bb15–bb21). -/
+/-- The forward test (bb14–bb20). -/
 def forwards (c : Call) : Bool := c.otherLeader && !c.justify && c.leaderKey
 
-/-- **The call's effects, in order.** -/
+/-- **The call's effects, in order.** None when `checked_add` overflows. -/
 def effects (c : Call) : List Effect :=
-  (if stores c then [.storeTc] else []) ++
-  (match c.tc.highPqc with
-   | some qc => [.onQc qc]
-   | none => []) ++
-  (match next c with
-   | some w => (if forwards c then [.send] else []) ++ [.advance w]
-   | none => [])
+  if finite c then
+    (if stores c then [.storeTc] else []) ++
+    (match c.tc.highPqc with
+     | some qc => [.onQc qc]
+     | none => []) ++
+    (match next c with
+     | some w => (if forwards c then [.send] else []) ++ [.advance w]
+     | none => [])
+  else []
 
 /-- `Core.high_tc` (as its view) after the call. -/
-def highTcAfter (c : Call) : Option UInt64 := if stores c then some c.tc.view else c.highTc
+def highTcAfter (c : Call) : Option UInt64 := if finite c && stores c then some c.tc.view else c.highTc
 
 /-- Every call site of `on_verified_tc` with its constant `justify` argument. -/
 def callers : List (String × Bool) := [{callers_lean}]

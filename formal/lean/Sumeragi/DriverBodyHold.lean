@@ -1,17 +1,21 @@
 import Std
 
 /-! §7.4 body durability at the kernel boundary: the `StoreBody` route,
-`Kernel::collect` on an `Executed` verdict, `body_resolved` in both persistence
-completion arms, `bodies_applied` and the guard in `Kernel::send`. The verdict of
-a block waits while a write of its body is queued or in flight. It reaches the
-Core when the last such write is durable, and is dropped when that write is
-refused for capacity or dropped at a pruned height, or when the height is applied.
-No proposal of, or Prepare vote for, a refused block leaves. Blocks, heights,
-sequence numbers and events are opaque numbers; body write sequence numbers are
-distinct (the persistence queue allocates them). That the Core routes `StoreBody`
-before `Execute` for every block it may vote is a Core property outside this
-projection, and so is the restart path (a recorded proposal is re-sent without a
-body write). -/
+`route(Execute)`, `Kernel::collect` on an `Executed` verdict, `body_resolved` in both
+persistence completion arms, `bodies_applied`, the guard in `Kernel::send`, the
+dissemination guard in `Kernel::effect` and `body_bound`. The verdict of a block
+waits while a write of its body is queued or in flight. It reaches the Core when
+the last such write is durable; when that write is refused for capacity or dropped
+at a pruned height the Core receives `Cancelled` in its place, and a later
+`Execute` of a refused block is answered `Cancelled` at once without running it
+(re-review finding N6). Held verdicts are forgotten when the height is applied. No
+proposal of, or Prepare vote for, a refused block leaves, and its rows are not
+disseminated. `body_bound` names the latest queued write of a block's body, which a
+proposal, Prepare vote or dissemination of that block then waits for in the barrier
+(`DriverPipeline.routeBound`, re-review finding N5). Blocks, heights, sequence
+numbers and events are opaque numbers; body write sequence numbers are distinct
+(the persistence queue allocates them). That the Core routes `StoreBody` before
+`Execute` for every block it may vote is a Core property outside this projection. -/
 namespace Sumeragi.DriverBodyHold
 
 structure State where
@@ -23,6 +27,8 @@ structure State where
   awaiting : List (Nat × Nat) := []
   /-- The verdicts handed to the Core (`local`), in order. -/
   delivered : List (Nat × Nat) := []
+  /-- The `Cancelled` answers handed to the Core in place of a verdict, in order. -/
+  cancelled : List (Nat × Nat) := []
   deriving DecidableEq, Repr
 
 def pending (s : State) (b : Nat) : Bool := s.writes.any (fun w => w.2.1 == b)
@@ -35,8 +41,13 @@ def storeBody (s : State) (applied seq b h : Nat) : State :=
 /-- `collect` on `Executed` of block `b`. -/
 def executed (s : State) (b ev : Nat) : State :=
   if pending s b then {s with awaiting := s.awaiting ++ [(b, ev)]}
-  else if refused s b then s
+  else if refused s b then {s with cancelled := s.cancelled ++ [(b, ev)]}
   else {s with delivered := s.delivered ++ [(b, ev)]}
+
+/-- `route(Execute)` of block `b`: a refused block is answered `Cancelled` at once and
+not run (`false`); any other block goes to the executor (`true`). -/
+def execute (s : State) (b ev : Nat) : State × Bool :=
+  if refused s b then ({s with cancelled := s.cancelled ++ [(b, ev)]}, false) else (s, true)
 
 /-- `body_resolved(seq, stored)`: the block and height of the resolved write. -/
 def resolved (s : State) (seq : Nat) (stored : Bool) : State × Option (Nat × Nat) :=
@@ -47,7 +58,8 @@ def resolved (s : State) (seq : Nat) (stored : Bool) : State × Option (Nat × N
     if writes.any (fun w => w.2.1 == b) then ({s with writes}, some (b, h)) else
     let held := s.awaiting.filter (fun a => a.1 == b)
     ({s with writes, awaiting := s.awaiting.filter (fun a => a.1 != b),
-             delivered := if stored then s.delivered ++ held else s.delivered}, some (b, h))
+             delivered := if stored then s.delivered ++ held else s.delivered,
+             cancelled := if stored then s.cancelled else s.cancelled ++ held}, some (b, h))
 
 /-- The `Ok` completion arm. -/
 def completeOk (s : State) (seq : Nat) : State :=
@@ -77,9 +89,19 @@ inductive Msg where
   | other
   deriving DecidableEq, Repr
 
-def signsUnstored (s : State) : Msg → Bool
-  | .proposal b | .prepare b => refused s b
-  | .other => false
+def signedBlock : Msg → Option Nat
+  | .proposal b | .prepare b => some b
+  | .other => none
+
+def signsUnstored (s : State) (msg : Msg) : Bool := (signedBlock msg).any (refused s)
+
+/-- `body_bound` for block `b`: the latest of its queued body writes. -/
+def bodyBound (s : State) (b : Nat) : Option Nat :=
+  ((s.writes.filter (fun w => w.2.1 == b)).map (·.1)).max?
+
+/-- The dissemination guard of `Kernel::effect`: the rows of a refused block stay. -/
+def disseminate (s : State) (b : Nat) (out : List Nat) : List Nat :=
+  if refused s b then out else out ++ [b]
 
 /-- The guard of `Kernel::send` (recipient filtering is `DriverOutbox.send`). -/
 def send (s : State) (msg : Msg) (out : List Msg) : List Msg :=
@@ -95,7 +117,9 @@ def routeStoreBodyRust := "Action::StoreBody { block } => {
 def bodyResolvedRust := "fn body_resolved(&mut self, seq: u64, stored: bool) -> Option<(Hash32, u64)> {
   let (block_hash, height) = self.body_writes.remove(&seq)?;
   if self.body_writes.values().any(|(other, _)| *other == block_hash) { return Some((block_hash, height)); }
-  if let Some(events) = self.awaiting_body.remove(&block_hash) && stored { self.local.extend(events); }
+  if let Some(events) = self.awaiting_body.remove(&block_hash) {
+    if stored { self.local.extend(events); }
+    else if !cfg!(all(test, sumeragi_core_mutation = \"HC825\")) { self.local.extend(events.into_iter().map(Self::cancelled)); } }
   Some((block_hash, height)) }"
 
 def bodiesAppliedRust := "fn bodies_applied(&mut self, height: u64) {
@@ -105,40 +129,74 @@ def bodiesAppliedRust := "fn bodies_applied(&mut self, height: u64) {
   for block_hash in dropped { self.awaiting_body.remove(&block_hash); }
   self.unstored.retain(|_, h| *h > height); }"
 
+def signedBlockRust := "fn signed_block(&self, msg: &WireMessage) -> Option<Hash32> {
+  match msg {
+    WireMessage::Proposal(p) => Some(p.proposal.header.hash(&*self.hasher)),
+    WireMessage::Vote(vote) if vote.kind == VoteKind::Prepare => Some(vote.block_hash),
+    _ => None, } }"
+
 def signsUnstoredRust := "fn signs_unstored(&self, msg: &WireMessage) -> bool {
   if self.unstored.is_empty() || cfg!(all(test, sumeragi_core_mutation = \"HC819\")) { return false; }
-  let block_hash = match msg {
-    WireMessage::Proposal(p) => p.proposal.header.hash(&*self.hasher),
-    WireMessage::Vote(vote) if vote.kind == VoteKind::Prepare => vote.block_hash,
-    _ => return false, };
-  self.unstored.contains_key(&block_hash) }"
+  self.signed_block(msg).is_some_and(|block_hash| self.unstored.contains_key(&block_hash)) }"
+
+def bodyBoundRust := "fn body_bound(&self, action: &Action) -> Option<u64> {
+  if self.body_writes.is_empty() || cfg!(all(test, sumeragi_core_mutation = \"HC823\")) { return None; }
+  let block_hash = match action {
+    Action::Send { msg, .. } | Action::Broadcast { msg, .. } => self.signed_block(msg)?,
+    Action::DisseminatePayload { body, .. } => body.hash(&*self.hasher),
+    _ => return None, };
+  self.body_writes.iter().filter(|(_, (pending, _))| *pending == block_hash).map(|(seq, _)| *seq).max() }"
+
+def refusedRowsRust := "fn refused_rows(&self, body: &AvailableBody) -> bool {
+  !cfg!(all(test, sumeragi_core_mutation = \"HC824\")) && self.unstored.contains_key(&body.hash(&*self.hasher)) }"
+
+def cancelledRust := "fn cancelled(event: Event) -> Event {
+  match event {
+    Event::Executed { block_hash, req, .. } => Event::Executed { block_hash, req, outcome: ExecOutcome::Cancelled, },
+    other => other, } }"
+
+def routeExecuteRust := "Action::Execute { block, req, certified, } => {
+  let block_hash = block.hash(&*self.hasher);
+  if self.unstored.contains_key(&block_hash) && !cfg!(all(test, sumeragi_core_mutation = \"HC825\")) {
+    self.local.push_back(Event::Executed { block_hash, req, outcome: ExecOutcome::Cancelled, });
+  } else { self.exec.execute(req, block_hash, block, certified); } }"
 
 def rustRules : List (String × String) :=
   [("routeStoreBody", routeStoreBodyRust), ("bodyResolved", bodyResolvedRust),
-   ("bodiesApplied", bodiesAppliedRust), ("signsUnstored", signsUnstoredRust)]
+   ("bodiesApplied", bodiesAppliedRust), ("signsUnstored", signsUnstoredRust),
+   ("signedBlock", signedBlockRust), ("bodyBound", bodyBoundRust), ("refusedRows", refusedRowsRust),
+   ("cancelledAnswer", cancelledRust), ("routeExecute", routeExecuteRust)]
 
 theorem held_while_pending {s : State} {b : Nat} (ev : Nat) (busy : pending s b = true) :
     (executed s b ev).delivered = s.delivered ∧ (executed s b ev).awaiting = s.awaiting ++ [(b, ev)] := by
   simp [executed, busy]
 
-theorem dropped_when_refused {s : State} {b : Nat} (ev : Nat) (idle : pending s b = false)
-    (gone : refused s b = true) : executed s b ev = s := by
+theorem cancelled_when_refused {s : State} {b : Nat} (ev : Nat) (idle : pending s b = false)
+    (gone : refused s b = true) : executed s b ev = {s with cancelled := s.cancelled ++ [(b, ev)]} := by
   simp [executed, idle, gone]
+
+/-- A refused block is never run again: its `Execute` is answered `Cancelled`. -/
+theorem refused_not_run {s : State} {b : Nat} (ev : Nat) (gone : refused s b = true) :
+    execute s b ev = ({s with cancelled := s.cancelled ++ [(b, ev)]}, false) := by
+  simp [execute, gone]
 
 theorem delivered_when_free {s : State} {b : Nat} (ev : Nat) (idle : pending s b = false)
     (kept : refused s b = false) : (executed s b ev).delivered = s.delivered ++ [(b, ev)] := by
   simp [executed, idle, kept]
 
 /-- When the last pending write of a block resolves, its held verdicts reach the
-Core exactly if the write is durable, and none of them stays held. -/
+Core as they are if the write is durable and as `Cancelled` otherwise, and none of
+them stays held. -/
 theorem release_on_last {s : State} {seq b h : Nat} (stored : Bool)
     (found : s.writes.find? (fun w => w.1 == seq) = some (seq, b, h))
     (last : (s.writes.filter (fun w => w.1 != seq)).any (fun w => w.2.1 == b) = false) :
     (resolved s seq stored).1.delivered =
         (if stored then s.delivered ++ s.awaiting.filter (fun a => a.1 == b) else s.delivered) ∧
+      (resolved s seq stored).1.cancelled =
+        (if stored then s.cancelled else s.cancelled ++ s.awaiting.filter (fun a => a.1 == b)) ∧
       ∀ a ∈ (resolved s seq stored).1.awaiting, a.1 ≠ b := by
   simp only [resolved, found, last]
-  refine ⟨rfl, ?_⟩
+  refine ⟨rfl, rfl, ?_⟩
   intro a mem
   simp only [Bool.false_eq_true, ↓reduceIte, List.mem_filter, bne_iff_ne, ne_eq] at mem
   exact mem.2
@@ -205,7 +263,7 @@ theorem inv_executed {s : State} (inv : Inv s) (b ev : Nat) : Inv (executed s b 
     · exact inv.held a old
     · exact busy
   · split
-    · exact inv
+    · exact ⟨inv.distinct, inv.held⟩
     · exact ⟨inv.distinct, inv.held⟩
 
 theorem inv_resolved {s : State} (inv : Inv s) (seq : Nat) (stored : Bool) :
@@ -281,10 +339,10 @@ theorem inv_applied {s : State} (inv : Inv s) (h : Nat) : Inv (applied s h) := b
 
 theorem refused_never_sent {s : State} {b : Nat} (gone : refused s b = true) (out : List Msg) :
     send s (.proposal b) out = out ∧ send s (.prepare b) out = out := by
-  simp [send, signsUnstored, gone]
+  simp [send, signsUnstored, signedBlock, Option.any, gone]
 
 theorem other_sent (s : State) (out : List Msg) : send s .other out = out ++ [.other] := by
-  simp [send, signsUnstored]
+  simp [send, signsUnstored, signedBlock, Option.any]
 
 /-- A schedule: one body write of block 7 in flight while its verdict arrives;
 the verdict waits, a second block's verdict passes, and the durable completion
@@ -302,5 +360,46 @@ example :
       (executed refusedBody 7 102).delivered = [(8, 101)] ∧
       send refusedBody (.proposal 7) [] = [] ∧ send refusedBody (.prepare 7) [] = [] ∧
       (applied refusedBody 1).unstored = [] := by decide
+
+private theorem foldl_max_bound (as : List Nat) (a : Nat) :
+    a ≤ as.foldl max a ∧ ∀ y ∈ as, y ≤ as.foldl max a := by
+  induction as generalizing a with
+  | nil => simp
+  | cons x xs ih =>
+    obtain ⟨low, rest⟩ := ih (max a x)
+    refine ⟨Nat.le_trans (Nat.le_max_left a x) low, ?_⟩
+    intro y mem
+    rcases List.mem_cons.mp mem with rfl | tail
+    · exact Nat.le_trans (Nat.le_max_right a y) low
+    · exact rest y tail
+
+/-- `body_bound` covers every queued write of the block's body, so the effect that
+follows it waits for all of them. -/
+theorem bound_covers {s : State} {b : Nat} {w : Nat × Nat × Nat} (mem : w ∈ s.writes) (own : w.2.1 = b) :
+    ∃ n, bodyBound s b = some n ∧ w.1 ≤ n := by
+  have inList : w.1 ∈ (s.writes.filter (fun w => w.2.1 == b)).map (·.1) :=
+    List.mem_map.mpr ⟨w, List.mem_filter.mpr ⟨mem, by simp [own]⟩, rfl⟩
+  unfold bodyBound
+  generalize ((s.writes.filter (fun w => w.2.1 == b)).map (·.1)) = l at inList ⊢
+  cases l with
+  | nil => simp at inList
+  | cons a as =>
+    refine ⟨as.foldl max a, rfl, ?_⟩
+    rcases List.mem_cons.mp inList with eq | tail
+    · rw [eq]; exact (foldl_max_bound as a).1
+    · exact (foldl_max_bound as a).2 _ tail
+
+/-- With no queued write of its body, nothing is awaited. -/
+theorem bound_none {s : State} {b : Nat} (idle : pending s b = false) : bodyBound s b = none := by
+  have empty : s.writes.filter (fun w => w.2.1 == b) = [] := by
+    apply List.filter_eq_nil_iff.mpr
+    intro w mem
+    have := List.any_eq_false.mp idle w mem
+    simpa using this
+  simp [bodyBound, empty]
+
+/-- The rows of a refused block are never disseminated. -/
+theorem refused_rows_kept {s : State} {b : Nat} (gone : refused s b = true) (out : List Nat) :
+    disseminate s b out = out := by simp [disseminate, gone]
 
 end Sumeragi.DriverBodyHold

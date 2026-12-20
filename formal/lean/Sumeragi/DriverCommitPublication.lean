@@ -67,7 +67,7 @@ theorem polledCommit {C : Committee} {h : History C} {p : Projection} {s : Commi
     {originSeq q kernel} (path : DriverCommitLock.Trace h p (DriverFileWorker.Written fileCodec.encode log)
       initial originSeq d.action q kernel)
     (job : DriverFileWorker.Completion) (seen : job.observed log) (flight : kernel.writes.flight = some job.entry)
-    (now : Time)
+    (kept : job.full = false ∨ job.ok fileCodec.encode = true) (now : Time)
     (before after : List DriverBarrier.Action) (release : (job.finish fileCodec.encode kernel now).2 = before ++ d.action :: after)
     (own : List Nat) (otherTargets : DriverBarrier.Action → List Nat) (otherOps : DriverBarrier.Action → List Op)
     (old : List Op) (service : List (List Op)) (remote : recipients own d.peers ≠ [])
@@ -87,7 +87,7 @@ theorem polledCommit {C : Committee} {h : History C} {p : Projection} {s : Commi
       s.view ≤ next.candidate.view ∧ (s.view = next.candidate.view → next = initial) ∧
       (HonestRules h → CommitQC h s.view.val value → next.candidate.value = value) := by
   have member' : d.action ∈ (job.finish fileCodec.encode kernel now).2 := by rw [release]; simp
-  obtain ⟨done,ack⟩ := DriverFileWorker.Completion.releasing seen flight member'
+  obtain ⟨done,ack⟩ := DriverFileWorker.Completion.releasing seen flight kept member'
   rw [done] at release ⊢
   obtain ⟨slot,index,sig,value,me,high,signs,route',packet,_⟩ := origin codec emitted
   have same := Option.some.inj (lock.symm.trans high)

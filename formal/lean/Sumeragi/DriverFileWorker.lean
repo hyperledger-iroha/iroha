@@ -98,7 +98,7 @@ def Completion.full : Completion → Bool
 
 def Completion.finish (job : Completion) (encode : Encode) (s : DriverPipeline.State) (now : Time) :=
   if job.ok encode then completeOk s job.entry.seq
-  else (completeErr s job.entry.seq job.entry.write job.full now,[])
+  else completeErr s job.entry.seq job.entry.write job.full now
 
 /-- Service the record-store branch using its computed file result. -/
 def complete (encode : Encode) (s : DriverPipeline.State) (w : Invocation) (now : Time) :=
@@ -106,17 +106,22 @@ def complete (encode : Encode) (s : DriverPipeline.State) (w : Invocation) (now 
 
 private theorem complete_record (encode : Encode) (s : DriverPipeline.State) (w : Invocation) (now : Time) :
     complete encode s w now = if (run encode w).2 then completeOk s w.seq
-      else (completeErr s w.seq (owned w).write false now,[]) := rfl
+      else completeErr s w.seq (owned w).write false now := rfl
 
-/-- An actual release identifies a successful completion of the dispatched job.
-A body or prune completion can drain effects already covered by a record. -/
+/-- An actual release by a job that is not a capacity refusal identifies a
+successful completion of the dispatched job. A body or prune completion can drain
+effects already covered by a record. A capacity refusal of a body releases through
+its sequence number (`DriverPipeline.refusedRelease`) and is excluded here. -/
 theorem Completion.releasing {job : Completion} {encode log} {s : DriverPipeline.State} {now a}
     (seen : job.observed log) (flight : s.writes.flight = some job.entry)
+    (kept : job.full = false ∨ job.ok encode = true)
     (released : a ∈ (job.finish encode s now).2) :
     job.finish encode s now = completeOk s job.entry.seq ∧
     ∀ e, accepted s.writes job.entry.seq = some e → Written encode log e := by
   cases ok : job.ok encode with
-  | false => simp [finish,ok] at released
+  | false =>
+    have full : job.full = false := by simpa [ok] using kept
+    simp [finish, ok, full, DriverPipeline.completeErr_unfull] at released
   | true =>
     refine ⟨by simp [finish,ok],?_⟩
     intro e hit
@@ -204,7 +209,7 @@ theorem releasedTimeout {c : Config α ε σ} (codec : Codec) (log : List Invoca
       (∀ stage ∈ stages, w.step stage = true) ∧
       (codec.read c.owner bytes).bind c.decode = some next ∧ RestartFence r next := by
   cases ok : (run codec.encode finishing).2 with
-  | false => simp [complete_record,ok] at sent
+  | false => simp [complete_record, ok, DriverPipeline.completeErr_unfull] at sent
   | true =>
     have auth : ∀ e, accepted d.writes finishing.seq = some e → Written codec.encode log e := by
       intro e hit

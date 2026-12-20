@@ -16,6 +16,8 @@ structure Release (dst : Delivery) where
   now : Time
   observed : job.observed log
   flight : state.writes.flight = some job.entry
+  /-- Not a capacity refusal, which releases through its sequence number. -/
+  kept : job.full = false ∨ job.ok file.encode = true
   before : List DriverBarrier.Action
   after : List DriverBarrier.Action
   released : (job.finish file.encode state now).2 = before ++ dst.action :: after
@@ -96,7 +98,7 @@ theorem prepare {c : DriverPrepare.Config α Nat} {dst} (r : Release dst)
       Passage (r.dispatch n.worker n.peerIndex) n.link n.nodes n.dest n.sender
         (ReceivedQuorum.preparePacket (c.packet i.candidate sig)) bytes turn := by
   obtain ⟨_,auth,_,polled,w,mem,disk,snap,seq,key,last,ack,read,compatible,same⟩ :=
-    DriverPreparePublication.polledPrepare r.file r.log history r.job r.observed r.flight r.now
+    DriverPreparePublication.polledPrepare r.file r.log history r.job r.observed r.flight r.kept r.now
       r.before r.after r.released r.own r.targets r.other r.old r.loads r.remote r.enough
   obtain ⟨turn,path⟩ := served net (c.packetRoundTrip _ _) polled
   exact ⟨disk,snap,turn,auth,⟨w,mem,seq,key,last,ack⟩,read,compatible,same,path⟩
@@ -122,7 +124,7 @@ theorem commit {C : Committee} {h : History C} {p : DriverCommitLock.Projection}
       Passage (r.dispatch n.worker n.peerIndex) n.link n.nodes n.dest n.sender (ReceivedQuorum.commitPacket packet) bytes turn := by
   obtain ⟨slot,index,sig,value,w,disk,next,me,signed,decoded,high,polled,mem,key,seq,last,ack,read,cert,view,same,_⟩ :=
     DriverCommitPublication.polledCommit keyAt codec r.file r.log sign emitted lock owner history r.job
-      r.observed r.flight r.now r.before r.after r.released r.own r.targets r.other r.old r.loads r.remote r.enough
+      r.observed r.flight r.kept r.now r.before r.after r.released r.own r.targets r.other r.old r.loads r.remote r.enough
   obtain ⟨bytes,ready⟩ := net _ decoded
   obtain ⟨turn,path⟩ := served ready (codec.roundTrip _) polled
   exact ⟨slot,index,sig,value,disk,next,bytes,turn,me,signed,high,

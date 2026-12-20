@@ -9,7 +9,11 @@ recipient filtering or the transport. Successful worker results refer to the
 specific in-flight write. File operations below interpret the successful OS calls.
 The body bookkeeping of both completion arms (`body_resolved`, `unstored` and the
 `BodyStoreFull` report) touches neither the queue nor the barrier: it decides which
-Core inputs wait for a body and which sends the kernel filters, outside this projection. -/
+Core inputs wait for a body and which sends the kernel filters, outside this projection
+(`DriverBodyHold`). Two body steps do touch the barrier: `route` makes a proposal, a
+Prepare vote or a dissemination of a block wait for the latest queued write of its body
+(`routeBound`, with the sequence `body_bound` chose), and a capacity refusal releases
+the effects that waited through the refused sequence number. -/
 namespace Sumeragi.DriverPipeline
 
 
@@ -54,15 +58,37 @@ def completeOk (s : State) (seq : Nat) : State × List DriverBarrier.Action :=
   let (b, effects) := DriverBarrier.release s.barrier (releaseThrough.read q seq)
   (⟨q, b, (DriverPersistence.accepted s.writes seq).toList ++ s.receipts⟩, effects)
 
+/-- `route`'s body bound (§7.4 body durability). -/
+def routeBound (s : State) (seq : Nat) : State :=
+  {s with barrier := DriverBarrier.awaiting s.barrier seq}
+
+/-- A capacity refusal is final and every earlier write is resolved, so the effects
+that waited through the refused sequence number go on. -/
+def refusedRelease (b : DriverBarrier.State) (seq : Nat) :
+    DriverPersistence.Failure → DriverBarrier.State × List DriverBarrier.Action
+  | .refused => DriverBarrier.release b seq
+  | _ => (b, [])
+
 def completeErr (s : State) (seq : Nat) (write : DriverPersistence.Write) (full : Bool)
-    (now : DriverPersistence.Time) : State :=
+    (now : DriverPersistence.Time) : State × List DriverBarrier.Action :=
   let (q, failure) := DriverPersistence.failed s.writes seq write full now
-  {s with writes := q, barrier := redirect s.barrier failure.pair}
+  let (b, effects) := refusedRelease (redirect s.barrier failure.pair) seq failure
+  ({s with writes := q, barrier := b}, effects)
+
+/-- A failure that is not a capacity refusal releases nothing. -/
+theorem completeErr_unfull (s : State) (seq : Nat) (w : DriverPersistence.Write) (now : DriverPersistence.Time) :
+    (completeErr s seq w false now).2 = [] := by
+  show (refusedRelease _ seq (DriverPersistence.failed s.writes seq w false now).2).2 = []
+  cases hf : (DriverPersistence.failed s.writes seq w false now).2 with
+  | refused => exact absurd (DriverPersistence.failed_refused_full hf) (by simp)
+  | _ => rfl
 
 def routeRecordRust := "Action::PersistSafety(record) => {
   let (seq, superseded) = self.persist.push_record(record);
   if let Some(old) = superseded { self.barrier.superseded(old, seq); }
   self.barrier.persisting(seq); }"
+
+def routeBoundRust := "if let Some(seq) = self.body_bound(&action) { self.barrier.awaiting(seq); }"
 
 def routeHeldRust := "gated => { if let Some(effect) = self.barrier.admit(gated) { self.effect(effect); } }"
 
@@ -77,7 +103,8 @@ def completeErrRust := "Err(failed) => match self.persist.failed(seq, failed, no
     if let Some((block_hash, height)) = self.body_resolved(seq, false) {
       self.unstored.insert(block_hash, height);
       self.out.push_back(Op::Report(Report::Fault(LocalFault::BodyStoreFull { height, block_hash },)));
-    } }
+    }
+    for effect in self.barrier.release(seq) { self.effect(effect); } }
   Failure::Retried | Failure::Unknown => {} }"
 
 /-- Stages after opening the staging file and splitting the exact record bytes. -/
@@ -146,12 +173,14 @@ inductive Reached (stored : DriverPersistence.Entry → Prop) : State → Prop w
   | prune {s} (path : Reached stored s) (h : Nat) (room : s.writes.last+1 < 2^64) :
       Reached stored {s with writes := DriverPersistence.push s.writes (.prune h)}
   | offer {s} (path : Reached stored s) (a : DriverBarrier.Action) : Reached stored (routeHeld s a).1
+  | bound {s} (path : Reached stored s) (seq : Nat)
+      (live : ∃ e ∈ DriverPersistence.live s.writes, e.seq = seq) : Reached stored (routeBound s seq)
   | poll {s} (path : Reached stored s) (now) : Reached stored (DriverPipeline.poll s now).1
   | ok {s} (path : Reached stored s) (seq)
       (auth : ∀ e, DriverPersistence.accepted s.writes seq = some e → stored e) : Reached stored (completeOk s seq).1
   | err {s} (path : Reached stored s) (seq write full now)
       (returned : DriverPersistence.ReturnedWrite s.writes seq write) :
-      Reached stored (completeErr s seq write full now)
+      Reached stored (completeErr s seq write full now).1
 
 theorem writesTrace {stored s} (path : Reached stored s) : DriverPersistence.Trace stored s.writes s.receipts := by
   induction path with
@@ -159,7 +188,7 @@ theorem writesTrace {stored s} (path : Reached stored s) : DriverPersistence.Tra
   | record _ k v room ih => exact .record ih k v room
   | body _ h bytes room ih => exact .push ih (.body h bytes) room
   | prune _ h room ih => exact .push ih (.prune h) room
-  | offer _ _ ih => exact ih
+  | offer _ _ ih | bound _ _ _ ih => exact ih
   | poll _ now ih => exact .poll ih now
   | ok _ seq auth ih => exact .acknowledged ih seq auth
   | err _ seq write full now returned ih => exact .rejected ih seq write full now returned

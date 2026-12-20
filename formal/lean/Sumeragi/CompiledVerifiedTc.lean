@@ -12,11 +12,14 @@ module derives `TcLink` from the compiled program `CompiledVerifiedTcProgram.eff
   `q` is the `LockInput` of the `on_qc` call among the call's effects, projected as
   `CompiledRules.toLock` projects a `CompiledLearnProgram.QcIn` (`lockOf`).
 * `onQcOf_effects`, `advanceOf_effects`, `send_mem`: what the program does: `on_qc` receives
-  `tc.high_pqc`, `advance_to` receives `tcNext`, and it forwards only on the advancing path.
+  `tc.high_pqc` unless `checked_add` overflows, `advance_to` receives `tcNext`, and it forwards
+  only on the advancing path.
 * `link`: `TcLink c.tc t q`. `route`: every `q` is on the TC route (`VStep.verifiedTc.route`).
-* `effects_overflow`: at `tc.view = u64::MAX` the call does the high-TC write and the lock
-  step, and neither forwards nor advances. `effects_normal`: below it, `advance_to` receives
-  `tc.view + 1` exactly when the guard holds.
+* `effects_overflow`: at `tc.view = u64::MAX` the call has no effect: `checked_add` returns
+  `None` before the high-TC write, the lock step, the forward and the advance, so `Reads`
+  fixes `q = none` (`reads_overflow`). `effects_finite`, `effects_normal`: below it, the call
+  runs all of them in order, and `advance_to` receives `tc.view + 1` exactly when the guard
+  holds.
 * `tcView_advance`: the model's view after the step is `advance_to`'s compiled write
   (`advanceView`) of the call's advance, or the old view.
 * `Example`: a call with a QC that satisfies `Reads` (the structure is satisfiable). -/
@@ -61,7 +64,7 @@ def advanceOf : List Effect → Option View
   | _ :: rest => advanceOf rest
 
 /-- **[obs] The model's inputs are read from the compiled call `c`.** `view`: `t` is the TC's
-view, which the call reads at bb10 and bb12 (`tc` is never written). `lock`: `q` is the
+view, which the call reads at bb0 and bb12 (`tc` is never written). `lock`: `q` is the
 `LockInput` of the call's `on_qc` effect under some observations `o` of that `on_qc` call
 (none if the call makes no `on_qc` call). -/
 structure Reads (c : Call) (t : View) (q : Option LockInput) : Prop where
@@ -70,25 +73,56 @@ structure Reads (c : Call) (t : View) (q : Option LockInput) : Prop where
 
 /-! ## What the program does -/
 
-/-- **`on_qc` receives `tc.high_pqc`** (bb7–bb9), after the high-TC write and before
-`checked_add`. -/
-theorem onQcOf_effects (c : Call) : onQcOf (effects c) = c.tc.highPqc := by
-  unfold effects
-  cases stores c <;> cases c.tc.highPqc <;> cases next c <;> cases forwards c <;> rfl
+theorem toFin_val (x : UInt64) : x.toFin.val = x.toNat := rfl
 
-/-- **`advance_to` receives `tcNext`** of the call's views (bb10–bb14, bb25). -/
-theorem advanceOf_effects (c : Call) : advanceOf (effects c) = next c := by
+/-- `finite` is the checked sum's `Some` case. -/
+theorem finite_iff (c : Call) : finite c = true ↔ c.tc.view.toNat + 1 < 2 ^ 64 := by
+  simp [finite]
+
+/-- Without the checked sum there is no advance. -/
+theorem next_of_finite_false {c : Call} (h : finite c = false) : next c = none := by
+  have h' : ¬ c.tc.view.toNat + 1 < 2 ^ 64 := by simpa [finite] using h
+  unfold next tcNext
+  rw [dif_neg (by rw [toFin_val]; exact h')]
+
+/-- **`on_qc` receives `tc.high_pqc`** (bb9–bb11), after `checked_add` and the high-TC write;
+there is no `on_qc` call when `checked_add` overflows. -/
+theorem onQcOf_effects (c : Call) : onQcOf (effects c) = if finite c then c.tc.highPqc else none := by
   unfold effects
-  cases stores c <;> cases c.tc.highPqc <;> cases next c <;> cases forwards c <;> rfl
+  cases finite c <;> cases stores c <;> cases c.tc.highPqc <;> cases next c <;> cases forwards c <;> rfl
+
+/-- `onQcOf_effects` below `u64::MAX`. -/
+theorem onQcOf_effects_finite {c : Call} (finite : c.tc.view.toNat + 1 < 2 ^ 64) :
+    onQcOf (effects c) = c.tc.highPqc := by
+  rw [onQcOf_effects, if_pos ((finite_iff c).mpr finite)]
+
+/-- **`advance_to` receives `tcNext`** of the call's views (bb0–bb1, bb12–bb13, bb24). -/
+theorem advanceOf_effects (c : Call) : advanceOf (effects c) = next c := by
+  cases hf : finite c with
+  | false =>
+    rw [next_of_finite_false hf]
+    unfold effects
+    rw [hf]
+    rfl
+  | true =>
+    unfold effects
+    rw [hf]
+    cases stores c <;> cases c.tc.highPqc <;> cases next c <;> cases forwards c <;> rfl
 
 /-- **The forward branch** sends only on the path that advances. -/
 theorem send_mem (c : Call) : Effect.send ∈ effects c ↔ (next c).isSome ∧ forwards c = true := by
-  unfold effects
-  cases stores c <;> cases c.tc.highPqc <;> cases next c <;> cases forwards c <;> simp
+  cases hf : finite c with
+  | false =>
+    rw [next_of_finite_false hf]
+    unfold effects
+    rw [hf]
+    simp
+  | true =>
+    unfold effects
+    rw [hf]
+    cases stores c <;> cases c.tc.highPqc <;> cases next c <;> cases forwards c <;> simp
 
 /-! ## `TcLink` -/
-
-theorem toFin_val (x : UInt64) : x.toFin.val = x.toNat := rfl
 
 /-- **`TcLink` from the compiled call.** The model's `t` and `q`, read from the call, are the
 raw TC's view and the `on_qc` input built from its attached QC. -/
@@ -96,12 +130,16 @@ theorem link {c : Call} {t : View} {q : Option LockInput} (reads : Reads c t q) 
   obtain ⟨view, o, lock⟩ := reads
   refine ⟨by rw [view]; rfl, fun i hi => ?_⟩
   rw [lock, onQcOf_effects] at hi
-  cases hq : c.tc.highPqc with
-  | none => rw [hq] at hi; cases hi
-  | some qc =>
-    rw [hq] at hi
-    cases hi
-    exact ⟨qc, rfl, rfl⟩
+  cases hf : finite c with
+  | false => rw [hf] at hi; cases hi
+  | true =>
+    rw [hf, if_pos rfl] at hi
+    cases hq : c.tc.highPqc with
+    | none => rw [hq] at hi; cases hi
+    | some qc =>
+      rw [hq] at hi
+      cases hi
+      exact ⟨qc, rfl, rfl⟩
 
 /-- **The route premise** of `VStep.verifiedTc`: the `on_qc` input is on the TC route. -/
 theorem route {c : Call} {t : View} {q : Option LockInput} (reads : Reads c t q) :
@@ -121,20 +159,38 @@ theorem next_eq {c : Call} {t : View} {q : Option LockInput} (reads : Reads c t 
 
 /-! ## The two branches -/
 
-/-- **The overflow branch** (`tc.view = u64::MAX`): the call does the high-TC write and the
-lock step on `tc.high_pqc`, then `checked_add` returns `None` and the call returns: it
-neither forwards nor advances. -/
-theorem effects_overflow (c : Call) (max : c.tc.view.toNat + 1 = 2 ^ 64) :
+/-- **The overflow branch** (`tc.view = u64::MAX`): `checked_add` returns `None` first and the
+call returns (bb2). It has no effect: no high-TC write, no lock step on `tc.high_pqc`, no
+forward and no advance. -/
+theorem effects_overflow (c : Call) (max : c.tc.view.toNat + 1 = 2 ^ 64) : effects c = [] := by
+  have hf : finite c = false := by
+    cases h : finite c with
+    | false => rfl
+    | true => have := (finite_iff c).mp h; omega
+  unfold effects
+  rw [hf]
+  rfl
+
+/-- At `tc.view = u64::MAX` the model's lock input is empty: the call makes no `on_qc` call. -/
+theorem reads_overflow {c : Call} {t : View} {q : Option LockInput} (reads : Reads c t q)
+    (max : c.tc.view.toNat + 1 = 2 ^ 64) : q = none := by
+  obtain ⟨_, o, lock⟩ := reads
+  rw [lock, effects_overflow c max]
+  rfl
+
+/-- **The normal branch's effects**: below `u64::MAX`, the high-TC write if the TC is newer,
+the lock step on `tc.high_pqc`, then the forward and the advance under the guard. -/
+theorem effects_finite (c : Call) (finite : c.tc.view.toNat + 1 < 2 ^ 64) :
     effects c = (if stores c then [Effect.storeTc] else []) ++
       (match c.tc.highPqc with
        | some qc => [Effect.onQc qc]
+       | none => []) ++
+      (match next c with
+       | some w => (if forwards c then [Effect.send] else []) ++ [Effect.advance w]
        | none => []) := by
-  have hn : next c = none := by
-    unfold next tcNext
-    rw [dif_neg (by rw [toFin_val]; omega)]
   unfold effects
-  rw [hn, List.append_nil]
-  cases c.tc.highPqc <;> rfl
+  rw [if_pos ((finite_iff c).mpr finite)]
+  cases c.tc.highPqc <;> cases next c <;> rfl
 
 /-- **The normal branch**: below `u64::MAX`, the call advances to `tc.view + 1` exactly when
 `tc.view ≥ Core.view` and the Core is not awaiting. -/
@@ -150,7 +206,7 @@ theorem effects_normal (c : Call) (finite : c.tc.view.toNat + 1 < 2 ^ 64) :
 /-- **The model's view after the step is the compiled `advance_to` write.** If the call
 advances to `w`, the view becomes `advanceView view w aw` (bb0–bb2 of `advance_to`), which is
 `w`; otherwise it stays. `vs`: the view at bb12 is the step's view (the TC route of `on_qc`
-does not advance); `aws`: `aw` is the flag read at bb14. -/
+does not advance); `aws`: `aw` is the flag read at bb13. -/
 theorem tcView_advance {c : Call} {t : View} {q : Option LockInput} (reads : Reads c t q)
     {view : View} {aw : Bool} (vs : c.view.toFin = view) (aws : aw = c.awaiting) :
     tcView t view aw = match advanceOf (effects c) with
@@ -191,7 +247,7 @@ theorem effects_call : effects call = [.storeTc, .onQc qc, .send, .advance ⟨4,
   decide
 
 theorem reads : Reads call ⟨3, by decide⟩ (some (lockOf qc obs)) :=
-  ⟨rfl, ⟨obs, by rw [onQcOf_effects]; rfl⟩⟩
+  ⟨rfl, ⟨obs, by rw [onQcOf_effects_finite (by decide)]; rfl⟩⟩
 
 theorem link_call : TcLink tc ⟨3, by decide⟩ (some (lockOf qc obs)) := link reads
 

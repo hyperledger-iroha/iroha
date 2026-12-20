@@ -12,7 +12,7 @@ use iroha_sumeragi::{
     api::{Action, Event, ExecOutcome, LocalFault},
     availability::AvailableBody,
     crypto::Crypto,
-    message::{PayloadRequest, VoteKind, WireMessage},
+    message::{PayloadRequest, ProposalMessage, VoteKind, WireMessage},
     safety::SafetyRecord,
     sim::driver::{encode_tx, reference_exec},
     testing::FakeValidators,
@@ -23,8 +23,10 @@ use super::{
     super::{
         Completion, Kernel, Op, Report,
         exec::{ExecDone, ExecOp},
+        payload_worker::PayloadWork,
         persist::{self, Failed, Write},
         run_exec,
+        serve::ServeRequest,
     },
     block, commit_qc,
     fakes::{FakeBlocks, FakeBodies, FakeExecutor, FakeRecords},
@@ -106,6 +108,8 @@ struct Host {
     exec: FakeExecutor,
     blocks: FakeBlocks,
     sent: Vec<WireMessage>,
+    /// Blocks whose rows went to the payload worker for dissemination.
+    disseminated: Vec<Hash32>,
     faults: Vec<LocalFault>,
     now: Millis,
     /// Local time between polls.
@@ -121,6 +125,7 @@ impl Host {
             exec: FakeExecutor::new(G, RG, config()),
             blocks: FakeBlocks::default(),
             sent: Vec::new(),
+            disseminated: Vec::new(),
             faults: Vec::new(),
             now: 0,
             step: 100,
@@ -165,6 +170,11 @@ impl Host {
                         kernel.complete(self.now, Completion::Exec(done));
                     }
                     Op::Send { msg, .. } => self.sent.push(msg),
+                    Op::Serve(ServeRequest::Payload(work)) => {
+                        if let PayloadWork::Disseminate { body, .. } = *work {
+                            self.disseminated.push(hash(&body));
+                        }
+                    }
                     Op::Report(Report::Fault(fault)) => self.faults.push(fault),
                     Op::Serve(_) | Op::Report(_) => {}
                 }
@@ -483,11 +493,11 @@ fn no_vote_or_proposal_of_a_refused_body_leaves() {
         !host.sent.contains(&vote(&refused)),
         "no Prepare vote for a refused body leaves"
     );
-    assert!(
-        !local_events(&mut kernel, host.now)
-            .iter()
-            .any(|e| matches!(e, Event::Executed { req: 2, .. })),
-        "the core never learns that the refused block executed"
+    assert_eq!(
+        answers(&mut kernel, host.now, 2),
+        vec![ExecOutcome::Cancelled],
+        "the core learns only that it cannot vote for the refused block now, so it neither \
+         votes nor counts the execution as slow"
     );
     // A later retransmission of the vote, without a record, is dropped too.
     kernel.route(vec![Action::Send {
@@ -503,6 +513,148 @@ fn no_vote_or_proposal_of_a_refused_body_leaves() {
     }]);
     host.pump(&mut kernel, &crypto, 2);
     assert!(host.sent.contains(&vote(&stored)));
+    // The core's retry of the refused block is answered at once, without running it.
+    kernel.route(vec![Action::Execute {
+        block: refused.clone(),
+        req: 3,
+        certified: false,
+    }]);
+    assert!(
+        !kernel
+            .poll(host.now)
+            .iter()
+            .any(|op| matches!(op, Op::Exec(ExecOp::Execute { .. }))),
+        "a refused block is not run again"
+    );
+    assert_eq!(
+        answers(&mut kernel, host.now, 3),
+        vec![ExecOutcome::Cancelled]
+    );
+}
+
+/// The outcomes of the `Executed` answers to request `req` queued for the core.
+fn answers(kernel: &mut Kernel, now: Millis, req: u64) -> Vec<ExecOutcome> {
+    local_events(kernel, now)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Executed {
+                req: answered,
+                outcome,
+                ..
+            } if answered == req => Some(outcome),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Re-review finding N5: a proposal of a block, a Prepare vote for it and the dissemination of
+/// its rows wait for a queued write of its body even when no record comes between (a recorded
+/// proposal re-sent after a restart), none of them leaves if the store refuses the body, and
+/// what was emitted after them goes on.
+#[test]
+fn signatures_and_rows_of_a_block_wait_for_its_body_write() {
+    let (mut kernel, vals) = start_kernel(0);
+    let mut host = Host::new();
+    host.step = 0;
+    let crypto = vals.crypto.clone();
+    host.pump(&mut kernel, &crypto, 10);
+    local_events(&mut kernel, host.now);
+    host.pump(&mut kernel, &crypto, 10);
+    let peers = vec![vals.key(1), vals.key(2)];
+    let proposal = |block: &AvailableBody| {
+        WireMessage::Proposal(Box::new(ProposalMessage {
+            proposal: vals.proposal(0, &INSTANCE, 1, 0, block.header().clone(), None, None),
+            availability: block.availability().clone(),
+        }))
+    };
+    let vote = |block: &AvailableBody| {
+        WireMessage::Vote(vals.vote(
+            VoteKind::Prepare,
+            0,
+            &INSTANCE,
+            1,
+            0,
+            &hash(block),
+            &result_of(block),
+        ))
+    };
+    let effects = |block: &AvailableBody| {
+        vec![
+            Action::StoreBody {
+                block: block.clone(),
+            },
+            Action::Broadcast {
+                to: peers.clone(),
+                msg: proposal(block),
+            },
+            Action::Broadcast {
+                to: peers.clone(),
+                msg: vote(block),
+            },
+            Action::DisseminatePayload {
+                peers: peers.clone(),
+                body: block.clone(),
+            },
+            Action::Broadcast {
+                to: peers.clone(),
+                msg: request(1),
+            },
+        ]
+    };
+    let (stored, refused) = (body(0), body(1));
+    kernel.route(effects(&stored));
+    let ops = kernel.poll(host.now);
+    let (seq, write) = ops
+        .iter()
+        .find_map(|op| match op {
+            Op::Persist { seq, write } => Some((*seq, write.clone())),
+            _ => None,
+        })
+        .expect("the body write starts");
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(op, Op::Send { .. } | Op::Serve(_))),
+        "the proposal, the vote, the rows and what follows wait for the body"
+    );
+    let result = host.perform(&crypto, write);
+    assert!(result.is_ok());
+    kernel.complete(host.now, Completion::Persisted { seq, result });
+    host.pump(&mut kernel, &crypto, 2);
+    for msg in [proposal(&stored), vote(&stored), request(1)] {
+        assert!(
+            host.sent.contains(&msg),
+            "the body is durable: {msg:?} leaves"
+        );
+    }
+    assert_eq!(host.disseminated, vec![hash(&stored)], "and the rows");
+    host.sent.clear();
+    host.bodies.set_capacity(Some(1));
+    kernel.route(effects(&refused));
+    host.pump(&mut kernel, &crypto, 10);
+    assert_eq!(
+        host.refusals(),
+        vec![LocalFault::BodyStoreFull {
+            height: 1,
+            block_hash: hash(&refused),
+        }]
+    );
+    assert!(
+        !host.sent.contains(&proposal(&refused)),
+        "no proposal of a refused body leaves"
+    );
+    assert!(
+        !host.sent.contains(&vote(&refused)),
+        "no Prepare vote for it"
+    );
+    assert_eq!(
+        host.disseminated,
+        vec![hash(&stored)],
+        "and none of its rows"
+    );
+    assert!(
+        host.sent.contains(&request(1)),
+        "what followed them goes on"
+    );
 }
 
 /// `Failed` from a plain write is an I/O fault.

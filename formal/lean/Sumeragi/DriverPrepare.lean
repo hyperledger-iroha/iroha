@@ -87,7 +87,7 @@ inductive Trace (c : Config α σ) (stored : Entry → Prop) (origin : Nat) (bef
       Trace c stored origin before b0 i0 r0 sig delivery s (DriverPipeline.completeOk d seq).1
   | err {s d} (past : Trace c stored origin before b0 i0 r0 sig delivery s d) (seq : Nat) (w : Write) (full : Bool) (now : Time)
       (returned : ReturnedWrite d.writes seq w) :
-      Trace c stored origin before b0 i0 r0 sig delivery s (DriverPipeline.completeErr d seq w full now)
+      Trace c stored origin before b0 i0 r0 sig delivery s (DriverPipeline.completeErr d seq w full now).1
 
 private def Protected (old : Vote) (issued : σ) (snap : Snapshot σ) :=
   Compatible old snap.reservation ∧ (old.view = snap.reservation.view → snap.signature = some issued)

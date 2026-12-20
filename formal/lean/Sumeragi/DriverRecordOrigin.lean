@@ -28,7 +28,10 @@ inductive After (stored : DriverPersistence.Entry → Prop) (k : DriverPersisten
       After stored k origin marked admits (completeOk s seq).1
   | err {s} (past : After stored k origin marked admits s) (seq write full now)
       (ret : DriverPersistence.ReturnedWrite s.writes seq write) :
-      After stored k origin marked admits (completeErr s seq write full now)
+      After stored k origin marked admits (completeErr s seq write full now).1
+  | bound {s} (past : After stored k origin marked admits s) (seq : Nat)
+      (live : ∃ e ∈ DriverPersistence.live s.writes, e.seq = seq) :
+      After stored k origin marked admits (routeBound s seq)
 
 private def limit (s : State) := s.barrier.pending.getD s.writes.durable
 
@@ -128,13 +131,63 @@ private theorem preservedOk {k origin marked s} (ord : DriverPersistence.Ordered
       List.dropWhile_sublist _
     exact DriverPersistence.coverDone (inv.held e (sub.subset he) marked') seq
 
+private theorem coverBelowLive {k origin n} {q : DriverPersistence.Queue} {r : List DriverPersistence.Entry}
+    (cover : DriverPersistence.RecordCover k origin n q r)
+    (above : ∀ x ∈ DriverPersistence.live q, n < x.seq) :
+    ∃ i c, origin ≤ i ∧ i ≤ n ∧ (⟨i, .record k c⟩ : DriverPersistence.Entry) ∈ r := by
+  obtain ⟨i, c, lo, hi, mem⟩ := cover
+  rcases mem with live | disk
+  · exact absurd (above _ live) (Nat.not_lt.mpr hi)
+  · exact ⟨i, c, lo, hi, disk⟩
+
+/-- A capacity refusal releases through the refused sequence number; an effect
+left held stays covered, and a cleared barrier needs a cover at the watermark. -/
+private theorem refusedSafe {k origin marked} {t : State} (inv : Safe k origin marked t) (seq : Nat)
+    (f : DriverPersistence.Failure)
+    (cleared : ∀ n, t.barrier.pending = some n → n ≤ seq → f = .refused → Cover k origin t.writes.durable t) :
+    Safe k origin marked {t with barrier := (refusedRelease t.barrier seq f).1} := by
+  cases f with
+  | refused =>
+    constructor
+    · change Cover k origin ((DriverBarrier.release t.barrier seq).1.pending.getD t.writes.durable) t
+      rw [DriverBarrier.release_pending]
+      cases h : t.barrier.pending with
+      | none => simpa [limit, h] using inv.current
+      | some n =>
+        by_cases lt : seq < n
+        · simpa [Option.filter, lt, limit, h] using inv.current
+        · simpa [Option.filter, lt] using cleared n h (Nat.le_of_not_lt lt) rfl
+    · intro e member selected
+      have sub : (DriverBarrier.release t.barrier seq).1.held.Sublist t.barrier.held := by
+        simpa [DriverBarrier.release] using List.dropWhile_sublist _
+      exact inv.held e (sub.subset member) selected
+  | _ => exact inv
+
 private theorem preservedErr {k origin marked s} (ord : DriverPersistence.Ordered s.writes)
+    (bound : ∀ e ∈ s.receipts, e.seq ≤ s.writes.durable)
     (inv : Safe k origin marked s) (seq write full now)
     (ret : DriverPersistence.ReturnedWrite s.writes seq write) :
-    Safe k origin marked (completeErr s seq write full now) := by
-  let pair := (DriverPersistence.failed s.writes seq write full now).2.pair
+    Safe k origin marked (completeErr s seq write full now).1 := by
+  let failure := (DriverPersistence.failed s.writes seq write full now).2
+  let pair := failure.pair
+  let t : State := ⟨(DriverPersistence.failed s.writes seq write full now).1, redirect s.barrier pair,
+    s.receipts⟩
+  suffices base : Safe k origin marked t by
+    refine refusedSafe base seq failure ?_
+    intro n hn le refused
+    have pairNone : pair = none := by simp [pair, refused, DriverPersistence.Failure.pair]
+    have current : Cover k origin n t := by
+      have c := base.current
+      simp only [limit] at c
+      rwa [hn] at c
+    obtain ⟨i, c, lo, hi, disk⟩ := coverBelowLive current
+      (fun x mem => Nat.lt_of_le_of_lt le (DriverPersistence.failed_refused_above ord refused x mem))
+    refine ⟨i, c, lo, ?_, Or.inr disk⟩
+    change i ≤ (DriverPersistence.failed s.writes seq write full now).1.durable
+    rw [DriverPersistence.failed_watermark]
+    exact Nat.le_trans (Nat.le_refl _) (bound _ disk)
   have carry {n} (oldCover : Cover k origin n s) :
-      Cover k origin (tag n pair) (completeErr s seq write full now) := by
+      Cover k origin (tag n pair) t := by
     apply DriverPersistence.coverFailed ord oldCover seq write full now ret _ (tag_ge ..)
     intro old newer hp affects
     change pair = some (old,newer) at hp
@@ -185,8 +238,16 @@ private theorem preserved {stored k origin marked admits s} (path : After stored
     exact curr
   | ok _ seq auth ih => exact ⟨.ok ih.1 seq auth, preservedOk (DriverPersistence.valid (writesTrace ih.1)).ordered ih.2 seq⟩
   | err _ seq w full now ret ih =>
-    exact ⟨.err ih.1 seq w full now ret,
-      preservedErr (DriverPersistence.valid (writesTrace ih.1)).ordered ih.2 seq w full now ret⟩
+    have v := DriverPersistence.valid (writesTrace ih.1)
+    exact ⟨.err ih.1 seq w full now ret, preservedErr v.ordered v.receiptBound ih.2 seq w full now ret⟩
+  | @bound s _ seq live ih =>
+    refine ⟨.bound ih.1 seq live, ⟨?_, ih.2.held⟩⟩
+    have up : s.writes.durable ≤ seq := by
+      obtain ⟨e, mem, rfl⟩ := live
+      exact Nat.le_of_lt ((DriverPersistence.valid (writesTrace ih.1)).ordered.bounds e mem).1
+    apply weaken ih.2.current
+    simp only [limit, routeBound, DriverBarrier.awaiting]
+    cases h : s.barrier.pending <;> simp [Option.elim] <;> omega
 
 /-- Forget the selected record and retain the underlying kernel history. -/
 theorem After.reached {stored k origin marked admits s} (path : After stored k origin marked admits s) :

@@ -2316,10 +2316,33 @@ rebroadcast and restart. There is no alternate signature journal or retired-layo
 **Body durability.** Every body the core accepts is handed to `StoreBody`. A `PersistSafety` is
 durable only after every earlier `StoreBody` has been written or finally refused (§12.3 O2), and a
 refused body is never signed for. The driver holds a block's `Executed` verdict while a write of its
-body is pending. If the store refuses that body, the driver drops the verdict, so the core never
-Prepare-votes the block. It also drops every proposal of the block and Prepare vote for it that
-leaves the core afterwards. Hence the body of every block this node proposed or Prepare-voted is
+body is pending. If the store refuses that body, the driver answers `Cancelled` in place of the
+verdict, and answers every later `Execute` of the block `Cancelled` at once without running it. So
+the core never Prepare-votes the block, retries after its backoff, and does not count the refused
+block's execution as slow (§9.2). Before re-review finding N6 the verdict was dropped, the core's
+entry stayed `Pending`, and `discard_exec` recorded the whole wait as execution time. The driver
+also drops every proposal of the block and Prepare vote for it that leaves the core afterwards, and
+the dissemination of its rows. A proposal of a block, a Prepare vote for it and the dissemination of
+its rows wait for every queued write of its body, also when no record comes between (re-review
+finding N5): a recorded proposal or vote re-sent after a restart follows no new record, and its body,
+fetched again, is stored again. Hence the body of every block this node proposed or Prepare-voted is
 durable before that signature leaves the node.
+
+*Costs of holding the verdict (re-review finding N6).* The driver holds `Executed` until the body is
+durable instead of letting the core reserve its Prepare at `Executed` and holding only the vote. This
+has two costs, which this round keeps:
+- a view timer that fires during the body write times the view out before the core votes
+  (`try_prepare` condition 1);
+- writes queued during the body write precede the vote's record, so the vote leaves later by their
+  write time.
+
+Reserving at `Executed` would be sound for the vote message alone: the record follows the body in
+the queue, and `send` drops the vote of a refused body. It is not sound for the node's signature. An
+own vote enters the node's vote pool once it is signed (§6.0), so a PrepareQC this node aggregates
+would carry that signature over a refused body inside messages that `send` cannot recognise as
+signing the block, such as a later proposal's justification or a timeout's `high_pqc`. The body write
+is one fsync of at most `max_block_bytes`, which is small against `T(level)`, and §9.2 raises the
+level if slow views recur.
 
 The driver keeps stored bodies of height `x` until `x` is applied (the committed body then lives in
 the block store), or until a rule of the body store bound below deletes them. A Commit vote needs
@@ -3974,11 +3997,13 @@ backing without replacement or reencoding.
   nothing behind it. The driver then:
   - reports `LocalFault(BodyStoreFull{height, block_hash})`;
   - until that height is applied, drops every proposal of that block and Prepare vote for it that
-    leaves the core;
-  - never delivers that block's `Executed` verdict to the core.
+    leaves the core, and the dissemination of its rows;
+  - never delivers that block's `Executed` verdict to the core: it answers `Cancelled` in its place,
+    and answers every later `Execute` of the block `Cancelled` at once without running it.
 
-  The driver also holds a block's `Executed` verdict while a write of its body is pending (§7.4
-  body durability). A body write that fails at a height already pruned (a `Prune` queued or
+  The driver also holds a block's `Executed` verdict while a write of its body is pending, and holds
+  a proposal of a block, a Prepare vote for it and the dissemination of its rows, with every gated
+  effect after them, until every queued write of its body is resolved (§7.4 body durability). A body write that fails at a height already pruned (a `Prune` queued or
   performed for it) is dropped. Records replace each other atomically. Every other failed write is
   retried (the instance is silent meanwhile) and never skipped.
 - **O3 Commit order.** `CommitBlock` actions are applied strictly in height order. The block and
@@ -5325,6 +5350,9 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC820 | Read the front of the pending order for the load-attestation predicate | `the_attestation_window_is_the_next_build_window` | After a build moved the sampling cursor past the front, the predicate reads the window the next build reads, not the front; peeking moves nothing, and both wrap to the front together (§2.1, F6). |
 | HC821 | Let an arrival during a work read in flight ask for no other read | `an_arrival_during_a_work_read_is_read_again` | A read that took the queue before an arrival and answers that nothing is held is followed by a second read at once, not at the next apply, also while work is reported (§2.1, F10). |
 | HC822 | Drop a failed body at a pruned height and leave its pending publication in the store | `a_failed_body_at_a_pruned_height_is_dropped`, `a_transient_fault_of_a_pruned_body_releases_the_file_store` | A body that fails in flight with a transient fault while the `Prune` of its height waits behind a body of the next height is replaced, under its own sequence number, by a `Prune` of its height. That releases the file store's pending publication, so the next body is stored and the queued `Prune` runs (§7.4, re-review N1). |
+| HC823 | Let a proposal, a Prepare vote or the rows of a block leave while a write of its body is queued | `signatures_and_rows_of_a_block_wait_for_its_body_write` | With no record between, a proposal of a block, a Prepare vote for it, its rows and what follows them wait for the write of its body and leave once it is durable. If the store refuses the body, none of the three leaves and what followed them goes on (§7.4, re-review N5). |
+| HC824 | Disseminate the rows of a refused block | `signatures_and_rows_of_a_block_wait_for_its_body_write` | The rows of a block whose body the store refused never reach the payload worker (§7.4, re-review N5). |
+| HC825 | Drop a refused block's verdict and run the block again | `no_vote_or_proposal_of_a_refused_body_leaves` | The core receives `Cancelled` for the refused block, neither its verdict nor nothing, and a later `Execute` of it is answered `Cancelled` at once without running it (§7.4, §9.2, re-review N6). |
 | HC427 | Destroy a secondary worker panic payload before all physical joins | `sumeragi::driver::retirement::tests::original_worker_panics_keep_secondary_payloads_until_every_physical_join_finishes` | Every original Persist/Exec/Serve/Loop handle joins before any secondary panic payload is destroyed. The unchanged first panic remains authoritative; finite destructor-panic replacements release their funded resources without escaping existing-unwind cleanup, and failed workers never authorize publication or retirement completion. |
 | HC418 | Read-only lane source discards post-open NotFound | `read_only_post_open_not_found_retains_original_source` | A genuine signed frame is opened and decoded before its original authority returns actual native NotFound. Retry must retain its original funded source and schedule rather than reopen identical bytes from a replacement inode. Original disk identity is restored and all temporary custody refunded before the assertion. |
 | HC416 | Lane startup splits transfer from cancellation ownership | `cancelled_ready_transfer_keeps_original_joiner_until_every_worker_finishes` | The actual original joiner observes Ready, then the coordinator cancels and transfers that same four-worker owner. The original joiner must accept and physically join every handle; cancellation cannot close its receiver after ownership transfer. The real held executor and joiner are released before the exact causal assertion. |

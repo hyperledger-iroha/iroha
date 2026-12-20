@@ -244,10 +244,17 @@ validity rule.
   (also `StorageFull` in Rust) is an I/O fault and is retried. A port must keep the two apart. Records behind it become durable, and their effects and the
   `CommitBlock` of the height go out.
 - The driver reports `LocalFault::BodyStoreFull { height, block_hash }`. Until that height is
-  applied, it drops every proposal of that block and Prepare vote for it, and never delivers
-  that block's `Executed` verdict to the core, so the core never Prepare-votes it.
+  applied, it drops every proposal of that block and Prepare vote for it and the dissemination of
+  its rows. It never delivers that block's `Executed` verdict to the core: it answers `Cancelled`
+  in its place and to every later `Execute` of the block, which it does not run again, so the core
+  never Prepare-votes it and does not count its execution as slow (re-review finding N6).
 - It holds a block's `Executed` verdict while a write of its body is pending, and delivers it
-  once the body is durable.
+  once the body is durable. The core reserves its Prepare only after that, because an own vote
+  enters its vote pool once signed and a PrepareQC it aggregates would carry the signature.
+- It holds a proposal of a block, a Prepare vote for it and the dissemination of its rows, with
+  every gated effect after them, until every queued write of that block's body is resolved, also
+  when no record comes between (a recorded proposal re-sent after a restart; re-review finding
+  N5).
 - A body write that fails at a height already pruned (a `Prune` queued or performed for it) is
   dropped: a `Prune` of its height takes its place at the head of the queue under its sequence
   number (re-review finding N1). The file store keeps one pending publication, which refuses
@@ -270,10 +277,11 @@ Pinned by `driver::persist::tests::a_failed_body_at_a_pruned_height_is_dropped`,
 `driver::tests::body_store_full::a_full_body_store_holds_no_record_and_the_apply_frees_it`,
 `a_body_failing_in_flight_behind_the_prune_of_its_height_is_dropped`,
 `a_transient_fault_of_a_pruned_body_releases_the_file_store`,
-`no_vote_or_proposal_of_a_refused_body_leaves`, and
+`no_vote_or_proposal_of_a_refused_body_leaves`,
+`signatures_and_rows_of_a_block_wait_for_its_body_write`, and
 `bodies::tests::distinct_body_handles_share_one_capacity_lock_and_a_capacity_refusal_is_final`,
 `explicit_retirement_releases_a_pending_publication_of_its_height`; mutations HC817–HC819 and
-HC822.
+HC822–HC825.
 
 ## 9. Captures to regenerate
 

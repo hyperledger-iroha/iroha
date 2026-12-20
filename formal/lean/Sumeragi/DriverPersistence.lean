@@ -397,6 +397,44 @@ theorem failed_keeps {q : Queue} {seq : Nat} {w : Write} {full : Bool} {now : Ti
         · exact .inr ⟨rfl, content.symm, .inr ⟨newer, by simp [failed, ha, hd, hr]⟩⟩
         · left; simp [failed, ha, hd, hr, live, queued]
 
+/-- Only a write failing for capacity (`full`) is refused. -/
+theorem failed_refused_full {q : Queue} {seq : Nat} {w : Write} {full : Bool} {now : Time}
+    (hf : (failed q seq w full now).2 = .refused) : full = true := by
+  cases ha : accepted q seq with
+  | none => simp [failed, ha] at hf
+  | some e =>
+    cases hd : bodyDrop q seq w full with
+    | some r =>
+      obtain ⟨waiting, outcome⟩ := r
+      rw [failed_dropped ha hd] at hf
+      subst hf
+      cases full
+      · cases w <;> simp [bodyDrop] at hd
+      · rfl
+    | none => cases hr : replacement q w <;> simp [failed, ha, hd, hr] at hf
+
+/-- After a capacity refusal every live write is newer than the refused one. -/
+theorem failed_refused_above {q : Queue} (h : Ordered q) {seq : Nat} {w : Write} {full : Bool}
+    {now : Time} (hf : (failed q seq w full now).2 = .refused) :
+    ∀ x ∈ live (failed q seq w full now).1, seq < x.seq := by
+  cases ha : accepted q seq with
+  | none => simp [failed, ha] at hf
+  | some e =>
+    obtain ⟨flight, rfl⟩ := (accepted_iff ..).mp ha
+    have order := h.increasing
+    simp only [live, flight, Option.toList_some, List.singleton_append, List.pairwise_cons] at order
+    cases hd : bodyDrop q e.seq w full with
+    | some r =>
+      obtain ⟨waiting, outcome⟩ := r
+      rw [failed_dropped ha hd] at hf ⊢
+      obtain ⟨_, _, _, (⟨_, rfl⟩ | ⟨rfl, _⟩)⟩ := bodyDrop_shape hd
+      · simp at hf
+      · intro x mem
+        simp only [live, Option.toList_none, List.nil_append] at mem
+        exact order.1 x mem
+    | none =>
+      cases hr : replacement q w <;> simp [failed, ha, hd, hr] at hf
+
 theorem failed_ordered (q : Queue) (h : Ordered q) (seq : Nat) (w : Write) (full : Bool) (now : Time)
     (returned : ReturnedWrite q seq w) : Ordered (failed q seq w full now).1 := by
   cases ha : accepted q seq with
@@ -761,6 +799,9 @@ theorem push_keeps_record {q : Queue} {e : Entry} {k : Key} {c : Nat} (mem : e �
   · apply List.mem_append_right
     apply List.mem_append_left
     exact List.mem_filter.mpr ⟨waiting, by cases w <;> simp [afterPrune, record]⟩
+
+theorem push_live (q : Queue) (w : Write) : (⟨q.last+1, w⟩ : Entry) ∈ live (push q w) := by
+  simp [live, push, appendWrite]
 
 theorem pushRecord_live (q : Queue) (k : Key) (c : Nat) :
     (⟨q.last+1, .record k c⟩ : Entry) ∈ live (pushRecord q k c).1 := by

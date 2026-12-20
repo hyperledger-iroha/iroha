@@ -330,7 +330,10 @@ def rustRules : List (String × String) := [
           self.awaiting_body.entry(*block_hash).or_default().push(event);
           continue;
         }
-        if self.unstored.contains_key(block_hash) { continue; }
+        if self.unstored.contains_key(block_hash) {
+          if !cfg!(all(test, sumeragi_core_mutation = "HC825")) { self.local.push_back(Self::cancelled(event)); }
+          continue;
+        }
       }
       self.local.push_back(event);
     }

@@ -66,7 +66,7 @@ private theorem sources {stored k origin marked admits s} (path : After stored k
   | record _ key v source _ ih => exact inserted ih _ _ (fun _ => source)
   | body _ h v _ ih => exact inserted ih _ _ (fun _ => True.intro)
   | prune _ h _ ih => exact inserted ih _ _ (fun _ => True.intro)
-  | offer _ _ ih => exact ih
+  | offer _ _ ih | bound _ _ _ ih => exact ih
   | @poll s _ now ih =>
     intro e h
     apply ih

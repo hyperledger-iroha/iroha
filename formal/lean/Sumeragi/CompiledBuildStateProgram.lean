@@ -14,7 +14,8 @@ crypto)` is the function `hash` (`Core.crypto` is written only by `Core::blank`)
 
 The decisions of `propose`, `try_repropose`, `request_authoring` and
 `on_payload_authored` are `CompiledOwnProposalProgram`'s; `on_verified_tc`'s
-replacement test is `CompiledLearnProgram.newerTc`. Results of other calls
+replacement test is `CompiledLearnProgram.newerTc`, after its `tc.view.checked_add(1)`
+guard (`checkedAdd`). Results of other calls
 (`leader_eligible()`, `Core.now`, `Core.next_req`, the deadlines, the payload and
 template checks, `record_matches_tip`, `SafetyRecord::resume_view`) are observations.
 
@@ -234,9 +235,11 @@ def restoreRound (r : RestoreIn) (s : St) : St :=
     let s := { s with highTc := r.highTc }
     if decide (r.resume > s.view) then { s with view := r.resume } else s
 
-/-- `on_verified_tc(tc, _)` (bb0–bb5): `high_tc = Some(tc)` when `newerTc`. -/
+/-- `on_verified_tc(tc, _)` (bb0–bb8): `high_tc = Some(tc)` when `tc.view.checked_add(1)` is
+`Some` and `newerTc`. A TC at `u64::MAX` is dropped before any effect (bb2). -/
 def storeTc (tc : TcHead) (s : St) : St :=
-  if CompiledLearnProgram.newerTc (s.highTc.map (·.view)) tc.view then { s with highTc := some tc } else s
+  if (checkedAdd tc.view 1).isSome && CompiledLearnProgram.newerTc (s.highTc.map (·.view)) tc.view then
+    { s with highTc := some tc } else s
 
 /-! ## The block store -/
 

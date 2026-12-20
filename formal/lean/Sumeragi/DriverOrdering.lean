@@ -68,6 +68,10 @@ private theorem acknowledge {b d l} (h : Bounds b d l) (done : Nat) :
     simp [hp] at condition
     exact ⟨condition, upper⟩
 
+private theorem narrow {b d l d'} (h : Bounds b d l) (le : d' ≤ d) : Bounds b d' l :=
+  ⟨h.order, fun n hn => ⟨Nat.lt_of_le_of_lt le (h.pending n hn).1, (h.pending n hn).2⟩,
+   fun e he => Nat.lt_of_le_of_lt le (h.held e he)⟩
+
 /-- Every held effect waits strictly beyond the durable watermark. Every
 outstanding barrier points to a sequence already allocated by this queue. -/
 theorem barrierOrder {stored s} (path : Reached stored s) :
@@ -89,6 +93,22 @@ theorem barrierOrder {stored s} (path : Reached stored s) :
     exact Nat.le_refl _
   | body _ _ _ _ ih | prune _ _ _ ih => exact widen ih (Nat.le_succ _)
   | offer _ a ih => exact offer ih a
+  | @bound s prior seq live ih =>
+    obtain ⟨e, mem, rfl⟩ := live
+    have b := (DriverPersistence.valid (writesTrace prior)).ordered.bounds e mem
+    refine ⟨DriverBarrier.awaitingInvariant _ _ ih.order, ?_, ih.held⟩
+    intro p hp
+    change p ∈ (DriverBarrier.awaiting s.barrier e.seq).pending at hp
+    rw [DriverBarrier.awaiting_pending] at hp
+    cases h : s.barrier.pending with
+    | none =>
+      simp only [h, Option.elim, Option.mem_def, Option.some.injEq] at hp
+      subst hp; exact b
+    | some m =>
+      simp only [h, Option.elim, Option.mem_def, Option.some.injEq] at hp
+      subst hp
+      have old := ih.pending m h
+      exact ⟨Nat.lt_of_lt_of_le old.1 (Nat.le_max_left _ _), Nat.max_le.mpr ⟨old.2, b.2⟩⟩
   | @poll s prior now ih =>
     have shape := (DriverPersistence.next_shape s.writes now).2
     simpa only [DriverPipeline.poll, shape.1, shape.2] using ih
@@ -101,8 +121,25 @@ theorem barrierOrder {stored s} (path : Reached stored s) :
     exact acknowledge ih _
   | @err s prior seq write full now returned ih =>
     have ord := (DriverPersistence.valid (writesTrace prior)).ordered
-    simp only [completeErr, DriverPersistence.failed_watermark, DriverPersistence.failed_last]
-    exact redirected ih _ (fun _ _ eq => DriverPersistence.failedNewerBound ord eq)
+    have base : Bounds (redirect s.barrier (DriverPersistence.failed s.writes seq write full now).2.pair)
+        s.writes.durable s.writes.last :=
+      redirected ih _ (fun _ _ eq => DriverPersistence.failedNewerBound ord eq)
+    show Bounds (refusedRelease (redirect s.barrier (DriverPersistence.failed s.writes seq write full now).2.pair)
+        seq (DriverPersistence.failed s.writes seq write full now).2).1
+      (DriverPersistence.failed s.writes seq write full now).1.durable
+      (DriverPersistence.failed s.writes seq write full now).1.last
+    rw [DriverPersistence.failed_watermark, DriverPersistence.failed_last]
+    generalize hf : (DriverPersistence.failed s.writes seq write full now).2 = f at base ⊢
+    cases f with
+    | refused =>
+      have below : s.writes.durable ≤ seq := by
+        cases ha : DriverPersistence.accepted s.writes seq with
+        | none => simp [DriverPersistence.failed, ha] at hf
+        | some e =>
+          obtain ⟨flight, rfl⟩ := (DriverPersistence.accepted_iff ..).mp ha
+          exact Nat.le_of_lt (ord.bounds e (by simp [DriverPersistence.live, flight])).1
+      exact narrow (acknowledge base seq) below
+    | _ => exact base
 
 /-- An out-of-date or otherwise unrelated acknowledgement leaves the entire
 joint projection unchanged and returns no effects to the handler. -/
@@ -155,20 +192,14 @@ theorem drainPending {stored s} (path : Reached stored s) (e : DriverPersistence
   rw [eq]
   exact DriverBarrier.releasePending _ _ _ (barrierOrder path).order last covers
 
-private def IsRecord (w : DriverPersistence.Write) : Prop := ∃ k c, w = .record k c
-
-private theorem pushKeepsRecord {q : DriverPersistence.Queue} {e : DriverPersistence.Entry}
-    (mem : e ∈ DriverPersistence.live q) (record : IsRecord e.write) (w : DriverPersistence.Write) :
-    e ∈ DriverPersistence.live (DriverPersistence.push q w) := by
-  obtain ⟨k, c, hw⟩ := record
-  exact DriverPersistence.push_keeps_record mem hw w
-
-/-- The barrier's outstanding sequence is a safety record still owned by the
-queue or the worker. A failed body can be dropped (a capacity refusal) or
-replaced by a prune (a pruned height), so the latest allocated write need not
-be outstanding; a record is only superseded, and the barrier follows it. -/
+/-- The barrier's outstanding sequence is not beyond every write still owned by
+the queue or the worker, so servicing the live writes clears it. It can be a
+record, or a body that a proposal, vote or dissemination follows (§7.4 body
+bound). A body can leave the queue without a write (a capacity refusal releases
+through it, a `Prune` push removes it), so the outstanding sequence itself need
+not be live; a newer write then is. -/
 theorem pendingLive {stored s} (path : Reached stored s) :
-    ∀ n ∈ s.barrier.pending, ∃ e ∈ DriverPersistence.live s.writes, e.seq = n ∧ IsRecord e.write := by
+    ∀ n ∈ s.barrier.pending, ∃ e ∈ DriverPersistence.live s.writes, n ≤ e.seq := by
   induction path with
   | init => intro n hn; simp [initial] at hn
   | @record s prior k v room ih =>
@@ -176,26 +207,44 @@ theorem pendingLive {stored s} (path : Reached stored s) :
     change n ∈ (DriverBarrier.persisting _ (DriverPersistence.pushRecord s.writes k v).1.last).pending at hn
     simp only [DriverBarrier.persisting, Option.mem_def, Option.some.injEq] at hn
     subst hn
-    exact ⟨⟨s.writes.last+1, .record k v⟩, DriverPersistence.pushRecord_live s.writes k v, rfl, k, v, rfl⟩
-  | body _ h bytes room ih =>
+    exact ⟨⟨s.writes.last+1, .record k v⟩, DriverPersistence.pushRecord_live s.writes k v, Nat.le_refl _⟩
+  | @body s prior h bytes room ih =>
     intro n hn
-    obtain ⟨e, mem, eq, record⟩ := ih n hn
-    exact ⟨e, pushKeepsRecord mem record _, eq, record⟩
-  | prune _ h room ih =>
+    obtain ⟨e, mem, le⟩ := ih n hn
+    have top := ((DriverPersistence.valid (writesTrace prior)).ordered.bounds e mem).2
+    exact ⟨_, DriverPersistence.push_live s.writes _, by simp only; omega⟩
+  | @prune s prior h room ih =>
     intro n hn
-    obtain ⟨e, mem, eq, record⟩ := ih n hn
-    exact ⟨e, pushKeepsRecord mem record _, eq, record⟩
+    obtain ⟨e, mem, le⟩ := ih n hn
+    have top := ((DriverPersistence.valid (writesTrace prior)).ordered.bounds e mem).2
+    exact ⟨_, DriverPersistence.push_live s.writes _, by simp only; omega⟩
   | @offer s prior a ih =>
     intro n hn
     change n ∈ (DriverBarrier.admit s.barrier a).1.pending at hn
     rw [DriverBarrier.admitPending] at hn
     exact ih n hn
+  | @bound s prior seq live ih =>
+    intro n hn
+    change n ∈ (DriverBarrier.awaiting s.barrier seq).pending at hn
+    rw [DriverBarrier.awaiting_pending] at hn
+    obtain ⟨b, bmem, rfl⟩ := live
+    cases hp : s.barrier.pending with
+    | none =>
+      simp only [hp, Option.elim, Option.mem_def, Option.some.injEq] at hn
+      exact ⟨b, bmem, by omega⟩
+    | some m =>
+      simp only [hp, Option.elim, Option.mem_def, Option.some.injEq] at hn
+      subst hn
+      by_cases le : m ≤ b.seq
+      · exact ⟨b, bmem, by omega⟩
+      · obtain ⟨e, mem, me⟩ := ih m hp
+        exact ⟨e, mem, by omega⟩
   | @poll s prior now ih =>
     intro n hn
     have shape := (DriverPersistence.next_shape s.writes now).1
-    obtain ⟨e, mem, eq, record⟩ := ih n hn
+    obtain ⟨e, mem, le⟩ := ih n hn
     exact ⟨e, by change e ∈ DriverPersistence.live (DriverPersistence.next s.writes now).1; rw [shape]; exact mem,
-      eq, record⟩
+      le⟩
   | @ok s prior seq auth ih =>
     intro n hn
     change n ∈ (DriverBarrier.release s.barrier (DriverPersistence.done s.writes seq).durable).1.pending at hn
@@ -207,8 +256,8 @@ theorem pendingLive {stored s} (path : Reached stored s) :
       split at hn
       · next above =>
         obtain rfl : m = n := Option.some.inj hn
-        obtain ⟨e, mem, eq, record⟩ := ih m hp
-        refine ⟨e, ?_, eq, record⟩
+        obtain ⟨e, mem, le⟩ := ih m hp
+        refine ⟨e, ?_, le⟩
         change e ∈ DriverPersistence.live (DriverPersistence.done s.writes seq)
         cases ha : DriverPersistence.accepted s.writes seq with
         | none => simpa [DriverPersistence.done, ha] using mem
@@ -225,46 +274,70 @@ theorem pendingLive {stored s} (path : Reached stored s) :
     intro n hn
     have ord := (DriverPersistence.valid (writesTrace prior)).ordered
     let result := DriverPersistence.failed s.writes seq write full now
-    change n ∈ (redirect s.barrier result.2.pair).pending at hn
+    change n ∈ (refusedRelease (redirect s.barrier result.2.pair) seq result.2).1.pending at hn
     have survives {x : DriverPersistence.Entry} (mem : x ∈ DriverPersistence.live s.writes)
-        (record : IsRecord x.write) (other : ¬(x.seq = seq ∧ ∃ newer, result.2 = .superseded seq newer)) :
-        x ∈ DriverPersistence.live result.1 := by
-      rcases DriverPersistence.failed_keeps (full := full) (now := now) returned mem with after | ⟨same, hw, gone⟩
+        (ne : x.seq ≠ seq) : x ∈ DriverPersistence.live result.1 := by
+      rcases DriverPersistence.failed_keeps (full := full) (now := now) returned mem with after | ⟨same, _⟩
       · exact after
-      · rcases gone with ⟨waiting, outcome, hd⟩ | superseded
-        · obtain ⟨h, c, hb, _⟩ := DriverPersistence.bodyDrop_shape hd
-          obtain ⟨k, c', hr⟩ := record
-          rw [hr, hb] at hw; contradiction
-        · exact (other ⟨same, superseded⟩).elim
-    cases hpair : result.2.pair with
-    | none =>
-      rw [hpair] at hn
-      obtain ⟨e, mem, eq, record⟩ := ih n hn
-      refine ⟨e, survives mem record ?_, eq, record⟩
-      rintro ⟨_, newer, hs⟩
-      simp [hs, DriverPersistence.Failure.pair] at hpair
-    | some pair =>
-      obtain ⟨old, newer⟩ := pair
-      rw [hpair] at hn
-      change n ∈ s.barrier.pending.map (DriverBarrier.later old newer) at hn
-      obtain ⟨m, hm, rfl⟩ := Option.map_eq_some_iff.mp hn
+      · exact (ne same).elim
+    have own {x : DriverPersistence.Entry} (mem : x ∈ DriverPersistence.live s.writes) (eq : x.seq = seq)
+        (notRefused : result.2 ≠ .refused) (notSuperseded : ∀ newer, result.2 ≠ .superseded seq newer) :
+        ∃ e ∈ DriverPersistence.live result.1, seq ≤ e.seq := by
+      rcases DriverPersistence.failed_keeps (full := full) (now := now) returned mem with after | ⟨_, _, gone⟩
+      · exact ⟨x, after, by omega⟩
+      · cases ha : DriverPersistence.accepted s.writes seq with
+        | none => exact ⟨x, by simpa [result, DriverPersistence.failed, ha] using mem, by omega⟩
+        | some f =>
+          rcases gone with ⟨waiting, outcome, hd⟩ | ⟨newer, hs⟩
+          · obtain ⟨h, c, _, (⟨rfl, rfl⟩ | ⟨rfl, rfl⟩)⟩ := DriverPersistence.bodyDrop_shape hd
+            · refine ⟨⟨seq, .prune h⟩, ?_, Nat.le_refl _⟩
+              change _ ∈ DriverPersistence.live (DriverPersistence.failed s.writes seq write full now).1
+              rw [DriverPersistence.failed_dropped ha hd]
+              simp [DriverPersistence.live]
+            · exact (notRefused (by simp [result, DriverPersistence.failed_dropped ha hd])).elim
+          · exact (notSuperseded newer hs).elim
+    have keep {m : Nat} (hm : m ∈ s.barrier.pending) (notRefused : result.2 ≠ .refused)
+        (notSuperseded : ∀ newer, result.2 ≠ .superseded seq newer) :
+        ∃ e ∈ DriverPersistence.live result.1, m ≤ e.seq := by
+      obtain ⟨e, mem, le⟩ := ih m hm
+      by_cases same : e.seq = seq
+      · obtain ⟨e', mem', le'⟩ := own mem same notRefused notSuperseded
+        exact ⟨e', mem', by omega⟩
+      · exact ⟨e, survives mem same, le⟩
+    generalize hf : result.2 = f at hn
+    cases f with
+    | refused =>
+      simp only [refusedRelease, DriverPersistence.Failure.pair, redirect,
+        DriverBarrier.release_pending] at hn
+      cases hp : s.barrier.pending with
+      | none => simp [hp] at hn
+      | some m =>
+        simp only [hp, Option.mem_def, Option.filter] at hn
+        split at hn
+        · next above =>
+          obtain rfl : m = n := Option.some.inj hn
+          obtain ⟨e, mem, le⟩ := ih m hp
+          exact ⟨e, survives mem (by simp at above; omega), le⟩
+        · contradiction
+    | superseded old newer =>
+      have hpair : result.2.pair = some (old, newer) := by simp [hf, DriverPersistence.Failure.pair]
       have same := DriverPersistence.failedPair hpair
       subst same
-      obtain ⟨k, c, nc, hw, lt, queued⟩ := DriverPersistence.failed_supersedes_same_key ord hpair
-      have newerLive : (⟨newer, .record k nc⟩ : DriverPersistence.Entry) ∈ DriverPersistence.live result.1 := by
-        apply survives (List.mem_append_right _ queued) ⟨k, nc, rfl⟩
-        rintro ⟨eq, _⟩; change newer = old at eq; omega
-      obtain ⟨e, mem, eq, record⟩ := ih m hm
-      rcases DriverBarrier.later_cases old newer m with keep | moved
-      · rw [keep]
-        by_cases hit : m = old
-        · subst hit
-          have := DriverBarrier.supersededWait m newer m (Nat.le_refl _)
-          omega
-        · refine ⟨e, survives mem record ?_, eq, record⟩
-          rintro ⟨eq', _⟩; exact hit (eq ▸ eq')
-      · rw [moved]
-        exact ⟨_, newerLive, rfl, k, nc, rfl⟩
+      obtain ⟨k, c, nc, _, lt, queued⟩ := DriverPersistence.failed_supersedes_same_key ord hpair
+      have newerLive : (⟨newer, .record k nc⟩ : DriverPersistence.Entry) ∈ DriverPersistence.live result.1 :=
+        survives (List.mem_append_right _ queued) (by simp only; omega)
+      simp only [refusedRelease, DriverPersistence.Failure.pair] at hn
+      change n ∈ s.barrier.pending.map (DriverBarrier.later old newer) at hn
+      obtain ⟨m, hm, rfl⟩ := Option.map_eq_some_iff.mp hn
+      obtain ⟨e, mem, le⟩ := ih m hm
+      rcases DriverBarrier.later_cases old newer m with eq | eq <;> rw [eq]
+      · by_cases hit : e.seq = old
+        · exact ⟨_, newerLive, by simp only; omega⟩
+        · exact ⟨e, survives mem hit, le⟩
+      · exact ⟨_, newerLive, Nat.le_refl _⟩
+    | retried | pruned | unknown =>
+      simp only [refusedRelease, DriverPersistence.Failure.pair, redirect] at hn
+      exact keep hn (by simp [hf]) (by simp [hf])
 
 /-- One due poll followed by a successful completion of the worker-owned
 entry, or a poll alone when there is no remaining work. -/
@@ -309,6 +382,7 @@ private theorem forgetStore {s stored} (h : Reached stored s) : Reached (fun _ =
   | body _ _ _ room ih => exact .body ih _ _ room
   | prune _ _ room ih => exact .prune ih _ room
   | offer _ a ih => exact .offer ih a
+  | bound _ seq live ih => exact .bound ih seq live
   | poll _ now ih => exact .poll ih now
   | ok _ seq auth ih => exact .ok ih seq (by simp)
   | err _ seq w full now ret ih => exact .err ih seq w full now ret

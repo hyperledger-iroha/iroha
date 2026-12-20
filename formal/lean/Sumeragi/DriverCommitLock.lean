@@ -89,7 +89,7 @@ inductive Trace {C : Committee} (h : History C) (p : Projection) (stored : Entry
       (write : ∀ e, accepted s.writes seq = some e → stored e) :
       Trace h p stored old origin a q (completeOk s seq).1
   | err {q s} (past : Trace h p stored old origin a q s) (seq : Nat) (w : Write) (full : Bool) (now : Time)
-      (back : ReturnedWrite s.writes seq w) : Trace h p stored old origin a q (completeErr s seq w full now)
+      (back : ReturnedWrite s.writes seq w) : Trace h p stored old origin a q (completeErr s seq w full now).1
 
 private def Source {C : Committee} (h : History C) (p : Projection) (old : Cert) (k : Key) (v : Nat) :=
   k = p.key → ∃ next, p.decode v = some next ∧ Certified h next ∧ Extends old next

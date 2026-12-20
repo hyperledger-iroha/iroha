@@ -292,7 +292,8 @@ theorem inv_advanceTo (w : UInt64) (awaiting : Bool) {s : St} (inv : Inv s) : In
 theorem inv_storeTc (tc : TcHead) {s : St} (inv : Inv s) : Inv (storeTc tc s) := by
   unfold storeTc
   split
-  · rename_i newer
+  · rename_i guard
+    have newer := (Bool.and_eq_true_iff.mp guard).2
     intro pos busy
     obtain ⟨old, hold, h⟩ := inv pos busy
     refine ⟨tc, rfl, Or.inr ?_⟩
