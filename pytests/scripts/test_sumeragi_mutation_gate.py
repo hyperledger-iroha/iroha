@@ -7154,7 +7154,7 @@ def decoder_controls(source):
     masked = rust_index.mask(source)
     functions = rust_index.functions(source, masked)
 
-    def require(name, *fragments):
+    def require(name, *fragments, diagnostics=()):
         owner, _, method = name.rpartition("::")
         matches = [item for item in functions if item.name == method
                    and (not owner or (item.parent and item.parent.name == owner))]
@@ -7164,6 +7164,8 @@ def decoder_controls(source):
         compact = re.sub(r"\s+", "", body)
         for fragment in fragments:
             assert re.sub(r"\s+", "", fragment) in compact, f"{name} missing {fragment.strip()}"
+        for message in diagnostics:
+            assert f'.expect("{message}")' in source[item.body_start:item.end], name
         return body
 
     return require
@@ -7283,7 +7285,8 @@ def assert_original_native_decoder(acquisition):
             return Err(self.unavailable().into());
         }
         Ok(finish(checked, self.shell.take().expect(""),))
-    """)
+    """, diagnostics=("original complete native frame", "original retained model decoder"))
+    assert decoder.count("SharedSignedBlock::reserve_from_charge(") == 1
     assert decoder.count("PreparedSignedBlockSignaturesDecode::new(") == 1
     assert decoder.count(".charged_source()") == 1
     assert decoder.index("SharedSignedBlock::reserve_from_charge(") < decoder.index("self.decoder = Some(")
@@ -7560,6 +7563,7 @@ def assert_native_parent_scheduler(checked, cache, scheduler, block):
     "CheckedWire::decode_prepared(decoder, source)",
     "checked.into_measured_parent(shell, &kura.parent_frames)",
     "checked.into_measured(shell)",
+    "SharedSignedBlock::reserve_from_charge(",
     "PreparedSignedBlockSignaturesDecode::new(&self.budget)",
     ".charged_source()",
     "block.hash() != self.expected",
@@ -13385,8 +13389,11 @@ def test_raw_frame_continuation_rules_pin_original_charge_and_sidecar_image():
         rows = re.findall(r"^\| " + mid + r" \|.*$", (ROOT / "specs/sumeragi.md").read_text(), re.M)
         assert len(rows) == 1 and selector in rows[0]
     source = (ROOT / "crates/iroha_core/src/kura/native_execution_reads.rs").read_text()
-    prepare = named_rust_function(source, "prepare")
-    assert "try_from_charge" in prepare and "self.charge = Some(charge)" in prepare
+    prepare = decoder_controls(source)(
+        "NativeFrameDestination::prepare",
+        "ChargedBuffer::try_from_charge(length, charge)",
+        "self.charge = Some(charge)",
+    )
     assert "ChargedBuffer::new" not in prepare
     body = named_rust_function((ROOT / "crates/iroha_core/src/kura/native_frame_continuation_tests.rs").read_text(),
                                "original_raw_frame_narrower_scope_replay_retains_physical_charge_and_source")
