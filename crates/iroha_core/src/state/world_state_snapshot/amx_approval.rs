@@ -278,6 +278,8 @@ mod tests {
     }
     #[test]
     fn exact_permission_comparison_streams_under_zero_decoder_allocation() {
+        use iroha_allocation::AllocationRefusal;
+
         let (chain, approval, signer) =
             crate::sumeragi::test_chain::native_amx_approval_route_fixture();
         let relay = AccountId::new(signer.public_key().clone());
@@ -289,6 +291,26 @@ mod tests {
         // The request pool still owns the decoder counters. The borrowed
         // comparison itself streams even the account ID without scratch.
         let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        // Isolate the comparator from the earlier root metadata read. With one
+        // byte occupied, it must report the original counter reservation failure.
+        let occupied = request.try_reserve_bytes(1).unwrap();
+        let (result, usage) = norito::core::with_decode_limits_measured(limits, || {
+            require_exact_amx_permission(&approval, permissions, &request)
+        });
+        assert!(matches!(
+            result,
+            Err(WorldStateSnapshotError::Allocation(AllocationRefusal::Capacity {
+                requested_bytes,
+                reserved_bytes: 1,
+                limit_bytes,
+                ..
+            })) if requested_bytes == control && limit_bytes == control
+        ));
+        assert_eq!(usage.total_allocated_bytes(), 0);
+        assert_eq!(request.reserved_bytes(), 1);
+        drop(occupied);
+        assert_eq!(request.reserved_bytes(), 0);
+
         let mut changed = approval.clone();
         changed.transaction_id[0] ^= 1;
         for (candidate, exact) in [(&approval, true), (&changed, false)] {

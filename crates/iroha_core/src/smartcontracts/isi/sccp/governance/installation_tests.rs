@@ -58,6 +58,10 @@ fn with_successor_header(chain: CertifiedTestChain) -> (CertifiedTestChain, Bloc
 }
 
 fn initialize(stx: &mut StateTransaction<'_, '_>, instance: [u8; 32]) -> SccpRegisterRouteActionV1 {
+    assert_eq!(
+        store::parameters::get(&*stx.world).as_ref(),
+        Some(&SccpParametersV1::taira_default())
+    );
     let generation =
         store::committee_generations::get(&*stx.world, &1).expect("registered original committee");
     let constructor = ConstructorArgsV1 {
