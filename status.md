@@ -437,7 +437,7 @@ genesis generation, signing and all four configuration checks passed. The candid
 existing history.
 
 Minamoto uses a separate governed checkpoint. The isolated
-[XOR import](crates/iroha_adoption_import/src/xor_checkpoint.rs) checks
+[XOR import](crates/iroha_adoption_import/src/xor_checkpoint.rs)
 reconciles holdings, signing access and SORA 2 claims against a pinned export.
 The [standalone issuer](crates/iroha_claim_issuer/src/lib.rs) reads the frozen
 inventory and journals reservations and signed retries. The operator must
