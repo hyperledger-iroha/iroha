@@ -357,14 +357,6 @@ fn private_dataspace_profiles_match_their_exact_routing_contract() {
         ("instruction", "smartcontract::deploy", 2, "universal"),
         ("instruction", "transfer::asset@cbuae", 4, "cbuae"),
     ];
-    const BPNG_ROUTES: &[(&str, &str, i64, &str)] = &[
-        ("account", "*@bpng", 5, "bpng"),
-        ("account", "*@mibank.bpng", 5, "bpng"),
-        ("instruction", "governance", 1, "universal"),
-        ("instruction", "smartcontract::deploy", 2, "universal"),
-        ("instruction", "transfer::asset@bpng", 5, "bpng"),
-        ("instruction", "transfer::asset@mibank.bpng", 5, "bpng"),
-    ];
     let cases = [
         Case {
             profile: SoraProfile::PrivateSbp,
@@ -385,16 +377,6 @@ fn private_dataspace_profiles_match_their_exact_routing_contract() {
             dataspace_description: "CBUAE dataspace",
             lane_description: "CBUAE private lane",
             routes: CBUAE_ROUTES,
-        },
-        Case {
-            profile: SoraProfile::PrivateBpng,
-            alias: "bpng",
-            id: 8_648_377_547_929_788_715,
-            lane: 5,
-            lane_count: 6,
-            dataspace_description: "Bank of Papua New Guinea dataspace",
-            lane_description: "Bank of Papua New Guinea private lane",
-            routes: BPNG_ROUTES,
         },
     ];
     for case in cases {
@@ -516,7 +498,6 @@ fn private_dataspace_manifests_use_the_selected_lane_alias() {
     for (profile, alias) in [
         (SoraProfile::PrivateSbp, "sbp"),
         (SoraProfile::PrivateCbuae, "cbuae"),
-        (SoraProfile::PrivateBpng, "bpng"),
     ] {
         let temp = crate::sora_network::localnet_test_helpers::private_tempdir().expect("tmp dir");
         let manifest_directory =

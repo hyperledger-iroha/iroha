@@ -165,6 +165,21 @@ fn only_the_account_itself_changes_its_signing_key() {
 }
 
 #[test]
+fn a_missing_multisig_controller_refuses_installation() {
+    let state = state();
+    let mut block = state.block(header());
+    let mut tx = block.transaction();
+    let shared = multisig();
+    tx.world.account_controllers.remove(shared.clone());
+    assert!(matches!(
+        install(&shared, 23).execute(&shared, &mut tx),
+        Err(Error::Find(FindError::AccountController(id))) if id == shared
+    ));
+    assert!(account_signing_key(&tx.world, &shared).is_none());
+    assert!(reservation(&tx, 23).is_none());
+}
+
+#[test]
 fn a_controller_key_never_becomes_a_signing_key() {
     let state = state();
     let mut block = state.block(header());

@@ -8,6 +8,9 @@ use super::*;
 use iroha_data_model::executor::fault::{
     IvmFaultKindV1, IvmFaultPositionV1, IvmFaultV1, NumericFaultV1, PointerAbiFaultV1,
 };
+use iroha_data_model::smart_contract::manifest::{
+    ContractErrorTypeDescriptor, ContractErrorVariantDescriptor,
+};
 use iroha_model_base::state_path::StatePath;
 use iroha_primitives::{
     numeric::Quantity,
@@ -22,6 +25,7 @@ use ivm_abi::state_value::{
     StateValueAtomV1 as Atom, StateValueKindV1 as Kind, StateValueNodeV1 as Node,
     StateValueRecordV1, StateValueSchemaV1, state_value_schema_hash_v1,
 };
+
 use ivm_abi::{
     encoding::wide,
     instruction::wide::{arithmetic, control, memory},
@@ -34,7 +38,7 @@ fn mode() -> String {
     env::args().nth(4).unwrap_or_default()
 }
 pub(super) fn item_limit() -> Option<NonZeroU64> {
-    if typed() && mode() == "items" {
+    if typed() && matches!(mode().as_str(), "items" | "items-get" | "batch-items") {
         let raw = env::args().nth(5).expect("item limit");
         let limit = raw.parse().expect("item limit integer");
         assert!((1..=3).contains(&limit));
@@ -42,16 +46,120 @@ pub(super) fn item_limit() -> Option<NonZeroU64> {
     }
     None
 }
+pub(super) fn argument_guest() -> bool {
+    typed() && mode() == "argument"
+}
+pub(super) fn argument_schema()
+-> iroha_data_model::smart_contract::entrypoint::EntrypointArgumentSchemaV1 {
+    use iroha_data_model::smart_contract::entrypoint::*;
+    EntrypointArgumentSchemaV1 {
+        fields: vec![EntrypointArgumentFieldV1 {
+            name: "approved".into(),
+            ty: EntrypointValueTypeV1 {
+                nodes: vec![EntrypointValueTypeNodeV1::Leaf(EntrypointValueKindV1::Bool)],
+            },
+        }],
+    }
+}
+fn argument(flag: bool) -> Result<Vec<u8>> {
+    Ok(ivm_abi::arguments::encode_argument_record_from_json(
+        &argument_schema(),
+        &iroha_primitives::json::Json::new(norito::json!({"approved": flag})),
+    )?)
+}
+pub(crate) fn argument_review(
+    executable: &Executable,
+) -> Result<Option<iroha_model_base::metadata::Metadata>> {
+    use iroha_primitives::json::Json;
+    let Executable::ContractCall(call) = executable else {
+        return Ok(None);
+    };
+    if !argument_guest() {
+        return Ok(None);
+    }
+    let flag = call.arguments.as_deref() == Some(argument(true)?.as_slice());
+    assert_eq!(call.arguments.as_deref(), Some(argument(flag)?.as_slice()));
+    let mut review = iroha_model_base::metadata::Metadata::default();
+    for (name, value) in [
+        (
+            "contract_address",
+            Json::new(call.contract_address.to_string()),
+        ),
+        (
+            "contract_code_hash",
+            Json::new(call.expected_code_hash.to_string()),
+        ),
+        ("contract_entrypoint", Json::new(call.entrypoint.clone())),
+        (
+            "contract_payload",
+            Json::new(norito::json!({"approved": flag})),
+        ),
+    ] {
+        review.insert(name.parse()?, value);
+    }
+    Ok(Some(review))
+}
+pub(super) fn general_names() -> Vec<String> {
+    if !typed() {
+        return vec![];
+    }
+    let count = match mode().as_str() {
+        "items"
+        | "items-get"
+        | "batch-items"
+        | "block-calls"
+        | "block-rollback"
+        | "multi-large-open"
+        | "multi-large-set"
+        | "multi-foreign-get"
+        | "multi-cycle"
+        | "multi-contract-abort"
+        | "multi-malformed-open"
+        | "multi-hints"
+        | "multi-hints-gas"
+        | "multi-fee-read" => 2,
+        "multi-slots" | "multi-delete" => env::args()
+            .nth(5)
+            .expect("state count")
+            .parse()
+            .expect("state count integer"),
+        _ => return vec![],
+    };
+    assert!((2..=9).contains(&count));
+    let mut names = vec!["balance".into()];
+    if count == 2 {
+        names.push(
+            if mode() == "multi-fee-read" {
+                "ValidationFeeRewards"
+            } else {
+                "reserve"
+            }
+            .into(),
+        );
+    } else {
+        // Deliberately reverse the remaining declarations so the peer must
+        // preserve its own physical ordering instead of using CNTR order.
+        names.extend((1..count).rev().map(|i| format!("slot{i}")));
+    }
+    names
+}
 pub(super) fn cycle_limit_case() -> bool {
-    mode() == "cycle"
+    matches!(mode().as_str(), "cycle" | "multi-cycle")
+}
+pub(super) fn narrow_hints() -> bool {
+    matches!(mode().as_str(), "multi-hints" | "multi-hints-gas")
 }
 pub(super) fn native_slot() -> bool {
     mode() == "native"
 }
+pub(super) fn map_write() -> bool {
+    typed() && mode() == "map-write"
+}
 pub(super) fn map() -> bool {
     matches!(
         mode().as_str(),
-        "scan"
+        "map-write"
+            | "scan"
             | "scan-gas"
             | "empty"
             | "full-page"
@@ -66,7 +174,16 @@ pub(crate) fn seeded() -> bool {
     typed()
         && matches!(
             mode().as_str(),
-            "scan" | "scan-gas" | "full-page" | "count" | "remove" | "remove-gas"
+            "scan"
+                | "scan-gas"
+                | "full-page"
+                | "count"
+                | "remove"
+                | "remove-gas"
+                | "multi-delete"
+                | "multi-large-open"
+                | "multi-foreign-get"
+                | "multi-malformed-open"
         )
 }
 fn scalar() -> Result<Ty> {
@@ -155,9 +272,22 @@ fn map_key(on: bool) -> Result<StatePath> {
         &record(&Ty::Bool, on)?,
     )?)
 }
+fn large_record() -> Result<Vec<u8>> {
+    let blob = encode_tlv(Ptr::Blob, &[42; 1024])?;
+    let nodes = vec![Node::Leaf(Kind::Bytes)];
+    let schema = norito::encode_canonical(&StateValueSchemaV1 { nodes })?;
+    Ok(norito::encode_canonical(&StateValueRecordV1 {
+        schema_hash: state_value_schema_hash_v1(&schema),
+        atoms: vec![Atom::Pointer(blob)],
+    })?)
+}
 fn seed_paths() -> Result<Vec<StatePath>> {
     if !seeded() {
         return Ok(vec![]);
+    }
+    let general = general_names();
+    if !general.is_empty() {
+        return general.into_iter().map(|s| Ok(s.parse()?)).collect();
     }
     if map() {
         return Ok(vec![
@@ -180,9 +310,18 @@ pub(crate) fn seed(
     let address = ContractAddress::derive(&initial.network_id(), owner, 0, DS)?;
     for (i, key) in seed_paths()?.into_iter().enumerate() {
         let path = ivm::mock_wsv::contract_state_path(&address, &key)?;
+        let value = if i == 0 && mode() == "multi-large-open" {
+            large_record()?
+        } else if i == 0 && mode() == "multi-foreign-get" {
+            record(&Ty::Bytes, true)?
+        } else if i == 0 && mode() == "multi-malformed-open" {
+            vec![1]
+        } else {
+            record(&scalar()?, i == 0)?
+        };
         world
             .smart_contract_state_mut_for_testing()
-            .insert(path, record(&scalar()?, i == 0)?);
+            .insert(path, value);
     }
     Ok(())
 }
@@ -206,7 +345,7 @@ fn foreign_cursor() -> Result<Vec<u8>> {
     }
     .encode_frame()?)
 }
-// Exercise every numeric syscall in each family. Each instruction reloads its
+// Use all frozen calls in one entry per family. Each instruction reloads its
 // operands, including reserved zero registers, from canonical literals.
 fn arithmetic(
     words: &mut Vec<u32>,
@@ -357,8 +496,84 @@ fn numeric_rejection(words: &mut Vec<u32>, literals: &mut Vec<Vec<u8>>, mode: &s
     ]);
     Ok(())
 }
+fn append_general(words: &mut Vec<u32>, literals: &mut Vec<Vec<u8>>, ty: &Ty) -> Result<()> {
+    let mode = mode();
+    let names = general_names();
+    for name in names.iter().skip(1) {
+        let path: StatePath = name.parse()?;
+        literals.push(encode_tlv(
+            Ptr::NoritoBytes,
+            &norito::encode_canonical(&path)?,
+        )?);
+    }
+    let first = u16::try_from(names.len())?;
+    let second = first + 1;
+    let first_record = if mode == "multi-large-set" {
+        large_record()?
+    } else {
+        record(ty, true)?
+    };
+    literals.push(encode_tlv(Ptr::NoritoBytes, &first_record)?);
+    literals.push(encode_tlv(Ptr::NoritoBytes, &record(ty, false)?)?);
+    for slot in 0..first {
+        let path = wide::encode_literal(memory::LDLIT, 10, slot);
+        if mode == "multi-delete" && slot % 2 == 0 {
+            words.extend([path, wide::encode_scall(SYSCALL_STATE_DEL)]);
+        } else if matches!(
+            mode.as_str(),
+            "multi-large-open"
+                | "multi-foreign-get"
+                | "multi-malformed-open"
+                | "multi-delete"
+                | "multi-fee-read"
+        ) {
+            words.extend([path, wide::encode_scall(SYSCALL_STATE_GET)]);
+        } else {
+            words.push(path);
+            if mode == "items" {
+                words.extend([
+                    wide::encode_scall(SYSCALL_STATE_HAS),
+                    wide::encode_ri(arithmetic::ADDI, 8, 10, 0),
+                ]);
+            } else {
+                words.extend([
+                    wide::encode_scall(SYSCALL_STATE_GET),
+                    wide::encode_rr(arithmetic::SNE, 8, 10, 0),
+                ]);
+            }
+            // In this fixture the refused transaction deletes a previously present
+            // value before it runs out of gas. The following GET sees the rollback.
+            if mode == "block-rollback" && slot == 0 {
+                words.extend([path, wide::encode_scall(SYSCALL_STATE_DEL)]);
+            }
+            words.extend([
+                path,
+                wide::encode_literal(memory::LDLIT, 11, first),
+                wide::encode_literal(memory::LDLIT, 9, second),
+                wide::encode_rr(arithmetic::SUB, 9, 9, 11),
+                wide::encode_rr(arithmetic::MUL, 9, 9, 8),
+                wide::encode_rr(arithmetic::ADD, 11, 11, 9),
+                wide::encode_scall(SYSCALL_STATE_SET),
+            ]);
+        }
+    }
+    Ok(())
+}
 pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result<()> {
     let ty = scalar()?;
+    if argument_guest() {
+        for word in [
+            wide::encode_load(memory::LOAD64, 5, 10, 0),
+            wide::encode_rr(arithmetic::SEQ, 7, 5, 0),
+            wide::encode_store(memory::STORE64, 12, 7, 0),
+            wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
+            wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+            wide::encode_rr(control::JALR, 0, 1, 0),
+        ] {
+            code.extend(word.to_le_bytes());
+        }
+        return Ok(());
+    }
     let mode = mode();
     let path = if mode == "bad-path" {
         encode_tlv(Ptr::NoritoBytes, &[1])?
@@ -367,33 +582,21 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
     };
     let mut literals = vec![path];
     let mut words = vec![];
-    if item_limit().is_some() {
-        let reserve: StatePath = "reserve".parse()?;
-        literals.push(encode_tlv(
-            Ptr::NoritoBytes,
-            &norito::encode_canonical(&reserve)?,
-        )?);
-        literals.push(encode_tlv(Ptr::NoritoBytes, &record(&ty, true)?)?);
-        literals.push(encode_tlv(Ptr::NoritoBytes, &record(&ty, false)?)?);
-        for slot in 0..2 {
-            // The exact predecessor presence selects insert or replacement.
-            words.extend([
-                wide::encode_literal(memory::LDLIT, 10, slot),
-                wide::encode_scall(SYSCALL_STATE_HAS),
-                wide::encode_ri(arithmetic::ADDI, 8, 10, 0),
-                wide::encode_literal(memory::LDLIT, 10, slot),
-                wide::encode_literal(memory::LDLIT, 11, 2),
-                wide::encode_literal(memory::LDLIT, 9, 3),
-                wide::encode_rr(arithmetic::SUB, 9, 9, 11),
-                wide::encode_rr(arithmetic::MUL, 9, 9, 8),
-                wide::encode_rr(arithmetic::ADD, 11, 11, 9),
-                wide::encode_scall(SYSCALL_STATE_SET),
-            ]);
-        }
+    if !general_names().is_empty() {
+        append_general(&mut words, &mut literals, &ty)?;
     } else if native_slot() {
         words.extend([
             wide::encode_literal(memory::LDLIT, 10, 0),
             wide::encode_scall(SYSCALL_STATE_HAS),
+        ]);
+    } else if map_write() {
+        let path = norito::encode_canonical(&map_key(true)?)?;
+        literals.push(encode_tlv(Ptr::NoritoBytes, &path)?);
+        literals.push(encode_tlv(Ptr::NoritoBytes, &record(&ty, true)?)?);
+        words.extend([
+            wide::encode_literal(memory::LDLIT, 10, 1),
+            wide::encode_literal(memory::LDLIT, 11, 2),
+            wide::encode_scall(SYSCALL_STATE_SET),
         ]);
     } else if map() {
         // Preserve the protected result pointer while r12 carries the page limit.
@@ -483,7 +686,7 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
             arithmetic(&mut words, &mut literals, &ty, &mode)?;
         }
         if mode == "divide-word" {
-            words.push(wide::encode_rr(arithmetic::DIV, 8, 0, 0));
+            words.push(wide::encode_rr(arithmetic::DIV, 8, 0, 0)); // DIV r8,r0,r0
         }
         if matches!(mode.as_str(), "clear" | "remove" | "remove-gas") {
             words.extend([
@@ -493,6 +696,29 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
                 wide::encode_scall(SYSCALL_STATE_COUNT),
             ]);
         }
+    }
+    if mode == "multi-contract-abort" {
+        let descriptor = ContractErrorTypeDescriptor {
+            identity: "pkg:unit/Failure".into(),
+            variants: vec![ContractErrorVariantDescriptor {
+                name: "Denied".into(),
+                code: 1,
+            }],
+        };
+        let literal = u16::try_from(literals.len())?;
+        literals.push(encode_tlv(
+            Ptr::NoritoBytes,
+            &norito::encode_canonical(&descriptor)?,
+        )?);
+        words.extend([
+            wide::encode_literal(memory::LDLIT, 10, literal),
+            wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+            wide::encode_ri(arithmetic::ADDI, 12, 0, 0),
+            wide::encode_ri(arithmetic::ADDI, 13, 0, 0),
+            wide::encode_ri(arithmetic::ADDI, 14, 0, 0),
+            wide::encode_ri(arithmetic::ADDI, 15, 0, 0),
+            wide::encode_scall(SYSCALL_CONTRACT_ABORT),
+        ]);
     }
     if mode == "abort" {
         words.push(wide::encode_scall(SYSCALL_ABORT));
@@ -566,6 +792,11 @@ pub(crate) fn capture_fault(output: &Path, fault: &IvmFaultV1) -> Result<u8> {
         )),
         "divide-word" => Some((IvmFaultKindV1::Numeric(NumericFaultV1::DivisionByZero), 64)),
         "items" => Some((IvmFaultKindV1::HostOutputItemsExceeded, 76)),
+        "items-get" => Some((IvmFaultKindV1::HostOutputItemsExceeded, 76)),
+        "multi-foreign-get" | "multi-malformed-open" => Some((IvmFaultKindV1::DecodeError, 4)),
+        "multi-cycle" => Some((IvmFaultKindV1::ExceededMaxCycles, 56)),
+        "argument" => Some((IvmFaultKindV1::DecodeError, 20)),
+        "multi-contract-abort" => Some((IvmFaultKindV1::NoritoInvalid, 104)),
         _ => None,
     };
     if let Some((kind, pc_offset)) = boundary {
@@ -609,13 +840,28 @@ pub(super) fn execute(
         )?;
     }
     let mut cases = match mode().as_str() {
-        "items" => {
+        "items" | "items-get" | "batch-items" => {
             let decision = if item_limit().unwrap().get() == 1 {
                 184
             } else {
                 1
             };
-            vec![(200_000, decision), (200_000, decision)]
+            if mode() == "batch-items" {
+                vec![(200_000, decision)]
+            } else {
+                vec![(200_000, decision), (200_000, decision)]
+            }
+        }
+        "multi-slots" | "multi-delete" | "multi-large-open" | "multi-hints" => {
+            vec![(200_000, 1), (200_000, 1)]
+        }
+        "argument" => vec![(200_000, 1), (200_000, 183)],
+        "map-write" => vec![(200_000, 1), (10, 180)],
+        "block-calls" | "block-rollback" => vec![(200_000, 1), (200_000, 1)],
+        "multi-large-set" | "multi-fee-read" => vec![(200_000, 1)],
+        "multi-hints-gas" => vec![(498, 180)],
+        "multi-foreign-get" | "multi-cycle" | "multi-contract-abort" | "multi-malformed-open" => {
+            vec![(200_000, 183)]
         }
         "write" | "arithmetic" | "scan" | "count" | "empty" | "full-page" => {
             let budget = env::args()
@@ -647,13 +893,44 @@ pub(super) fn execute(
     for (index, (gas, decision)) in cases.into_iter().enumerate() {
         let height = index + 3;
         let dir = output.join(format!("fresh-height-{height}"));
+        let mut call = call.clone();
+        if argument_guest() {
+            let Executable::ContractCall(invocation) = &mut call else {
+                unreachable!()
+            };
+            invocation.arguments = Some(argument(index == 0)?.try_into()?);
+        }
+        if mode() == "batch-items" {
+            use iroha_data_model::transaction::ExecutableBatchItem;
+            let Executable::ContractCall(invocation) = call else {
+                unreachable!()
+            };
+            call = Executable::Batch(
+                vec![
+                    ExecutableBatchItem::ContractCall(invocation.clone()),
+                    ExecutableBatchItem::ContractCall(invocation),
+                ]
+                .into(),
+            );
+        }
+        let (limits, decisions) =
+            if index == 0 && matches!(mode().as_str(), "block-calls" | "block-rollback") {
+                // Distinct signed gas intents also distinguish the sources; the
+                // middle transaction can stage one write before reaching its cap.
+                let middle = if mode() == "block-rollback" { 320 } else { 498 };
+                (vec![gas, middle, gas - 1], vec![1, 180, 1])
+            } else {
+                (vec![gas], vec![decision])
+            };
         capture_executables(
             chain,
             keys,
             id,
             id,
-            [(&keys[0], call.clone(), NonZeroU64::new(gas))].into_iter(),
-            &[decision],
+            limits
+                .into_iter()
+                .map(|limit| (&keys[0], call.clone(), NonZeroU64::new(limit))),
+            &decisions,
             &dir,
             Round::Fresh,
             250_000,
@@ -669,24 +946,58 @@ pub(super) fn execute(
             dir.join("closing-keys.bare"),
             norito::codec::encode_adaptive(&closing),
         )?;
-        if item_limit().is_some() {
+        let names = general_names();
+        if !names.is_empty() {
             let values = view.smart_contract_state();
-            for key in ["balance", "reserve"] {
+            for (slot, key) in names.iter().enumerate() {
                 let path = ivm::mock_wsv::contract_state_path(address, &key.parse()?)?;
                 let actual = values.get(&path);
-                if decision == 1 {
-                    let record = actual.ok_or("missing published output slot")?;
-                    assert_eq!(record, &self::record(&scalar()?, index == 0)?);
+                let expected = match mode().as_str() {
+                    "multi-delete" if slot % 2 == 0 => None,
+                    "multi-delete"
+                    | "multi-large-open"
+                    | "multi-foreign-get"
+                    | "multi-malformed-open" => {
+                        Some(if slot == 0 && mode() == "multi-large-open" {
+                            large_record()?
+                        } else if slot == 0 && mode() == "multi-foreign-get" {
+                            record(&Ty::Bytes, true)?
+                        } else if slot == 0 && mode() == "multi-malformed-open" {
+                            vec![1]
+                        } else {
+                            record(&scalar()?, slot == 0)?
+                        })
+                    }
+                    "multi-large-set" if slot == 0 => Some(large_record()?),
+                    "multi-fee-read" => None,
+                    "block-calls" | "block-rollback" | "batch-items" if decision == 1 => {
+                        Some(record(&scalar()?, false)?)
+                    }
+                    _ if decision == 1 => Some(record(&scalar()?, index == 0)?),
+                    _ => None,
+                };
+                assert_eq!(actual, expected.as_ref());
+                if let Some(record) = actual {
                     let hash =
                         iroha_data_model::sumeragi_finality::world_state_value_hash_v1(&path)?;
                     fs::write(
                         dir.join(format!("closing-state-{}.bare", hex(hash.as_ref()))),
                         norito::codec::encode_adaptive(record),
                     )?;
-                } else {
-                    assert!(actual.is_none());
                 }
             }
+        } else if map_write() {
+            let physical = ivm::mock_wsv::contract_state_path(address, &map_key(true)?)?;
+            let stored = view
+                .smart_contract_state()
+                .get(&physical)
+                .ok_or("missing map row")?;
+            assert_eq!(stored, &record(&scalar()?, true)?);
+            let hash = iroha_data_model::sumeragi_finality::world_state_value_hash_v1(&physical)?;
+            fs::write(
+                dir.join(format!("closing-state-{}.bare", hex(hash.as_ref()))),
+                norito::codec::encode_adaptive(stored),
+            )?;
         } else if !map() {
             let actual = view.smart_contract_state().get(&path);
             if decision == 1 && matches!(mode().as_str(), "write" | "arithmetic") {
@@ -709,6 +1020,16 @@ pub(super) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_arguments_are_distinct_canonical_bool_records() -> Result<()> {
+        let approved = argument(true)?;
+        let rejected = argument(false)?;
+        assert_ne!(approved, rejected);
+        assert_eq!(argument(true)?, approved);
+        assert!(ivm::call::CallSchemaV1::from_entrypoint_arguments(&argument_schema()).is_some());
+        Ok(())
+    }
 
     #[test]
     fn numeric_probes_encode_every_24_bit_call_in_order() {

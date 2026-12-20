@@ -11,9 +11,9 @@ an owner-only external runtime root and its ancestors before source checks or
 compilation; observation-only selections require neither that root nor peer capacity.
 Focused checks preflight a forwarded TMPDIR in this execution environment before
 compilation, so a host-only temporary path fails with an actionable diagnostic.
-The existing sibling .taira-testnet-build-targets/routine lane is the default;
+The sibling .taira-testnet-build-targets/routine lane is created on first use.
 --target-dir or TAIRA_TESTNET_CARGO_TARGET_DIR may select another development
-lane. Both selectors must agree when supplied. No Cargo lane is created or cleaned.
+lane. Both selectors must agree when supplied. Overrides must exist. No cache is cleaned.
 Native checks retain incremental compilation unless CARGO_INCREMENTAL=0 is
 explicitly selected. This preference never changes Linux release compilation.
 Cargo and native test children create owner-private locks, directories and
@@ -1036,7 +1036,7 @@ DATA_MODEL_STAGES += (("authenticated executed transaction inclusion", (
 )),)
 
 MODEL_MONETARY_CODEC_STAGES = (('canonical monetary authority payload schemas and codecs', (
-    'sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_both_variants_and_registers_payload_schema',
+    'sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_all_variants_and_registers_payload_schema',
     'sumeragi::epoch::authorization::tests::epoch_decisions_roundtrip_all_discriminants_and_reject_untagged_json',
     'sumeragi::epoch::authorization::tests::epoch_authorization_binding_keeps_fixed_width_identity',
     'nexus::staking::monetary_codec_tests::monetary_variants_roundtrip_canonical_binary_and_tagged_json',
@@ -1346,6 +1346,7 @@ TORII_UNIT_STAGES = (("released State snapshots and exact canonical outcome auth
     'tests_runtime_handlers::canonical_outcome_authentication_error_cannot_fall_back_to_terminal_cache',
 )), ) + TORII_UNIT_STAGES
 
+SIGNER_FEATURE = "irohad/external-software-signer-bin"
 HARNESS_TARGETS = {
     'norito-exact-field': ('native retained canonical sequence custody', 'exact_field_streaming_allocations', 'test', ['-p', 'norito', '--test', 'exact_field_streaming_allocations']),
     'primitives-quantity': ('native retained canonical Quantity custody', 'iroha_primitives', 'lib', ['-p', 'iroha_primitives', '--lib']),
@@ -1370,6 +1371,11 @@ HARNESS_TARGETS = {
     "kagami": ("native Kagami", "kagami", "bin", ["-p", "iroha_kagami", "--bin", "kagami"]),
     "sorafs-bin": ("native SoraFS shipping target", "sorafs-node", "bin", ["-p", "sorafs_node", "--bin", "sorafs-node"]),
     "taira-launcher": ("native Taira shipping launcher", "iroha3d_taira", "bin", ["-p", "irohad", "--bin", "iroha3d_taira"]),
+    "attachment-sanitizer": ("native attachment sanitizer", "attachment_sanitizer", "bin", ["-p", "iroha_torii", "--bin", "attachment_sanitizer"]),
+    "taira-connect": ("native Connect relay", "iroha-taira-connect", "bin", ["-p", "iroha_torii", "--bin", "iroha-taira-connect"]),
+    "taira-broker": ("native Taira broker", "taira_bootle_lantern_broker", "bin", ["-p", "irohad", "--bin", "taira_bootle_lantern_broker"]),
+    "sorafs-governance": ("native SoraFS governance", "sorafs_governance_dag", "bin", ["-p", "irohad", "--bin", "sorafs_governance_dag"]),
+    "sorafs-signer": ("native SoraFS software signer", "sorafs_external_software_signer", "bin", ["-p", "irohad", "--bin", "sorafs_external_software_signer"]),
     "crypto": ("native puzzle cryptography", "iroha_crypto", "lib", ["-p", "iroha_crypto", "--lib"]),
     "p2p": ("native peer transport", "iroha_p2p", "lib", ["-p", "iroha_p2p", "--lib"]),
     "torii": ("native Torii contracts", "taira_app_contracts", "test", ["-p", "iroha_torii", "--test", "taira_app_contracts"]),
@@ -1721,6 +1727,7 @@ def shipping_harnesses(root: Path) -> tuple[str, ...]:
                 or len({row[0] for row in binaries}) != len(binaries)):
             raise CheckError("invalid authoritative shipping binary table")
         selected = []
+        checked_sources = set()
         for name, package in binaries:
             matches = [key for key, (_, target, kind, arguments) in HARNESS_TARGETS.items()
                        if target == name and kind == "bin"
@@ -1739,19 +1746,27 @@ def shipping_harnesses(root: Path) -> tuple[str, ...]:
                 raise CheckError("shipping binary requires an existing explicit source path: " + name)
             features = manifest.get("features", {})
             enabled, pending = set(), list(features.get("default", []))
+            if matches[0] == "sorafs-signer":
+                owner, feature = SIGNER_FEATURE.split("/")
+                if package != owner or feature not in features:
+                    raise CheckError("missing shipping software signer feature")
+                pending.append(feature)
             while pending:
                 feature = pending.pop()
                 if feature not in enabled:
                     enabled.add(feature)
                     pending.extend(features.get(feature, []))
             if not set(target.get("required-features", [])).issubset(enabled):
-                raise CheckError("shipping binary requires non-default features: " + name)
+                raise CheckError("shipping binary requires unselected features: " + name)
+            selected.append(matches[0])
+            if package in checked_sources:
+                continue
+            checked_sources.add(package)
             # Catch the specific invalid exported-macro namespace on every
             # source branch. This is not a Rust parser or Linux type check.
             for path in (package_root / "src").rglob("*.rs"):
                 if re.search(r"\bnorito\s*::\s*json\s*::\s*json\s*!", path.read_text()):
                     raise CheckError("invalid Norito JSON macro path in " + str(path.relative_to(root)))
-            selected.append(matches[0])
         return tuple(selected)
     except (OSError, SyntaxError, ValueError, TypeError) as error:
         raise CheckError("shipping native coverage audit failed: " + str(error)) from error
@@ -3079,6 +3094,8 @@ def native_harness_selection(harnesses: tuple[str, ...]) -> list[str]:
     # Select the feature even for a focused model-only graph; dependency unification
     # must not decide whether required cryptographic regressions exist.
     selected_features = []
+    if "sorafs-signer" in harnesses:
+        selected_features.append(SIGNER_FEATURE)
     if "data-model" in harnesses:
         selected_features.append("iroha_data_model/transparent_api")
     if "torii-lifecycle" in harnesses:
@@ -3189,7 +3206,7 @@ def check_shipping_binaries(root: Path, env: dict[str, str], lock_fds: tuple[int
     """Check the authoritative production graph without test/dev feature unification.
 
     Keep the caller's warm target, toolchain and locks. Cargo check compiles
-    metadata only for the exact default-feature shipping binaries; it neither
+    metadata only for the selected shipping binaries and features; it neither
     copies executables nor contributes evidence to the independent test pass.
     Independent metadata targets continue after errors; any nonzero exit fails.
     """
@@ -4198,6 +4215,7 @@ def compile_network_binaries(root: Path, env: dict[str, str], lock_fds: tuple[in
                "--manifest-path", str(root / "Cargo.toml"), "--locked", "--offline",
                *(argument for package in packages for argument in ("-p", package)),
                *(argument for name in expected for argument in ("--bin", name)),
+               *(["--features", SIGNER_FEATURE] if "sorafs_external_software_signer" in expected else []),
                *(["--features", "irohad/test-network-private-settlement-route-control"] if settlement_route_control else []),
                *(["--features", "irohad/test-network-disposable-broker"] if disposable_broker else []),
                "--message-format=json-render-diagnostics"]

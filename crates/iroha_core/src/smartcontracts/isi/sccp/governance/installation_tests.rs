@@ -58,6 +58,10 @@ fn with_successor_header(chain: CertifiedTestChain) -> (CertifiedTestChain, Bloc
 }
 
 fn initialize(stx: &mut StateTransaction<'_, '_>, instance: [u8; 32]) -> SccpRegisterRouteActionV1 {
+    assert_eq!(
+        store::parameters::get(&*stx.world).as_ref(),
+        Some(&SccpParametersV1::taira_default())
+    );
     let generation =
         store::committee_generations::get(&*stx.world, &1).expect("registered original committee");
     let constructor = ConstructorArgsV1 {
@@ -578,6 +582,35 @@ fn parliament_enactment_still_requires_the_launch_gates_after_an_operator_exists
 }
 
 #[test]
+fn genesis_selection_alone_does_not_activate_the_sccp_operator() {
+    let operator = authority(9);
+    let original = sccp_operator::custom_parameter(&operator).unwrap();
+    for selected in [None, Some(&operator)] {
+        // This signed Global genesis deliberately omits the SCCP initialization instruction.
+        // Exercise the operator slot independently of SCCP initialization.
+        let mut config = TestChainConfig::new(World::new(), 1_000);
+        if selected.is_some() {
+            config
+                .genesis_parameters
+                .push(Parameter::Custom(original.clone()));
+        }
+        let (chain, header) = with_successor_header(CertifiedTestChain::start(config).unwrap());
+        let mut block = chain.state().block(header);
+        let stx = block.transaction_for_callback_testing();
+        assert!(store::parameters::get(&*stx.world).is_none());
+        assert_eq!(
+            stx.world
+                .parameters
+                .get()
+                .custom()
+                .get(sccp_operator::parameter_id()),
+            selected.map(|_| &original)
+        );
+        assert!(!is_test_network_operator(&stx, &operator).unwrap());
+    }
+}
+
+#[test]
 fn set_parameter_cannot_add_replace_repeat_or_clear_the_operator_after_genesis() {
     use crate::smartcontracts::Execute as _;
     use iroha_primitives::json::Json;
@@ -590,21 +623,17 @@ fn set_parameter_cannot_add_replace_repeat_or_clear_the_operator_after_genesis()
         "null".parse::<Json>().unwrap(),
     );
     for selected in [None, Some(&operator)] {
-        // Exercise the operator slot independently of SCCP initialization.
-        let mut config = TestChainConfig::new(World::new(), 1_000);
-        if selected.is_some() {
-            config
-                .genesis_parameters
-                .push(Parameter::Custom(original.clone()));
-        }
-        let (chain, header) = with_successor_header(CertifiedTestChain::start(config).unwrap());
+        let (chain, header) = chain_and_header_with_operator(selected);
         let mut block = chain.state().block(header);
         let mut stx = block.transaction_for_callback_testing();
-        assert!(
-            !is_test_network_operator(&stx, &operator).unwrap(),
-            "SCCP has not been initialized"
+        assert_eq!(
+            store::parameters::get(&*stx.world).as_ref(),
+            Some(&SccpParametersV1::taira_default())
         );
-        store::parameters::set(&mut stx, Some(SccpParametersV1::taira_default()));
+        assert_eq!(
+            is_test_network_operator(&stx, &operator).unwrap(),
+            selected.is_some()
+        );
         for candidate in [&original, &other, &null] {
             let error = SetParameter::new(Parameter::Custom(candidate.clone()))
                 .execute(&operator, &mut stx)
@@ -669,12 +698,17 @@ fn operator_account_accepts_a_gost_controller_and_keeps_a_malformed_parameter_in
         .trim(),
     )
     .unwrap();
-    let owner = AccountId::new(
-        iroha_crypto::PublicKey::from_bytes_for_decode(
-            iroha_crypto::Algorithm::Gost3410_2012_256ParamSetA,
-            &bytes,
+    let algorithm = iroha_crypto::Algorithm::Gost3410_2012_256ParamSetA;
+    let owner = AccountId::from_id_bytes(
+        iroha_data_model::account::AccountIdBytes::single_key(algorithm, &bytes).unwrap(),
+    );
+    #[cfg(feature = "gost")]
+    assert_eq!(
+        owner,
+        AccountId::new(
+            iroha_crypto::PublicKey::from_bytes_for_decode(algorithm, &bytes)
+                .expect("this Core build includes the GOST parser")
         )
-        .expect("this Core build includes the GOST parser"),
     );
     let (chain, header) = chain_and_header();
     let mut block = chain.state().block(header);

@@ -155,6 +155,44 @@ pub(super) fn unsupported_transition(
     successor: &RootSelectionV1,
     lookup: &impl DefinitionLookup,
 ) -> Option<String> {
+    let catalog = match release_catalog() {
+        Ok(catalog) => catalog,
+        Err(error) => return Some(error.to_string()),
+    };
+    if let Some(id) = catalog.unsupported_stock(successor) {
+        return Some(format!(
+            "Stock migration and selected session owners disagree at {id}"
+        ));
+    }
+    if let Some(target) = catalog.world_storage.get("world.replay_game_sessions")
+        && catalog
+            .additions
+            .iter()
+            .any(|addition| addition.module == super::catalog::additions::STOCK_REPLAY.module)
+    {
+        let installed = |s: &RootSelectionV1| s.installed_storage.binary_search(target).is_ok();
+        let before = super::stock_replay::selected(predecessor);
+        let after = super::stock_replay::selected(successor);
+        if before && !after {
+            return Some("Stock cutover cannot return to drained session storage".into());
+        }
+        if installed(predecessor) != installed(successor) || before != after
+            || change_set.transitions.iter().any(|transition| matches!(transition,
+                SelectionTransitionV1::Deactivate(id) if catalog.migration(id).is_some_and(|program| program.module == super::stock_replay::MIGRATION)))
+        {
+            if change_set.root != iroha_data_model::runtime::lifecycle::RootScopeV1::Universal {
+                return Some("Stock migration requires the universal root".into());
+            }
+            if after && !before && (!installed(predecessor)
+                || !change_set.transitions.iter().any(|transition| matches!(transition,
+                    SelectionTransitionV1::Restrict { definition, restriction: RestrictionKindV1::CompletionOnly }
+                    if predecessor.active.binary_search(definition).is_ok()
+                      && catalog.migration(definition).is_some_and(|program| program.module == super::stock_replay::MIGRATION))))
+            {
+                return Some("Stock activation requires the staged migration cutover".into());
+            }
+        }
+    }
     let activated: Vec<(DefinitionId, &MigrationDescriptorV1)> = change_set
         .transitions
         .iter()

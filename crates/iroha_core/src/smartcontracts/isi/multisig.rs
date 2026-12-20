@@ -6488,7 +6488,7 @@ mod tests {
     fn multisig_spec_uses_domainless_subject_identity() {
         let shared_key = checked_keypair().public_key().clone();
         let first = iroha_test_samples::sample_account_of(&shared_key);
-        let second = iroha_test_samples::sample_account_of(&shared_key);
+        let second = AccountId::new(shared_key);
         let spec = spec(BTreeMap::from([(first, 1), (second, 1)]), 1);
         assert_eq!(
             spec.policy().members().len(),
@@ -8122,48 +8122,29 @@ seiyaku TriggerDispatch { permission Admin;
         }
     }
     #[test]
-    fn multisig_role_suffix_is_the_canonical_literal_up_to_128_bytes_then_the_hash() {
-        // Every account ID is a 50-byte commitment, so policy size does not lengthen the
-        // literal; its UTF-8 length still varies with its digits (`specs/account_id_commitment.md`
-        // section 2.4).
-        let domain_id: iroha_model_base::domain::DomainId =
-            DomainId::try_new("weights", "universal").unwrap();
-        let mut short = None;
-        let mut long = None;
-        // An all-zero Ed25519 seed is refused.
-        for seed in 1..=u8::MAX {
-            let key = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
-            let member = MultisigMember::new(key.public_key().clone(), 1).expect("multisig member");
-            let account =
-                AccountId::new_multisig(MultisigPolicy::new(1, vec![member]).expect("policy"));
-            let canonical = account.canonical_i105().expect("canonical I105");
-            let slot = if canonical.len() <= 128 {
-                &mut short
-            } else {
-                &mut long
-            };
-            slot.get_or_insert((account, canonical));
-            if short.is_some() && long.is_some() {
-                break;
-            }
+    fn multisig_role_for_large_policy_uses_canonical_or_hash_suffix_by_byte_length() {
+        let domain_id = DomainId::try_new("weights", "universal").unwrap();
+        let members = (0..=u8::MAX)
+            .map(|index| {
+                let mut seed = vec![1; 32];
+                seed[0] = index;
+                let key = KeyPair::try_from_seed(seed, Algorithm::Ed25519).unwrap();
+                MultisigMember::new(key.public_key().clone(), 1).unwrap()
+            })
+            .collect::<Vec<_>>();
+        // The ID commits to the policy. Even 256 members can yield a short I105
+        // suffix. These fixed policies sit either side of the 128-byte limit.
+        for (threshold, bytes) in [(17, 127), (4, 129)] {
+            let policy = MultisigPolicy::new(threshold, members.clone()).unwrap();
+            let account = AccountId::new_multisig(policy);
+            let canonical = account.canonical_i105().unwrap();
+            assert_eq!(canonical.len(), bytes);
+            let role = multisig_role_for(Some(&domain_id), &account);
+            let name = role.name().to_string();
+            let hashed = HashOf::new(&account).to_string();
+            assert_eq!(name.ends_with(&canonical), bytes <= 128);
+            assert_eq!(name.ends_with(&hashed), bytes > 128);
         }
-        let (short, short_literal) = short.expect("a literal of at most 128 bytes");
-        let (long, long_literal) = long.expect("a literal longer than 128 bytes");
-        let role_name = multisig_role_for(Some(&domain_id), &short)
-            .name()
-            .to_string();
-        assert!(
-            role_name.ends_with(&short_literal),
-            "a literal of at most 128 bytes is the role suffix"
-        );
-        let role_name = multisig_role_for(Some(&domain_id), &long)
-            .name()
-            .to_string();
-        assert!(
-            role_name.ends_with(&HashOf::new(&long).to_string()),
-            "a literal longer than 128 bytes falls back to the hash suffix"
-        );
-        assert!(!role_name.ends_with(&long_literal));
     }
     #[test]
     fn multisig_approval_weight_sum_does_not_overflow() {

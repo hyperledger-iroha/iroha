@@ -8,7 +8,7 @@ use super::super::admission;
 use super::super::storage;
 use super::*;
 #[cfg(any(target_os = "linux", test))]
-use crate::taira_public_reset as reset;
+use crate::{taira::RELEASE_BINARIES, taira_public_reset as reset};
 #[cfg(target_os = "linux")]
 use rand::{rand_core::TryRng as _, rngs::SysRng};
 #[cfg(any(target_os = "linux", test))]
@@ -88,6 +88,17 @@ fn artifact(
         local_path: absolute(local, "candidate local artifact")?,
         remote_path: remote,
     })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn candidate_binaries(
+    bins: &Path,
+    release: &str,
+) -> Result<Vec<reset::inputs::ResetArtifactIntentV1>> {
+    RELEASE_BINARIES
+        .iter()
+        .map(|&(role, name, _)| artifact(role, &bins.join(name), format!("{release}/bin/{name}")))
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -594,7 +605,7 @@ impl PrepareTopologyIntent {
                 sponsor_program_revision: None,
             };
             let import_bins = self.import_root.join("artifacts/bin");
-            for name in ["iroha3d_taira", "iroha", "kagami", "sorafs-node"] {
+            for &(_, name, _) in RELEASE_BINARIES {
                 observed.pin(&import_bins.join(name), Some(0o755), MAX_BINARY)?;
             }
             let mut clients = Vec::new();
@@ -663,27 +674,8 @@ impl PrepareTopologyIntent {
                 validator.endpoint.upload_guard_sha256 = sha256_hex(&guards[index]);
                 validator.initial_state =
                     ValidatorInitialStateV1::AdmittedRelease(runtime.validators[index].clone());
-                validator.artifacts = vec![
-                    artifact(
-                        "iroha3d",
-                        &import_bins.join("iroha3d_taira"),
-                        format!("{release}/bin/iroha3d_taira"),
-                    )?,
-                    artifact(
-                        "iroha_cli",
-                        &import_bins.join("iroha"),
-                        format!("{release}/bin/iroha"),
-                    )?,
-                    artifact(
-                        "kagami",
-                        &import_bins.join("kagami"),
-                        format!("{release}/bin/kagami"),
-                    )?,
-                    artifact(
-                        "sorafs_node",
-                        &import_bins.join("sorafs-node"),
-                        format!("{release}/bin/sorafs-node"),
-                    )?,
+                validator.artifacts = candidate_binaries(&import_bins, &release)?;
+                validator.artifacts.extend([
                     artifact(
                         "config",
                         &self.validator_config[index],
@@ -704,7 +696,7 @@ impl PrepareTopologyIntent {
                         unit,
                         format!("{release}/systemd/iroha3d-{slug}.service"),
                     )?,
-                ];
+                ]);
             }
             let policy = policy.ok_or_else(|| eyre!("candidate faucet policy is absent"))?;
             distinct_new_clients(
@@ -816,6 +808,20 @@ impl PrepareTopologyIntent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_binaries_map_the_complete_import_to_the_validator_release() {
+        let bins = Path::new("/private/import/artifacts/bin");
+        let release = "/srv/taira/taira-validator-1/releases/candidate";
+        let binaries = candidate_binaries(bins, release).unwrap();
+        assert_eq!(binaries.len(), RELEASE_BINARIES.len());
+        for (entry, &(role, name, _)) in binaries.iter().zip(RELEASE_BINARIES) {
+            assert_eq!(entry.role, role);
+            assert_eq!(Path::new(&entry.local_path), bins.join(name));
+            assert_eq!(entry.remote_path, format!("{release}/bin/{name}"));
+        }
+        assert!(candidate_binaries(Path::new("relative"), release).is_err());
+    }
 
     fn terminal_fixture() -> TerminalInventory {
         let bytes = reset::canonical_inventory_bytes(&reset::sample_inventory_fixture()).unwrap();

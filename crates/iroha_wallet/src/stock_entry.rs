@@ -2,10 +2,12 @@
 use super::*;
 use iroha_data_model::{
     game::{
-        GameAccessV1, SignedGameCheckpointV1, game_custody_account_v1, game_dispute_root_v1,
-        game_message_hash_v1,
+        GameAccessV1, SignedStockCheckpointV1, game_custody_account_v1, game_message_hash_v1,
+        replay_game_dispute_root_v1,
     },
-    isi::game::{CommitGameCheckpointV1, JoinGameSessionV1, OpenGameSessionV1, StartGameSessionV1},
+    isi::game::{
+        CommitStockCheckpointV1, JoinGameSessionV1, OpenGameSessionV1, StartGameSessionV1,
+    },
 };
 
 /// Validate the exact public paid lobby or initial playing cut. Authentication of
@@ -13,7 +15,7 @@ use iroha_data_model::{
 ///
 /// # Errors
 /// Rejects unsupported rules, other phases, malformed rosters or inconsistent accounting.
-pub fn validate_stock_lobby_v1(row: &GameSessionRecordV1) -> Result<()> {
+pub fn validate_stock_lobby_v1(row: &ReplayGameSessionV1) -> Result<()> {
     let network = row.network_id;
     let playing = row.phase == GamePhaseV1::Playing;
     let count = row.participants.len();
@@ -31,7 +33,7 @@ pub fn validate_stock_lobby_v1(row: &GameSessionRecordV1) -> Result<()> {
             && row.payout_scale <= 28
             && row.custody
                 == game_custody_account_v1(&network, &row.session_id, &row.asset_definition)
-            && row.dispute_root == game_dispute_root_v1(row)
+            && row.dispute_root == replay_game_dispute_root_v1(row)
             && count <= usize::from(row.manifest.max_participants)
             && row.revision == 1 + count as u64 + u64::from(playing)
             && (playing || row.phase == GamePhaseV1::Lobby)
@@ -51,7 +53,7 @@ pub fn validate_stock_lobby_v1(row: &GameSessionRecordV1) -> Result<()> {
     );
     execution_proofs::validate_game_manifest_v1(&row.manifest)
         .map_err(|_| eyre!("invalid Stock manifest"))?;
-    iroha_data_model::game::GameAdmissionBodyV1::from_session(row)
+    iroha_data_model::game::GameAdmissionBodyV1::from_replay_session(row)
         .validate_for_manifest(&row.manifest)
         .map_err(|_| eyre!("invalid Stock identities or admission"))?;
     let mut pool = Quantity::zero();
@@ -100,8 +102,8 @@ pub fn validate_stock_lobby_v1(row: &GameSessionRecordV1) -> Result<()> {
 /// # Errors
 /// Rejects a nonterminal, partial, inconsistent or unsigned checkpoint.
 pub fn stock_checkpoint_result_v1(
-    row: &GameSessionRecordV1,
-    signed: &SignedGameCheckpointV1,
+    row: &ReplayGameSessionV1,
+    signed: &SignedStockCheckpointV1,
 ) -> Result<iroha_data_model::game::GameOutcomeV1> {
     let next = checkpoint_successor(row, signed)?;
     let (_, outcome) = execution_proofs::derive_stock_settlement_v1(&next)
@@ -110,9 +112,9 @@ pub fn stock_checkpoint_result_v1(
 }
 
 fn checkpoint_successor(
-    row: &GameSessionRecordV1,
-    signed: &SignedGameCheckpointV1,
-) -> Result<GameSessionRecordV1> {
+    row: &ReplayGameSessionV1,
+    signed: &SignedStockCheckpointV1,
+) -> Result<ReplayGameSessionV1> {
     validate_stock_lobby_v1(row)?;
     ensure!(
         row.phase == GamePhaseV1::Playing && signed.checkpoint.terminal,
@@ -128,7 +130,7 @@ fn checkpoint_successor(
         .revision
         .checked_add(1)
         .ok_or_else(|| eyre!("revision overflow"))?;
-    next.dispute_root = game_dispute_root_v1(&next);
+    next.dispute_root = replay_game_dispute_root_v1(&next);
     Ok(next)
 }
 
@@ -178,7 +180,7 @@ impl VerifiedStockReadV1<'_> {
         );
         if old.phase == GamePhaseV1::Playing {
             let commit =
-                self.approved_instruction::<CommitGameCheckpointV1>(expected, committed)?;
+                self.approved_instruction::<CommitStockCheckpointV1>(expected, committed)?;
             ensure!(
                 commit.session_id == row.session_id
                     && commit.frontier.is_none()

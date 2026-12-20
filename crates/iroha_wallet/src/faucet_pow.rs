@@ -18,14 +18,12 @@ struct HttpJson {
     status: u16,
     body: Option<Value>,
 }
-fn remaining_prepared_budget(deadline: Instant) -> Result<Duration> {
+fn remaining_prepared_budget(deadline: Instant, stage: &'static str) -> Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "prepared action exhausted its original deadline",
-        )
-        .into());
+        // Keep the public message stable. Only the static stage enters the cause chain.
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, stage))
+            .wrap_err("prepared action exhausted its original deadline");
     }
     Ok(remaining)
 }
@@ -51,7 +49,10 @@ pub fn solve_account_faucet_claim(
     let response = http
         .get(puzzle_url)
         .header(reqwest::header::ACCEPT, "application/json")
-        .timeout(Duration::from_secs(30).min(remaining_prepared_budget(deadline)?))
+        .timeout(Duration::from_secs(30).min(remaining_prepared_budget(
+            deadline,
+            "deadline reached before requesting the faucet puzzle",
+        )?))
         .send()
         .wrap_err("faucet puzzle request failed")?;
     let status = response.status().as_u16();
@@ -253,12 +254,12 @@ pub(crate) fn solve_faucet_pow(
     deadline: Instant,
 ) -> Result<[u8; 8]> {
     for nonce in 0_u64..(1_u64 << 63) {
-        remaining_prepared_budget(deadline)?;
+        remaining_prepared_budget(deadline, "deadline reached before a faucet scrypt trial")?;
         let nonce_bytes = nonce.to_be_bytes();
         let mut digest = [0_u8; 32];
         derive_scrypt(&nonce_bytes, challenge, params, &mut digest)
             .map_err(|err| eyre!("failed faucet scrypt derivation: {err}"))?;
-        remaining_prepared_budget(deadline)?;
+        remaining_prepared_budget(deadline, "deadline reached after a faucet scrypt trial")?;
         if leading_zero_bits(&digest) >= difficulty_bits {
             return Ok(nonce_bytes);
         }
@@ -352,6 +353,14 @@ mod resource_tests {
         let expired = Instant::now();
         let params = ScryptParams::new(1, 1, 1).unwrap();
         let error = solve_faucet_pow(&[0; 32], &params, 1, expired).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "prepared action exhausted its original deadline"
+        );
+        assert_eq!(
+            error.root_cause().to_string(),
+            "deadline reached before a faucet scrypt trial"
+        );
         assert_eq!(
             error.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::TimedOut

@@ -1,5 +1,8 @@
 //! Both-image source/inverse rules and original four-reader custody.
 use super::*;
+use crate::state::authority_registry::borrowed_controller_work::{
+    unassigned_curve_account, unknown_account_commitment,
+};
 use crate::{
     state::contract_subject_validation::test_support::*, test_allocations::allocations_during,
 };
@@ -257,7 +260,8 @@ fn malformed_subject_envelopes_and_nested_owner_comparisons_remain_allocation_fr
     ];
     let multi = AccountId::new_multisig(MultisigPolicy::new(1, members).unwrap());
     for subject in [
-        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment(),
+        unassigned_curve_account(),
+        unknown_account_commitment(),
         multi.clone(),
     ] {
         let mut world = world();
@@ -271,11 +275,17 @@ fn malformed_subject_envelopes_and_nested_owner_comparisons_remain_allocation_fr
     bad.lifecycle.owner = ContractLifecycleOwnerV1::Account(multi.clone());
     bad.lifecycle.pending_owner = Some(ContractLifecycleOwnerV1::Account(multi));
     malformed(&mut world, bad, false);
-    // Both owners are 50-byte commitments: the comparison is reached only once its
-    // work is paid, and a multisig owner costs no more than a single key.
-    assert_eq!(check(&world, 228), Err(GroupedOwnershipError::WorkLimit));
+    // One row, its subject and address, then a direct lifecycle with
+    // both owner tags and fixed-size account commitments. Only a fully
+    // prepaid lifecycle can report the duplicate pending owner.
+    let exact =
+        1 + 50 + u64::try_from(address().as_str().len()).unwrap() + (2 + 8 + 6) + 2 * (1 + 50);
+    assert_eq!(
+        check(&world, exact - 1),
+        Err(GroupedOwnershipError::WorkLimit)
+    );
     assert!(matches!(
-        check(&world, 229),
+        check(&world, exact),
         Err(GroupedOwnershipError::Source {
             reason: "pending contract owner must differ from current owner",
             ..

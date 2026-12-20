@@ -391,22 +391,17 @@ fn write_string_content_scalar<S: JsonWriteSink + ?Sized>(
     output: &mut S,
 ) -> Result<(), BoundedJsonError> {
     for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\"")?,
-            '\\' => output.push_str("\\\\")?,
-            '\n' => output.push_str("\\n")?,
-            '\r' => output.push_str("\\r")?,
-            '\t' => output.push_str("\\t")?,
-            '\u{08}' => output.push_str("\\b")?,
-            '\u{0C}' => output.push_str("\\f")?,
-            control if (control as u32) < 0x20 => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                let byte = control as u8;
-                output.push_str("\\u00")?;
-                output.push(HEX[(byte >> 4) as usize] as char)?;
-                output.push(HEX[(byte & 0x0f) as usize] as char)?;
+        match super::escape::escaped(character) {
+            None => output.push(character)?,
+            // Custom sinks can refuse either hex digit independently.
+            Some(escape) if escape.len() == 6 => {
+                let (prefix, digits) = escape.split_at(4);
+                output.push_str(prefix)?;
+                for digit in digits.chars() {
+                    output.push(digit)?;
+                }
             }
-            ordinary => output.push(ordinary)?,
+            Some(escape) => output.push_str(escape)?,
         }
     }
     Ok(())
@@ -485,14 +480,10 @@ pub fn visit_json_display_text<T: fmt::Display + ?Sized>(
 }
 fn write_json_object_key<K: JsonObjectKey + ?Sized>(key: &K, output: &mut String) {
     output.push('"');
-    let result: Result<(), core::convert::Infallible> = key.visit_json_key_text(|chunk| {
+    let Ok(()) = key.visit_json_key_text(|chunk| {
         super::escape::write_content(chunk, output);
-        Ok(())
+        Ok::<(), core::convert::Infallible>(())
     });
-    match result {
-        Ok(()) => {}
-        Err(error) => match error {},
-    }
     output.push('"');
 }
 /// Stream the key owner's checked canonical text as one quoted JSON string.
@@ -729,6 +720,19 @@ pub trait FastJsonWrite {
         Ok(())
     }
 }
+/// Run a checked JSON writer against an ordinary string destination.
+///
+/// Manual serializers use this to share one direct implementation between
+/// bounded and ordinary output without materializing an intermediate [`super::Value`].
+#[doc(hidden)]
+pub fn write_with_unbounded_sink(
+    output: &mut String,
+    write: impl FnOnce(&mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>,
+) {
+    let mut sink = UnboundedJsonSink::new(output);
+    write(&mut sink).expect("checked JSON serialization must accept an unbounded sink");
+}
+
 /// Run a checked typed writer against the legacy unbounded destination.
 #[doc(hidden)]
 pub fn write_json_unbounded<T: FastJsonWrite + ?Sized>(value: &T, output: &mut String) {

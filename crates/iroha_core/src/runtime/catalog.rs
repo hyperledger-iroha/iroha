@@ -48,6 +48,7 @@ pub use private_swap_foundation::private_swap_genesis_parameter_v1;
 mod retirement;
 pub(crate) mod sccp;
 mod service_addition;
+mod stock_replay;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -180,6 +181,7 @@ pub struct ReleaseCatalog {
     /// The native code of every migration definition this release compiles: one definition per
     /// migration and execution services profile.
     migrations: BTreeMap<DefinitionId, MigrationAddition>,
+    stock: stock_replay::StockReplay,
     /// Exact compiled predecessor implementations and their restricted-read successors.
     pub(super) restricted_read_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Native bundles that answer `iroha.custom` and their multisig registration successors.
@@ -271,7 +273,8 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
     };
     !matches!(
         wire_id,
-        BootstrapPrivacyIronwoodPoolV1::WIRE_ID
+        iroha_data_model::isi::game::CommitStockCheckpointV1::WIRE_ID
+            | BootstrapPrivacyIronwoodPoolV1::WIRE_ID
             | SubmitPrivacyIronwoodProofV1::WIRE_ID
             | SchedulePrivacyIronwoodLimitsUpdateV1::WIRE_ID
             | ScheduleTairaTimeIronwoodV1::WIRE_ID
@@ -668,6 +671,7 @@ impl ReleaseCatalog {
             additions: Vec::new(),
             cell_installers: BTreeMap::new(),
             migrations: BTreeMap::new(),
+            stock: stock_replay::StockReplay::default(),
             restricted_read_compositions: BTreeMap::new(),
             multisig_registration_compositions: BTreeMap::new(),
             sorafs_reliability_compositions: BTreeMap::new(),
@@ -881,6 +885,8 @@ impl ReleaseCatalog {
                 || addition.module == additions::RUNTIME_RETIREMENT.module
                 || addition.module == additions::IVM_C10.module
                 || addition.module == additions::KAGEMUSHA_SPARTAN.module
+                || addition.module == additions::STOCK_REPLAY.module
+                || addition.module == additions::KAGEMUSHA_REDEMPTION.module
                 || addition.module == additions::CHILD_ADMIN.module
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                 || addition.module == additions::MULTISIG_REGISTRATION.module
@@ -1017,6 +1023,7 @@ impl ReleaseCatalog {
         super::sorafs_reliability::compile(&mut catalog)?;
         catalog.compile_sccp_risk()?;
         catalog.compile_private_settlement_padding()?;
+        catalog.compile_stock_replay()?;
         catalog.publish_migrations(migrations)?;
         catalog.publish_sccp_profiles(
             &iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled(),
@@ -1140,7 +1147,7 @@ impl ReleaseCatalog {
                         code: ImplementationCodeV1::Native {
                             module: module.into(),
                             // This first access contract belongs to new native migration
-                            // definitions only; no production migration is installed or compiled.
+                            // definitions only. Publishing one installs no storage.
                             reference_closure: addition_digest(
                                 module,
                                 &[b"migration", migration.code.access_contract()],
@@ -1281,6 +1288,9 @@ impl ReleaseCatalog {
                     restriction: RestrictionKindV1::CompletionOnly.at(effective_height),
                 });
                 successor.restrictions.sort_by_key(|entry| entry.definition);
+                if module == super::stock_replay::MIGRATION {
+                    publish = self.stock_cutover(&mut successor, &mut transitions, published)?;
+                }
             }
             MigrationStep::Retire => {
                 transitions.extend(
@@ -1492,6 +1502,17 @@ impl ReleaseCatalog {
         effective_height: u64,
         qualification: [u8; 32],
     ) -> Result<ChangeSetV1, CatalogError> {
+        if module == additions::STOCK_REPLAY.module {
+            return self.migration_step(
+                super::stock_replay::MIGRATION,
+                MigrationStep::CutOver,
+                current,
+                published,
+                network,
+                effective_height,
+                qualification,
+            );
+        }
         if module == additions::PARLIAMENT_ANONYMOUS.module {
             return self.draft_parliament_anonymous(
                 current,
@@ -1686,7 +1707,9 @@ impl ReleaseCatalog {
             Some(additions::PRIVATE_SETTLEMENT_PADDING.rebinds[0])
         } else if module == additions::SORAFS_RELIABILITY.module {
             Some(additions::SORAFS_RELIABILITY.rebinds[0])
-        } else if module == additions::KAGEMUSHA_SPARTAN.module {
+        } else if module == additions::KAGEMUSHA_SPARTAN.module
+            || module == additions::KAGEMUSHA_REDEMPTION.module
+        {
             Some(iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID)
         } else if module == additions::MULTISIG_REGISTRATION.module {
             Some(iroha_data_model::isi::CustomInstruction::WIRE_ID)
@@ -1960,6 +1983,7 @@ impl ReleaseCatalog {
         .chain(selection.installed_storage.iter().copied())
         .chain(selection.active.iter().copied())
         .find(|id| !self.executes_definition(id))
+        .or_else(|| self.unsupported_stock(selection))
     }
 }
 

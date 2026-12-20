@@ -28,7 +28,7 @@ ALLOWED_TOOLS = frozenset(
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 MAX_TOOL_BYTES = 1024 * 1024
 RELEASE_ARTIFACT_CONTRACT_SHA256 = (
-    "6210cb7f51dc1c6c4975d531de12a03dcf61bb01ccaf666121860f303f9aea8c"
+    "4af801342419bef279ccab40a01bdc67febe6aac03de57a15fb76cab8fadb09f"
 )
 REVIEWED_TOOL_SHA256 = {
     "verify_release_prebuilt_provenance.py": "06554ff7bf99197c47eff6504004388bee391106f83885c41a0371228ddb5533",

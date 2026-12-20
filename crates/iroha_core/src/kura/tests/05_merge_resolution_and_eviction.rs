@@ -138,6 +138,110 @@ fn append_extent_skips_only_exact_unstaged_lengths_on_the_open_handle() {
 }
 
 #[test]
+fn hash_extent_extends_only_a_contiguous_unstaged_single_hash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hashes");
+    let start = SIZE_OF_BLOCK_HASH;
+    for (old_len, count, staged, direct) in [
+        (start, 1, false, true),
+        (start, 1, true, false),
+        (start, 2, false, false),
+        (start - 1, 1, false, false),
+        (start + 1, 1, false, false),
+        (start * 3, 1, false, false),
+    ] {
+        let mut expected = vec![0x55; usize::try_from(old_len).unwrap()];
+        std::fs::write(&path, &expected).unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let end = start + count * SIZE_OF_BLOCK_HASH;
+        let hashes = vec![0x37; usize::try_from(end - start).unwrap()];
+        BlockStore::write_hash_extent(&mut file, start, end, staged, |file| {
+            assert_eq!(file.stream_position()?, start);
+            assert_eq!(file.metadata()?.len(), if direct { start } else { end });
+            file.write_all(&hashes)
+        })
+        .unwrap();
+        expected.resize(Hash::LENGTH, 0);
+        expected.extend_from_slice(&hashes);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
+}
+
+#[test]
+fn hash_extent_short_write_keeps_the_error_and_aligned_retry_extent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hashes");
+    let first = [0x55; Hash::LENGTH];
+    let second = [0x37; Hash::LENGTH];
+    let start = SIZE_OF_BLOCK_HASH;
+    let end = start * 2;
+    for written in 0..Hash::LENGTH {
+        std::fs::write(&path, first).unwrap();
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let err = BlockStore::write_hash_extent(&mut file, start, end, false, |file| {
+            file.write_all(&second[..written])?;
+            Err(std::io::Error::other("short hash write"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "short hash write");
+        let mut expected = first.to_vec();
+        expected.extend_from_slice(&second[..written]);
+        expected.resize(2 * Hash::LENGTH, 0);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        BlockStore::write_hash_extent(&mut file, start, end, false, |file| file.write_all(&second))
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [first, second].concat());
+    }
+}
+
+#[test]
+fn hash_extent_restart_preserves_the_marker_across_a_torn_extension() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut blocks = NativeBlocks::new();
+    let first = blocks.next();
+    let second = blocks.next();
+    let mut store = BlockStore::new(dir.path());
+    store.create_files_if_they_do_not_exist().unwrap();
+    store.append_block_to_chain(&first).unwrap();
+    store.flush_pending_fsync(true).unwrap();
+    assert_eq!(store.read_durable_index_count().unwrap(), 1);
+    drop(store);
+
+    // The data reached disk, but the next hash was only partly written.
+    // Neither its index nor its marker was published.
+    for (name, bytes) in [
+        (DATA_FILE_NAME, second.encode_wire().unwrap()),
+        (
+            HASHES_FILE_NAME,
+            second.hash().as_ref()[..Hash::LENGTH - 1].to_vec(),
+        ),
+    ] {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(name))
+            .unwrap()
+            .write_all(&bytes)
+            .unwrap();
+    }
+    let mut reopened = BlockStore::new(dir.path());
+    reopened.create_files_if_they_do_not_exist().unwrap();
+    assert_eq!(reopened.read_durable_index_count().unwrap(), 1);
+    assert_eq!(reopened.hashes_file_len().unwrap(), SIZE_OF_BLOCK_HASH);
+    assert_eq!(reopened.read_block_hash(0).unwrap(), first.hash());
+    assert_eq!(
+        std::fs::read(dir.path().join(DATA_FILE_NAME)).unwrap(),
+        first.encode_wire().unwrap()
+    );
+    reopened.append_block_to_chain(&second).unwrap();
+    reopened.flush_pending_fsync(true).unwrap();
+    assert_eq!(reopened.read_durable_index_count().unwrap(), 2);
+    assert_eq!(
+        reopened.read_block_hashes(0, 2).unwrap(),
+        vec![first.hash(), second.hash()]
+    );
+}
+
+#[test]
 fn append_extent_trims_an_abandoned_tail_and_keeps_the_marker_barrier() {
     let dir = tempfile::tempdir().unwrap();
     let mut store =

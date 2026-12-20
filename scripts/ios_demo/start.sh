@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 CONFIG_PATH="${ROOT_DIR}/examples/ios/NoritoDemoXcode/Configs/SampleAccounts.json"
 ARTIFACTS_DIR="${ROOT_DIR}/artifacts"

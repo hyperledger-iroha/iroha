@@ -544,6 +544,78 @@ fn all_seats_drive_real_shares_once_and_followers_use_only_transported_pulse() {
 }
 
 #[test]
+fn every_partial_requires_the_exact_sender_in_the_original_epoch() {
+    let mut fixture = fixture();
+    let source = fixture.chain.state().view();
+    let applied = (8, fixture.context.parent_hash);
+    let world = source.world();
+    let current = &world
+        .consensus_schedule()
+        .ready(fixture.context.height)
+        .unwrap()
+        .epoch;
+    let session_id = world.active_global_beacon_key_session().unwrap();
+    let original = &world
+        .global_beacon_key_sessions()
+        .get(&session_id)
+        .unwrap()
+        .session;
+    assert_eq!(local_seat(current, None), None);
+    assert_eq!(fixture.keys.len(), current.committee.len());
+    for (index, key) in fixture.keys.iter().enumerate() {
+        let expected = u16::try_from(index + 1).unwrap();
+        assert_eq!(local_seat(current, Some(key)), Some(expected));
+        let mut different = key.as_bytes().to_vec();
+        *different.last_mut().unwrap() ^= 1;
+        let different = PublicKey::new(different).unwrap();
+        assert_eq!(local_seat(current, Some(&different)), None);
+        let message = ApplicationControl {
+            context: fixture.context,
+            bytes: fixture.producers[index]
+                .drive(&source, &fixture.context, applied)
+                .unwrap()
+                .unwrap(),
+        };
+        assert_eq!(
+            control::decode_partial(&message.bytes)
+                .unwrap()
+                .signer_index,
+            expected
+        );
+        let mut observer = NativeBeaconProducer::new(fixture.chain.instance(), None, None);
+        for wrong in [&fixture.keys[(index + 1) % fixture.keys.len()], &different] {
+            assert!(
+                matches!(
+                    observer.accept(&source, applied, wrong, &message),
+                    Err(NativeBeaconError::Sender)
+                ),
+                "HC932 a valid share must come from its exact authenticated seat"
+            );
+            let reducer = &observer.active.as_ref().unwrap().aggregator;
+            assert!(reducer.session().ptr_eq(original));
+            assert_eq!(reducer.verified_partial_count(), 0);
+        }
+        assert_eq!(
+            observer.accept(&source, applied, key, &message).unwrap(),
+            IngressOutcome::Accepted
+        );
+        assert_eq!(
+            observer.accept(&source, applied, key, &message).unwrap(),
+            IngressOutcome::Duplicate
+        );
+        assert_eq!(
+            observer
+                .active
+                .as_ref()
+                .unwrap()
+                .aggregator
+                .verified_partial_count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn wrong_source_sender_and_proof_never_change_the_owned_round() {
     let mut fixture = fixture();
     let source = fixture.chain.state().view();

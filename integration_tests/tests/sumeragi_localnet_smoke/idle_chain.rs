@@ -215,6 +215,44 @@ pub(super) async fn run_permissioned_progress() -> Result<()> {
     }
     Ok(())
 }
+/// Queue retirement can follow State publication. No other divergence is transient.
+fn post_work_queues_drained(
+    snapshots: &[StatusSnapshot],
+    height: u64,
+    non_empty: u64,
+) -> Result<bool> {
+    ensure!(
+        snapshots.len() == 4
+            && snapshots
+                .iter()
+                .all(|peer| { peer.blocks == height && peer.blocks_non_empty == non_empty }),
+        "expected four validators at height {height} with {non_empty} non-empty blocks: {snapshots:?}"
+    );
+    Ok(snapshots.iter().all(|peer| peer.queue_size == 0))
+}
+
+#[test]
+fn idle_gate_waits_only_for_queue_retirement() {
+    let mut peers = [1, 1, 0, 1].map(|queue_size| StatusSnapshot {
+        blocks: 4,
+        blocks_non_empty: 4,
+        queue_size,
+        ..StatusSnapshot::default()
+    });
+    assert!(!post_work_queues_drained(&peers, 4, 4).unwrap());
+    assert!(post_work_queues_drained(&peers[..3], 4, 4).is_err());
+    peers[0].blocks = 5;
+    assert!(post_work_queues_drained(&peers, 4, 4).is_err());
+    peers[0].blocks = 4;
+    peers[1].blocks_non_empty = 3;
+    assert!(post_work_queues_drained(&peers, 4, 4).is_err());
+    peers[1].blocks_non_empty = 4;
+    for peer in &mut peers {
+        peer.queue_size = 0;
+    }
+    assert!(post_work_queues_drained(&peers, 4, 4).unwrap());
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) async fn run() -> Result<()> {
     const TIP_POLL: Duration = Duration::from_millis(250);
@@ -560,47 +598,39 @@ pub(super) async fn run() -> Result<()> {
             "single-attempt scheduled carrier did not apply its queryable state effect"
         );
         let expected_non_empty = baseline_non_empty.saturating_add(3);
-        // The executor publishes the applied height before retiring committed
-        // queue entries. Require all four queues to drain at that exact height
-        // within the original progress deadline, then observe a full idle window.
-        let post_work_statuses = loop {
-            let remaining = progress_deadline.saturating_duration_since(Instant::now());
-            let statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT.min(remaining)).await?;
-            ensure!(
-                statuses.len() == 4 && statuses.iter().all(|status| {
-                    status.blocks == internal_height && status.blocks_non_empty == expected_non_empty
-                }),
-                "external, registration, and native scheduled carriers did not converge exactly: {statuses:?}"
-            );
-            if statuses.iter().all(|status| status.queue_size == 0) {
-                break statuses;
-            }
-            ensure!(
-                Instant::now() + TIP_POLL < progress_deadline,
-                "queues did not drain at carrier height {internal_height} within {PROGRESS_TIMEOUT:?}: {statuses:?}"
-            );
-            sleep(TIP_POLL).await;
-        };
-        let post_work_tips = query_tips().await?;
         let expected_internal_hash = internal_block_hash
             .ok_or_else(|| eyre!("four-peer gate observed no internal carrier hash"))?;
-        ensure!(
-            post_work_tips.iter().all(|(height, hash)| {
-                *height == internal_height && *hash == expected_internal_hash
-            }),
-            "validators did not converge on the internal-only carrier: {post_work_tips:?}"
-        );
+        // Height convergence can precede committed queue removal. Require both
+        // within the progress deadline, then start a full idle window.
+        let post_work_tips = tokio::time::timeout_at(progress_deadline.into(), async {
+            loop {
+                let statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
+                let snapshots = statuses.iter().map(StatusSnapshot::from_status).collect::<Vec<_>>();
+                let drained = post_work_queues_drained(&snapshots, internal_height, expected_non_empty)?;
+                let tips = query_tips().await?;
+                ensure!(
+                    tips.iter().all(|(height, hash)| {
+                        *height == internal_height && *hash == expected_internal_hash
+                    }),
+                    "validators did not converge on the internal-only carrier: {tips:?}"
+                );
+                if drained {
+                    return Ok::<_, eyre::Report>(tips);
+                }
+                eprintln!("waiting for committed queue removal at height {internal_height}: {snapshots:?}");
+                sleep(TIP_POLL).await;
+            }
+        })
+        .await
+        .wrap_err("queues did not converge at the scheduled carrier within the progress deadline")??;
         let post_work_deadline = Instant::now() + idle_observation;
         while Instant::now() < post_work_deadline {
             sleep(TIP_POLL).await;
             let statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
+            let snapshots = statuses.iter().map(StatusSnapshot::from_status).collect::<Vec<_>>();
             ensure!(
-                statuses.iter().all(|status| {
-                    status.blocks == internal_height
-                        && status.blocks_non_empty == expected_non_empty
-                        && status.queue_size == 0
-                }),
-                "one-shot internal work did not return to a clean idle height: expected={post_work_statuses:?}, observed={statuses:?}"
+                post_work_queues_drained(&snapshots, internal_height, expected_non_empty)?,
+                "one-shot internal work did not stay idle: {snapshots:?}"
             );
             let tips = query_tips().await?;
             ensure!(

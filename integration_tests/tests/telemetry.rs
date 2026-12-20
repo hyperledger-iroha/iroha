@@ -3,8 +3,11 @@ use eyre::ensure;
 use iroha_data_model::{Level, isi::Log};
 use iroha_model_base::peer::Peer;
 use iroha_test_network::NetworkBuilder;
-use std::collections::{HashMap, HashSet};
-use tokio::runtime::Runtime;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
+use tokio::{runtime::Runtime, time::Instant};
 const TELEMETRY_REQUIRED_KEYS: &[&str] = &[
     "accounts{domain=\"garden_of_live_flowers\"}",
     "accounts{domain=\"genesis\"}",
@@ -82,6 +85,100 @@ impl MetricsReader {
         self.map.keys()
     }
 }
+
+async fn metrics_text(http: &reqwest::Client, url: &reqwest::Url) -> eyre::Result<String> {
+    let response = http.get(url.clone()).send().await?;
+    ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "GET {url} returned {}",
+        response.status()
+    );
+    Ok(response.text().await?)
+}
+
+// Kura can have the block before the driver acknowledges BlockApplied and publishes
+// its gauges. Wait only on a valid genesis observation, retaining the whole scrape.
+async fn wait_for_global_apply<F, Fut>(
+    deadline: Instant,
+    mut read: F,
+) -> eyre::Result<MetricsReader>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = eyre::Result<String>>,
+{
+    loop {
+        ensure!(
+            Instant::now() < deadline,
+            "global application metrics deadline elapsed"
+        );
+        let text = tokio::time::timeout_at(deadline, read()).await??;
+        let snapshot = MetricsReader::new(&text);
+        let height = snapshot.get("sumeragi_applied_height{lane=\"global\"}");
+        ensure!(
+            Instant::now() < deadline,
+            "global application metrics deadline elapsed"
+        );
+        ensure!(
+            height.is_finite() && height >= 1.0 && height.fract() == 0.0,
+            "invalid global applied height {height}"
+        );
+        if height >= 2.0 {
+            return Ok(snapshot);
+        }
+        tokio::time::sleep_until(deadline.min(Instant::now() + Duration::from_millis(100))).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_apply_waits_for_acknowledgement_and_keeps_the_same_scrape() -> eyre::Result<()> {
+    let start = Instant::now();
+    let mut observations = [1, 2].into_iter();
+    let snapshot = wait_for_global_apply(start + Duration::from_secs(1), || {
+        let applied = observations.next().expect("unexpected metrics read");
+        std::future::ready(Ok(format!(
+            "sumeragi_committed_height{{lane=\"global\"}} 2\nsumeragi_applied_height{{lane=\"global\"}} {applied}\nmarker {applied}"
+        )))
+    }).await?;
+    assert_eq!(observations.len(), 0);
+    assert_eq!(Instant::now() - start, Duration::from_millis(100));
+    assert!(snapshot.get("marker") >= 2.0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn global_apply_rejects_invalid_reads_and_stops_at_the_shared_deadline() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(50);
+    for failure in [
+        Err(eyre::eyre!("metrics refused")),
+        Ok("sumeragi_applied_height{lane=\"global\"} NaN".to_owned()),
+    ] {
+        let mut failure = Some(failure);
+        let result = wait_for_global_apply(deadline, || {
+            std::future::ready(failure.take().expect("terminal error cannot retry"))
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(Instant::now(), start);
+    }
+    let mut reads = 0;
+    let result = wait_for_global_apply(deadline, || {
+        reads += 1;
+        std::future::ready(Ok("sumeragi_applied_height{lane=\"global\"} 1".to_owned()))
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(reads, 1);
+    assert_eq!(Instant::now(), deadline);
+    let expired = wait_for_global_apply(deadline, || {
+        reads += 1;
+        std::future::ready(Ok("sumeragi_applied_height{lane=\"global\"} 2".to_owned()))
+    })
+    .await;
+    assert!(expired.is_err());
+    assert_eq!(reads, 1);
+}
+
 use integration_tests::sandbox;
 fn start_network(
     builder: NetworkBuilder,
@@ -102,16 +199,14 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
         return Ok(());
     };
     // misc_measurements (genesis metrics) before submitting extra transactions
-    let metrics = reqwest::get(
-        network
-            .client()
-            .client()
-            .endpoint()
-            .join("/metrics")
-            .unwrap(),
+    let http_client = reqwest::Client::builder()
+        .timeout(integration_tests::http::request_timeout())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let metrics = metrics_text(
+        &http_client,
+        &network.client().client().endpoint().join("/metrics")?,
     )
-    .await?
-    .text()
     .await?;
     println!("{metrics}");
     let metrics = MetricsReader::new(&metrics);
@@ -141,10 +236,6 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
     // Genesis readiness does not imply that every P2P handshake has completed.
     // Share the existing network sync budget across all four signed observations.
     let peer_deadline = tokio::time::Instant::now() + network.sync_timeout();
-    let http_client = reqwest::Client::builder()
-        .timeout(integration_tests::http::request_timeout())
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
     for peer in network.peers() {
         let others: HashSet<_> = network
             .peers()
@@ -212,20 +303,16 @@ async fn telemetry_permissioned_smoke() -> eyre::Result<()> {
     })
     .await??;
     network.ensure_blocks_with(|x| x.non_empty >= 2).await?;
+    let apply_deadline = Instant::now() + network.sync_timeout();
     for peer in network.peers() {
-        let status = peer.status().await?;
+        let url = peer.client().client().endpoint().join("/metrics")?;
+        let snapshot =
+            wait_for_global_apply(apply_deadline, || metrics_text(&http_client, &url)).await?;
+        let status = crate::status_poll::read_until(apply_deadline, || peer.status()).await?;
         assert!(
             status.commit_time_ms > 0,
             "No peer can commit block immediately, even the leader one"
         );
-        let snapshot = integration_tests::http::client()
-            .get(peer.client().client().endpoint().join("/metrics")?)
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
-        let snapshot = MetricsReader::new(&snapshot);
         assert!(snapshot.get("sumeragi_commits_total{lane=\"global\"}") >= 1.0);
         assert!(snapshot.get("sumeragi_committed_height{lane=\"global\"}") >= 2.0);
         assert!(snapshot.get("sumeragi_applied_height{lane=\"global\"}") >= 2.0);

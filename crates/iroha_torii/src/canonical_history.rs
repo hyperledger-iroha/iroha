@@ -236,6 +236,23 @@ pub fn signed_calls(
     >,
     QueryExecutionFail,
 > {
+    Ok(signed_call_sources(block)?.map(|(source, signed, result)| (source.hash(), signed, result)))
+}
+
+/// Retain the actual carrier kind alongside each authenticated output so a
+/// reveal's signed payload cannot be mistaken for a direct public payment.
+pub(crate) fn signed_call_sources(
+    block: &SignedBlock,
+) -> Result<
+    impl Iterator<
+        Item = (
+            &TransactionEntrypoint,
+            &SignedTransaction,
+            iroha_data_model::block::execution_output::TransactionResultRef<'_>,
+        ),
+    >,
+    QueryExecutionFail,
+> {
     block.validate_output_merkle_cache().map_err(invalid)?;
     Ok(block.execution_outputs().iter().filter_map(|output| {
         let source = block.network_entrypoint_at(output.network_index()? as usize)?;
@@ -245,7 +262,7 @@ pub fn signed_calls(
             TransactionEntrypoint::SealedCommitment(_)
             | TransactionEntrypoint::AnonymousBallot(_) => return None,
         };
-        Some((source.hash(), signed, output.result()))
+        Some((source, signed, output.result()))
     }))
 }
 
@@ -525,6 +542,7 @@ mod tests {
     #[test]
     fn signed_calls_require_a_complete_output_collection() {
         assert!(signed_calls(&proposal()).is_err());
+        assert!(signed_call_sources(&proposal()).is_err());
     }
 
     #[test]
@@ -535,6 +553,15 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, block.network_entrypoint_at(0).unwrap().hash());
         assert!(calls[0].2.is_ok());
+        let mut sources = signed_call_sources(&block).unwrap();
+        let (source, signed, result) = sources.next().unwrap();
+        assert!(std::ptr::eq(
+            source,
+            block.network_entrypoint_at(0).unwrap()
+        ));
+        assert!(std::ptr::eq(signed, calls[0].1));
+        assert!(result.is_ok());
+        assert!(sources.next().is_none());
     }
 
     /// Every completion row of `block`, in the collection's descending order.

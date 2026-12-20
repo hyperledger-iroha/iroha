@@ -252,6 +252,11 @@ capture_world_table_once!(
     "world.game_sessions"
 );
 capture_world_table_once!(
+    capture_replay_game_sessions_once,
+    replay_game_sessions,
+    "world.replay_game_sessions"
+);
+capture_world_table_once!(
     capture_game_partitions_once,
     game_partitions,
     "world.game_partitions"
@@ -1025,6 +1030,7 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
     capture_execution_proof_profiles_once::MATERIALIZER,
     capture_execution_proof_verifications_once::MATERIALIZER,
     capture_game_sessions_once::MATERIALIZER,
+    capture_replay_game_sessions_once::MATERIALIZER,
     capture_game_partitions_once::MATERIALIZER,
     capture_account_signing_keys_once::MATERIALIZER,
     capture_account_signing_key_reservations_once::MATERIALIZER,
@@ -1353,7 +1359,7 @@ mod tests {
     ];
     const ACCOUNTS_ONLY: &[Field] = &[TWO_TABLES[1]];
     const DUPLICATE_TABLE: &[Field] = &[ONE_TABLE[0], ONE_TABLE[0]];
-    const FIRST_THREE_TABLES: &[Field] = &[
+    const FIRST_FOUR_TABLES: &[Field] = &[
         Field::new(
             "world.domains",
             Role::Canonical(Canonical::Table {
@@ -1362,14 +1368,16 @@ mod tests {
             }),
         ),
         TWO_TABLES[1],
+        Field::new(
+            "world.account_controllers",
+            Role::Canonical(Canonical::Table {
+                key: crate::state::authority_registry::schema::<AccountId>(),
+                value: crate::state::authority_registry::schema::<
+                    iroha_data_model::account::AccountController,
+                >(),
+            }),
+        ),
         ONE_TABLE[0],
-    ];
-    /// The domain and account sources and the alias group, without the controller table
-    /// the catalog lists between them.
-    const FIRST_THREE_MATERIALIZERS: &[TableMaterializer] = &[
-        TABLE_MATERIALIZERS[0],
-        TABLE_MATERIALIZERS[1],
-        ALIAS_MATERIALIZER,
     ];
 
     /// Bounds of `id` in a fresh State: the definitions table holds the founded catalog.
@@ -1518,6 +1526,7 @@ mod tests {
             "world.execution_proof_profiles",
             "world.execution_proof_verifications",
             "world.game_sessions",
+            "world.replay_game_sessions",
             "world.game_partitions",
             "world.account_signing_keys",
             "world.account_signing_key_reservations",
@@ -2697,11 +2706,11 @@ mod tests {
     #[test]
     fn actual_reader_nodes_bind_identity_rows_and_generation_without_authority() {
         let mut state = state();
-        let owner = AccountId::new(
-            KeyPair::from_seed(b"table-owner-alias".to_vec(), Algorithm::Ed25519)
-                .public_key()
-                .clone(),
-        );
+        let key = KeyPair::from_seed(b"table-owner-alias".to_vec(), Algorithm::Ed25519);
+        let owner = AccountId::new(key.public_key().clone());
+        state.world.record_account_controllers_for_tests([
+            iroha_data_model::account::AccountController::single(key.public_key().clone()),
+        ]);
         let alias = AccountAlias::domainless(
             "captured".parse().expect("alias label"),
             DataSpaceId::UNIVERSAL,
@@ -2722,38 +2731,47 @@ mod tests {
         assert_eq!(before.generation, state.state_view_generation());
         assert_eq!(before.nodes()[0].table_id(), "world.account_aliases");
         assert_eq!(before.nodes()[0].row_count(), 1);
-        let first_three = capture_tables_once(
+        let four_tables = LeafLimits {
+            max_tables: 4,
+            ..limits()
+        };
+        let first_four = capture_tables_once(
             &state,
-            FIRST_THREE_TABLES,
-            FIRST_THREE_MATERIALIZERS,
-            policy(limits()),
+            FIRST_FOUR_TABLES,
+            &TABLE_MATERIALIZERS[..4],
+            policy(four_tables),
         )
-        .expect("three bounded actual tables")
+        .expect("four bounded actual tables")
         .expect("stable generation");
         assert_eq!(
-            first_three
+            first_four
                 .nodes()
                 .iter()
                 .map(CanonicalTablePairedSnapshot::table_id)
                 .collect::<Vec<_>>(),
-            ["world.domains", "world.accounts", "world.account_aliases"]
+            [
+                "world.domains",
+                "world.accounts",
+                "world.account_controllers",
+                "world.account_aliases"
+            ]
         );
         assert_eq!(
-            first_three
+            first_four
                 .nodes()
                 .iter()
                 .map(CanonicalTablePairedSnapshot::row_count)
                 .collect::<Vec<_>>(),
-            [0, 1, 1]
+            [0, 1, 1, 1]
         );
         assert!(matches!(
             capture_tables_once(
                 &state,
-                FIRST_THREE_TABLES,
-                FIRST_THREE_MATERIALIZERS,
+                FIRST_FOUR_TABLES,
+                &TABLE_MATERIALIZERS[..4],
                 policy(LeafLimits {
                     max_rows: 1,
-                    ..limits()
+                    ..four_tables
                 }),
             )
             .err()
@@ -2781,11 +2799,11 @@ mod tests {
             Err(LeafError::RootMismatch)
         ));
 
-        let alternate = AccountId::new(
-            KeyPair::from_seed(b"table-owner-replacement".to_vec(), Algorithm::Ed25519)
-                .public_key()
-                .clone(),
-        );
+        let key = KeyPair::from_seed(b"table-owner-replacement".to_vec(), Algorithm::Ed25519);
+        let alternate = AccountId::new(key.public_key().clone());
+        state.world.record_account_controllers_for_tests([
+            iroha_data_model::account::AccountController::single(key.public_key().clone()),
+        ]);
         state.world.accounts.insert(
             alternate.clone(),
             crate::state::AccountValue::new(AccountDetails::default()),

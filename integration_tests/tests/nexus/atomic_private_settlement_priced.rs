@@ -1046,7 +1046,7 @@ fn run_priced(
         )?;
         Ok(checked)
     };
-    let finality = authenticate(FinalityObservationV1::LiveTransport)?;
+    let finality = authenticate(FinalityObservationV1::LiveTransport(None))?;
     ensure!(finality.observations == u64::try_from(shape.process_count())?);
     ensure!(evidence.pending.root() == receipt.successor.root.into_bytes());
     ensure_exact_private_settlement_carrier_fees(
@@ -1068,7 +1068,7 @@ fn run_priced(
         )?;
         ensure!(fault_ledger_identity(&replayed)? == fault_ledger_identity(&terminal)?);
         ensure!(restored == Some(PricedBundleStateV1::Completed(receipt.clone())));
-        let checked = authenticate(FinalityObservationV1::Restored(finality.anchor))?;
+        let checked = authenticate(FinalityObservationV1::Restored(&finality.anchor))?;
         ensure!(checked == finality);
     }
     eprintln!(

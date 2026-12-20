@@ -13,11 +13,17 @@ witness "iroha.instruction.v1::game::StartGameSessionV1" := start_succeeds
 def started : World (State Unit) := after (start ctx 3) joinedAB
 
 /-- A terminal checkpoint at tick 2, signed by both seats. -/
-def terminal : CheckpointArgs := ⟨3, ⟨⟨3, 0, 2, 11, 21, true⟩, [⟨0, sig⟩, ⟨1, sig⟩], []⟩, none⟩
+def terminal : GameCheckpointArgs := ⟨3, ⟨3, 0, 2, 11, 21, true⟩, [⟨0, sig⟩, ⟨1, sig⟩], none⟩
 
-theorem checkpoint_succeeds : (commitCheckpoint ctx terminal).succeeds started = true := by
+theorem checkpoint_succeeds : (commitGameCheckpoint ctx terminal).succeeds started = true := by
   decide +kernel
 witness "iroha.instruction.v1::game::CommitGameCheckpointV1" := checkpoint_succeeds
+
+/-- Relabelling the same valid certificate as Stock fails even under selection. -/
+theorem stock_checkpoint_rejects_generic_session :
+    (commitStockCheckpoint { ctx with policy := ⟨none, .admitting⟩ }
+      terminal.dispatch.toStockCheckpointArgs).succeeds started = false := by
+  decide +kernel
 
 theorem challenge_succeeds : (challenge ctx 3 0 0 sig).succeeds started = true := by decide +kernel
 witness "iroha.instruction.v1::game::ChallengeGameSessionV1" := challenge_succeeds
@@ -44,7 +50,7 @@ theorem reveal_succeeds : (reveal (at_ 41) ⟨3, 0, 0, 0, [1], 0⟩).succeeds re
   decide +kernel
 witness "iroha.instruction.v1::game::RevealGameInputsV1" := reveal_succeeds
 
-def proving : World (State Unit) := after (commitCheckpoint ctx terminal) started
+def proving : World (State Unit) := after (commitGameCheckpoint ctx terminal) started
 
 def theProof : Proof := ⟨1, 0, ⟨0, 3, 5, 9, 6, 11, 17⟩, []⟩
 def outcome : Outcome := ⟨2, [0], []⟩
@@ -66,7 +72,7 @@ The adapter predicate below recognizes one fixed six-tick prefix. It tests the h
 authorization boundary independently of the concrete replay implementation. -/
 
 def stockCtx : Ctx Unit :=
-  { ctx with crypto := { crypto with
+  { ctx with policy := ⟨none, .admitting⟩, crypto := { crypto with
       compiled := fun i => some ⟨i, false⟩
       validStockPrefix := fun _ b data => b.tick == 6 && data == List.replicate 12 1 } }
 
@@ -78,7 +84,20 @@ def stockLobbyWith (stake : Nat) : World (State Unit) :=
 
 def stockLobby := stockLobbyWith 0
 
-def paidStockCtx := { stockCtx with entryAsset := some usd }
+def paidStockCtx := { stockCtx with policy := ⟨some usd, .admitting⟩ }
+
+def restrictedStockCtx := { stockCtx with policy := ⟨none, .restricted⟩ }
+
+theorem stock_profile_requires_open_admission :
+    (registerProfile { stockCtx with policy := ⟨none, .dormant⟩ } 1).succeeds w0 = false ∧
+    (registerProfile stockCtx 1).succeeds w0 = true ∧
+    (registerProfile restrictedStockCtx 1).succeeds w0 = false := by
+  decide +kernel
+
+theorem restricted_stock_rejects_new_seat :
+    (joinSession restrictedStockCtx alice { joinArgs ⟨1, .mlDsa65⟩ with stake := 0 }).succeeds
+      stockLobby = false := by
+  decide +kernel
 
 /-- The proof qualification bit is false in stockCtx. Two distinct Stock
     entrants can fund a race under the selected root asset. -/
@@ -92,8 +111,8 @@ theorem paid_stock_missing_asset_rejected :
   decide +kernel
 
 theorem paid_stock_wrong_asset_rejected :
-    (joinSession { stockCtx with entryAsset := some ⟨2⟩ } alice (joinArgs ⟨1, .mlDsa65⟩)).succeeds
-      (stockLobbyWith 100) = false := by
+    (joinSession { stockCtx with policy := ⟨some ⟨2⟩, .admitting⟩ }
+      alice (joinArgs ⟨1, .mlDsa65⟩)).succeeds (stockLobbyWith 100) = false := by
   decide +kernel
 
 def stockStarted : World (State Unit) :=
@@ -101,22 +120,39 @@ def stockStarted : World (State Unit) :=
   let b := after (joinSession stockCtx bob { joinArgs ⟨2, .mlDsa65⟩ with stake := 0 }) a
   after (start stockCtx 3) b
 
-def stockPrefix (signature : Sig) : CheckpointArgs :=
+def stockPrefix (signature : Sig) : StockCheckpointArgs :=
   ⟨3, ⟨⟨3, 0, 6, 11, 21, false⟩, [⟨0, signature⟩, ⟨1, signature⟩], List.replicate 12 1⟩, none⟩
 
 /-- A nonparticipant can submit the Stock prefix with both ML-DSA-65 signatures. -/
 theorem stock_checkpoint_succeeds :
-    (commitCheckpoint stockCtx (stockPrefix ⟨3309, 0⟩)).succeeds stockStarted = true := by
+    (commitStockCheckpoint stockCtx (stockPrefix ⟨3309, 0⟩)).succeeds stockStarted = true := by
+  decide +kernel
+witness "iroha.instruction.v1::game::CommitStockCheckpointV1" := stock_checkpoint_succeeds
+
+/-- A correct certificate cannot activate the replay release. -/
+theorem dormant_stock_checkpoint_rejected :
+    (commitStockCheckpoint { stockCtx with policy := ⟨none, .dormant⟩ }
+      (stockPrefix ⟨3309, 0⟩)).succeeds stockStarted = false := by
+  decide +kernel
+
+theorem restricted_stock_checkpoint_succeeds :
+    (commitStockCheckpoint restrictedStockCtx (stockPrefix ⟨3309, 0⟩)).succeeds stockStarted = true := by
+  decide +kernel
+
+theorem installed_checkpoint_rejects_stock_session :
+    let a := stockPrefix ⟨3309, 0⟩
+    (commitGameCheckpoint stockCtx ⟨a.id, a.checkpoint.body, a.checkpoint.sigs, a.frontier⟩).succeeds
+      stockStarted = false := by
   decide +kernel
 
 /-- Even when the abstract verifier accepts all inputs, an Ed25519 signature length fails. -/
 theorem stock_checkpoint_rejects_short_signatures :
-    (commitCheckpoint stockCtx (stockPrefix sig)).succeeds stockStarted = false := by
+    (commitStockCheckpoint stockCtx (stockPrefix sig)).succeeds stockStarted = false := by
   decide +kernel
 
 /-- The same certificate cannot be submitted under a non-ML-DSA spending authority. -/
 theorem stock_checkpoint_rejects_wrong_submitter :
-    (commitCheckpoint { stockCtx with relayer := ⟨77⟩ } (stockPrefix ⟨3309, 0⟩)).succeeds
+    (commitStockCheckpoint { stockCtx with relayer := ⟨77⟩ } (stockPrefix ⟨3309, 0⟩)).succeeds
       stockStarted = false := by
   decide +kernel
 

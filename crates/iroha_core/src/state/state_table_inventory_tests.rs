@@ -826,8 +826,8 @@ const ROOTS: &[Root] = &[
         class: RootClass::ConsensusBinding,
         carrier: "EpochId.context in every Sumeragi core header, vote, QC, timeout vote and timeout certificate; ExecutionResultCommitment.schedule and ExecutionResultCommitment.beacon in the preimage of R; the epoch context identifiers inside the schedule and the beacon pulse; the current and successor ordered-key committee roots of the fixed native X header",
         keyed: false,
-        scope: "four members. (1) The epoch context and its exact validator-generation and scheduling-authorization identities: the complete ordered BLS roster, scalar generation, epoch bounds, beacon binding and predecessor. (2) The schedule of R: the current epoch context, the boundary with its immutable E+2 preparation and the two successor slots, embedded as records; the preparation identity binds every frozen election input. (3) The finalized beacon pulse of R, embedded as a record. (4) The fixed native X current and successor committee roots: C3/C4 bind them to the exact ordered keys of the same current/boundary epoch graph. Canonical State sources: world.consensus_schedule for (1) and (2), world.validator_committee_transitions for the frozen preparation, world.global_beacon_pulses for (3); (4) projects those authenticated epoch keys and retains the SCCP generation in world.sccp_committee_generations",
-        construction: "(1) domain-separated identities of the canonical context, exact ordered BLS generation and scheduling authorization; (2) the complete frozen preparation has its own domain-separated identity, while the schedule and (3) pulse records are part of the body that R hashes; (4) SCCP committee_root over the original ordered key bytes, checked against that same schedule before the native result can be accepted",
+        scope: "four members. (1) The epoch context and its exact validator-generation and scheduling-authorization identities: the complete ordered BLS or ML-DSA roster, scalar generation, epoch bounds, beacon binding and predecessor. (2) The schedule of R: the current epoch context, the boundary with its immutable E+2 preparation and the two successor slots, embedded as records; the preparation identity binds every frozen election input. (3) The finalized beacon pulse of R, embedded as a record. (4) The fixed native X current and successor committee roots: C3/C4 bind them to the exact ordered keys of the same current/boundary epoch graph. Canonical State sources: world.consensus_schedule for (1) and (2), world.validator_committee_transitions for the frozen preparation, world.global_beacon_pulses for (3); (4) projects those authenticated epoch keys and retains the SCCP generation in world.sccp_committee_generations",
+        construction: "(1) domain-separated identities of the canonical context, exact ordered validator generation and scheduling authorization; (2) the complete frozen preparation has its own domain-separated identity, while the schedule and (3) pulse records are part of the body that R hashes; (4) SCCP committee_root over the original ordered key bytes, checked against that same schedule before the native result can be accepted",
         witnesses: "none over State: votes and certificates bind the epoch context, and R binds the schedule and the pulse. Authority follows signed genesis and authenticated predecessor transitions; it does not depend on a State opening authenticated by the certificate being verified",
         owner: "Sumeragi (specs/sumeragi.md §§3, 4.1, 10)",
         disposition: "kept in its specified role under §§3, 4.1 and 10: the binding authenticates no State read, and its canonical State source entries are also committed by the keyed State root",
@@ -2217,7 +2217,7 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         uses: &[("MerkleTree", 2)],
         owner: UseOwner::Other(
             Use::BlockContent,
-            "Reconstruct the signed proposal header's entrypoint root after removing the executed lane suffix",
+            "The Taira history verifier reconstructs the original proposal's transaction root from its entrypoint hashes before checking the certificate",
         ),
     },
     ConstructionUse {
@@ -5499,15 +5499,15 @@ const CARRIERS: &[Carrier] = &[
             ),
             (
                 "ValidatorCommitteeMemberV1.validator",
-                "exact canonical BLS-normal peer identity",
+                "canonical BLS-normal or ML-DSA validator identity",
             ),
             (
                 "ValidatorCommitteeMemberV1.proof_of_possession",
-                "original BLS proof of possession for this exact peer",
+                "original proof of possession for this validator and its committee's signature suite",
             ),
             (
                 "ValidatorEpochAuthorizationV1.version",
-                "sole first-release authorization layout version",
+                "authorization version identifying the ordinary schedule or governed voting upgrade",
             ),
             (
                 "ValidatorEpochAuthorizationV1.network_id",
@@ -5527,7 +5527,7 @@ const CARRIERS: &[Carrier] = &[
             ),
             (
                 "ValidatorEpochAuthorizationV1.authority_generation",
-                "scalar generation of the exact ordered BLS committee",
+                "scalar generation of the exact ordered committee",
             ),
             (
                 "ValidatorEpochAuthorizationV1.beacon",
@@ -5547,11 +5547,11 @@ const CARRIERS: &[Carrier] = &[
             ),
             (
                 "BeaconEpochBindingV1.PqV1",
-                "signed genesis selects the PQ beacon for all epochs, with no payload on the tag",
+                "PQ beacon selected in signed genesis and fixed for all epochs",
             ),
             (
                 "ValidatorCommitteePreparationV1.version",
-                "sole first-release preparation layout version",
+                "preparation version identifying the ordinary schedule or governed voting upgrade",
             ),
             (
                 "ValidatorCommitteePreparationV1.network_id",
@@ -5587,7 +5587,7 @@ const CARRIERS: &[Carrier] = &[
             ),
             (
                 "ValidatorCommitteePreparationV1.committee",
-                "complete ordered target BLS roster and original proofs of possession",
+                "complete ordered target roster and original proofs of possession",
             ),
             (
                 "ValidatorElectionPolicyV1.xor_asset_definition_id",
@@ -5640,7 +5640,7 @@ const CARRIERS: &[Carrier] = &[
             ("ConsensusMode", "enumeration without a hash payload"),
             (
                 "PeerId",
-                "exact BLS public-key identity of one ordered validator seat",
+                "exact public-key identity of one ordered validator seat",
             ),
             (
                 "ValidatorEpochDecisionV1",
@@ -6164,7 +6164,7 @@ const CARRIERS: &[Carrier] = &[
             ),
             (
                 "NetworkMessage.PqBeacon",
-                "bounded public beacon packet carried separately from the native consensus wire protocol",
+                "bounded PQ beacon availability packet checked against the locally authenticated committee and certified round",
             ),
             (
                 "NetworkMessage.PeersGossiper",
@@ -11205,9 +11205,18 @@ fn state_hash_scan_carrier_fixture_keeps_production_alias_and_visitor_visible() 
 /// Current execution and attestation proofs serve existing certified identities and results.
 #[test]
 fn state_hash_scan_current_execution_proof_classifies_certified_identity() {
-    let path = "crates/iroha_core/src/sumeragi/finality.rs";
-    let (_, code) = split_source(&source(path));
-    for name in ["attestation_proofs", "current_execution_proof"] {
+    const FINALITY: &str = "crates/iroha_core/src/sumeragi/finality.rs";
+    const PQ: &str = "crates/iroha_core/src/sumeragi/finality/pq.rs";
+    const TRANSPORT: &str = "crates/iroha_core/src/sumeragi/finality/pq/transport.rs";
+    for (path, name) in [
+        (FINALITY, "attestation_proofs"),
+        (FINALITY, "current_execution_proof"),
+        (PQ, "current_proof"),
+        (PQ, "execution_proof"),
+        (PQ, "sign_with_beacon"),
+        (TRANSPORT, "sign_frame_with_beacon"),
+    ] {
+        let (_, code) = split_source(&source(path));
         assert_eq!(
             fn_signatures(&code)
                 .iter()

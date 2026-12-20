@@ -1,7 +1,7 @@
 //! Mandatory four-validator public-transaction and snapshot-restart qualification.
 //! Requires a prebuilt native daemon; sandbox denials and missing peers always fail.
 //! The native beacon-custody scenario owns public transactions, catalog recovery,
-//! the public doctor check, and signed-snapshot restart on the same four validators.
+//! the public doctor check, and replay with signed World-only snapshots on the same four validators.
 use color_eyre::eyre::{self, Result, WrapErr, ensure, eyre};
 use futures::future::try_join_all;
 use iroha::client::{AccountTransactionDraft, FeeQuoteRequest};
@@ -31,7 +31,10 @@ mod production_beacon_bootstrap;
 #[path = "support/runtime_catalog_transition.rs"]
 mod runtime_catalog_transition;
 
-// The unoptimized four-peer fixture also performs signed-snapshot recovery.
+// Every reader walks the same finite prefix starting at signed genesis.
+const FIXTURE_FINALITY_BLOCKS: usize = 256;
+
+// The unoptimized four-peer fixture also replays with signed snapshots present.
 // This is a functional finality gate, not a production latency SLO; use the
 // same finite budget as startup/restart while preserving exact Applied checks.
 const FUNCTIONAL_FINALITY_TIMEOUT: Duration = Duration::from_secs(180);

@@ -4,7 +4,7 @@
 use super::*;
 use iroha_core::sumeragi::finality::pq::archive::PqArchivedDecisionV1;
 use iroha_crypto::Hash;
-use iroha_data_model::game::GameSessionRecordV1;
+use iroha_data_model::game::ReplayGameSessionV1;
 use iroha_fs::PublishMode;
 use iroha_wallet::stock::{StockMembershipV1, StockTrustV1, StockWitnessCollectorV1};
 
@@ -43,7 +43,7 @@ impl Worker {
                     return Ok(());
                 }
             };
-            let (height, session, membership): (u64, GameSessionRecordV1, StockMembershipV1) =
+            let (height, session, membership): (u64, ReplayGameSessionV1, StockMembershipV1) =
                 norito::decode_canonical_with_limits(
                     &bytes,
                     norito::canonical_decode_limits(bytes.len()),

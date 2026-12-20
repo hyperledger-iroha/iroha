@@ -370,7 +370,7 @@ pub struct WalletSetupRequest {
     pub second: *const u8,
     /// Exact second-original length.
     pub second_length: usize,
-    /// Optional Request fee signer certificate or Certificates envelope; empty when unused.
+    /// Third selector-bound original, including the held fee beneficiary. Empty when unused.
     pub third: *const u8,
     /// Exact third-original length.
     pub third_length: usize,
@@ -510,6 +510,12 @@ mod setup_boundary_tests {
                 }
                 setup::Setup::FeeClaim { .. } => (31, 0, vec![1; state::FEE_CLAIM_MAX_BYTES_V1]),
                 setup::Setup::FeeOriginal { original, .. } => (12, 0, original),
+                setup::Setup::HeldFeeClaimTransport { claim, beneficiary } => {
+                    assert_eq!(claim.payment, [1]);
+                    assert_eq!(claim.request, [2]);
+                    assert_eq!(beneficiary, [3]);
+                    (36, 0, vec![0x36])
+                }
                 setup::Setup::FeeClaimTransport { .. } => {
                     (36, 0, vec![0xf1; KAGEMUSHA_WALLET_FEE_CLAIM_MAX_BYTES_V1])
                 }
@@ -517,6 +523,7 @@ mod setup_boundary_tests {
                     (33, u128::from(u64::MAX), vec![7; 32])
                 }
                 setup::Setup::FeePayout { .. } => (35, 0, vec![]),
+                setup::Setup::PendingCloseLoads { .. } => return Err(Failure::code(INVALID)),
                 setup::Setup::CloseLoads { .. } => (30, 0, vec![0xc1; 16_384]),
                 setup::Setup::Activation => (17, 0, vec![0xa1; 16_384]),
                 setup::Setup::PaymentCompanion { payment } => {
@@ -712,6 +719,38 @@ mod setup_boundary_tests {
         );
         assert!(out.bytes.is_null());
     }
+    #[test]
+    fn held_fee_claim_c_requires_one_live_owner_and_no_extra_authority() {
+        let (handle, calls) = installed(false);
+        let zero = [0; 32];
+        let mut input = request(&zero, 60);
+        let originals = [1u8, 2, 3];
+        input.first = originals.as_ptr();
+        input.first_length = 1;
+        input.second = originals[1..].as_ptr();
+        input.second_length = 1;
+        assert_failure(handle, &input, INVALID);
+        input.third = originals[2..].as_ptr();
+        input.third_length = 1;
+        let mut out = WalletResult::default();
+        assert_eq!(
+            unsafe { connect_norito_kagemusha_wallet_setup_v1(handle, 1, &input, &mut out) },
+            INVALID
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            unsafe { connect_norito_kagemusha_wallet_setup_v1(handle, 0, &input, &mut out) },
+            0
+        );
+        assert_eq!((out.status, out.length), (36, 1));
+        assert!(!out.bytes.is_null());
+        assert_eq!(unsafe { *out.bytes }, 0x36);
+        crate::connect_norito_free(out.bytes);
+        close(handle).unwrap();
+        assert_failure(handle, &input, CLOSED);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn collection_c_preserves_full_sequence_and_refuses_foreign_authority() {
         let (handle, calls) = installed(false);

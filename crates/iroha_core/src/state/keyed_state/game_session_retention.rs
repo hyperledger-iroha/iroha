@@ -14,7 +14,7 @@ use iroha_data_model::{
     NetworkId,
     block::consensus::SumeragiRootScope,
     game::{
-        GameAccessV1, GameSessionRecordV1,
+        GameAccessV1, ReplayGameSessionV1,
         stock::{stock_application_id_v1, stock_replay_profile_id_v1},
     },
 };
@@ -30,6 +30,7 @@ use crate::{
 };
 
 const TABLE: &str = "world.game_sessions";
+const REPLAY_TABLE: &str = "world.replay_game_sessions";
 const MANIFEST: &str = "sessions.norito";
 
 /// A local, explicit list of game sessions whose original keyed proofs should be
@@ -68,12 +69,13 @@ impl GameSessionProofRetentionV1 {
             || tip.root_scope() != SumeragiRootScope::Global
             || view.latest_block_hash() != Some(tip.iroha_hash())
             || !runtime::keyed_state::selected(view.world().runtime_selection())
+            || !runtime::stock_replay::selected(view.world().runtime_selection())
         {
             return Err("expected the current Global keyed execution".into());
         }
         let record = view
             .world()
-            .game_sessions()
+            .replay_game_sessions()
             .get(&session)
             .filter(|record| {
                 is_public_stock(
@@ -92,7 +94,7 @@ impl GameSessionProofRetentionV1 {
             .ok_or("keyed publication busy")?
             .current
             .as_ref()
-            .filter(|cut| cut.tip == tip)
+            .filter(|cut| cut.tip == tip && cut.replay_sessions)
             .cloned()
             .ok_or("no matching original keyed version")?;
         let budget = AllocationBudget::new(2 * MAX_STATE_ROWS_FRAME_BYTES_V1);
@@ -332,7 +334,14 @@ fn capture(
     if cut.tip.height() < 2 || cut.tip.root_scope() != SumeragiRootScope::Global {
         return Ok(None);
     }
-    let keys = [(TABLE.to_owned(), norito::codec::encode_adaptive(&id))];
+    // The worker can lag behind cutover. Always use this cut's selection, never
+    // the current tip or the presence of a staged row in the successor table.
+    let table = if cut.replay_sessions {
+        REPLAY_TABLE
+    } else {
+        TABLE
+    };
+    let keys = [(table.to_owned(), norito::codec::encode_adaptive(&id))];
     let proof = cut.prove_rows(&keys, budget)?;
     let rows: &KeyedStateRowsV1 = &proof;
     let [row] = rows.rows.as_slice() else {
@@ -377,7 +386,7 @@ pub(super) struct PublicStockTouches {
 }
 
 fn is_public_stock(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     network: NetworkId,
     id: Hash,
     application: Hash,
@@ -402,7 +411,7 @@ impl StateBlockFields<'_> {
         if tip.height() < 2 || tip.root_scope() != SumeragiRootScope::Global {
             return None;
         }
-        let touched = self.world.game_sessions.touched_entries();
+        let touched = self.world.replay_game_sessions.touched_entries();
         if touched.len() == 0
             || !self
                 .state_ref

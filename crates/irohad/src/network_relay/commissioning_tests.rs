@@ -202,7 +202,7 @@ fn daemon_commissions_the_relay_before_gateway_capture_then_opens_it_at_torii() 
     for milestone in [
         "TransactionGossiper::from_config(",
         ".commission(managed_launch, supervisor.shutdown_signal())",
-        "supervisor.monitor(task::spawn(relay_task))",
+        "supervisor.monitor_named(\"network_relay\", task::spawn(relay_task))",
         "sorafs_stream_token_gateway_runtime::prepare_capture(",
         "torii.start(",
         "torii_started.send(())",

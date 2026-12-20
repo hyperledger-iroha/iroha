@@ -348,24 +348,27 @@ impl FastpqSourceCaptureAccumulator {
                 return;
             }
         };
-        if let Some(previous) = self.entries.get_mut(&captured.entry_hash) {
-            if previous.source != captured.source
-                || previous.route != captured.route
-                || previous.dataspace_id != captured.dataspace_id
-                || previous.execution_kind != captured.execution_kind
-            {
-                self.entries.clear();
-                self.status = CaptureStatus::Failed(FastpqSourceCaptureError::ConflictingSource {
-                    entry_hash: captured.entry_hash,
-                });
+        let previous = match self.entries.entry(captured.entry_hash) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(captured);
                 return;
             }
-            previous.first_fragment_index = previous
-                .first_fragment_index
-                .min(captured.first_fragment_index);
-        } else {
-            self.entries.insert(captured.entry_hash, captured);
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+        };
+        if previous.source != captured.source
+            || previous.route != captured.route
+            || previous.dataspace_id != captured.dataspace_id
+            || previous.execution_kind != captured.execution_kind
+        {
+            self.entries.clear();
+            self.status = CaptureStatus::Failed(FastpqSourceCaptureError::ConflictingSource {
+                entry_hash: captured.entry_hash,
+            });
+            return;
         }
+        previous.first_fragment_index = previous
+            .first_fragment_index
+            .min(captured.first_fragment_index);
     }
 
     /// Apply another local capture scope without propagating its sealed-state bit.

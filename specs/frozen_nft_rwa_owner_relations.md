@@ -42,8 +42,7 @@ current rows with the original State allocation pool. No refreshed owner or
 parallel allocation pool is introduced; charged output backing lives through
 its final owner drop. Existing16MiB test pools and LeafLimits are unchanged.
 
-The two checked frozen adapters change catalog coverage only when integrated:
-217 total,192 raw,14 checked and11 missing. These scoped relations do not
+The frozen adapters check `world.nfts` and `world.rwas`. These scoped relations do not
 complete State authority, publication or recovery, Kura, finality, private proof,
 joint commitment or release qualification. TODO: join every remaining original
 cell, history and owner to the sole complete StatePublication and Kura path.

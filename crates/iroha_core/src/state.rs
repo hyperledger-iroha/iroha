@@ -54,7 +54,7 @@ use iroha_data_model::account::signing_key::{
 #[cfg(test)]
 use iroha_data_model::events::pipeline::PipelineEventBox;
 use iroha_data_model::execution_proofs::{ExecutionProofProfileV1, ExecutionProofVerificationV1};
-use iroha_data_model::game::GameSessionRecordV1;
+use iroha_data_model::game::{GameSessionRecordV1, ReplayGameSessionV1};
 use iroha_data_model::game_partition::GamePartitionStateV1;
 use iroha_data_model::governance::{
     anonymous_ballot::{
@@ -704,7 +704,7 @@ pub(crate) fn lifecycle_public_state_limit(
 
     // Without a certified voting upgrade the target must use the incumbent
     // suite. Public-state bytes supplied in a certificate cannot select a suite.
-    if !cfg!(all(test, sumeragi_core_mutation = "HC1003"))
+    if !cfg!(all(test, sumeragi_core_mutation = "HC1013"))
         && action == FinalizeGlobalBeaconKey
         && (4..=iroha_data_model::sumeragi::epoch::MAX_VALIDATORS).contains(&ordered_roster.len())
         && (ordered_roster.len() - 1).is_multiple_of(3)
@@ -811,7 +811,7 @@ impl FrozenLifecycleTarget {
             && certificate.network_id == self.network_id
             && certificate.roster_hash == self.roster_hash
             && certificate.expected_active_session_id == Some(self.incumbent)
-            && (cfg!(all(test, sumeragi_core_mutation = "HC1005"))
+            && (cfg!(all(test, sumeragi_core_mutation = "HC1015"))
                 || certificate.session_id == self.target)
             && self.selection_height < certificate.effective_height
             && certificate.effective_height < self.cutoff
@@ -1641,6 +1641,7 @@ macro_rules! with_world_overlay_fields {
             execution_proof_profiles,
             execution_proof_verifications,
             game_sessions,
+            replay_game_sessions,
             game_partitions,
             account_signing_keys,
             account_signing_key_reservations,
@@ -2189,7 +2190,9 @@ macro_rules! build_world_transaction_from_fields {
         // Split fields through one concrete mutable borrow, without repeatedly
         // borrowing the entire prepaid owner through DerefMut.
         let fields = &mut **$state.fields.as_mut().expect("original World block fields");
-        Box::new(WorldTransaction {
+        // Allocate the destination before opening any child. Box::write lets
+        // the optimizer construct this wide journal in its final allocation.
+        Box::write(Box::new_uninit(), WorldTransaction {
             execution_deferral: std::cell::RefCell::default(),
             uid_binding_execution,
             policy_decode_controls,
@@ -4525,6 +4528,10 @@ pub struct World(Box<WorldData>);
 
 #[cfg(test)]
 mod evidence_table_tests;
+#[cfg(test)]
+mod game_session_fixture;
+#[cfg(test)]
+pub(crate) use game_session_fixture::original_session_for_test;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 mod parameter_fixture;
 #[cfg(test)]
@@ -4771,8 +4778,10 @@ pub struct WorldData {
     pub(crate) execution_proof_profiles: Storage<Hash, ExecutionProofProfileV1>,
     /// Successfully verified mathematical statements, distinct from settlement.
     pub(crate) execution_proof_verifications: Storage<Hash, ExecutionProofVerificationV1>,
-    /// Authoritative generic game session records, including closed custody identities.
+    /// Original game session records, including closed custody identities.
     pub(crate) game_sessions: Storage<Hash, GameSessionRecordV1>,
+    /// Replay-capable rows staged and selected by the governed Stock addition.
+    pub(crate) replay_game_sessions: Storage<Hash, ReplayGameSessionV1>,
     /// Independent native game partition records with certified export/import state.
     pub(crate) game_partitions: Storage<Hash, GamePartitionStateV1>,
     /// Off-chain signing key of each account that registered one
@@ -5922,6 +5931,7 @@ pub struct WorldBlockFields<'world> {
     pub(crate) execution_proof_verifications:
         StorageField<'world, Hash, ExecutionProofVerificationV1>,
     pub(crate) game_sessions: StorageField<'world, Hash, GameSessionRecordV1>,
+    pub(crate) replay_game_sessions: StorageField<'world, Hash, ReplayGameSessionV1>,
     pub(crate) game_partitions: StorageField<'world, Hash, GamePartitionStateV1>,
     /// Off-chain signing key of each account that registered one.
     pub(crate) account_signing_keys: StorageField<'world, AccountId, AccountSigningKeyRecordV1>,
@@ -7298,6 +7308,7 @@ impl WorldBlock<'_> {
             execution_proof_profiles,
             execution_proof_verifications,
             game_sessions,
+            replay_game_sessions,
             game_partitions,
             account_signing_keys,
             account_signing_key_reservations,
@@ -7888,6 +7899,7 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) execution_proof_verifications:
         WorldMap<'block, 'world, Hash, ExecutionProofVerificationV1>,
     pub(crate) game_sessions: WorldMap<'block, 'world, Hash, GameSessionRecordV1>,
+    pub(crate) replay_game_sessions: WorldMap<'block, 'world, Hash, ReplayGameSessionV1>,
     pub(crate) game_partitions: WorldMap<'block, 'world, Hash, GamePartitionStateV1>,
     /// Off-chain signing key of each account that registered one.
     pub(crate) account_signing_keys: WorldMap<'block, 'world, AccountId, AccountSigningKeyRecordV1>,
@@ -10361,6 +10373,7 @@ pub struct WorldView<'world> {
     pub(crate) execution_proof_verifications:
         StorageView<'world, Hash, ExecutionProofVerificationV1>,
     pub(crate) game_sessions: StorageView<'world, Hash, GameSessionRecordV1>,
+    pub(crate) replay_game_sessions: StorageView<'world, Hash, ReplayGameSessionV1>,
     pub(crate) game_partitions: StorageView<'world, Hash, GamePartitionStateV1>,
     /// Off-chain signing key of each account that registered one.
     pub(crate) account_signing_keys: StorageView<'world, AccountId, AccountSigningKeyRecordV1>,
@@ -16619,7 +16632,7 @@ fn time_trigger_action_requires_clock_progress(
     parent_creation_time: Duration,
 ) -> bool {
     time_action_requires_clock_progress(
-        &action.filter,
+        &crate::smartcontracts::triggers::set::effective_time_filter(action),
         action.metadata(),
         action.repeats,
         action.retry_state.is_some(),
@@ -22123,6 +22136,28 @@ impl World {
         self.asset_escrows_by_buyer = by_buyer;
         self.asset_escrows_by_status = by_status;
     }
+    /// Visit the one authoritative game table on this World cut. The other table can
+    /// contain staged copies or old rows awaiting drain. Neither creates a second claim.
+    pub(crate) fn visit_selected_game_sessions(
+        &self,
+        mut visit: impl FnMut(&Hash, &ReplayGameSessionV1) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if crate::runtime::stock_replay::selected(self.runtime_selection.view().get()) {
+            for (id, session) in self.replay_game_sessions.view().iter() {
+                visit(id, session)?;
+            }
+        } else {
+            let stock = iroha_data_model::game::stock::stock_replay_profile_id_v1();
+            for (id, session) in self.game_sessions.view().iter() {
+                if session.profile_id == stock || session.manifest.profile_id == stock {
+                    return Err("Stock replay requires the governed game session release".into());
+                }
+                visit(id, &ReplayGameSessionV1::from(session.clone()))?;
+            }
+        }
+        Ok(())
+    }
+
     /// Rebuild skipped custody and liability indexes from retained session records.
     pub(crate) fn rebuild_game_session_indexes(&mut self) -> Result<(), String> {
         use iroha_data_model::game::{
@@ -22132,7 +22167,7 @@ impl World {
         let mut custody = BTreeMap::<AccountId, Hash>::new();
         let mut accounts = BTreeMap::<AccountId, u32>::new();
         let mut assets = BTreeMap::<AssetDefinitionId, u32>::new();
-        for (id, session) in self.game_sessions.view().iter() {
+        self.visit_selected_game_sessions(|id, session| {
             if session.version != 1
                 || id != &session.session_id
                 || session.profile_id != session.manifest.profile_id
@@ -22169,7 +22204,7 @@ impl World {
             {
                 return Err("native game roster is impossible for its manifest and phase".into());
             }
-            let admission = GameAdmissionBodyV1::from_session(session);
+            let admission = GameAdmissionBodyV1::from_replay_session(session);
             admission.validate_for_manifest(&session.manifest)?;
             if session.phase != GamePhaseV1::Lobby
                 && session.roster_hash != game_roster_hash_v1(&session.network_id, id, &admission)
@@ -22271,7 +22306,8 @@ impl World {
                     .checked_add(1)
                     .ok_or_else(|| "game wallet reference overflow".to_owned())?;
             }
-        }
+            Ok(())
+        })?;
         // Publish only after every record validates; a rejected snapshot must not
         // leave partially rebuilt custody guards on an otherwise reusable world.
         self.game_custody_by_account = custody.into_iter().collect();
@@ -23126,6 +23162,8 @@ macro_rules! world_ro_accessors {
             storage execution_proof_verifications: Hash => ExecutionProofVerificationV1;
             /// Generic immutable manifests, certified progress, and settlement receipts.
             storage game_sessions: Hash => GameSessionRecordV1;
+            /// Game session records for the replay-capable selection.
+            storage replay_game_sessions: Hash => ReplayGameSessionV1;
             /// Independent native game partitions and durable transfer receipts.
             storage game_partitions: Hash => GamePartitionStateV1;
             /// Off-chain signing key of each account that registered one.
@@ -23735,7 +23773,7 @@ macro_rules! world_ro_accessors {
 }
 /// Borrow the current overlay row for balance, home and quantity checks.
 /// Display aliases live in a separate index and cannot affect these decisions.
-fn stored_asset_definition<'world>(
+pub(crate) fn stored_asset_definition<'world>(
     world: &'world (impl WorldReadOnly + ?Sized),
     id: &AssetDefinitionId,
 ) -> Result<&'world AssetDefinition, FindError> {
@@ -27149,6 +27187,7 @@ impl WorldTransaction<'_, '_> {
             execution_proof_profiles: _,
             execution_proof_verifications: _,
             game_sessions: _,
+            replay_game_sessions: _,
             game_partitions: _,
             account_signing_keys: _,
             account_signing_key_reservations: _,
@@ -27640,6 +27679,7 @@ impl WorldTransaction<'_, '_> {
         self.execution_proof_profiles.apply();
         self.execution_proof_verifications.apply();
         self.game_sessions.apply();
+        self.replay_game_sessions.apply();
         self.game_partitions.apply();
         self.account_signing_keys.apply();
         self.account_signing_key_reservations.apply();
@@ -29979,8 +30019,21 @@ impl State {
                 return Err("native NFT custody belongs to another network".into());
             }
         }
-        for (_, session) in self.world.game_sessions.view().iter() {
-            if session.network_id != self.network_id {
+        for network in self
+            .world
+            .game_sessions
+            .view()
+            .iter()
+            .map(|(_, row)| row.network_id)
+            .chain(
+                self.world
+                    .replay_game_sessions
+                    .view()
+                    .iter()
+                    .map(|(_, row)| row.network_id),
+            )
+        {
+            if network != self.network_id {
                 return Err("native game session belongs to another network".into());
             }
         }
@@ -33545,33 +33598,41 @@ impl State {
         )
     }
 
+    /// Capture the published hash generation in one nonblocking attempt.
+    /// A stable generation establishes visibility only. The carrier reader
+    /// still authenticates every link from signed genesis.
+    ///
+    /// # Errors
+    /// Preserves the original physical reader or publisher release on contention.
+    pub fn try_published_block_hashes(&self) -> Result<BlockHashesView<'_>, StateViewError> {
+        let mut releases = self.block_hashes.reader_release_batch();
+        self.try_event_source(&mut releases, || {})
+            .map(|(hashes, _)| hashes)
+    }
+
     /// Begin one durable off-chain finalized read in the original State execution pool.
     ///
     /// The returned operation retains its immutable hash generation and physical
     /// frame/prefix across local refusal. Ordinary one-shot request readers remain
     /// unchanged; dropping this owner cancels its read without publishing authority.
     /// # Errors
-    /// Rejects absent history or the same finite source admission required by the
-    /// ordinary finalized-carrier reader before body I/O.
+    /// Rejects absent history or unrepresentable prefix bounds before body I/O.
+    /// The durable verifier advances at most two Kura-bounded frames per call,
+    /// independently of request pagination and one-shot response limits.
     pub fn begin_finalized_execution_carrier_read(
         &self,
         height: NonZeroUsize,
-        max_work: u64,
-        max_bytes: u64,
     ) -> Result<
         crate::smartcontracts::isi::tx::FinalizedExecutionCarrierReadAttempt<'_>,
-        crate::execution_attempt::ExecutionAttemptError<
-            iroha_data_model::query::error::QueryExecutionFail,
-        >,
+        FinalizedEventReadError,
     > {
         crate::smartcontracts::isi::tx::FinalizedExecutionCarrierReadAttempt::new(
             self,
             &self.kura,
-            self.block_hashes.view(),
+            self.try_published_block_hashes()?,
             height,
-            max_work,
-            max_bytes,
         )
+        .map_err(Into::into)
     }
 
     /// Read one block-event execution under its original finite State source owner.
@@ -46377,7 +46438,7 @@ impl StateTransaction<'_, '_> {
             block_fastpq_quantity_candidate,
             mut pending_fastpq_quantity_candidate,
             fastpq_source_quota,
-            mut pending_transfer_transcripts,
+            pending_transfer_transcripts,
             block_fastpq_source_captures,
             mut pending_fastpq_source_captures,
             block_axt_envelopes,
@@ -46464,13 +46525,13 @@ impl StateTransaction<'_, '_> {
             }
             block_fastpq_source_captures.merge(pending_fastpq_source_captures);
             if let Some(hash) = tx_call_hash {
-                fastpq_transcripts
-                    .entry(hash)
-                    .or_default()
-                    .append(&mut pending_transfer_transcripts);
+                crate::exec_witness::merge_transfer_transcripts(
+                    fastpq_transcripts,
+                    hash,
+                    pending_transfer_transcripts,
+                );
             } else {
-                let transcripts = core::mem::take(&mut pending_transfer_transcripts);
-                for transcript in transcripts {
+                for transcript in pending_transfer_transcripts {
                     fastpq_transcripts
                         .entry(transcript.batch_hash)
                         .or_default()

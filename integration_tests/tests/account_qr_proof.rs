@@ -36,23 +36,26 @@ use std::{
 use eyre::{Result, WrapErr, bail, ensure, eyre};
 use integration_tests::{
     sandbox::{self, SerializedNetwork},
-    sync::sumeragi_statuses_reach_height,
+    sync::sumeragi_statuses_applied_through_commit,
 };
 use iroha::{
     crypto::{Algorithm, KeyPair, PrivateKey, PublicKey},
     data_model::{
+        ValidationFail,
         account::{Account, AccountController, MultisigMember, MultisigPolicy},
         block::{consensus::SumeragiRootScope, decode_framed_signed_block},
         crypto_admission_policy::CryptoAdmissionPolicyV1,
         isi::{InstructionBox, Register, SetParameter, Transfer},
         parameter::Parameter,
         prelude::*,
+        query::error::{FindError, QueryExecutionFail},
         transaction::FeePaymentIntent,
     },
     executor_data_model::isi::multisig::{
         DEFAULT_MULTISIG_TTL_MS, MultisigApprove, MultisigProposalId, MultisigProposalNonce,
         MultisigPropose, MultisigRegister, MultisigSpec,
     },
+    query::QueryError,
 };
 use iroha_model_base::domain::DomainId;
 use iroha_test_network::{Network, NetworkBuilder, NetworkPeer, init_instruction_registry};
@@ -519,29 +522,87 @@ fn wait_until(what: &str, mut ready: impl FnMut() -> Result<bool>) -> Result<()>
 }
 
 fn account_exists(peer: &NetworkPeer, account: &AccountId) -> Result<bool> {
-    match peer
+    let observed = peer
         .client()
         .client()
-        .query_single(FindAccountById::new(account.clone()))
-    {
+        .query_single(FindAccountById::new(account.clone()));
+    checked_account(account, observed)
+}
+
+// Only the exact public missing-account response permits registration.
+fn checked_account(account: &AccountId, observed: Result<Account, QueryError>) -> Result<bool> {
+    match observed {
         Ok(found) => {
             ensure!(found.id() == account, "the peer returned another account");
             Ok(true)
         }
-        Err(_) => Ok(false),
+        Err(QueryError::Http {
+            status,
+            code,
+            message,
+        }) if status == 404
+            && code == "query_validation_failed"
+            && message == FindError::Account(account.clone()).to_string() =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
     }
 }
 
 fn balance(peer: &NetworkPeer, account: &AccountId) -> Result<Quantity> {
     let asset = AssetId::new(fee_asset()?, account.clone());
-    match peer
+    let observed = peer
         .client()
         .client()
-        .query_single(FindAssetById::new(asset))
-    {
-        Ok(asset) => Ok(asset.value().clone()),
-        Err(_) => Ok(Quantity::from(0_u32)),
+        .query_single(FindAssetById::new(asset.clone()));
+    checked_balance(&asset, observed)
+}
+
+// An absent recipient asset may be a genuine zero before the first transfer.
+// A different identity or failed query cannot establish a balance.
+fn checked_balance(asset: &AssetId, observed: Result<Asset, QueryError>) -> Result<Quantity> {
+    match observed {
+        Ok(found) if found.id() == asset => Ok(found.value().clone()),
+        Ok(_) => Err(eyre!("the peer returned another asset")),
+        Err(QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
+            FindError::Asset(missing),
+        )))) if missing.as_ref() == asset => Ok(Quantity::zero()),
+        Err(error) => Err(error.into()),
     }
+}
+
+#[test]
+fn qr_proof_requires_identity_bound_query_results() -> Result<()> {
+    let absent = |id: &AccountId| QueryError::Http {
+        status: reqwest::StatusCode::NOT_FOUND,
+        code: "query_validation_failed".to_owned(),
+        message: FindError::Account(id.clone()).to_string(),
+    };
+    assert!(!checked_account(&ALICE_ID, Err(absent(&ALICE_ID)))?);
+    assert!(checked_account(&ALICE_ID, Err(absent(&BOB_ID))).is_err());
+    assert!(checked_account(&ALICE_ID, Err(QueryError::Other(eyre!("read failed")))).is_err());
+
+    let alice = AssetId::new(fee_asset()?, ALICE_ID.clone());
+    let bob = AssetId::new(fee_asset()?, BOB_ID.clone());
+    let missing = |id: &AssetId| {
+        QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
+            FindError::Asset(Box::new(id.clone())),
+        )))
+    };
+    assert_eq!(
+        checked_balance(&alice, Ok(Asset::new(alice.clone(), FUNDING)))?,
+        Quantity::from(FUNDING)
+    );
+    assert_eq!(
+        checked_balance(&alice, Err(missing(&alice)))?,
+        Quantity::zero()
+    );
+    assert!(checked_balance(&alice, Err(missing(&bob))).is_err());
+    assert!(checked_balance(&alice, Ok(Asset::new(bob, FUNDING))).is_err());
+    assert!(checked_balance(&alice, Err(absent(&ALICE_ID))).is_err());
+    assert!(checked_balance(&alice, Err(QueryError::Other(eyre!("read failed")))).is_err());
+    Ok(())
 }
 
 /// ML-DSA-87 is outside the test network's genesis crypto policy; Alice, who may set
@@ -723,14 +784,25 @@ fn same_block_everywhere(
         .client()
         .get_sumeragi_status()?
         .committed_height;
-    wait_until("every peer commits the transfer's block", || {
+    // A CommitQC can precede publication of the block in the peer's State.
+    // Wait for application before asking for proofs. A missing proof after
+    // this barrier is still an error, including a missing certificate.
+    let deadline = Instant::now() + STATE_TIMEOUT;
+    loop {
         let statuses: Vec<_> = network
             .peers()
             .iter()
             .map(|peer| peer.client().client().get_sumeragi_status())
             .collect();
-        sumeragi_statuses_reach_height(&statuses, tip)
-    })?;
+        if sumeragi_statuses_applied_through_commit(&statuses, tip)? {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "peers did not apply the committed tip at or above {tip} in {STATE_TIMEOUT:?}: {statuses:?}"
+        );
+        std::thread::sleep(POLL);
+    }
     let block_at = |peer: &NetworkPeer, height: u64| -> Result<SignedBlock> {
         let proof = peer.client().client().get_sumeragi_finality_proof(
             NonZeroU64::new(height).ok_or_else(|| eyre!("height 0"))?,
@@ -1009,10 +1081,10 @@ fn prove_qr(
     }
     // The controller check recomputes the commitment under any sentinel; the vector comparison
     // needs a sentinel the QR vectors hold (named `sora`, `test`, `dev`; numeric `n1`, `n65535`).
-    let case = subject
-        .class
-        .vector_case()
-        .filter(|_| qr_vectors_cover(&sentinel).unwrap_or(false));
+    let case = match subject.class.vector_case() {
+        Some(case) if qr_vectors_cover(&sentinel)? => Some(case),
+        _ => None,
+    };
     if let Some(case_id) = case {
         arguments.push("--case".to_owned());
         arguments.push(case_id.to_owned());
@@ -1337,12 +1409,19 @@ fn every_key_has_its_class_algorithm() -> Result<()> {
 /// the route reports the discriminant as its `network_prefix` and the vector check confirms the
 /// sentinel.
 #[test]
-fn the_network_sentinels_are_named_and_numeric() {
+fn the_network_sentinels_are_named_and_numeric() -> Result<()> {
+    for sentinel in ["sora", "test", "dev", "n1", "n65535"] {
+        assert!(
+            qr_vectors_cover(sentinel)?,
+            "missing QR vectors for {sentinel}"
+        );
+    }
     assert_eq!(DEFAULT_CHAIN_DISCRIMINANT, 0x02F1);
     assert_eq!(i105_sentinel(DEFAULT_CHAIN_DISCRIMINANT), "sora");
     assert_eq!(TAIRA_CHAIN_DISCRIMINANT, 0x0171);
     assert_eq!(i105_sentinel(TAIRA_CHAIN_DISCRIMINANT), "test");
     assert_eq!(i105_sentinel(LONGEST_NUMERIC_CHAIN_DISCRIMINANT), "n65535");
+    Ok(())
 }
 
 #[test]

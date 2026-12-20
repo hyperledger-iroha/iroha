@@ -182,11 +182,10 @@ mod raw_ivm_work {
             // Alice's first signed transaction reserves its controller record separately
             // from VM work. Leave exactly the intended work budget after that charge.
             assert!(block.world.account_controller(&ALICE_ID).is_none());
-            let record_gas = crate::gas::account_controller_record_gas(
-                &iroha_data_model::account::AccountController::single(
-                    ALICE_KEYPAIR.public_key().clone(),
-                ),
+            let controller = iroha_data_model::account::AccountController::single(
+                ALICE_KEYPAIR.public_key().clone(),
             );
+            let record_gas = crate::gas::account_controller_record_gas(&controller);
             block.gas_limit_per_block =
                 remaining_work.map_or(0, |work| already_used + record_gas + work);
             block.gas_used_in_block = already_used;
@@ -204,7 +203,10 @@ mod raw_ivm_work {
                 "{error:?}"
             );
             assert_eq!(tx.last_tx_gas_used, expected_gas);
+            assert_eq!(tx.block_controller_record_gas(), record_gas);
+            assert_eq!(tx.world.account_controller(&ALICE_ID), Some(&controller));
             drop(tx);
+            assert!(block.world.account_controller(&ALICE_ID).is_none());
             assert_eq!(block.committed_fragment_count(), fragments);
             assert_eq!(
                 block.gas_used_in_block, already_used,

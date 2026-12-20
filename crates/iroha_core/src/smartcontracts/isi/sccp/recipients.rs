@@ -572,6 +572,22 @@ mod tests {
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX)
     }
 
+    // Account commitments decode inline. To exercise the resource carrier
+    // with an actual allocation, decode an owned recipient byte vector first.
+    fn decode_recipient_frame(frame: &[u8]) -> Result<AccountId, AccountAddressError> {
+        let bytes: Vec<u8> = norito::decode_canonical_with_limits(
+            frame,
+            norito::canonical_decode_limits(frame.len()),
+        )
+        .map_err(|error| match error {
+            norito::Error::ScopedDecodeResource(original) => {
+                AccountAddressError::ScopedDecodeResource(original)
+            }
+            other => panic!("canonical recipient vector: {other:?}"),
+        })?;
+        AccountAddress::from_canonical_bytes(&bytes)?.to_account_id()
+    }
+
     #[test]
     fn recipient_decoder_refusal_retains_original_and_retries_unchanged_source() {
         use norito::core::{DecodeBudgetContext, DecodeLocalRefusalKind};
@@ -593,6 +609,7 @@ mod tests {
         }
         let account = authority(8);
         let source = address_bytes(&account);
+        let frame = norito::to_bytes(&source).unwrap();
         let bytes_before = source.clone();
         let pointer = source.as_ptr();
         let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
@@ -650,6 +667,12 @@ mod tests {
         {
             let mut block = state.block(header(2));
             let stx = block.transaction();
+            assert_eq!(
+                context
+                    .with(|| classify_recipient_attempt(&stx, || decode_recipient_frame(&frame)))
+                    .unwrap(),
+                classify_recipient(&stx, &source).unwrap()
+            );
             assert_eq!(
                 context.with(|| classify_recipient(&stx, &source)).unwrap(),
                 SccpRecipientClassV1::Creditable {

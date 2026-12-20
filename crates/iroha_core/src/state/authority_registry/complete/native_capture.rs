@@ -134,10 +134,10 @@ pub fn capture_accounts_table_once(
 /// finalized anchor or permission to admit private or remote transactions.
 /// Both current and predecessor aliases, account primary labels and reverse
 /// membership are checked through retained original native readers. The local
-/// work reference funds one Single Ed25519 primary account, a maximum-width
-/// domainful alias and its reverse member in both images. Wider controllers,
-/// extra implicit accounts and quadratic history may require more local work;
-/// the reference changes no name, controller, row, gas or ledger validity rule.
+/// work reference funds one 50-byte primary account ID, a maximum-width
+/// domainful alias and its reverse member in both images. Extra implicit
+/// accounts and quadratic history may require more local work. The reference
+/// changes no name, controller, row, gas or ledger validity rule.
 #[expect(
     clippy::result_large_err,
     reason = "Capture refusal propagates original allocation and source custody inline without allocating an error box"

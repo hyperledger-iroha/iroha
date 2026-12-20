@@ -190,6 +190,14 @@ IROHA_CAPTURE_FIRST_RELEASE_HISTORY_DIR="$PWD/fixtures/core/first_release_histor
 Without the variable the capture writes to a scratch directory and the tracked
 fixture is untouched.
 
+The capture writes the height-one Makoto observer checkpoint inside the same
+manifest as the frames. Loading the fixture reconstructs the checkpoint from
+the pinned, executed genesis and the chain label. Its committee, layout and
+interval cover the successor slot authorized by genesis. The local
+`wire_profile` selects the peer's certificate reader and has no effect on
+consensus bytes. The inventory checks chain and genesis binding. Strict replay
+still has to verify each successor, its parent result and the final State.
+
 **Contract redeployment.** Admission compares a contract manifest's `code_hash`
 with the hash of the submitted bytecode and its `abi_hash` with the ABI V1 hash
 compiled into the node (`validate_manifest_hashes`); a mismatch stays a
@@ -460,10 +468,12 @@ host definition `76021031…` in selection `65da3500…`. Re-executing the
 previous test genesis changes its certified result even though the fixture
 deploys no contract. The successor CommitQCs also require the
 [length-prefixed signature bytes](../crates/iroha_sumeragi/src/types/signatures.rs).
-The four-validator capture replaces all three frames together. Execution
-outputs alone leave the genesis header hash unchanged, so the new signed
-test genesis sets the payload retry interval to 250 ms. Its genesis hash
-and derived `NetworkId` must differ from the previous fixture's. This local
+Four validators with empty stores capture all three frames together. The
+second block binds the genesis result and the third includes its parent's
+certificate. Execution outputs alone leave the genesis header hash unchanged,
+so the signed test genesis sets the payload retry interval to 250 ms. Its
+genesis hash and derived `NetworkId` must differ from the previous fixture's.
+The manifest binds the observer checkpoint to that same genesis. This local
 test history grants no authority to change an installed definition, activate
 a signing suite or reset a live network.
 

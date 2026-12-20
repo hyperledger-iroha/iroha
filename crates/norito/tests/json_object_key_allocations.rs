@@ -121,6 +121,23 @@ fn built_in_keys_append_without_allocating_scratch() {
 }
 
 #[test]
+fn coordinate_keys_allocate_only_the_nested_key() {
+    use json::JsonKeyCodec;
+
+    let key = ("a\u{1f}雪\"".repeat(128), u64::MAX, 0_u64);
+    let mut first = String::new();
+    let ((), count, bytes) = measured(|| key.0.encode_json_key(&mut first));
+    let mut expected = String::from("{");
+    json::write_json_string(&format!("{first}\u{1f}{}\u{1f}0", u64::MAX), &mut expected);
+
+    let mut output = String::with_capacity(expected.len());
+    output.push('{');
+    let ((), total, allocated) = measured(|| key.encode_json_key(&mut output));
+    assert_eq!(output, expected);
+    assert_eq!((total, allocated), (count, bytes));
+}
+
+#[test]
 fn oversized_string_and_hex_keys_fail_before_allocating_output_or_scratch() {
     let text = "x".repeat(32 * 1024);
     let bytes = [0xab_u8; 32 * 1024];

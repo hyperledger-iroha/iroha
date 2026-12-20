@@ -19,22 +19,30 @@ pub(in crate::state) fn prepay_account_id<E>(
     prepay(ACCOUNT_ID_LEN)
 }
 
-/// A well-formed single-key ID whose digest commits to no key a fixture holds: what a
-/// malformed or unknown controller is once every account ID is a 50-byte commitment.
+/// An assigned single-key ID whose digest matches no fixture key.
 #[cfg(test)]
 pub(in crate::state) fn unknown_account_commitment() -> AccountId {
-    use iroha_data_model::account::AccountAddress;
-    let mut bytes = AccountAddress::from_account_id(&iroha_test_samples::ALICE_ID)
-        .expect("sample account address")
-        .canonical_bytes()
-        .expect("canonical account bytes");
-    // Keep the header and curve bytes; flip the digest.
-    for byte in &mut bytes[2..] {
-        *byte ^= 0xFF;
-    }
-    AccountAddress::from_canonical_bytes(&bytes)
-        .and_then(|address| address.to_account_id())
-        .expect("any digest under a valid header is an account ID")
+    use iroha_data_model::account::AccountIdBytes;
+
+    let mut bytes = iroha_test_samples::ALICE_ID.id_bytes().to_array();
+    bytes[2] ^= 0xff;
+    AccountId::from_id_bytes(AccountIdBytes::parse(&bytes).unwrap())
+}
+
+/// A well-formed single-key commitment with an unassigned curve byte.
+/// Ownership checks can compare the ID without admitting a signing algorithm.
+#[cfg(test)]
+pub(in crate::state) fn unassigned_curve_account() -> AccountId {
+    use iroha_data_model::account::{AccountAlgorithmError, AccountIdBytes};
+
+    let mut bytes = iroha_test_samples::ALICE_ID.id_bytes().to_array();
+    bytes[1] = 0xff;
+    let account = AccountId::from_id_bytes(AccountIdBytes::parse(&bytes).unwrap());
+    assert_eq!(
+        account.single_key_algorithm(),
+        Err(AccountAlgorithmError::UnassignedCurve(0xff))
+    );
+    account
 }
 
 #[cfg(test)]
@@ -58,12 +66,42 @@ mod tests {
     }
 
     #[test]
+    fn unknown_commitment_preserves_the_assigned_curve_and_changes_the_digest() {
+        let unknown = unknown_account_commitment();
+        assert_eq!(
+            unknown.single_key_algorithm(),
+            ALICE_ID.single_key_algorithm()
+        );
+        assert_ne!(unknown.id_bytes().digest(), ALICE_ID.id_bytes().digest());
+    }
+
+    #[test]
+    fn unassigned_curve_fixture_changes_only_the_clear_curve_byte() {
+        let account = unassigned_curve_account();
+        assert_eq!(
+            account.class(),
+            iroha_data_model::account::AccountClass::SingleKey
+        );
+        assert_eq!(account.curve_id(), Some(0xff));
+        assert_ne!(account, *ALICE_ID);
+        let mut bytes = account.id_bytes().to_array();
+        bytes[1] = ALICE_ID.curve_id().unwrap();
+        assert_eq!(bytes, ALICE_ID.id_bytes().to_array());
+    }
+
+    #[test]
     fn account_work_is_one_fixed_prepayment_for_every_class() {
         let protocol = AccountId::protocol(
             iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
             &[b"borrowed controller work"],
         );
-        for account in [ALICE_ID.clone(), multisig(), protocol] {
+        for account in [
+            ALICE_ID.clone(),
+            multisig(),
+            protocol,
+            unassigned_curve_account(),
+            unknown_account_commitment(),
+        ] {
             let mut total = 0;
             let mut calls = 0;
             assert_eq!(
@@ -79,19 +117,6 @@ mod tests {
             );
             assert_eq!((calls, total), (1, ACCOUNT_ID_LEN));
         }
-    }
-
-    #[test]
-    fn unknown_commitment_is_a_distinct_fixed_size_account() {
-        let unknown = unknown_account_commitment();
-        assert_ne!(unknown, *ALICE_ID);
-        let mut total = 0;
-        prepay_account_id(&unknown, |amount| {
-            total += amount;
-            Ok::<_, core::convert::Infallible>(())
-        })
-        .unwrap();
-        assert_eq!(total, ACCOUNT_ID_LEN);
     }
 
     #[test]

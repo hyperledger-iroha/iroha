@@ -6138,7 +6138,7 @@ fn verify_upload_body(
     let artifact = artifact(admitted.target.artifacts(), &admitted.request.artifact_role)?;
     let mut digest = Sha256::new();
     let mut copied = 0_u64;
-    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    let mut buffer = crate::zeroed_stream_buffer()?;
     let staging = destination.map(|destination| {
         destination.with_file_name(format!(
             ".{}.{}.next",
@@ -6430,6 +6430,7 @@ fn verify_inrou_stage_upload_body(
         admitted.inventory.authorization_nonce, admitted.request_sha256
     ));
     let write_new = persist && !final_root.exists();
+    let mut buffer = crate::zeroed_stream_buffer()?;
     if write_new {
         if staging.exists() {
             require_root_directory(&staging, true, "partial Inrou stage upload")?;
@@ -6440,7 +6441,6 @@ fn verify_inrou_stage_upload_body(
         }
         ensure_generated_directory(&staging, admitted, "inrou_stage", 0o700)?;
     }
-    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
     for expected in &manifest.files {
         ensure_action_deadline(admitted)?;
         let destination = write_new.then(|| staging.join(&expected.path));
@@ -11132,6 +11132,7 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
     if spec.deadline <= Instant::now() {
         return Err(eyre!("child process deadline must be in the future"));
     }
+    let mut file_buffer = crate::zeroed_stream_buffer()?;
     let mut sources =
         Vec::with_capacity(spec.stdin_files.len() + usize::from(spec.stdin_file.is_some()));
     for (file, expected) in spec.stdin_file.iter().chain(&spec.stdin_files) {
@@ -11216,7 +11217,6 @@ fn run_bounded_process(spec: &ProcessSpec) -> Result<ProcessOutput> {
     }
     let mut stdin = Some(stdin);
     let mut prefix_offset = 0_usize;
-    let mut file_buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
     let mut file_range = 0..0;
     let mut stdin_complete = false;
     let mut stdin_aborted = false;
@@ -12429,7 +12429,7 @@ fn rename_private_noreplace(source: &Path, destination: &Path) -> Result<()> {
 
 fn hash_reader(reader: &mut impl Read) -> Result<String> {
     let mut digest = Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    let mut buffer = crate::zeroed_stream_buffer()?;
     loop {
         let count = reader.read(&mut buffer).wrap_err("failed to hash bytes")?;
         if count == 0 {
@@ -13041,7 +13041,7 @@ pub(super) fn hash_pinned_input(
     file.rewind()
         .wrap_err("failed to rewind pinned runtime input")?;
     let mut digest = Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    let mut buffer = crate::zeroed_stream_buffer()?;
     loop {
         ensure_local_deadline(deadline)?;
         let count = file

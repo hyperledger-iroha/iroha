@@ -185,7 +185,6 @@ fn signed_checkpoint(
 ) -> SignedGameCheckpointV1 {
     let digest = game_message_hash_v1(&session.network_id, "checkpoint", &checkpoint);
     SignedGameCheckpointV1 {
-        replay: Vec::new(),
         checkpoint,
         signatures: (0..2)
             .map(|slot| GameSlotSignatureV1 {
@@ -237,22 +236,41 @@ async fn assert_replicas(
     expected: &GameSessionRecordV1,
     expected_running: usize,
 ) -> Result<()> {
+    assert_replica_records(network, expected_running, |client| async move {
+        Ok(record(&client, expected.session_id).await? == *expected)
+    })
+    .await?;
+    let root = Hash::new(expected.encode());
+    eprintln!(
+        "generic game record: validators={expected_running}, revision={}, phase={:?}, record_hash={root}, dispute_root={}",
+        expected.revision, expected.phase, expected.dispute_root
+    );
+    Ok(())
+}
+
+async fn assert_replica_records<F: Future<Output = Result<bool>>>(
+    network: &Network,
+    expected_running: usize,
+    matches: impl Fn(Client) -> F,
+) -> Result<()> {
     // Convergence waits on block sync, for example a restarted validator catching up, so it
     // uses the harness sync timeout (180 s by default; IROHA_TEST_SYNC_TIMEOUT_SECS on slower
     // hosts), as other network tests do, instead of a fixed bound.
     Box::pin(timeout(network.sync_timeout(), async {
         loop {
-            let running: Vec<_> = network.peers().iter().filter(|peer| peer.is_running()).collect();
-            ensure!(running.len() == expected_running, "unexpected live validator count");
-            let records = futures_util::future::join_all(running.iter().map(|peer| async move {
-                record(&peer.client(), expected.session_id).await
-            })).await;
-            if records.iter().all(|value| value.as_ref().is_ok_and(|value| value == expected)) {
-                let root = Hash::new(expected.encode());
-                eprintln!(
-                    "generic game record: validators={expected_running}, revision={}, phase={:?}, record_hash={root}, dispute_root={}",
-                    expected.revision, expected.phase, expected.dispute_root
-                );
+            let running: Vec<_> = network
+                .peers()
+                .iter()
+                .filter(|peer| peer.is_running())
+                .collect();
+            ensure!(
+                running.len() == expected_running,
+                "unexpected live validator count"
+            );
+            let records =
+                futures_util::future::join_all(running.iter().map(|peer| matches(peer.client())))
+                    .await;
+            if records.iter().all(|value| matches!(value, Ok(true))) {
                 Box::pin(assert_finalized_state_convergence(network, &running)).await?;
                 return Ok::<(), eyre::Report>(());
             }

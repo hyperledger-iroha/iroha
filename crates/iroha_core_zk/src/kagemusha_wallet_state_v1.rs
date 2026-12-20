@@ -17,8 +17,8 @@
 //! source-selected metadata generations and the existing iOS rollback anchor. The embedder runs
 //! each wallet-owner acquisition as one archive call ([`Coordinator::open_archive_call`]): its
 //! records are staged and published together, behind one directory sync, at the provider's
-//! authority entries and at the call's successful close. [`FsArchive`] is a low-level
-//! standalone store for tests/diagnostics and does not itself provide those brackets.
+//! authority entries and at the call's successful close. The standalone filesystem
+//! archive lacks these brackets and is confined to unit tests.
 //! No archive record grants monetary authority independently of Advance.
 //!
 //! Collection records a source-selected intent before deleting historical witness objects.
@@ -93,7 +93,9 @@ pub use native_owner::{
 };
 mod transition_custody;
 
-pub use archive::{ArchiveKey, ArchiveStore, FsArchive};
+#[cfg(test)]
+use archive::FsArchive;
+pub use archive::{ArchiveKey, ArchiveStore};
 pub use collection::CollectionStatus;
 pub(crate) use custody::NativeObservationsV1;
 pub use custody::{
@@ -738,6 +740,12 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
             // Intentional collection has its own error; it must not be relabelled custody loss.
             let step = self.indexed_step(&manifest, sequence)?;
             let capsule = &step.capsule();
+            if matches!(
+                capsule.body().kind,
+                KagemushaWalletOperationKindV1::Send | KagemushaWalletOperationKindV1::ArchiveSent
+            ) {
+                self.custody.require_payment_authority()?;
+            }
             if capsule.body().statement.predecessor != predecessor
                 || capsule.body().predecessor_capsule_digest != previous_capsule
             {
@@ -787,6 +795,28 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         })
     }
 
+    // Resolve existing outcomes first. For fresh Send, refuse before a speculative
+    // review, preparation binding, proof or frozen capsule can consume resources.
+    fn require_operation_authority(
+        &mut self,
+        kind: KagemushaWalletOperationKindV1,
+    ) -> Result<(), Error> {
+        if kind == KagemushaWalletOperationKindV1::Send {
+            self.custody.require_payment_authority()?;
+        }
+        Ok(())
+    }
+
+    // Only for an authenticated matching selection. Preserve the debit when its
+    // platform loses qualification. All other errors escape unchanged.
+    fn selected_must_wait(&mut self, kind: KagemushaWalletOperationKindV1) -> Result<bool, Error> {
+        match self.require_operation_authority(kind) {
+            Ok(()) => Ok(false),
+            Err(Error::Provider(ProviderError::UNQUALIFIED_PAYMENT)) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Validate and durably freeze a transition before dispatching it to Advance.
     ///
     /// # Errors
@@ -827,6 +857,12 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
             KagemushaWalletEffectV1::Receive { .. }
         ) && matches!(&lookup, Lookup::Retained(_) | Lookup::Archived(_));
         if lookup != Lookup::Unknown && !released_receive {
+            if let Lookup::SelectedUnsigned { capsule_digest } = &lookup
+                && *capsule_digest == c.custody_digest()
+                && self.selected_must_wait(c.body().kind)?
+            {
+                return Ok(Completion::Pending);
+            }
             // Exact selected recovery keeps priority. Retained observations need not
             // interrupt the fold required by an already completed Archive.
             let _recovery =
@@ -901,6 +937,7 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
             } else {
                 self.require_fresh_work()?;
             }
+            self.require_operation_authority(c.body().kind)?;
             Some(self.scheduler.payment())
         };
         // Design §5.3: a fresh transition checks this phone again before it commits. Retained
@@ -1019,12 +1056,23 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         }
         let _payment = self.scheduler.payment();
         let status = self.status()?;
-        let SlotStatus::Pending(marker) = status else {
+        let SlotStatus::Pending(marker) = &status else {
             return Ok(None);
         };
-        let (_, _, digest) = marker.head().ok_or(Error::NoHead)?;
+        let (sequence, operation, digest) = marker.head().ok_or(Error::NoHead)?;
         let frozen = self.frozen_any(digest)?;
-        self.status()?;
+        let body = frozen.capsule().body();
+        if body.statement.sequence != sequence || body.operation_id != operation {
+            return Err(Error::WitnessLost("selected recovery binding"));
+        }
+        // Reading the frozen original must not turn a stale selection into a fresh
+        // Advance. The provider rechecks its own source under the exclusive lock.
+        if self.status()? != status {
+            return Err(Error::OperationConflict);
+        }
+        if self.selected_must_wait(body.kind)? {
+            return Ok(Some(Completion::Pending));
+        }
         let outcome = match frozen {
             released::RecordedTransitionV1::Ordinary(frozen) => {
                 let owner = TransitionOwner::new(&frozen.credential);

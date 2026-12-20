@@ -38,6 +38,7 @@ impl State {
                 "restored keyed State differs from its snapshot claim".into(),
             ));
         }
+        let replay_sessions = runtime::stock_replay::selected(view.world().runtime_selection());
         let header = self.authenticated_snapshot_header(&view, claim)?;
         drop(view);
         let (schema, published) = self.cold_committed_keyed_image(claim.tip, header)?;
@@ -61,6 +62,7 @@ impl State {
             execution: None,
             published,
             schema,
+            replay_sessions,
             public_stock: None,
         })));
         Ok(true)

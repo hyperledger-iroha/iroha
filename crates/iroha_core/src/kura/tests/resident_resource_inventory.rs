@@ -6,7 +6,10 @@ fn recount_transaction_resident_associations(index: &super::TransactionEntrypoin
     count += index
         .heights_by_entrypoint
         .values()
-        .map(std::collections::BTreeSet::len)
+        .map(|heights| match heights {
+            super::EntrypointHeights::One(_) => 1,
+            super::EntrypointHeights::Many(set) => set.len(),
+        })
         .sum::<usize>();
     count += index
         .heights_by_authority
@@ -40,6 +43,56 @@ fn recount_transaction_resident_associations(index: &super::TransactionEntrypoin
 }
 
 #[test]
+fn entrypoint_heights_match_ordered_sets_on_insert_replace_and_prune() {
+    use super::EntrypointHeights;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut actual = BTreeMap::new();
+    let mut expected = BTreeMap::<u8, BTreeSet<NonZeroUsize>>::new();
+    for (insert, height) in [
+        (false, 2),
+        (true, 4),
+        (true, 4),
+        (false, 1),
+        (true, 2),
+        (true, 3),
+        (true, 2),
+        (false, 1),
+        (false, 4),
+        (false, 2),
+        (true, 1),
+        (false, 3),
+        (false, 1),
+        (false, 1),
+    ] {
+        let height = NonZeroUsize::new(height).unwrap();
+        for key in 0_u8..8 {
+            if insert {
+                assert_eq!(
+                    EntrypointHeights::insert(&mut actual, key, height),
+                    expected.entry(key).or_default().insert(height)
+                );
+            } else {
+                let removed = expected
+                    .get_mut(&key)
+                    .is_some_and(|set| set.remove(&height));
+                expected.retain(|_, set| !set.is_empty());
+                assert_eq!(EntrypointHeights::remove(&mut actual, key, height), removed);
+            }
+            assert_eq!(actual.len(), expected.len());
+            for (key, set) in &expected {
+                assert_eq!(&actual[key].to_set(), set);
+                assert_eq!(
+                    matches!(actual[key], EntrypointHeights::One(_)),
+                    set.len() == 1
+                );
+            }
+        }
+    }
+    assert!(actual.is_empty());
+}
+
+#[test]
 fn resident_transaction_counts_memberships_through_duplicate_replace_and_truncate() {
     use super::resident_inventory::ResidentOwner;
     let mut generator = NativeBlocks::new();
@@ -70,7 +123,13 @@ fn resident_transaction_counts_memberships_through_duplicate_replace_and_truncat
         "unchanged outer keys each own three distinct height memberships"
     );
     assert_eq!(
-        index.heights_by_entrypoint.values().next().unwrap().len(),
+        index
+            .heights_by_entrypoint
+            .values()
+            .next()
+            .unwrap()
+            .to_set()
+            .len(),
         3
     );
     assert_eq!(index.heights_by_authority.values().next().unwrap().len(), 3);

@@ -168,7 +168,7 @@ def expected_topology(previous,attempt,nonce):
 def artifact_receipts():
     artifacts = [
         {"name": name, "size": 10, "sha256": "b" * 64}
-        for name in ("iroha", "iroha3d_taira", "sorafs-node", "kagami")
+        for name in retry.BINARY_ROLES.values()
     ]
     build = {
         "commit": "a" * 40,
@@ -257,10 +257,7 @@ def measured_inputs():
         {"slug": f"taira-validator-{index}", "role": role, "bytes": 128}
         for index in range(1, 5)
         for role in (
-            "iroha3d",
-            "iroha_cli",
-            "kagami",
-            "sorafs_node",
+            *retry.BINARY_ROLES,
             "config",
             "genesis",
             "genesis_hash",
@@ -2507,6 +2504,9 @@ class MainOrderTests(unittest.TestCase):
 
 
 class RetiredPublicPruneTests(unittest.TestCase):
+    # Three copies per validator plus the two edge CLI copies.
+    PUBLIC_BINARY_FILES = 4 * 3 * len(retry.BINARY_ROLES) + 2
+
     def setUp(self):
         # Parent custody is exercised by the real helper. Keep fixtures under
         # this owner-controlled checkout instead of world-writable /tmp.
@@ -2524,8 +2524,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
                         'terminal_sha256': 'c' * 64, 'authorization_sha256': 'd' * 64,
                         'nonce': self.nonce, 'uploads': [],
                         'coordination_relative': 'hosts/' + 'e' * 64}
-        roles = [('iroha_cli', 'iroha'), ('iroha3d', 'iroha3d_taira'),
-                 ('sorafs_node', 'sorafs-node'), ('kagami', 'kagami')]
+        roles = list(retry.BINARY_ROLES.items())
         for _, name in roles:
             self.file(self.bins / name, b'public executable', 0o755)
         self.inventory = {'qualification_scope': 'full_inrou', 'validators': [], 'inrou_canary': {}}
@@ -2537,7 +2536,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
         for slug in retry.RETIRE_SLUGS:
             artifacts = [{'role': role, 'local_path': str(self.bins / name),
                           'size': len(b'public executable')} for role, name in
-                         (roles[:1] if slug == 'taira-edge' else roles)]
+                         ([('iroha_cli', 'iroha')] if slug == 'taira-edge' else roles)]
             host = {'slug': slug, 'artifacts': artifacts,
                     'endpoint': {'host_identity_sha256': 'e' * 64}}
             if slug == 'taira-edge': self.inventory['edge'] = host
@@ -2545,7 +2544,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
             upload = self.work / 'uploads' / slug
             self.context['uploads'].append({'slug': slug, 'archive': str(upload)})
             self.file(upload / 'artifact-config', b'PRIVATE CONFIG PRESERVE', 0o600)
-            for role, name in (roles[:1] if slug == 'taira-edge' else roles):
+            for role, name in ([('iroha_cli', 'iroha')] if slug == 'taira-edge' else roles):
                 staged_name = 'iroha' if role == 'iroha_cli' else 'artifact-' + role
                 for path, mode in [(upload / staged_name, 0o755),
                     (self.runtime / 'journal-v1/staged-artifacts-v1' / ('b' * 64) /
@@ -2656,7 +2655,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
              mock.patch.object(retry.os.path, "lexists", side_effect=lexists):
             exact, chunks, protected, stores = retry._retire_prune_scopes(self.guard, self.context, inventory)
         self.assertEqual((chunks, stores), (set(), []))
-        self.assertEqual(len(exact), 50)
+        self.assertEqual(len(exact), self.PUBLIC_BINARY_FILES)
         for path in (*exact, *protected):
             admitted(path)
 
@@ -2667,7 +2666,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
         keep = {path: path.read_bytes() for path in root.rglob('*')
                 if path.is_file() and path not in expected}
         first = self.prune()
-        self.assertEqual(first['file_count'], 68)
+        self.assertEqual(first['file_count'], self.PUBLIC_BINARY_FILES + 18)
         self.assertEqual(first, self.prune())
         self.assertTrue(all(not path.exists() for path in expected))
         self.assertTrue(all(path.read_bytes() == raw for path, raw in keep.items()))
@@ -2713,7 +2712,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
             self.prune()
         self.assertTrue((self.work / 'public-prune-intent.json').exists())
         self.assertFalse((root / 'payloads/guest/x86_64/initrd.img').exists())
-        self.assertEqual(self.prune()['file_count'], 68)
+        self.assertEqual(self.prune()['file_count'], self.PUBLIC_BINARY_FILES + 18)
         self.assertTrue((root / 'payloads/guest/x86_64/private-config').exists())
 
     def test_closed_public_prune_preserves_private_siblings_and_is_idempotent(self):
@@ -2721,7 +2720,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
                      if path.is_file() and path not in self.targets}
         directory_ids = {path: path.stat().st_ino for path in self.root.rglob('*') if path.is_dir()}
         first = self.prune(); second = self.prune()
-        self.assertEqual(first, second); self.assertEqual(first['file_count'], 65)
+        self.assertEqual(first, second); self.assertEqual(first['file_count'], self.PUBLIC_BINARY_FILES + 15)
         self.assertTrue(all(not path.exists() for path in self.targets))
         self.assertTrue(all(path.read_bytes() == data for path,data in preserved.items()))
         self.assertTrue(all(path.stat().st_ino == inode for path,inode in directory_ids.items()))
@@ -2752,7 +2751,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
         self.assertTrue(all(not path.exists() for path in self.targets))
         self.reclaim.reset_mock()
         self.reclaim.return_value = SimpleNamespace(returncode=0)
-        self.assertEqual(self.prune()['file_count'], 65)
+        self.assertEqual(self.prune()['file_count'], self.PUBLIC_BINARY_FILES + 15)
         self.assertEqual([call.args[0][0] for call in self.reclaim.call_args_list],
                          ['/usr/bin/sync', '/usr/sbin/fstrim'])
 
@@ -2778,7 +2777,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
             returncode=1 if argv[0] == '/usr/sbin/fstrim' else 0)
         with self.assertRaisesRegex(retry._retire_RebindError, 'trim failed'): self.prune()
         self.reclaim.side_effect = None
-        self.assertEqual(self.prune()['file_count'], 65)
+        self.assertEqual(self.prune()['file_count'], self.PUBLIC_BINARY_FILES + 15)
 
     def test_closed_public_prune_rejects_forged_manifest_and_unpublished_retirement(self):
         self.result['published'] = False
@@ -2793,7 +2792,7 @@ class RetiredPublicPruneTests(unittest.TestCase):
         for index, path in enumerate(manifests):
             path.chmod(0o444 if index % 2 else 0o644)
         before = {path: retry.identity(path.stat()) for path in manifests}
-        self.assertEqual(self.prune()['file_count'], 65)
+        self.assertEqual(self.prune()['file_count'], self.PUBLIC_BINARY_FILES + 15)
         self.assertEqual(before, {path: retry.identity(path.stat()) for path in manifests})
 
     def test_closed_public_prune_rejects_public_manifest_write_permissions_and_links(self):
@@ -2914,15 +2913,15 @@ class SupersededImportTests(unittest.TestCase):
                         'source_manifest_sha256': closure_ref['sha256'], 'source_closure_sha256': 'c' * 64,
                         'cargo_lock_sha256': 'd' * 64}, 'validators': []}
         self.artifacts = []
-        for name in ('iroha', 'iroha3d_taira', 'sorafs-node', 'kagami'):
+        for name in retry.BINARY_ROLES.values():
             self.file(self.bins / name, b'public binary', 0o755)
             self.file(self.current_bins / name, b'current binary', 0o755)
             self.artifacts.append({'name': name, 'size': len(b'public binary'), 'sha256': 'f' * 64})
-        roles = [('iroha_cli', 'iroha'), ('iroha3d', 'iroha3d_taira'), ('sorafs_node', 'sorafs-node'), ('kagami', 'kagami')]
+        roles = list(retry.BINARY_ROLES.items())
         for index in range(5):
             host = {'slug': retry.RETIRE_SLUGS[index], 'artifacts': [
                 {'role': role, 'local_path': str(self.bins / name), 'size': len(b'public binary'), 'sha256': 'f' * 64}
-                for role, name in (roles if index < 4 else roles[:1])]}
+                for role, name in (roles if index < 4 else [('iroha_cli', 'iroha')])]}
             if index < 4: self.old['validators'].append(host)
             else: self.old['edge'] = host
         inventory_ref = self.record(self.runtime / 'old-inputs/inventory.json', self.old)
@@ -3029,7 +3028,7 @@ class SupersededImportTests(unittest.TestCase):
         self.native.return_value = SimpleNamespace(returncode=0)
         self.assertEqual(len(self.prune()), 1)
 
-    def test_superseded_import_protects_same_artifact_source_and_all_four_binaries(self):
+    def test_superseded_import_protects_same_artifact_source_and_all_release_binaries(self):
         retry.RETIRE_BINS = self.bins
         self.current = copy.deepcopy(self.old)
         ref = self.record(self.invpath, self.current)

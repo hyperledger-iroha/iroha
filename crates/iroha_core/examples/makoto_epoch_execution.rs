@@ -5,8 +5,11 @@
 //! `--check-shares DIR` checks independent partials against a captured signed chain.
 //! `--missing-currency` omits the signed XOR definition and captures the normal H10 refusal.
 //! `--free-transfer` also includes a funded H2 transfer and an H3 quantity refusal with no fee.
+//! `--credentials` captures World cuts and a certified archive across a committee change.
 //! H8 installs its threshold key through the signed lifecycle instruction. The optional
 //! `--elected` component fixture instead installs a DKG between certified heights.
+#[path = "makoto_epoch_execution/credentials.rs"]
+mod credentials;
 mod makoto_world_support;
 use iroha_core::sumeragi::crypto::BlsCrypto;
 use iroha_core::{
@@ -736,6 +739,7 @@ fn main() -> Result<()> {
     let dest = Path::new(&destination);
     fs::create_dir_all(dest)?;
     match env::args().nth(2).as_deref() {
+        Some("--credentials") => return credentials::capture(dest),
         Some("--fixture-shares") => return elected(dest, Capture::FixtureShares),
         Some("--check-shares") => {
             return check_shares(

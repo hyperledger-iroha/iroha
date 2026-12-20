@@ -42,6 +42,10 @@ fn app_api_accepts_canonical_headers_for_get_and_post() -> Result<()> {
     let public_key_header = HeaderValue::from_str(&canonical_request_public_key_header_value(
         ALICE_KEYPAIR.public_key(),
     )?)?;
+    assert_eq!(
+        public_key_header.to_str()?,
+        iroha_torii::canonical_public_key_header_value(ALICE_KEYPAIR.public_key())?
+    );
     assert!(account_header.is_ascii());
     assert!(account_header.starts_with("0x"));
     assert!(

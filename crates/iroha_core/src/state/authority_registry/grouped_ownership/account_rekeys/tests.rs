@@ -459,6 +459,14 @@ fn history_searches_are_funded_before_inspection_even_on_invalid_records() {
         contains_account(
             record.previous_account_ids.iter(),
             &ALICE_ID,
+            &mut RekeyWork(100)
+        ),
+        Err(GroupedOwnershipError::WorkLimit)
+    );
+    assert_eq!(
+        contains_account(
+            record.previous_account_ids.iter(),
+            &ALICE_ID,
             &mut RekeyWork(101)
         ),
         Ok(true)

@@ -154,10 +154,10 @@ impl CompletedFile {
         match self {
             Self::Journal(file) => canonical_inputs::raw_digest(file.file(), length),
             Self::Trace(file) => {
+                let mut buffer = crate::zeroed_stream_buffer()?;
                 let mut file = file.borrow_mut();
                 file.seek(SeekFrom::Start(0))?;
                 let mut hasher = Sha256::new();
-                let mut buffer = vec![0u8; 64 * 1024];
                 let mut remaining = length;
                 while remaining > 0 {
                     let count = usize::try_from(remaining.min(buffer.len() as u64))?;

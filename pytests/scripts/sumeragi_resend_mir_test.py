@@ -79,6 +79,12 @@ def test_changed_source_reaches_lean(gate, reducer_mir, header, old, new, before
      "switchInt(move _36) -> [0: bb25, otherwise: bb25];", "rebroadcast bb24"),
     # The re-sent timeout need not be of the current view.
     (SAME_VIEW, "_0 = Eq(move _3, move _4);", "_0 = Ne(move _3, move _4);", "rebroadcast::{closure#1} body"),
+    # A timeout continues to run, but the old Prepare recovery pulse disappears.
+    (REBROADCAST, "prepare_replay::<impl Core>::replay_prepare(copy _1)",
+     "timers::<impl Core>::repush_proposal(copy _1)", "signing trace MIR: release sites"),
+    # The same release site is still reachable, but now runs twice per tick.
+    (REBROADCAST, "timers::<impl Core>::repush_proposal(copy _1)",
+     "prepare_replay::<impl Core>::replay_prepare(copy _1)", "rebroadcast bb31"),
     # route starts signing.
     (ROUTE, "    bb14: {\n        return;",
      "    bb14: {\n        _30 = timeout::<impl Core>::sign_timeout(copy _1, const 0_u64) -> [return: bb11, unwind continue];",

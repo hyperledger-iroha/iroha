@@ -32,7 +32,7 @@ export function createStockSessionEncoderV1(runtime) {
 }
 
 /**
- * Encode the raw text from /v1/games/sessions/{session_id} as a candidate native
- * session record. Canonical encoding does not attest finality or freshness.
+ * Encode a raw ReplayGameSessionV1 JSON response as a candidate native record.
+ * Canonical encoding does not attest finality or freshness.
  */
 export const canonicalStockSessionV1 = /* @__PURE__ */ createStockSessionEncoderV1(defaultNativeRuntime);

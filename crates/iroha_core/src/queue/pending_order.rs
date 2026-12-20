@@ -256,10 +256,10 @@ impl PendingOrderIndex {
         max: usize,
         fill_slots: usize,
     ) -> (Vec<(u64, EntrypointHash)>, bool, bool) {
-        // SPEC: §13.4 HC1008 — the ordinary prefix cannot consume ballot lookahead.
+        // SPEC: §13.4 HC1018 — the ordinary prefix cannot consume ballot lookahead.
         if fill_slots != 0
             && !self.ballots.is_empty()
-            && !cfg!(all(test, sumeragi_core_mutation = "HC1008"))
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1018"))
         {
             let mut window = Vec::with_capacity(max.min(self.fifo.len()));
             // A ballot page takes at most half the window and one fence chunk.
@@ -306,11 +306,11 @@ impl PendingOrderIndex {
                 &mut self.scan_from,
                 max - ballot_limit.min(self.ballots.len()),
             );
-            // SPEC: §13.4 HC1009 — offset pages must not wake each other forever.
+            // SPEC: §13.4 HC1019 — offset pages must not wake each other forever.
             // Park a finished partition just past its tail until the other
             // finishes. Its next page still visits the oldest rows and any
             // later admissions. Both cursors reset when the sweep ends.
-            if ballot_more != ordinary_more && !cfg!(all(test, sumeragi_core_mutation = "HC1009")) {
+            if ballot_more != ordinary_more && !cfg!(all(test, sumeragi_core_mutation = "HC1019")) {
                 let (finished, cursor) = if ballot_more {
                     (&self.ordinary, &mut self.scan_from)
                 } else {

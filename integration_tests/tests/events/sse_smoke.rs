@@ -239,6 +239,39 @@ fn signed_sse_headers(client: &iroha::blocking::Client) -> Result<String> {
         signature_header_value(&signature)?
     ))
 }
+#[test]
+fn sse_request_identifies_the_signer_once_per_connection() -> Result<()> {
+    use iroha_test_samples::{BOB_ID, BOB_KEYPAIR};
+    let network = NetworkBuilder::new().with_peers(4).build();
+    let client = network
+        .peer()
+        .client_for(&BOB_ID, BOB_KEYPAIR.private_key().clone());
+    let expected = iroha_torii::canonical_public_key_header_value(BOB_KEYPAIR.public_key())?;
+    let first = signed_sse_headers(&client)?;
+    let retry = signed_sse_headers(&client)?;
+    assert_ne!(first, retry);
+    for request in [first, retry] {
+        let fields: Vec<_> = request
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .collect();
+        assert_eq!(fields.len(), 5);
+        assert_eq!(
+            fields
+                .iter()
+                .filter(|(name, _)| *name == iroha_torii::HEADER_PUBLIC_KEY)
+                .count(),
+            1
+        );
+        assert!(fields.contains(&(iroha_torii::HEADER_PUBLIC_KEY, expected.as_str())));
+        assert!(fields.contains(&(
+            iroha_torii::HEADER_ACCOUNT,
+            BOB_ID.to_canonical_hex()?.as_str()
+        )));
+    }
+    Ok(())
+}
+
 fn validate_sse_status(line: &str) -> Result<()> {
     eyre::ensure!(
         line.trim_end() == "HTTP/1.1 200 OK",

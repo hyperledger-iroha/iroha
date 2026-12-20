@@ -660,10 +660,12 @@ agreement of their combined SBD total with `pending_sbd_total`. Current
 execution, restoration, client and fixture qualification must establish this
 behavior together.
 
-The beacon producer also retains an explicit allocation TODO: its lower
-transcript/reducer must use original-pool admission for nested allocations before
-production resource qualification. Component threshold-signature checks do not
-close this ownership requirement.
+The beacon producer shares the validated session and its original allocation
+ledger. Readiness and local signing borrow the exact one-based seat from the
+authenticated epoch. Ingress checks the full sender key at that seat on each
+attempt before admitting a partial. The round keeps no second roster.
+TODO: complete original-pool admission for transient transcript verification
+and cryptographic scratch before production resource qualification.
 
 ### Native epoch boundary contract
 

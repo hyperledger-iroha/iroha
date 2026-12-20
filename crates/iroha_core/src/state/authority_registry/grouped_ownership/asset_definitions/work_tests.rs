@@ -1,6 +1,9 @@
 //! Independent full geometry and refusal boundaries over real native originals.
 use super::test_support as reference;
 use super::*;
+use crate::state::authority_registry::borrowed_controller_work::{
+    unassigned_curve_account, unknown_account_commitment,
+};
 use crate::test_allocations::allocations_during;
 use iroha_crypto::Hash;
 use iroha_data_model::{
@@ -150,7 +153,7 @@ fn every_original_physical_mask_lookup_and_member_tail_is_prepaid() {
     }
 }
 #[test]
-fn asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal() {
+fn asset_id_domain_commitment_policy_and_count_geometry_preserve_typed_refusal() {
     #[derive(Debug, PartialEq, Eq)]
     struct Refused;
     let mut called = 0;
@@ -236,9 +239,23 @@ fn asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal()
     );
 }
 #[test]
-fn unknown_owners_and_unused_policy_fields_add_no_validity_rule() {
-    let owner =
-        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
+fn malformed_typed_identity_and_unused_policy_fields_add_no_validity_rule() {
+    let mut owner = ALICE_ID.clone();
+    owner.zeroize_for_confidential_discard();
+    assert_unused_policy_fields_are_ignored(owner);
+}
+
+#[test]
+fn unassigned_curve_and_unused_policy_fields_add_no_validity_rule() {
+    assert_unused_policy_fields_are_ignored(unassigned_curve_account());
+}
+
+#[test]
+fn unknown_commitment_and_unused_policy_fields_add_no_validity_rule() {
+    assert_unused_policy_fields_are_ignored(unknown_account_commitment());
+}
+
+fn assert_unused_policy_fields_are_ignored(owner: AccountId) {
     let mut value = reference::definition(1, &owner, false, None); // embedded id differs from stored key
     let mut policy = AssetConfidentialPolicy::transparent();
     policy.vk_set_hash = Some(Hash::new(b"unused"));

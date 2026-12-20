@@ -14,6 +14,8 @@ mod leg_fanout;
 mod operation;
 mod priced;
 pub use priced::PrivateSwapHttpError;
+#[cfg(feature = "test-network-private-settlement-evidence")]
+mod test_network_balances;
 mod verified;
 mod verified_abort;
 mod verified_outcome;
@@ -1880,6 +1882,15 @@ fn validate_private_settlement_sponsor_context_v1(
     Ok(())
 }
 
+/// The immutable inputs for one leg and phase in one committee pass. No
+/// signature, nonce, transport result or cross-attempt cache is shared.
+struct PhaseVoteRequest<'a> {
+    authority: &'a PrivateSettlementCommitteeAuthorityV1,
+    expected: PrivateSettlementPhaseBodyV1,
+    payload_digest: Hash,
+    encoded: Vec<u8>,
+}
+
 impl Client {
     fn decode_private_settlement_response_v1<T>(
         response: &Response<Vec<u8>>,
@@ -2004,20 +2015,18 @@ impl Client {
     fn encode_private_settlement_availability_request_v1(
         &self,
         material: &PrivateSettlementProvisionalLegMaterialV1,
-    ) -> Result<Vec<u8>> {
+    ) -> std::result::Result<Vec<u8>, PrivateSettlementAvailabilityFailureV1> {
         material
             .validate()
-            .map_err(|_| eyre!(PrivateSettlementAvailabilityFailureV1::InvalidMaterial))?;
+            .map_err(|_| PrivateSettlementAvailabilityFailureV1::InvalidMaterial)?;
         if material.manifest.sponsor() != &self.account {
-            return Err(eyre!(
-                PrivateSettlementAvailabilityFailureV1::SponsorRequired
-            ));
+            return Err(PrivateSettlementAvailabilityFailureV1::SponsorRequired);
         }
         let request = PrivateSettlementAvailabilityShareRequestV1 {
             material: material.clone(),
         };
         norito::json::to_vec(&request)
-            .map_err(|_| eyre!(PrivateSettlementAvailabilityFailureV1::RequestEncoding))
+            .map_err(|_| PrivateSettlementAvailabilityFailureV1::RequestEncoding)
     }
 
     fn send_private_settlement_availability_request_v1(
@@ -2131,6 +2140,16 @@ impl Client {
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseVoteResponseV1> {
         validate_private_settlement_endpoint_v1(endpoint)?;
+        let request = self.encode_prepare_vote_v1(manifest, payload_digest, authority)?;
+        self.send_phase_vote_v1(endpoint, &request)
+    }
+
+    fn encode_prepare_vote_v1<'a>(
+        &self,
+        manifest: &AtomicPrivateSettlementV1,
+        payload_digest: Hash,
+        authority: &'a PrivateSettlementCommitteeAuthorityV1,
+    ) -> Result<PhaseVoteRequest<'a>> {
         manifest
             .validate()
             .map_err(|_| eyre!("private-settlement Prepare manifest is invalid"))?;
@@ -2151,29 +2170,55 @@ impl Client {
             manifest: manifest.clone(),
             payload_digest,
         };
-        let body = norito::json::to_vec(&request)
+        let encoded = norito::json::to_vec(&request)
             .wrap_err("failed to encode private-settlement Prepare request")?;
-        let url = join_torii_url(
-            endpoint,
-            "v1/nexus/private-settlements/phases/prepare-votes",
-        );
+        Ok(PhaseVoteRequest {
+            authority,
+            expected,
+            payload_digest,
+            encoded,
+        })
+    }
+
+    // The caller has checked the single endpoint or the entire roster.
+    // Keep signing inside the transport retry closure for every endpoint.
+    fn send_phase_vote_v1(
+        &self,
+        endpoint: &Url,
+        request: &PhaseVoteRequest<'_>,
+    ) -> Result<PrivateSettlementPhaseVoteResponseV1> {
+        let (route, failure, substitution) = match request.expected.phase {
+            PrivateSettlementPhaseV1::Prepare => (
+                "v1/nexus/private-settlements/phases/prepare-votes",
+                "private-settlement Prepare vote failed",
+                "private-settlement Prepare response is substituted",
+            ),
+            PrivateSettlementPhaseV1::Commit => (
+                "v1/nexus/private-settlements/phases/commit-votes",
+                "private-settlement Commit vote failed",
+                "private-settlement Commit response is substituted",
+            ),
+        };
+        let url = join_torii_url(endpoint, route);
         let response = self.send_private_settlement_builder_v1(|| {
             Ok(self
-                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
+                .account_signed_request(HttpMethod::POST, url.clone(), request.encoded.clone())?
                 .header("Content-Type", APPLICATION_JSON)
                 .header("Accept", APPLICATION_JSON))
         })?;
-        let decoded: PrivateSettlementPhaseVoteResponseV1 =
-            Self::decode_private_settlement_response_v1(
-                &response,
-                "private-settlement Prepare vote failed",
-            )?;
-        validate_phase_vote_v1(&decoded.vote, &expected, authority)?;
-        if decoded.bundle_id != manifest.bundle_id
-            || decoded.payload_digest != payload_digest
-            || decoded.leg_ordinal != ordinal
+        if request.expected.phase == PrivateSettlementPhaseV1::Commit
+            && private_settlement_phase_rejected_v1(&response)
         {
-            return Err(eyre!("private-settlement Prepare response is substituted"));
+            return Err(eyre::Report::new(PrivateSettlementCommitVoteRejectedV1));
+        }
+        let decoded: PrivateSettlementPhaseVoteResponseV1 =
+            Self::decode_private_settlement_response_v1(&response, failure)?;
+        validate_phase_vote_v1(&decoded.vote, &request.expected, request.authority)?;
+        if decoded.bundle_id != request.expected.bundle_id
+            || decoded.payload_digest != request.payload_digest
+            || decoded.leg_ordinal != request.expected.leg_ordinal
+        {
+            return Err(eyre!("{substitution}"));
         }
         Ok(decoded)
     }
@@ -2551,24 +2596,14 @@ impl Client {
                 "private-settlement Prepare endpoints must match the four-validator roster"
             ));
         }
-        let ordinal = private_settlement_leg_ordinal_for_payload_v1(manifest, payload_digest)?;
-        let body = expected_phase_body_v1(
-            manifest,
-            ordinal,
-            authority,
-            PrivateSettlementPhaseV1::Prepare,
-            private_settlement_reserved_prepared_digest_v1(),
-        )?;
+        let request = self.encode_prepare_vote_v1(manifest, payload_digest, authority)?;
+        let body = &request.expected;
+        let ordinal = body.leg_ordinal;
         // The validated authority fixes this operation to four roster-indexed
         // requests. Every request is joined before any response is checked,
         // and no QC handoff starts until three roster-aligned votes verify.
         let responses = collect_private_settlement_committee_responses_v1(|index| {
-            self.request_private_settlement_prepare_vote_v1(
-                &committee_endpoints[index],
-                manifest,
-                payload_digest,
-                authority,
-            )
+            self.send_phase_vote_v1(&committee_endpoints[index], &request)
         })?;
         let mut votes = Vec::with_capacity(authority.validators.len());
         let mut responders = Vec::with_capacity(authority.validators.len());
@@ -2591,10 +2626,10 @@ impl Client {
         let selected = canonical_phase_vote_quorum_v1(&votes, &substituted, &[])
             .map_err(|error| admission.map_or(error, eyre::Report::new))?;
         let certificate = if let Some(certificate) = recovered {
-            validate_phase_certificate_v1(&certificate, &body, ordinal, authority)?;
+            validate_phase_certificate_v1(&certificate, body, ordinal, authority)?;
             certificate
         } else {
-            aggregate_phase_votes_v1(&body, ordinal, authority, selected)?
+            aggregate_phase_votes_v1(body, ordinal, authority, selected)?
         };
         // Every staged responder is asked; three exact acknowledgements suffice.
         let handoffs = collect_private_settlement_committee_responses_v1(|index| {
@@ -2785,6 +2820,16 @@ impl Client {
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseVoteResponseV1> {
         validate_private_settlement_endpoint_v1(endpoint)?;
+        let request = self.encode_commit_vote_v1(payload_digest, barrier, authority)?;
+        self.send_phase_vote_v1(endpoint, &request)
+    }
+
+    fn encode_commit_vote_v1<'a>(
+        &self,
+        payload_digest: Hash,
+        barrier: &PrivateSettlementPrepareBarrierV1,
+        authority: &'a PrivateSettlementCommitteeAuthorityV1,
+    ) -> Result<PhaseVoteRequest<'a>> {
         validate_prepare_barrier_v1(barrier)?;
         if barrier.manifest.sponsor() != &self.account {
             return Err(eyre!(
@@ -2805,31 +2850,14 @@ impl Client {
             payload_digest,
             barrier: barrier.clone(),
         };
-        let body = norito::json::to_vec(&request)
+        let encoded = norito::json::to_vec(&request)
             .wrap_err("failed to encode private-settlement Commit request")?;
-        let url = join_torii_url(endpoint, "v1/nexus/private-settlements/phases/commit-votes");
-        let response = self.send_private_settlement_builder_v1(|| {
-            Ok(self
-                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
-                .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON))
-        })?;
-        if private_settlement_phase_rejected_v1(&response) {
-            return Err(eyre::Report::new(PrivateSettlementCommitVoteRejectedV1));
-        }
-        let decoded: PrivateSettlementPhaseVoteResponseV1 =
-            Self::decode_private_settlement_response_v1(
-                &response,
-                "private-settlement Commit vote failed",
-            )?;
-        validate_phase_vote_v1(&decoded.vote, &expected, authority)?;
-        if decoded.bundle_id != barrier.manifest.bundle_id
-            || decoded.payload_digest != payload_digest
-            || decoded.leg_ordinal != ordinal
-        {
-            return Err(eyre!("private-settlement Commit response is substituted"));
-        }
-        Ok(decoded)
+        Ok(PhaseVoteRequest {
+            authority,
+            expected,
+            payload_digest,
+            encoded,
+        })
     }
 
     /// Fan out to all four validators, select exactly three Commit votes
@@ -2994,25 +3022,14 @@ impl Client {
                 "private-settlement Commit endpoints must match the four-validator roster"
             ));
         }
-        let ordinal =
-            private_settlement_leg_ordinal_for_payload_v1(&barrier.manifest, payload_digest)?;
-        let body = expected_phase_body_v1(
-            &barrier.manifest,
-            ordinal,
-            authority,
-            PrivateSettlementPhaseV1::Commit,
-            barrier.prepared_bundle_digest,
-        )?;
+        let request = self.encode_commit_vote_v1(payload_digest, barrier, authority)?;
+        let body = &request.expected;
+        let ordinal = body.leg_ordinal;
         let mut votes = Vec::with_capacity(authority.validators.len());
         let mut responders = Vec::with_capacity(authority.validators.len());
         let mut substituted = Vec::new();
         let responses = collect_private_settlement_committee_responses_v1(|index| {
-            self.request_private_settlement_commit_vote_v1(
-                &committee_endpoints[index],
-                payload_digest,
-                barrier,
-                authority,
-            )
+            self.send_phase_vote_v1(&committee_endpoints[index], &request)
         })?;
         let admission = committee_admission(&responses);
         let mut rejected = Vec::new();
@@ -3038,10 +3055,10 @@ impl Client {
         let selected = canonical_phase_vote_quorum_v1(&votes, &substituted, &rejected)
             .map_err(|error| admission.map_or(error, eyre::Report::new))?;
         let certificate = if let Some(certificate) = recovered {
-            validate_phase_certificate_v1(&certificate, &body, ordinal, authority)?;
+            validate_phase_certificate_v1(&certificate, body, ordinal, authority)?;
             certificate
         } else {
-            aggregate_phase_votes_v1(&body, ordinal, authority, selected)?
+            aggregate_phase_votes_v1(body, ordinal, authority, selected)?
         };
         // Every staged responder is asked; three exact acknowledgements suffice.
         let handoffs = collect_private_settlement_committee_responses_v1(|index| {
@@ -3734,6 +3751,24 @@ impl Client {
                     self.send_private_settlement_upload_v1(&endpoints[index], &request, &body),
                 )
             };
+            // The entire endpoint matrix was validated before dispatch. Prepare the
+            // original provisional bytes once per challenged leg, only on demand.
+            // Every endpoint still gets its own signed request and checked response.
+            let provisional = std::sync::LazyLock::new(|| {
+                self.encode_private_settlement_availability_request_v1(material)
+            });
+            let rehydrate = |index: usize| -> Result<_> {
+                let bytes = provisional.as_ref().map_err(|error| *error)?;
+                let hydrated = self.send_private_settlement_availability_request_v1(
+                    &endpoints[index],
+                    material,
+                    bytes,
+                )?;
+                if hydrated.share.signer != material.committee_authority.validators[index] {
+                    return Ok(None);
+                }
+                upload(index).map(Some)
+            };
             if let Some(uploads) = members {
                 // A failed upload here is no failure: only its definitive answer is kept. A
                 // challenge rehydrates a listed member at most once, and only after an upload
@@ -3750,16 +3785,7 @@ impl Client {
                                 && !error.is::<PrivateSettlementLegUploadConflictV1>()
                                 && !error.is::<PrivateSettlementAdmissionError>() =>
                         {
-                            let hydrated = self.request_private_settlement_availability_share_v1(
-                                &endpoints[index],
-                                material,
-                            )?;
-                            if hydrated.share.signer
-                                != material.committee_authority.validators[index]
-                            {
-                                return Ok(None);
-                            }
-                            upload(index).map(Some)
+                            rehydrate(index)
                         }
                         answered => answered.map(Some),
                     }
@@ -3795,12 +3821,7 @@ impl Client {
                     if !rehydratable.contains(&index) {
                         return Ok(None);
                     }
-                    let hydrated = self
-                        .request_private_settlement_availability_share_v1(&endpoints[index], material)?;
-                    if hydrated.share.signer != material.committee_authority.validators[index] {
-                        return Ok(None);
-                    }
-                    upload(index).map(Some)
+                    rehydrate(index)
                 })?;
                 for result in rehydrated {
                     match result {
@@ -8673,6 +8694,84 @@ mod tests {
         // Four calls of four requests each, and the fresh Commit collector's best-effort
         // custody read of four more before its votes.
         assert_eq!(requests.lock().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn each_phase_fans_out_exact_bytes_with_distinct_member_signatures() {
+        let client = client_with_base_url(base_url());
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let leg = &barrier.manifest.legs[0];
+        let (authority, _) = finalization_authority_v1(leg.route, 0);
+        let endpoints = committee_endpoint_fixture_v1();
+        let payload_digest = leg.payload_digest;
+        let prepare = norito::json::to_vec(&PrivateSettlementPrepareVoteRequestV1 {
+            manifest: barrier.manifest.clone(),
+            payload_digest,
+        })
+        .unwrap();
+        let commit = norito::json::to_vec(&PrivateSettlementCommitVoteRequestV1 {
+            payload_digest,
+            barrier: barrier.clone(),
+        })
+        .unwrap();
+        let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let response = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header("Content-Type", APPLICATION_JSON)
+            .body(
+                norito::json::to_vec(&ErrorEnvelope::new(
+                    "private_settlement_phase_rejected",
+                    "rejected",
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        with_mock_http(respond_with(&snapshots, response), |transport| {
+            let client = client.clone().with_test_http_transport(transport);
+            let result = client.certify_private_settlement_prepare_v1(
+                &endpoints,
+                &barrier.manifest,
+                payload_digest,
+                &authority,
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .is::<PrivateSettlementPhaseQuorumError>()
+            );
+            let result = client.certify_private_settlement_commit_v1(
+                &endpoints,
+                payload_digest,
+                &barrier,
+                &authority,
+            );
+            assert!(
+                result
+                    .unwrap_err()
+                    .is::<PrivateSettlementPhaseQuorumError>()
+            );
+        });
+        let snapshots = snapshots.lock().unwrap();
+        let mut nonces = BTreeSet::new();
+        for (path, encoded) in [("prepare-votes", prepare), ("commit-votes", commit)] {
+            let mut members = BTreeSet::new();
+            for req in snapshots.iter().filter(|r| r.url.path().ends_with(path)) {
+                assert_eq!(req.body, encoded);
+                assert_canonical_account_signed_request(&client, req);
+                let nonce = req
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(HEADER_NONCE))
+                    .unwrap();
+                assert!(nonces.insert(nonce.1.clone()));
+                assert!(members.insert(req.url.port()));
+            }
+            assert_eq!(
+                members,
+                endpoints.iter().map(Url::port).collect::<BTreeSet<_>>()
+            );
+            assert_eq!(members.len(), 4);
+        }
     }
 
     #[test]

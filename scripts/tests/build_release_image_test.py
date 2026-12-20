@@ -436,7 +436,35 @@ def test_optional_stock_inventory_requires_exact_prebuilt_packages(
     assert "BINARIES=" + " ".join(inventory) in builds[0]
 
 
-@pytest.mark.parametrize("dockerfile", ["Dockerfile", "Dockerfile.cross"])
+def test_cross_build_fetches_the_same_locked_workspace_as_native_images() -> None:
+    # Cargo resolves every workspace member and path dependency before building
+    # binaries. Kagami also embeds assets from outside crate directories.
+    source = (REPO_ROOT / "Dockerfile.cross").read_text()
+    fetch = source.index("cargo fetch --locked")
+    assert source.index("COPY . /app/") < fetch
+    assert source.index("xx-cargo build --locked") > fetch
+
+
+def test_aggregate_image_requires_the_nexus_daemon(tmp_path: Path) -> None:
+    inputs = _fixture(tmp_path)
+    result = _run(
+        tmp_path / "out",
+        *inputs,
+        inventory={"iroha3d_taira": "irohad", "sorafs_external_software_signer": "irohad"},
+    )
+    assert result.returncode != 0
+    assert "binary inventory for config nexus must include iroha3d" in result.stderr
+    assert not inputs[-1].exists()
+
+
+def test_alpine_installs_the_target_for_the_repository_toolchain() -> None:
+    source = (REPO_ROOT / "Dockerfile.musl").read_text()
+    setup = source.index("rustup target add x86_64-unknown-linux-musl")
+    assert source.index("WORKDIR /iroha") < source.index("COPY rust-toolchain.toml") < setup
+    assert setup < source.index("cargo build --locked")
+
+
+@pytest.mark.parametrize("dockerfile", ["Dockerfile", "Dockerfile.cross", "Dockerfile.musl"])
 @pytest.mark.parametrize(
     "sealed,canonical,accepted",
     [

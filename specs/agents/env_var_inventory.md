@@ -2,7 +2,7 @@
 
 _Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_
 
-Total references: **1376** · Unique variables: **386**
+Total references: **1374** · Unique variables: **386**
 
 ## ACCOUNT_QR_PROOF_CLASSES (test: 1)
 
@@ -211,7 +211,7 @@ Total references: **1376** · Unique variables: **386**
 
 - test: integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs — `&& std::env::var("CARGO_INCREMENTAL").ok().as_deref() == Some("0")`
 
-## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 2, prod: 53, test: 603, tool: 6)
+## CARGO_MANIFEST_DIR (bench: 3, build: 4, example: 2, prod: 53, test: 602, tool: 6)
 
 - prod: crates/build-support/src/lib.rs — `let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").ok()?);`
 - prod: crates/connect_norito_bridge/src/bin/swift_parity_regen.rs — `Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -812,7 +812,6 @@ Total references: **1376** · Unique variables: **386**
 - test: integration_tests/src/kagami.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/src/sorafs_gateway_capability_refusal.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/sorafs_gateway/capability_refusal")`
 - test: integration_tests/src/sorafs_gateway_conformance.rs — `PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
-- test: integration_tests/tests/alias_registry_bootstrap_network.rs — `let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/kagemusha_network_setup/continuation/issuer/provisioning.rs — `let repository = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/kagemusha_network_setup/continuation/issuer/provisioning/scopes/tests.rs — `let base = Path::new(env!("CARGO_MANIFEST_DIR"))`
 - test: integration_tests/tests/kagemusha_network_setup/continuation/issuer/provisioning/tests.rs — `let base = Path::new(env!("CARGO_MANIFEST_DIR"))`
@@ -1563,10 +1562,9 @@ Total references: **1376** · Unique variables: **386**
 - test: integration_tests/tests/support/native_amx_harness.rs — `permits >= 3 && std::env::var_os("IROHA_TEST_SERIALIZE_NETWORKS").is_none(),`
 - test: integration_tests/tests/tides_independent_roots.rs — `permits >= 2 && std::env::var_os("IROHA_TEST_SERIALIZE_NETWORKS").is_none(),`
 
-## IROHA_TEST_SKIP_BUILD (test: 2)
+## IROHA_TEST_SKIP_BUILD (test: 1)
 
 - test: integration_tests/src/binary_resolver.rs — `std::env::var("IROHA_TEST_SKIP_BUILD").ok().as_deref(),`
-- test: integration_tests/tests/alias_registry_bootstrap_network.rs — `std::env::var("IROHA_TEST_SKIP_BUILD").as_deref() == Ok("1"),`
 
 ## IROHA_TEST_USE_DEFAULT_EXECUTOR (test: 2)
 

@@ -238,8 +238,8 @@ selecting credential zero. `loadRuntime` qualifies the complete proof-source gra
 using those retained originals. Enrollment begin, authorize and E5 retention carry the same
 account key. Missing artifacts remain unavailable without losing enrollment custody.
 
-E1 refusals use the closed `u16` codes 1–12 of the design's §2.4 table, relayed by BPNG
-Core unchanged and never replaced by free text. `KagemushaWalletEnrollmentRefusalV1`
+E1 refusals use the closed `u16` codes 1–12 of the design's §2.4 table. The service
+relays the issuer's code unchanged without substituting free text. `KagemushaWalletEnrollmentRefusalV1`
 names each code, and its `holderClass` (`phone`, `app`, `attempt` or `account`) says what
 the holder can do; the app owns the wording. `init(relayedCode:)` admits a code only when
 Native's closed table (`connect_norito_kagemusha_wallet_enrollment_refusal_v1`) and this
@@ -715,7 +715,7 @@ let feePayment = FeePaymentIntent.authority(chargeLimits: [], gasLimit: nil)
 let toriiAuth = try ToriiClientAuthentication.bearerToken(
     walletToken,
     accountId: accountId,
-    dataspaceId: "mibank.paynet"
+    dataspaceId: "banka.paynet"
 )
 let torii = ToriiClient(
     baseURL: toriiURL,

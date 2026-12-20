@@ -242,19 +242,21 @@ public chain identity:
 kagami sora-network generate --profile nexus --peers 4 --out-dir ./nexus
 ```
 
-Docker Compose from one authoritative prepared bundle:
+For Docker Compose v2 on Linux, run these commands from the repository root.
+The helper uses the image's own Kagami to prepare four validators in a new,
+private directory. Substitute a local candidate tag to test your own build.
 
 ```bash
-kagami localnet generate \
-  --peers 4 \
-  --out-dir ./localnet
-kagami docker \
-  --peers 4 \
-  --config-dir ./localnet \
-  --image hyperledger/iroha:dev \
-  --out-file docker-compose.yml
-docker compose -f docker-compose.yml up
+docker pull hyperledger/iroha:dev
+bash scripts/check_docker_compose.sh --prepare "$HOME/iroha-compose" hyperledger/iroha:dev
+cd "$HOME/iroha-compose"
+docker compose up --no-build --pull never --wait --wait-timeout 180
 ```
+
+Run `docker compose down` in the same directory to stop the validators. Reuse
+the project for restarts. Its `localnet/` directory contains the keys and
+consensus history. See [Compose preparation](docs/swarm.md#prepare-a-localnet)
+for the underlying commands and file ownership requirements.
 
 `localnet generate` uses operating-system-random keys by default and refuses a non-empty
 output directory. Pass `--seed` only for reproducible development fixtures.
@@ -394,12 +396,6 @@ into the output directory.
   scripts emit only exact mode-`0600` process records and reject legacy
   pidfiles; `kagami sora-network validate-beacon-launch` validates one isolated
   post-DKG Taira peer launch for them
-- `--profile dataspace --private-dataspace bpng` generates the isolated BPNG
-  physical dataspace `8648377547929788715` on local lane `5`, its
-  four-validator restricted manifest, and paid `bpng` and `mibank.bpng`
-  namespaces in genesis before signing. The preset assigns no public Taira
-  allocation. BPNG application contracts, fee sponsorship and application
-  service provisioning remain separate unfinished work.
 - Names its files like `kagami localnet generate` (`peerN.toml` beside the
   signed genesis artifacts), so `kagami docker` accepts either. Its validator
   configs are flat: they keep inline identities and explicit state paths

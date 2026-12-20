@@ -229,7 +229,7 @@ impl PreparedStartup {
             live_query_store.into_inert_handle()
         } else {
             let (handle, child) = live_query_store.start();
-            supervisor.monitor(child);
+            supervisor.monitor_named("live_queries", child);
             handle
         };
         let telemetry_profile = if emergency_fast {

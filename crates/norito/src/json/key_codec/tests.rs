@@ -40,6 +40,33 @@ fn tuple_key_spellings_and_roundtrips() {
 }
 
 #[test]
+fn text_tuples_leave_extra_separators_in_the_last_field() {
+    roundtrip((String::new(), "a\u{1f}b".to_owned()));
+    roundtrip((String::new(), String::new(), "\u{1f}".to_owned()));
+    assert!(matches!(
+        <(String, String, u16)>::decode_json_key("a\u{1f}b\u{1f}1\u{1f}2"),
+        Err(json::Error::Message(message)) if message.contains("1\u{1f}2")
+    ));
+}
+
+#[test]
+fn ordinary_coordinates_accept_a_key_without_a_checked_writer() {
+    struct Ordinary;
+    impl JsonKeyCodec for Ordinary {
+        fn encode_json_key(&self, out: &mut String) {
+            assert!(out.is_empty());
+            json::write_json_string("a\u{1f}b", out);
+        }
+        fn decode_json_key(_: &str) -> Result<Self, json::Error> {
+            unreachable!()
+        }
+    }
+    let mut out = String::from("{");
+    (Ordinary, 0, 7).encode_json_key(&mut out);
+    assert_eq!(out, r#"{"\"a\\u001fb\"\u001f0\u001f7""#);
+}
+
+#[test]
 fn malformed_scalar_keys_are_rejected() {
     for invalid in ["", "-1", "18446744073709551616", "x"] {
         assert!(u64::decode_json_key(invalid).is_err(), "{invalid:?}");

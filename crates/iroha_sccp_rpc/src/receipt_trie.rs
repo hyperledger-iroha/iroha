@@ -64,7 +64,7 @@ fn compact(nibbles: &[u8], leaf: bool) -> Vec<u8> {
     }
     out
 }
-fn bytes_prefix(length: usize, list: bool) -> Vec<u8> {
+pub(crate) fn bytes_prefix(length: usize, list: bool) -> Vec<u8> {
     if length < 56 {
         return vec![
             (if list { 0xc0 } else { 0x80 })

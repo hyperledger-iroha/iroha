@@ -25,7 +25,6 @@ use crate::{
 };
 
 const ROUTE: &str = iroha_torii_shared::route_catalog::core::GAME_SESSION_PROOF.path();
-const TABLE: &str = "world.game_sessions";
 
 fn unavailable() -> Error {
     Error::AppServiceUnavailable {
@@ -103,12 +102,15 @@ pub(crate) async fn handler(
             }
             // Invitation games are unlisted but have the same existing exact-id
             // visibility. A missing session does not produce an absence proof.
-            let Some(session) = view.world().game_sessions().get(&id) else {
-                return Ok(axum::http::StatusCode::NOT_FOUND.into_response());
-            };
-            if session.session_id != id || &session.network_id != view.network_id() {
-                return Err(unavailable());
-            }
+            let table = with_game_sessions!(view.world(), |sessions, table| {
+                let Some(session) = sessions.get(&id) else {
+                    return Ok(axum::http::StatusCode::NOT_FOUND.into_response());
+                };
+                if session.session_id != id || &session.network_id != view.network_id() {
+                    return Err(unavailable());
+                }
+                table
+            });
             let height = u64::try_from(view.height()).map_err(|_| unavailable())?;
             let tip = norito::core::with_decode_limits_scope(decode_limits, || {
                 crate::native_projection_response::current_global_tip(
@@ -121,11 +123,11 @@ pub(crate) async fn handler(
             drop(view);
 
             let _selector = budget
-                .try_reserve_bytes(TABLE.len() + Hash::LENGTH)
+                .try_reserve_bytes(table.len() + Hash::LENGTH)
                 .map_err(|_| capacity())?;
             let mut key = Vec::with_capacity(Hash::LENGTH);
             norito::codec::encode_adaptive_into(&id, &mut key).map_err(|_| unavailable())?;
-            let keys = [(TABLE.to_owned(), key)];
+            let keys = [(table.to_owned(), key)];
             // State rejoins the independently certified block hash and result to
             // its current publication. A moving tip or unsupported profile fails.
             let proof = state
@@ -136,7 +138,7 @@ pub(crate) async fn handler(
             };
             if proof.height != height
                 || proof.block_hash != tip.block_hash()
-                || row.position.table != TABLE
+                || row.position.table != table
                 || row.position.key != keys[0].1
             {
                 return Err(unavailable());
@@ -149,16 +151,19 @@ pub(crate) async fn handler(
                 .map_err(crate::app_auth::authorization_view_error)?;
             if u64::try_from(public.height()).ok() != Some(height)
                 || public.block_hashes().last() != Some(&proof.block_hash)
+                || !iroha_core::runtime::keyed_state::selected(public.world().runtime_selection())
             {
                 return Err(unavailable());
             }
-            let session = public
-                .world()
-                .game_sessions()
-                .get(&id)
-                .ok_or_else(unavailable)?;
             let original = row.value.as_deref().ok_or_else(unavailable)?;
-            norito::codec::verify_exact_payload(session, original).map_err(|_| unavailable())?;
+            with_game_sessions!(public.world(), |sessions, current_table| {
+                if current_table != table {
+                    return Err(unavailable());
+                }
+                let session = sessions.get(&id).ok_or_else(unavailable)?;
+                norito::codec::verify_exact_payload(session, original)
+                    .map_err(|_| unavailable())?;
+            });
             drop(public);
             let mut body =
                 crate::native_projection_response::encode(&*proof, format, maximum, &budget)?;

@@ -10,22 +10,27 @@
 // committed. The printer ran twice at the base with byte-identical output. No input used
 // live entropy: auditor signing keys came from fixed Ed25519 seeds, auditor encryption keys
 // from fixed public bytes, and every height, salt, identifier and commitment was fixed. The
-// constants below are the base values, never values rebuilt at this revision: the audit
-// policy digests were computed by base code over the base policy layout.
+// constants below come from the base, including the active instruction implementation.
+// The base code computed the audit policy digests over the base policy layout.
 //
 // Recapture rule: do not regenerate this snapshot at a later revision. Recapture it with
 // the saved printer at a new series base only if the zero-drift layout control shows a
 // World layout change at that base.
 //
 // The snapshot is the full `to_json` form of the base World, so it holds every member the
-// base had, installed or not. The controller, priced swap, SCCP risk and public padding tables
-// are uninstalled under the base selection and absent from the snapshot. The test
+// base had, installed or not. The controller, replay session, priced swap, SCCP risk and public
+// padding tables are uninstalled under the base selection and absent from the snapshot. The test
 // reads each such member as its empty default and re-encodes the World without it, as a
 // release reads a snapshot written before the addition (`specs/live_runtime_upgrades.md`
 // §5.5).
 
+use crate::state::world_projection::WorldStateAccumulator;
+
 const BASE_WORLD: &str =
     include_str!("../../tests/fixtures/private_settlement_rotated_pool_world.json");
+// iroha.baseline at the series base, before the account commitment cutover.
+const BASE_INSTRUCTION_IMPLEMENTATION: &str =
+    "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1";
 const BASE_POOL_KEY: &str = "4e525430000011e2759b6a67ce2d302bfa33fcb3bb0d0054000000000000005548b0a0f14b4b4702310908290000000000000005042900000020290862985304ae5405874a56ad9f595928c7fe6322e2f5e78621434c536b7a7f21205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 const BASE_GOVERNANCE_ROW: &str = "4e52543000004ed0528dd8830465dd26a968d67d2a31004a01000000000000cc1cd765c279ee86020101310908290000000000000005042900000020290862985304ae5405874a56ad9f595928c7fe6322e2f5e78621434c536b7a7f21205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a20128721545920052814ebad04402702900490a67092298e853cb5e88692bced35209d06c9a491f1a8fe2b9000acc43dd6f91a9aae7bb06e07e1a2d11740c49a2da30802000000000000001408020000000000000008f4010000000000000100201876733d3268561ecdde293f74add84888b59eac4165561cc9073b022ac8f5157201000000000000006920192ee3eee3256c80820a4145b130132473ba831c14fd1e04a09045998c8cdba90801000000000000001d0801000000000000000805000000000000000a0108f40100000000000020cf344d868e32f0b9b053938a706a4dc5005230f88f5b7c9c4b1a8d2f03479825";
 const BASE_POOL_ROW: &str = "4e525430000003bde7af1004efd7b809366cece7b60100f7000000000000002feb9b0ced8d0047020101310908290000000000000005042900000020290862985304ae5405874a56ad9f595928c7fe6322e2f5e78621434c536b7a7f21205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a201876733d3268561ecdde293f74add84888b59eac4165561cc9073b022ac8f51508010000000000000021203d324d0724df83772a6be99b7e9119f6a94be43d64fa7907e0f21447efec954a080100000000000000420140018a01a301b201c601d40103011c01ab01c5010c019301800192017a0183013c01dc01f1012701450119014b012801eb014e017601d90186014101f901130140080000000000000000";
@@ -72,6 +77,16 @@ fn omit_members_added_after_the_base(map: &mut SnapshotJsonMap<'_>) -> Vec<&'sta
 fn written_without(world: &World, added: &[&str]) -> String {
     let encoded = json::to_json(world).expect("re-serialize the restored World");
     let members = json_object_members(&encoded).expect("the World is one JSON object");
+    for &member in added {
+        let restored = members
+            .iter()
+            .find_map(|&(key, raw)| (key == member).then_some(raw));
+        assert_eq!(
+            restored,
+            Some(world_member_default(member).expect("an added member has an empty default")),
+            "uninstalled {member} must be empty before omission"
+        );
+    }
     let written: Vec<String> = members
         .iter()
         .filter(|(key, _)| !added.contains(key))
@@ -103,6 +118,7 @@ fn frozen_pool_fields() -> (SnapshotJsonMap<'static>, Vec<&'static str>) {
             "private_swap_head_locks",
             "private_swap_pools",
             "private_swap_transitions",
+            "replay_game_sessions",
             "sccp_release_at",
             "sccp_risk",
         ],
@@ -113,9 +129,6 @@ fn frozen_pool_fields() -> (SnapshotJsonMap<'static>, Vec<&'static str>) {
 
 #[test]
 fn rotated_pool_startup_refuses_the_retired_native_definition() {
-    // iroha.baseline at the series base. The account commitment cutover
-    // changes its identity (specs/account_id_commitment.md §9.2).
-    const BASE_NATIVE: &str = "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1";
     let ivm = IVM::new(0);
     let (map, _) = frozen_pool_fields();
     let result = parse_world(
@@ -130,7 +143,7 @@ fn rotated_pool_startup_refuses_the_retired_native_definition() {
     );
     match result {
         Err(StateRestoreError::RuntimeUnsupported(id)) => {
-            assert_eq!(hex::encode(id.0), BASE_NATIVE)
+            assert_eq!(hex::encode(id.0), BASE_INSTRUCTION_IMPLEMENTATION)
         }
         Err(error) => panic!("unexpected refusal of frozen World: {error}"),
         Ok(_) => panic!("retired native definition accepted at startup"),
@@ -142,7 +155,7 @@ fn rotated_pool_world_from_base_replays() {
     let ivm = IVM::new(0);
     let (map, added) = frozen_pool_fields();
     // Only inspect the frozen projection here. Startup support is checked above.
-    let mut restored = decode_world_fields(
+    let restored = decode_world_fields(
         &iroha_allocation::AllocationBudget::new(
             iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
         ),
@@ -164,6 +177,85 @@ fn rotated_pool_world_from_base_replays() {
         "the base World re-encodes byte for byte"
     );
 
+    assert_rotated_pool(&restored);
+
+    // The restricted records behind both revisions still self-authenticate: their
+    // governance digests recompute to the base values bound in the restored lineage.
+    for (record, digest) in [
+        (BASE_FIRST_GOVERNANCE_RECORD, BASE_FIRST_GOVERNANCE_DIGEST),
+        (BASE_SECOND_GOVERNANCE_RECORD, BASE_SECOND_GOVERNANCE_DIGEST),
+    ] {
+        let bytes = hex::decode(record).expect("base record hex");
+        let decoded: iroha_data_model::nexus::PrivateSettlementPoolGovernanceV1 =
+            norito::decode_from_bytes(&bytes).expect("the base restricted record decodes");
+        decoded
+            .validate()
+            .expect("the base restricted record self-authenticates");
+        assert_eq!(
+            hex32(
+                decoded
+                    .computed_governance_digest()
+                    .expect("recompute the governance digest")
+            ),
+            digest
+        );
+        assert_eq!(
+            norito::to_bytes(&decoded).expect("re-encode the base record"),
+            bytes,
+            "the base restricted record re-encodes byte for byte"
+        );
+    }
+
+    // Recompute the complete World state root from the restored rows.
+    let block = restored.block();
+    let captured =
+        WorldStateAccumulator::capture(&block).expect("cold capture of the restored World");
+    assert_eq!(
+        &captured,
+        block.state_accumulator.get(),
+        "the base accumulator still describes the restored World"
+    );
+    assert_eq!(captured.entries(), BASE_WORLD_ENTRIES);
+    assert_eq!(
+        hex32(
+            captured
+                .root(block.runtime_selection.get())
+                .expect("World root under the stored selection")
+        ),
+        BASE_WORLD_ROOT,
+        "the World state root of the base snapshot is unchanged"
+    );
+}
+
+#[test]
+fn rotated_pool_world_from_base_replays_with_current_selection() {
+    // Start with a fresh World. Only the three pinned settlement tables are test inputs.
+    let mut source =
+        SnapshotJsonMap::parse_world_fixture(BASE_WORLD).expect("parse the base World");
+    let mut current = World::default();
+    current.private_settlement_governance =
+        take_required(&mut source, "private_settlement_governance").unwrap();
+    current.private_settlement_pools =
+        take_required(&mut source, "private_settlement_pools").unwrap();
+    current.private_settlement_roots =
+        take_required(&mut source, "private_settlement_roots").unwrap();
+    let captured = WorldStateAccumulator::capture(&current.block()).expect("capture current World");
+    current.state_accumulator = Cell::new(captured);
+    let restored = decode_world_component_for_testing(&current)
+        .expect("the current release restores the populated pool");
+    assert_rotated_pool(&restored);
+    assert_eq!(
+        json::to_json(&restored).unwrap(),
+        json::to_json(&current).unwrap()
+    );
+    let block = restored.block();
+    assert_eq!(
+        &WorldStateAccumulator::capture(&block).expect("recapture restored World"),
+        block.state_accumulator.get()
+    );
+}
+
+fn assert_rotated_pool(restored: &World) {
     let governance = restored.private_settlement_governance.view();
     let pools = restored.private_settlement_pools.view();
     let roots = restored.private_settlement_roots.view();
@@ -219,82 +311,4 @@ fn rotated_pool_world_from_base_replays() {
     assert_eq!(head_epoch, BASE_HEAD_EPOCH);
     assert_eq!(frame_hex(&head_root), BASE_HEAD_ROOT);
     drop((governance, pools, roots));
-
-    // The restricted records behind both revisions still self-authenticate: their
-    // governance digests recompute to the base values bound in the restored lineage.
-    for (record, digest) in [
-        (BASE_FIRST_GOVERNANCE_RECORD, BASE_FIRST_GOVERNANCE_DIGEST),
-        (BASE_SECOND_GOVERNANCE_RECORD, BASE_SECOND_GOVERNANCE_DIGEST),
-    ] {
-        let bytes = hex::decode(record).expect("base record hex");
-        let decoded: iroha_data_model::nexus::PrivateSettlementPoolGovernanceV1 =
-            norito::decode_from_bytes(&bytes).expect("the base restricted record decodes");
-        decoded
-            .validate()
-            .expect("the base restricted record self-authenticates");
-        assert_eq!(
-            hex32(
-                decoded
-                    .computed_governance_digest()
-                    .expect("recompute the governance digest")
-            ),
-            digest
-        );
-        assert_eq!(
-            norito::to_bytes(&decoded).expect("re-encode the base record"),
-            bytes,
-            "the base restricted record re-encodes byte for byte"
-        );
-    }
-
-    // Recompute the complete World state root from the restored rows.
-    let block = restored.block();
-    let captured = crate::state::world_projection::WorldStateAccumulator::capture(&block)
-        .expect("cold capture of the restored World");
-    assert_eq!(
-        &captured,
-        block.state_accumulator.get(),
-        "the base accumulator still describes the restored World"
-    );
-    assert_eq!(captured.entries(), BASE_WORLD_ENTRIES);
-    assert_eq!(
-        hex32(
-            captured
-                .root(block.runtime_selection.get())
-                .expect("World root under the stored selection")
-        ),
-        BASE_WORLD_ROOT,
-        "the World state root of the base snapshot is unchanged"
-    );
-    drop(block);
-
-    // A newly constructed World selects this release. Exercise ordinary restore
-    // with the same three settlement tables, without importing any old selection.
-    let mut current = World::default();
-    std::mem::swap(
-        &mut current.private_settlement_governance,
-        &mut restored.private_settlement_governance,
-    );
-    std::mem::swap(
-        &mut current.private_settlement_pools,
-        &mut restored.private_settlement_pools,
-    );
-    std::mem::swap(
-        &mut current.private_settlement_roots,
-        &mut restored.private_settlement_roots,
-    );
-    {
-        let mut block = current.block();
-        let captured = crate::state::world_projection::WorldStateAccumulator::capture(&block)
-            .expect("capture current World");
-        *block.state_accumulator.get_mut() = captured;
-        block.commit();
-    }
-    let reopened = decode_world_component_for_testing(&current)
-        .expect("restore rotated pool rows under the current selection");
-    assert_eq!(
-        json::to_json(&reopened).unwrap(),
-        json::to_json(&current).unwrap(),
-        "current rotated-pool World re-encodes byte for byte"
-    );
 }

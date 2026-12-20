@@ -116,14 +116,21 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   until it is declared. Every baseline instruction's payload layout is pinned too
   (`runtime_baseline_instruction_layouts.tsv`, checked by `iroha_data_model`'s
   `baseline_instruction_layouts_stay_frozen`), because an interface descriptor names only the
-  payload's nominal type: a changed layout under an unchanged wire ID fails that pin. The pin holds
-  the baseline layouts this release brings to Taira. They match a660d601da, which founded Taira's
-  selection, except `iroha.register` and `RegisterSmartContractCode`. Those reach trigger filters,
-  which gained `RuntimeRejectionV1::MalformedPayload` and the `ContainmentReviewed` and
-  `ContainmentResolved` bits of `RuntimeUpgradeEventSet`. Both additions are appended, so every
-  payload a660d601da wrote still decodes. a660d601da cannot decode a payload that uses them, and
-  its peers fail this release's handshake (`ConsensusConfigCaps`), so Taira's validators switch to
-  this release together. `iroha.kagemusha.wallet.ledger.v1` likewise gained three appended
+  payload's nominal type. The test authenticates the entire 410-row capture and compares every
+  wire ID and layout in order. `CommitGameCheckpointV1` still carries the two-field
+  `SignedGameCheckpointV1`. `iroha.game.stock_replay.v1` adds the independent
+  `CommitStockCheckpointV1` interface, `SignedStockCheckpointV1` payload with a required
+  replay vector and `world.replay_game_sessions` storage. The implementation binds the
+  [Stock source descriptor](../crates/iroha_data_model/src/game/stock_profile_v1.txt).
+  Publishing or staging these definitions leaves original sessions authoritative.
+  The [Taira deployment decision](account_id_commitment.md#92-owner-decision-and-taira)
+  preserves its installed selection.
+
+  Earlier trigger changes affected `iroha.register` and `RegisterSmartContractCode`. Their
+  trigger filters gained `RuntimeRejectionV1::MalformedPayload` and the `ContainmentReviewed`
+  and `ContainmentResolved` bits of `RuntimeUpgradeEventSet`. Those additions preserved the
+  earlier tags. Build a660d601da cannot decode a payload using those additions.
+  `iroha.kagemusha.wallet.ledger.v1` likewise gained three appended
   actions, the native-suffix Unload stages `SuffixUnloadBegin`, `SuffixUnloadAppend` and
   `SuffixUnloadFinalize` (wire tags 11–13); its earlier actions keep their tags and bytes, and the
   stages keep their rows in the installed `world.kagemusha_wallet_ledger` table, so they need no
@@ -621,8 +628,24 @@ are refused as before.
 The Core migration tests exercise bounded copying, cutover, draining and retirement with
 a fixture adapter. The State publication tests cover suspension and retry of the same
 barrier journal, including rollback of partial writes and preservation of completed
-callbacks. No production migration is declared. Each production adapter still needs
-qualified retry handling and a resource budget for its callbacks and scratch space.
+callbacks.
+
+The universal root can stage `iroha.game.stock_replay_migration.v1` after selecting
+`iroha.runtime.lifecycle.v1`. Parliament governs each step. The native adapter copies
+up to two `world.game_sessions` rows per stage in session hash order. It preserves the
+checkpoint and signatures, adds an empty replay vector to an existing certificate and
+rejects a predecessor claiming Stock history. The committed cursor is a canonical Norito
+hash. The barrier mirrors touched rows including deletions. Cutover activates the Stock
+interface and replaces every selected native implementation declaring the old table
+in one change set. Incompatible closures, unresolved implementation restrictions or
+unstaged rows prevent cutover. Draining removes at most two old rows per stage.
+Retiring storage leaves historical definitions published. Removing their code still
+requires drained obligations and the authenticated startup floor above last use.
+
+`FindGameSessionById` retains its original result for ordinary sessions. After cutover
+`FindReplayGameSessionById` serves the selected row including any signed Stock prefix.
+The public proof and by-ID routes read the same authoritative table. A staged row
+cannot stand in for an active one.
 
 A storage definition names the definition a release founded or added the field with. A field
 whose definition an identity cutover replaced is migrated by a migration compiled against the
@@ -1095,8 +1118,9 @@ changes, role creation and role deletion retain the same owner check; a native h
 enforces it when a user executor dispatches the instruction. Ownership alone grants no read
 access, and existing tokens remain effective until revoked.
 
-The catalog compiles distinct successors for its exact baseline, lifecycle, Ironwood and
-Ironwood/lifecycle bundles. Each preserves its predecessor's interfaces, storage, services,
+The catalog compiles distinct successors for the exact baseline, lifecycle, Ironwood,
+Ironwood/lifecycle and signed child foundation bundles. The child composition retains
+the installed administrator service. Each preserves its predecessor's interfaces, storage, services,
 and containment. An unknown or partially rebound predecessor fails drafting. No storage is
 installed, no token is issued by activation, and a binary upgrade does not select the addition.
 Use the ordinary authenticated runtime draft, governance notice, provenance, validator

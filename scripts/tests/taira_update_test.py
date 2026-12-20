@@ -78,8 +78,7 @@ def fixture():
         'deployed':False, 'release_qualified':False, 'native_check_scope':'basic',
         'artifacts':[{'name':name,'package':package,'path':'/public/'+name,
                       'sha256':'b'*64,'size':2_000_000}
-            for name,package in [('iroha3d_taira','irohad'),('iroha','iroha_cli'),
-                                 ('kagami','iroha_kagami'),('sorafs-node','sorafs_node')]]}
+            for name, package in reversed(runner.UPDATE_BINARIES)]}
     prior={'schema':value['current']['plan_schema'], 'commit':value['current']['commit'],
         'network_id':value['network_id'], 'renderer_sha256':value['renderer_sha256'],
         'units':[{'role':role, 'after':base64.b64encode(installed_unit(role)).decode(),
@@ -193,12 +192,37 @@ def cli_argv(deployment_path,build_path,output):
 
 
 class CanonicalUpdateContractTests(unittest.TestCase):
+    def test_updater_installs_every_binary_from_the_release_builder(self):
+        import taira_release
+        import taira_disk_capacity
+        self.assertEqual(runner.retry.BINARY_ROLES, taira_disk_capacity.BINARY_ROLES)
+        self.assertEqual(tuple(runner.retry.BINARY_ROLES.values()), runner.UPDATE_NAMES)
+        build, _ = fixture()
+        selected = runner.validate_build(build, build['commit'])
+        self.assertEqual(tuple((row['name'], row['package']) for row in selected),
+                         taira_release.BINARIES)
+        for key, value in (('sha256', 'invalid'), ('size', -1), ('package', 'irohad')):
+            changed = copy.deepcopy(build)
+            next(row for row in changed['artifacts'] if row['name'] == 'sorafs-node')[key] = value
+            with self.assertRaisesRegex(RuntimeError, 'sorafs-node'):
+                runner.validate_build(changed, build['commit'])
+
+    def test_small_helpers_still_require_an_elf_header_and_daemon_keeps_its_floor(self):
+        build, _ = fixture()
+        for row in build['artifacts']:
+            limit = 1_000_001 if row['name'] == 'iroha3d_taira' else 64
+            row['size'] = limit - 1
+            with self.assertRaisesRegex(RuntimeError, row['name']):
+                runner.validate_build(build, build['commit'])
+            row['size'] = limit
+        self.assertEqual(len(runner.validate_build(build, build['commit'])), len(runner.UPDATE_NAMES))
+
     def test_preparation_scope_is_evidence_without_a_regression_deployment_gate(self):
         build, _ = fixture()
         for scope in ('build-only', 'basic', 'full'):
             with self.subTest(scope=scope):
                 selected = runner.validate_build(dict(build, native_check_scope=scope), build['commit'])
-                self.assertEqual([row['name'] for row in selected], ['iroha3d_taira', 'iroha', 'kagami'])
+                self.assertEqual([row['name'] for row in selected], list(runner.UPDATE_NAMES))
         for scope in ('unknown', None, False):
             with self.subTest(scope=scope), self.assertRaisesRegex(RuntimeError, 'maintained preparation'):
                 runner.validate_build(dict(build, native_check_scope=scope), build['commit'])
@@ -332,7 +356,7 @@ class CoordinatorTests(unittest.TestCase):
             self.assertEqual(plan['build_result_path'],str(result))
             self.assertEqual(plan['build_result_sha256'],runner.sha(result.read_bytes()))
             self.assertEqual(plan['deployment'],value)
-            self.assertEqual([row['name'] for row in plan['artifacts']],['iroha3d_taira','iroha','kagami'])
+            self.assertEqual([row['name'] for row in plan['artifacts']],list(runner.UPDATE_NAMES))
             self.assertEqual([row['role'] for row in plan['units']],value['roles'])
             self.assertEqual(stat.S_IMODE(output.stat().st_mode),0o600)
             prior=json.loads(Path(value['current']['local_plan']).read_bytes())
@@ -474,7 +498,7 @@ class CoordinatorTests(unittest.TestCase):
     def test_plan_selects_daemon_and_same_revision_cli_from_completed_build_and_exact_four_units(self):
         build, metadata = fixture()
         plan = plan_for(build, metadata)
-        self.assertEqual([a['name'] for a in plan['artifacts']], ['iroha3d_taira', 'iroha', 'kagami'])
+        self.assertEqual([a['name'] for a in plan['artifacts']], list(runner.UPDATE_NAMES))
         self.assertEqual(len(plan['units']), 4)
         for row in plan['units']:
             self.assertEqual(guest.replace_daemon(base64.b64decode(row['before']), row['role']),
@@ -1066,9 +1090,10 @@ class CoordinatorTests(unittest.TestCase):
             # Only a public executable header is needed for verification and fsync.
             fake = Path(directory) / 'daemon'
             fake.write_bytes(OVH_ELF)
+            release_paths = {guest.DAEMON.with_name(name) for name in runner.UPDATE_NAMES}
             original_open = guest.os.open
             stack.enter_context(patch.object(guest.os, 'open', side_effect=lambda path, flags, *a:
-                                            original_open(fake if path in (guest.DAEMON, guest.CLI, guest.KAGAMI) else path, flags, *a)))
+                                            original_open(fake if path in release_paths else path, flags, *a)))
             stack.enter_context(patch.object(guest, 'sync'))
             capacity_calls = [0]
             def capacity(*args):
@@ -2245,8 +2270,8 @@ class FailedStartChainTests(unittest.TestCase):
             self.assertNotEqual(entries[-1][1]['checkpoint-stopped.json'][0]['invocation_id'],
                                 entries[-1][1]['checkpoint-stopped.json'][0]['proof_invocation_id'])
 
-    def test_same_commit_binary_identity_is_enforced_for_all_three_artifacts(self):
-        for index in (0, 1, 2):
+    def test_same_commit_binary_identity_is_enforced_for_all_release_artifacts(self):
+        for index in range(len(runner.UPDATE_NAMES)):
             for field, value in (('sha256', 'd' * 64), ('size', 2_000_001), ('package', 'foreign')):
                 with self.subTest(index=index, field=field), tempfile.TemporaryDirectory() as temporary:
                     build, prior, chain, _ = failed_chain_fixture(temporary)
@@ -2256,7 +2281,7 @@ class FailedStartChainTests(unittest.TestCase):
                     remote.assert_not_called()
 
     def test_nonadjacent_source_reuse_cannot_change_binary_identity(self):
-        for artifact in (0, 1, 2):
+        for artifact in range(len(runner.UPDATE_NAMES)):
             with self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as temporary:
                 build, prior, chain, _ = failed_chain_fixture(temporary)
                 build['commit'] = 'a' * 40
@@ -2265,7 +2290,7 @@ class FailedStartChainTests(unittest.TestCase):
                     plan_for(build, prior, failed_start=chain)
 
     def test_historical_nonadjacent_source_reuse_is_revalidated(self):
-        for artifact in (0, 1, 2):
+        for artifact in range(len(runner.UPDATE_NAMES)):
             with self.subTest(artifact=artifact), tempfile.TemporaryDirectory() as temporary:
                 build, prior, chain, entries = failed_chain_fixture(temporary, commits=('a', 'c', 'a'))
                 entries[-1][0]['artifacts'][artifact]['sha256'] = 'd' * 64
@@ -2420,9 +2445,9 @@ class KagamiArtifactAdmissionTests(unittest.TestCase):
         for mutation in ('missing', 'duplicate', 'package', 'digest', 'size', 'boolean_size'):
             with self.subTest(mutation=mutation):
                 build, prior = fixture()
-                row = build['artifacts'][2]
-                if mutation == 'missing': build['artifacts'].pop(2)
-                elif mutation == 'duplicate': build['artifacts'][3] = dict(row)
+                row = next(item for item in build['artifacts'] if item['name'] == 'kagami')
+                if mutation == 'missing': build['artifacts'].remove(row)
+                elif mutation == 'duplicate': build['artifacts'][0] = dict(row)
                 elif mutation == 'package': row['package'] = 'iroha_cli'
                 elif mutation == 'digest': row['sha256'] = 'invalid'
                 elif mutation == 'size': row['size'] = 0
@@ -2431,13 +2456,13 @@ class KagamiArtifactAdmissionTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError): plan_for(build, prior)
                 remote.assert_not_called()
 
-    def test_ordered_three_artifact_guest_identity_rejects_omission_reorder_and_substitution(self):
+    def test_ordered_release_guest_identity_rejects_omission_reorder_and_substitution(self):
         plan = plan_for()
         value = fresh_guest()
         identity = value.artifact_identity(plan['artifacts'])
-        self.assertEqual(tuple(row[0] for row in identity), ('iroha3d_taira', 'iroha', 'kagami'))
-        for rows in (plan['artifacts'][:2], list(reversed(plan['artifacts'])),
-                     [*plan['artifacts'][:2], dict(plan['artifacts'][1])]):
+        self.assertEqual(tuple(row[0] for row in identity), runner.UPDATE_NAMES)
+        for rows in (plan['artifacts'][:-1], list(reversed(plan['artifacts'])),
+                     [*plan['artifacts'][:-1], dict(plan['artifacts'][1])]):
             with self.subTest(rows=rows):
                 with self.assertRaises(RuntimeError): value.artifact_identity(rows)
 
@@ -2449,7 +2474,8 @@ class KagamiArtifactAdmissionTests(unittest.TestCase):
         self.assertIn('os.O_EXCL | os.O_NOFOLLOW', code)
         self.assertIn("os.execv('/bin/cat', ['/bin/cat'])", code)
         self.assertNotIn('read_bytes', code)
-        self.assertEqual(str(guest.KAGAMI), str(guest.DAEMON.with_name('kagami')))
+        self.assertIn("bins / 'sorafs-node'", ast.unparse(ast.parse(
+            runner.transfer_code('sorafs-node', False, plan, admission_for(plan)))))
         with self.assertRaises(RuntimeError): runner.transfer_code('../kagami', False, plan, admission_for(plan))
 
 
@@ -2678,6 +2704,107 @@ class DeploymentLockTests(unittest.TestCase):
 
 
 class ArtifactPreparationPhaseTests(unittest.TestCase):
+    def test_deploy_stages_one_plan_and_verifies_before_apply(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            deployment_record, build, descriptor, result = local_inputs(directory)
+            output = descriptor.parent / 'attempt'
+            argv = cli_argv(descriptor, result, output)[:-3] + ['--deploy']
+            stack.enter_context(patch.object(sys, 'argv', argv))
+            stack.enter_context(patch.object(runner.subprocess, 'check_output', return_value='optimizations'))
+            stack.enter_context(patch.object(runner.retry, 'validate_ssh'))
+            stack.enter_context(patch.object(runner, 'retained_artifacts',
+                side_effect=lambda rows: [(row, result) for row in rows]))
+            events = []
+
+            def admission(plan, phase, path):
+                events.append(phase)
+                return admission_for(plan, phase)
+
+            def verify(plan, route, path):
+                events.append('verify')
+                self.assertEqual(plan['deployment'], deployment_record)
+                self.assertEqual(plan['commit'], build['commit'])
+                self.assertEqual(plan['operation'], json.loads((output/'plan.json').read_bytes())['operation'])
+
+            def dispatch(argv, **kwargs):
+                if 'stdin' in kwargs:
+                    events.append(Path(kwargs['stderr'].name).name.removesuffix('-transfer.stderr'))
+                else:
+                    events.append('apply-runtime')
+                    kwargs['stdout'].write(json.dumps(dict(runtime_update_complete=True,
+                        commit=build['commit'], network_id=deployment_record['network_id'],
+                        canary_applied_verified=False)).encode())
+                return subprocess.CompletedProcess(argv, 0)
+
+            stack.enter_context(patch.object(runner, 'admit_storage', side_effect=admission))
+            stack.enter_context(patch.object(runner, 'verify_prepared_remote', side_effect=verify))
+            stack.enter_context(patch.object(runner.subprocess, 'run', side_effect=dispatch))
+            printed = stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            runner.main()
+            self.assertEqual(events, ['prepare', *runner.UPDATE_NAMES, 'verify', 'apply', 'verify', 'apply-runtime'])
+            next_path = Path(json.loads(printed.getvalue())['next_deployment'])
+            current = json.loads(next_path.read_bytes())['current']
+            self.assertRegex(current['attempt_name'], '^update-[a-f0-9]{32}$')
+            self.assertEqual(current['local_plan_sha256'], runner.sha((output/'plan.json').read_bytes()))
+
+    def test_preview_digest_binds_the_exact_plan_before_transfer(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            _, _, descriptor, result = local_inputs(directory)
+            preview = descriptor.parent / 'preview.json'
+            output = descriptor.parent / 'attempt'
+            stack.enter_context(patch.object(runner.subprocess, 'check_output', return_value='optimizations'))
+            stack.enter_context(patch.object(runner.retry, 'validate_ssh'))
+            remote = stack.enter_context(patch.object(runner.subprocess, 'run'))
+            with patch.object(sys, 'argv', cli_argv(descriptor, result, preview)[:-3] + ['--plan-only']), \
+                 redirect_stdout(io.StringIO()) as printed:
+                runner.main()
+            receipt = json.loads(printed.getvalue())
+            self.assertEqual(receipt['plan_sha256'], runner.sha(preview.read_bytes()))
+            argv = cli_argv(descriptor, result, output)[:-3] + ['--operation', receipt['operation'],
+                '--expect-plan-sha256', receipt['plan_sha256']]
+            with patch.object(sys, 'argv', argv + ['--apply-prepared']), \
+                 patch.object(runner, 'apply_plan') as apply:
+                runner.main()
+                self.assertFalse(apply.call_args.kwargs['stage'])
+                self.assertEqual(apply.call_args.args[0].plan.read_bytes(), preview.read_bytes())
+            result.write_bytes(result.read_bytes() + b'\n')
+            with patch.object(sys, 'argv', argv + ['--deploy']), \
+                 self.assertRaisesRegex(RuntimeError, 'differs from the reviewed preview'):
+                runner.main()
+            remote.assert_not_called()
+
+    def test_guest_source_drift_stops_before_dispatch(self):
+        plan = plan_for()
+        self.assertEqual(runner.sha(runner.reviewed_guest_source(plan)), plan['guest_sha256'])
+        with patch.object(runner, 'read_public', return_value=b'changed'), \
+             patch.object(runner.subprocess, 'run') as remote, \
+             self.assertRaisesRegex(RuntimeError, 'reviewed guest controller changed'):
+            runner.verify_prepared_remote(plan, [], Path('/unused'))
+        remote.assert_not_called()
+
+    def test_requires_one_explicit_action_before_reading_inputs(self):
+        base = cli_argv('/deployment', '/result', '/output')[:-1]
+        for flags in ([], ['--deploy', '--apply-prepared'], ['--deploy', '--plan-only']):
+            with self.subTest(flags=flags), patch.object(sys, 'argv', base + flags), \
+                 patch.object(runner, 'read_public') as read, \
+                 self.assertRaisesRegex(RuntimeError, 'choose one action'):
+                runner.main()
+            read.assert_not_called()
+
+    def test_failed_stage_never_dispatches_apply(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, _, descriptor, result = local_inputs(directory)
+            argv = cli_argv(descriptor, result, descriptor.parent/'attempt')[:-1] + ['--deploy']
+            with patch.object(sys, 'argv', argv), \
+                 patch.object(runner.subprocess, 'check_output', return_value='optimizations'), \
+                 patch.object(runner.retry, 'validate_ssh'), \
+                 patch.object(runner, 'prepare_artifacts', side_effect=RuntimeError('no transfer')), \
+                 patch.object(runner.subprocess, 'run') as dispatch:
+                with self.assertRaisesRegex(RuntimeError, 'no transfer'):
+                    runner.main()
+                dispatch.assert_not_called()
+
     def test_preparation_is_explicit_and_separate_from_apply_or_plan_only(self):
         with tempfile.TemporaryDirectory() as directory:
             _, _, descriptor, result = local_inputs(directory)
@@ -2692,10 +2819,10 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
             clean = ['taira_update.py', '--prepare-artifacts', '--deployment', str(descriptor),
                 '--prepared-result', str(result), '--operation', OPERATION,
                 '--output', str(descriptor.parent/'prepared-output')]
-            with patch.object(sys, 'argv', clean), \
+            with patch.object(sys, 'argv', clean), redirect_stdout(io.StringIO()), \
                  patch.object(runner.subprocess, 'check_output', return_value='optimizations'), \
                  patch.object(runner.retry, 'validate_ssh', return_value=['approved']), \
-                 patch.object(runner, 'prepare_artifacts') as prepare, \
+                 patch.object(runner, 'prepare_artifacts', return_value={}) as prepare, \
                  patch.object(runner, 'make_plan') as plan, patch.object(runner, 'apply_plan') as apply:
                 runner.main()
                 prepare.assert_called_once(); plan.assert_not_called(); apply.assert_not_called()
@@ -2736,7 +2863,7 @@ class ArtifactPreparationPhaseTests(unittest.TestCase):
                 guest.verify_prepared_artifacts(plan)
                 report=json.loads(output.getvalue())
                 self.assertFalse(report['runtime_mutated'])
-                self.assertEqual(digest.call_count,3)
+                self.assertEqual(digest.call_count, len(runner.UPDATE_NAMES))
                 kagami=bins/'kagami'
                 kagami.chmod(0o775)
                 with self.assertRaisesRegex(RuntimeError,'custody differ'):
@@ -3040,6 +3167,7 @@ class StorageAdmissionTests(unittest.TestCase):
         self.assertNotIn("'candidate artifact iroha3d_taira'", source)
         self.assertIn("'candidate artifact iroha'", source)
         self.assertIn("'candidate artifact kagami'", source)
+        self.assertIn("'candidate artifact sorafs-node'", source)
 
 
 class EdgeRecordAuthoringTests(unittest.TestCase):
@@ -3111,7 +3239,7 @@ class EdgeRecordAuthoringTests(unittest.TestCase):
                           ['--prepared-result', '/unused/build.json']):
                 with self.subTest(extra=extra), patch.object(sys, 'argv', argv + extra), \
                      patch.object(runner, 'bind_edge_route') as author:
-                    with self.assertRaisesRegex(RuntimeError, 'edge authoring requires only'):
+                    with self.assertRaisesRegex(RuntimeError, 'edge authoring requires only|choose one action'):
                         runner.main()
                 author.assert_not_called()
 

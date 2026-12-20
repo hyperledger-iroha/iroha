@@ -1,7 +1,10 @@
 //! Exact admission and borrowed geometry without new alias/controller predicates.
 
 use super::{test_support::*, *};
-use iroha_data_model::account::{AccountAliasDomain, MultisigMember, MultisigPolicy};
+use crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment;
+use iroha_data_model::account::{
+    AccountAliasDomain, AccountController, MultisigMember, MultisigPolicy, protocol_domains,
+};
 use iroha_model_base::topology::DataSpaceId;
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
@@ -109,7 +112,7 @@ fn every_alias_physical_advance_mask_and_lookup_tail_is_prepaid() {
 }
 
 #[test]
-fn full_alias_bytes_options_dataspaces_and_controller_members_are_funded() {
+fn full_alias_bytes_options_dataspaces_and_fixed_account_ids_are_funded() {
     let left = AccountAlias::new(
         "商店".parse().unwrap(),
         Some(AccountAliasDomain::new("domain".parse().unwrap())),
@@ -156,25 +159,32 @@ fn full_alias_bytes_options_dataspaces_and_controller_members_are_funded() {
         )
         .unwrap(),
     );
-    assert_eq!(
-        without_allocations(|| equal(&multi, &*ALICE_ID, &mut Work(50 + 50 - 1))),
-        Err(AliasOwnershipError::WorkLimit)
-    );
-    assert_eq!(
-        without_allocations(|| equal(&multi, &*ALICE_ID, &mut Work(50 + 50))),
-        Ok(false)
-    );
-    // An ID that commits to no known controller costs the same 50 bytes.
-    let discarded = super::super::borrowed_controller_work::unknown_account_commitment();
-    assert_eq!(
-        without_allocations(|| equal(&discarded, &*ALICE_ID, &mut Work(50 + 50))),
-        Ok(false)
-    );
+    // The ID survives disposal of its controller. An erased key cannot create an ID.
+    let mut controller = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    let retained = controller.account_id().unwrap();
+    controller.zeroize_for_confidential_discard();
+    let protocol = AccountId::protocol(protocol_domains::ESCROW_CUSTODY, &[b"alias work"]);
+    let unknown = unknown_account_commitment();
+    for (id, expected) in [
+        (&multi, false),
+        (&protocol, false),
+        (&unknown, false),
+        (&retained, true),
+    ] {
+        assert_eq!(
+            without_allocations(|| equal(id, &*ALICE_ID, &mut Work(2 * 50 - 1))),
+            Err(AliasOwnershipError::WorkLimit)
+        );
+        assert_eq!(
+            without_allocations(|| equal(id, &*ALICE_ID, &mut Work(2 * 50))),
+            Ok(expected)
+        );
+    }
     let mut world = World::new();
-    world.accounts = Storage::from_iter([(discarded.clone(), details(None))]);
-    world.account_aliases = Storage::from_iter([(alias("merchant"), discarded.clone())]);
+    world.accounts = Storage::from_iter([(retained.clone(), details(None))]);
+    world.account_aliases = Storage::from_iter([(alias("merchant"), retained.clone())]);
     world.account_aliases_by_account =
-        Storage::from_iter([(discarded, BTreeSet::from([alias("merchant")]))]);
+        Storage::from_iter([(retained, BTreeSet::from([alias("merchant")]))]);
     let exact = exact_world_work(&world);
     without_allocations(|| CheckedAccountAliases::capture(&world, exact)).unwrap();
     assert_eq!(
@@ -186,12 +196,13 @@ fn full_alias_bytes_options_dataspaces_and_controller_members_are_funded() {
 #[test]
 fn committed_alias_reference_and_full_fixture_work_have_independent_boundaries() {
     let world = fixture();
-    assert_eq!(exact_world_work(&world), 978);
+    let exact = exact_world_work(&world);
+    assert_eq!(exact, 978);
     assert_eq!(
-        without_allocations(|| CheckedAccountAliases::capture(&world, 977)).err(),
+        without_allocations(|| CheckedAccountAliases::capture(&world, exact - 1)).err(),
         Some(AliasOwnershipError::WorkLimit)
     );
-    without_allocations(|| CheckedAccountAliases::capture(&world, 978)).unwrap();
+    without_allocations(|| CheckedAccountAliases::capture(&world, exact)).unwrap();
     let label = AccountAlias::new(
         "a".repeat(255).parse().unwrap(),
         Some(AccountAliasDomain::new("d".repeat(255).parse().unwrap())),

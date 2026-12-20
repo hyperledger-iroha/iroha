@@ -25,6 +25,7 @@ pub mod lifecycle_activation;
 pub mod lifecycle_preflight;
 pub(crate) mod lifecycle_support;
 pub mod migration;
+pub mod stock_replay;
 pub(crate) mod multisig_registration;
 pub(crate) mod native_amx_capture;
 pub(crate) mod native_escrow_capture;
@@ -119,6 +120,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::MULTISIG_REGISTRATION.module
         || through == catalog::additions::SCCP_RISK.module
         || through == catalog::additions::PRIVATE_SWAP.module
+        || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
         || through == catalog::additions::PRIVATE_SETTLEMENT_PADDING.module
         || through == catalog::additions::SORAFS_RELIABILITY.module
     {

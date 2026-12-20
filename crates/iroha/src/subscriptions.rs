@@ -7,8 +7,8 @@
 //! Submit every instruction of an owner action in order in one transaction.
 //! If another action consumed its revision, obtain the current state before
 //! preparing a new draft. Trigger changes check the subscription NFT binding.
-//! Billing and usage callbacks can update the row without changing the owner
-//! revision. Review the current billing state before signing.
+//! The one-shot guard also checks the complete subscription NFT. Prepare and
+//! review a fresh draft after a billing, usage or other metadata update.
 
 pub use crate::client::subscriptions::{AccountSubscriptions, Subscriptions};
 use iroha_data_model::{asset::AssetDefinitionId, nft::NftId, trigger::TriggerId};

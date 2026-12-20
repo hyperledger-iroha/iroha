@@ -6,6 +6,10 @@
 
 #[path = "transport/destination_receipts.rs"]
 mod destination_receipts;
+#[path = "transport/large_receipts.rs"]
+mod large_receipts;
+#[path = "transport/receipt_limits.rs"]
+mod receipt_limits;
 #[path = "transport/transaction_proof.rs"]
 mod transaction_proof;
 
@@ -66,9 +70,28 @@ enum Reply {
         interval: Duration,
         chunk_size: usize,
     },
+    /// Write a long run of hexadecimal zeroes without buffering the body.
+    ZeroRun {
+        prefix: String,
+        digits: usize,
+        suffix: String,
+        close_delimited: bool,
+    },
 }
 
 impl Reply {
+    /// Expand one literal `<zeros>` marker in a small JSON-RPC result.
+    fn rpc_with_zeros(result: &str, digits: usize) -> Self {
+        let (prefix, suffix) = result.split_once("<zeros>").expect("zero run marker");
+        assert!(!suffix.contains("<zeros>"));
+        Self::ZeroRun {
+            prefix: prefix.into(),
+            digits,
+            suffix: suffix.into(),
+            close_delimited: false,
+        }
+    }
+
     // One sleep per request avoids accumulating scheduler jitter across
     // hundreds of per-byte sleeps when testing a shared deadline.
     fn split_result(id: usize, result: &str, interval: Duration) -> Self {
@@ -126,6 +149,9 @@ impl Reply {
 
     fn close_delimited(mut self) -> Self {
         if let Self::Respond {
+            close_delimited, ..
+        }
+        | Self::ZeroRun {
             close_delimited, ..
         } = &mut self
         {
@@ -280,6 +306,34 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
     };
     match reply {
         Reply::Stall(duration) => thread::sleep(duration),
+        Reply::ZeroRun {
+            prefix,
+            digits,
+            suffix,
+            close_delimited,
+        } => {
+            const ZEROES: &[u8; 16 * 1024] = &[b'0'; 16 * 1024];
+            let id = request.json()["id"].as_u64().expect("request id");
+            let prefix = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{prefix}"#);
+            let suffix = format!("{suffix}}}");
+            let mut head =
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n"
+                    .to_owned();
+            if !close_delimited {
+                let size = prefix.len() + digits + suffix.len();
+                write!(head, "Content-Length: {size}\r\n").expect("format head");
+            }
+            if write!(stream, "{head}\r\n{prefix}").is_err() {
+                return;
+            }
+            for offset in (0..digits).step_by(ZEROES.len()) {
+                let count = (digits - offset).min(ZEROES.len());
+                if stream.write_all(&ZEROES[..count]).is_err() {
+                    return;
+                }
+            }
+            let _ = stream.write_all(suffix.as_bytes());
+        }
         Reply::Drip {
             body,
             interval,
@@ -2130,8 +2184,7 @@ fn streamed_receipt_enforces_the_whole_body_and_selected_proof_budgets() {
         Reply::rpc_result(&norito::json::to_json(&padded).unwrap()).close_delimited(),
     ]);
     let set = EndpointSet::parse(&[&server.url()], &[]).unwrap();
-    let mut cfg = config(Duration::from_secs(5));
-    cfg.max_response_bytes = cap;
+    let cfg = config(Duration::from_secs(5)).with_max_response_bytes(cap);
     let (transport, _) = transport_with(set, cfg, 1);
     let client = EvmClient::new(transport);
     let block = client

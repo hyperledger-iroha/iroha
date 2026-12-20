@@ -2,6 +2,8 @@
 //! advances the native schedule graph and admits it to State. It supplies the boundary outcome
 //! directly, without running the election, beacon ceremony or certificate verification.
 
+mod redemption;
+
 use iroha_data_model::{
     parameter::system::SumeragiConsensusMode,
     sumeragi::epoch::{
@@ -69,13 +71,23 @@ fn activated_epoch(current: &ValidatorEpochContextV1) -> ValidatorEpochContextV1
     next
 }
 
-fn handoff_schedule(installed: bool) -> (ConsensusSchedule, NetworkId) {
-    // Election in epoch zero can first seat a replacement in epoch two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Boundary {
+    Pending,
+    Rotate,
+    Retain,
+}
+
+fn genesis_epoch() -> ValidatorEpochContextV1 {
     let genesis = epoch::tests::genesis_fixture(SumeragiConsensusMode::Npos, EPOCH, false);
-    let initial = epoch::authenticated_genesis(&genesis)
+    epoch::authenticated_genesis(&genesis)
         .unwrap()
         .into_parts()
-        .0;
+        .0
+}
+
+fn handoff_schedule(initial: &ValidatorEpochContextV1, outcome: Boundary) -> ConsensusSchedule {
+    // Election in epoch zero can first seat a replacement in epoch two.
     let mut current = initial.clone();
     current.authorization.epoch = 1;
     current.authorization.first_height = EPOCH + 1;
@@ -88,8 +100,7 @@ fn handoff_schedule(installed: bool) -> (ConsensusSchedule, NetworkId) {
         transcript_hash: [0x52; 32],
     });
     current.leader_seed = [0x53; 32];
-    current.validate_successor(&initial).unwrap();
-    let network = current.network_id;
+    current.validate_successor(initial).unwrap();
     let predecessor_context_id = current.context_id().unwrap();
     let params = ChainParamsRecord::from_core(&ChainParams {
         epoch_length: EPOCH,
@@ -113,32 +124,42 @@ fn handoff_schedule(installed: bool) -> (ConsensusSchedule, NetworkId) {
         },
     ])
     .unwrap();
-    let graph = if installed {
-        let next = activated_epoch(&current);
-        pending
-            .advanced(&ScheduleOutcome {
-                height: BOUNDARY,
-                current,
-                next: slot(HANDOFF, &next),
-                after_next: slot(HANDOFF + 1, &next),
-                boundary: Some(ValidatorEpochBoundaryV1 {
-                    version: 1,
-                    height: BOUNDARY,
-                    predecessor_context_id,
-                    selection_anchor: HashOf::from_untyped_unchecked(Hash::new(b"boundary parent")),
-                    next,
-                    preparation: None,
-                }),
-            })
-            .expect("validated NPoS boundary")
-    } else {
-        pending
+    let next = match outcome {
+        Boundary::Pending => return pending,
+        Boundary::Rotate => activated_epoch(&current),
+        Boundary::Retain => {
+            let mut next = current.clone();
+            next.authorization.epoch += 1;
+            next.authorization.first_height = HANDOFF;
+            next.authorization.last_height = BOUNDARY + EPOCH;
+            next.authorization.previous_authorization_id =
+                current.authorization.authorization_id().unwrap();
+            next.leader_seed = [0x43; 32];
+            next
+        }
     };
-    (graph, network)
+    next.validate_successor(&current).unwrap();
+    pending
+        .advanced(&ScheduleOutcome {
+            height: BOUNDARY,
+            current,
+            next: slot(HANDOFF, &next),
+            after_next: slot(HANDOFF + 1, &next),
+            boundary: Some(ValidatorEpochBoundaryV1 {
+                version: 1,
+                height: BOUNDARY,
+                predecessor_context_id,
+                selection_anchor: HashOf::from_untyped_unchecked(Hash::new(b"boundary parent")),
+                next,
+                preparation: None,
+            }),
+        })
+        .expect("validated NPoS boundary")
 }
 
 fn handoff_state(installed: bool) -> (State, NetworkId) {
-    let (graph, network) = handoff_schedule(installed);
+    let initial = genesis_epoch();
+    let network = initial.network_id;
     let state = State::new_with_chain_and_network_id_for_testing(
         World::default(),
         crate::kura::Kura::blank_kura_for_testing(),
@@ -146,6 +167,18 @@ fn handoff_state(installed: bool) -> (State, NetworkId) {
         "upgrade-handoff".parse().unwrap(),
         network,
     );
+    let outcome = if installed {
+        Boundary::Rotate
+    } else {
+        Boundary::Pending
+    };
+    install_schedule(&state, &initial, outcome);
+    (state, network)
+}
+
+fn install_schedule(state: &State, initial: &ValidatorEpochContextV1, outcome: Boundary) {
+    assert_eq!(state.network_id, initial.network_id);
+    let graph = handoff_schedule(initial, outcome);
     let mut schedule = state.world.consensus_schedule.block();
     *schedule.get_mut() =
         RetainedConsensusSchedule::admit(&graph, &state.ivm_execution_budget()).unwrap();
@@ -157,16 +190,22 @@ fn handoff_state(installed: bool) -> (State, NetworkId) {
     };
     let old = scheduled_committee(&state.world.view(), BOUNDARY).unwrap();
     assert_eq!(old, roster(&incumbent()));
-    if installed {
-        assert_eq!(
-            scheduled_committee(&state.world.view(), HANDOFF).unwrap(),
+    if outcome != Boundary::Pending {
+        let seated = if outcome == Boundary::Rotate {
             roster(&successor())
-        );
+        } else {
+            old.clone()
+        };
+        for height in [HANDOFF, HANDOFF + 1] {
+            assert_eq!(
+                scheduled_committee(&state.world.view(), height).unwrap(),
+                seated
+            );
+        }
     }
     let mut topology = state.commit_topology.block();
     *topology.get_mut() = old;
     topology.commit();
-    (state, network)
 }
 
 fn schedule_change(
@@ -387,4 +426,127 @@ fn first_carrier_can_complete_support_for_a_due_change() {
         block.world.runtime_selection.get().id().unwrap(),
         change.successor
     );
+}
+
+#[test]
+fn withholding_incumbent_cannot_block_a_fully_supported_successor() {
+    for joined_count in 1..=2 {
+        let (state, network) = handoff_state(true);
+        let old = incumbent();
+        let seated = successor();
+        let change = schedule_change(&state, network, HANDOFF, &old[..3]);
+        let id = change.id().unwrap();
+        let mut changes = state.world.runtime_change_sets.block();
+        let row = changes.get_mut(&id).unwrap();
+        row.support_window_blocks = NonZeroU64::new(2).unwrap();
+        assert!(!ready(row, id, HANDOFF, 10_000, &public_keys(&old)));
+        assert!(
+            check_attestation(row, id, &attest(&change, &seated[2]), &public_keys(&old)).is_err()
+        );
+        changes.commit();
+
+        let mut carrier = state.try_block(header_at(HANDOFF)).unwrap();
+        let mut tx = carrier.transaction();
+        assert!(submit(&mut tx, attest(&change, &old[3])).is_err());
+        for joined in &seated[2..2 + joined_count] {
+            let signed = attest(&change, joined);
+            submit(&mut tx, signed.clone()).unwrap();
+            submit(&mut tx, signed).unwrap();
+        }
+        tx.apply();
+        assert_eq!(
+            carrier.world.runtime_selection.get().id().unwrap(),
+            change.predecessor
+        );
+        assert_eq!(
+            carrier.world.runtime_change_sets.get(&id).unwrap().status,
+            ChangeSetStatusV1::Scheduled
+        );
+        carrier.commit_world_overlay_for_testing().unwrap();
+
+        // Discard the first attempt to exercise a retry from the identical committed parent.
+        for _ in 0..2 {
+            let next = state.try_block(header_at(HANDOFF + 1)).unwrap();
+            let row = next.world.runtime_change_sets.get(&id).unwrap();
+            assert_eq!(row.attestations.len(), 3 + joined_count);
+            let (status, selected) = if joined_count == 2 {
+                (ChangeSetStatusV1::Activated(HANDOFF + 1), change.successor)
+            } else {
+                (ChangeSetStatusV1::Lapsed(HANDOFF + 1), change.predecessor)
+            };
+            assert_eq!(row.status, status);
+            assert_eq!(next.world.runtime_selection.get().id().unwrap(), selected);
+        }
+    }
+}
+
+#[test]
+fn two_new_seats_need_full_coverage_and_returning_withholder_still_needs_support() {
+    let old: Vec<_> = (1..=7)
+        .map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal))
+        .collect();
+    let joining = [8, 9].map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal));
+    let before = public_keys(&old);
+    let mut after = public_keys(&old[..5]);
+    after.extend(public_keys(&joining));
+    let change = add_instruction(200);
+    let id = change.id().unwrap();
+    let mut row = record(change.clone());
+    row.support_window_blocks = NonZeroU64::new(3).unwrap();
+    for member in &old[..5] {
+        let signed = attest(&change, member);
+        check_attestation(&row, id, &signed, &before).unwrap();
+        record_attestation(&mut row, signed);
+    }
+    assert!(!ready(&row, id, 200, 10_000, &before));
+    for (index, newcomer) in joining.iter().enumerate() {
+        let mut partial = attest(&change, newcomer).attestation;
+        partial.valid_until = 202;
+        let stale = partial.sign(newcomer.private_key()).unwrap();
+        assert!(check_attestation(&row, id, &stale, &after).is_err());
+        let signed = attest(&change, newcomer);
+        assert!(check_attestation(&row, id, &signed, &before).is_err());
+        check_attestation(&row, id, &signed, &after).unwrap();
+        record_attestation(&mut row, signed);
+        assert_eq!(ready(&row, id, 201, 10_000, &after), index == 1);
+    }
+    assert!(!ready(&row, id, 202, 10_000, &before));
+    assert_eq!(
+        missing_supporters(&before, &row.attestations, id, 202),
+        public_keys(&old[5..])
+    );
+    assert!(!ready(&row, id, 203, 10_000, &after));
+}
+
+#[test]
+fn lapse_and_activation_at_handoff_are_terminal_for_later_relays() {
+    for support in [3, 4] {
+        let (state, network) = handoff_state(true);
+        let seated = successor();
+        let change = schedule_change(&state, network, HANDOFF, &seated[..support]);
+        let id = change.id().unwrap();
+        let expected = if support == 4 {
+            ChangeSetStatusV1::Activated(HANDOFF)
+        } else {
+            ChangeSetStatusV1::Lapsed(HANDOFF)
+        };
+        let carrier = state.try_block(header_at(HANDOFF)).unwrap();
+        let row = carrier.world.runtime_change_sets.get(&id).unwrap();
+        assert_eq!(row.status, expected);
+        carrier.commit_world_overlay_for_testing().unwrap();
+        let mut next = state.try_block(header_at(HANDOFF + 1)).unwrap();
+        let mut tx = next.transaction();
+        assert!(submit(&mut tx, attest(&change, &seated[3])).is_err());
+        let row = tx.world.runtime_change_sets.get(&id).unwrap();
+        assert_eq!(row.status, expected);
+        assert_eq!(row.attestations.len(), support);
+        assert_eq!(
+            tx.world.runtime_selection.get().id().unwrap(),
+            if support == 4 {
+                change.successor
+            } else {
+                change.predecessor
+            }
+        );
+    }
 }

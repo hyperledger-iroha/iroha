@@ -348,7 +348,8 @@ impl CoreHost {
         });
     }
     fn decode_name_payload(&self, payload: &[u8]) -> Result<Name, VMError> {
-        decode_canonical_norito(payload).map_err(|_| VMError::Trap(VmTrap::DecodeError))
+        decode_canonical_norito(payload)
+            .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))
     }
     fn decode_state_path_tlv(
         &self,
@@ -363,8 +364,8 @@ impl CoreHost {
         if path_len > syscalls::STATE_MAX_PATH_FRAME_BYTES {
             return Err(VMError::Trap(VmTrap::NoritoInvalid));
         }
-        let path: StatePath =
-            decode_canonical_norito(tlv.payload).map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+        let path: StatePath = decode_canonical_norito(tlv.payload)
+            .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
         crate::host::validate_state_path(&path)?;
         crate::host::validate_declared_state_path(vm, &path)?;
         Ok((path, path_len))
@@ -382,8 +383,8 @@ impl CoreHost {
         if path_len > syscalls::STATE_MAX_PATH_FRAME_BYTES {
             return Err(VMError::Trap(VmTrap::NoritoInvalid));
         }
-        let path: StatePath =
-            decode_canonical_norito(tlv.payload).map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+        let path: StatePath = decode_canonical_norito(tlv.payload)
+            .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
         crate::host::validate_state_path(&path)?;
         crate::host::validate_declared_state_scan_path(vm, &path)?;
         Ok((path, path_len))
@@ -681,8 +682,8 @@ impl CoreHost {
         if tlv.type_id != PointerType::NoritoBytes {
             return Err(VMError::Trap(VmTrap::NoritoInvalid));
         }
-        let batch: TransferAssetBatch =
-            decode_canonical_norito(tlv.payload).map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+        let batch: TransferAssetBatch = decode_canonical_norito(tlv.payload)
+            .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
         if batch.entries().is_empty() {
             return Err(VMError::Trap(VmTrap::DecodeError));
         }
@@ -1403,7 +1404,7 @@ impl IVMHost for CoreHost {
                 }
                 let input_len = tlv.payload.len();
                 let json: Json = decode_canonical_norito(tlv.payload)
-                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+                    .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
                 let body = encode_canonical_norito(&json)?;
                 Self::validate_codec_output_payload_len(body.len())?;
                 let mut out = Vec::with_capacity(7 + body.len() + 32);
@@ -1433,7 +1434,7 @@ impl IVMHost for CoreHost {
                 let tlv = self.decode_tlv(vm, r10_before, PointerType::NoritoBytes)?;
                 let input_len = tlv.payload.len();
                 let json: Json = decode_canonical_norito(tlv.payload)
-                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+                    .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
                 let body = encode_canonical_norito(&json)?;
                 Self::validate_codec_output_payload_len(body.len())?;
                 let mut out = Vec::with_capacity(7 + body.len() + 32);
@@ -1451,7 +1452,7 @@ impl IVMHost for CoreHost {
                 Ok(Self::json_gas(input_len, body.len()))
             }
             syscalls::SYSCALL_JSON_OBJECT => {
-                let out_json = Json::from(njson::Value::Object(njson::Map::new()));
+                let out_json = crate::json::empty_object()?;
                 let body = encode_canonical_norito(&out_json)?;
                 Self::validate_codec_output_payload_len(body.len())?;
                 let mut out = Vec::with_capacity(7 + body.len() + 32);
@@ -1469,34 +1470,27 @@ impl IVMHost for CoreHost {
                 let json_tlv = self.decode_tlv(vm, vm.public_register(10)?, PointerType::Json)?;
                 let key_tlv = self.decode_tlv(vm, vm.public_register(11)?, PointerType::Name)?;
                 let json: Json = decode_canonical_norito(json_tlv.payload)
-                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+                    .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
                 let mut input_len = json_tlv.payload.len().saturating_add(key_tlv.payload.len());
-                let value: njson::Value = json
-                    .try_into_any_norito()
-                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
-                let mut obj = match value {
-                    njson::Value::Object(map) => map,
-                    _ => return Err(VMError::Trap(VmTrap::DecodeError)),
-                };
-                let key_name: Name = decode_canonical_norito(key_tlv.payload)
-                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
-                let field = match number {
-                    syscalls::SYSCALL_JSON_SET_I64 => {
-                        input_len = input_len.saturating_add(core::mem::size_of::<i64>());
-                        njson::Value::from(vm.public_register(12)? as i64)
-                    }
-                    syscalls::SYSCALL_JSON_SET_ACCOUNT_ID => {
-                        let value_tlv =
-                            self.decode_tlv(vm, vm.public_register(12)?, PointerType::AccountId)?;
-                        input_len = input_len.saturating_add(value_tlv.payload.len());
-                        let account: AccountId = decode_canonical_norito(value_tlv.payload)
-                            .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
-                        njson::Value::from(account.to_string())
-                    }
-                    _ => return Err(VMError::Trap(VmTrap::UnknownSyscall(number))),
-                };
-                obj.insert(key_name.to_string(), field);
-                let out_json = Json::from(njson::Value::Object(obj));
+                let out_json =
+                    crate::json::set_object_field(&json, key_tlv.payload, || match number {
+                        syscalls::SYSCALL_JSON_SET_I64 => {
+                            input_len = input_len.saturating_add(core::mem::size_of::<i64>());
+                            Ok(njson::Value::from(vm.public_register(12)? as i64))
+                        }
+                        syscalls::SYSCALL_JSON_SET_ACCOUNT_ID => {
+                            let value_tlv = self.decode_tlv(
+                                vm,
+                                vm.public_register(12)?,
+                                PointerType::AccountId,
+                            )?;
+                            input_len = input_len.saturating_add(value_tlv.payload.len());
+                            let account: AccountId = decode_canonical_norito(value_tlv.payload)
+                                .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
+                            Ok(njson::Value::from(account.to_string()))
+                        }
+                        _ => Err(VMError::Trap(VmTrap::UnknownSyscall(number))),
+                    })?;
                 let body = encode_canonical_norito(&out_json)?;
                 Self::validate_codec_output_payload_len(body.len())?;
                 let mut out = Vec::with_capacity(7 + body.len() + 32);
@@ -1549,7 +1543,7 @@ impl IVMHost for CoreHost {
                 let v_tlv = self.decode_tlv(vm, vm.public_register(11)?, PointerType::Json)?;
                 let schema = self.decode_name_payload(s_tlv.payload)?.to_string();
                 let json: Json = decode_canonical_norito(v_tlv.payload)
-                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+                    .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
                 let input_len = v_tlv.payload.len();
                 if let Some(bytes) = self.schema.encode_json(&schema, json.get().as_bytes()) {
                     if crate::dev_env::decode_trace_enabled() {
@@ -1699,7 +1693,7 @@ impl IVMHost for CoreHost {
                 }
                 let input_len = tlv.payload.len();
                 let name: Name = decode_canonical_norito(tlv.payload)
-                    .map_err(|_| VMError::Trap(VmTrap::DecodeError))?;
+                    .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
                 // Build a host-owned Name TLV using the normalized form.
                 let body = encode_canonical_norito(&name)?;
                 Self::validate_codec_output_payload_len(body.len())?;

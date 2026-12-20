@@ -219,54 +219,6 @@ fn derive_fingerprints(
     ))
 }
 
-fn validate_shared_parts(validators: &[ValidatorV1], edge: &EdgeV1) -> Result<()> {
-    let first = &validators
-        .first()
-        .ok_or_else(|| eyre!("validator cohort absent"))?
-        .artifacts;
-    for role in [
-        "iroha3d",
-        "iroha_cli",
-        "kagami",
-        "sorafs_node",
-        "genesis",
-        "genesis_hash",
-    ] {
-        let expected = artifact(first, role)?;
-        for validator in validators.iter().skip(1) {
-            let actual = artifact(&validator.artifacts, role)?;
-            if actual.sha256 != expected.sha256
-                || actual.size != expected.size
-                || actual.mode != expected.mode
-            {
-                return Err(eyre!(
-                    "validator role `{role}` must be byte-identical on all four hosts"
-                ));
-            }
-        }
-    }
-    let config_hashes = validators
-        .iter()
-        .map(|validator| artifact(&validator.artifacts, "config").map(|value| value.sha256.clone()))
-        .collect::<Result<BTreeSet<_>>>()?;
-    if config_hashes.len() != VALIDATOR_SLUGS.len() {
-        return Err(eyre!("each validator configuration must be distinct"));
-    }
-    let first_cli = artifact(first, "iroha_cli")?;
-    let edge_cli = artifact(&edge.artifacts, "iroha_cli")?;
-    if first_cli.target != BUILD_TARGET
-        || edge_cli.target != host_pair::NATIVE_EDGE_TARGET
-        || first_cli.source_commit != edge_cli.source_commit
-        || first_cli.mode != 0o755
-        || edge_cli.mode != 0o755
-    {
-        return Err(eyre!(
-            "guest and native edge CLI artifacts must share source with their own admitted targets"
-        ));
-    }
-    Ok(())
-}
-
 fn derive_native_capability(
     path: &Path,
     hosts: &host_pair::ResetHostPairV1,
@@ -395,7 +347,7 @@ pub(super) fn derive_release(
         initial_state: intent.edge.initial_state.clone(),
     };
     validate_edge(&edge, &revision, &intent.hosts)?;
-    validate_shared_parts(&validators, &edge)?;
+    validate_shared_validator_artifacts(&validators, &edge)?;
     validate_source_closure(&revision)?;
     for pin in &pins {
         revalidate_pinned(pin, "release context input")?;
@@ -509,7 +461,9 @@ mod tests {
         edge.target = host_pair::NATIVE_EDGE_TARGET.into();
         edge.sha256 = "e".repeat(64);
         edge.size += 1;
-        assert!(validate_shared_parts(&inventory.validators, &inventory.edge).is_ok());
+        assert!(
+            validate_shared_validator_artifacts(&inventory.validators, &inventory.edge).is_ok()
+        );
         let edge = inventory
             .edge
             .artifacts
@@ -517,7 +471,9 @@ mod tests {
             .find(|artifact| artifact.role == "iroha_cli")
             .unwrap();
         edge.target = "aarch64-unknown-linux-gnu".into();
-        assert!(validate_shared_parts(&inventory.validators, &inventory.edge).is_err());
+        assert!(
+            validate_shared_validator_artifacts(&inventory.validators, &inventory.edge).is_err()
+        );
     }
 
     #[test]

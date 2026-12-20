@@ -247,6 +247,9 @@ impl KagemushaWalletAdvanceCapsuleV1 for RecoveryCapsule {
     fn bootstrap_enrollment_marker(&self) -> Option<[u8; 32]> {
         self.enrollment_marker()
     }
+    fn issues_payment(&self) -> bool {
+        self.kind() == 3
+    }
     fn capacity_class(&self) -> KagemushaWalletCapacityClassV1 {
         KagemushaWalletCapacityClassV1::Growth
     }
@@ -434,6 +437,99 @@ impl<E: Engine> KagemushaWalletTransitionOwnerV1<RecoveryCapsule, CompletionReco
     }
 }
 
+/// A checked operation held by the installed runtime for review or execution.
+///
+/// An ArchiveSent recovery witness embeds the original Send completion. Exposing
+/// the engine's preparation would let a caller encode that private Payment without
+/// passing the retained-output check. Only the fixed review and digest can leave.
+///
+/// ```
+/// use iroha_core_zk::kagemusha_spartan_native::{PreparedReview, ReviewCapsule, native};
+/// fn display(prepared: PreparedReview) -> native::Result<(Vec<u8>, ReviewCapsule)> {
+///     let bytes = prepared.review_bytes()?;
+///     let _: [u8; 32] = *prepared.capsule_digest();
+///     let review = prepared.into_review_capsule();
+///     let _: (u8, &[u8; 32], &[u8; 32]) =
+///         (review.kind(), review.asset(), review.operation_id());
+///     Ok((bytes, review))
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use iroha_core_zk::kagemusha_spartan_native::PreparedReview;
+/// fn extract(prepared: PreparedReview) {
+///     let _ = prepared.capsule().encode();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use iroha_core_zk::kagemusha_spartan_native::PreparedReview;
+/// fn extract(prepared: PreparedReview) {
+///     let _ = prepared.0.capsule().encode();
+/// }
+/// ```
+pub struct PreparedReview(native::PreparedOperation);
+
+impl PreparedReview {
+    /// Identity for exact review deduplication, including after a cold resume.
+    #[must_use]
+    pub fn capsule_digest(&self) -> &[u8; 32] {
+        self.0.capsule_digest()
+    }
+
+    /// Return the engine's public review projection without recovery inputs.
+    ///
+    /// # Errors
+    /// Propagates the engine's original validation or encoding failure.
+    pub fn review_bytes(&self) -> native::Result<Vec<u8>> {
+        self.0.review_bytes()
+    }
+
+    /// Keep the exact frozen operation for a later confirmation or resume.
+    #[must_use]
+    pub fn into_review_capsule(self) -> ReviewCapsule {
+        ReviewCapsule(self.0.capsule().clone())
+    }
+}
+
+/// Private custody retained across the presentation of one review. There is no
+/// public encoding or conversion back to the underlying recovery capsule.
+///
+/// ```compile_fail,E0599
+/// use iroha_core_zk::kagemusha_spartan_native::ReviewCapsule;
+/// fn extract(review: ReviewCapsule) {
+///     let _ = review.encode();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use iroha_core_zk::kagemusha_spartan_native::ReviewCapsule;
+/// fn extract(review: ReviewCapsule) {
+///     let _ = review.0.encode();
+/// }
+/// ```
+pub struct ReviewCapsule(RecoveryCapsule);
+
+impl ReviewCapsule {
+    /// Operation family for the protected confirmation flow.
+    #[must_use]
+    pub fn kind(&self) -> u8 {
+        self.0.kind()
+    }
+
+    /// Authenticated asset used for the debit display.
+    #[must_use]
+    pub fn asset(&self) -> &[u8; 32] {
+        self.0.asset()
+    }
+
+    /// Stable operation identity for prompt cancellation and clock cleanup.
+    #[must_use]
+    pub fn operation_id(&self) -> &[u8; 32] {
+        self.0.operation_id()
+    }
+}
+
 /// Future experimental owner of the same exclusive journal and actual hardware
 /// platform. Its parameter trust comes from consuming the installed Native
 /// runtime; no foreign input can select a root or ledger reader.
@@ -518,6 +614,16 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     /// # Errors
     /// Refuses unknown/pending/terminal custody, foreign heads or invalid operations.
     pub fn prepare(
+        &mut self,
+        slot: &crate::kagemusha_wallet_advance_v1::KagemushaWalletSlotIdV1,
+        witness_original: &[u8],
+        exact_head: &[u8],
+    ) -> Result<PreparedReview, ProviderError> {
+        self.prepare_operation(slot, witness_original, exact_head)
+            .map(PreparedReview)
+    }
+
+    fn prepare_operation(
         &mut self,
         slot: &crate::kagemusha_wallet_advance_v1::KagemushaWalletSlotIdV1,
         witness_original: &[u8],
@@ -630,7 +736,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     pub fn advance(
         &mut self,
         slot: &crate::kagemusha_wallet_advance_v1::KagemushaWalletSlotIdV1,
-        prepared: native::PreparedOperation,
+        PreparedReview(prepared): PreparedReview,
     ) -> Result<
         crate::kagemusha_wallet_advance_v1::KagemushaWalletAdvanceOutcomeV1<CompletionRecord>,
         ProviderError,
@@ -710,8 +816,8 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     /// Refuses malformed recovery or incomplete cryptographic authority.
     pub fn resume(
         &mut self,
-        capsule: &RecoveryCapsule,
-    ) -> native::Result<native::PreparedOperation> {
+        ReviewCapsule(capsule): &ReviewCapsule,
+    ) -> native::Result<PreparedReview> {
         let slot = self
             .admitted_wallet_slot(capsule.wallet())
             .map_err(|_| native::Error::Unavailable("future account authorization required"))?;
@@ -725,7 +831,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
                 ProviderError::Invalid { field } => native::Error::AuthorityMismatch(field),
                 _ => native::Error::Unavailable("future Load epoch unavailable"),
             })?;
-        engine.resume(capsule, &self.parameters)
+        engine.resume(capsule, &self.parameters).map(PreparedReview)
     }
 
     /// Read the exact retained output by operation identity without re-signing.
@@ -752,6 +858,17 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
             self.provider
                 .lookup_reconciling(slot, operation, Some(&owner))?
         };
+        // A complete retained frame also contains the Payment. Check before
+        // selecting any part for the public lookup, including restricted recovery.
+        if let Lookup::Retained(retained) = &result
+            && !retained
+                .record
+                .output_part(1)
+                .map_err(provider_error)?
+                .is_empty()
+        {
+            self.provider.require_payment_authority()?;
+        }
         if matches!(
             result,
             Lookup::Retained(_) | Lookup::Archived(_) | Lookup::DeliveryDataLoss

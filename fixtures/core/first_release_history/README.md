@@ -5,10 +5,16 @@ blocks from four validators. The manifest pins their bytes, block hashes,
 complete World root and execution tip. Strict replay must reproduce every
 stored certificate and the pinned State.
 
+The manifest also holds the Makoto observer bootstrap in `observer_checkpoint`.
+The capture derives it from the signed genesis, the executed genesis receipt
+and the chain label. The observer selects its current certificate reader with
+`wire_profile = 2`. A matching bootstrap alone establishes no successor receipt.
+
 The synthetic genesis selects the [ABI V1 host](../../../specs/runtime/ivm_host_profiles.md)
-through the baseline runtime catalog. The two successors carry CommitQCs
-with length-prefixed signature bytes. The capture exercises both the initial
-World commitment and the certificate decoder.
+through the baseline runtime catalog. The signed payload retry interval is
+250 ms. Both successors carry CommitQCs with length-prefixed signature bytes.
+The third proposal binds the parent certificate. Regenerate the executed
+genesis and both certified successors together.
 
 The history uses the fixed 221-byte SCCP finality header followed by the canonical
 execution-result body. Its World schema includes SCCP committee generations,

@@ -289,6 +289,7 @@ mod initial_publication_admission {
             instruction: InstructionBox,
         ) -> Option<TransactionRejectionReason> {
             let time = self.chain.committed(self.chain.height()).block_time_ms() + 1;
+            let signer = key(seed);
             let builder = TransactionBuilder::new_with_time_source(
                 self.chain.network_id(),
                 account(seed),
@@ -303,9 +304,8 @@ mod initial_publication_admission {
                 view.pipeline(),
                 &view.zk().gas,
                 builder.payload(),
-                // The signer is the single-key account of `key(seed)`.
-                &AuthorityWitness::try_from_key(key(seed).public_key())
-                    .expect("fixture keys expose their payload"),
+                &AuthorityWitness::try_from_key(signer.public_key())
+                    .expect("publication signer witness"),
                 view.authenticated_query_ledger_time_ms().unwrap(),
                 crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                     .expect("original committed fixture time"),
@@ -316,7 +316,7 @@ mod initial_publication_admission {
             drop(view);
             let signed: SignedTransaction = builder
                 .with_fee_payment_intent(quote.recommended_intent)
-                .sign(key(seed).private_key());
+                .sign(signer.private_key());
             let before = self.balance(seed);
             let sink = self.balance(SINK);
             let supply = self

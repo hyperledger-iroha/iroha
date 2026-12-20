@@ -51,6 +51,7 @@ structure SafetyRecord where
   timeout : Option RecordedTimeout
   lock : Option CompiledVerifierProgram.Qc
   highTc : Option CompiledTcVerifierProgram.TimeoutCert
+  firstPrepare : Option (RecordedVote × Nat)
   deriving DecidableEq
 
 /-- `RecordError`. -/

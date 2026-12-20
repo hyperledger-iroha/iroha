@@ -1555,6 +1555,27 @@ def _constant_sizes(item: Item, row: dict) -> str | None:
     return None
 
 
+def _replay_footprint(item: Item, row: dict) -> str | None:
+    """The checked sum in replay_footprint_fits must use the two vote counts.
+
+    Pin the complete straight-line prefix. A different receiver, callee or
+    operand can keep the same block number and the same two usize types.
+    """
+    blocks = parse(item).blocks
+    prefix = {
+        "bb0": ["_4 = &((*_1).54: machine::votes::Pools);",
+                "_3 = Pools::len(move _4) -> [return: bb1, unwind continue];"],
+        "bb1": ["_6 = &(((*_1).70: machine::prepare_replay::PrepareReplay).0: std::vec::Vec<message::Vote>);",
+                "_5 = std::vec::Vec::<Vote>::len(move _6) -> [return: bb2, unwind continue];"],
+        "bb2": ["_7 = AddWithOverflow(copy _3, copy _5);",
+                'assert(!move (_7.1: bool), "attempt to compute `{} + {}`, which would overflow", '
+                "move _3, move _5) -> [success: bb3, unwind continue];"],
+    }
+    if row["block"] != "bb2" or any(blocks.get(k) != body for k, body in prefix.items()):
+        return "expected live pool length plus replay vector length at entry"
+    return None
+
+
 def _read_only_by(*readers: str):
     def premise(item: Item, row: dict) -> str | None:
         if set(item.readers) != set(readers):
@@ -1565,6 +1586,7 @@ def _read_only_by(*readers: str):
 
 # Verdicts whose argument rests on a MIR shape: --check re-establishes it at every site.
 PREMISES = {"recent-headers-capacity": _saturating_capacity, "default-sizes": _constant_sizes,
+            "replay-footprint": _replay_footprint,
             "author-table": _read_only_by("sign_sites_mir")}
 
 

@@ -485,3 +485,49 @@ fn ordinary_bundle_adapter_is_canonical_under_ambient_flags() {
         assert_eq!(norito::core::effective_decode_flags(), Some(flags));
     }
 }
+
+#[test]
+fn scoped_census_keeps_the_exact_seal_and_joins_on_refusal_and_unwind() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let owner = std::thread::current().id();
+    let bundle = archive().into_values().next().unwrap();
+    let mut map = BTreeMap::new();
+    for index in 0..=128_u8 {
+        let key = Hash::new([index]);
+        let mut rows = bundle.clone();
+        for row in &mut rows {
+            row.batch_hash = key;
+        }
+        map.insert(key, rows);
+        if index >= 126 {
+            let expected = seal_public_transcripts(&map).unwrap();
+            for workers in [None, Some(&pool)] {
+                let (count, seal) = seal_during_census(&map, workers, || {
+                    assert_eq!(owner, std::thread::current().id());
+                    Ok(map.len())
+                })
+                .unwrap();
+                assert_eq!(count, map.len());
+                assert_eq!(seal, expected);
+            }
+        }
+    }
+    let refusal = seal_during_census(&map, Some(&pool), || {
+        Err::<(), _>("owner refused".to_owned())
+    });
+    assert_eq!(refusal.unwrap_err(), "owner refused");
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = seal_during_census::<()>(&map, Some(&pool), || panic!("owner unwind"));
+    }));
+    assert!(unwind.is_err());
+    let expected = seal_public_transcripts(&map).unwrap();
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64);
+    let (_, seal) = norito::core::with_decode_limits_scope(limits, || {
+        seal_during_census(&map, Some(&pool), || Ok(()))
+    })
+    .unwrap();
+    assert_eq!(seal, expected);
+}

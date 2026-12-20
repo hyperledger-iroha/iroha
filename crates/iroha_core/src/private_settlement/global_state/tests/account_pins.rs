@@ -2,6 +2,8 @@
 //! moves a pinned lock, and Finalize, Abort or the bundle's expiry releases the pins.
 use super::*;
 
+mod recovery;
+
 impl AccountBridgeComponentV1 {
     /// One block at `height` whose header carries `creation_time_ms`.
     fn block_at(&self, height: u64, creation_time_ms: u64) -> crate::state::StateBlock<'_> {

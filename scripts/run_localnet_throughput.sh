@@ -253,16 +253,14 @@ if [[ "${USE_CARGO_FAST}" == true ]]; then
   if [[ "${FAST_NO_INCREMENTAL}" == true ]]; then
     cargo_runner+=("--no-incremental")
   fi
+  cargo_runner+=(--)
   echo "[localnet-throughput] using scripts/cargo_fast.sh for cargo commands"
 elif [[ "${FAST_ZERO_DEBUG}" == true || "${FAST_NO_INCREMENTAL}" == true ]]; then
   echo "--fast-zero-debug and --fast-no-incremental require --fast" >&2
   exit 2
 fi
 
-if [[ -n "${TARGET_DIR}" ]]; then
-  export CARGO_TARGET_DIR="$(resolve_dir "${TARGET_DIR}")"
-fi
-target_root="$(resolve_dir "${CARGO_TARGET_DIR:-target}")"
+target_root="$(resolve_dir "${TARGET_DIR:-${CARGO_TARGET_DIR:-target}}")"
 export CARGO_TARGET_DIR="${target_root}"
 export_if_unset IROHA_TEST_TARGET_DIR "${target_root}"
 
@@ -334,7 +332,7 @@ if [[ "${AUTO_SKIP_BUILD}" == true ]] \
   export IROHA_TEST_SKIP_BUILD=1
 fi
 
-CMD=("${cargo_runner[@]}" -- test -p integration_tests)
+CMD=("${cargo_runner[@]}" test --locked -p integration_tests)
 if [[ "$PROFILE" == "release" ]]; then
   CMD+=("--release")
 fi

@@ -1147,7 +1147,7 @@ final class ToriiCollectionClientTests: XCTestCase {
         for row in [
             #"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM"}"#,
             #"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_domain":null,"owning_dataspace":null}"#,
-            #"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_domain":"treasury.bpng","owning_dataspace":null}"#,
+            #"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_domain":"banka.paynet","owning_dataspace":null}"#,
         ] {
             let definition = try decoder.decode(ToriiAssetDefinition.self, from: Data(row.utf8))
             XCTAssertNil(definition.owningDataspace)
@@ -1165,7 +1165,7 @@ final class ToriiCollectionClientTests: XCTestCase {
         for home in ["0", "7", "9007199254740992", "true", "{}", "[]"] {
             XCTAssertThrowsError(try decoder.decode(ToriiAssetDefinition.self, from: Data(#"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_dataspace":\#(home)}"#.utf8)), home)
         }
-        XCTAssertThrowsError(try decoder.decode(ToriiAssetDefinition.self, from: Data(#"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_domain":"treasury.bpng","owning_dataspace":"7"}"#.utf8)))
+        XCTAssertThrowsError(try decoder.decode(ToriiAssetDefinition.self, from: Data(#"{"id":"62Fk4FPcMuLvW5QjDGNF2a4jAmjM","owning_domain":"banka.paynet","owning_dataspace":"7"}"#.utf8)))
     }
 
     func testOnlyIdentityFieldsAreRequired() throws {

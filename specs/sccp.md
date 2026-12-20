@@ -1435,7 +1435,7 @@ carries it carries nothing else.
 | K2 | **Must apply due work.** A block that contains a `Keepalive` is valid only if `governance_due_applied` holds, or SCCP exists, `BEAT` (§4.2.2) holds at that block and the parent's `sccp_degraded_run < 2`. Otherwise it is `Invalid` (`KeepaliveNotDue`). The verdict is deterministic, from content, parent state and block time. It is keyed on `BEAT`, not on G2 actually running, so a block that degrades at its own height cannot make an honest heartbeat keepalive invalid. This predicate is included in CT5's original-parent due-work guard; CT5 also covers authenticated Global AMX Begin/Decision writes (§4.3). |
 | K3 | **Fees.** Exempt, from any Ed25519 authority, registered or not, with no fee field (§4.19). |
 | K4 | **Honest proposer.** It includes a keepalive only if its candidate block `B` will satisfy K2, which it decides without executing, because the pass depends only on the parent state, `t(B)` and the pulses `B` carries; in particular a keepalive due only because of a pulse request at slot `h` is included only if `B` carries that pulse. It includes at most one: the due one with the latest `creation_time` not above its clock plus drift. If its candidate would satisfy K2 with `local_now − t(B) > sumeragi.due_work_max_lag_ms / 2`, it replaces any keepalive with a fresh one of its own, which satisfies CT5. It drops keepalives that are no longer due. |
-| K5 | **Admission** (Torii and P2P ingress): the exact shape; `c ≤ local_wall_ms + max_clock_drift_ms`; and `keepalive_due(tip, tip + 1, c + 1)`. The pulse leg counts a request at slot `tip + 1`; whether the block carries the pulse is the builder's decision (K4). The queue drops a pending keepalive when a newer tip makes it not due. Peers MAY deduplicate locally. |
+| K5 | **Admission** (Torii and P2P ingress): the exact shape; `c ≤ local_wall_ms + max_clock_drift_ms`; and `keepalive_due(tip, tip + 1, c + 1)`. The pulse leg counts a request at slot `tip + 1`; whether the block carries the pulse is the builder's decision (K4). After publishing a newer tip, the queue drops each pending keepalive for which the signed `c + 1` is no longer due, regardless of the submitting authority. It retains a keepalive at the inclusive deadline or when the new schedule cannot be established. Peers MAY deduplicate locally. |
 
 **Guarantees.** Through CT1 a keepalive cannot advance Taira time: its block
 waits until honest clocks reach `c − max_clock_drift_ms`. Through CT5 and K4,
@@ -6112,8 +6112,12 @@ the control step of step 5.
     keeps up to 16 matching events plus an adjacent rotation so that a
     checkpoint and its rotation stay together. It checks every log's
     position, including unrelated events, the receipt status and gas
-    progression, and the final gas total. Each receipt must fit the HTTP
-    response limit (64 MiB by default). Missing or inconsistent receipts,
+    progression, and the final gas total. The reader processes the entire
+    receipt even when it exceeds 64 MiB. It retains up to 4,096 data
+    bytes per selected event. A larger matching event fails inspection.
+    For a larger unrelated event, the reader checks its encoding and
+    binds its length and digest to the continuation, even if the emitter
+    and topics follow the data. Missing or inconsistent receipts,
     removed logs and invalid positions stop the page. Even on ordinary
     pages, each rotation requires the complete successful receipt to agree
     with the transaction's filtered history and its position in the block.
@@ -6267,11 +6271,18 @@ the control step of step 5.
       the whole answer (a body that trickles in is cut off at the deadline, not
       merely between reads), and an optional per-poll budget (`PollBudget`)
       past which no attempt starts and no backoff sleeps;
-    - a byte cap per route sized to its real answers (beacon light-client
+    - a byte cap per buffered route sized to its real answers (beacon light-client
       updates scale with the requested count; `eth_getBlockReceipts` uses the
       64 MiB transport ceiling), and per TON query kind, checked against the
       announced size before reading;
-    - JSON admitted by an allocation-free lexical preflight (at most one value
+    - individual EVM receipt reads stream under the same deadlines. By
+      default their wire length is independent of the 64 MiB buffer budget.
+      An explicit `HttpConfig::max_response_bytes` also bounds the stream,
+      with or without `Content-Length`. Typed reads charge retained log
+      storage. Receipt proofs charge one canonical RLP spool at a time and
+      release unrelated receipts after hashing. The selected receipt and
+      proof path remain subject to their original proof limits;
+    - buffered JSON admitted by an allocation-free lexical preflight (at most one value
       per 8 bytes of the cap, nesting depth 32) and then built under a Norito
       decode budget of 6 × the cap. All limits derive from the cap alone, so
       every node applies the same bounds to the same route. Bodies over a cap

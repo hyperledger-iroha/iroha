@@ -486,8 +486,8 @@ impl Collector {
         self.already_captured(id, &source)
     }
 
-    /// Share one pair of typed encoder closures across current, undo and touched rows.
-    /// Distinct closure sites instantiate the entire two-pass frame writer for every table.
+    /// Borrow the typed encoders so all tables share one row and frame writer.
+    /// Only the calls that encode a key or a present value depend on its type.
     fn storage_row<K: Key + Encode, V: Value>(
         &mut self,
         undo: bool,
@@ -495,10 +495,13 @@ impl Collector {
         value: Option<&V>,
         encode: &impl Fn(&V, &mut dyn Write) -> Result<(), norito::core::Error>,
     ) -> Result<(), CaptureError> {
+        type Encoder<'a> = dyn Fn(&mut dyn Write) -> Result<(), norito::core::Error> + 'a;
+        let key = |writer: &mut dyn Write| bare(key, writer);
+        let value = value.map(|value| move |writer: &mut dyn Write| encode(value, writer));
         self.row(
             undo,
-            |writer| bare(key, writer),
-            value.map(|value| move |writer: &mut dyn Write| encode(value, writer)),
+            &key as &Encoder<'_>,
+            value.as_ref().map(|encode| encode as &Encoder<'_>),
         )
     }
 

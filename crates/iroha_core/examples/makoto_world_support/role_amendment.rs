@@ -21,6 +21,29 @@ fn extra(asset: &AssetId, pad: &str) -> Permission {
     )
 }
 
+fn json_edges(asset: &AssetId) {
+    use iroha_primitives::json::{MAX_JSON_BYTES, MAX_JSON_NESTING_DEPTH};
+    let empty = extra(asset, "");
+    let large = extra(
+        asset,
+        &"x".repeat(MAX_JSON_BYTES - empty.payload().get().len()),
+    );
+    let text = large.payload().get();
+    assert_eq!(text.len(), MAX_JSON_BYTES);
+    let beyond = text.replacen("xxx", "xxxx", 1);
+    assert!(Json::from_raw_json(beyond).is_err());
+    let nested = |n: usize| {
+        format!(
+            r#"{{"asset":"{asset}","extra":{}null{}}}"#,
+            "[".repeat(n),
+            "]".repeat(n)
+        )
+    };
+    let arrays = MAX_JSON_NESTING_DEPTH - 2;
+    assert!(Json::from_raw_json(nested(arrays)).is_ok());
+    assert!(Json::from_raw_json(nested(arrays + 1)).is_err());
+}
+
 pub(super) fn cases(
     chain: &mut CertifiedTestChain,
     accounts: &[AccountId; 2],
@@ -38,7 +61,7 @@ pub(super) fn cases(
     let send: InstructionBox =
         Transfer::asset_quantity(asset.clone(), 1u32, accounts[1].clone()).into();
     if mode != Mode::Amendments {
-        publish(chain, "limit-opening", vec![(0, vec![send])], &[1])?;
+        publish(chain, "limit-opening", vec![(0, vec![send.clone()])], &[1])?;
         // Keep individual events small. Every raw grant survives both in the
         // ordered permission set and as a distinct key in the epoch map.
         let padded = |name: &str, i: usize, n: usize| {
@@ -70,7 +93,8 @@ pub(super) fn cases(
             root.join("limit-above/alpha.bare"),
             norito::codec::encode_adaptive(role),
         )?;
-        return Ok(());
+        drop(view);
+        return publish(chain, "limit-restart", vec![(0, vec![send])], &[1]);
     }
     let metadata: Permission = CanModifyAccountMetadata {
         account: accounts[0].clone(),
@@ -183,14 +207,13 @@ pub(super) fn cases(
         ],
         &[165, 166, 167, 1],
     )?;
-    // 169 labels this particular Rust diagnostic in the fixture. A peer
-    // without its encoder must refuse publication, never substitute 150.
     publish(
         chain,
         "amend-invalid",
         vec![(1, vec![grant("alpha", unit("CanTransferAsset"))])],
         &[169],
     )?;
+    json_edges(&asset);
     detached(chain, accounts, root, metadata, raw);
     Ok(())
 }
@@ -219,6 +242,7 @@ fn detached(
                     "CanGrantSmartContractCodeManagement is only granted or revoked in genesis" => 165,
                     "granting or revoking CanManageSmartContractCode requires CanGrantSmartContractCodeManagement" => 166,
                     "AMX debit approval requires a direct owner-issued account permission" => 167,
+                    INVALID_TRANSFER => 169,
                     _ => 0,
                 },
                 _ => 0,
@@ -309,4 +333,129 @@ fn detached(
             }
         }
     });
+}
+
+/// Grow disjoint account prefixes while exercising the full inherited
+/// projection. Each group adds 50 roles and 125 durable memberships.
+pub(super) fn scale(
+    chain: &mut CertifiedTestChain,
+    accounts: &[AccountId; 2],
+    business: &AssetDefinitionId,
+    publish: impl Fn(
+        &mut CertifiedTestChain,
+        &str,
+        Vec<(usize, Vec<InstructionBox>)>,
+        &[u8],
+    ) -> Result<()>,
+) -> Result<()> {
+    use iroha_data_model::isi::Unregister;
+    let asset = AssetId::new(business.clone(), accounts[0].clone());
+    let send: InstructionBox =
+        Transfer::asset_quantity(asset.clone(), 1u32, accounts[1].clone()).into();
+    let create = |name: &str, owner: &AccountId| -> InstructionBox {
+        Register::role(Role::new(name.parse().unwrap(), owner.clone())).into()
+    };
+    let add = |name: &str, owner: &AccountId| -> InstructionBox {
+        Grant::account_role(name.parse().unwrap(), owner.clone()).into()
+    };
+    let drop_role =
+        |name: &str| -> InstructionBox { Unregister::role(name.parse().unwrap()).into() };
+    publish(
+        chain,
+        "scale-open",
+        vec![(0, vec![send.clone(), create("alpha", &accounts[0])])],
+        &[1],
+    )?;
+
+    // Large role payloads, rollback on duplicate grants, membership churn and
+    // name reuse are independent of any proposed cap on an account's roles.
+    let exact = extra(&asset, &"x".repeat(32_768));
+    publish(
+        chain,
+        "scale-bytes",
+        vec![
+            (0, vec![grant("alpha", exact.clone())]),
+            (
+                0,
+                vec![
+                    create("rolled_back", &accounts[0]),
+                    grant("alpha", exact.clone()),
+                ],
+            ),
+        ],
+        &[1, 139],
+    )?;
+    let fill = (0..64)
+        .map(|i| create(&format!("slot{i}"), &accounts[1]))
+        .collect();
+    publish(chain, "scale-slots", vec![(0, fill)], &[1])?;
+    publish(
+        chain,
+        "scale-membership",
+        vec![
+            (
+                0,
+                vec![
+                    create("rolled_back", &accounts[0]),
+                    add("alpha", &accounts[1]),
+                ],
+            ),
+            (0, vec![drop_role("slot0"), create("excess", &accounts[1])]),
+        ],
+        &[1, 1],
+    )?;
+    publish(
+        chain,
+        "scale-recreate",
+        vec![(
+            0,
+            vec![
+                drop_role("alpha"),
+                create("alpha", &accounts[0]),
+                grant("alpha", exact),
+            ],
+        )],
+        &[1],
+    )?;
+
+    for group in 0..40u32 {
+        let members: Vec<_> = (0..25u32)
+            .map(|i| {
+                let mut seed = vec![0x71; 32];
+                seed[..4].copy_from_slice(&(25 * group + i).to_le_bytes());
+                let key = KeyPair::from_seed(seed, Algorithm::Ed25519);
+                AccountId::new(key.public_key().clone())
+            })
+            .collect();
+        let mut ops: Vec<InstructionBox> = members
+            .iter()
+            .map(|id| Register::account(Account::new(id.clone())).into())
+            .collect();
+        for i in 0..members.len() {
+            for offset in 0..2 {
+                let name = format!("team_{group}_{i}_{offset}");
+                let role = Role::new(name.parse()?, accounts[0].clone()).add_permission(
+                    CanModifyAccountMetadata {
+                        account: accounts[0].clone(),
+                    },
+                );
+                ops.push(Register::role(role).into());
+                for delta in 0..2 + offset {
+                    ops.push(add(&name, &members[(i + delta) % members.len()]));
+                }
+                ops.push(Revoke::account_role(name.parse()?, accounts[0].clone()).into());
+            }
+        }
+        publish(chain, &format!("scale-{group:02}"), vec![(0, ops)], &[1])?;
+    }
+    publish(
+        chain,
+        "scale-delete",
+        vec![(
+            0,
+            vec![drop_role("team_0_0_1"), create("team_0_0_1", &accounts[0])],
+        )],
+        &[1],
+    )?;
+    publish(chain, "scale-restart", vec![(0, vec![send])], &[1])
 }

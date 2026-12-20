@@ -13,6 +13,7 @@ use crate::{
                     details, exact_work, fixture, opaque, single, uaid, without_allocations,
                 },
             },
+            borrowed_controller_work::{unassigned_curve_account, unknown_account_commitment},
             complete::{
                 capture_accounts_table_once, table_capture::frozen::capture_original_table_once,
             },
@@ -287,42 +288,51 @@ fn all_six_identity_mismatches_reject_either_original_image() {
 }
 
 #[test]
-fn account_identity_preserves_exact_inverse_without_a_known_controller() {
-    let protocol = AccountId::protocol(
+fn protocol_account_preserves_exact_inverse_without_a_signing_key() {
+    let owner = AccountId::protocol(
         iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
         &[b"frozen account identity"],
     );
-    let unknown =
-        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
-    for owner in [protocol, unknown] {
-        let mut world = World::new();
-        world.accounts =
-            Storage::from_iter([(owner.clone(), details(Some(uaid()), vec![opaque(1)]))]);
-        world.uaid_accounts = Storage::from_iter([(uaid(), owner)]);
-        world.opaque_uaids = Storage::from_iter([(opaque(1), uaid())]);
-        let state = state(world);
-        let mut block = state.block(header());
-        freeze(&mut block);
-        let original = Original::retain(&block).unwrap();
-        assert_eq!(
-            without_allocations(|| validate_original_account_identities(
-                &original.accounts,
-                &original.uaids,
-                &original.opaques,
-                1387
-            )),
-            Err(IdentityOwnershipError::WorkLimit)
-        );
-        without_allocations(|| {
-            validate_original_account_identities(
-                &original.accounts,
-                &original.uaids,
-                &original.opaques,
-                1388,
-            )
-        })
-        .unwrap();
-    }
+    assert_exact_original_account_inverse(owner);
+}
+
+#[test]
+fn unassigned_curve_commitment_preserves_exact_inverse_without_key_admission() {
+    assert_exact_original_account_inverse(unassigned_curve_account());
+}
+
+#[test]
+fn unknown_commitment_preserves_exact_inverse_without_key_admission() {
+    assert_exact_original_account_inverse(unknown_account_commitment());
+}
+
+fn assert_exact_original_account_inverse(owner: AccountId) {
+    let mut world = World::new();
+    world.accounts = Storage::from_iter([(owner.clone(), details(Some(uaid()), vec![opaque(1)]))]);
+    world.uaid_accounts = Storage::from_iter([(uaid(), owner)]);
+    world.opaque_uaids = Storage::from_iter([(opaque(1), uaid())]);
+    let state = state(world);
+    let mut block = state.block(header());
+    freeze(&mut block);
+    let original = Original::retain(&block).unwrap();
+    assert_eq!(
+        without_allocations(|| validate_original_account_identities(
+            &original.accounts,
+            &original.uaids,
+            &original.opaques,
+            1387
+        )),
+        Err(IdentityOwnershipError::WorkLimit)
+    );
+    without_allocations(|| {
+        validate_original_account_identities(
+            &original.accounts,
+            &original.uaids,
+            &original.opaques,
+            1388,
+        )
+    })
+    .unwrap();
 }
 
 #[test]

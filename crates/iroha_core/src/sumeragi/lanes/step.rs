@@ -318,9 +318,9 @@ fn reconcile(
         // The successor first routes against anchor h. It cannot assign this ID to
         // another role or owner while the original incarnation is still draining.
         // Even equal committees pin different staking obligations across roles.
-        // SPEC: §13.4 HC1010 — a role or owner change closes at h, not h + 1 (§2.2).
+        // SPEC: §13.4 HC1020 — a role or owner change closes at h, not h + 1 (§2.2).
         let reclassified = input.was_elastic(record.lane) != elastic
-            && !cfg!(all(test, sumeragi_core_mutation = "HC1010"));
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1020"));
         if listed && (reclassified || !same_owner) {
             record.closing = Some(height);
             continue;

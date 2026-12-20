@@ -1,6 +1,9 @@
 //! Literal original escrow geometry, complete physical tails and refusal custody.
 use super::test_support::*;
 use super::*;
+use crate::state::authority_registry::borrowed_controller_work::{
+    unassigned_curve_account, unknown_account_commitment,
+};
 use iroha_crypto::Hash;
 use iroha_data_model::account::{MultisigMember, MultisigPolicy};
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
@@ -82,6 +85,10 @@ fn independent_escrow_singletons_wide_keys_and_original_fixture_work_are_exact()
         // The seller costs 1466 and status 682. Adding a buyer costs 571 and removing one costs 472.
         assert_eq!(actual, migration_work);
         assert!(actual < TEST_WORK_ALLOWANCE);
+        assert_eq!(
+            check(&world, actual - 1),
+            Err(GroupedOwnershipError::WorkLimit)
+        );
         assert_eq!(check(&world, actual), Ok(()));
         world.rebuild_escrow_indexes();
         assert_eq!(world_work(&world), migration_work);
@@ -232,13 +239,18 @@ fn matching_current_with_two_absent_undo_rows_prepays_every_mask_and_option() {
 #[test]
 fn complete_escrow_controller_id_status_and_optional_projection_geometry_is_paid() {
     let wide = multisig();
-    let unknown =
-        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
+    let mut discarded = ALICE_ID.clone();
+    discarded.zeroize_for_confidential_discard();
+    let unassigned = unassigned_curve_account();
+    let unknown = unknown_account_commitment();
     for (left, right, exact, truth) in [
         (&*ALICE_ID, &*ALICE_ID, 100, true),
         (&wide, &wide, 100, true),
         (&*ALICE_ID, &wide, 100, false),
+        (&discarded, &discarded, 100, true),
+        (&unassigned, &unassigned, 100, true),
         (&unknown, &unknown, 100, true),
+        (&unassigned, &*ALICE_ID, 100, false),
     ] {
         assert_eq!(
             equal(left, right, &mut EscrowWork::bounded(exact - 1)),
@@ -300,6 +312,8 @@ fn original_absent_source_and_membership_visits_have_literal_exact_boundaries() 
         );
         assert_eq!(check(&world, base + delta), Ok(()));
     }
+    // Each predecessor pass adds a mask and an absent undo tag and row.
+    // A participant pair costs 82 bytes, a status pair 33 bytes.
     for (buyer, source, base, delta) in [
         (true, 0, 1604, 334),
         (true, 1, 1604, 334),
@@ -437,18 +451,25 @@ fn first_busy_escrow_source_retains_its_actual_release_before_later_changes() {
     assert_eq!(check(&world, TEST_WORK_ALLOWANCE), Ok(()));
 }
 #[test]
-fn unknown_sellers_and_unused_escrow_fields_add_no_new_authority() {
-    let mut world = fixture(false);
-    let mut record = world.asset_escrows.view().get(&id()).unwrap().clone();
-    record.seller =
-        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
-    record.id = other_id();
-    record.amount = iroha_primitives::numeric::Quantity::zero();
-    record.status = AssetEscrowStatus::Accepted;
-    world.accounts = Storage::default();
-    world.asset_escrows.insert(id(), record);
-    world.rebuild_escrow_indexes();
-    assert_eq!(check(&world, TEST_WORK_ALLOWANCE), Ok(()));
+fn unassigned_curves_and_unused_escrow_fields_add_no_new_authority() {
+    let mut discarded = ALICE_ID.clone();
+    discarded.zeroize_for_confidential_discard();
+    for seller in [
+        discarded,
+        unassigned_curve_account(),
+        unknown_account_commitment(),
+    ] {
+        let mut world = fixture(false);
+        let mut record = world.asset_escrows.view().get(&id()).unwrap().clone();
+        record.seller = seller;
+        record.id = other_id();
+        record.amount = iroha_primitives::numeric::Quantity::zero();
+        record.status = AssetEscrowStatus::Accepted;
+        world.accounts = Storage::default();
+        world.asset_escrows.insert(id(), record);
+        world.rebuild_escrow_indexes();
+        assert_eq!(check(&world, TEST_WORK_ALLOWANCE), Ok(()));
+    }
     let source = include_str!("../escrows.rs");
     let source = source.split("#[cfg(test)]").next().unwrap();
     for retired in [

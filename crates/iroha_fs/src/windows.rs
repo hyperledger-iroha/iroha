@@ -1715,9 +1715,10 @@ impl Directory {
     pub(super) fn remove_regular_native(
         &self,
         name: &OsStr,
+        expected: Option<&FileSnapshot>,
         removed: impl FnOnce(FileIdentity) -> io::Result<()>,
     ) -> io::Result<Option<FileIdentity>> {
-        self.remove_file_native(name, false, None, LinkPolicy::Single, removed)
+        self.remove_file_native(name, false, expected, LinkPolicy::Single, removed)
     }
 
     pub(super) fn remove_build_output_native(&self, name: &OsStr) -> io::Result<bool> {

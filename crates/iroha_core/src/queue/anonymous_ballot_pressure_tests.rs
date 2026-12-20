@@ -67,9 +67,9 @@ fn reside(
         checked,
     };
     queue
-        .enqueue_prepared_admissions(vec![prepared], None, &view.execution_budget())
+        .enqueue_prepared_admission(prepared, None, &view.execution_budget())
         .map(|_| hash)
-        .map_err(|(_, failure)| failure.err)
+        .map_err(|failure| failure.err)
 }
 
 /// `(residents, FIFO entries, retained bytes)` of `partition` in the resident ledger.

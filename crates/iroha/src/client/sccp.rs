@@ -12,10 +12,11 @@ use iroha_data_model::{
     account::address::ChainDiscriminantGuard, bridge::SccpNetworkV1, sccp::registry::SccpRouteV1,
 };
 use iroha_sccp::api::{
-    SccpCapabilitiesV1, SccpCertificateV1, SccpControlPageV1, SccpControlProofBundleV1,
-    SccpGenerationV1, SccpGovernanceProposalDetailV1, SccpHistoryPathViewV1,
-    SccpLcCheckpointCoverV1, SccpLightClientDetailV1, SccpMessageProofBundleV1,
-    SccpMessageStatusV1, SccpOutboundPageV1, SccpRecentMessagesV1, SccpRotationV1,
+    SccpAnchorWitnessBundleV1, SccpCapabilitiesV1, SccpCertificateV1, SccpControlPageV1,
+    SccpControlProofBundleV1, SccpGenerationV1, SccpGovernanceProposalDetailV1,
+    SccpHistoryPathViewV1, SccpLcCheckpointCoverV1, SccpLightClientDetailV1,
+    SccpMessageProofBundleV1, SccpMessageStatusV1, SccpOutboundPageV1, SccpRecentMessagesV1,
+    SccpRotationV1,
 };
 use iroha_torii_shared::route_catalog::{RouteDescriptor, sccp};
 use norito::json::JsonDeserialize;
@@ -309,17 +310,16 @@ impl Sccp<'_> {
     }
 
     /// Read a retained original anchor witness for one nonzero committed height.
+    /// Callers remain responsible for verifying the witness against the retained root.
     /// # Errors
     /// Preserves source pruning, transport, HTTP and decoding errors.
-    pub async fn anchor_witness(
-        &self,
-        height: NonZeroU64,
-    ) -> Result<iroha_sccp::api::SccpAnchorWitnessBundleV1> {
-        self.get(
-            sccp::EVIDENCE_ANCHOR,
-            &format!("/v1/sccp/evidence/anchor/{height}"),
-        )
-        .await
+    /// Rejects responses for a different height or anchor chunk.
+    pub async fn anchor_witness(&self, height: NonZeroU64) -> Result<SccpAnchorWitnessBundleV1> {
+        let route = sccp::EVIDENCE_ANCHOR;
+        let bundle = self
+            .get(route, &path(route, &[&height.to_string()]))
+            .await?;
+        bind_anchor_witness(height, bundle)
     }
 
     /// Read the exact committed forgery report identified by its original id.
@@ -569,6 +569,28 @@ impl Sccp<'_> {
     }
 }
 
+fn bind_anchor_witness(
+    height: NonZeroU64,
+    bundle: SccpAnchorWitnessBundleV1,
+) -> Result<SccpAnchorWitnessBundleV1> {
+    let operation = sccp::EVIDENCE_ANCHOR.stable_route_id();
+    if bundle.height != height.get() {
+        return Err(Error::ResponseBinding {
+            operation,
+            field: "height",
+        });
+    }
+    if iroha_sccp::v1::evidence::anchor_chunk_position(height.get())
+        .is_none_or(|(chunk, _)| bundle.chunk != chunk)
+    {
+        return Err(Error::ResponseBinding {
+            operation,
+            field: "chunk",
+        });
+    }
+    Ok(bundle)
+}
+
 fn validate_proof_selector(operation: &'static str, at: SccpProofHeightV1) -> Result<()> {
     if matches!(at, SccpProofHeightV1::At(0)) {
         return Err(Error::InvalidRequest {
@@ -635,6 +657,45 @@ fn decode_body<R: JsonDeserialize>(operation: &'static str, body: &[u8]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchor_response_matches_both_height_and_chunk_across_rollover() {
+        use iroha_data_model::sccp::native::SccpAnchorWitnessV1;
+        for (height, chunk) in [(1, 0), (4_096, 0), (4_097, 1)] {
+            let requested = NonZeroU64::new(height).unwrap();
+            let bundle = SccpAnchorWitnessBundleV1 {
+                height,
+                chunk,
+                witness: (height == 4_096).then_some(SccpAnchorWitnessV1 {
+                    core_hash: [1; 32],
+                    result: [2; 32],
+                    path: [[3; 32]; 12],
+                }),
+            };
+            assert_eq!(bind_anchor_witness(requested, bundle).unwrap(), bundle);
+            for (changed, expected) in [
+                (
+                    SccpAnchorWitnessBundleV1 {
+                        height: height + 1,
+                        ..bundle
+                    },
+                    "height",
+                ),
+                (
+                    SccpAnchorWitnessBundleV1 {
+                        chunk: chunk + 1,
+                        ..bundle
+                    },
+                    "chunk",
+                ),
+            ] {
+                assert!(matches!(
+                    bind_anchor_witness(requested, changed),
+                    Err(Error::ResponseBinding { operation: "sccp.evidence.anchor", field }) if field == expected
+                ));
+            }
+        }
+    }
 
     #[test]
     fn native_reads_share_bounded_async_transport_and_preserve_errors() {

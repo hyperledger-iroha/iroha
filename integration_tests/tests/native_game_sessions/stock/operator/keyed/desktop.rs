@@ -56,10 +56,10 @@ pub(super) async fn settle(
     network: &Network,
     relay: &Client,
     wallet: &RelayWallet,
-    source: &GameSessionRecordV1,
+    source: &ReplayGameSessionV1,
     (proof, outcome): (ExecutionProofEnvelopeV1, GameOutcomeV1),
     deferred: bool,
-) -> Result<(GameSessionRecordV1, StockPositionV1)> {
+) -> Result<(ReplayGameSessionV1, StockPositionV1)> {
     let statement =
         game_message_hash_v1(&source.network_id, "execution-statement", &proof.statement);
     let verification = game_message_hash_v1(
@@ -107,7 +107,7 @@ pub(super) async fn claim(
     relay: &Client,
     wallet: &RelayWallet,
     controller: &Client,
-    owed: &GameSessionRecordV1,
+    owed: &ReplayGameSessionV1,
     previous: StockPositionV1,
 ) -> Result<()> {
     let amount = Quantity::from(custody::PRIZE);
@@ -147,8 +147,8 @@ pub(super) async fn claim(
 }
 
 struct Round<'a> {
-    source: &'a GameSessionRecordV1,
-    expected: GameSessionRecordV1,
+    source: &'a ReplayGameSessionV1,
+    expected: ReplayGameSessionV1,
     instruction: InstructionBox,
     action: StockActionV1,
     previous: Option<StockPositionV1>,
@@ -162,7 +162,7 @@ async fn execute(
     relay: &Client,
     wallet: &RelayWallet,
     round: Round<'_>,
-) -> Result<(GameSessionRecordV1, StockPositionV1)> {
+) -> Result<(ReplayGameSessionV1, StockPositionV1)> {
     let Round {
         source,
         expected,

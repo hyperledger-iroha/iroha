@@ -133,8 +133,8 @@ mod tests {
         expanded.dataspace_catalog = DataSpaceCatalog::new(vec![
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
-                id: DataSpaceId::new(8_648_377_547_929_788_715),
-                alias: "bpng".to_owned(),
+                id: DataSpaceId::new(3_023_328_293_465_740_382),
+                alias: "public".to_owned(),
                 description: None,
                 fault_tolerance: 1,
             },
@@ -1814,12 +1814,12 @@ mod tests {
         }
     }
     /// The fresh eight-lane Taira catalog shape: universal core/governance/zk lanes, Restricted
-    /// participant lanes and the Public `bpng` lane 5 with no account route.
+    /// participant lanes and public test lane 5 with no account route.
     pub(super) fn taira_eight_lane_nexus() -> Nexus {
         let participants = [
             (3, "dpn", LaneVisibility::Restricted),
             (4, "is2", LaneVisibility::Restricted),
-            (5, "bpng", LaneVisibility::Public),
+            (5, "public", LaneVisibility::Public),
             (6, "cbsi", LaneVisibility::Restricted),
             (7, "is", LaneVisibility::Restricted),
         ];
@@ -1928,9 +1928,9 @@ mod tests {
         let pipeline = Pipeline::default();
         let taira = taira_eight_lane_nexus();
         assert_eq!(
-            taira_dataspace_id("bpng"),
-            DataSpaceId::new(8_648_377_547_929_788_715),
-            "the fresh BPNG identity is the SNS dataspace-alias name hash"
+            taira_dataspace_id("public"),
+            DataSpaceId::new(3_023_328_293_465_740_382),
+            "the fresh public test identity is the SNS dataspace-alias name hash"
         );
         let cases = [
             (
@@ -1964,7 +1964,7 @@ mod tests {
                     &golden_validators(),
                     &golden_lineage(),
                 ),
-                "3d4d7920ef9e9c243a30e7ad64be72ef01b9fe98c7181b35406a2e4530c8f749",
+                "7ddf5fab6e3da742579d5fb7e886332186d4bd7ad7673e78391dabd80a16bcb3",
             ),
         ];
         let mut failures = Vec::new();
@@ -2051,12 +2051,16 @@ mod tests {
             &[],
         ))
         .expect("taira catalog");
-        let bpng = catalog.lane(LaneId::new(5)).expect("bpng lane");
+        let test_lane = catalog.lane(LaneId::new(5)).expect("public lane");
         assert_eq!(
-            (bpng.alias(), bpng.dataspace_id(), bpng.visibility()),
             (
-                "bpng",
-                DataSpaceId::new(8_648_377_547_929_788_715),
+                test_lane.alias(),
+                test_lane.dataspace_id(),
+                test_lane.visibility()
+            ),
+            (
+                "public",
+                DataSpaceId::new(3_023_328_293_465_740_382),
                 LaneVisibility::Public
             )
         );
@@ -2065,7 +2069,7 @@ mod tests {
                 .rules()
                 .iter()
                 .all(|rule| rule.lane() != LaneId::new(5)),
-            "the fresh Taira catalog routes bpng by target dataspace only"
+            "the fresh Taira catalog routes the public test lane by target data space only"
         );
     }
     /// The field-level view walks every field the writer emits, names each node value by its

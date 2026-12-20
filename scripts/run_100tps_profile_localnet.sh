@@ -306,16 +306,14 @@ if [[ "$USE_CARGO_FAST" == true ]]; then
     DEPLOY_ARGS+=(--fast-no-incremental)
     cargo_runner+=("--no-incremental")
   fi
+  cargo_runner+=(--)
   echo "[localnet-100tps] using scripts/cargo_fast.sh for cargo commands"
 elif [[ "$FAST_ZERO_DEBUG" == true || "$FAST_NO_INCREMENTAL" == true ]]; then
   echo "--fast-zero-debug and --fast-no-incremental require --fast" >&2
   exit 2
 fi
 
-if [[ -n "${TARGET_DIR}" ]]; then
-  export CARGO_TARGET_DIR="$(resolve_dir "${TARGET_DIR}")"
-fi
-target_root="$(resolve_dir "${CARGO_TARGET_DIR:-target}")"
+target_root="$(resolve_dir "${TARGET_DIR:-${CARGO_TARGET_DIR:-target}}")"
 export CARGO_TARGET_DIR="${target_root}"
 DEPLOY_ARGS+=(--target-dir "${target_root}")
 CLI_BIN="${target_root}/${PROFILE}/$(bin_name "iroha")"
@@ -334,9 +332,9 @@ fi
 echo "Building irohad with profiling endpoint ($PROFILE)..."
 mkdir -p "$PPROF_TARGET_DIR"
 if [[ "$PROFILE" == "release" ]]; then
-  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" -- build --release -p irohad --bin iroha3d --features profiling-endpoint)
+  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" build --locked --release -p irohad --bin iroha3d --features profiling-endpoint)
 else
-  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" -- build -p irohad --bin iroha3d --features profiling-endpoint)
+  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" build --locked -p irohad --bin iroha3d --features profiling-endpoint)
 fi
 
 DEPLOY_ENV=()
@@ -379,7 +377,7 @@ wait_for_pid_with_timeout() {
   return 0
 }
 
-run_mode() {
+run_mode() (
   local label="$1"
   local consensus_mode="$2"
   local out_dir="$3"
@@ -393,7 +391,7 @@ run_mode() {
   mkdir -p "$artifact_dir"
 
   local started=0
-  trap 'if [[ "$started" -eq 1 && -f "${out_dir}/stop.sh" ]]; then (cd "$out_dir" && ./stop.sh) || true; fi' RETURN
+  trap 'if [[ "$started" -eq 1 && -f "${out_dir}/stop.sh" ]]; then (cd "$out_dir" && ./stop.sh) || true; fi' EXIT
 
   echo ""
   echo "=== ${label} localnet (${PEERS} peers, ~${TPS} TPS, ${DURATION}s) ==="
@@ -492,8 +490,7 @@ run_mode() {
     cp "${out_dir}/peer0.log" "${artifact_dir}/peer0.log"
   fi
 
-  (cd "$out_dir" && ./stop.sh) || true
-}
+)
 
 if [[ "$MODE" == "permissioned" || "$MODE" == "both" ]]; then
   run_mode "permissioned" "permissioned" "${OUT_BASE}-permissioned" \

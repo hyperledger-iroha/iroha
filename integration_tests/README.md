@@ -521,6 +521,14 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Compare the wallet times with 5,000 ms for diagnosis. The [registered
   performance campaign](../specs/private_settlement.md#leakage-and-performance)
   has separate workload, hardware, warmup and sampling requirements.
+- The twelve-validator `registered_expiry_recovers_unpublished_payment_after_cursor_failure`
+  smoke expires a funded private registration alongside public payment controls.
+  While the original signer is stopped, an in-process Torii worker opens the
+  parked job and cursor against a separate Core reader of that signer's frames.
+  A foreign refund leaves it waiting. One byte returned to its own pool wakes
+  the same task, which must refuse again without rereading the body. The worker
+  stops before publication. The replacement validator authenticates history
+  and completes delivery. Only the in-process worker experiences this pressure.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout
   with `--release --features test-network-private-settlement-route-control`.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon
@@ -561,32 +569,13 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Run it with the repository's ABI-23 native wheel installed in the selected
   Python environment. Missing native ownership is a failure, not a skipped gate.
 - `core_api::config::startup_configuration_is_read_only_on_four_validators` reads the explicit startup configuration through native operator authentication on four validators. It requires a signed POST to `/v1/configuration` to fail with HTTP 405 and `method_not_allowed`, and verifies that the complete effective configuration remains unchanged. Runtime HTTP configuration mutation is not supported.
-- Native BPNG alias bootstrap retained-Kura coverage lives in
-  `tests/alias_registry_bootstrap_network.rs` in `network_functional`. It requires
-  four real NPoS validators, native paid SNS quotes/leases routed through the
-  universal registry from genesis and an exact-owner bootstrap grant, then restarts the same peers
-  with snapshots disabled, Strict Kura and only an additive BPNG dataspace
-  catalog entry. It checks exact leases, domains, parameters, balances and
-  transaction results, plus original stored SignedBlock execution plans and
-  genuine three-of-four CommitQCs before/after replay. Every peer must also
-  demonstrate the live static-catalog addition through the SNS account-alias
-  parser and retain its exact validated lane catalog and incarnation roots.
-  After the second Strict restart it commits a new BPNG successor, proves the
-  predecessor hash/height and lane-incarnation link on all four peers, and
-  checks the stopped Kura/CommitQC evidence for exactly one appended certified
-  BPNG lane block. Missing binaries, networking or persisted evidence fail; no
-  success-by-skip is accepted.
-  The first paid universal-domain alias precedes the owner bootstrap grant;
-  paid dataspace and domain leases then execute before the private catalog entry
-  exists. No routing activation parameter or migration carriers are required. Ordinary
-  transaction fees are zero from the original test genesis to isolate real SNS
-  lease charges, so this is not production-fee qualification. Existing-file-only
-  Fast Kura inspection verifies finality without starting a writer; only the
-  actual Strict daemon restart qualifies replay.
-  The scenario requires a sealed release environment (`IROHA_RELEASE_*`) whose
-  previous release-gate runner was removed, so it fails closed until it is ported
-  together with the lane storage it inspects. The scenario neither builds child binaries
-  nor substitutes a fresh chain/store for retained replay.
+- The `network_functional` harness includes two offline suites.
+  [Retained Kura](tests/retained_kura.rs) checks anchor timestamps, original
+  lane frame identity, the published `blocks.count.norito` marker and each
+  durable block hash. Fast inspection must preserve any unpublished suffix.
+  [Staking genesis](tests/staking_genesis.rs) checks the signed election
+  schedule, fee asset, funded validator registrations and staking custody
+  for a four-validator NPoS genesis. Neither suite starts daemons.
 - Pipeline block rejection scaffold lives at `tests/pipeline_block_rejected.rs` inside the `core_api` harness and is `#[ignore]` until a deterministic trigger is available.
 - Canonical native Jindo actions use the default policy, then exercise signed
   future decreases and increases, malformed proofs, profile binding, atomic
@@ -823,6 +812,11 @@ The Unix `sumeragi` target's
 `rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality`
 stops one voter before paid work, checks the surviving signers and each process's
 signed row custody, then verifies fresh row acquisition after the voter restarts.
+The test then stops a different voter and requires the returning voter to sign
+a funded transfer. All four validators restart on their own stores before a
+second transfer. Each prefix is checked against signed genesis. Peers must agree
+on the decision, inputs, execution results, balances and fee burns. The test
+compares certificate bytes only against the same peer's pre-restart block.
 Run `rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality`
 with `--ignored --exact --test-threads=1` and set
 `IROHA_RS16_QUALIFICATION_COMMITTEE` to one of 7, 10, 13, 16, 19, 22, 25, 28,
@@ -964,8 +958,8 @@ IROHA_RS16_QUALIFICATION_COMMITTEE=7 da_test sumeragi rs16_validator_loss::produ
 The Taira-only repair is specified in `specs/sorafs/taira_repair_v1.md`.
 Its deployment identity deliberately refuses a freshly generated test network.
 Focused Core tests cover the signed certificate boundary, original selection,
-SoraFS initialization, BPNG state preservation and rollback. These tests do not
-replace retained-history replay or actual client verification across the repair.
+SoraFS initialization, preservation of existing data space state and rollback.
+Retained-history replay and actual client verification across the repair remain separate.
 The retired lifecycle-carrier publication scenario is removed because its action
 changed an already selected immutable definition and was never deployed.
 

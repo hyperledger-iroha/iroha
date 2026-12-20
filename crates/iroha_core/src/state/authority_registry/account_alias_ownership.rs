@@ -63,12 +63,18 @@ impl From<PublicationPreparationError<Infallible>> for AliasOwnershipError {
     }
 }
 
-/// Local full-geometry reference for one account (a 50-byte ID of any class), one
-/// 255-byte primary label with a 255-byte alias-domain segment, and its reverse
-/// member. Both images cost 2 * (1396 + 1497 + 1142) without undo. Extra implicit
-/// accounts and quadratic physical cuts may require more local work; this is never
-/// a name, controller, row, gas or ledger validity limit.
-pub(super) const ACCOUNT_ALIAS_WORK_PER_ROW: u64 = 2 * (1396 + 1497 + 1142);
+/// Local work for one account, a 255-byte primary label with a 255-byte domain,
+/// and its reverse member in both images without undo. All account classes use
+/// fixed-width IDs. Additional accounts and undo scans may require more work.
+/// This reference only schedules capture and never determines ledger validity.
+pub(super) const ACCOUNT_ALIAS_WORK_PER_ROW: u64 = {
+    let id_pair = 2 * iroha_data_model::account::commitment::ACCOUNT_ID_LEN as u64;
+    let alias_pair = 2 * (255 + 1 + 255 + 8);
+    let accounts = 1 + 1 + 255 + (1 + alias_pair) + id_pair;
+    let aliases = 1 + 255 + 2 * (1 + id_pair) + (1 + alias_pair);
+    let reverse = 1 + 1 + 1 + (1 + alias_pair) + id_pair;
+    2 * (accounts + aliases + reverse)
+};
 
 struct Work(u64);
 impl Work {

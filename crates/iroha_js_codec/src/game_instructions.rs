@@ -7,7 +7,8 @@ use iroha_crypto::{Algorithm, Signature};
 use iroha_data_model::{
     execution_proofs::{EXECUTION_PROOF_MAX_ENVELOPE_BYTES_V1, ExecutionProofEnvelopeV1},
     game::{
-        GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1, GameAccessV1, GameManifestV1, GameSlotSignatureV1,
+        GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1, GameAccessV1, GameCommitmentSetV1, GameManifestV1,
+        GameSlotSignatureV1,
     },
     game_resources::{
         GAME_RESOURCE_MAX_SET_BYTES_V1, validate_game_nft_identity_v1, validate_resource_clauses_v1,
@@ -144,16 +145,34 @@ fn join(value: &JoinGameSessionV1) -> CodecResult<()> {
 }
 
 fn checkpoint(value: &CommitGameCheckpointV1) -> CodecResult<()> {
+    let suite = signatures(&value.checkpoint.signatures)?;
+    if suite.is_some_and(|suite| suite != Algorithm::Ed25519) {
+        return Err(invalid("ordinary checkpoints require Ed25519 signatures"));
+    }
+    checkpoint_frontier(suite, value.frontier.as_ref())
+}
+
+fn stock_checkpoint(value: &CommitStockCheckpointV1) -> CodecResult<()> {
     bounded_bytes(
         &value.checkpoint.replay,
         GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1,
-        "SignedGameCheckpointV1.replay",
+        "SignedStockCheckpointV1.replay",
     )?;
+    if value.checkpoint.replay.is_empty() {
+        return Err(invalid("a Stock checkpoint requires a replay prefix"));
+    }
     let suite = signatures(&value.checkpoint.signatures)?;
-    if !value.checkpoint.replay.is_empty() && suite != Some(Algorithm::MlDsa) {
+    if suite != Some(Algorithm::MlDsa) {
         return Err(invalid("Stock replay requires ML-DSA-65 signatures"));
     }
-    if let Some(frontier) = &value.frontier {
+    checkpoint_frontier(suite, value.frontier.as_ref())
+}
+
+fn checkpoint_frontier(
+    suite: Option<Algorithm>,
+    frontier: Option<&GameCommitmentSetV1>,
+) -> CodecResult<()> {
+    if let Some(frontier) = frontier {
         if frontier.commitments.len() > MAX_VECTOR_ITEMS {
             return Err(invalid(
                 "GameCommitmentSetV1.commitments exceeds the 255-item bound",
@@ -230,7 +249,7 @@ fn no_additional_wire_fields<T>(_: &T) -> CodecResult<()> {
 fn u64_paths(name: &str) -> &'static [&'static [&'static str]] {
     match name {
         "OpenGameSessionV1" => &[&["join_deadline_height"]],
-        "CommitGameCheckpointV1" => &[
+        "CommitGameCheckpointV1" | "CommitStockCheckpointV1" => &[
             &["checkpoint", "checkpoint", "epoch"],
             &["frontier", "epoch"],
         ],
@@ -338,6 +357,7 @@ instruction_catalog! {
     JoinGameSessionV1 => (join, GAME_RESOURCE_MAX_SET_BYTES_V1),
     StartGameSessionV1 => (no_additional_wire_fields, GAME_RESOURCE_MAX_SET_BYTES_V1),
     CommitGameCheckpointV1 => (checkpoint, GAME_RESOURCE_MAX_SET_BYTES_V1),
+    CommitStockCheckpointV1 => (stock_checkpoint, GAME_RESOURCE_MAX_SET_BYTES_V1),
     ChallengeGameSessionV1 => (challenge, GAME_RESOURCE_MAX_SET_BYTES_V1),
     CommitGameInputsV1 => (commit_inputs, GAME_RESOURCE_MAX_SET_BYTES_V1),
     RevealGameInputsV1 => (reveal_inputs, GAME_RESOURCE_MAX_SET_BYTES_V1),

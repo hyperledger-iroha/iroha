@@ -5,6 +5,7 @@
 //! authority, alternate key lifecycle, synthetic block or clock is introduced.
 
 use super::*;
+use iroha::crypto::Algorithm;
 use iroha::data_model::{
     isi::sccp::InitializeSccpV1,
     parameter::{CustomParameter, governance_clock::GovernanceClockParametersV1},
@@ -16,7 +17,6 @@ use iroha::data_model::{
         params::{SCCP_MIN_EPOCH_MS_V1, SccpParametersV1},
     },
 };
-use iroha::{client::sccp::SccpFinalityAt, crypto::Algorithm};
 use iroha_sccp::{
     api::{SccpCertificateV1, SccpGenerationV1},
     v1::{
@@ -126,9 +126,7 @@ fn read_sccp_handoff_certificate(client: &Client, height: NonZeroU64) -> Result<
         bounded.sccp().fast_pause()
     })?;
     ensure!(!pause.eligibility_available);
-    native_read::read(client, routes::FINALITY, |bounded| {
-        bounded.sccp().finality(SccpFinalityAt::Height(height))
-    })
+    native_read::finality(client, height)
 }
 
 /// Bind the discovery records to the certified handoff and the original staking

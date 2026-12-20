@@ -219,6 +219,23 @@ fn same_recorder_generation(left: &BlockWitness, right: &BlockWitness) -> bool {
     }
 }
 
+/// Move a committed fragment into its own recorder. A new call already
+/// owns its backing storage. Later fragments extend the same call in order.
+pub(crate) fn merge_transfer_transcripts(
+    target: &mut BTreeMap<Hash, Vec<TransferTranscript>>,
+    call: Hash,
+    mut transcripts: Vec<TransferTranscript>,
+) {
+    use std::collections::btree_map::Entry;
+
+    match target.entry(call) {
+        Entry::Vacant(slot) => {
+            slot.insert(transcripts);
+        }
+        Entry::Occupied(mut slot) => slot.get_mut().append(&mut transcripts),
+    }
+}
+
 fn merge_witness_records(
     target: &mut BlockWitness,
     source: BlockWitness,
@@ -234,12 +251,8 @@ fn merge_witness_records(
     if replaces_fastpq_transcripts {
         target.fastpq_transcripts = source.fastpq_transcripts;
     } else {
-        for (batch_hash, mut transcripts) in source.fastpq_transcripts {
-            target
-                .fastpq_transcripts
-                .entry(batch_hash)
-                .or_default()
-                .append(&mut transcripts);
+        for (batch_hash, transcripts) in source.fastpq_transcripts {
+            merge_transfer_transcripts(&mut target.fastpq_transcripts, batch_hash, transcripts);
         }
     }
     true
@@ -1831,6 +1844,24 @@ mod tests {
         assert_eq!(witness.fastpq_transcripts.len(), 1);
         assert_eq!(witness.fastpq_transcripts[0].entry_hash, retained_hash);
     }
+    #[test]
+    fn transfer_transcripts_move_once_and_append_in_fragment_order() {
+        let call = Hash::new(b"repeated call");
+        let other = Hash::new(b"other call");
+        let (first, _) = sample_fastpq_transcript(1, call);
+        let (second, _) = sample_fastpq_transcript(2, call);
+        let (third, _) = sample_fastpq_transcript(3, other);
+        let mut target = BTreeMap::new();
+        let pending = vec![first.clone()];
+        let original = pending.as_ptr();
+        merge_transfer_transcripts(&mut target, call, pending);
+        assert_eq!(target[&call].as_ptr(), original);
+        merge_transfer_transcripts(&mut target, other, vec![third.clone()]);
+        merge_transfer_transcripts(&mut target, call, vec![second.clone()]);
+        assert_eq!(target[&call], [first, second]);
+        assert_eq!(target[&other], [third]);
+    }
+
     #[test]
     fn transaction_overlay_commit_merges_all_record_types() {
         let _guard = exec_witness_guard();

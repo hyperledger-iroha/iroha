@@ -169,7 +169,7 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
-        self.assertEqual(len(names), 695)
+        self.assertEqual(len(names), 713)
 
     def test_authenticated_epoch_schedule_stays_in_exact_boundary_census(self):
         owner, = (row for row in inventory.NATIVE_CORE_TEST_OWNERS
@@ -213,6 +213,7 @@ class NativeInventoryTests(unittest.TestCase):
                 'json_limit_of_a_retired_nested_decode_is_a_verdict_not_a_deferral',
                 'json_refusal_of_a_live_local_scope_or_the_allocator_still_defers',
                 'short_json_frame_declaring_a_length_above_the_archive_cap_is_a_verdict',
+                'i105_resource_limit_defers_at_both_canonical_readers',
                 'account_address_refusal_follows_the_norito_rule',
                 'two_archive_ceilings_complete_a_short_frame_without_deferral',
             ),
@@ -293,7 +294,10 @@ class NativeInventoryTests(unittest.TestCase):
                 ('upload_account_key_preserves_original_refusal_fields_scope_and_same_source_retry', 'governance_lock_account_key_preserves_original_refusal_fields_scope_and_same_source_retry', 'governance_slash_account_key_preserves_original_refusal_fields_scope_and_same_source_retry', 'governance_locks_dto_keeps_exact_json_layout_and_rejects_duplicate_account_keys', 'governance_slash_dto_keeps_exact_json_layout_and_rejects_duplicate_account_keys')),
             'native KAGEMUSHA wallet State and verifier-pack routing': (
                 ('kagemusha_wallet_v1/tests.rs', 'kagemusha_wallet_v1/tests/wsv_tests.rs', 'wsv_tests', 'kagemusha_wallet_v1::tests::wsv_tests'),
-                ('registration_requires_dedicated_asset_permission_and_reserve_consent', 'registration_rejects_a_foreign_network_before_creating_reserve_rows', 'registered_reserve_rejects_ordinary_transfer_burn_and_teardown', 'native_rejection_and_missing_source_anchor_cannot_activate', 'real_asset_batch_loads_once_and_failed_debit_rolls_back_ordinal', 'committed_reader_requires_an_original_cut_and_finite_limits', 'routing_uses_permanent_scope_and_refuses_missing_wallet_records', 'verifier_pack_routing_requires_the_exact_registered_asset_and_permanent_scope', 'verifier_install_routing_requires_the_registered_authorizing_asset_and_scheme', 'package_quota_charges_exact_native_calls_and_one_operation_at_the_boundary', 'package_quota_refusal_is_atomic_for_sigma_and_lineage_limits_and_overflow', 'lineage_call_quota_refuses_before_native_verifier_or_payout', 'unavailable_production_artifacts_retain_local_deferral_and_no_activation', 'verifier_install_requires_actual_reserve_owner_before_artifact_parsing', 'genuine_verifier_install_is_immutable_exact_retry_and_same_overlay_native_owner', 'verifier_install_rechecks_live_asset_permission_and_registered_scope', 'authorized_install_cannot_turn_missing_originals_into_a_verifier', 'package_quota_refuses_before_native_verifier_and_ledger_activation', 'real_reserve_pays_unload_once_and_online_controls_defer_without_consuming_it', 'real_fee_payout_requires_retained_history_and_never_requires_receive', 'corrupted_reserve_owner_and_mutated_registration_are_rejected', 'snapshot_requires_exact_reserve_indexes_and_reference_counts', 'private_root_load_rejects_before_debit_or_receipt_creation', 'ordinary_load_receipt_is_recovered_after_growth_and_local_qc_loss')),
+                ('registration_requires_dedicated_asset_permission_and_reserve_consent', 'registration_rejects_a_foreign_network_before_creating_reserve_rows', 'registered_reserve_rejects_ordinary_transfer_burn_and_teardown', 'native_rejection_and_missing_source_anchor_cannot_activate', 'real_asset_batch_loads_once_and_failed_debit_rolls_back_ordinal', 'committed_reader_requires_an_original_cut_and_finite_limits', 'routing_uses_permanent_scope_and_refuses_missing_wallet_records', 'verifier_pack_routing_requires_the_exact_registered_asset_and_permanent_scope', 'verifier_install_routing_requires_the_registered_authorizing_asset_and_scheme', 'package_quota_charges_exact_native_calls_and_one_operation_at_the_boundary', 'package_quota_refusal_is_atomic_for_sigma_and_lineage_limits_and_overflow', 'lineage_call_quota_refuses_before_native_verifier_or_payout', 'unavailable_production_artifacts_retain_local_deferral_and_no_activation', 'verifier_install_requires_actual_reserve_owner_before_artifact_parsing', 'genuine_verifier_install_is_immutable_exact_retry_and_same_overlay_native_owner', 'verifier_install_rechecks_live_asset_permission_and_registered_scope', 'authorized_install_cannot_turn_missing_originals_into_a_verifier', 'package_quota_refuses_before_native_verifier_and_ledger_activation', 'real_reserve_pays_unload_once_and_online_controls_defer_without_consuming_it', 'real_fee_payout_requires_retained_history_and_never_requires_receive', 'corrupted_reserve_owner_and_mutated_registration_are_rejected', 'snapshot_requires_exact_reserve_indexes_and_reference_counts', 'private_root_load_rejects_before_debit_or_receipt_creation', 'ordinary_load_receipt_is_recovered_after_growth_and_local_qc_loss',
+                 'indexed_ledger_keeps_the_production_suffix_refusal',
+                 'indexed_fee_preserves_principal_across_retry_and_snapshot',
+                 'indexed_suffix_discharge_requires_a_complete_actual_payout')),
             'native State preverify backend and key admission': (
                 ('state.rs', 'state/state_preverify_backend_admission_tests.rs', 'state_preverify_backend_admission_tests', 'state::state_preverify_backend_admission_tests'),
                 ('unsupported_retired_and_claimed_backends_fail_state_admission', 'stark_fri_profile_labels_require_enveloped_state_preverify_metadata', 'native_compiled_descriptor_refusal_preserves_key_admission_and_original_retry', 'native_state_payload_caps_commitments_and_metadata_precede_dedup_publication', 'genuine_stark_originals_preserve_independent_admission_and_key_activity', 'retired_ipa_profile_labels_refuse_even_native_envelope', 'native_and_stark_key_refusals_preserve_original_dedup_for_retry',
@@ -304,7 +308,27 @@ class NativeInventoryTests(unittest.TestCase):
                 ('pending_payload_lease_uses_original_backing_and_retires_on_expiry_withdrawal_or_foreign_queue', 'pending_payload_selection_cannot_adopt_clear_and_readmission_during_selection', 'pending_payload_lease_retires_on_actual_certified_state_publication', 'pending_payload_lease_preserves_original_capacity_refusal_and_refuses_generation_wrap', 'pending_payload_selection_keeps_original_rows_across_unrelated_admissions', 'pending_payload_lease_keeps_exact_original_custody_across_unrelated_admissions', 'pending_payload_lease_prefix_keeps_original_backing_and_conservative_expiry', 'pending_payload_admission_exhaustion_refuses_before_input_publication', 'pending_payload_lease_accepts_shared_queue_handles_and_their_copies')),
             'native original Queue resident custody': (
                 ('queue.rs', 'queue/resident_owner_tests.rs', 'resident_owner_tests', 'queue::tests::resident_owner_tests'),
-                ('removed_pending_owner_retains_original_resident_credit_until_last_reader', 'original_queue_shell_refusal_preserves_graph_and_exact_release_then_retries', 'first_queue_resident_ledger_refusal_keeps_original_input_and_retry_pool', 'every_queue_retirement_defers_original_refund_until_its_mutation_fence_releases', 'equal_limit_foreign_state_cannot_replace_original_queue_resident_pool', 'queue_drop_keeps_original_shell_and_ledger_charges_until_detached_last_owner', 'cold_queue_retirement_holds_original_fence_until_first_admission_can_publish')),
+                ('removed_pending_owner_retains_original_resident_credit_until_last_reader', 'original_queue_shell_refusal_preserves_graph_and_exact_release_then_retries', 'first_queue_resident_ledger_refusal_keeps_original_input_and_retry_pool', 'every_queue_retirement_defers_original_refund_until_its_mutation_fence_releases', 'equal_limit_foreign_state_cannot_replace_original_queue_resident_pool', 'queue_drop_keeps_original_shell_and_ledger_charges_until_detached_last_owner', 'cold_queue_retirement_holds_original_fence_until_first_admission_can_publish',
+                 'single_admission_publishes_one_event_and_gossip_position_only_on_success',
+                 'local_keepalive_refresh_releases_writer_before_original_shell_refund')),
+            'native driver kernel': (
+                ('sumeragi/driver/tests/mod.rs', 'sumeragi/driver/tests/kernel.rs',
+                 'kernel', 'sumeragi::driver::tests::kernel'),
+                ('sole_verified_record_bounds_restored_body_views',
+                 'retired_installation_disables_ceiling_and_retains_restart_checks',
+                 'startup_retains_only_the_verified_prepare_with_its_stored_body')),
+            'native driver fault conformance': (
+                ('sumeragi/driver/tests/mod.rs', 'sumeragi/driver/tests/conformance.rs',
+                 'conformance', 'sumeragi::driver::tests::conformance'),
+                ('f40_signed_prefix_recovers_with_quorum_under_pressure',
+                 'f40_all_holders_restart_after_the_last_signed_view',
+                 'f40_two_restarted_and_two_live_holders_recover_the_last_signed_view',
+                 'f40_restarts_recover_the_first_prepare_after_a_two_two_split',
+                 'f40_restarts_recover_the_first_prepare_after_four_distinct_last_views',
+                 'f40_disjoint_restart_requires_room_for_the_exact_prepare_body',
+                 'f40_disjoint_pair_retains_custody_until_a_third_store_reopens_in_view',
+                 'f40_full_disjoint_stores_recover_when_the_third_original_signer_returns',
+                 'f40_disjoint_full_stores_recover_with_fresh_capacity_on_one_quorum')),
             'native borrowed paid AMX proof custody': (
                 ('sumeragi/amx/native/tests.rs', 'sumeragi/amx/native/tests/paid_borrowed_custody.rs', 'paid_borrowed_custody', 'sumeragi::amx::native::tests::paid_borrowed_custody'),
                 ('native_amx_persisted_paid_borrowed_prepared_proof_clone_retains_original_graph_and_lifetime', 'native_amx_original_begin_instruction_refusal_preserves_same_pool_and_last_owner_ledger', 'native_amx_paid_owned_queue_and_payload_clones_retain_original_proof_graph_and_last_owner_charge')),

@@ -53,17 +53,28 @@ impl MetaMap {
     pub fn remove<K: IntoSchema>(&mut self) -> bool {
         self.0.remove(&Self::key::<K>()).is_some()
     }
-    /// Insert a key-value pair into the map.
+    /// Insert or replace the metadata for `K`. Returns true for a new key.
+    #[inline]
     pub fn insert<K: IntoSchema>(&mut self, metadata: Metadata) -> bool {
-        self.0
-            .insert(Self::key::<K>(), {
-                MetaMapEntry {
-                    type_id: K::id(),
-                    type_name: K::type_name(),
-                    metadata,
-                }
-            })
-            .is_none()
+        self.insert_with(Self::key::<K>(), K::id, K::type_name, metadata)
+    }
+
+    // Share entry construction and replacement cleanup across schema types.
+    // Each owner still supplies its identifiers in declaration order.
+    #[inline(never)]
+    fn insert_with(
+        &mut self,
+        key: core::any::TypeId,
+        id: fn() -> Ident,
+        type_name: fn() -> Ident,
+        metadata: Metadata,
+    ) -> bool {
+        let entry = MetaMapEntry {
+            type_id: id(),
+            type_name: type_name(),
+            metadata,
+        };
+        self.0.insert(key, entry).is_none()
     }
     /// Return a reference to the value corresponding to the [`core::any::TypeId`] of the schema type
     pub fn get<K: 'static>(&self) -> Option<&Metadata> {
@@ -695,4 +706,49 @@ impl<T: IntoSchema> IntoSchema for RangeInclusive<T> {
 pub mod prelude {
     //! Exports common types.
     pub use super::*;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn insert_replaces_only_the_same_rust_type_and_evaluates_both_names_in_order() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        struct Key<const N: u8>;
+        impl<const N: u8> TypeId for Key<N> {
+            fn id() -> Ident {
+                assert_eq!(CALLS.fetch_add(1, Ordering::Relaxed) % 2, 0);
+                "shared-id".to_owned()
+            }
+        }
+        impl<const N: u8> IntoSchema for Key<N> {
+            fn type_name() -> Ident {
+                assert_eq!(CALLS.fetch_add(1, Ordering::Relaxed) % 2, 1);
+                "shared-name".to_owned()
+            }
+
+            fn update_schema_map(map: &mut MetaMap) {
+                assert!(map.insert::<Self>(Metadata::Bool));
+            }
+        }
+
+        let mut map = Key::<0>::schema();
+        assert!(map.insert::<Key<1>>(Metadata::String));
+        assert!(!map.insert::<Key<0>>(Metadata::Int(IntMode::FixedWidth)));
+        assert_eq!(CALLS.load(Ordering::Relaxed), 6);
+        assert_eq!(
+            map.get::<Key<0>>(),
+            Some(&Metadata::Int(IntMode::FixedWidth))
+        );
+        assert_eq!(map.get::<Key<1>>(), Some(&Metadata::String));
+        assert_eq!(map.iter().count(), 2);
+        for (_, entry) in map.iter() {
+            assert_eq!(entry.type_id, "shared-id");
+            assert_eq!(entry.type_name, "shared-name");
+        }
+    }
 }

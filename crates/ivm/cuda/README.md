@@ -40,10 +40,12 @@ measure a toolkit image or establish device qualification.
 Python release owners read only the closed source literal through stable source
 custody, derive both expected pins from it and compare retained source/prebuilt
 identities. They do not authenticate a second PTX/signature format. Docker and Nix
-perform a thirteen-file regular/non-symlink inventory preflight only; Rust owns
-cryptographic admission. Shipping CUDA rejects current absence. The closed
-prebuilt V1 `acceleration` record retains its exact three fields and macOS
-no-CUDA invariant.
+accept either zero or all thirteen regular, direct bundle files. Rust owns
+cryptographic admission. A CPU-only release requires the source selection
+`None` and absence of all PTX and provenance files. Linux and Windows retain
+the `cuda` driver feature and record both CUDA pins as null in the signed
+prebuilt V1 `acceleration` record. macOS retains its Metal feature selection.
+CUDA image and hardware qualification always require a reviewed bundle.
 
 The generation digest is SHA-256 over
 `ivm-cuda-ptx-generation-v1\0` followed, in pinned family order, by each

@@ -847,19 +847,18 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
     let domain: DomainId = DomainId::try_new("multisig-cli-hash-list", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)
         .wrap_err("register multisig CLI test domain")?;
-    // The committed ID has fixed width regardless of the number of members.
-    // These eight members give a 133-byte I105 literal, above the 128-byte
-    // role suffix limit. Random members can exercise the short suffix instead.
-    let signatories = (24..32)
+    // I105 encodes a fixed-size policy commitment, so eight random members
+    // can fall on either side of the 128-byte role suffix limit. This policy
+    // renders as 133 bytes and its proposing member as 117 bytes.
+    let signatories = (0..8)
         .map(|index| {
             let key = KeyPair::try_from_seed(
-                format!("multisig-cli-member-{index}").into_bytes(),
-                iroha_crypto::Algorithm::Ed25519,
-            )
-            .expect("derive CLI multisig signatory");
-            (AccountId::new(key.public_key().clone()), key)
+                format!("multisig-cli-hash-list-{index}").into_bytes(),
+                iroha::crypto::Algorithm::Ed25519,
+            )?;
+            Ok((iroha_test_samples::sample_account_of(key.public_key()), key))
         })
-        .collect::<BTreeMap<AccountId, KeyPair>>();
+        .collect::<Result<BTreeMap<AccountId, KeyPair>>>()?;
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
         .submit_all(
             signatories

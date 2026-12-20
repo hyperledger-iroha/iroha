@@ -14,6 +14,7 @@ use crate::{RpcError, http::invalid_response, receipt_stream};
 
 // Keep separate bounds on sparse and dense blocks. A busy receipt may itself
 // span many pages. Each attempt validates the complete envelope before release.
+pub(super) const EVENT_DATA_LIMIT: usize = 4096;
 const RECEIPTS_PER_PAGE: usize = 8;
 pub(super) const LOGS_PER_PAGE: usize = 16;
 const WATCH_LOGS_PER_PAGE: usize = 256;
@@ -261,49 +262,42 @@ impl<'a> Walk<'a> {
             hash: *hash,
         };
         client.transport.evm_stream(
-            "eth_getTransactionReceipt",
+            crate::http::EvmStream::Receipt,
             hash,
-            |input, id, endpoint, limit| {
+            |input, id, endpoint, _| {
                 let mut logs: Vec<EvmLog> = Vec::new();
                 let mut index = position.first;
                 let mut more = None;
                 let mut digest = Sha256::new();
-                let receipt = receipt_stream::visit_logs(input, id, endpoint, limit, |log| {
-                    let here = index;
-                    index = location.advance(&log, here)?;
-                    // Bind even skipped events when reopening part of this receipt.
-                    digest.update(log.address);
-                    digest.update((log.topics.len() as u64).to_be_bytes());
-                    digest.update(log.topics.as_flattened());
-                    digest.update((log.data.len() as u64).to_be_bytes());
-                    digest.update(&log.data);
-                    if log.address != self.address
-                        || !log.topics.first().is_some_and(|t| self.topics.contains(t))
-                    {
-                        return Ok(());
-                    }
-                    if log.data.len() > 4096 {
-                        return Err(invalid_response(
-                            "destination receipt event exceeds data limit",
-                        ));
-                    }
-                    if here < position.next || more.is_some() {
-                        return Ok(());
-                    }
-                    // A pair can extend the page by one row. They must be
-                    // actual neighbours in this same successful receipt.
-                    let paired = log.topics.first() == Some(&TOPIC_COMMITTEE_ROTATED)
-                        && logs.last().is_some_and(|prior| {
-                            prior.topics.first() == Some(&TOPIC_CHECKPOINTED)
-                                && prior.log_index.and_then(|n| n.checked_add(1)) == Some(here)
-                        });
-                    if logs.len() < remaining || paired {
-                        logs.push(log);
-                    } else {
-                        more = Some(here);
-                    }
-                    Ok(())
-                })?;
+                let receipt =
+                    receipt_stream::visit_logs(input, id, endpoint, EVENT_DATA_LIMIT, |event| {
+                        let log = event.metadata();
+                        let here = index;
+                        index = location.advance(log, here)?;
+                        event.bind(&mut digest);
+                        if log.address != self.address
+                            || !log.topics.first().is_some_and(|t| self.topics.contains(t))
+                        {
+                            return Ok(());
+                        }
+                        let log = event.into_log()?;
+                        if here < position.next || more.is_some() {
+                            return Ok(());
+                        }
+                        // A pair can extend the page by one row. They must be
+                        // actual neighbours in this same successful receipt.
+                        let paired = log.topics.first() == Some(&TOPIC_COMMITTEE_ROTATED)
+                            && logs.last().is_some_and(|prior| {
+                                prior.topics.first() == Some(&TOPIC_CHECKPOINTED)
+                                    && prior.log_index.and_then(|n| n.checked_add(1)) == Some(here)
+                            });
+                        if logs.len() < remaining || paired {
+                            logs.push(log);
+                        } else {
+                            more = Some(here);
+                        }
+                        Ok(())
+                    })?;
                 if !location.matches(&receipt)
                     || receipt.cumulative_gas.checked_sub(position.gas_before)
                         != Some(receipt.gas_used)
@@ -384,25 +378,27 @@ impl EvmClient {
             hash: *hash,
         };
         self.transport.evm_stream(
-            "eth_getTransactionReceipt",
+            crate::http::EvmStream::Receipt,
             hash,
-            |input, id, endpoint, limit| {
+            |input, id, endpoint, _| {
                 let mut expected = reported.clone();
                 let mut next = None;
-                let receipt = receipt_stream::visit_logs(input, id, endpoint, limit, |log| {
-                    let index = next.or(log.log_index).ok_or_else(invalid)?;
-                    next = Some(location.advance(&log, index)?);
-                    if log.address == address
-                        && log
-                            .topics
-                            .first()
-                            .is_some_and(|topic| topics.contains(topic))
-                        && expected.next() != Some(&log)
-                    {
-                        return Err(invalid());
-                    }
-                    Ok(())
-                })?;
+                let receipt =
+                    receipt_stream::visit_logs(input, id, endpoint, EVENT_DATA_LIMIT, |event| {
+                        let log = event.metadata();
+                        let index = next.or(log.log_index).ok_or_else(invalid)?;
+                        next = Some(location.advance(log, index)?);
+                        if log.address == address
+                            && log
+                                .topics
+                                .first()
+                                .is_some_and(|topic| topics.contains(topic))
+                            && expected.next() != Some(&event.into_log()?)
+                        {
+                            return Err(invalid());
+                        }
+                        Ok(())
+                    })?;
                 if receipt.status != 1 || !location.matches(&receipt) || expected.next().is_some() {
                     return Err(invalid());
                 }

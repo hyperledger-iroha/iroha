@@ -4,7 +4,6 @@ fn sora_localnet_profiles_never_restrict_the_universal_dataspace() {
         SoraProfile::Dataspace,
         SoraProfile::PrivateSbp,
         SoraProfile::PrivateCbuae,
-        SoraProfile::PrivateBpng,
         SoraProfile::Nexus,
     ] {
         let (_, lanes) = localnet_lane_catalog(Some(profile), false)

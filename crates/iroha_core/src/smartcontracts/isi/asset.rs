@@ -1874,11 +1874,10 @@ pub mod isi {
         participants: impl IntoIterator<Item = (&'a AccountId, Option<DataSpaceId>)>,
         amount: Option<&Quantity>,
     ) -> Result<(), Error> {
-        let definition = state_transaction
-            .world
-            .asset_definition(definition_id)
-            .map_err(Error::from)?;
-        let policy = load_issuer_usage_policy(&state_transaction.world, &definition)?;
+        let definition =
+            crate::state::stored_asset_definition(&state_transaction.world, definition_id)
+                .map_err(Error::from)?;
+        let policy = load_issuer_usage_policy(&state_transaction.world, definition)?;
         for (subject, dataspace) in participants {
             ensure_subject_usage_policy(
                 state_transaction,
@@ -7240,15 +7239,7 @@ pub mod isi {
         use crate::smartcontracts::isi::game::VerifiedGameMovementPurpose;
         use iroha_data_model::game::GamePhaseV1;
         let (session_id, authority, purpose, legs) = authorization.into_parts();
-        let session = state_transaction
-            .world
-            .game_sessions
-            .get(&session_id)
-            .ok_or_else(|| {
-                InstructionExecutionError::InvariantViolation(
-                    "session movement has no retained session".into(),
-                )
-            })?;
+        let session = crate::smartcontracts::isi::game::get(state_transaction, &session_id)?;
         let expected_custody = crate::smartcontracts::isi::game::game_custody_account_v1(
             state_transaction.network_id(),
             &session_id,
@@ -9363,10 +9354,11 @@ pub mod isi {
                     *source_id.scope(),
                     "explicit bilateral transfer",
                 )?;
-                let definition = state_transaction
-                    .world
-                    .asset_definition(source_id.definition())
-                    .map_err(Error::from)?;
+                let definition = crate::state::stored_asset_definition(
+                    &state_transaction.world,
+                    source_id.definition(),
+                )
+                .map_err(Error::from)?;
                 let explicit_dataspace = match definition.balance_scope_policy() {
                     AssetBalancePolicy::Global => None,
                     AssetBalancePolicy::DataspaceRestricted => {

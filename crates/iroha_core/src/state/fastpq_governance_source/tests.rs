@@ -90,7 +90,7 @@ fn future_release_counts_account_commitments_and_all_five_max_quantities() {
     assert_eq!(measured.max_transcripts, 1);
     assert_eq!(measured.max_deltas, 1);
     assert_eq!(measured.max_input_transcript_bytes, 849);
-    assert_eq!(measured.max_statement_bytes, 1796);
+    assert_eq!(measured.max_statement_bytes, 1_796);
     assert_eq!(
         measured.max_statement_bytes,
         measured.max_total_statement_bytes
@@ -125,22 +125,27 @@ fn rekey_preflight_measures_new_identity_and_leaves_retained_state_unchanged() {
     let profile = FastpqSourcePolicyV1::bootstrap();
     let corpus = BTreeMap::from([("lock".to_owned(), locks())]);
     let original = norito::encode_canonical(&corpus).unwrap();
-    // Every account ID is a 50-byte commitment (`specs/account_id_commitment.md` section 1),
-    // so even a 33-member ML-DSA controller measures exactly as the identity it replaces.
-    let wide = large_controller(33);
-    let measured = future_release(&wide, &custody(), profile.mandatory.per_obligation).unwrap();
+    let replacement = large_controller(33);
+    assert_ne!(replacement, *ALICE_ID);
+    let limit = profile.mandatory.per_obligation;
+    let measured = future_release(&replacement, &custody(), limit).unwrap();
     assert_eq!(
         measured,
-        future_release(&ALICE_ID, &custody(), profile.mandatory.per_obligation).unwrap()
+        future_release(&ALICE_ID, &custody(), limit).unwrap()
     );
+
+    // Rekeying changes the commitment value but leaves the frame width fixed.
+    // At the exact allowance both controller shapes fit. One byte less must
+    // refuse the proposed rekey without changing the retained corpus.
     let mut exact = profile;
     exact.mandatory.per_obligation = measured;
-    validate_retained(exact, corpus.iter(), None, Some((&ALICE_ID, &wide))).unwrap();
+    let rekey = Some((&*ALICE_ID, &replacement));
+    validate_retained(exact, corpus.iter(), None, rekey).unwrap();
     assert_eq!(norito::encode_canonical(&corpus).unwrap(), original);
     let mut short = exact;
     short.mandatory.per_obligation.max_input_transcript_bytes -= 1;
     assert!(
-        validate_retained(short, corpus.iter(), None, Some((&ALICE_ID, &wide)))
+        validate_retained(short, corpus.iter(), None, rekey)
             .unwrap_err()
             .contains("retained governance release exceeds mandatory source allowance")
     );

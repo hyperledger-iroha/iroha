@@ -1566,20 +1566,24 @@ ledger::nft::create_for_all_users();
         iroha_genesis::GENESIS_DOMAIN_ID.clone(),
         Domain::new(iroha_genesis::GENESIS_DOMAIN_ID.clone()).build(&contract_authority),
     );
+    let artifact = iroha_data_model::smart_contract::ContractArtifactId::new(DataSpaceId::UNIVERSAL, code_hash);
+    state_transaction.world.contract_code.insert(artifact, program);
+    state_transaction.world.contract_manifests.insert(artifact, manifest.try_signed(manifest_signing.context(), manifest_signing.max_frame_bytes(), &ALICE_KEYPAIR).expect("sign bounded fixture manifest"));
+    // The contract lifecycle creates the protocol account and its reverse binding.
+    state_transaction.world.bind_active_contract_subject_for_testing(
+        contract_address.clone(),
+        code_hash,
+    );
+    assert!(state_transaction.world.accounts.get(&contract_authority).is_some());
+    assert_eq!(
+        state_transaction.world.contract_subject_addresses.get(&contract_authority),
+        Some(&contract_address)
+    );
     let_row! { entrypoint_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanUseContractPermission {
         contract: contract_address.clone(), permission: "CanInvokeContractEntrypoint".parse().expect("valid contract permission name"),
     }.into() };
     state_transaction.world.account_permissions.insert(
         contract_authority.clone(), BTreeSet::from([entrypoint_permission]),
-    );
-    let artifact = iroha_data_model::smart_contract::ContractArtifactId::new(DataSpaceId::UNIVERSAL, code_hash);
-    state_transaction.world.contract_code.insert(artifact, program);
-    state_transaction.world.contract_manifests.insert(artifact, manifest.try_signed(manifest_signing.context(), manifest_signing.max_frame_bytes(), &ALICE_KEYPAIR).expect("sign bounded fixture manifest"));
-    // The contract-call fixture needs a canonical active lifecycle and bound
-    // subject, not an orphan instance entry rejected by State initialization.
-    state_transaction.world.bind_active_contract_subject_for_testing(
-        contract_address.clone(),
-        code_hash,
     );
     let_row! { invocation = ContractInvocation { contract_address, expected_code_hash: code_hash, entrypoint: "run".to_owned(), arguments: None, } };
     let_row! { executable = ExecutableRef::Batch(ConstVec::from(vec![ ExecutableBatchItem::ContractCall(invocation.clone()), ExecutableBatchItem::ContractCall(invocation), ])) };
@@ -14174,7 +14178,13 @@ state_test! { sync same_dataspace_manifest_authority_projects_to_policy_only_sib
 
     let source_lane = LaneId::SINGLE;
     let target_lane = LaneId::new(1);
-    let (mut validators, keypairs) = bls_accounts_in("validators", 4);
+    // These four keys put the account commitments and peer identities in different orders.
+    let keypairs = (1_u8..=4)
+        .map(|seed| {
+            KeyPair::try_from_seed(vec![seed; 32], Algorithm::BlsNormal)
+                .expect("deterministic sibling lane validator")
+        })
+        .collect::<Vec<_>>();
     seed_consensus_keys_with_pops(&state, &keypairs);
     install_lane_manifest_registry(
         &state,
@@ -14188,26 +14198,26 @@ state_test! { sync same_dataspace_manifest_authority_projects_to_policy_only_sib
         ],
     );
 
-    // Bindings are ordered by validator account, each bound to its own key's peer.
-    let mut expected_bindings = validators
+    // Transport retains account-to-peer pairs in validator account order. Only the
+    // committee is ordered by peer identity (specs/sumeragi_lanes.md §1).
+    let mut expected_bindings = keypairs
         .iter()
-        .cloned()
-        .zip(
-            keypairs
-                .iter()
-                .map(|keypair| PeerId::new(keypair.public_key().clone())),
-        )
+        .map(|keypair| ManifestValidatorBinding {
+            validator: AccountId::new(keypair.public_key().clone()),
+            peer_id: peer_id_for_keypair(keypair),
+            torii_url: None,
+        })
         .collect::<Vec<_>>();
-    expected_bindings.sort();
-    let mut expected_peers = keypairs
-        .iter()
-        .map(|keypair| PeerId::new(keypair.public_key().clone()))
-        .collect::<Vec<_>>();
+    expected_bindings.sort_by(|lhs, rhs| lhs.validator.cmp(&rhs.validator));
+    let mut expected_peers = keypairs.iter().map(peer_id_for_keypair).collect::<Vec<_>>();
     expected_peers.sort();
-    validators.sort();
+    assert!(
+        !expected_bindings.iter().map(|binding| &binding.peer_id).eq(&expected_peers),
+        "the fixture must distinguish account order from committee order"
+    );
     assert_eq!(
         state.authoritative_lane_validator_accounts(target_lane),
-        validators
+        expected_bindings.iter().map(|binding| binding.validator.clone()).collect::<Vec<_>>()
     );
     assert_eq!(
         state
@@ -14220,13 +14230,9 @@ state_test! { sync same_dataspace_manifest_authority_projects_to_policy_only_sib
         expected_peers
     );
     assert_eq!(
-        state
-            .manifest_lane_validator_bindings(target_lane)
-            .into_iter()
-            .map(|binding| (binding.validator, binding.peer_id))
-            .collect::<Vec<_>>(),
+        state.manifest_lane_validator_bindings(target_lane),
         expected_bindings,
-        "transport bindings must follow the same effective dataspace manifest authority"
+        "a policy-only sibling inherits the exact validator-to-peer bindings"
     );
 }
 
@@ -16438,21 +16444,27 @@ state_test! { sync authoritative_lane_validator_accounts_use_explicit_manifest_p
         .iter()
         .map(|keypair| PeerId::new(keypair.public_key().clone()))
         .collect::<Vec<_>>();
-    let (mut validators, validator_keypairs) = bls_accounts_in("validators", 4);
+    let (validators, validator_keypairs) = bls_accounts_in("validators", 4);
+    let bindings = validators
+        .iter()
+        .zip(&bound_peers)
+        .map(|(validator, peer_id)| ManifestValidatorBinding {
+            validator: validator.clone(),
+            peer_id: peer_id.clone(),
+            torii_url: None,
+        })
+        .collect::<Vec<_>>();
     install_lane_manifest_registry_with_bindings(
         &state,
         lane_id,
         dataspace_id,
-        &(validators.clone()),
-        validators
-            .iter()
-            .zip(&bound_peers)
-            .map(|(validator, peer_id)| ManifestValidatorBinding {
-                validator: validator.clone(),
-                peer_id: peer_id.clone(),
-                torii_url: None,
-            })
-            .collect(),
+        &validators,
+        bindings.clone(),
+    );
+    assert_eq!(
+        state.manifest_lane_validator_bindings(lane_id),
+        bindings,
+        "explicit peer assignments must stay paired with their validator accounts"
     );
     bound_peers.sort();
     assert_eq!(
@@ -16466,11 +16478,9 @@ state_test! { sync authoritative_lane_validator_accounts_use_explicit_manifest_p
         bound_peers,
         "explicit manifest binding should supply the authoritative peer"
     );
-    let mut actual_validators = state.authoritative_lane_validator_accounts(lane_id);
-    actual_validators.sort();
-    validators.sort();
     assert_eq!(
-        actual_validators, validators,
+        state.authoritative_lane_validator_accounts(lane_id),
+        validators,
         "account authority must follow explicit manifest peer bindings instead of inferring the validator account signatory as a peer"
     );
     assert!(
@@ -28101,6 +28111,11 @@ state_test! { sync raw_ivm_trigger_enforces_entrypoint_authorization_before_argu
             contract_address.clone(),
             ALICE_ID.clone(),
         );
+        assert!(stx.world.accounts.get(&contract_subject).is_some());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&contract_subject),
+            Some(&contract_address)
+        );
         activate_instance(&ALICE_ID, contract_address.clone(), 1, code_hash, &mut stx)
             .expect("activate raw trigger contract");
         let mut callback_metadata = Metadata::default();
@@ -28586,6 +28601,11 @@ state_test! { sync contract_call_trigger_enforces_entrypoint_and_hold_before_arg
             contract_address.clone(),
             ALICE_ID.clone(),
         );
+        assert!(stx.world.accounts.get(&contract_subject).is_some());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&contract_subject),
+            Some(&contract_address)
+        );
         activate_instance(&ALICE_ID, contract_address.clone(), 1, code_hash, &mut stx)
             .expect("activate contract instance");
         let callback = stx.world.triggers.by_call_triggers().get(&trigger_id)
@@ -28896,6 +28916,11 @@ state_test! { sync execute_data_trigger_supports_alias_resolve_and_json_amount_t
         stx.world.bind_inactive_contract_subject_for_testing(
             contract_address.clone(),
             ALICE_ID.clone(),
+        );
+        assert!(stx.world.accounts.get(&contract_subject).is_some());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&contract_subject),
+            Some(&contract_address)
         );
         activate_instance(&ALICE_ID, contract_address.clone(), 1, code_hash, &mut stx)
             .expect("activate alias-transfer callback contract");

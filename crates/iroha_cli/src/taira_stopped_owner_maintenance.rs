@@ -333,7 +333,7 @@ pub(super) fn maintenance_scope(
 fn hash_observed_daemon(mut input: impl Read, size: u64, deadline: Instant) -> Result<String> {
     let mut digest = Sha256::new();
     let mut remaining = size;
-    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    let mut buffer = crate::zeroed_stream_buffer()?;
     loop {
         ensure!(
             Instant::now() < deadline,

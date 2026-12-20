@@ -921,9 +921,30 @@ class BeaconGateTests(unittest.TestCase):
                     expected.append(prefix + name)
         self.assertEqual(registered, expected)
 
+    def test_beacon_codec_selector_binds_the_registered_epoch_tests(self):
+        root = SCRIPT.resolve().parents[1]
+        epoch = root / "crates/iroha_data_model/src/sumeragi/epoch"
+        mask = gate._native_inventory["rust_source_masker"](root)
+        source = (epoch / "authorization.rs").read_text()
+        self.assertRegex(source, r'#\[path = "authorization_tests.rs"\]\s+mod tests;')
+        declarations = re.findall(
+            r"#\[test\]\s*fn (\w+)\(",
+            mask((epoch / "authorization_tests.rs").read_text()),
+        )
+        prefix = "sumeragi::epoch::authorization::tests::"
+        expected = "beacon_epoch_binding_roundtrips_all_variants_and_registers_payload_schema"
+        for scope in gate.QUALIFICATION_SCOPES:
+            stages = gate.qualification_stages(scope)["data-model"]
+            selected = [name.removeprefix(prefix) for _, cases in stages
+                        for name in cases if name.startswith(prefix)]
+            self.assertEqual(selected.count(expected), 1)
+            for name in selected:
+                with self.subTest(scope=scope, name=name):
+                    self.assertEqual(declarations.count(name), 1)
+
     def test_current_runner_and_monetary_repairs_are_required_in_all_scopes(self):
         assert_native_coverage(self, ["native publication custody", "native durable archive recovery"])
-        required = {'data-model': ('sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_both_variants_and_registers_payload_schema', 'sumeragi::epoch::authorization::tests::epoch_decisions_roundtrip_all_discriminants_and_reject_untagged_json', 'sumeragi::epoch::authorization::tests::epoch_authorization_binding_keeps_fixed_width_identity', 'nexus::staking::monetary_codec_tests::monetary_variants_roundtrip_canonical_binary_and_tagged_json', 'nexus::staking::monetary_codec_tests::monetary_schema_names_every_variant_and_distinct_named_payload')}
+        required = {'data-model': ('sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_all_variants_and_registers_payload_schema', 'sumeragi::epoch::authorization::tests::epoch_decisions_roundtrip_all_discriminants_and_reject_untagged_json', 'sumeragi::epoch::authorization::tests::epoch_authorization_binding_keeps_fixed_width_identity', 'nexus::staking::monetary_codec_tests::monetary_variants_roundtrip_canonical_binary_and_tagged_json', 'nexus::staking::monetary_codec_tests::monetary_schema_names_every_variant_and_distinct_named_payload')}
         for scope in gate.QUALIFICATION_SCOPES:
             for harness, cases in required.items():
                 stages = gate.qualification_stages(scope)[harness]
@@ -4511,10 +4532,10 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.kwargs["pass_fds"], (77,))
             self.assertIn("iroha3d_taira", spawn.call_args.args[0])
 
-    def test_focused_four_peer_build_omits_only_unused_sorafs_shipping_binary(self):
-        shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+    def test_focused_four_peer_build_omits_only_unused_shipping_binaries(self):
+        shipping = ShippingMetadataCheckTests.shipping
         for focused, expected_names in (
-            (False, {"iroha3d", "iroha", "iroha3d_taira", "sorafs-node", "kagami"}),
+            (False, {"iroha3d", *(gate.HARNESS_TARGETS[key][1] for key in shipping)}),
             (True, {"iroha3d", "iroha", "iroha3d_taira", "kagami"}),
         ):
             events = [{"reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
@@ -4539,6 +4560,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             self.assertEqual(built_names, expected_names)
             self.assertEqual(len(records), len(expected_names))
             self.assertEqual("-p" in command and "sorafs_node" in command, not focused)
+            self.assertEqual("irohad/external-software-signer-bin" in command, not focused)
 
     def test_beacon_fixture_broker_has_a_separate_explicit_feature_build(self):
         event = {"reason": "compiler-artifact", "target": {"name": "iroha_test_runtime_provider_broker", "kind": ["bin"]},
@@ -5695,7 +5717,8 @@ class NativeTestMetadataCheckTests(unittest.TestCase):
 class ShippingMetadataCheckTests(unittest.TestCase):
     env = NativeTestMetadataCheckTests.env
     process = NativeTestBatchBuildTests.process
-    shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+    shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami", "attachment-sanitizer",
+                "taira-connect", "taira-broker", "sorafs-governance", "sorafs-signer")
 
     @staticmethod
     def artifact(name, *, test=False, kind="bin"):
@@ -5704,7 +5727,7 @@ class ShippingMetadataCheckTests(unittest.TestCase):
             "profile": {"test": test}, "executable": None,
             "filenames": ["/warm/production.rmeta"]}) + "\n"
 
-    def test_shipping_metadata_uses_authoritative_default_feature_binaries_and_warm_custody(self):
+    def test_shipping_metadata_uses_authoritative_binaries_and_warm_custody(self):
         root = SCRIPT.parent.parent
         self.assertEqual(gate.shipping_harnesses(root), self.shipping)
         lines = "[cargo-fast] existing warm target\n" + "".join(self.artifact(name) for name in self.shipping)
@@ -5717,10 +5740,14 @@ class ShippingMetadataCheckTests(unittest.TestCase):
             "/fixed/cargo", "--config", str(root / ".cargo/config.toml"), "check", "--keep-going",
             "--manifest-path", str(root / "Cargo.toml"), "--locked", "--offline",
             "-p", "irohad", "-p", "iroha_cli", "-p", "sorafs_node", "-p", "iroha_kagami",
+            "-p", "iroha_torii",
             "--bin", "iroha3d_taira", "--bin", "iroha", "--bin", "sorafs-node", "--bin", "kagami",
+            "--bin", "attachment_sanitizer", "--bin", "iroha-taira-connect",
+            "--bin", "taira_bootle_lantern_broker", "--bin", "sorafs_governance_dag",
+            "--bin", "sorafs_external_software_signer", "--features", "irohad/external-software-signer-bin",
             "--message-format=json-render-diagnostics",
         ])
-        for forbidden in ("--profile", "--tests", "--test", "--lib", "--all-targets", "--features",
+        for forbidden in ("--profile", "--tests", "--test", "--lib", "--all-targets",
                           "--all-features", "--no-default-features", "--target-dir", "--jobs", "-j"):
             self.assertNotIn(forbidden, spawn.call_args.args[0])
         self.assertEqual(spawn.call_args.kwargs["cwd"], "/")

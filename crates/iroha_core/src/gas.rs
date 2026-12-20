@@ -556,6 +556,9 @@ fn meter_instruction_without_proof_attachment(
         return 32_000;
     }
     if let Some(checkpoint) = any.downcast_ref::<dm_isi::game::CommitGameCheckpointV1>() {
+        return 40_000_u64.saturating_add((checkpoint.encode().len() as u64).saturating_mul(5));
+    }
+    if let Some(checkpoint) = any.downcast_ref::<dm_isi::game::CommitStockCheckpointV1>() {
         let bytes = checkpoint.encode().len() as u64;
         let replay = checkpoint.checkpoint.replay.len() as u64;
         if replay != 0 {
@@ -954,9 +957,9 @@ mod tests {
             execution_proofs::{ExecutionProofEnvelopeV1, ExecutionPublicInputsV1},
             game::{
                 GameCheckpointV1, GameCommitmentSetV1, GameOutcomeV1, GameSlotSignatureV1,
-                SignedGameCheckpointV1, stock_replay_profile_id_v1,
+                SignedStockCheckpointV1, stock_replay_profile_id_v1,
             },
-            isi::game::{CommitGameCheckpointV1, SettleGameSessionV1},
+            isi::game::{CommitStockCheckpointV1, SettleGameSessionV1},
         };
         let id = Hash::new(b"stock gas fixture");
         let signatures: Vec<_> = (0..8)
@@ -984,13 +987,13 @@ mod tests {
             commitments: vec![id; 8],
             signatures: signatures.clone(),
         };
-        let signed = SignedGameCheckpointV1 {
+        let signed = SignedStockCheckpointV1 {
             checkpoint,
             signatures,
             replay: vec![0; checkpoint.tick as usize * 8],
         };
         let publication: InstructionBox =
-            CommitGameCheckpointV1::new(id, signed, Some(frontier)).into();
+            CommitStockCheckpointV1::new(id, signed, Some(frontier)).into();
         let proposal = ExecutionProofEnvelopeV1 {
             version: 1,
             profile_id: stock_replay_profile_id_v1(),

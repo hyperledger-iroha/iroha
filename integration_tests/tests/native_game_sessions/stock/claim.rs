@@ -7,7 +7,7 @@ use super::*;
 pub(super) async fn enable_receiving(
     network: &Network,
     controller: &Client,
-    owed: &GameSessionRecordV1,
+    owed: &ReplayGameSessionV1,
     finality: &mut TestFinality,
 ) -> Result<()> {
     ensure!(
@@ -42,7 +42,7 @@ pub(super) async fn redeem(
     network: &Network,
     relay: &Client,
     wallet: &RelayWallet,
-    owed: &GameSessionRecordV1,
+    owed: &ReplayGameSessionV1,
     finality: &mut TestFinality,
     trust: &StockTrustV1,
     settled_at: StockPositionV1,

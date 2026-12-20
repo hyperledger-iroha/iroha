@@ -543,8 +543,30 @@ impl<A: SourceAccess, K: Key, V: Value, K2: Key, V2: Value> MigrationProgram
     }
 }
 
+/// Stock stages immutable V1 game sessions without opening any other World field.
+pub(crate) static GAME_TABLES: TablePair<
+    iroha_crypto::Hash,
+    iroha_data_model::game::GameSessionRecordV1,
+    iroha_crypto::Hash,
+    iroha_data_model::game::ReplayGameSessionV1,
+> = TablePair {
+    source: "world.game_sessions",
+    successor: "world.replay_game_sessions",
+    transaction: |world| {
+        (
+            world.game_sessions.journal_mut(),
+            world.replay_game_sessions.journal_mut(),
+        )
+    },
+    block: |world| {
+        let fields = &mut **world;
+        (&fields.game_sessions, &mut fields.replay_game_sessions)
+    },
+    drain: |world| world.game_sessions.journal_mut(),
+    changes: |world| &world.game_sessions,
+};
+
 /// The fixture's native adapter is registered by the engine, not by its migration callbacks.
-/// TODO(N14): register each real migration's exact field pair here when it is implemented.
 #[cfg(test)]
 pub(crate) static SEQUENCE_TABLES: TablePair<
     iroha_data_model::account::AccountId,

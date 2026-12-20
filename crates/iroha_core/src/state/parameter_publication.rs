@@ -295,7 +295,7 @@ impl StateTransaction<'_, '_> {
                         |error| error.into_error().to_string(),
                     ))
                 })?;
-                let previous = if cfg!(all(test, sumeragi_core_mutation = "HC1004")) {
+                let previous = if cfg!(all(test, sumeragi_core_mutation = "HC1014")) {
                     None
                 } else {
                     super::validator_committee::voting_upgrade(&*self.world).map_err(classify)?

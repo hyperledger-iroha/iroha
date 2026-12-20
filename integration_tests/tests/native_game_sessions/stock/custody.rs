@@ -64,7 +64,7 @@ pub(super) fn builder(
 }
 
 /// Restore delivery after the relayer has settled the immutable award.
-pub(super) fn enable(session: &GameSessionRecordV1) -> SetAssetTransferAvailability {
+pub(super) fn enable(session: &ReplayGameSessionV1) -> SetAssetTransferAvailability {
     SetAssetTransferAvailability::new(
         session.participants[0].account.clone(),
         session.asset_definition.clone(),
@@ -153,7 +153,7 @@ impl Balances {
         verifier: &SumeragiPqVerifierV1,
         proof: &SumeragiFinalityProof,
         membership: &StockMembershipV1,
-        session: &GameSessionRecordV1,
+        session: &ReplayGameSessionV1,
     ) -> Result<()> {
         // Slot zero pays to open, join, start and checkpoint. Slot one only
         // joins. The relayer pays for settlement and any subsequent claim.

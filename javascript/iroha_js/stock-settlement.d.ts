@@ -104,7 +104,7 @@ export interface StockSettlementReviewV1 {
 type AsyncOrSync<T> = T | Promise<T>;
 /** Trusted wallet dependencies. Never accept these functions from a signing request. */
 export interface StockSettlementVerifierV1 {
-  /** Read current, independently authenticated, finalized GameSessionRecordV1 Norito bytes. */
+  /** Read current, independently authenticated, finalized ReplayGameSessionV1 Norito bytes. */
   readFinalizedSession: (lookup: { readonly networkId: string; readonly sessionId: string }) => AsyncOrSync<Uint8Array>;
   /** Run the compiled Stock verifier over all three canonical archives. */
   verifySettlement: (input: StockVerificationInputV1) => AsyncOrSync<StockVerificationReceiptV1>;
@@ -293,7 +293,7 @@ export function splitNativeStockEvidenceV1(evidenceBytes: Uint8Array, maxDecisio
 export function inspectStockEntryPayloadV1(
   signable: import("./transaction-codec.js").ValidatedBrowserTransactionSignable,
   assetDefinitionId: string, maxAmount: string,
-  operation: "OpenGameSessionV1" | "JoinGameSessionV1" | "StartGameSessionV1" | "CommitGameCheckpointV1" | StockRecoveryOperationV1,
+  operation: "OpenGameSessionV1" | "JoinGameSessionV1" | "StartGameSessionV1" | "CommitStockCheckpointV1" | StockRecoveryOperationV1,
 ): { body: unknown; creationTimeMs: bigint; ttlMs: bigint | null };
 
 /** Validate and project a paid public lobby or initial playing state. Does not establish finality. */

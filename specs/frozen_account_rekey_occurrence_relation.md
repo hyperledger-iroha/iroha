@@ -10,23 +10,31 @@ occurrences; historical audit ids can repeat or remain live, and records can
 outlive bindings. This relation adds no instruction, account-content, domain,
 permission, economic, identity-hash or finalized-execution authority.
 
-Local source work prepays native advances, complete predecessor masks, complete
-lookup/member/history tails and both typed equality operands. AccountAlias uses
-its actual label/domain bytes, active Option tag and eight dataspace bytes;
-AccountId delegates to the shared helper, which charges every account ID its fixed
-50-byte commitment. Before canonical
-provenance inspection, both u64 lengths and every maximum provenance advance/u32
-tag are admitted:16+5P. Local work funds inspection, not native Vec backing or
-snapshot reconstruction scratch.
+Before inspection the relation pays for every native advance, predecessor
+mask and lookup, member and history scan, including the tails after a match.
+Equality charges both operands. Each alias costs its label and optional domain
+name bytes, a one-byte domain option and eight bytes for the data space ID.
+Every account ID costs 50 bytes, so a history step costs `1 + 2 × 50 = 101`
+units including the advance. For `P` provenance entries the relation prepays
+`16 + 5P` for two `u64` lengths and each possible advance and `u32` tag.
+Native vector storage and snapshot reconstruction need separate allocation funding.
 
-Independent no-undo fixture phases728+334+472+108 cost3284 for both images. The
-original redundant source undo costs3680; an absent-only source undo costs3482.
-Bootstrap and genuine retired-rekey singletons cost1408 and3490. The local row
-reference is19910 for label255/domain255, two Single Ed25519 accounts (50-byte IDs)
-and one reassignment. It is not a worst-case bound, a new physical/row/name/history limit,
-ledger validity predicate or gas tariff. Dense128 repeated reassignment costs
-117838; one reference row refuses locally while the unchanged sixteen-row retry
-admits318560. The original16MiB pool and LeafLimits remain unchanged.
+The independent tests charge both images and check that one fewer unit fails.
+
+| Fixture | Record, binding, inverse and ambiguity costs per image | Total work |
+| --- | --- | ---: |
+| Two accounts and one reassignment, no undo | 728 + 334 + 472 + 108 | 3,284 |
+| Bootstrap | 287 + 233 + 135 + 49 | 1,408 |
+| One retired predecessor | 729 + 233 + 472 + 311 | 3,490 |
+| Two accounts, one reassignment, 255-byte label and 255-byte domain | 4,001 + 1,342 + 2,488 + 2,124 | 19,910 |
+| 128 repeated reassignments | 31,081 + 334 + 26,126 + 1,378 | 117,838 |
+
+The first fixture costs 3,482 units with an absent source preimage and 3,680
+with both the absent preimage and a redundant write. `ACCOUNT_REKEY_WORK_PER_ROW`
+uses the 19,910-unit reference to schedule local capture. The dense fixture
+exceeds one row's budget and fits the sixteen-row retry at 318,560 units.
+Both attempts use the same source and 16 MiB pool. This allowance changes no
+row, name, history or ledger validity limit and carries no gas charge.
 
 Committed capture retains all four native readers, materializes all currentness
 Results before propagation, holds the real encoder Result, drops readers, then
@@ -37,8 +45,7 @@ is refreshed, cloned, point-looked-up or reconstructed in production. Refusal an
 retry retain the same source and original pool; charged output backing survives
 until the final output owner drops.
 
-The integrated 217-output scoped catalog contains 192 raw adapters, 15 checked
-outputs and 10 missing original adapters. These are source coverage counts.
+The frozen adapter checks `world.account_rekey_records`.
 Complete State/publication/history, recovery, Kura/finality, private proof and
 release qualification remain open. Tests require a fresh successful same-source
 build and runtime evidence; source integration establishes no test pass.

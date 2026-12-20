@@ -613,18 +613,19 @@ fn late_sccp_preflight_refusal_cannot_publish_tentative_recipient_registration()
         let events_before = block.world.pending_external_events().len();
         let mut tx = block.transaction_for_fastpq_testing(Hash::new(b"late-refusal-attempt"));
         let original_status = inbound_status(&tx, &id);
-        let prepared =
-            escrow::PreparedReleases::new(&tx, ETH, &[Some((&recipient, ONE_XOR)), None])
-                .unwrap()
-                .unwrap();
+        let credit = Some((&recipient, ONE_XOR / 2));
+        let prepared = escrow::PreparedReleases::new(&tx, ETH, &[credit, credit])
+            .unwrap()
+            .unwrap();
         recipients::register_recipient(&mut tx, &recipient, ETH, Some(id)).unwrap();
-        // Account commitments stay inline. Refuse the two touched balances of this
-        // one-leg UID preflight after registration has actually succeeded.
-        let layout = std::alloc::Layout::array::<(&AssetId, QuantityAccumulator)>(2).unwrap();
+        // The first UID leg stays inline. Refuse the four balance slots
+        // of the cumulative two-leg preflight after registration succeeded.
+        let layout = std::alloc::Layout::array::<(&AssetId, QuantityAccumulator)>(4).unwrap();
         let (result, refused) =
             crate::test_allocations::refuse_one_layout_during(layout, || prepared.check(&tx));
         assert!(refused);
         assert!(result.is_err());
+        assert_eq!(result.unwrap_err().0, 1);
         assert!(
             tx.world.account(&recipient).is_ok(),
             "exercise a genuinely tentative registration"

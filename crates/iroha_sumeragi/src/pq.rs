@@ -9,12 +9,20 @@
 //! - [`PqPublicKey`], [`PqSignature`] and [`PqSignatures`], the wire values;
 //! - [`PqRoster`], the ML-DSA keys aligned to the canonical seats of one committee;
 //! - [`PqCrypto`] and [`PqSigner`], the verification and signing seams (FIPS 204 deterministic
-//!   ML-DSA-65 with context `"sumeragi/consensus"` in production, through
+//!   ML-DSA-65 with context `"sumeragi/consensus"` in the native tests, through
 //!   `iroha_crypto::mldsa_consensus`; [`fake`] in tests and the simulator);
 //! - [`PqVerifier`], the position-bound check of a certificate's list and the check of one
 //!   message's signature;
 //! - [`PqSignatures::from_signer_order`] for certificate formation and
 //!   [`PqSignatures::put_digest_suffix`] for the certificate digests.
+//!
+//! [`HybridVerifier`] checks and forms paired QCs and verifies paired votes and
+//! individual timeouts at a fixed authorized height, including the high QC.
+//! It forms and verifies paired timeout certificates from exact quorums.
+//! Their digests commit the carried hybrid PrepareQC and its signature list.
+//! Paired proposal checks bind those digests to the round leader and verify
+//! the original author's signed manifest and every classical RS16 row.
+//! Probe echoes use the same authenticated height and ordered key mapping.
 //!
 //! The Lean counterpart is `formal/lean/Sumeragi/HybridOrigin.lean`: `listAgg` is the list check
 //! of [`PqVerifier`], and `routeOrigin_of_list` shows that a list checked position by position
@@ -25,6 +33,15 @@
 //! TODO: unit R3b of `specs/sumeragi_pq_finality.md` selects this module from the certificate and
 //! message types, `crypto::Verifier`, certificate formation, the certificate digests and the
 //! per-height configuration under the hybrid suite. Until then no `Core` path calls it.
+
+mod hybrid;
+// First-signature experiments must not add calls to the production
+// reducer’s closed inventory of signing sites.
+#[cfg(any(test, feature = "sim"))]
+pub use hybrid::HybridSigner;
+pub use hybrid::{
+    HybridCrypto, HybridError, HybridProposalAuthority, HybridProposalEvidence, HybridVerifier,
+};
 
 use core::fmt;
 use std::collections::BTreeMap;
@@ -191,7 +208,7 @@ impl PqSignatures {
     ///
     /// Under the hybrid suite `qc_digest` and `tc_digest` end with this suffix (section 4.5 of
     /// `specs/sumeragi_pq_finality.md`). The BLS-suite preimage before it parses left to right
-    /// (fixed fields, length-framed bitmap or entries, fixed-length aggregate, tagged optional
+    /// (fixed fields, length-framed bitmap or entries, length-prefixed aggregate, tagged optional
     /// digest), and the suffix is a count of fixed-size items, so two certificates share a
     /// digest only if they share every byte, the ML-DSA list included.
     pub fn put_digest_suffix(&self, out: &mut Vec<u8>) {

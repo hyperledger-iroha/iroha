@@ -82,9 +82,13 @@ pub fn is_instruction_wire_id_registered(wire_id: &str) -> bool {
 /// catalog's interface descriptors name only the payload's nominal type.
 #[cfg(test)]
 pub(super) fn payload_layout<T: iroha_schema::IntoSchema>() -> String {
+    schema_layout(&T::schema())
+}
+
+#[cfg(test)]
+fn schema_layout(schema: &iroha_schema::MetaMap) -> String {
     use iroha_schema::{FloatMode, IntMode, Metadata};
     use sha2::{Digest, Sha256};
-    let schema = T::schema();
     let ids: std::collections::BTreeMap<core::any::TypeId, &str> = schema
         .iter()
         .map(|(rust_type_id, entry)| (*rust_type_id, entry.type_id.as_str()))
@@ -554,30 +558,56 @@ mod tests {
 
     #[test]
     fn baseline_instruction_layouts_stay_frozen() {
-        // A network that installed the baseline decodes and executes these payloads forever
-        // (`specs/live_runtime_upgrades.md` §3.1, §12). The catalog's interface descriptors name
-        // only the payload's nominal type, so this pin is what refuses a changed layout under an
-        // unchanged wire ID; new behaviour ships as an addition under its own wire ID. The pin
-        // holds the baseline layouts this release brings to a network founded on the baseline.
-        let actual = baseline_instruction_layouts();
-        let pinned: std::collections::BTreeMap<&str, &str> = BASELINE_LAYOUTS
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .collect();
-        let changed: Vec<&str> = actual
-            .lines()
-            .filter_map(|line| line.split_once('\t'))
-            .filter(|(wire_id, layout)| pinned.get(wire_id) != Some(layout))
-            .map(|(wire_id, _)| wire_id)
-            .collect();
-        assert!(
-            changed.is_empty() && actual == BASELINE_LAYOUTS,
-            "baseline instruction layouts changed for {changed:?}: restore the layout, or ship the \
-             change as a release addition under its own wire ID \
-             (`iroha_core::runtime::catalog::additions`); re-pin with \
-             `print_baseline_instruction_layouts` only for an identical encoding, such as a \
-             renamed type, or a change the owner accepts into the baseline"
+        use sha2::{Digest, Sha256};
+
+        // Every installed row remains frozen, including the original game checkpoint.
+        assert_eq!(
+            hex::encode(Sha256::digest(BASELINE_LAYOUTS.as_bytes())),
+            "ce3d0d145ece20967bb4e7a7757d142395a313b0bec2a5bf58b03fc9f3c00a3f",
+            "preserve the original baseline instruction inventory"
         );
+        let mut installed = BASELINE_LAYOUTS.lines();
+        for row in baseline_instruction_layouts().lines() {
+            let (wire_id, layout) = row.split_once('\t').expect("instruction layout");
+            let (id, original) = installed
+                .next()
+                .expect("unexpected baseline instruction")
+                .split_once('\t')
+                .expect("pinned instruction layout");
+            assert_eq!(wire_id, id, "baseline instruction list changed");
+            assert_eq!(
+                layout, original,
+                "unexpected layout for {id}. A live network requires a governed addition under a distinct wire ID"
+            );
+        }
+        assert!(installed.next().is_none(), "missing baseline instruction");
+    }
+
+    #[test]
+    fn only_the_stock_checkpoint_addition_carries_replay() {
+        use crate::game::{SignedGameCheckpointV1, SignedStockCheckpointV1};
+        use iroha_schema::{IntoSchema, Metadata};
+
+        let installed = game::CommitGameCheckpointV1::schema();
+        let stock = game::CommitStockCheckpointV1::schema();
+        assert_ne!(schema_layout(&installed), schema_layout(&stock));
+        assert!(installed.get::<SignedStockCheckpointV1>().is_none());
+        assert!(stock.get::<SignedGameCheckpointV1>().is_none());
+        let Some(Metadata::Struct(original)) = installed.get::<SignedGameCheckpointV1>() else {
+            panic!("the installed instruction must contain a signed game checkpoint");
+        };
+        let Some(Metadata::Struct(extended)) = stock.get::<SignedStockCheckpointV1>() else {
+            panic!("the addition must contain a signed Stock checkpoint");
+        };
+        assert_eq!(original.declarations.len(), 2);
+        assert_eq!(extended.declarations.len(), 3);
+        for (left, right) in original.declarations.iter().zip(&extended.declarations) {
+            assert_eq!(left.name, right.name);
+            assert_eq!(left.ty, right.ty);
+        }
+        let replay = &extended.declarations[2];
+        assert_eq!(replay.name, "replay");
+        assert_eq!(replay.ty, core::any::TypeId::of::<Vec<u8>>());
     }
 
     #[test]
@@ -656,6 +686,7 @@ mod tests {
         crate::governance::anonymous_ballot::CreateAnonymousRuntimeUpgradeAttemptV1::WIRE_ID,
         crate::governance::anonymous_ballot::SubmitAnonymousParliamentTransitionV1::WIRE_ID,
         crate::governance::anonymous_ballot::RegisterParliamentCredentialV1::WIRE_ID,
+        game::CommitStockCheckpointV1::WIRE_ID,
         "iroha.instruction.v1::governance::ProposeEndorsedRuntimeUpgradeProposal",
         crate::isi::kagemusha_wallet::spartan::ActivateKagemushaSpartanV1::WIRE_ID,
         crate::isi::kagemusha_wallet::spartan::InstallKagemushaSpartanProgramsV1::WIRE_ID,

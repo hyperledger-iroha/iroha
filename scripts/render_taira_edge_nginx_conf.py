@@ -25,7 +25,7 @@ DEFAULT_PUBLIC_HOST = "taira.sora.org"
 DEFAULT_EXPLORER_HOST = "taira-explorer.sora.org"
 DEFAULT_TLS_LINEAGE = "taira.sora.org"
 DEFAULT_CERTBOT_ROOT = "/var/www/certbot"
-DEFAULT_EXPLORER_ROOT = "/Users/administrator/dev/iroha2-block-explorer-web/dist"
+DEFAULT_EXPLORER_ROOT = "/var/www/taira-explorer"
 DEFAULT_CID_HOST_SUFFIX = "sorafs.taira.sora.org"
 DEFAULT_MON_HOST_SUFFIX = "mon.taira.sora.net"
 DEFAULT_CLIENT_MAX_BODY_SIZE = "1g"
@@ -74,9 +74,6 @@ PUBLIC_TORII_CORS_ORIGINS = [
     "https://bokolo-bsp.soramitsu.io",
     "https://bokolo-m-selen.soramitsu.io",
     "https://bokolo-ezipei.soramitsu.io",
-    "https://bpng.soramitsu.io",
-    "https://mibank.soramitsu.io",
-    "https://explorer-bpng.soramitsu.io",
     "https://bokolo-explorer.soramitsu.io",
     # SORA CARS November 10 game release. Replace this exact origin here and
     # in the Taira Torii config when the next game package is published.
@@ -88,10 +85,18 @@ PUBLIC_TORII_CORS_HEADERS = (
     "x-client-app, x-request-id, x-account-id, x-correlation-id, mcp-method, mcp-name, "
     "mcp-protocol-version, x-api-token, x-iroha-onboarding-token, "
     "x-iroha-account, x-iroha-signature, "
-    "x-iroha-timestamp-ms, x-iroha-nonce, x-iroha-witness, x-iroha-public-key"
+    "x-iroha-timestamp-ms, x-iroha-nonce, x-iroha-witness, x-iroha-public-key, "
+    "x-iroha-finality-challenge, if-none-match, "
+    "range, dag-scope, x-sorafs-nonce, x-sorafs-chunker, x-sorafs-stream-token, "
+    "sora-name, x-sorafs-manifest-envelope, sora-req-blinded-cid, sora-req-nonce, "
+    "sora-req-salt-epoch"
 )
 PUBLIC_TORII_CORS_EXPOSED_HEADERS = (
-    "etag, location, retry-after, x-iroha-entrypoint-hash, x-iroha-signed-transaction-hash"
+    "etag, location, retry-after, x-iroha-entrypoint-hash, x-iroha-signed-transaction-hash, "
+    "x-iroha-transactions-accepted, x-iroha-reject-code, x-iroha-route-lane-id, "
+    "x-iroha-route-dataspace-id, accept-ranges, content-range, x-sora-chunk-range, "
+    "x-sorafs-chunk-digest, x-sorafs-nonce, x-sorafs-chunker, sora-content-cid, "
+    "sora-req-blinded-cid"
 )
 PUBLIC_TORII_CORS_MAX_AGE = "3600"
 CANONICAL_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
@@ -577,6 +582,10 @@ def _render_prefix_proxy_location(
 ) -> list[str]:
     lines = [f"  location ^~ {path} {{", f"    proxy_pass http://{upstream};", "    proxy_http_version 1.1;"]
     lines.extend(_render_proxy_headers(host_expr, forwarded_host_expr=forwarded_host_expr, trusted_edge=trusted_edge))
+    if path == "/v1/sorafs/storage/":
+        # Browsers set Accept-Encoding themselves. Torii requires identity
+        # encoding for byte ranges so the client can verify the original bytes.
+        lines.extend(["    proxy_set_header Accept-Encoding identity;", "    gzip off;"])
     if retry_non_idempotent:
         lines.extend(
             [
@@ -657,6 +666,27 @@ def render_taira_mlkem_locations(port: int) -> list[str]:
     return lines
 
 
+def _render_torii_websocket_locations(
+    upstream: str, *, forwarded_host_expr: str | None = None, trusted_edge: bool = False,
+) -> list[str]:
+    """Forward the Torii route catalog's WebSocket handshakes on their original signed URI."""
+    lines = []
+    for path in (
+        "/v1/connect/ws",
+        "/v1/events/ws",
+        "/v1/blocks/stream",
+        "/v1/sorafs/orderbook/events/ws",
+        "/v1/sorafs/reputation/events/ws",
+        "/v1/sorafs/reserve/events/ws",
+    ):
+        lines.extend(_render_exact_proxy_location(
+            path, upstream, host_expr="$host", websocket=True,
+            forwarded_host_expr=forwarded_host_expr, trusted_edge=trusted_edge,
+        ))
+        lines.append("")
+    return lines
+
+
 def _render_connect_stateful_locations(
     connect_upstream: str,
     *,
@@ -693,13 +723,6 @@ def _render_connect_stateful_locations(
             forwarded_host_expr=forwarded_host_expr,
         ),
         _render_exact_proxy_location(
-            "/v1/connect/ws",
-            connect_upstream,
-            host_expr=host_expr,
-            websocket=True,
-            forwarded_host_expr=forwarded_host_expr,
-        ),
-        _render_exact_proxy_location(
             "/v1/mcp",
             connect_upstream,
             host_expr=host_expr,
@@ -732,13 +755,13 @@ def _canonical_listen_addresses(values: list[str]) -> list[str]:
     return addresses
 
 
-def _canonical_tls_path(value: str, context: str) -> str:
+def _canonical_nginx_path(value: str, context: str) -> str:
     if (
         not re.fullmatch(r"/[A-Za-z0-9_./-]+", value)
         or value.endswith("/")
         or any(part in ("", ".", "..") for part in value.split("/")[1:])
     ):
-        raise ValueError(f"{context} must be a canonical absolute nginx file path")
+        raise ValueError(f"{context} must be a canonical absolute nginx path")
     return value
 
 
@@ -760,10 +783,7 @@ def _render_validator_proxy_locations(
     validator: EdgeValidator, *, trusted_edge: bool = False,
 ) -> list[str]:
     upstream = f"{validator.upstream_name}_upstream"
-    lines = _render_exact_proxy_location(
-        "/v1/connect/ws", upstream, host_expr="$host", websocket=True, trusted_edge=trusted_edge,
-    )
-    lines.append("")
+    lines = _render_torii_websocket_locations(upstream, trusted_edge=trusted_edge)
     lines.extend(_render_exact_proxy_location(
         "/v1/mcp", upstream, host_expr="$host", trusted_edge=trusted_edge,
     ))
@@ -879,8 +899,8 @@ def render_validator_listeners_conf(
         raise ValueError(f"exactly {TAIRA_VALIDATOR_COUNT} edge validators are required for Taira")
     _require_canonical_render_inputs(validators, [], mon_host_suffix=DEFAULT_MON_HOST_SUFFIX)
     addresses = _canonical_listen_addresses(listen_addresses)
-    certificate = _canonical_tls_path(tls_certificate, "TLS certificate")
-    certificate_key = _canonical_tls_path(tls_certificate_key, "TLS certificate key")
+    certificate = _canonical_nginx_path(tls_certificate, "TLS certificate")
+    certificate_key = _canonical_nginx_path(tls_certificate_key, "TLS certificate key")
     if certificate == certificate_key:
         raise ValueError("TLS certificate and key paths must be distinct")
     if not re.fullmatch(r"[1-9][0-9]*[kKmMgG]?", client_max_body_size):
@@ -1185,6 +1205,8 @@ def render_edge_nginx_conf(
     upstream_fail_timeout: str = DEFAULT_UPSTREAM_FAIL_TIMEOUT,
 ) -> str:
     soracloud_alias_routes = soracloud_alias_routes or []
+    _canonical_nginx_path(explorer_root, "Explorer root")
+    _canonical_nginx_path(certbot_root, "Certbot root")
     if len(validators) != TAIRA_VALIDATOR_COUNT:
         raise ValueError(
             f"exactly {TAIRA_VALIDATOR_COUNT} edge validators are required for Taira"
@@ -1347,6 +1369,8 @@ def render_edge_nginx_conf(
             forwarded_host_expr="$host",
         )
     )
+    # Connect WebSocket authorization must land on the peer that issued the session.
+    lines.extend(_render_torii_websocket_locations(public_validator_upstream, forwarded_host_expr="$host"))
     for path in ("/v1/app-api/", "/v1/sorafs/storage/", "/v1/sorafs/pin/", "/v1/sorafs/cid/", "/sorafs/cid/"):
         if sorafs_sites and path.endswith("/sorafs/cid/"):
             lines.extend(_render_cid_read_location(path, "$taira_cid_path_origin"))

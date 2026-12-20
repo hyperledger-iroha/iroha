@@ -1445,7 +1445,7 @@ mod tests {
             "items": [
                 {"id":"direct", "owning_domain":null, "owning_dataspace":"8648377547929788715"},
                 {"id":"adjacent", "owning_domain":null, "owning_dataspace":"8648377547929788716"},
-                {"id":"domain", "owning_domain":"treasury.bpng", "owning_dataspace":null}
+                {"id":"domain", "owning_domain":"treasury.paynet", "owning_dataspace":null}
             ],
             "pagination":{"next_cursor":null}
         })).expect("filtered definitions");

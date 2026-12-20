@@ -7,7 +7,8 @@ namespace Sumeragi.CompiledSigningProgram
 inductive Phase where | prepare | commit
   deriving DecidableEq, Repr
 
-/-- Projection of the boxed SafetyRecord. other identifies the remaining fields collectively. -/
+/-- Projection at Core::persist. The opaque `other` includes the copied `first_prepare`
+field. The driver may add replay evidence later, at dispatch. -/
 structure RecordImage where
   prepare : Option PrepareReservation.Vote := none
   signature : Option Nat := none
@@ -61,7 +62,7 @@ structure RecordResult where
   vote : Option OwnVote
   deriving DecidableEq
 
-/-- Copy the retained record into Core::persist's box. Each of its twelve
+/-- Copy the retained record into Core::persist's box. Each of its thirteen
 aggregate operands comes from the corresponding field of the borrowed record. -/
 abbrev cloneSnapshot (r : RecordImage) : RecordImage :=
   ⟨r.prepare, r.signature, r.lock, r.timeout, r.highTc, r.other⟩

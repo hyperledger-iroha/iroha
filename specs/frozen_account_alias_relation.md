@@ -14,9 +14,9 @@ each member must resolve to its bucket account. The six mismatch kinds remain
 PrivateLabel, PrimaryLabel, MissingAccount, MissingAlias, EmptyBucket and
 ForeignAlias. WorkLimit is a local refusal, never a validity verdict.
 
-Account identity remains domainless. Full existing alias equality includes its
-label bytes, optional alias-domain segment and numeric dataspace. This relation
-adds no name normalization/parse, DomainId or dataspace-catalog lookup, controller
+Account identity remains domainless. Alias equality covers the label bytes,
+optional alias-domain segment and numeric data space ID. This relation adds no
+name normalization or parsing, DomainId or data space catalog lookup, controller
 admission, account identity hash, lease, permission, scope-directory or rekey rule.
 Accounts without primary labels remain valid. Existing PII acceptance/rejection,
 including its UTF-8/early-character behavior, remains unchanged.
@@ -27,30 +27,27 @@ entry including None and equal/no-op preimages. Lookup and reverse membership
 scan all original candidates/members after matches. Bounded validation uses no
 native get/contains/Ord, clone, parsing, source reconstruction or sorting scratch.
 
-Each Eq prepays both full operands. Alias geometry is actual label bytes + domain
-option1 + actual domain-name bytes when present + dataspace8. The shared borrowed
-controller helper charges every account ID its fixed 50-byte commitment, whatever
-its controller. An ID that commits to no known controller is compared through
-prepaid Eq without Ord or parse/error allocation. The primary-label option costs1;
-the empty-bucket guard costs1. Each unchanged PII call admits its entire actual
-label-byte scan, even when the predicate returns early.
+Each equality check prepays both operands. An alias costs its label bytes, one
+byte for the domain option, the domain name bytes when present and eight bytes
+for the data space ID. `borrowed_controller_work::prepay_account_id` charges
+50 bytes per [account ID](account_id_commitment.md#23-binary-parser) for every
+class. Comparing two IDs costs 100 units regardless of the controller or its
+availability. The primary-label option and empty-bucket guard each cost one unit.
+Every PII check prepays the entire label even when the predicate returns early.
 
-The original two-account/one-merchant fixture costs 978 for both images. Its one
-physical absent transient alias preimage adds 37 to the alias pass and37 to the
-reverse lookup, for 1052. Each extra 37 is (1+17+18) mask work plus one final absent
-undo advance. Exact-minus-one and exact boundaries keep those complete tails.
-These replace the old row-only fixture boundary 11, preserving every original
-semantic/refusal/assertion and mutation control. The old fixture allowance 128 is
-replaced by a high test allowance so geometry refusal cannot mask semantic tests.
+The two-account fixture with one `merchant` alias costs 978 units across both
+images. An absent `transient` preimage adds 37 units to the predecessor alias
+pass and another 37 to its reverse lookup, bringing the total to 1,052. Each
+scan charges `1 + 17 + 18` for the mask and one final undo advance. Tests require
+refusal one unit below the complete cost and success at the exact cost.
 
-The committed descriptor 8070 is a local full-geometry reference: one 50-byte
-account ID with a 255-byte primary label, a 255-byte alias-domain segment,
-and its reverse member. Alias width 519; per image accounts 1396 + aliases 1497 +
-reverse 1142 = 4035. Both images without undo cost 8070. Independent test arithmetic
-asserts this exact reference without calling production acceptance to calculate
-it. Implicit accounts and quadratic predecessor
-cuts can need a larger local allowance; this changes no name/account/row/gas,
-protocol/configuration or ledger-validity limit.
+`ACCOUNT_ALIAS_WORK_PER_ROW` schedules one account with a 255-byte primary
+label, a 255-byte domain and its reverse member. The alias occupies 519 bytes.
+Per image, accounts cost 1,396 units, aliases 1,497 and reverse membership
+1,142. The two images without undo cost `2 × 4,035 = 8,070`. Tests compute
+the reference independently and check the exact boundary. Extra accounts,
+larger member sets and quadratic predecessor scans can require more local
+work. This allowance changes no name, account, row, gas or ledger validity limit.
 
 Committed capture retains all three original readers. Their Result currentness
 probes materialize before propagation, in accounts/aliases/reverse error order,
@@ -69,11 +66,10 @@ return None. Local work/pool/row/payload refusal leaves the same block available
 for retry; later equal/changed target publication cannot refresh originals. Output
 charges remain owned until actual final snapshot drop.
 
-After reviewed composition with the contract-subject adapter, the closed 217-output
-catalog has 192 native callbacks, eight checked outputs and 17 explicit missing
-outputs. These are encoder coverage counts only, not State closure or authority.
+The frozen adapter checks `world.account_aliases`. Encoder coverage alone
+does not establish complete State closure or authority.
 
-TODO: all remaining adapters, canonical cell/frontier capture, authenticated
+TODO: joint table capture, canonical cell/frontier capture, authenticated
 history, joint original owner/mode/predecessor/currentness custody, sole
 StatePublication and durable Kura publication/recovery remain required. Existing
 native committed reader/control allocation admission, paired schema-name/selection/

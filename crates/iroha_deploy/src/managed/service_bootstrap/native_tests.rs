@@ -51,12 +51,40 @@ impl NativeFixture {
         authority: &ServiceAuthority,
         signed: &SignedTransaction,
     ) -> FinalityVerifier {
+        use iroha_core::state::WorldReadOnly as _;
+        use norito::codec::Encode as _;
+
         let height = self.chain.height() + 1;
+        let first_write = self
+            .chain
+            .state()
+            .view()
+            .world()
+            .account_controller(signed.authority())
+            .is_none();
         assert_eq!(
             self.chain.commit(vec![signed.clone()]),
             vec![true],
             "{}",
             self.bootstrap_commit_refusal_diagnostic(height),
+        );
+        // Account ID commitment §7.1, write 3. Bootstrap instructions never rotate a
+        // controller. Only a previously absent authority record adds its write charge.
+        let controller_gas = if first_write {
+            let view = self.chain.state().view();
+            let controller = view
+                .world()
+                .account_controller(signed.authority())
+                .expect("successful bootstrap records the authority controller");
+            assert!(signed.authority().is_bound_to(controller));
+            64 + u64::try_from(controller.encode().len()).unwrap()
+        } else {
+            0
+        };
+        assert!(
+            self.bootstrap_controller_gas
+                .insert(height, controller_gas)
+                .is_none()
         );
         let verifier = self.observe(authority);
         let tip = verifier.verified_tip().unwrap();
@@ -899,7 +927,12 @@ fn original_parent_recovers_all_native_children_offline_and_rejects_foreign_late
             .expect("actual native fee settlement");
         receipt.validate_for_network_input(input, height).unwrap();
         assert_eq!(receipt.schedule.instruction_count, instruction_count as u64);
-        assert_eq!(receipt.schedule.gas_used, gas);
+        assert_eq!(
+            receipt.schedule.gas_used,
+            gas.checked_add(native.bootstrap_controller_gas[&height])
+                .unwrap(),
+            "bootstrap fee basis at height {height}"
+        );
         assert!(receipt.fee_amount <= *options.max_total_fees.get(&receipt.fee_asset_id).unwrap());
         assert_eq!(
             receipt.schedule.per_instruction_fee,

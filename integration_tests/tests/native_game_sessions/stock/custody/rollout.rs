@@ -297,7 +297,7 @@ impl Rollout<'_> {
     async fn check_world(
         &self,
         expected: &Parameters,
-        session: Option<&GameSessionRecordV1>,
+        session: Option<&ReplayGameSessionV1>,
     ) -> Result<()> {
         let proof = &self
             .finality
@@ -330,7 +330,7 @@ impl Rollout<'_> {
             ensure!(
                 row.stake == Quantity::from(1_u32) && row.asset_definition == policy.fee_asset_id
             );
-            world.verify_table_value("world.game_sessions", &row.session_id, row)?;
+            world.verify_table_value("world.replay_game_sessions", &row.session_id, row)?;
             if paid {
                 world.verify_asset_absent(&asset(&row.custody))?;
             } else {

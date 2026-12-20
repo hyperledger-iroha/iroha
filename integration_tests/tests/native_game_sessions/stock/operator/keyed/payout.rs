@@ -53,7 +53,7 @@ async fn balances(peer: &NetworkPeer, accounts: &[AssetId; 3]) -> Result<Balance
 impl Audit {
     pub(in super::super) async fn at_checkpoint(
         network: &Network,
-        row: &GameSessionRecordV1,
+        row: &ReplayGameSessionV1,
         pricing: Pricing,
     ) -> Result<Self> {
         let [winner, other] = row.participants.as_slice() else {

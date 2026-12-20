@@ -12371,11 +12371,16 @@ export function noritoDecodeInstruction(
 ): JsonValue;
 export interface SubscriptionTriggerActionSummary {
   version: 1;
-  kind: "billing" | "usage";
+  kind: "billing" | "usage" | "owner";
+  /** Source status and permitted operations of a guarded one-shot owner update. */
+  paused?: boolean;
+  actions?: ReadonlyArray<"cancel" | "keep" | "resume" | "pause" | "charge_now">;
+  resulting_subscription?: SubscriptionCreateResponse["resulting_subscription"];
   authority: string;
   /** Scheduled billing time, or null for a one-shot PreCommit charge. */
   charge_at_ms?: number | null;
-  subscription_id?: string;
+  /** Canonical NFT bound by the inspected billing, usage, or owner action. */
+  subscription_id: string;
   trigger_id?: string;
 }
 export function inspectSubscriptionTriggerAction(

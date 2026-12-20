@@ -499,7 +499,7 @@ mod tests {
     }
     #[test]
     fn pending_payload_lease_keeps_exact_original_custody_across_unrelated_admissions() {
-        // Deferred State setup refunds share the pool with the queue under test.
+        // Pin the epoch so deferred State setup refunds cannot change the measured queue balance.
         let _fixture_retirement = crossbeam_epoch::pin();
         let config = TestChainConfig::new(World::new(), 1_000);
         let key = config.genesis_key.clone();
@@ -537,6 +537,7 @@ mod tests {
         .unwrap();
         let backing = retained.admissions.as_slice().as_ptr();
         let funded = budget.reserved_bytes();
+        crate::unit_test_support::exercise_fixture_reclamation();
         let original_wait = queue.pending_payload_lease_expiry_wait(chain.state(), &retained);
         for created in 2_001..=2_016 {
             let unrelated = accept(created);

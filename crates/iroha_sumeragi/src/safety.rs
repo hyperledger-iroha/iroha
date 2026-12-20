@@ -110,6 +110,9 @@ pub struct SafetyRecord {
     pub lock: Option<Qc>,
     /// `high_tc` at write time.
     pub high_tc: Option<TimeoutCert>,
+    /// First acknowledged local Prepare once a strictly later reservation replaces it.
+    /// This is retransmission evidence only. The latest reservation governs signing.
+    pub first_prepare: Option<(RecordedVote, Signature)>,
 }
 
 impl SafetyRecord {
@@ -131,6 +134,7 @@ impl SafetyRecord {
             proposal_signature: None,
             prepare: None,
             prepare_signature: None,
+            first_prepare: None,
             timeout: None,
             lock: None,
             high_tc: None,
@@ -193,23 +197,39 @@ impl SafetyRecord {
         if cfg!(sumeragi_mutation = "MS73") {
             return true;
         }
+        if !cfg!(sumeragi_mutation = "MS86")
+            && let Some((first, signature)) = self.first_prepare.as_ref()
+            && (self.prepare.is_none_or(|last| first.view >= last.view)
+                || !self.verifies_prepare(crypto, *first, signature))
+        {
+            return false;
+        }
         match (self.prepare, self.prepare_signature.as_ref()) {
             (_, None) => true,
             (None, Some(_)) => false,
-            (Some(vote), Some(signature)) => crypto.verify(
-                &self.key,
-                &crate::preimage::vote_preimage(
-                    VoteKind::Prepare,
-                    &self.instance,
-                    &self.epoch,
-                    self.height,
-                    vote.view,
-                    &vote.block_hash,
-                    &vote.result,
-                ),
-                signature,
-            ),
+            (Some(vote), Some(signature)) => self.verifies_prepare(crypto, vote, signature),
         }
+    }
+
+    fn verifies_prepare(
+        &self,
+        crypto: &dyn Crypto,
+        vote: RecordedVote,
+        signature: &Signature,
+    ) -> bool {
+        crypto.verify(
+            &self.key,
+            &crate::preimage::vote_preimage(
+                VoteKind::Prepare,
+                &self.instance,
+                &self.epoch,
+                self.height,
+                vote.view,
+                &vote.block_hash,
+                &vote.result,
+            ),
+            signature,
+        )
     }
 
     /// Authenticate exact successful proposal bytes before allowing restart retransmission.
@@ -629,6 +649,7 @@ mod tests {
                 result: h(3),
             }),
             prepare_signature: None,
+            first_prepare: None,
             timeout: Some(RecordedTimeout {
                 view: 4,
                 high_pqc: Some(lock.clone()),
@@ -682,6 +703,51 @@ mod tests {
             SafetyRecord::decode(&Native, &forged),
             Err(RecordError::WrongProtocol)
         );
+    }
+
+    #[test]
+    fn detached_prepare_replay_authenticates_both_signatures_after_restart() {
+        use crate::crypto::{
+            Signer as _,
+            mldsa::tests::{Native, roster},
+        };
+        let (_, validators) = roster();
+        let signer = &validators[0];
+        let epoch = crate::testing::TEST_EPOCH.id;
+        let signed = |view, byte| {
+            let vote = RecordedVote {
+                view,
+                block_hash: h(byte),
+                result: h(byte + 1),
+            };
+            let signature = signer
+                .sign(&crate::preimage::vote_preimage(
+                    VoteKind::Prepare,
+                    &I,
+                    &epoch,
+                    1,
+                    view,
+                    &vote.block_hash,
+                    &vote.result,
+                ))
+                .unwrap();
+            (vote, signature)
+        };
+        let mut record = SafetyRecord::fresh(I, epoch, signer.public_key().clone(), 1, None);
+        record.first_prepare = Some(signed(0, 1));
+        let (last, signature) = signed(2, 3);
+        record.prepare = Some(last);
+        record.prepare_signature = Some(signature);
+        let round_trip =
+            |record: &SafetyRecord| SafetyRecord::decode(&Native, &record.encode(&Native).unwrap());
+        assert_eq!(round_trip(&record), Ok(record.clone()));
+        let mut forged = record.clone();
+        forged.first_prepare.as_mut().unwrap().1.0[0] ^= 1;
+        assert_eq!(round_trip(&forged), Err(RecordError::Inconsistent));
+        forged = record.clone();
+        forged.prepare_signature.as_mut().unwrap().0[0] ^= 1;
+        assert_eq!(round_trip(&forged), Err(RecordError::Inconsistent));
+        assert_eq!(round_trip(&record), Ok(record.clone()));
     }
 
     #[test]
@@ -740,6 +806,7 @@ mod tests {
                 Box::new(v.crypto.clone()),
                 iroha_allocation::AllocationBudget::new(1 << 30),
                 0,
+                &[],
             )
             .unwrap();
             assert_eq!(actions, vec![Action::Halt(HaltReason::SafetyRecordCorrupt)]);
@@ -961,6 +1028,7 @@ mod tests {
                 result: h(3),
             }),
             prepare_signature: None,
+            first_prepare: None,
             timeout: Some(RecordedTimeout {
                 view: 4,
                 high_pqc: Some(lock.clone()),

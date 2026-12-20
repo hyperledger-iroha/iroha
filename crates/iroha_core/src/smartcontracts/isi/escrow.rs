@@ -1215,8 +1215,13 @@ pub(crate) fn is_native_escrow_custody_asset(
             .world
             .game_custody_by_account
             .get(resolved_id.account())
-            .and_then(|id| state_transaction.world.game_sessions.get(id))
-            .is_some_and(|session| session.asset_definition == *resolved_id.definition())
+            .is_some_and(|id| {
+                if crate::runtime::stock_replay::selected(state_transaction.world.runtime_selection.get()) {
+                    state_transaction.world.replay_game_sessions.get(id).is_some_and(|session| session.asset_definition == *resolved_id.definition())
+                } else {
+                    state_transaction.world.game_sessions.get(id).is_some_and(|session| session.asset_definition == *resolved_id.definition())
+                }
+            })
         || (!state_transaction.world.asset_escrows.is_empty()
             && state_transaction
                 .world

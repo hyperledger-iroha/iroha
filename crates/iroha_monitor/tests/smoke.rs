@@ -114,7 +114,6 @@ fn headless_max_frames_triggers_auto_exit() {
             "2",
             "--interval",
             "120",
-            "--no-theme",
             "--no-audio",
         ],
         3,
@@ -125,7 +124,8 @@ fn run_headless(args: &[&str], frames: usize) -> String {
         .args(args)
         .arg("--headless-max-frames")
         .arg(frames.to_string())
-        .stdin(Stdio::null())
+        // Capturing stdout must bypass the intro even if stdin is a real terminal.
+        .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -147,6 +147,12 @@ fn run_headless(args: &[&str], frames: usize) -> String {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(stdout.matches("[headless]").count(), frames);
+    assert!(
+        !stdout.contains('\x1b'),
+        "terminal controls leaked to stdout"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!("automatic exit after {frames} headless frame(s)")));
     stdout.into_owned()
 }
 #[test]

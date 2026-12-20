@@ -45,7 +45,7 @@ use iroha_data_model::{
         stock_application_id_v1, stock_checkpoint_message_v1, stock_source_commitment_v1,
     },
     nexus::FeeDebitSource,
-    query::CommittedTransaction,
+    query::{CommittedTransaction, game::FindReplayGameSessionById},
     sumeragi_finality::{
         FinalityValidator, authenticated_genesis,
         pq::{PqChallengeV1, SumeragiPqVerifierV1},
@@ -67,6 +67,35 @@ use iroha_wallet::{
         StockSuccessorV1, StockTrustV1, VerifiedStockReadV1,
     },
 };
+
+// Stock requires the governed replay selection. Never retry the ordinary game
+// query if the selected table or the typed replay result is unavailable.
+async fn record(client: &Client, session_id: Hash) -> Result<ReplayGameSessionV1> {
+    let client = client.clone();
+    read_on_dedicated_thread(move || {
+        Ok(client
+            .client()
+            .query_single(FindReplayGameSessionById { session_id })?)
+    })
+    .await
+}
+
+async fn assert_replicas(
+    network: &Network,
+    expected: &ReplayGameSessionV1,
+    expected_running: usize,
+) -> Result<()> {
+    assert_replica_records(network, expected_running, |client| async move {
+        Ok(record(&client, expected.session_id).await? == *expected)
+    })
+    .await?;
+    let root = Hash::new(expected.encode());
+    eprintln!(
+        "Stock replay record: validators={expected_running}, revision={}, phase={:?}, record_hash={root}, dispute_root={}",
+        expected.revision, expected.phase, expected.dispute_root
+    );
+    Ok(())
+}
 
 #[test]
 fn stock_gate_future_is_send() -> Result<()> {
@@ -238,8 +267,8 @@ impl RelayWallet {
         &self,
         tip: StockPositionV1,
         approved: &SignedTransaction,
-        before: &GameSessionRecordV1,
-        after: &GameSessionRecordV1,
+        before: &ReplayGameSessionV1,
+        after: &ReplayGameSessionV1,
         execution_frame: &[u8],
     ) -> Result<()> {
         let Self::Desktop { exchange, .. } = self else {
@@ -577,7 +606,7 @@ impl TestFinality {
         &mut self,
         network: &Network,
         trust: &'a StockTrustV1,
-        session: &'a GameSessionRecordV1,
+        session: &'a ReplayGameSessionV1,
     ) -> Result<WitnessedCut<'a>> {
         // Each witness must see its own peer's challenged native cut. Omit
         // peer zero so that the restarted validator also supplies a witness.
@@ -677,7 +706,7 @@ impl TestFinality {
         &self,
         exchange: &PrivateDirectory,
         from: u64,
-        session: &GameSessionRecordV1,
+        session: &ReplayGameSessionV1,
         membership: &StockMembershipV1,
         responses: &[Vec<u8>],
         stage: &str,
@@ -736,7 +765,7 @@ impl TestFinality {
         &mut self,
         network: &Network,
         trust: &'a StockTrustV1,
-        session: &'a GameSessionRecordV1,
+        session: &'a ReplayGameSessionV1,
         previous: Option<StockPositionV1>,
         exchange: Option<&PrivateDirectory>,
         execution: bool,
@@ -1100,7 +1129,7 @@ async fn run_priced(
 async fn publish_terminal(
     network: &Network,
     drivers: [KeyPair; 2],
-) -> Result<(GameSessionRecordV1, SignedTransaction)> {
+) -> Result<(ReplayGameSessionV1, SignedTransaction)> {
     publish_terminal_priced(network, drivers, Pricing::Standard).await
 }
 
@@ -1108,7 +1137,7 @@ async fn publish_terminal_priced(
     network: &Network,
     drivers: [KeyPair; 2],
     pricing: Pricing,
-) -> Result<(GameSessionRecordV1, SignedTransaction)> {
+) -> Result<(ReplayGameSessionV1, SignedTransaction)> {
     let clients = [
         client(&network.peers()[0], &drivers[0])?,
         client(&network.peers()[0], &drivers[1])?,
@@ -1190,7 +1219,7 @@ async fn publish_terminal_priced(
         checkpoint.terminal && checkpoint.tick == RACE_MAX_TICKS_V1,
         "wrong terminal tick"
     );
-    let mut signed = SignedGameCheckpointV1 {
+    let mut signed = SignedStockCheckpointV1 {
         checkpoint,
         replay,
         signatures: Vec::new(),
@@ -1205,7 +1234,7 @@ async fn publish_terminal_priced(
     let approved = pricing
         .prepare(
             host,
-            CommitGameCheckpointV1 {
+            CommitStockCheckpointV1 {
                 session_id,
                 checkpoint: signed.clone(),
                 frontier: None,
@@ -1238,11 +1267,11 @@ async fn settle(
     network: &Network,
     relay: &Client,
     wallet: &RelayWallet,
-    expected: &GameSessionRecordV1,
+    expected: &ReplayGameSessionV1,
     finality: &mut TestFinality,
     trust: &StockTrustV1,
     defer: bool,
-) -> Result<(GameSessionRecordV1, StockPositionV1)> {
+) -> Result<(ReplayGameSessionV1, StockPositionV1)> {
     let relayer = &wallet.account();
     let session_id = expected.session_id;
     let source = record(relay, session_id).await?;

@@ -20,35 +20,30 @@ and RWA-aware metadata setters/removers.
 
 ## Gradle quickstart
 
-Point Gradle at the repository that hosts the SDK (the default
-`ci/publish_android_sdk.sh` output lives under `artifacts/android/maven`) and
-depend on the surface you need:
+Java and Kotlin applications consume the same Kotlin SDK publications.
+For a local [Maven staging generation](../../specs/sdk/android/maven_staging_plan.md),
+point Gradle at its external repository and choose the module for your platform.
 
 ```kotlin
 repositories {
     google()
     mavenCentral()
-    maven { url = uri("../../artifacts/android/maven") } // or your Nexus
+    maven { url = uri("${System.getenv("MOBILE_SDK_ANDROID_ARTIFACT_DIR")}/maven") }
 }
 
 dependencies {
-    implementation("org.hyperledger.iroha:iroha-android:<version>") // Android AAR
-    implementation("org.hyperledger.iroha:iroha-android-jvm:<version>")     // JVM tooling
+    implementation("org.hyperledger.iroha.sdk:client-android:<version>") // Android AAR
+    implementation("org.hyperledger.iroha.sdk:core-jvm:<version>") // JVM tooling
 }
 ```
 
-The sample app (`:samples-android`) can validate AAR consumption from a local
-repository with:
+The Java migration sample exercises this checkout's `:android` facade. Run
+the following command from the repository root to check local AAR linkage.
 
 ```bash
-./gradlew -p java/iroha_android :samples-android:assembleDebug \
-  -PirohaAndroidUsePublished=true \
-  -PirohaAndroidRepoDir=$PWD/../artifacts/android/maven
+java/iroha_android/gradlew -p java/iroha_android :samples-android:assembleDebug \
+  -PirohaAndroidUsePublished=false
 ```
-
-It uses the local snapshot repository when it exists and otherwise uses the
-in-repo project dependency. Set `irohaAndroidVersion` to match the
-published coordinates when consuming from Maven.
 
 The Java facades reuse the Kotlin SDK artifacts published as
 `org.hyperledger.iroha.sdk:core-jvm` and `client-android`. Their Maven version
@@ -455,9 +450,8 @@ java/iroha_android
 ## Modules & dependencies
 
 - `:core` — shared Java sources used by both targets.
-- `:android` — Android AAR surface (OkHttp transport, keystore helpers) published as
-  `org.hyperledger.iroha:iroha-android`.
-- `:jvm` — JVM jar (java.net.http transport) published as `org.hyperledger.iroha:iroha-android-jvm`.
+- `:android` — Java Android AAR facade (OkHttp transport and keystore helpers).
+- `:jvm` — Java JVM facade (java.net.http transport).
 - `:samples-android` — launchable demo that exercises Norito encoding and address helpers against the
   AAR; build with `gradle -p java/iroha_android :samples-android:assembleDebug`.
 
@@ -470,21 +464,11 @@ dependencies {
 }
 ```
 
-Published artefacts can be pulled directly when the composite build is not in play:
-
-```kotlin
-dependencies {
-    implementation("org.hyperledger.iroha:iroha-android:${IROHA_ANDROID_VERSION}") // Android (AAR)
-    implementation("org.hyperledger.iroha:iroha-android-jvm:${IROHA_ANDROID_VERSION}") // JVM
-}
-```
-
-The `:samples-android` app defaults to the in-repo `:android` project but can
-consume a published Maven repo by setting `irohaAndroidUsePublished=true`
-(or `ANDROID_SAMPLE_USE_PUBLISHED=1`) and pointing `irohaAndroidRepoDir` at
-`artifacts/android/maven/<version>` from `ci/publish_android_sdk.sh`.
-`MainActivity` renders an IH58 address from the AAR, and `SampleAddressTest`
-keeps the wiring green for the published-vs-project toggle.
+The `:samples-android` published-mode migration check requires a separately
+prepared Java facade fixture at `org.hyperledger.iroha:iroha-android`. Set
+`irohaAndroidUsePublished=true`, `irohaAndroidRepoDir` and `irohaAndroidVersion`
+to match that fixture. The SDK publisher uses the Kotlin coordinates listed
+in the [Gradle quickstart](#gradle-quickstart).
 
 ## Build & Test
 
@@ -704,41 +688,12 @@ with `IROHA_NATIVE_LIBRARY_PATH=<dir containing the library> ./gradlew :core:tes
 
 ### Publishing snapshots (AND9)
 
-Run
-
-```bash
-make android-publish-snapshot \
-  ANDROID_PUBLISH_VERSION=0.2.0-dev.1 \
-  ANDROID_PUBLISH_REPO_DIR=$PWD/artifacts/android/maven
-```
-
-(or call `./gradlew -p java/iroha_android publish -PirohaAndroidVersion=... -PirohaAndroidRepoDir=...`)
-to build/publish both SDK targets (JVM jar and Android AAR), generate the
-CycloneDX SBOMs, and emit runtime evidence. The helper stages outputs under
-`artifacts/android/reports/<version>/{android,jvm}/` with optional Sigstore
-bundles (`ANDROID_PUBLISH_SIGN=1`) and assembles the sample app against the
-published AAR unless `ANDROID_PUBLISH_SKIP_SAMPLE=1` is set. Override the
-staging root via `ANDROID_PUBLISH_REPORT_DIR` and Maven destinations via
-`ANDROID_PUBLISH_REPO_URL`/`ANDROID_PUBLISH_REPO_DIR`.
-
-Key evidence paths (also mirrored under `artifacts/android/reports/<version>`):
-
-- JVM deps: `jvm/build/reports/publishing/iroha-android-jvm-<version>-runtimeClasspath.json`
-- JVM runtime manifest/checksum:
-  `jvm/build/reports/publishing/iroha-android-jvm-runtime-manifest.json` and
-  `jvm/build/reports/publishing/iroha-android-jvm-<version>-runtime.sha256`
-- Android deps:
-  `android/build/reports/publishing/iroha-android-android-<version>-releaseRuntimeClasspath.json`
-- Android runtime manifest/checksum:
-  `android/build/reports/publishing/iroha-android-android-runtime-manifest.json` and
-  `android/build/reports/publishing/iroha-android-android-<version>-runtime.sha256`
-- SBOMs: recorded under `build/reports/` (JSON and XML) with the chosen path
-  surfaced via the `sbom.path` field in each runtime manifest.
-
-Every publish invocation automatically runs the manifest/SBOM tasks so
-governance packets can attach the resulting JSON alongside the Maven repository
-snapshot. See `specs/sdk/android/publishing_plan.md` for the full release
-checklist.
+Use [`scripts/publish_android_sdk.sh`](../../scripts/publish_android_sdk.sh)
+for the same-version `core-jvm`, `client-android` and `kagemusha-wallet-android`
+publications. The [Maven staging plan](../../specs/sdk/android/maven_staging_plan.md)
+lists the external artifact directory, required checks, signed SBOMs and
+publication receipt. The [Java migration harness](../../ci/run_android_tests.sh)
+retains the separate Java tests and sample assembly.
 
 ### Observability Hooks
 

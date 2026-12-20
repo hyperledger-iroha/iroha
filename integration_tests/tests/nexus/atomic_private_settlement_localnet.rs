@@ -4350,7 +4350,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             &network,
             &runtime,
             receipt.finalized_height,
-            FinalityObservationV1::LiveTransport,
+            FinalityObservationV1::LiveTransport(None),
             Some((&evidence_root, "finality-before")),
         )?;
         evidence_files.extend(files);
@@ -4569,7 +4569,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             &network,
             &runtime,
             receipt.finalized_height,
-            FinalityObservationV1::Restored(finality.anchor),
+            FinalityObservationV1::Restored(&finality.anchor),
             Some((&evidence_root, "finality-after")),
         )?;
         ensure!(

@@ -4,7 +4,7 @@
 Requires Python 3.11+, Git, the selected GPG or OpenSSH verifiers and the
 pinned OVH SSH route. The x86_64 Linux receiver requires noninteractive sudo
 to root, Git, the source signature verifier and an existing private runtime root. Only signed public
-source, four executables and public receipts cross SSH.
+source, all release executables and public receipts cross SSH.
 Import never activates services. Explicit --native-plan delegates one operation
 to imported iroha/kagami; native code alone owns deployment and recovery.
 Guest credential files are passed as descriptors, never read by this transport.
@@ -44,10 +44,25 @@ IDENTITIES = {"controller_commit", "controller_signer", "expected_commit", "expe
 SIGNER = re.compile(r"(?:[0-9A-F]{40}|[0-9A-F]{64}|SHA256:[A-Za-z0-9+/]{43})")
 SCHEMA = "taira.release-transfer.v1"
 RESULT_SCHEMA = "taira.release-transfer.completed.v1"
-NAMES = ("iroha3d_taira", "iroha", "sorafs-node", "kagami")
-PACKAGES = ("irohad", "iroha_cli", "sorafs_node", "iroha_kagami")
+# The receiver loads only signed bootstrap modules. Keep the producer's
+# ordered package identities here so it can check the receipt independently.
+BINARIES = (
+    ("iroha3d_taira", "irohad"),
+    ("iroha", "iroha_cli"),
+    ("sorafs-node", "sorafs_node"),
+    ("kagami", "iroha_kagami"),
+    ("attachment_sanitizer", "iroha_torii"),
+    ("iroha-taira-connect", "iroha_torii"),
+    ("taira_bootle_lantern_broker", "irohad"),
+    ("sorafs_governance_dag", "irohad"),
+    ("sorafs_external_software_signer", "irohad"),
+)
+NAMES, PACKAGES = zip(*BINARIES)
 PROOF_NAMES = tuple("preparation/" + name for name in ("result.json", "request.json", "checks.json", "capture.json"))
 PAYLOAD_NAMES = (*NAMES, "source.pack", "source-capture.json", *PROOF_NAMES)
+BINARY_ROWS = slice(len(NAMES))
+SOURCE_PACK = PAYLOAD_NAMES.index("source.pack")
+PROOF_START = PAYLOAD_NAMES.index(PROOF_NAMES[0])
 MAX_BINARY = 512 * 1024**2
 MAX_PROOF = 16 * 1024**2
 MAX_BOOTSTRAP = 4 * 1024**2
@@ -400,13 +415,14 @@ def validate_request(request):
          and re.fullmatch(r"[0-9a-f]{40}", request["tree"]) is not None
          and SIGNER.fullmatch(request["signer_fingerprint"]) is not None
          and digest(request["result_sha256"]), "invalid transfer source identity")
-    need(isinstance(request["rows"], list) and len(request["rows"]) == 10, "ten exact payload rows required")
-    for row, name, limit in zip(request["rows"], PAYLOAD_NAMES,
-                                (*([MAX_BINARY] * 4), 4 * 1024**3, 64 * 1024**2, *([MAX_PROOF] * 4))):
+    need(isinstance(request["rows"], list) and len(request["rows"]) == len(PAYLOAD_NAMES),
+         "exact release payload rows required")
+    limits = (MAX_BINARY,) * len(NAMES) + (4 * 1024**3, 64 * 1024**2) + (MAX_PROOF,) * len(PROOF_NAMES)
+    for row, name, limit in zip(request["rows"], PAYLOAD_NAMES, limits, strict=True):
         need(isinstance(row, dict) and set(row) == {"name", "size", "sha256"}
              and row["name"] == name and type(row["size"]) is int and 0 < row["size"] <= limit
              and digest(row["sha256"]), "invalid payload row")
-    result, capture = request["rows"][6], request["rows"][9]
+    result, _, _, capture = request["rows"][PROOF_START:]
     need(result["sha256"] == request["result_sha256"]
          and (result["sha256"], result["size"]) == (capture["sha256"], capture["size"]),
          "preparation result/capture payload binding differs")
@@ -480,7 +496,7 @@ def expected_receipts(request, destination, facts):
                  "runtime_files_transferred", "runtime_files_included")),
          "source owner did not verify the exact signed source")
     binary = {"commit": request["commit"], "destination": str(destination / "artifacts/bin"),
-        "artifacts": request["rows"][:4], "all_hashes_verified": True, "activated": False}
+        "artifacts": request["rows"][BINARY_ROWS], "all_hashes_verified": True, "activated": False}
     source = {**facts, "commit": request["commit"], "tree": request["tree"],
         "source_root": str(destination / "source/source"), "result_sha256": request["result_sha256"],
         "activated": False, "runtime_files_transferred": False, "history_included": False}
@@ -488,7 +504,7 @@ def expected_receipts(request, destination, facts):
 
 
 def verify_build_identity(build, request):
-    """Bind the exact OVH target, preparation and four ELF roles to the transfer."""
+    """Bind the exact OVH target, preparation and every ELF role to the transfer."""
     from release_artifact_contract import canonical_json_bytes
     need(isinstance(build, dict) and set(build) == BASE_FIELDS | {"artifacts", "timings_seconds", "attempt"}
          and sha(canonical_json_bytes(build)) == request["result_sha256"]
@@ -498,9 +514,9 @@ def verify_build_identity(build, request):
          and build["source_unchanged"] is True and build["toolchain_unchanged"] is True
          and build["release_qualified"] is False and build["deployed"] is False
          and build["native_check_scope"] in ("basic", "full", "build-only"), "native preparation identity differs")
-    need(isinstance(build["artifacts"], list) and len(build["artifacts"]) == 4,
+    need(isinstance(build["artifacts"], list) and len(build["artifacts"]) == len(NAMES),
          "native preparation artifact census differs")
-    for artifact, row, package in zip(build["artifacts"], request["rows"], PACKAGES):
+    for artifact, row, package in zip(build["artifacts"], request["rows"][BINARY_ROWS], PACKAGES, strict=True):
         need(isinstance(artifact, dict) and set(artifact) == {"name", "package", "path", "size", "sha256"}
              and artifact["package"] == package
              and {key: artifact[key] for key in ("name", "size", "sha256")} == row,
@@ -806,12 +822,13 @@ def make_request(plan, build, exported, root):
             directories.add(entry["path"])
     need(all(type(value) is int and value >= 0 for value in (source_bytes, source_files, objects)),
          "source owner allocation census missing")
+    transport_bytes = sum(row["size"] for row in rows[SOURCE_PACK:PROOF_START])
     request = {"schema": SCHEMA, "commit": build["commit"], "tree": build["tree"],
         "signer_fingerprint": plan["expected_signer"], "result_sha256": plan["preparation"]["sha256"],
         "runtime_root": plan["runtime_root"], "rows": rows,
-        "allocation": {"bytes": sum(row["size"] for row in rows) + 2 * source_bytes + 2 * rows[4]["size"]
-                                + 2 * rows[5]["size"] + 128 * objects + 64 * 1024**2,
-                       "files": 2 * source_files + len(PROOF_NAMES) + 256,
+        "allocation": {"bytes": sum(row["size"] for row in rows) + 2 * source_bytes
+                                + 2 * transport_bytes + 128 * objects + 64 * 1024**2,
+                       "files": 2 * source_files + len(rows) + 256,
                        "directories": 2 * len(directories) + 1 + 256}}
     return validate_request(request), payloads
 
@@ -871,7 +888,7 @@ def transfer_admitted(plan, root, output, tree, modules, loaded):
                                 modules, output / "import", retry, payloads)
     destination = Path(plan["runtime_root"]) / import_name(request)
     binary = {"commit": request["commit"], "destination": str(destination / "artifacts/bin"),
-              "artifacts": request["rows"][:4], "all_hashes_verified": True, "activated": False}
+              "artifacts": request["rows"][BINARY_ROWS], "all_hashes_verified": True, "activated": False}
     need(completed.get("schema") == RESULT_SCHEMA and completed.get("request_sha256") == sha(canonical(request))
          and completed.get("binary") == binary and completed.get("activated") is False,
          "receiver completion identity differs")
@@ -880,8 +897,8 @@ def transfer_admitted(plan, root, output, tree, modules, loaded):
     need(source.get("source_root") == str(destination / "source/source")
          and source.get("result_sha256") == request["result_sha256"]
          and source.get("signer_fingerprint") == request["signer_fingerprint"]
-         and source.get("sha256") == request["rows"][4]["sha256"]
-         and source.get("size") == request["rows"][4]["size"]
+         and source.get("sha256") == request["rows"][SOURCE_PACK]["sha256"]
+         and source.get("size") == request["rows"][SOURCE_PACK]["size"]
          and source.get("source_bytes") == exported["source_bytes"]
          and source.get("file_count") == exported["file_count"]
          and source.get("runtime_files_included") is False,
@@ -1132,7 +1149,7 @@ def native_guest(value):
     destination = admit_native_records(plan, value["tree"], value["build"], request, completed)
     private_directory(destination)
     need(read(destination / "request.json", mode=0o400) == canonical(request), "guest import request differs")
-    for row in request["rows"][6:]:
+    for row in request["rows"][PROOF_START:]:
         read(payload_path(destination, row["name"]), row["sha256"], maximum=MAX_PROOF, mode=0o400)
     for name in ("binary", "source"):
         receipt = completed[name + "_transfer"]
@@ -1149,7 +1166,7 @@ def native_guest(value):
     private_directory(attempts)
     attempt = fresh_directory(attempts / plan["invocation_id"])
     write_new(attempt / "request.json", canonical(value))
-    row = next(row for row in request["rows"][:4] if row["name"] == plan["program"])
+    row = next(row for row in request["rows"][BINARY_ROWS] if row["name"] == plan["program"])
     program = destination / "artifacts/bin" / row["name"]
     private_directory(program.parent)
     with pinned(program, expected=row["sha256"], maximum=row["size"], mode=0o755) as (image, size, _), \
@@ -1193,7 +1210,7 @@ def invoke_native_admitted(plan, output, tree, modules, loaded, root):
     build, request, completed = record("preparation"), record("import_request"), record("import_completed")
     admit_native_records(plan, tree, build, request, completed)
     proofs = preparation_payloads(plan, build, root)
-    need([row for row, _ in proofs] == request["rows"][6:], "native qualification proof pins differ")
+    need([row for row, _ in proofs] == request["rows"][PROOF_START:], "native qualification proof pins differ")
     value = {"plan": plan, "tree": tree, "build": build, "import_request": request, "completed": completed}
     output = fresh_directory(direct(output))
     write_new(output / "plan.json", canonical(plan))
@@ -1203,7 +1220,7 @@ def invoke_native_admitted(plan, output, tree, modules, loaded, root):
     try:
         result = remote_call(descriptor["guest_ssh"], {"operation": "native-exec", "request": value},
                              modules, output / "native", retry)
-        row = next(row for row in request["rows"][:4] if row["name"] == plan["program"])
+        row = next(row for row in request["rows"][BINARY_ROWS] if row["name"] == plan["program"])
         need(isinstance(result, dict) and result.get("schema") == NATIVE_RESULT_SCHEMA
              and result.get("invocation_id") == plan["invocation_id"]
              and result.get("plan_sha256") == sha(canonical(plan))

@@ -4,10 +4,6 @@ use eyre::{Result, WrapErr as _, ensure};
 use futures_util::future::try_join_all;
 use iroha::{
     blocking::Client,
-    client::{
-        canonical_request_account_header_value, canonical_request_public_key_header_value,
-        canonical_request_signature_header_value,
-    },
     crypto::{KeyPair, Signature},
 };
 use iroha_data_model::{
@@ -92,7 +88,7 @@ pub async fn post(
     path: &str,
     body: Vec<u8>,
 ) -> Result<reqwest::Response> {
-    post_with_headers(
+    Ok(signed_post(
         http,
         network,
         base,
@@ -100,8 +96,9 @@ pub async fn post(
         path,
         body,
         ("application/x-norito", None),
-    )
-    .await
+    )?
+    .send()
+    .await?)
 }
 
 /// Send exact canonical Norito JSON with the compliance route's request-bound replay key.
@@ -114,7 +111,7 @@ pub async fn post_json(
     body: Vec<u8>,
     idempotency_key: &str,
 ) -> Result<reqwest::Response> {
-    post_with_headers(
+    Ok(signed_post(
         http,
         network,
         base,
@@ -122,11 +119,14 @@ pub async fn post_json(
         path,
         body,
         ("application/json", Some(idempotency_key)),
-    )
-    .await
+    )?
+    .send()
+    .await?)
 }
 
-async fn post_with_headers(
+// Both publication and compliance send the public key with its
+// account commitment. The caller's exact bytes and query are signed once.
+fn signed_post(
     http: &reqwest::Client,
     network: &NetworkId,
     base: &str,
@@ -134,17 +134,25 @@ async fn post_with_headers(
     path: &str,
     body: Vec<u8>,
     (content_type, idempotency_key): (&str, Option<&str>),
-) -> Result<reqwest::Response> {
+) -> Result<reqwest::RequestBuilder> {
+    use iroha::client::{
+        canonical_network_request_signature_message, canonical_request_account_header_value,
+        canonical_request_public_key_header_value, canonical_request_signature_header_value,
+        canonical_request_timestamp_header_value,
+    };
+    use iroha_torii::{
+        HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
+    };
     let url = reqwest::Url::parse(base)?.join(path)?;
     let timestamp = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
     let nonce = format!(
         "publication-{timestamp}-{}",
         NONCE.fetch_add(1, Ordering::Relaxed)
     );
-    let message = iroha_torii::canonical_network_request_signature_message(
+    let message = canonical_network_request_signature_message(
         network,
-        &reqwest::Method::POST,
-        &url.as_str().parse()?,
+        &iroha::http::Method::POST,
+        &url,
         &body,
         timestamp,
         &nonce,
@@ -155,24 +163,128 @@ async fn post_with_headers(
         .header("Content-Type", content_type)
         .header("Accept-Encoding", "identity")
         .header(
-            "X-Iroha-Account",
+            HEADER_ACCOUNT,
             canonical_request_account_header_value(&AccountId::new(key.public_key().clone()))?,
         )
         .header(
-            "X-Iroha-Public-Key",
+            HEADER_PUBLIC_KEY,
             canonical_request_public_key_header_value(key.public_key())?,
         )
         .header(
-            "X-Iroha-Signature",
+            HEADER_SIGNATURE,
             canonical_request_signature_header_value(&signature)?,
         )
-        .header("X-Iroha-Timestamp-Ms", timestamp.to_string())
-        .header("X-Iroha-Nonce", nonce)
+        .header(
+            HEADER_TIMESTAMP_MS,
+            canonical_request_timestamp_header_value(timestamp)?,
+        )
+        .header(HEADER_NONCE, nonce)
         .body(body);
     if let Some(value) = idempotency_key {
         request = request.header("Idempotency-Key", value);
     }
-    Ok(request.send().await?)
+    Ok(request)
+}
+
+#[test]
+fn publication_posts_bind_the_controller_and_exact_query_and_body() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use iroha_crypto::{Hash, HashOf};
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
+    use iroha_torii::{
+        HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS,
+        HEADER_WITNESS, Method, canonical_network_request_signature_message,
+        canonical_public_key_header_value,
+    };
+
+    let network = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new(
+        b"sorafs-publication-transport",
+    )));
+    let http = http()?;
+    let idempotency_key = "7a".repeat(32);
+    let promote = format!(
+        "/v1/sorafs/gateway/compliance/promote?expected_catalog_digest={}&expected_sequence=1",
+        "35".repeat(32)
+    );
+    let json = ("application/json", Some(idempotency_key.as_str()));
+    let mut nonces = std::collections::BTreeSet::new();
+    for (key, id, path, body, headers) in [
+        (
+            &*ALICE_KEYPAIR,
+            &*ALICE_ID,
+            "/v1/sorafs/gateway/compliance/stage",
+            norito::json::to_vec("catalog")?,
+            json,
+        ),
+        (
+            &*ALICE_KEYPAIR,
+            &*ALICE_ID,
+            promote.as_str(),
+            Vec::new(),
+            json,
+        ),
+        (
+            &*BOB_KEYPAIR,
+            &*BOB_ID,
+            "/v1/sorafs/publish/prepare",
+            norito::to_bytes(&[0x65_u8; 32])?,
+            ("application/x-norito", None),
+        ),
+    ] {
+        let request = signed_post(
+            &http,
+            &network,
+            "http://127.0.0.1/",
+            key,
+            path,
+            body.clone(),
+            headers,
+        )?
+        .build()?;
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().as_str(), format!("http://127.0.0.1{path}"));
+        assert_eq!(
+            request.body().and_then(reqwest::Body::as_bytes),
+            Some(body.as_slice())
+        );
+        let sent = request.headers();
+        assert_eq!(sent["Content-Type"], headers.0);
+        assert_eq!(sent["Accept-Encoding"], "identity");
+        assert_eq!(
+            sent.get("Idempotency-Key")
+                .map(|h| h.to_str())
+                .transpose()?,
+            headers.1
+        );
+        for name in [
+            HEADER_ACCOUNT,
+            HEADER_PUBLIC_KEY,
+            HEADER_SIGNATURE,
+            HEADER_NONCE,
+            HEADER_TIMESTAMP_MS,
+        ] {
+            assert_eq!(sent.get_all(name).iter().count(), 1, "{name}");
+        }
+        assert!(!sent.contains_key(HEADER_WITNESS));
+        assert_eq!(sent[HEADER_ACCOUNT].to_str()?, id.to_canonical_hex()?);
+        assert_eq!(
+            sent[HEADER_PUBLIC_KEY].to_str()?,
+            canonical_public_key_header_value(key.public_key())?
+        );
+        let nonce = sent[HEADER_NONCE].to_str()?;
+        assert!(nonces.insert(nonce.to_owned()));
+        let message = canonical_network_request_signature_message(
+            &network,
+            &Method::POST,
+            &path.parse()?,
+            &body,
+            sent[HEADER_TIMESTAMP_MS].to_str()?.parse()?,
+            nonce,
+        )?;
+        let signature = Signature::from_bytes(&STANDARD.decode(sent[HEADER_SIGNATURE].as_bytes())?);
+        signature.verify(key.public_key(), &message)?;
+    }
+    Ok(())
 }
 
 pub fn decode<

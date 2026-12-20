@@ -43,6 +43,8 @@ use std::{
 pub mod fees;
 #[path = "../native_amx_network/fixture.rs"]
 pub mod fixture;
+#[path = "../native_amx_network/progress.rs"]
+pub(crate) mod progress;
 #[path = "../native_amx_network/proofs.rs"]
 pub mod proofs;
 use crate::status_poll;
@@ -295,6 +297,40 @@ pub(crate) enum GlobalProgress<'a> {
     Refusal(&'a [u8]),
     Expiry,
     LateSecondVote(PrepareSource),
+}
+
+// Observer publishes a decision only after verifying a successful Settle for this
+// transaction. An opposite decision is final, even if the balance read is pending.
+fn settlement_decision_ready(
+    bank: usize,
+    expected: AmxOutcomeV1,
+    observed: Option<AmxOutcomeV1>,
+) -> Result<bool> {
+    let Some(actual) = observed else {
+        return Ok(false);
+    };
+    ensure!(
+        actual == expected,
+        "bank {bank} verified {actual:?}, expected {expected:?}"
+    );
+    Ok(true)
+}
+
+#[test]
+fn settlement_decision_waits_only_while_pending() -> Result<()> {
+    use AmxOutcomeV1::{Abort, Commit};
+
+    for (bank, (expected, opposite)) in [(Commit, Abort), (Abort, Commit)].into_iter().enumerate() {
+        assert!(!settlement_decision_ready(bank, expected, None)?);
+        assert!(settlement_decision_ready(bank, expected, Some(expected))?);
+        let error = settlement_decision_ready(bank, expected, Some(opposite))
+            .expect_err("an authenticated opposite settlement must fail immediately");
+        assert_eq!(
+            error.to_string(),
+            format!("bank {bank} verified {opposite:?}, expected {expected:?}")
+        );
+    }
+    Ok(())
 }
 
 // Each observer authenticates a separate bank. Invalidate its old balance proof
@@ -675,7 +711,7 @@ impl Exchange {
             // four validators disappear only after the original owner consent is durable.
             self.runtime.block_on(self.roots[2].network.shutdown());
         }
-        submit(
+        let begin = submit(
             global,
             &genesis_key(0),
             vec![
@@ -686,6 +722,13 @@ impl Exchange {
             ],
             &self.runtime,
         )?;
+        eprintln!(
+            "verified Global Begin height={} time_ms={} deadline_height={} expires_at_ms={}",
+            begin.height(),
+            begin.header().creation_time_ms,
+            transaction.deadline,
+            transaction.expires_at_ms
+        );
         Ok(())
     }
     pub(crate) fn observe(
@@ -715,16 +758,24 @@ impl Exchange {
                         if !required_banks[bank] {
                             continue;
                         }
-                        observers[bank]
+                        let observer = &mut observers[bank];
+                        observer
                             .refresh(&self.roots[bank + 1], tx, deadline)
-                            .await?;
-                        if observers[bank].decision != Some(outcome) {
+                            .await
+                            .map_err(|error| {
+                                let tip = observer.tip.as_ref().map(|block| block.height());
+                                error.wrap_err(format!(
+                                    "bank {bank} settlement for {outcome:?} failed, last verified height {tip:?}, decision {:?}, last observation {}",
+                                    observer.decision, unavailable[bank]
+                                ))
+                            })?;
+                        if !settlement_decision_ready(bank, outcome, observer.decision)? {
                             continue;
                         }
                         // All observed banks in this fixture have an authorized Begin
                         // delivery. A held Abort alone can already have final balances
                         // while the original Prepare is still in flight.
-                        if observers[bank].preparation.is_none() {
+                        if observer.preparation.is_none() {
                             ensure!(
                                 outcome == AmxOutcomeV1::Abort,
                                 "Commit requires a successful original Prepare on this bank"
@@ -735,7 +786,7 @@ impl Exchange {
                         }
                         // Keep reading finality on both roots. Only an unchanged
                         // certified header and result can reuse the World proof.
-                        let context = observers[bank]
+                        let context = observer
                             .tip
                             .as_ref()
                             .ok_or_else(|| eyre!("missing certified bank settlement tip"))?
@@ -743,7 +794,7 @@ impl Exchange {
                         if retain_settlement_at(&mut settled[bank], context) {
                             continue;
                         }
-                        let proof = match observers[bank]
+                        let proof = match observer
                             .world(&self.roots[bank + 1], &approvals[bank], deadline)
                             .await
                         {
@@ -773,7 +824,7 @@ impl Exchange {
                             0
                         };
                         let escrowed = LEG_AMOUNTS[bank];
-                        if observers[bank].balance_observation(
+                        if observer.balance_observation(
                             &proof,
                             bank,
                             [PRINCIPAL - moved, moved, 0],
@@ -789,7 +840,7 @@ impl Exchange {
                                 self.custody
                                     .as_path()
                                     .join(format!("bank-{bank}-finality.nrt")),
-                                norito::encode_canonical(observers[bank].proof.as_ref().unwrap())?,
+                                norito::encode_canonical(observer.proof.as_ref().unwrap())?,
                             )?;
                             settled[bank] = Some(context);
                         } else {
@@ -831,12 +882,26 @@ impl Exchange {
             })
             .await
         });
-        result.map_err(|error| {
+        let observation = result.map_err(|error| {
             proofs::approval_deadline_error(
                 last_acquisition,
                 format!("independent settlement evidence deadline: {error}; {unavailable:?}"),
             )
-        })?
+        })?;
+        // An opposite Settle is terminal. Consult only the local, pinned prefix
+        // for diagnostics. Never issue another request or replace the failure.
+        if observation.is_err() && outcome == AmxOutcomeV1::Commit {
+            for observer in &observers {
+                if observer.decision == Some(AmxOutcomeV1::Abort)
+                    && let Some((height, time)) = observer.decision_at
+                    && let Some(source) = &observer.decision_source
+                {
+                    progress::report_abort(&self.roots[0], transaction, height, time, source);
+                    break;
+                }
+            }
+        }
+        observation
     }
     pub(crate) fn wait_for_first_escrow(
         &self,

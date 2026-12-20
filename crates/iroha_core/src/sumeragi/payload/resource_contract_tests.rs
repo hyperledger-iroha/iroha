@@ -917,10 +917,7 @@ fn transfer_window_stops_on_demand_and_keeps_original_leases_and_wire() {
         .begin_pending_payload_selection(state, state.state_view_generation())
         .unwrap();
     let mut fresh = select_one(INCLUDABLE as usize, 10_101).unwrap();
-    assert_eq!(
-        (fresh.inspected, fresh.candidates),
-        (1, SELECTION_FENCE_CHUNK)
-    );
+    assert_eq!((fresh.inspected, fresh.candidates), (1, 1));
     assert_eq!(fresh.transactions.len(), 1);
     assert!(QueuedTransaction::ptr_eq(&fresh.transactions[0], &all[0]));
     queue.assert_payload_mutation_fence_released_for_test();
@@ -973,7 +970,7 @@ fn transfer_window_stops_on_demand_and_keeps_original_leases_and_wire() {
     let due = select_one(INCLUDABLE as usize, 10_100).unwrap();
     assert_eq!(
         (due.inspected, due.candidates),
-        (SELECTION_FENCE_CHUNK + 1, all.len())
+        (SELECTION_FENCE_CHUNK + 1, SELECTION_FENCE_CHUNK + 1)
     );
     assert!(QueuedTransaction::ptr_eq(
         &due.transactions[0],
@@ -997,17 +994,50 @@ fn transfer_window_stops_on_demand_and_keeps_original_leases_and_wire() {
 }
 
 #[test]
+fn transfer_window_only_materializes_the_requested_prefix_then_refills_on_demand() {
+    use crate::queue::{QueuedTransaction, SELECTION_FENCE_CHUNK};
+    let (chain, queue, _) = transfer_window();
+    let view = chain.state().view();
+    let all = queue.bounded_pending_inputs(&view, MAX_QUEUE_SCAN).unwrap();
+    assert_eq!(all.len(), SELECTION_FENCE_CHUNK + 3);
+    for slots in [
+        1,
+        SELECTION_FENCE_CHUNK - 1,
+        SELECTION_FENCE_CHUNK,
+        SELECTION_FENCE_CHUNK + 1,
+        all.len(),
+        all.len() + 1,
+    ] {
+        let mut window = queue
+            .pending_input_window(&view, MAX_QUEUE_SCAN, slots)
+            .unwrap();
+        let mut resolved = slots.min(all.len());
+        assert_eq!(window.candidates(), resolved);
+        for (index, original) in all.iter().enumerate() {
+            if index == resolved {
+                resolved = (resolved + SELECTION_FENCE_CHUNK).min(all.len());
+            }
+            let next = window.next_candidate().unwrap().unwrap();
+            assert!(QueuedTransaction::ptr_eq(&next, original));
+            assert_eq!(window.candidates(), resolved);
+        }
+        assert!(window.next_candidate().unwrap().is_none());
+        queue.assert_payload_mutation_fence_released_for_test();
+    }
+}
+
+#[test]
 fn transfer_window_refill_rejects_readmission_and_queue_quarantine() {
     use crate::queue::SELECTION_FENCE_CHUNK;
     let (chain, queue, log) = transfer_window();
     let view = chain.state().view();
     let all = queue.bounded_pending_inputs(&view, MAX_QUEUE_SCAN).unwrap();
-    let at_boundary = || {
+    let at_boundary = |slots| {
         let mut window = queue
-            .pending_input_window(&view, MAX_QUEUE_SCAN, 1)
+            .pending_input_window(&view, MAX_QUEUE_SCAN, slots)
             .unwrap();
-        assert_eq!(window.candidates(), SELECTION_FENCE_CHUNK);
-        for original in &all[..SELECTION_FENCE_CHUNK] {
+        assert_eq!(window.candidates(), slots);
+        for original in &all[..slots] {
             let candidate = window.next_candidate().unwrap().unwrap();
             assert_eq!(
                 candidate.hash_as_entrypoint(),
@@ -1017,17 +1047,21 @@ fn transfer_window_refill_rejects_readmission_and_queue_quarantine() {
         queue.assert_payload_mutation_fence_released_for_test();
         window
     };
-    let mut stale = at_boundary();
-    let mut quarantined = at_boundary();
+    let mut stale = at_boundary(SELECTION_FENCE_CHUNK);
+    let mut partial = at_boundary(1);
+    let mut quarantined = at_boundary(SELECTION_FENCE_CHUNK);
+    let mut partial_quarantined = at_boundary(1);
     queue.clear_all();
     let readmitted = all[SELECTION_FENCE_CHUNK].as_accepted().clone();
     queue.push(readmitted, chain.state().view()).unwrap();
     queue.push(log, chain.state().view()).unwrap();
     assert!(stale.next_candidate().unwrap().is_none());
+    assert!(partial.next_candidate().unwrap().is_none());
     assert_eq!(queue.queued_len(), 2);
     queue.clear_all();
     queue.enter_emergency_fast_startup().unwrap();
     assert!(quarantined.next_candidate().is_err());
+    assert!(partial_quarantined.next_candidate().is_err());
     queue.assert_payload_mutation_fence_released_for_test();
 }
 

@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) struct Request<'a> {
-    pub source: &'a GameSessionRecordV1,
+    pub source: &'a ReplayGameSessionV1,
     pub outcome: &'a GameOutcomeV1,
     pub position: StockPositionV1,
     pub approval_frame: &'a [u8],

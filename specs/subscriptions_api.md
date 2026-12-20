@@ -170,6 +170,18 @@ Period semantics:
   - On success, set `current_period_*` to that next period.
 
 ## Billing Trigger Execution (IVM contract)
+
+For the canonical one-shot billing program without a trigger retry policy,
+Core matches the later of the signed charge time and the ledger registration
+time. A draft signed late or a renewal calculated during a delayed payment
+can therefore match the first eligible interval after registration. The
+original scheduled time still determines accounting and cadence. Registration
+cannot cause a same-block invocation, reopen a previously eligible interval,
+or multiply the charge count by the number of elapsed periods. Per-block
+invocation limits still apply. An owner-declared native progress allowance
+expires with that registration. Renewals preserve the NFT binding and require
+ordinary transaction-driven blocks. The callback cannot renew the allowance.
+
 The billing trigger runs a shared IVM bytecode contract with these steps:
 1. Load subscription NFT and plan metadata.
 2. Reject `paused/canceled/suspended` subscriptions; allow `active` and `past_due` billing retries.
@@ -222,7 +234,10 @@ the args payload and updates the subscription metadata.
 Default:
 - Billing trigger authority = subscriber.
 - Usage recorder trigger authority = subscriber; provider granted
-  `CanExecuteTrigger` to record usage.
+  `CanExecuteTrigger` to record usage. The recorder compares the complete
+  subscription NFT ID in the event with the ID in its program before it
+  records a delta. A different NFT with the same owner or unit cannot be
+  substituted. This also applies when a caller selected the trigger ID.
 
 Alternative:
 - Billing agent account owns the billing trigger and receives explicit
@@ -365,12 +380,20 @@ decimal `u64`. A paused row requires the pause key. Missing, duplicate or
 inconsistent keys prevent Torii from preparing an action.
 
 Sign and submit the complete ordered instruction list in a single transaction.
-It writes the proposed row, removes the exact owner revision and installs the
-next revision before any trigger operations. Only pause creates a pause key.
-Only a paused subscription can resume. Immediate cancellation removes the
-revision without a successor, even at the maximum counter value. A second
-draft based on the same revision then fails at removal, rolling back its row
-write. Pausing again cannot make an earlier resume valid.
+Torii registers a one-shot by-call guard, removes the exact owner revision,
+then executes the guard under the subscriber's authority. The guard reads
+the subscriber's NFTs with an exact ID filter. It compares the canonical
+response to the entire expected NFT after revision removal, including the
+owner, subscription, usage, invoice and any other metadata. In that same
+invocation it writes only the proposed subscription row. Successful execution
+consumes the guard. Failure rolls back registration, revision removal and
+all other transaction effects.
+
+The transaction then installs the next owner revision before any billing
+trigger changes. Only pause creates a pause key. Only a paused subscription
+can resume. Immediate cancellation consumes the revision without a successor,
+even at the maximum counter value. A second draft based on that revision
+fails at removal. Pausing again cannot make an earlier resume valid.
 
 The authority must own the NFT and be the recorded subscriber. Creation,
 resume and charge-now require the provider to own the plan. Resume and
@@ -389,11 +412,26 @@ fails and the transaction rolls back. A paused subscription can be canceled
 immediately without disturbing another subscription that reused its ID.
 Resume requires the ID to be free or still bound to the same subscription.
 
-**Release limitation.** Billing and usage callbacks retain the owner revision.
-A draft can still overwrite a later callback for the same NFT if its revision
-and trigger binding survive. Owner revisions alone do not establish that the
-billing period, invoice and usage state are current at execution. Earlier
-signed instruction lists that omit the checks do not acquire them retroactively.
+Billing and usage callbacks retain the owner revision. A callback that
+changes the NFT invalidates an outstanding owner draft even when the trigger
+binding survives. After rejection fetch the current state and review a newly
+prepared draft. The Rust and JavaScript clients check the one-shot action,
+its program and write, and its invocation before returning a draft.
+
+The guard binds the complete NFT. An unrelated metadata change also requires
+a fresh draft. The NFT and proposed write must fit the IVM program and
+transaction limits. The account query consumes execution resources according
+to the subscriber's holdings. Earlier signed instruction lists that omit
+these checks do not acquire them retroactively.
+
+### Subscriber permissions
+
+A subscriber registering a subscription outside a domain they own needs
+`CanRegisterNft` for the domain and `CanModifyNftMetadata` for the exact
+subscription NFT. Direct and role grants both qualify. Existing subscriptions
+need metadata rights for owner actions, even if the subscriber owns the NFT.
+Torii checks these permissions when preparing a draft. Core checks them
+again when the signed instructions execute.
 
 ### POST /v1/subscriptions/{subscription_id}/pause
 ```json
@@ -477,7 +515,7 @@ Prepares an `ExecuteTrigger` transaction carrying `SubscriptionUsageDelta`.
 { "authority": "<i105-account-id>", "charge_at_ms": 1704067200000 }
 ```
 An explicit `charge_at_ms` sets both the accounting time and the one-shot
-schedule. Register a scheduled trigger before its interval passes. With no
+schedule. Delayed registration follows the billing rule above. With no
 timestamp the draft uses the current network time for accounting and a
 `PreCommit` trigger with `Exactly(1)` for execution. This allows the first
 eligible block after registration to invoke billing even if signing took
@@ -503,8 +541,8 @@ or a list of decoded `InstructionBox` values. Plan and usage drafts preserve the
 server's exact payload and verify its signing-message hash. Instruction drafts
 require explicit local fee selection and transaction preparation. Drafts never
 establish submission or finality. The Rust SDK checks each registered
-trigger's complete program against the canonical IVM header, the billing or
-usage syscall for that trigger and the halt instruction. Review the proposed
+trigger's complete program, including the subscription NFT bound into the
+usage recorder or the snapshot and permitted transition of an owner update. Review the proposed
 state and the complete ordered list before signing.
 
 The explicit blocking capability uses the same implementation and one owned

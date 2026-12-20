@@ -635,12 +635,37 @@ fn matched_builder_retains_signed_carrier_fee_policy() -> Result<()> {
     Ok(())
 }
 
+// Only the matched session reads the complete cross-route balance snapshot and
+// receipt. Install the same read grants once for both benchmark profiles, outside
+// the per-attempt funding transactions. The separate leakage fixture has none.
+fn matched_session_genesis(
+    shape: TopologyShape,
+    workloads: &[MatchedBenchmarkWorkloadV1],
+) -> Result<Vec<Vec<InstructionBox>>> {
+    use iroha_executor_data_model::permission::query::CanReadRestrictedDataspace;
+
+    shape.validate()?;
+    ensure!(!workloads.is_empty(), "session workload set is empty");
+    let mut reads = Vec::new();
+    for ordinal in 0..shape.participants {
+        if shape.participant_visibility(ordinal) == LaneVisibility::Restricted {
+            let permission = CanReadRestrictedDataspace {
+                dataspace: DataSpaceId::new(u64::try_from(ordinal + 1)?),
+            };
+            reads.push(Grant::account_permission(permission, ALICE_ID.clone()).into());
+        }
+    }
+    let mut post = matched_genesis_batches(shape, workloads)?;
+    post[0].extend(reads);
+    Ok(post)
+}
+
 pub(super) fn matched_benchmark_builder(
     shape: TopologyShape,
     workloads: &[MatchedBenchmarkWorkloadV1],
     network_seed: &str,
 ) -> Result<NetworkBuilder> {
-    let mut post = matched_genesis_batches(shape, workloads)?;
+    let mut post = matched_session_genesis(shape, workloads)?;
     let accounts = post.remove(0);
     // Benchmark sessions measure latency on the protocol-default signed cadence.
     let cadence = REAL_PROCESS_BENCHMARK_BLOCK_CADENCE;
@@ -803,11 +828,17 @@ fn stable_control_balances(
     ids: &[AssetId],
     mut height: impl FnMut() -> Result<u64>,
     mut read: impl FnMut(&AssetId) -> Result<Quantity>,
+    mut publication: impl FnMut() -> Result<(u64, Hash)>,
 ) -> Result<Vec<TransparentControlBalanceExpectation>> {
     ensure!(
         !ids.is_empty() && ids.windows(2).all(|pair| pair[0] < pair[1]),
         "transparent control requires a nonempty canonical bucket inventory"
     );
+    // The single-route latency control uses only global assets. The test
+    // validator's commitment is defined for data space buckets exclusively.
+    let scoped = ids
+        .iter()
+        .any(|id| id.scope() != &AssetBalanceScope::Global);
     let started = Instant::now();
     loop {
         let before = height()?;
@@ -820,7 +851,17 @@ fn stable_control_balances(
                     amount: read(id)?,
                 })
             })
-            .collect::<Result<Vec<_>>>();
+            .collect::<Result<Vec<_>>>()
+            .and_then(|balances| {
+                if scoped {
+                    let (at, digest) = publication()?;
+                    ensure!(
+                        at == before && transparent_control_commitment(at, &balances)? == digest,
+                        "signed holdings disagree with the validator's published balance vector"
+                    );
+                }
+                Ok(balances)
+            });
         let after = height()?;
         ensure!(after >= before, "transparent control tip regressed");
         if before == after {
@@ -835,11 +876,24 @@ fn stable_control_balances(
     }
 }
 
+/// The caller brackets all point reads with authenticated committed heights.
+pub(super) fn read_control_holding(client: &SdkClient, id: &AssetId) -> Result<Quantity> {
+    use iroha::data_model::query::account::prelude::FindAccountById;
+    exact_control_balance(
+        id,
+        client.query_single(FindAssetById::new(id.clone())),
+        || {
+            Ok(client
+                .query_single(FindAccountById::new(id.account().clone()))?
+                .id)
+        },
+    )
+}
+
 pub(super) fn coherent_control_balances(
     client: &Client,
     ids: &[AssetId],
 ) -> Result<Vec<TransparentControlBalanceExpectation>> {
-    use iroha::data_model::query::account::prelude::FindAccountById;
     // Torii supports singular signed reads across data spaces. The capability
     // manifest checks the genesis network and reports this peer's committed tip.
     let client = client
@@ -848,17 +902,8 @@ pub(super) fn coherent_control_balances(
     stable_control_balances(
         ids,
         || Ok(client.get_privacy_capabilities()?.committed_height),
-        |id| {
-            exact_control_balance(
-                id,
-                client.query_single(FindAssetById::new(id.clone())),
-                || {
-                    Ok(client
-                        .query_single(FindAccountById::new(id.account().clone()))?
-                        .id)
-                },
-            )
-        },
+        |id| read_control_holding(&client, id),
+        || client.private_settlement_test_network_transparent_balance_commitment_v1(ids),
     )
 }
 
@@ -1035,15 +1080,9 @@ pub(super) fn wait_for_matched_replay_rejection(
             };
             validate_matched_replay_details(&details, replay, settlement)?;
             let history = authenticated_native_history(network, &client)?;
-            let Some(block) = canonical_carrier_in_history(&history, replay.hash_as_entrypoint())?
-            else {
+            if !matched_replay_included(&history, &details.transaction)? {
                 continue;
-            };
-            ensure!(
-                &block.hash() == details.transaction.block_hash()
-                    && details.transaction.verify_inclusion_in_block(block),
-                "replay failure lacks exact entrypoint/result inclusion in canonical block"
-            );
+            }
             retained.push(norito::encode_canonical(&details.transaction)?);
         }
         if retained.len() == network.all_peers().count() {
@@ -1101,6 +1140,40 @@ mod tests {
     }
 
     #[test]
+    fn matched_session_grants_each_restricted_read_once_across_attempts() -> Result<()> {
+        use iroha_executor_data_model::permission::query::CanReadRestrictedDataspace;
+
+        iroha_test_network::init_instruction_registry();
+        for n in [2, 3, 4, 8, 16] {
+            let shape = TopologyShape::new(n);
+            let workloads = [
+                MatchedBenchmarkWorkloadV1::new(n, 8, 0, true)?,
+                MatchedBenchmarkWorkloadV1::new(n, 8, 1, false)?,
+            ];
+            let session = matched_session_genesis(shape, &workloads)?;
+            let grants = session
+                .iter()
+                .flatten()
+                .filter_map(|instruction| instruction.as_any().downcast_ref::<GrantBox>())
+                .collect::<Vec<_>>();
+            assert_eq!(grants.len(), n - 1);
+            for (id, grant) in (2..=n).zip(grants) {
+                let expected = Permission::from(CanReadRestrictedDataspace {
+                    dataspace: DataSpaceId::new(u64::try_from(id)?),
+                });
+                assert!(matches!(
+                    grant,
+                    GrantBox::Permission(read) if read.destination == *ALICE_ID && read.object == expected
+                ));
+            }
+            assert!(matched_session_genesis(shape, &[]).is_err());
+            let other = TopologyShape::new(if n == 2 { 3 } else { 2 });
+            assert!(matched_session_genesis(other, &workloads).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn matched_workload_profiles_share_exact_vector_and_genesis() {
         iroha_test_network::init_instruction_registry();
         let mut private = benchmark_terminal_request_fixture();
@@ -1122,6 +1195,14 @@ mod tests {
             )
         );
         assert_eq!(a.digest().unwrap(), b.digest().unwrap());
+        let genesis = a.genesis().unwrap();
+        assert_eq!(genesis.len(), 2 * a.payments.len() + 1);
+        assert!(
+            genesis
+                .iter()
+                .flatten()
+                .all(|instruction| instruction.as_any().downcast_ref::<GrantBox>().is_none())
+        );
         assert_eq!(
             norito::encode_canonical(&a.genesis().unwrap()).unwrap(),
             norito::encode_canonical(&b.genesis().unwrap()).unwrap()
@@ -1272,6 +1353,14 @@ mod tests {
             .into_iter()
             .map(|row| row.asset_id)
             .collect::<Vec<_>>();
+        let expected = ids
+            .iter()
+            .map(|id| TransparentControlBalanceExpectation {
+                asset_id: id.clone(),
+                amount: Quantity::from(2_u64),
+            })
+            .collect::<Vec<_>>();
+        let published = transparent_control_commitment(14, &expected).unwrap();
         let mut heights = [13, 14, 14, 14].into_iter();
         let mut reads = 0;
         let sample = stable_control_balances(
@@ -1285,6 +1374,7 @@ mod tests {
                     2_u64
                 }))
             },
+            || Ok((14, published)),
         )
         .unwrap();
         assert_eq!(reads, 2 * ids.len());
@@ -1300,19 +1390,57 @@ mod tests {
             stable_control_balances(
                 &ids,
                 || Ok(heights.next().unwrap()),
-                |_| Ok(Quantity::zero())
+                |_| Ok(Quantity::from(2_u64)),
+                || Ok((14, published)),
             )
             .is_err()
         );
-        assert!(stable_control_balances(&ids, || Ok(14), |_| Err(eyre!("read refused"))).is_err());
+        assert!(
+            stable_control_balances(
+                &ids,
+                || Ok(14),
+                |_| Err(eyre!("read refused")),
+                || panic!("failed read")
+            )
+            .is_err()
+        );
         assert!(
             stable_control_balances(
                 &[ids[0].clone(), ids[0].clone()],
                 || Ok(14),
-                |_| Ok(Quantity::zero())
+                |_| Ok(Quantity::zero()),
+                || panic!("duplicate bucket")
             )
             .is_err()
         );
+        for evidence in [
+            Ok((15, transparent_control_commitment(15, &expected).unwrap())),
+            Ok((
+                14,
+                transparent_control_commitment(14, &prestate(&workload, 1000)).unwrap(),
+            )),
+            Err(eyre!("publication refused")),
+        ] {
+            let mut evidence = Some(evidence);
+            assert!(
+                stable_control_balances(
+                    &ids,
+                    || Ok(14),
+                    |_| Ok(Quantity::from(2_u64)),
+                    || evidence.take().unwrap()
+                )
+                .is_err()
+            );
+        }
+        let global = AssetId::new(ids[0].definition().clone(), ids[0].account().clone());
+        let balances = stable_control_balances(
+            &[global],
+            || Ok(14),
+            |_| Ok(Quantity::from(2_u64)),
+            || panic!("global control"),
+        )
+        .unwrap();
+        assert_eq!(balances[0].amount, Quantity::from(2_u64));
     }
 
     #[test]

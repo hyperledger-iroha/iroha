@@ -1,11 +1,15 @@
 //! Independent literal schedules, complete typed operands and original native refusals.
 use super::test_support::{Geometry as _, fixture, phase_work, world_work};
 use super::*;
-use crate::test_allocations::allocations_during;
+use crate::{
+    state::authority_registry::borrowed_controller_work::unknown_account_commitment,
+    test_allocations::allocations_during,
+};
 use iroha_data_model::{
     IntoKeyValue,
     account::{
-        Account, AccountRekeyTransitionProvenance as Provenance, MultisigMember, MultisigPolicy,
+        Account, AccountController, AccountRekeyTransitionProvenance as Provenance, MultisigMember,
+        MultisigPolicy, protocol_domains,
     },
     prelude::Registrable,
 };
@@ -94,13 +98,13 @@ fn independent_four_phase_singletons_reference_and_dense_work_match_literal_equa
         phases(&reference, GroupImage::Current),
         [4001, 1342, 2488, 2124]
     );
-    assert_eq!(world_work(&reference), 19910);
+    assert_eq!(world_work(&reference), 19_910);
     assert_eq!(ACCOUNT_REKEY_WORK_PER_ROW, 2 * (4001 + 1342 + 2488 + 2124));
     assert_eq!(
-        check_work(&reference, 19909),
+        check_work(&reference, 19_909),
         Err(GroupedOwnershipError::WorkLimit)
     );
-    assert_eq!(check_work(&reference, 19910), Ok(()));
+    assert_eq!(check_work(&reference, 19_910), Ok(()));
     let mut dense = fixture();
     let mut row = test_support::record();
     row.previous_account_ids = vec![ALICE_ID.clone(); 128];
@@ -111,14 +115,14 @@ fn independent_four_phase_singletons_reference_and_dense_work_match_literal_equa
     dense.rebuild_account_rekey_records().unwrap();
     assert_eq!(
         phases(&dense, GroupImage::Current),
-        [31081, 334, 26126, 1378]
+        [31_081, 334, 26_126, 1378]
     );
-    assert_eq!(world_work(&dense), 117838);
+    assert_eq!(world_work(&dense), 117_838);
     assert_eq!(
-        check_work(&dense, 117837),
+        check_work(&dense, 117_837),
         Err(GroupedOwnershipError::WorkLimit)
     );
-    assert_eq!(check_work(&dense, 117838), Ok(()));
+    assert_eq!(check_work(&dense, 117_838), Ok(()));
     assert_eq!(16 * ACCOUNT_REKEY_WORK_PER_ROW, 318_560);
 }
 #[test]
@@ -220,13 +224,21 @@ fn controller_alias_domain_option_and_dataspace_operands_are_fully_prepaid() {
         )
         .unwrap(),
     );
-    for (account, units) in [(&*ALICE_ID, 50), (&multisig, 50)] {
+    let protocol = AccountId::protocol(protocol_domains::ESCROW_CUSTODY, &[b"rekey work"]);
+    let unknown = unknown_account_commitment();
+    for account in [&*ALICE_ID, &multisig, &protocol, &unknown] {
+        let units = 50;
         assert_eq!(account.units(), units);
         assert_eq!(
             equal(account, account, &mut RekeyWork(2 * units - 1)),
             Err(GroupedOwnershipError::WorkLimit)
         );
-        assert_eq!(equal(account, account, &mut RekeyWork(2 * units)), Ok(true));
+        let mut result = None;
+        assert_eq!(
+            allocations_during(|| result = Some(equal(account, account, &mut RekeyWork(2 * units)))),
+            0
+        );
+        assert_eq!(result, Some(Ok(true)));
     }
     let alias = AccountAlias::new(
         "é".parse().unwrap(),
@@ -249,15 +261,19 @@ fn controller_alias_domain_option_and_dataspace_operands_are_fully_prepaid() {
         Err(GroupedOwnershipError::WorkLimit)
     );
     assert_eq!(equal(&alias, &other, &mut RekeyWork(28)), Ok(false));
-    let account =
-        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
+    // Disposal of a revealed controller does not alter the retained ID or its cost.
+    let mut controller = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    let account = controller.account_id().unwrap();
+    controller.zeroize_for_confidential_discard();
     assert_eq!(account.units(), 50);
-    let mut result = None;
-    assert_eq!(
-        allocations_during(|| result = Some(equal(&account, &account, &mut RekeyWork(100)))),
-        0
-    );
-    assert_eq!(result, Some(Ok(true)));
+    for (limit, expected) in [(99, Err(GroupedOwnershipError::WorkLimit)), (100, Ok(true))] {
+        let mut result = None;
+        assert_eq!(
+            allocations_during(|| result = Some(equal(&account, &*ALICE_ID, &mut RekeyWork(limit)))),
+            0
+        );
+        assert_eq!(result, Some(expected));
+    }
 }
 #[test]
 fn native_iterator_refusal_happens_before_advancing_original_storage() {

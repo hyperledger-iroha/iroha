@@ -11,7 +11,7 @@ use iroha_crypto::{Algorithm, Hash, HashOf, PublicKey, Signature};
 use iroha_data_model::{
     NetworkId,
     game::{
-        GamePayoutPolicyV1, GamePhaseV1, GameSessionRecordV1, game_winner_amounts_v1,
+        GamePayoutPolicyV1, GamePhaseV1, ReplayGameSessionV1, game_winner_amounts_v1,
         stock::{stock_application_id_v1, stock_replay_profile_id_v1, stock_state_witness_v1},
     },
     isi::game::{ClaimGamePayoutV1, SettleGameSessionV1},
@@ -98,7 +98,7 @@ pub struct StockTrustV1 {
 
 /// A native state read whose ML-DSA witnesses still need to be checked.
 pub struct PendingStockReadV1<'a> {
-    session: &'a GameSessionRecordV1,
+    session: &'a ReplayGameSessionV1,
     validators: &'a [(PublicKey, PublicKey)],
     block: VerifiedSumeragiBlock,
     trust_profile: StockTrustProfileV1,
@@ -110,7 +110,7 @@ pub struct PendingStockReadV1<'a> {
 /// A read bound to the native decision and its independently witnessed exact row.
 /// The retained proposal was derived locally before any witness was accepted.
 pub struct VerifiedStockReadV1<'a> {
-    session: &'a GameSessionRecordV1,
+    session: &'a ReplayGameSessionV1,
     block: VerifiedSumeragiBlock,
     trust_profile: StockTrustProfileV1,
     last_witness_height: u64,
@@ -220,7 +220,7 @@ impl StockTrustV1 {
         proof: &SumeragiFinalityProof,
         world: &StockMembershipV1,
         expected_session: Hash,
-        session: &'a GameSessionRecordV1,
+        session: &'a ReplayGameSessionV1,
     ) -> Result<PendingStockReadV1<'a>> {
         ensure!(
             session.version == 1
@@ -256,12 +256,12 @@ impl StockTrustV1 {
                 snapshot
                     .authenticate(&block)
                     .map_err(|_| eyre!("uncertified Stock World snapshot"))?
-                    .verify_table_value("world.game_sessions", &expected_session, session)
+                    .verify_table_value("world.replay_game_sessions", &expected_session, session)
                     .map_err(|_| eyre!("game record differs from authenticated World row"))?;
             }
             (StockStatePolicyV1::Keyed(schema), StockMembershipV1::Keyed(witness)) => {
                 let position = StateKeyV1 {
-                    table: "world.game_sessions".into(),
+                    table: "world.replay_game_sessions".into(),
                     key: expected_session.encode(),
                 };
                 ensure!(
@@ -536,8 +536,8 @@ impl VerifiedStockReadV1<'_> {
 }
 
 fn verify_claim_transition(
-    old: &GameSessionRecordV1,
-    row: &GameSessionRecordV1,
+    old: &ReplayGameSessionV1,
+    row: &ReplayGameSessionV1,
     claim: &ClaimGamePayoutV1,
 ) -> Result<()> {
     let count = old.participants.len();

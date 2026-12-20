@@ -18,7 +18,7 @@ hold detailed acceptance criteria. Routine repair receipts belong in PRs and CI.
 | Application data availability | A four-validator local network finalized a signed multipart commitment and pin intent, registered the package with three funded providers, and reused that order on retry. Two restarted providers served byte-identical recovery after the ingress went offline, including recovery with one data shard withheld. [DA commitment and publication](specs/da/commitments_plan.md) | Release-artifact and SDK qualification, and availability across independent hosts. |
 | Makoto observer | The checked-native node follows executed blocks through the [stock signed Torii subscription](tests/interop/makoto/check_live_wire_sources.py), verifies BLS certificates and persists canonical blocks. From its issuer-authenticated genesis it matched 192 live receipts across a 4→7→4 committee change against two Rust Kura stores. A second run from height 193 matched both Rust stores through elections at heights 257 and 321. It recovered a 16 MiB proposal from a second validator after a 65,536-byte disconnect, followed two more 16 MiB proposals and matched all four Rust stores through the next commit. The [SoraNet admission test](tests/interop/makoto/check_profile_bootstrap.py) refused the declared capabilities because the baseline IVM host is incomplete. Native execution checks cover transparent asset operations, registered confidential proof receipts and deployed contracts that read the certified height, signed transaction clock, signed Ed25519 caller, authenticated chain ID, a reviewed Boolean argument, and the registered contract address and entrypoint. The native 513-lane handshake profile matches the stock profile byte for byte. | Complete the active baseline IVM host and qualify ordinary SoraNet admission. Independent full State execution, proof transaction admission and retention, sponsorship, governed keyed-profile transitions and voting remain open. |
 | Storage and execution | `lanes::LaneRunner` and `SumeragiLaneMerge` are the production path. Kura owns a shared fail-stop gate and authenticated native tips/journals. | Original funded execution custody through acquisition, certification, publication, replay and retained-generation reclamation. |
-| Configuration and DPN | Private data space definitions are separate from validator settings. `iroha dataspace plan/apply/status` derives artifacts and retains once-only transactions under one budget. Kagami has an isolated BPNG catalog/paid-namespace genesis preset. | Profile-based generator closure, four-daemon paid deployment/readback and physical isolation. BPNG local contracts, fee authority and application provisioning remain incomplete. Owner-node provisioning is outside this path. |
+| Configuration and DPN | Private data space definitions are separate from validator settings. `iroha dataspace plan/apply/status` derives artifacts and retains once-only transactions under one budget. | Profile-based generator closure, four-daemon paid deployment/readback and physical isolation. Owner-node provisioning is outside this path. |
 | Native multisig | [Occurrence identity](specs/multisig_proposal_occurrences.md) is being implemented across execution, rooted evidence, SDKs and applications; instruction commitments remain separate. Torii account history projects matching executed occurrences and applied batch receipts, excluding proposal intent and rejected legs; 21 focused tests pass, including nine certified-chain regressions. | Same-candidate replay, cancellation, controller-change, SDK and rollout validation remain open. |
 | Kagami/Mochi developer experience | `kagami node init` writes one node's `data_dir` keys and a starter config that includes a shared `network.toml`; `kagami network create` checks the collected `3f + 1` roster and PoPs, signs genesis with a fresh key and writes that file, so separate machines form a network without moving validator keys. A node file needs only per-network values: state paths, transport and streaming keys, the streaming codec tables (compiled in) and governance/VPN accounts (valid for any chain prefix) default, and addresses accept plain `host:port`. Shared config-free native localnet, owned processes and workspace contexts use `iroha_deploy`. Default startup uses four validators and a funded developer account; storage remains explicit through `--with-storage`. Fresh networks retain bound ports through worker and validator startup; retained generations preserve their endpoints and profile. The standalone CLI package and extracted Mochi bundle, built unsigned with the release profile on macOS ARM64, pass one-call source, bytecode and local-package deployment, execution, restart, recovery and reset. Native parent discovery uses signed genesis and consensus certificates without a separate publisher. | Live Taira attachment remains unverified: the deployed account capabilities contain a retired field and noncanonical signing-algorithm order rejected by the current client. The installed-runtime regression verifies attachment and parent anchoring against a disposable four-validator Sora parent on loopback with funded faucet and account onboarding. The four private validators, four parent validators and test ingress shut down after checking private-payload isolation. Mochi’s headless walkthrough passes real quickstart, deployment, calls, views and state listings; native macOS ARM64 window checks also pass source deployment, calls, views, recovery, restart and state browsing. On a fresh loopback parent, the native window attached the retained child after a startup timeout and retry. Its Network ID and block confirmation matched the signed parent record. UI Stop reached zero validators and teardown closed all 20 listeners. First-attempt startup reliability, advanced storage, other platforms, signed OS bundles and reference-host latency remain open. See the [developer goals](specs/kagami_mochi_devex_goals.md). |
 | Rust client | Immutable account contexts, owned async transport, explicit blocking capabilities and typed fee quoting are implemented. Native one-call private-settlement preparation and recovery are owned by `iroha_private_settlement`, above the SDK and CorePrivacy; the base SDK retains prepared settlement orchestration. | Current-candidate component and whole-network qualification; remaining capability/consumer migration, unified errors and network cancellation/finality/authorization coverage. |
@@ -438,10 +438,13 @@ genesis generation, signing and all four configuration checks passed. The candid
 existing history.
 
 Minamoto uses a separate governed checkpoint. The isolated
-[XOR import](crates/iroha_adoption_import/src/xor_checkpoint.rs) checks
-scoped balances, signing controllers and paid, held and unpaid SORA 2 claims.
-Adoption requires authenticated holdings, supply and custody evidence, the
-claim application's payment records and a governed checkpoint rehearsal.
+[XOR import](crates/iroha_adoption_import/src/xor_checkpoint.rs)
+reconciles holdings, signing access and SORA 2 claims against a pinned export.
+The [standalone issuer](crates/iroha_claim_issuer/src/lib.rs) reads the frozen
+inventory and journals reservations and signed retries. The operator must
+still supply authenticated histories, a shared reservation store, signing
+and custody evidence and a governed checkpoint rehearsal. Runtime enforcement
+of the Minamoto approval remains open.
 The local vectors establish no live balances or claim status.
 
 Its World held 122,025 entries at height 12563. Complete-World reads and proofs carry every
@@ -472,7 +475,7 @@ Retained incident records describe the
 [previous readiness failure](docs/incidents/2026-09-30-taira-readiness.md).
 
 
-BPNG retained-history qualification, validator catch-up, additive catalog
+Retained-history qualification, validator catch-up, additive catalog
 activation and API22/FE17 application commissioning remain open. Basic acceptance
 does not close crash/concurrency or advanced guest work. Infrastructure changes
 require the explicitly approved OVH target.
@@ -486,12 +489,12 @@ rejects the direct `iroha` client dependency used by the
 The bridge and SDK owners need to reconcile payment session and recovery
 ownership with the client-free bridge requirement.
 
-The frozen instruction check rejects the Stock replay field in
-`CommitGameCheckpointV1`. The [fresh genesis storage inventory](specs/runtime_pq_genesis_storage_layouts.md)
-records eight changed World values for Stock, staking and validator epochs.
-It provides no migration authority for retained State.
-Preserve the installed codecs or ship [governed additions and a storage
-migration](specs/runtime_upgrades.md#release-additions). The
+The [Stock checkpoint addition](specs/runtime_upgrades.md#release-additions)
+keeps replay bytes in a distinct instruction and session table. Its governed
+cutover and retained-store recovery still need qualification on this candidate.
+The [fresh genesis storage inventory](specs/runtime_pq_genesis_storage_layouts.md)
+records seven changed World values for staking and validator epochs.
+It provides no migration authority for retained State. The
 [account ID cutover](specs/account_id_commitment.md) does not authorize
 these changes.
 
@@ -1043,7 +1046,7 @@ passes.
   Asset-independent enrollment templates and finality-backed universal asset
   selection are implemented. Actual Core registration execution, native registration
   intake, CLI package publication and shared ledger recovery pass their component
-  tests. CBSI/BPNG remain deployment authentication adapters. Bank-required policies
+  tests. CBSI retains its deployment authentication adapter. Bank-required policies
   retain bank KYC/freeze checks and never fall back after a bank failure. The rebuilt
   ABI27 host passes Swift, Kotlin/JNI and C# consumer suites. Captured source-drift
   records remain explicit; these results do not qualify the whole checkout or phones.

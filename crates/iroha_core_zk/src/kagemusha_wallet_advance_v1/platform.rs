@@ -531,6 +531,12 @@ pub const KAGEMUSHA_WALLET_KEY_ENUMERATION_MAX_SLOTS_V1: usize = 4096;
 /// key or anchor entry and must never report an error as absence.
 // The anchor value codec and the selection checks against it are in `anchor.rs`.
 pub trait KagemushaWalletPlatformV1: Send + Sync {
+    /// Unit-test storage model only. No device callback or simulator build can grant this.
+    #[cfg(test)]
+    fn models_irreversible_send(&self) -> bool {
+        false
+    }
+
     /// Complete ascending, unique inventory of nonzero payment-key slots in this app's
     /// platform namespace. Required when Keychain keys can survive removal of app files.
     /// An empty inventory is definitive only within protected-storage brackets.
@@ -759,6 +765,10 @@ pub trait KagemushaWalletPlatformV1: Send + Sync {
 
 // Sharing platform callbacks never shares the exclusive journal/filesystem owner.
 impl<P: KagemushaWalletPlatformV1> KagemushaWalletPlatformV1 for std::sync::Arc<P> {
+    #[cfg(test)]
+    fn models_irreversible_send(&self) -> bool {
+        self.as_ref().models_irreversible_send()
+    }
     fn key_enumerate(&self) -> Result<Vec<KagemushaWalletSlotIdV1>, KagemushaWalletUnavailableV1> {
         (**self).key_enumerate()
     }

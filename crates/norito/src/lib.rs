@@ -1051,6 +1051,7 @@ pub mod json {
     pub use bounded::{
         write_json_container, write_json_field_prefix, write_json_field_value,
         write_json_named_field, write_json_unit_variant, write_json_variant_header,
+        write_with_unbounded_sink,
     };
     #[doc(hidden)]
     pub use bounded_frame_hex::write_upper_hex_json_string_to;
@@ -1059,7 +1060,7 @@ pub mod json {
     pub use canonical_base64::{
         write_bare_norito_base64_json, write_bare_norito_base64_json_to, write_base64_json,
         write_base64_json_to, write_canonical_base64_json, write_canonical_base64_json_to,
-        write_frame_base64_json_to, write_with_unbounded_sink,
+        write_frame_base64_json_to,
     };
     #[doc(hidden)]
     pub use validated::write_validated_json_to;

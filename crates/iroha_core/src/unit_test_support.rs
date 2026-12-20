@@ -161,6 +161,24 @@ pub(crate) fn exercise_fixture_reclamation() {
     .expect("run the concurrent fixture collector");
 }
 
+/// Start a disposable Core test child. On macOS the OS can return ESRCH at
+/// spawn before it gives us a child handle. Make at most one more start in
+/// that case. Never retry a wait, a child exit or a failed test assertion.
+pub(crate) fn spawn_test_child(
+    mut spawn: impl FnMut() -> std::io::Result<std::process::Child>,
+) -> std::io::Result<std::process::Child> {
+    let result = spawn();
+    #[cfg(target_os = "macos")]
+    if result
+        .as_ref()
+        .is_err_and(|error| error.raw_os_error() == Some(libc::ESRCH))
+    {
+        eprintln!("Core test child spawn returned ESRCH on macOS, retrying spawn once");
+        return spawn();
+    }
+    result
+}
+
 /// Run one exact test in this harness with private process-wide globals.
 ///
 /// Returns `true` in the parent after the child completes exactly once, and
@@ -172,16 +190,22 @@ pub fn run_in_isolated_harness(exact: &str) -> bool {
     }
     let status_dir = tempfile::tempdir().expect("create isolated test status directory");
     let status_path = status_dir.path().join("libtest.log");
-    let output = std::process::Command::new(
+    let mut command = std::process::Command::new(
         std::env::current_exe().expect("resolve Core unit-test executable"),
-    )
-    .arg(exact)
-    .args(["--exact", "--nocapture", "--test-threads=1"])
-    .arg("--logfile")
-    .arg(&status_path)
-    .env(CHILD, exact)
-    .output()
-    .expect("execute exact isolated test");
+    );
+    command
+        .arg(exact)
+        .args(["--exact", "--nocapture", "--test-threads=1"])
+        .arg("--logfile")
+        .arg(&status_path)
+        .env(CHILD, exact)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = spawn_test_child(|| command.spawn())
+        .expect("start exact isolated test")
+        .wait_with_output()
+        .expect("collect exact isolated test output");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -258,6 +282,39 @@ pub fn prove_axt_bound_batch_when_available(
 
 mod tests {
     use super::synthetic_network_id;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disposable_test_spawn_retries_only_esrch_once() {
+        for (first, expected_calls) in [(libc::ESRCH, 2), (libc::ENOENT, 1), (libc::EACCES, 1)] {
+            let mut calls = 0;
+            let error = super::spawn_test_child(|| {
+                calls += 1;
+                Err(std::io::Error::from_raw_os_error(first))
+            })
+            .expect_err("persistent spawn errors must reach the original test");
+            assert_eq!(calls, expected_calls);
+            assert_eq!(error.raw_os_error(), Some(first));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disposable_test_spawn_returns_the_first_started_child_even_on_failure() {
+        for fail_first_spawn in [false, true] {
+            let mut calls = 0;
+            let mut child = super::spawn_test_child(|| {
+                calls += 1;
+                if calls == 1 && fail_first_spawn {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                std::process::Command::new("/usr/bin/false").spawn()
+            })
+            .expect("start the failing child");
+            assert!(!child.wait().expect("collect failure").success());
+            assert_eq!(calls, if fail_first_spawn { 2 } else { 1 });
+        }
+    }
 
     #[test]
     fn isolated_child_failure_preserves_cause_without_duplicate_libtest_records() {

@@ -221,8 +221,11 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
         self.assertIn("Every bridge build includes mandatory privacy support", readme)
         self.assertIn("stock Rust 1.99.1", readme)
         self.assertIn("unset RUSTC_BOOTSTRAP", readme)
-        self.assertIn('bridge_local="$PWD/target/norito-bridge-local"', readme)
-        self.assertIn('--lockfile-path "$PWD/Cargo.lock" --local-integration --allow-dirty-source', readme)
+        self.assertIn("python3.12 scripts/build_norito_local_integration.py", readme)
+        self.assertIn('MOBILE_SDK_APPLE_ARTIFACT_DIR="$PWD/target/norito-bridge-local/artifacts"', readme)
+        self.assertIn("Pass `--allow-dirty-source` explicitly", readme)
+        launcher = read("scripts/build_norito_local_integration.py")
+        self.assertIn('"--lockfile-path", str(root / "Cargo.lock"), "--local-integration"', launcher)
 
     def test_privacy_builder_rejects_root_selection_with_equal_graph_digest(self) -> None:
         source = read("scripts/build_norito_xcframework.sh")
@@ -632,7 +635,7 @@ class PrivacySwiftNativeContractTests(unittest.TestCase):
         ):
             self.assertIn(f'      - "{trigger}"', source)
         for marker in (
-            "runs-on: macos-14",
+            "runs-on: macos-15",
             "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0",
             'python-version: "3.12"',
             "update-environment: false",

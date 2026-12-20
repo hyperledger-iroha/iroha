@@ -10,9 +10,10 @@ use iroha_data_model::{
     },
     game::{
         GameAccessV1, GameAdmissionBodyV1, GameCheckpointV1, GameDnfEventV1, GameManifestV1,
-        GameOutcomeV1, GamePayoutPolicyV1, GamePhaseV1, GameSessionRecordV1, GameTranscriptBatchV1,
-        GameTranscriptV1, SignedGameCheckpointV1, game_custody_account_v1, game_dispute_root_v1,
+        GameOutcomeV1, GamePayoutPolicyV1, GamePhaseV1, GameTranscriptBatchV1, GameTranscriptV1,
+        ReplayGameSessionV1, SignedStockCheckpointV1, game_custody_account_v1,
         game_message_hash_v1, game_roster_hash_v1, game_winner_amounts_v1,
+        replay_game_dispute_root_v1,
         stock::{
             stock_application_id_v1, stock_checkpoint_message_v1, stock_replay_profile_id_v1,
             stock_source_commitment_v1,
@@ -101,7 +102,7 @@ pub(super) fn genesis(
     Ok(race_state_root_v1(network, &initial(manifest, count)?))
 }
 
-fn validate_source(session: &GameSessionRecordV1) -> Result<RaceStateV1, Error> {
+fn validate_source(session: &ReplayGameSessionV1) -> Result<RaceStateV1, Error> {
     let count = session.participants.len();
     let state = initial(
         &session.manifest,
@@ -132,11 +133,11 @@ fn validate_source(session: &GameSessionRecordV1) -> Result<RaceStateV1, Error> 
                 &session.session_id,
                 &session.asset_definition,
             )
-        || session.dispute_root != game_dispute_root_v1(session)
+        || session.dispute_root != replay_game_dispute_root_v1(session)
     {
         return Err(Error::History);
     }
-    let admission = GameAdmissionBodyV1::from_session(session);
+    let admission = GameAdmissionBodyV1::from_replay_session(session);
     admission
         .validate_for_manifest(&session.manifest)
         .map_err(|_| Error::History)?;
@@ -199,8 +200,8 @@ fn terminal(state: &RaceStateV1) -> bool {
 }
 
 fn verify_signers(
-    session: &GameSessionRecordV1,
-    signed: &SignedGameCheckpointV1,
+    session: &ReplayGameSessionV1,
+    signed: &SignedStockCheckpointV1,
 ) -> Result<(), Error> {
     if signed.checkpoint.tick == 0 {
         return if signed.signatures.is_empty() {
@@ -229,7 +230,7 @@ fn verify_signers(
     Ok(())
 }
 
-fn transcript_root(session: &GameSessionRecordV1, transcript: &GameTranscriptV1) -> Hash {
+fn transcript_root(session: &ReplayGameSessionV1, transcript: &GameTranscriptV1) -> Hash {
     game_message_hash_v1(&session.network_id, "input-transcript", transcript)
 }
 
@@ -241,7 +242,7 @@ struct Replay {
 
 // A checkpoint covers [0, checkpoint_tick). A forced DNF at its right edge
 // therefore changes eligibility *after* validating that checkpoint and anchor.
-fn replay(session: &GameSessionRecordV1, prefix: &[u8], through: u32) -> Result<Replay, Error> {
+fn replay(session: &ReplayGameSessionV1, prefix: &[u8], through: u32) -> Result<Replay, Error> {
     let mut state = validate_source(session)?;
     let count = session.participants.len();
     let width = count * BATCH as usize;
@@ -397,7 +398,7 @@ fn replay(session: &GameSessionRecordV1, prefix: &[u8], through: u32) -> Result<
 /// # Errors
 /// Rejects prefix rewrites, gaps, noncanonical controls and histories ending after termination.
 pub fn derive_stock_checkpoint_v1(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     prefix: &[u8],
 ) -> Result<GameCheckpointV1, Error> {
     let old = session.checkpoint.as_ref().ok_or(Error::History)?;
@@ -433,8 +434,8 @@ pub fn derive_stock_checkpoint_v1(
 /// # Errors
 /// Rejects any mismatch with the state and history reproduced from the proposed prefix.
 pub fn validate_stock_checkpoint_v1(
-    session: &GameSessionRecordV1,
-    signed: &SignedGameCheckpointV1,
+    session: &ReplayGameSessionV1,
+    signed: &SignedStockCheckpointV1,
 ) -> Result<(), Error> {
     if signed.checkpoint != derive_stock_checkpoint_v1(session, &signed.replay)? {
         return Err(Error::History);
@@ -442,7 +443,7 @@ pub fn validate_stock_checkpoint_v1(
     Ok(())
 }
 
-fn retained_history(session: &GameSessionRecordV1) -> Result<Replay, Error> {
+fn retained_history(session: &ReplayGameSessionV1) -> Result<Replay, Error> {
     let signed = session.checkpoint.as_ref().ok_or(Error::History)?;
     if (signed.checkpoint.terminal && session.next_tick != signed.checkpoint.tick)
         || matches!(session.phase, GamePhaseV1::Lobby | GamePhaseV1::Cancelled)
@@ -470,7 +471,7 @@ fn outcome(state: &RaceStateV1) -> Result<GameOutcomeV1, Error> {
 }
 
 fn statement(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     transcript_root: Hash,
     outcome: &GameOutcomeV1,
 ) -> ExecutionPublicInputsV1 {
@@ -485,7 +486,7 @@ fn statement(
     }
 }
 
-fn verification_id(session: &GameSessionRecordV1, statement: &ExecutionPublicInputsV1) -> Hash {
+fn verification_id(session: &ReplayGameSessionV1, statement: &ExecutionPublicInputsV1) -> Hash {
     let digest = game_message_hash_v1(&session.network_id, "execution-statement", statement);
     game_message_hash_v1(
         &session.network_id,
@@ -494,7 +495,7 @@ fn verification_id(session: &GameSessionRecordV1, statement: &ExecutionPublicInp
     )
 }
 
-fn validate_settled(session: &GameSessionRecordV1, replay: &Replay) -> Result<(), Error> {
+fn validate_settled(session: &ReplayGameSessionV1, replay: &Replay) -> Result<(), Error> {
     let expected = outcome(&replay.state)?;
     let statement = statement(session, replay.transcript_root, &expected);
     if session.result.as_ref() != Some(&expected)
@@ -547,7 +548,7 @@ fn validate_settled(session: &GameSessionRecordV1, replay: &Replay) -> Result<()
 ///
 /// # Errors
 /// Rejects a malformed retained certificate, transcript, or finalized outcome.
-pub fn validate_retained_stock_history_v1(session: &GameSessionRecordV1) -> Result<(), Error> {
+pub fn validate_retained_stock_history_v1(session: &ReplayGameSessionV1) -> Result<(), Error> {
     let checked = retained_history(session)?;
     if session.phase == GamePhaseV1::Settled {
         return validate_settled(session, &checked);
@@ -564,7 +565,7 @@ pub fn validate_retained_stock_history_v1(session: &GameSessionRecordV1) -> Resu
 /// # Errors
 /// Rejects unsealed, nonterminal, stale, inconsistent or unauthenticated histories.
 pub fn derive_stock_settlement_v1(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
 ) -> Result<(ExecutionProofEnvelopeV1, GameOutcomeV1), Error> {
     if !matches!(
         session.phase,
@@ -589,7 +590,7 @@ pub fn derive_stock_settlement_v1(
 /// # Errors
 /// Rejects unsupported wire formats, source substitutions, wrong statements and wrong results.
 pub fn verify_stock_settlement_v1(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     proof: &ExecutionProofEnvelopeV1,
     outcome: &GameOutcomeV1,
 ) -> Result<(), Error> {
@@ -624,12 +625,12 @@ mod tests {
         KeyPair::try_from_seed(vec![seed ^ 0x80; 32], Algorithm::MlDsa).unwrap()
     }
 
-    fn refresh(session: &mut GameSessionRecordV1) {
-        session.dispute_root = game_dispute_root_v1(session);
+    fn refresh(session: &mut ReplayGameSessionV1) {
+        session.dispute_root = replay_game_dispute_root_v1(session);
         session.revision += 1;
     }
 
-    fn fixture(track: RaceTrackV1, count: u8) -> GameSessionRecordV1 {
+    fn fixture(track: RaceTrackV1, count: u8) -> ReplayGameSessionV1 {
         let network_id = NetworkId::from_genesis_hash(
             HashOf::<BlockHeader>::from_untyped_unchecked(Hash::prehashed([0x41; 32])),
         );
@@ -668,7 +669,7 @@ mod tests {
             ),
             state_root: genesis(&network_id, &manifest, count).unwrap(),
         };
-        let mut session = GameSessionRecordV1 {
+        let mut session = ReplayGameSessionV1 {
             version: 1,
             network_id,
             session_id,
@@ -696,7 +697,7 @@ mod tests {
             revision: 0,
             epoch: 0,
             deadline_height: 300,
-            checkpoint: Some(SignedGameCheckpointV1 {
+            checkpoint: Some(SignedStockCheckpointV1 {
                 checkpoint,
                 signatures: Vec::new(),
                 replay: Vec::new(),
@@ -715,15 +716,15 @@ mod tests {
         session.roster_hash = game_roster_hash_v1(
             &network_id,
             &session_id,
-            &GameAdmissionBodyV1::from_session(&session),
+            &GameAdmissionBodyV1::from_replay_session(&session),
         );
         refresh(&mut session);
         session
     }
 
-    fn publish(session: &mut GameSessionRecordV1, replay: Vec<u8>) {
+    fn publish(session: &mut ReplayGameSessionV1, replay: Vec<u8>) {
         let checkpoint = derive_stock_checkpoint_v1(session, &replay).unwrap();
-        let mut signed = SignedGameCheckpointV1 {
+        let mut signed = SignedStockCheckpointV1 {
             checkpoint,
             signatures: Vec::new(),
             replay,
@@ -745,7 +746,7 @@ mod tests {
         validate_retained_stock_history_v1(session).unwrap();
     }
 
-    fn force(session: &mut GameSessionRecordV1, dnf: &[u8]) {
+    fn force(session: &mut ReplayGameSessionV1, dnf: &[u8]) {
         if !dnf.is_empty() {
             let cp = session.checkpoint.as_ref().unwrap().checkpoint;
             let anchor = GameTranscriptAnchorV1 {
@@ -808,7 +809,7 @@ mod tests {
         verify_stock_settlement_v1(&session, &proof, &outcome).unwrap();
         let canonical = session.encode();
         assert_eq!(
-            GameSessionRecordV1::decode(&mut &canonical[..]).unwrap(),
+            ReplayGameSessionV1::decode(&mut &canonical[..]).unwrap(),
             session
         );
         let mut bad = proof.clone();
@@ -1045,7 +1046,7 @@ mod tests {
         let record_json = norito::json::to_json(&session).unwrap();
         let settled_json = norito::json::to_json(&settled).unwrap();
         for (record, json) in [(&session, &record_json), (&settled, &settled_json)] {
-            let decoded: GameSessionRecordV1 = norito::json::from_str(json).unwrap();
+            let decoded: ReplayGameSessionV1 = norito::json::from_str(json).unwrap();
             assert_eq!(decoded.encode(), record.encode());
         }
         let signed = session.checkpoint.as_ref().unwrap();
@@ -1055,7 +1056,7 @@ mod tests {
             "proof_hex": (hex::encode(proof.encode())), "outcome_hex": (hex::encode(outcome.encode())),
             "network_hex": (hex::encode(session.network_id.encode())),
             "manifest_hex": (hex::encode(session.manifest.encode())),
-            "admission_hex": (hex::encode(GameAdmissionBodyV1::from_session(&session).encode())),
+            "admission_hex": (hex::encode(GameAdmissionBodyV1::from_replay_session(&session).encode())),
             "checkpoint_hex": (hex::encode(signed.checkpoint.encode())),
             "replay_hex": (hex::encode(&signed.replay)),
             "checkpoint_message_hex": (hex::encode(stock_checkpoint_message_v1(&session, signed)))

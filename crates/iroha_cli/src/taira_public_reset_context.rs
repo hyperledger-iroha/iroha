@@ -140,6 +140,16 @@ pub(in super::super) fn validate_topology_intent(intent: &ResetTopologyIntentV1)
         if validator.slug != expected || client.slug != expected {
             return Err(eyre!("topology validator roles differ"));
         }
+        if !validator
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.role.as_str())
+            .eq(VALIDATOR_ARTIFACT_ROLES)
+        {
+            return Err(eyre!(
+                "topology requires the complete ordered validator artifacts"
+            ));
+        }
     }
     execution_lifetime_for_host_identities(
         &intent.timeouts,

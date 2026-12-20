@@ -7,6 +7,7 @@ use super::*;
 use iroha::client::{
     canonical_network_request_signature_message, canonical_request_account_header_value,
     canonical_request_public_key_header_value, canonical_request_signature_header_value,
+    canonical_request_timestamp_header_value,
 };
 use iroha_data_model::{
     asset::AssetValue,
@@ -83,19 +84,22 @@ async fn read_cut(
         .header("Accept", "application/x-norito")
         .header("X-Iroha-Finality-Challenge", hex::encode(challenge))
         .header(
-            "x-iroha-account",
+            iroha_torii::HEADER_ACCOUNT,
             canonical_request_account_header_value(&account(41))?,
         )
         .header(
-            "x-iroha-public-key",
+            iroha_torii::HEADER_PUBLIC_KEY,
             canonical_request_public_key_header_value(signer.public_key())?,
         )
         .header(
-            "x-iroha-signature",
+            iroha_torii::HEADER_SIGNATURE,
             canonical_request_signature_header_value(&signature)?,
         )
-        .header("x-iroha-timestamp-ms", timestamp.to_string())
-        .header("x-iroha-nonce", nonce)
+        .header(
+            iroha_torii::HEADER_TIMESTAMP_MS,
+            canonical_request_timestamp_header_value(timestamp)?,
+        )
+        .header(iroha_torii::HEADER_NONCE, nonce)
         .timeout(Duration::from_secs(30))
         .send()
         .await?;

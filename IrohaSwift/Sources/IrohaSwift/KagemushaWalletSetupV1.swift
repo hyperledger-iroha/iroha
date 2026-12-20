@@ -65,7 +65,7 @@ struct KagemushaWalletSetupInputV1 {
   /// Closed current ABI classification. Native independently rejects every wrong origin.
   var requiresExchange: Bool {
     ![8, 9, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 26, 29, 33, 37,
-      38, 40, 42, 43, 44, 45, 47, 50, 52, 55, 57, 58].contains(selector)
+      38, 40, 42, 43, 44, 45, 47, 50, 52, 55, 57, 58, 60].contains(selector)
   }
   let selector: UInt32
   let identity: Data
@@ -85,6 +85,7 @@ struct KagemushaWalletSetupInputV1 {
     case 23: limits = [36 * 1024 * 1024, 0, 0]
     case 25: limits = [32 * 1024 * 1024, 1024, 16 * 1024 * 1024]
     case 26: limits = [21_092, 16_384, 0]
+    case 60: limits = [10_034, 10_034, 16_384]
     case 45: limits = [16_384, 0, 0]
     case 29, 37, 46: limits = [65_536, 0, 0]
     case 33: limits = [16_384, 65_536, 0]
@@ -103,7 +104,8 @@ struct KagemushaWalletSetupInputV1 {
       ![33, 34, 36, 37, 42, 44, 46, 55, 56].contains(selector) || !first.isEmpty,
       selector != 2 || second.isEmpty == third.isEmpty, selector != 39 || first.isEmpty == second.isEmpty,
       (!(8...10).contains(selector) && !(12...14).contains(selector) && !(16...17).contains(selector) && !(21...23).contains(selector)) || !first.isEmpty, ![5, 25, 26, 33, 34, 36, 40].contains(selector) || (!first.isEmpty && !second.isEmpty),
-      ![25, 34].contains(selector) || !third.isEmpty
+      ![25, 34].contains(selector) || !third.isEmpty,
+      selector != 60 || (!first.isEmpty && !second.isEmpty && !third.isEmpty)
     else { throw KagemushaWalletErrorV1.invalidInput }
     self.selector = selector; self.identity = kagemushaWalletSetupCopyV1(identity)
     self.amount = amount; self.token = token

@@ -302,13 +302,14 @@ ledger::account::set_metadata(
         entrypoint: "run".to_owned(),
         arguments: None,
     };
+    let vm_limit = 10;
     let fee_payment = iroha_data_model::transaction::FeePaymentIntent::authority(
         vec![iroha_data_model::transaction::FeeChargeLimit::new(
             iroha_data_model::transaction::FeeChargeKind::Nexus,
             asset_definition_id.clone(),
             Quantity::from(1_u32),
         )],
-        core::num::NonZeroU64::new(10),
+        core::num::NonZeroU64::new(vm_limit),
     );
     let mut builder = TransactionBuilder::new(state.network_id, payer_id.clone(), fee_payment);
     builder.set_creation_time(Duration::from_millis(0));
@@ -337,6 +338,9 @@ ledger::account::set_metadata(
     let (mut state_block, state_block_recorder) =
         crate::block::ValidBlock::start_component_execution(&block.clone().into(), state)
             .expect("original writer-first component execution");
+    let (controller, record_gas) =
+        first_authority_record(&state_block.world, &payer_id, &payer_keypair);
+    state_block.gas_limit_per_block = record_gas + vm_limit;
     let valid = block
         .validate_and_record_transactions(&mut state_block, state_block_recorder)
         .unpack(|_| {});
@@ -371,22 +375,19 @@ ledger::account::set_metadata(
         payer_balance, "9",
         "failed contract VM work must remain chargeable"
     );
-    // The payer has no controller record yet, so its first transaction also reserves write 3,
-    // which counts toward the block (`specs/account_id_commitment.md` section 7.1, open
-    // item 21).
-    let record_gas = crate::gas::account_controller_record_gas(
-        &iroha_data_model::account::AccountController::single(payer_keypair.public_key().clone()),
+    // The first authority write is outside the signed VM limit. This baseline
+    // entrypoint exhausts its budget with two units left before the next charge.
+    let vm_gas = state_block
+        .gas_used_in_block
+        .checked_sub(record_gas)
+        .expect("authority write is metered");
+    assert!((1..=vm_limit).contains(&vm_gas));
+    assert_eq!(vm_gas, 8, "only the completed VM work may be charged");
+    assert_eq!(
+        state_block.world.account_controller(&payer_id),
+        Some(&controller),
+        "a charged rejection keeps the authority record with the fee debit"
     );
-    assert!(
-        state_block
-            .gas_used_in_block
-            .checked_sub(record_gas)
-            .is_some_and(|work| (1..=10).contains(&work)),
-        "failed contract VM work must retain its deterministic metered consumption, observed {}",
-        state_block.gas_used_in_block
-    );
-    // Write 3 persists exactly when the rejection is charged (section 7.1).
-    assert!(state_block.world.account_controller(&payer_id).is_some());
     let marker: Name = "must_not_be_written".parse().expect("marker name");
     assert!(
         state_block
@@ -426,18 +427,12 @@ fn successful_live_batches_accumulate_parent_block_gas() {
         let state = native_chain.state();
         let log_instruction =
             InstructionBox::from(Log::new(Level::INFO, "meter one live batch".to_owned()));
-        let expected_gas = crate::gas::meter_instructions(
+        let instruction_gas = crate::gas::meter_instructions(
             core::slice::from_ref(&log_instruction),
-            &crate::gas::DEFAULT_ZK_GAS,
+            &state.view().zk().gas,
         )
         .expect("gas quote must complete for this fixture");
-        assert!(expected_gas > 0, "the fixture must consume gas");
-        // The authority has no controller record yet, so its first transaction also reserves write 3,
-        // which counts toward the block (`specs/account_id_commitment.md` section 7.1, open
-        // item 21).
-        let record_gas = crate::gas::account_controller_record_gas(
-            &iroha_data_model::account::AccountController::single(keypair.public_key().clone()),
-        );
+        assert!(instruction_gas > 0, "the fixture must consume gas");
         let (max_clock_drift, tx_limits) = {
             let state_view = state.world.view();
             let params = state_view.parameters();
@@ -488,7 +483,15 @@ fn successful_live_batches_accumulate_parent_block_gas() {
         let (mut state_block, state_block_recorder) =
             crate::block::ValidBlock::start_component_execution(&block.clone().into(), state)
                 .expect("original writer-first component execution");
-        state_block.gas_limit_per_block = expected_gas + record_gas;
+        let (controller, record_gas) =
+            first_authority_record(&state_block.world, &authority, &keypair);
+        let expected_gas = instruction_gas + record_gas;
+        state_block.gas_limit_per_block = expected_gas;
+        // The next signed input reuses the recorded controller and needs only its own work.
+        let cap_error = format!(
+            "block gas limit exceeded: {} > {expected_gas}",
+            expected_gas + instruction_gas
+        );
         let valid = block
             .validate_and_record_transactions(&mut state_block, state_block_recorder)
             .unpack(|_| {});
@@ -511,7 +514,7 @@ fn successful_live_batches_accumulate_parent_block_gas() {
                     result,
                     Err(TransactionRejectionReason::Validation(
                         ValidationFail::NotPermitted(message)
-                    )) if message.contains("block gas limit exceeded")
+                    )) if message == &cap_error
                 )
             })
             .count();
@@ -524,8 +527,11 @@ fn successful_live_batches_accumulate_parent_block_gas() {
             "the second live batch must observe parent gas with parallel_apply={parallel_apply}: {results:?}"
         );
         assert_eq!(
-            state_block.gas_used_in_block,
-            expected_gas + record_gas,
+            state_block.world.account_controller(&authority),
+            Some(&controller)
+        );
+        assert_eq!(
+            state_block.gas_used_in_block, expected_gas,
             "successful live-batch gas must be retained by the parent block"
         );
     }

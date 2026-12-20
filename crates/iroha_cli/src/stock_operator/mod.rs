@@ -13,7 +13,7 @@ use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair, PublicKey};
 use iroha_data_model::{
     NetworkId,
     block::decode_framed_signed_block,
-    game::GameSessionRecordV1,
+    game::ReplayGameSessionV1,
     parameter::system::ConsensusMode,
     sumeragi_finality::{
         KeyedStateRowsV1, MAX_SIGNED_GENESIS_BYTES_V1, MAX_STATE_ROWS_FRAME_BYTES_V1,

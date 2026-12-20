@@ -863,13 +863,7 @@ mod tests {
             unreachable!()
         };
         let daemon = prior.artifact("iroha3d").unwrap().clone();
-        for (offset, (role, name)) in [
-            ("iroha_cli", "iroha"),
-            ("kagami", "kagami"),
-            ("sorafs_node", "sorafs-node"),
-        ]
-        .into_iter()
-        .enumerate()
+        for (offset, &(role, name, _)) in crate::taira::RELEASE_BINARIES.iter().enumerate().skip(1)
         {
             let mut tool = daemon.clone();
             tool.role = role.into();
@@ -877,7 +871,7 @@ mod tests {
                 .with_file_name(name)
                 .display()
                 .to_string();
-            prior.artifacts.insert(offset + 1, tool);
+            prior.artifacts.insert(offset, tool);
         }
         assert_eq!(
             prior

@@ -381,6 +381,11 @@ genesis-signed execution policy and the governance authority.
    change set and validator, the signed pair
    `(valid_until, tested_checkpoint)` must be lexicographically at least the retained pair.
    A valid tie replaces the retained statement. A refused relay leaves it intact.
+   The node checks the same admission rules before returning a signed draft.
+   From committed height `t` the first possible transaction is at `t + 1` and the
+   earliest block start that could observe it is `t + 2`. If that height would
+   overflow or fall at or after the exclusive end, the node refuses the draft.
+   A single-height window therefore requires inclusion before its opening.
 4. **Activate.** The effective height `H` opens the support window `[H, H + W)`. At each
    block start `h` in that window, activation requires elapsed notice in committed time,
    a valid statement from every key on the committee for `h` and a successor that still
@@ -463,6 +468,97 @@ genesis-signed execution policy and the governance authority.
 - **Fees.** The predecessor fee-policy cut (`StateTransaction::root_fee_policy`) is preserved across
   transitions.
 
+### Support under the ordinary election
+
+At the committed B−1 snapshot, use
+`sumeragi::schedule::assess_upgrade_rotation(snapshot, id, statement_limit, budget)`
+to inspect one open universal change. This reads the signed NPoS parameters
+and exact funded native boundary. It returns the actual E+2 preparation
+commitment, its ordered seats and the unsupported incumbents absent from
+that target. A separate outcome identifies an insufficient eligible pool.
+Exceeding the caller's retained-statement cap reports the required count
+before traversing statements. The check reads one change and verifies at
+most 62 distinct signatures across the two committees. The cap affects
+only local inspection. The native preparation and all its charges are
+released before the report returns.
+
+For each target key, retained full-window support counts even across an
+intervening absence. A missing key can first submit at B if seated now,
+at B+1 if joining in E+1, or at J on first joining in E+2. These heights
+describe conditional membership. They confer no permission to submit in
+an intervening absence or after expiry. If every missing key can submit
+before J, support can suffice at J even with a single height left. A key
+that first needs to submit at J delays that bound to J+1. Both bounds
+require a block start within E+2 and before H+W. A missing incumbent
+that remains elected can still prevent progress. Read the key list
+alongside the bound.
+
+The report never changes ranking or nominates a replacement. It assumes
+ordinary finality, complete readiness and timely participation. It does
+not predict earlier activation or competing changes. Block start still
+checks the ready authority, elapsed notice, predecessor, obligations and
+release support against committed State.
+
+### Proposed one-election replacement rehearsal
+
+`sumeragi::schedule::rehearse_upgrade_election` answers a read-only question
+for a universal NPoS root. Which peers would ordinary ranking select after
+excluding at most f incumbents missing signed support for one election? It
+does not authorize or install a committee. The existing signed NPoS policy
+has no such exclusion. A Parliament vote to schedule a runtime change alone
+does not authorize withholding a seat.
+
+At boundary B of epoch E, use pristine B−1 State, the authenticated pulse,
+the committed election policy, unchanged E+1 membership and authority
+generation, and the earliest
+scheduled change in (effective height, identity) order. Require the ordinary
+window to have opened by B−1. Verify each incumbent's retained statement
+against that record, the full frozen interval and the carrier committee.
+Reject inconsistent retained support. A tested height is a signed claim,
+not proof that a release was tested. Missing support is neither evidence of
+misconduct nor consent to activation.
+
+Rehearse E+2 with the same seed and canonical ranking, proof of possession,
+tenure and bonded XOR checks. Never shrink the ordinary target or the
+incumbent size to obtain a result. This read scans the scheduled records
+and retained support, checks at most 31 current signatures, and repeats
+the funded election source pass with an exclusion set of at most ten keys.
+Native materialization always supplies its original unfiltered target.
+The diagnostic uses the same charged preparation constructor to validate
+the proposed membership against the exact E+1 authorization. It returns
+only the change identity, at most 31 peers, the carrier interval and the
+canonical proposed transition identity. The latter commits to the
+selecting anchor, seed, eligibility, target epoch and interval, preparing
+authority, ordered keys and possession proofs. The diagnostic releases
+its preparation and all temporary allocation charges before returning.
+It creates no boundary capability or credentials. The pair of identities
+is a comparison result. An owner decision and a separately authenticated
+mandate would still be necessary to authorize even this exact pairing.
+
+Conditional progress requires full E+1 preparation, exact incumbent quorum
+finality, continued custody, a ready authenticated handoff, timely inclusion
+of every newcomer's support and elapsed notice. For the first E+2 height J,
+newcomers can submit at J under the incumbent selection. Activation first
+becomes possible at J+1, requiring J+1 < H+W and a successor that still
+preserves all live obligations. If L is the inclusive last height of E+2,
+the last such carrier is min(L, H+W−1)−1, with checked arithmetic.
+An empty interval has no valid pair of consecutive heights. The
+[isolated Lean lemmas](../formal/lean/tools/UpgradeRehearsal.lean) prove
+maximality and emptiness over natural heights given an already open
+window. They assume the authenticated roster remains unchanged for the
+pair. They do not establish authority or finality. Any delay consumes
+more of the window.
+Insufficient spares or time cannot waive support. Current rules retain the
+selection until ordinary activation or deterministic lapse.
+
+TODO: An owner decision on a separate governed election definition must
+precede a binding implementation. Bind any authorization to the exact
+change, network, root, selection epoch, target interval and original
+authority. Limit authorization to one attempt including cancellation,
+with no automatic renewal or exclusion after it. Resolve censorship risk,
+notice for the exclusion itself and competing changes before adoption.
+Independent data space administrators cannot change the universal roster.
+
 ## 7. Retirement and deletion
 
 ### 7.1 Restrictions
@@ -542,7 +638,7 @@ and full disabling follows once completion has drained or been transferred.
 | Migrations | Committed cursor, write barrier and resumption; suspension and certified repair (5.4) |
 | AMX participations | Completion capabilities until decision and settlement |
 | Atomic private settlement bundles | Finalize and Abort complete a registered bundle and run under completion-only; a successor keeps both executable until Finalize, Abort or expiry releases its Prepare locks (`runtime/obligations.rs`) |
-| KAGEMUSHA ledger reserves | For `KagemushaWalletLedgerV1`, reserve registration, verifier installation, activation and Load are new work. Unload, its suffix stages, fee claims, load closing, abandonment and the retained certificate, credential and Request complete issued exposure. |
+| KAGEMUSHA ledger reserves | For `KagemushaWalletLedgerV1`, reserve registration, verifier installation, activation and Load are new work. Unload, its suffix stages, fee claims, load closing, abandonment and the retained certificate, credential and Request complete issued exposure. Ordinary issuance pins the completion dependencies until a selected, authenticated liability index proves a full drain. See [KR2 accounting](kagemusha_first_release_goals.md#ordinary-redemption-accounting). |
 
 Re-enabling never resurrects cancelled transactions or runs skipped triggers.
 
@@ -770,7 +866,7 @@ A running network adopts the foundation once, at a checkpoint of its own chain t
 trust anchor. The network's authorization specifies what crosses that boundary. Taira preserved
 accounts, assets, contracts and block history at adoption. The Taira direction of 2026-12-16
 supersedes the proposed reset for the [account ID commitment](account_id_commitment.md#92-owner-decision-and-taira)
-cutover. Preserve Taira’s original network ID, genesis and BPNG ledger.
+cutover. Preserve Taira’s original network ID, genesis and complete ledger.
 The current live selection stays immutable. Each incompatible definition
 requires a governed successor and each affected obligation requires a verified
 migration. A passing archive audit by itself grants no authority to install a

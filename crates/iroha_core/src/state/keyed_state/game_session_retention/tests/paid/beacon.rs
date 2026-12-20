@@ -60,6 +60,7 @@ impl<'a> Epoch<'a> {
         ]);
         let mut world = World::new();
         runtime::keyed_state::install_for_test(&mut world);
+        runtime::stock_replay::install_for_test(&mut world);
         let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::MlDsa]).unwrap();
         let (chain, replay) = replicas(config, policy, world);
         let producer = NativeBeaconProducer::new(chain.instance(), None, None);

@@ -1,5 +1,6 @@
 //! Transaction regressions use real files and interrupted native publication boundaries.
 use super::*;
+use crate::taira::RELEASE_BINARIES;
 use std::cell::Cell;
 
 #[path = "taira_public_reset_dispatcher_transition_copy_tests.rs"]
@@ -840,12 +841,7 @@ fn qualification_records() -> (PreparedCandidate, Vec<Value>) {
     }
     let mut produced = Vec::new();
     let mut copied = Vec::new();
-    for (name, package) in [
-        ("iroha3d_taira", "irohad"),
-        ("iroha", "iroha_cli"),
-        ("sorafs-node", "sorafs_node"),
-        ("kagami", "iroha_kagami"),
-    ] {
+    for &(_, name, package) in RELEASE_BINARIES {
         produced.push(norito::json!({
             "name": name,
             "package": package,
@@ -919,6 +915,11 @@ fn qualification_records() -> (PreparedCandidate, Vec<Value>) {
             "size": (pin.size),
         }));
     }
+    let bytes: u64 = copied
+        .iter()
+        .map(|row| row.get("size").unwrap().as_u64().unwrap())
+        .sum();
+    let files = copied.len() as u64;
     let transfer = norito::json!({
         "schema": "taira.release-transfer.v1",
         "commit": (c.commit),
@@ -928,8 +929,8 @@ fn qualification_records() -> (PreparedCandidate, Vec<Value>) {
         "runtime_root": RUNTIME,
         "rows": copied,
         "allocation": {
-            "bytes": 140,
-            "files": 10,
+            "bytes": bytes,
+            "files": files,
             "directories": 6,
         },
     });
@@ -996,7 +997,7 @@ fn dispatcher_transition_requires_complete_qualified_transfer_producer_join() {
                     .get_mut("rows")
                     .unwrap()
                     .as_array_mut()
-                    .unwrap()[5],
+                    .unwrap()[RELEASE_BINARIES.len() + 1],
                 "size",
                 norito::json!((64 * 1024 * 1024 + 1)),
             ),
@@ -1017,16 +1018,17 @@ fn dispatcher_transition_requires_complete_qualified_transfer_producer_join() {
                     .unwrap()
                     .as_array_mut()
                     .unwrap()
-                    .truncate(6);
+                    .truncate(RELEASE_BINARIES.len() + 2);
             }
             _ => set(
-                &mut r[5]
-                    .as_object_mut()
+                r[5].as_object_mut()
                     .unwrap()
                     .get_mut("rows")
                     .unwrap()
                     .as_array_mut()
-                    .unwrap()[9],
+                    .unwrap()
+                    .last_mut()
+                    .unwrap(),
                 "sha256",
                 Value::String("0".repeat(64)),
             ),
@@ -1040,6 +1042,58 @@ fn dispatcher_transition_requires_complete_qualified_transfer_producer_join() {
     wrong.executable.sha256 = "0".repeat(64);
     assert!(admission::qualification::validate_records(&wrong, &records).is_err());
 }
+#[test]
+fn dispatcher_transition_requires_every_release_binary_in_order_from_its_package() {
+    let (candidate, records) = qualification_records();
+    for (index, &(_, name, _)) in RELEASE_BINARIES.iter().enumerate() {
+        for (record, key) in [(0, "artifacts"), (3, "artifacts"), (5, "rows")] {
+            let mut changed = records.clone();
+            let rows = changed[record]
+                .as_object_mut()
+                .unwrap()
+                .get_mut(key)
+                .unwrap()
+                .as_array_mut()
+                .unwrap();
+            rows.remove(index);
+            assert!(
+                admission::qualification::validate_records(&candidate, &changed).is_err(),
+                "missing {name} in {record}"
+            );
+        }
+        let mut changed = records.clone();
+        let produced = changed[0]
+            .as_object_mut()
+            .unwrap()
+            .get_mut("artifacts")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        set(
+            &mut produced[index],
+            "package",
+            Value::String("wrong".into()),
+        );
+        assert!(
+            admission::qualification::validate_records(&candidate, &changed).is_err(),
+            "wrong package for {name}"
+        );
+    }
+    // Reordering even all three records together must not change the transfer contract.
+    let mut reordered = records;
+    for (record, key) in [(0, "artifacts"), (3, "artifacts"), (5, "rows")] {
+        reordered[record]
+            .as_object_mut()
+            .unwrap()
+            .get_mut(key)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .swap(0, RELEASE_BINARIES.len() - 1);
+    }
+    assert!(admission::qualification::validate_records(&candidate, &reordered).is_err());
+}
+
 #[test]
 fn dispatcher_transition_artifact_target_matches_each_preparation_record() {
     let (mut c, records) = qualification_records();

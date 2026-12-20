@@ -8385,8 +8385,19 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             start_ms: subscription_state.next_charge_ms,
             period_ms: None,
         };
+        use crate::smartcontracts::isi::triggers::{
+            TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY, progress,
+        };
+
+        // A renewal is a new registration. The callback cannot carry forward
+        // reserved lifecycle fields or grant itself another progress allowance.
         let mut next_trigger_metadata = context.trigger_metadata.clone();
-        for key in ["__registered_block_height", "__registered_at_ms"] {
+        for key in [
+            TRIGGER_REGISTERED_BLOCK_HEIGHT_METADATA_KEY,
+            "__registered_at_ms",
+            progress::DECLARATION_KEY,
+            progress::REMAINING_KEY,
+        ] {
             let key = key
                 .parse::<Name>()
                 .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;

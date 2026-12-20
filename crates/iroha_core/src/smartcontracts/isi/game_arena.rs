@@ -4,7 +4,7 @@
 //! their installed payout semantics. A governed implementation must additionally
 //! authenticate the wallet, asset, manifest and ledger state before moving funds.
 
-use super::{game_custody_account_v1, game_dispute_root_v1, validate_statement};
+use super::{game_custody_account_v1, replay_game_dispute_root_v1, validate_statement};
 use crate::execution_proofs::{
     GameProofHistoryV1, qualified_arena_profile_v1, verify_game_proof_for_history_v1,
 };
@@ -13,7 +13,7 @@ use iroha_data_model::{
     execution_proofs::{ExecutionProofEnvelopeV1, ExecutionPublicInputsV1},
     game::{
         GAME_ADMISSION_MAX_PARTICIPANT_DATA_BYTES_V1, GAME_MAX_PARTICIPANTS_V1,
-        GameAdmissionBodyV1, GameOutcomeV1, GamePayoutClaimV1, GamePhaseV1, GameSessionRecordV1,
+        GameAdmissionBodyV1, GameOutcomeV1, GamePayoutClaimV1, GamePhaseV1, ReplayGameSessionV1,
         game_message_hash_v1,
     },
 };
@@ -172,7 +172,7 @@ impl ArenaPoolV1 {
 // Bind raw application payloads to the exact retained statement before the
 // compiled relation verifies gameplay. This projection conveys no approval.
 fn bound_candidate(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     proof: &ExecutionProofEnvelopeV1,
     outcome: &GameOutcomeV1,
 ) -> Result<ArenaResultV1, &'static str> {
@@ -216,14 +216,14 @@ fn bound_candidate(
         )
         || session.manifest_hash
             != game_message_hash_v1(&session.network_id, "session-manifest", manifest)
-        || session.dispute_root != game_dispute_root_v1(session)
+        || session.dispute_root != replay_game_dispute_root_v1(session)
     {
         return Err("inconsistent Arena custody or session commitments");
     }
     validate_statement(session, proof, outcome).map_err(|_| "invalid Arena proof statement")?;
     let pool = ArenaPoolV1::from_admission(
         &manifest.application_parameters,
-        &GameAdmissionBodyV1::from_session(session),
+        &GameAdmissionBodyV1::from_replay_session(session),
         session.payout_scale,
     )?;
     // The proposed minimum must match the opened terms. This check does not
@@ -252,7 +252,7 @@ impl VerifiedArenaAwardsV1 {
     /// Rejects unqualified or incompatible profiles, mismatched statements and
     /// custody, unsealed histories, invalid awards and invalid execution proofs.
     pub fn verify(
-        session: &GameSessionRecordV1,
+        session: &ReplayGameSessionV1,
         proof: &ExecutionProofEnvelopeV1,
         outcome: &GameOutcomeV1,
     ) -> Result<Self, &'static str> {

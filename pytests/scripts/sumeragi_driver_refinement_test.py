@@ -270,7 +270,11 @@ def test_live_driver_correspondence(gate, live, lean):
     ("prepareArm", "self.safety.as_mut()?.prepare_signature = Some(signature.clone());", "self.safety.as_mut()?.prepare_signature = None;"),
     ("prepareSigner", "admission.check(request)?;", "let _ = admission;"),
     ("admissionCheck", "self.0.check(request)", "Ok(())"),
-    ("verifyPrepareSignature", "&self.key,", "&another_key,"),
+    ("verifyPrepareSignature", "first.view >= last.view", "first.view > last.view"),
+    ("verifyPrepareSignature", "!self.verifies_prepare(crypto, *first, signature)", "false"),
+    ("verifyPrepareSignature", "self.verifies_prepare(crypto, vote, signature)", "true"),
+    ("verifyPrepareVote", "&self.key,", "&another_key,"),
+    ("verifyPrepareVote", "&vote.result,", "&vote.block_hash,"),
     ("buildTimeout", "high_pqc.as_ref().map(|qc| qc.view)", "None"),
     ("restoreTimeoutFence", "record.timeout_view()", "None"),
     ("rebuildTimeout", "t.view, t.high_pqc", "t.view, self.high_pqc.clone()"),
@@ -294,6 +298,39 @@ def test_live_driver_correspondence(gate, live, lean):
     ("routeRecord", "superseded(old, seq)", "superseded(seq, old)"),
     ("routeHeld", "if let Some(effect) = self.barrier.admit(gated)", "if let Some(effect) = Some(gated)"),
     ("completeAck", "self.barrier.release(durable)", "self.barrier.release(seq)"),
+    ("completeAck", "acknowledge_dispatched_prepare(seq, durable)", "acknowledge_dispatched_prepare(seq, seq)"),
+    ("replayThreshold", "n.saturating_sub(1) / 3", "n / 3"),
+    ("replayQuorum", "n - fault_threshold(n)", "n"),
+    ("replaySlots", "q.saturating_mul(2)", "q"),
+    ("replayBound", "3 * 2 * n + prepare_replay_slots(n)", "3 * 2 * n"),
+    ("replayFootprint", "self.votes.len() + self.prepare_replay.votes.len()", "self.votes.len()"),
+    ("replayRecover", "self.tip.height != parent", "false"),
+    ("replayRecover", "Some(self.height) != parent.checked_add(1)", "false"),
+    ("replayRecover", "[first, last]", "[last, first]"),
+    ("replayRetain", "self.prepare_replay.votes.first()", "self.prepare_replay.votes.last()"),
+    ("replayRetain", "first.view >= last.view", "first.view > last.view"),
+    ("replayWrite", "self.core.retain_first_prepare(record);", ""),
+    ("replayStored", "record.lock.is_some()", "false"),
+    ("replayStored", "hash == prepared.block_hash && len != 0", "true"),
+    ("replayStored", "self.verifier(&self.cfg).verify_vote(&vote).ok()?;", ""),
+    ("replayAck", "durable == seq", "durable >= seq"),
+    ("replayAck", "*id == seq", "true"),
+    ("replayDispatch", "&vote.sig == record.prepare_signature.as_ref()?", "true"),
+    ("replayAccept", "!= Some(&vote)", "== Some(&vote)"),
+    ("replayAccept", "v.view >= vote.view", "v.view > vote.view"),
+    ("replayAccept", "votes.retain(|v| v.view == first_view);", "votes.truncate(1);"),
+    ("replayRetire", "self.high_pqc.is_some()", "false"),
+    ("replayRequest", "!self.prepare_replay.votes.is_empty()", "true"),
+    ("replayIntake", "collector.clone().count() >= self.cfg.committee.q()", "votes.len() >= self.cfg.committee.q()"),
+    ("replayIntake", "prior.signer == vote.signer", "false"),
+    ("replayIntake", "self.verifier(&self.cfg).verify_vote(vote).is_err()", "false"),
+    ("replayBroadcast", ".chain(relay)", ""),
+    ("replayBroadcast", "pool.iter().filter(|v| v.view == candidate.view).count() == q", "pool.len() == q"),
+    ("replayBroadcast", "votes.extend(collector);", "votes.extend(pool);"),
+    ("replayBroadcast", "self.verifier(&self.cfg).verify_qc(&qc).is_err()", "false"),
+    ("replayRound", "self.receive_prepare_replay(&round);", ""),
+    ("replayRefusal", "self.core.request_prepare_replay();", ""),
+    ("replayWrite", "_ => None,", "_ => self.dispatched_prepare,"),
     ("completeFailure", "self.persist.failed(seq, write, now)", "self.persist.failed(seq, write, 0)"),
     ("installHighQC", "view > q.view", "view >= q.view"),
     ("localKey", "&k.pk == key", "&k.pk != key"),
@@ -424,7 +461,7 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("kuraCanonicalStoredWire", "commit_certificate: self.commit_certificate.as_ref().map(OutputFieldRef)", "commit_certificate: None"),
     ("kuraCanonicalStoredWire", "norito::core::to_bytes_in_with_prefix(&stored, &mut frame, &[Self::WIRE_VERSION])?", "frame.extend_from_slice(bytes)"),
     ("kuraCanonicalStoredWire", "hint as u64 <= norito::core::max_archive_len()", "true"),
-    ("kuraCheckStorageBudget", "Self::block_required_bytes(block, proposal)?", "0"),
+    ("kuraCheckStorageBudget", "Self::block_required_bytes(block, measured.as_mut())?", "0"),
     ("kuraBlockRequiredBytes", ".saturating_add(SIZE_OF_BLOCK_HASH)", ""),
     ("kuraBuildIndex", "!Self::index_outputs_valid(block, witness)", "false"),
     ("kuraAppendBatch", "self.read_synced_commit_marker(&stage.new_marker)", "self.read_commit_marker()"),
@@ -577,14 +614,14 @@ def test_changed_platform_and_worker_links_rejected(gate, path, before, after):
 def test_joined_replay_observers_use_native_wire_and_independent_disk(gate):
     fixture = ROOT / "crates/iroha_core/tests/sumeragi_driver_replay"
     joined = (fixture / "joined.rs").read_text()
-    store = (fixture / "store.rs").read_text()
+    store = (fixture / "publication.rs").read_text()
     form = gate.read_body(joined, gate._source_code(joined), "pub(super) fn form(", None, "joined.rs")
-    observation = gate.read_body(store, gate._source_code(store), "fn observation(", None, "store.rs")
+    observation = gate.read_body(store, gate._source_code(store), "pub(super) fn observation(", None, "publication.rs")
     rules = {
         "voteFrame": gate._statements(form, "let frame = serve::frame(", 4),
         "formedFrame": gate._statements(form, "let qc = formed.expect(", 6),
         "journalRead": gate._arm(observation, "if disk >= height {"),
-        "frameIdentity": gate.read_body(store, gate._source_code(store), "fn frame_identity(", None, "store.rs"),
+        "frameIdentity": gate.read_body(store, gate._source_code(store), "pub(super) fn frame_identity(", None, "publication.rs"),
     }
     # These test-only observations must still cross the live wire encoder and the
     # reopened journal. A copied expected digest can otherwise make both sides agree.
@@ -597,7 +634,7 @@ def test_joined_replay_observers_use_native_wire_and_independent_disk(gate):
         "formedFrame": """
             let qc = formed.expect("locally formed certificate");
             assert_eq!(kernel.core().committed_qc(), Some(&qc));
-            assert_eq!(kernel.core().status().applied_height, genesis);
+            assert_eq!(kernel.core().status().applied_height, parent);
             assert_eq!(kernel.core().status().footprint.pending_apply, 1);
             trace.push(format!("qc {}", hex::encode(&serve::frame(&WireMessage::Qc(qc.clone())).unwrap().bytes[..])));
             trace.push(format!("body {}", hex::encode(iroha_sumeragi::preimage::block_hash_preimage(h))));""",
@@ -614,7 +651,7 @@ def test_joined_replay_observers_use_native_wire_and_independent_disk(gate):
                 frame_identity(&block, wire)
             }""",
         "frameIdentity": """
-            fn frame_identity(block: &SignedBlock, wire: &[u8]) -> String {
+            pub(super) fn frame_identity(block: &SignedBlock, wire: &[u8]) -> String {
                 let certificate = block.commit_certificate().expect("original certificate");
                 let qc: Qc = norito::decode_canonical(certificate.commit_qc()).unwrap();
                 format!("{} {} {} {}", hex::encode(qc.block_hash.0), hex::encode(qc.result.0),

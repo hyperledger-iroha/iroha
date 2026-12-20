@@ -28,7 +28,7 @@ use std::cell::Cell;
 const CHAIN: &str = "stock-finality";
 
 struct CertifiedRow {
-    row: GameSessionRecordV1,
+    row: ReplayGameSessionV1,
     world: TestRow,
     proof: SumeragiFinalityProof,
     verifier: SumeragiPqVerifierV1,
@@ -39,7 +39,7 @@ struct CertifiedRow {
 impl CertifiedRow {
     fn certify(
         chain: &mut NativeFinalityFixture,
-        row: GameSessionRecordV1,
+        row: ReplayGameSessionV1,
         previous: Option<&Self>,
     ) -> Self {
         let world = snapshot(&row);
@@ -71,7 +71,7 @@ impl CertifiedRow {
     }
 
     fn from_cut(
-        row: GameSessionRecordV1,
+        row: ReplayGameSessionV1,
         world: TestRow,
         proof: SumeragiFinalityProof,
         verifier: SumeragiPqVerifierV1,
@@ -96,7 +96,7 @@ impl CertifiedRow {
     fn commit(
         &self,
         chain: &mut NativeFinalityFixture,
-        row: GameSessionRecordV1,
+        row: ReplayGameSessionV1,
         tx: SignedTransaction,
     ) -> Self {
         let world = snapshot(&row);
@@ -216,8 +216,8 @@ fn stock_join_binds_each_signed_term_to_the_admitted_lobby() {
     use crate::stock::tests::synthetic_record;
     use iroha_data_model::{
         game::{
-            GameParticipantV1, GamePayoutPolicyV1, GamePhaseV1, game_dispute_root_v1,
-            game_message_hash_v1,
+            GameParticipantV1, GamePayoutPolicyV1, GamePhaseV1, game_message_hash_v1,
+            replay_game_dispute_root_v1,
         },
         isi::game::JoinGameSessionV1,
     };
@@ -234,7 +234,7 @@ fn stock_join_binds_each_signed_term_to_the_admitted_lobby() {
     lobby.revision = 1;
     lobby.epoch = 0;
     lobby.next_tick = 0;
-    lobby.dispute_root = game_dispute_root_v1(&lobby);
+    lobby.dispute_root = replay_game_dispute_root_v1(&lobby);
     let source = CertifiedRow::certify(&mut chain, lobby, None);
     let lobby = &source.row;
     let before = source.read().unwrap();
@@ -260,7 +260,7 @@ fn stock_join_binds_each_signed_term_to_the_admitted_lobby() {
     });
     admitted.liability = lobby.stake.clone();
     admitted.revision += 1;
-    admitted.dispute_root = game_dispute_root_v1(&admitted);
+    admitted.dispute_root = replay_game_dispute_root_v1(&admitted);
 
     // Certify each alternative on a fresh copy of the same prefix. Even a
     // successful receipt cannot authorize different terms for this row.
@@ -297,6 +297,74 @@ fn stock_join_binds_each_signed_term_to_the_admitted_lobby() {
             "unexpected Stock admission"
         );
     }
+}
+
+#[test]
+fn stock_receipt_requires_the_distinct_signed_replay_instruction() {
+    use iroha_crypto::Signature;
+    use iroha_data_model::{
+        game::{
+            GamePhaseV1, GameSlotSignatureV1, SignedGameCheckpointV1, SignedStockCheckpointV1,
+            replay_game_dispute_root_v1, stock::stock_checkpoint_message_v1,
+        },
+        isi::{
+            InstructionBox,
+            game::{CommitGameCheckpointV1, CommitStockCheckpointV1},
+        },
+    };
+    let mut chain = NativeFinalityFixture::start_pq(CHAIN);
+    let started = crate::stock::tests::started(chain.network_id());
+    let source = CertifiedRow::certify(&mut chain, started, None);
+    let before = source.read().unwrap();
+    let row = &source.row;
+    let replay = [1, 0].repeat(row.manifest.max_ticks as usize);
+    let mut signed = SignedStockCheckpointV1 {
+        checkpoint: execution_proofs::derive_stock_checkpoint_v1(row, &replay).unwrap(),
+        signatures: vec![],
+        replay,
+    };
+    let message = stock_checkpoint_message_v1(row, &signed);
+    signed.signatures = (0..2_u8)
+        .map(|slot| GameSlotSignatureV1 {
+            slot,
+            signature: Signature::new(key(16 + slot).private_key(), &message),
+        })
+        .collect();
+    let outcome = crate::stock::stock_checkpoint_result_v1(row, &signed).unwrap();
+    assert_eq!(outcome.winner_slots, [0]);
+    let mut terminal = row.clone();
+    terminal.phase = GamePhaseV1::AwaitingProof;
+    terminal.revision += 1;
+    terminal.next_tick = signed.checkpoint.tick;
+    terminal.checkpoint = Some(signed.clone());
+    terminal.dispute_root = replay_game_dispute_root_v1(&terminal);
+
+    let check = |instruction: InstructionBox| {
+        let signer = key(32);
+        let mut tx = TransactionBuilder::new(
+            row.network_id,
+            row.participants[0].account.clone(),
+            FeePaymentIntent::authority(vec![], None),
+        );
+        tx.set_creation_time(Duration::from_millis(
+            chain.next_header().creation_time_ms - 1,
+        ));
+        let tx = tx
+            .with_instructions([instruction])
+            .sign(signer.private_key());
+        let result = source.commit(&mut chain.clone(), terminal.clone(), tx);
+        let after = result.read().unwrap();
+        let committed = committed_at(&after, 0);
+        after.verify_entry(&before, *committed.entrypoint_hash(), &committed)
+    };
+    let ordinary = SignedGameCheckpointV1 {
+        checkpoint: signed.checkpoint,
+        signatures: signed.signatures.clone(),
+    };
+    check(CommitStockCheckpointV1::new(row.session_id, signed, None).into()).unwrap();
+    let error =
+        check(CommitGameCheckpointV1::new(row.session_id, ordinary, None).into()).unwrap_err();
+    assert_eq!(error.to_string(), "unexpected Stock instruction");
 }
 
 #[test]
@@ -960,7 +1028,9 @@ fn stock_history_rejects_incomplete_or_divergent_pages_without_mutating_its_pref
 #[test]
 fn stock_opening_requires_a_fresh_block_even_after_review_is_cleared() {
     use iroha_data_model::{
-        game::{GamePayoutPolicyV1, GamePhaseV1, game_dispute_root_v1, game_message_hash_v1},
+        game::{
+            GamePayoutPolicyV1, GamePhaseV1, game_message_hash_v1, replay_game_dispute_root_v1,
+        },
         isi::game::OpenGameSessionV1,
     };
     let mut chain = NativeFinalityFixture::start_pq(CHAIN);
@@ -976,7 +1046,7 @@ fn stock_opening_requires_a_fresh_block_even_after_review_is_cleared() {
     row.next_tick = 0;
     row.deadline_height = 100;
     row.roster_hash = Hash::new([]);
-    row.dispute_root = game_dispute_root_v1(&row);
+    row.dispute_root = replay_game_dispute_root_v1(&row);
     let author = key(77);
     let mut builder = TransactionBuilder::new(
         network,

@@ -178,6 +178,51 @@ class KagemushaWalletLedgerV1Test {
         }
     }
 
+    @Test fun `lost Unload reply requires a readable original before returning history`() {
+        // Only the next Native read can establish the terminal result. Never
+        // infer it from the preceding transport success or a lost ingest reply.
+        for (status in listOf(69, 70)) {
+            val counts = Counts()
+            val claim = KagemushaWalletCallV1(48, -1, 0, 0, 0, 0, byteArrayOf(0x40, 1)).unloadClaimOriginal()
+            val wire = byteArrayOf(0x21, 2)
+            val attempt = KagemushaWalletLedgerAttemptV1.Unload(claim, wire)
+            claim.fill(0)
+            wire.fill(0)
+            val lost = KagemushaWalletExceptionV1(-6, 3)
+            val terminal = KagemushaWalletLedgerOutcomeV1.of(
+                KagemushaWalletCallV1(status, -1, 0, 7, 0, 0, ByteArray(32) { 9 }))
+            var selected: KagemushaWalletLedgerOutcomeV1 = KagemushaWalletLedgerOutcomeV1.Awaiting(entrypoint)
+            fun pass(refusal: KagemushaWalletExceptionV1? = null) = confirmKagemushaLedgerAttemptV1(Runnable {},
+                {
+                    counts.outcomes++
+                    val read = KagemushaWalletSetupInputV1(33, first = attempt.claim(), second = attempt.signedWire())
+                    assertContentEquals(byteArrayOf(0x40, 1), read.first())
+                    assertContentEquals(byteArrayOf(0x21, 2), read.second())
+                    if (refusal != null) throw refusal
+                    selected
+                },
+                { hash ->
+                    counts.fetches++
+                    assertContentEquals(entrypoint, hash)
+                    CompletableFuture.completedFuture(KagemushaWalletLedgerReadV1.Original(byteArrayOf(3)))
+                },
+                { bytes ->
+                    counts.ingests++
+                    assertContentEquals(byteArrayOf(3), bytes)
+                    selected = terminal
+                    throw lost
+                },
+                { _, _ -> counts.syncs++; error("unexpected synchronization") })
+            assertEquals(lost, runCatching { pass().join() }.exceptionOrNull()?.cause)
+            for (reason in listOf(103, 104)) {
+                val refusal = KagemushaWalletExceptionV1(-7, reason)
+                assertEquals(refusal, runCatching { pass(refusal).join() }.exceptionOrNull()?.cause)
+            }
+            assertEquals(KagemushaWalletLedgerConfirmationV1(terminal, false), pass().join())
+            assertEquals(listOf(4, 1, 1, 0), listOf(counts.outcomes, counts.fetches, counts.ingests, counts.syncs))
+        }
+    }
+
     @Test fun `Awaiting makes one read by the Native entrypoint and one ingest`() {
         val counts = Counts()
         val result = confirm(counts, KagemushaWalletLedgerOutcomeV1.Awaiting(entrypoint),

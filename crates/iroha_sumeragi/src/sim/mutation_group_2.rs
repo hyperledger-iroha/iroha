@@ -136,6 +136,7 @@ impl Rig {
             Box::new(v.crypto.clone()),
             budget.clone(),
             0,
+            &[],
         )
         .expect("valid test configuration");
         let stage = core.status().stage;

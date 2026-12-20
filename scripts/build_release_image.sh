@@ -295,12 +295,9 @@ for binary in "${binary_inventory[@]}"; do
   seen_binaries+="$binary "
 done
 binaries="${binary_inventory[*]}"
-required_daemon="iroha3d"
-if [[ "$config" == "taira" ]]; then
-  required_daemon="iroha3d_taira"
-fi
-if [[ "$seen_binaries" != *" $required_daemon "* ]]; then
-  printf 'binary inventory for config %s must include %s\n' "$config" "$required_daemon" >&2
+# The aggregate release image always launches the Nexus daemon.
+if [[ "$seen_binaries" != *" iroha3d "* ]]; then
+  printf 'binary inventory for config %s must include iroha3d\n' "$config" >&2
   exit 1
 fi
 if [[ "$seen_binaries" != *" sorafs_external_software_signer "* ]]; then

@@ -198,6 +198,10 @@ pub fn validate_row(key: &KagemushaWalletLedgerKeyV1, bytes: &[u8]) -> Result<()
             }
             Ok(())
         }
+        super::redemption::OUTSTANDING
+        | super::redemption::PAID_UNLOAD
+        | super::redemption::PAID_FEE
+        | super::redemption::POSITIVE => super::redemption::validate_index_row(key, bytes),
         _ => Err(Error::Binding),
     }
 }
@@ -300,17 +304,70 @@ pub(super) fn is_reference_key(key: &KagemushaWalletLedgerKeyV1) -> bool {
     matches!(key.components().0, RESERVE_ACCOUNT | RESERVE_ASSET)
 }
 
+// Issuances are grouped by (scheme, wallet) but ordered by request, not
+// ordinal. Reuse one bitmap. Each issued Load costs at least two retained
+// rows (receipt and event path), so the actual cut bounds the allocation
+// and the total clearing work, even if a wallet declares a huge next_load.
+struct LoadOrdinals {
+    wallet: Option<KagemushaWalletLedgerKeyV1>,
+    remaining: usize,
+    seen: Vec<u8>,
+}
+
+impl LoadOrdinals {
+    fn record(
+        &mut self,
+        wallet: KagemushaWalletLedgerKeyV1,
+        next_load: u128,
+        ordinal: u128,
+    ) -> Result<()> {
+        if ordinal >= next_load {
+            return Err(Error::Binding);
+        }
+        if self.wallet != Some(wallet) {
+            if self.wallet.is_some_and(|previous| previous > wallet) {
+                return Err(Error::Binding);
+            }
+            let count = usize::try_from(next_load).map_err(|_| Error::Binding)?;
+            self.remaining = self.remaining.checked_sub(count).ok_or(Error::Binding)?;
+            let bytes = count.div_ceil(8);
+            self.seen.clear();
+            self.seen
+                .try_reserve_exact(bytes)
+                .map_err(|_| Error::Unavailable)?;
+            self.seen.resize(bytes, 0);
+            self.wallet = Some(wallet);
+        }
+        let index = usize::try_from(ordinal).map_err(|_| Error::Binding)?;
+        let byte = self.seen.get_mut(index / 8).ok_or(Error::Binding)?;
+        let bit = 1u8 << (index % 8);
+        if *byte & bit != 0 {
+            return Err(Error::Binding);
+        }
+        *byte |= bit;
+        Ok(())
+    }
+}
+
 /// Validate one complete snapshot generation, including the permanent reserve indexes.
-/// The caller's lookup must refer to exactly the same generation as the iterator. Only
-/// registration reference counts are accumulated; historical issuance/proof bytes are not cloned.
+/// The iterator must be in canonical key order and the lookup must refer to exactly
+/// that generation. Unique in-range ordinals bound each wallet's count by next_load.
+/// Equality of the registration totals then proves every wallet's history is complete.
 pub fn validate_snapshot<'a>(
-    rows: impl Iterator<Item = (&'a KagemushaWalletLedgerKeyV1, &'a Vec<u8>)>,
+    rows: impl ExactSizeIterator<Item = (&'a KagemushaWalletLedgerKeyV1, &'a Vec<u8>)>,
     lookup: impl Fn(&KagemushaWalletLedgerKeyV1) -> Option<&'a [u8]>,
 ) -> Result<()> {
     let mut expected = std::collections::BTreeMap::<KagemushaWalletLedgerKeyV1, u64>::new();
     let mut actual_count = 0_usize;
+    let mut ordinals = LoadOrdinals {
+        wallet: None,
+        remaining: rows.len() / 2,
+        seen: Vec::new(),
+    };
+    let mut reconstruction = super::redemption::Reconstruction::default();
     for (row_key, bytes) in rows {
         validate_row(row_key, bytes)?;
+        reconstruction.record(row_key, bytes, &lookup)?;
         let (kind, scheme, asset, _) = row_key.components();
         match kind {
             super::artifacts::KIND => {
@@ -339,11 +396,10 @@ pub fn validate_snapshot<'a>(
                 let encoded = lookup(&wallet_key).ok_or(Error::Unavailable)?;
                 validate_row(&wallet_key, encoded)?;
                 let wallet: WalletRecord = decode(encoded, WALLET_CAP)?;
-                if wallet.asset != issuance.body.asset_digest
-                    || wallet.next_load <= issuance.body.ordinal
-                {
+                if wallet.asset != issuance.body.asset_digest {
                     return Err(Error::Binding);
                 }
+                ordinals.record(wallet_key, wallet.next_load, issuance.body.ordinal)?;
             }
             REGISTRATION => {
                 let registration: Registration = decode(bytes, bytes.len())?;
@@ -390,5 +446,5 @@ pub fn validate_snapshot<'a>(
             return Err(Error::Binding);
         }
     }
-    Ok(())
+    reconstruction.finish()
 }

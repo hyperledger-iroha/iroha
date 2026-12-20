@@ -15,6 +15,7 @@ import time
 import tomllib
 
 import check_native_peer as live
+from check_genesis_roster import anchor_command
 
 
 def policy_from_stock(data):
@@ -105,7 +106,7 @@ def exercise(args, work, net, remote, scratch, advance):
         raise AssertionError("wrong original genesis pin published a profile")
     anchor_dir = work / "native-anchor"
     anchor_dir.mkdir()
-    native("genesis-anchor", gen, public_hash, stock["execution_result"], anchor_dir,
+    native(anchor_command(stock), gen, public_hash, stock["execution_result"], anchor_dir,
            "makoto-local-observer", issuer[6:].lower())
     anchor = anchor_dir / "checkpoint.json"
     generated = json.loads(anchor.read_text())

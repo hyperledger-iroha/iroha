@@ -15,6 +15,16 @@ pub(super) struct FutureMembers<'a> {
 }
 
 impl<'a> FutureMembers<'a> {
+    pub(super) fn from_selection(
+        selection: &SelectedCommittee<'a>,
+    ) -> Result<Self, BoundaryCaptureError> {
+        Self::new(
+            selection
+                .seats()
+                .map(|seat| (&seat.record.peer_id, seat.proof)),
+        )
+    }
+
     pub(super) fn new(
         members: impl ExactSizeIterator<Item = (&'a PeerId, &'a [u8])>,
     ) -> Result<Self, BoundaryCaptureError> {
@@ -390,11 +400,7 @@ pub(super) fn boundary_inputs<'a>(
         authorization,
         committee,
         entropy,
-        future: FutureMembers::new(
-            future
-                .seats()
-                .map(|seat| (&seat.record.peer_id, seat.proof)),
-        )?,
+        future: FutureMembers::from_selection(&future)?,
         preparation_version,
         policy: Some(policy),
         future_first,

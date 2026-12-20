@@ -1315,7 +1315,8 @@ function validateDecodedInstructionProofAttachments(instruction) {
  * Decode and fail closed on one first-release subscription trigger action.
  *
  * The native binding verifies the complete encoded action, including its
- * syscall-only IVM program, repeat policy, filter, retry policy, and metadata.
+ * IVM program, repeat policy, filter, retry policy, and metadata. For usage,
+ * the subscription ID comes from the NFT binding in the program.
  * Callers must still bind the returned semantic summary to their reviewed
  * account, subscription, trigger id, and charge time.
  *
@@ -1338,7 +1339,7 @@ function inspectTriggerAction(encodedAction, networkPrefix, nativeRuntime) {
   );
   const payload = native.inspectSubscriptionTriggerAction(encodedAction, networkPrefix);
   try {
-    return JSON.parse(payload);
+    return parseStrictLosslessIntegerJson(payload, "subscription trigger action");
   } catch (error) {
     rejectError(`native subscription trigger inspection returned invalid JSON: ${
         error instanceof Error ? error.message : String(error)

@@ -1180,14 +1180,14 @@ pub(crate) fn validate_signed_profile(
     {
         return Err(invalid());
     }
-    // The retained literal owns its address rendering. A parent SDK operation may have
-    // installed a different ambient prefix; it cannot reinterpret this domainless identity.
-    let discriminant = iroha_data_model::account::address::AccountAddress::i105_discriminant(
+    // The retained literal supplies its own chain prefix. Decode it once under
+    // the active allocation budget, independently of any parent SDK profile.
+    let manager = iroha_data_model::account::address::AccountAddress::parse_encoded(
         &prepared.context.account_id,
+        None,
     )
+    .and_then(|address| address.to_account_id())
     .map_err(|_| invalid())?;
-    let _address_profile = ChainDiscriminantGuard::enter(discriminant);
-    let manager = AccountId::parse_encoded(&prepared.context.account_id).map_err(|_| invalid())?;
     let expected_profile = Json::try_new(prepared.service_profile).map_err(|_| invalid())?;
     let mut found_profile = false;
     let mut registered_roles = std::collections::BTreeMap::new();

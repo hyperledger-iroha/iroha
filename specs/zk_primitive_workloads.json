@@ -5101,9 +5101,11 @@
    "crates/iroha_core/src/state/fastpq_quantity_capture.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source/witness.rs": ["iroha-hash"],
+   "crates/iroha_core/src/state/fastpq_quantity_capture/ordered.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_quantity_capture_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_quantity_capture_witness_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_quantity_domain_tests.rs": ["iroha-hash"],
+   "crates/iroha_core/src/state/fastpq_quantity_write_plan.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_source_context_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/state/fastpq_source_inventory/capture_tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/state/fastpq_source_inventory/commit_tests.rs": ["iroha-hash", "poseidon"],
@@ -6683,6 +6685,7 @@
    "crates/iroha#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "keccak", "sha2-256", "sha3"],
    "crates/iroha_adoption_import#other": ["blake2b", "iroha-hash", "sha2-256", "sha2-512"],
    "crates/iroha_aigis#other": ["sm3"],
+   "crates/iroha_claim_issuer#other": ["iroha-hash", "sha2-256"],
    "crates/iroha_cli#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "keccak", "scrypt", "sha1", "sha2-256", "sha3", "shake", "sm3"],
    "crates/iroha_config#other": ["argon2", "blake2b", "blake3", "iroha-hash", "scrypt", "sha2-256", "sm3"],
    "crates/iroha_contract_deploy#other": ["iroha-hash", "sha2-256"],
@@ -7376,6 +7379,7 @@
    }
   },
   "test_only_counts": {
+   "crates/iroha_core_privacy/src/privacy_state.rs": 1,
    "crates/iroha_core_privacy/src/privacy_state/public_reserve_digest_tests.rs": 2,
    "crates/iroha_data_model/src/kaigi/authorization.rs": 2,
    "crates/iroha_data_model/src/privacy/private_settlement_policy.rs": 1,

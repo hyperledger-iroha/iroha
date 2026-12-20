@@ -55,6 +55,31 @@ const DEFAULT_CHAIN_ID: &str = iroha_torii_shared::TAIRA_CHAIN_ID;
 const DEFAULT_CHAIN_DISCRIMINANT: u16 = iroha_torii_shared::TAIRA_CHAIN_DISCRIMINANT;
 /// Canonical first-release Taira fee/faucet asset definition.
 pub const DEFAULT_GAS_ASSET_ID: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
+/// Guest release order for reset and preserved-state runtime updates.
+/// Each tuple identifies an artifact role, installed filename and Cargo package.
+pub(crate) const RELEASE_BINARIES: &[(&str, &str, &str)] = &[
+    ("iroha3d", "iroha3d_taira", "irohad"),
+    ("iroha_cli", "iroha", "iroha_cli"),
+    ("sorafs_node", "sorafs-node", "sorafs_node"),
+    ("kagami", "kagami", "iroha_kagami"),
+    (
+        "attachment_sanitizer",
+        "attachment_sanitizer",
+        "iroha_torii",
+    ),
+    ("iroha_taira_connect", "iroha-taira-connect", "iroha_torii"),
+    (
+        "taira_bootle_lantern_broker",
+        "taira_bootle_lantern_broker",
+        "irohad",
+    ),
+    ("sorafs_governance_dag", "sorafs_governance_dag", "irohad"),
+    (
+        "sorafs_external_software_signer",
+        "sorafs_external_software_signer",
+        "irohad",
+    ),
+];
 const CANARY_ALIAS_PREFIX: &str = "tairarolloutcanary";
 const DEFAULT_WRITE_TTL_MS: u64 = 120_000;
 const DEFAULT_WRITE_STATUS_TIMEOUT_MS: u64 = 120_000;
@@ -244,7 +269,9 @@ impl Run for Command {
                 "`taira parliament-bootstrap` must run before client configuration is loaded"
             ),
             Self::WriteCanary(cmd) => cmd.run(context),
-            Self::InrouWorkspace(cmd) => cmd.run(context),
+            Self::InrouWorkspace(_) => eyre::bail!(
+                "`taira inrou-workspace` must run before client configuration is loaded"
+            ),
             Self::InrouStage(cmd) => cmd.run(context),
             Self::InrouCanary(cmd) => cmd.run(context),
             Self::InrouCheck(cmd) => cmd.run(context),
@@ -1081,8 +1108,13 @@ pub struct InrouWorkspace {
     #[arg(long)]
     pub json: bool,
 }
-impl Run for InrouWorkspace {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+impl InrouWorkspace {
+    /// Prepare guest assets before the devnet has generated a client or network identity.
+    pub(super) fn run_without_client_config<W: std::io::Write>(
+        &self,
+        output_format: CliOutputFormat,
+        write: W,
+    ) -> Result<()> {
         let receipt = crate::soracloud::create_taira_inrou_canary_workspace(
             &self.kernel,
             &self.rootfs,
@@ -1104,7 +1136,11 @@ impl Run for InrouWorkspace {
             Vec::new(),
             extra,
         );
-        render_report(context, self.json, &report)
+        let mut output = WriterReportOutput {
+            write,
+            output_format,
+        };
+        render_report_to(&mut output, self.json, &report)
     }
 }
 /// Explicit mutation mode for the Taira Inrou canary.
@@ -5382,9 +5418,9 @@ fn remaining_prepared_budget(deadline: Instant) -> Result<Duration> {
     if remaining.is_zero() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            "prepared action exhausted its original deadline",
-        )
-        .into());
+            "deadline reached after validating the prepared operation",
+        ))
+        .wrap_err("prepared action exhausted its original deadline");
     }
     Ok(remaining)
 }

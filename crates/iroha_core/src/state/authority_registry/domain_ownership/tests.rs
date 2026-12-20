@@ -7,6 +7,7 @@ use crate::{
     state::{
         State,
         authority_registry::{
+            borrowed_controller_work::{unassigned_curve_account, unknown_account_commitment},
             complete::capture_domains_table_once,
             leaf::{LeafError, LeafLimits},
         },
@@ -265,23 +266,40 @@ fn one_domain(owner: AccountId, id: DomainId) -> World {
 }
 
 #[test]
-fn named_descriptor_and_fixed_owner_id_geometry_are_exact_local_work() {
+fn named_descriptor_and_fixed_owner_commitments_are_exact_local_work() {
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
     let max = DomainId::try_new("a".repeat(63), "b".repeat(63)).unwrap();
     let world = one_domain(ALICE_ID.clone(), max);
-    assert_eq!(DOMAIN_OWNER_WORK_PER_ROW, 1416);
-    assert_eq!(error(&world, 1415), DomainOwnershipError::WorkLimit);
-    without_allocations(|| CheckedDomainOwnership::capture(&world, 1416)).unwrap();
+    assert_eq!(DOMAIN_OWNER_WORK_PER_ROW, 1_416);
+    assert_eq!(error(&world, 1_415), DomainOwnershipError::WorkLimit);
+    without_allocations(|| CheckedDomainOwnership::capture(&world, 1_416)).unwrap();
+    let state = State::new_for_testing(
+        world,
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let snapshot = capture_domains_table_once(
+        &state,
+        LeafLimits {
+            max_rows: 1,
+            ..limits()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(snapshot.row_count(), 1);
     let members = vec![
         MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
         MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
     ];
     let owner = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());
     let world = one_domain(owner, id("live"));
-    // The multisig commitment takes 50 bytes. The two domain labels take 4 + 9.
-    let exact = 8 + 8 * (50 + 13);
-    assert_eq!(error(&world, exact - 1), DomainOwnershipError::WorkLimit);
-    without_allocations(|| CheckedDomainOwnership::capture(&world, exact)).unwrap();
+    // A multisig commitment costs exactly as much as a single-key ID.
+    assert_eq!(
+        error(&world, LIVE_WORK - 1),
+        DomainOwnershipError::WorkLimit
+    );
+    without_allocations(|| CheckedDomainOwnership::capture(&world, LIVE_WORK)).unwrap();
     assert!(
         world.accounts.view().is_empty(),
         "account existence is not this relation"
@@ -303,7 +321,7 @@ fn single_noop_insert_and_empty_absent_images_have_exact_physical_work() {
         // Each image pays four advances and two full pair comparisons.
         // Domain and owner mask probes pay 1 + 26 and 1 + 126 respectively.
         let exact = match kind {
-            0 => 512,
+            0 => LIVE_WORK,
             1 => {
                 let mut rows = world.domains.block();
                 let value = rows.get(&id("live")).unwrap().clone();
@@ -374,37 +392,50 @@ fn physical_next_and_complete_key_equality_require_admission_first() {
 }
 
 #[test]
-fn owner_requires_exact_membership_without_a_known_controller() {
-    let protocol = AccountId::protocol(
+fn protocol_owner_requires_exact_membership_without_a_signing_key() {
+    let owner = AccountId::protocol(
         iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
         &[b"domain ownership"],
     );
-    let unknown =
-        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
-    for owner in [protocol, unknown] {
-        let mut world = one_domain(owner.clone(), id("live"));
-        without_allocations(|| CheckedDomainOwnership::capture(&world, 512)).unwrap();
-        assert_eq!(error(&world, 511), DomainOwnershipError::WorkLimit);
-        world.domains_by_owner = Storage::from_iter([((ALICE_ID.clone(), id("live")), ())]);
-        assert_eq!(
-            error(&world, 1_000_000),
-            DomainOwnershipError::Corrupt {
-                image: OwnershipImage::Current,
-                mismatch: OwnershipMismatch::MissingDomain,
-            }
-        );
-        world.domains_by_owner = Storage::from_iter([
-            ((owner.clone(), id("live")), ()),
-            ((owner, id("ghost")), ()),
-        ]);
-        assert_eq!(
-            error(&world, 1_000_000),
-            DomainOwnershipError::Corrupt {
-                image: OwnershipImage::Current,
-                mismatch: OwnershipMismatch::ForeignDomain,
-            }
-        );
-    }
+    assert_exact_domain_membership(owner);
+}
+
+#[test]
+fn unassigned_curve_owner_preserves_exact_membership_without_allocating() {
+    assert_exact_domain_membership(unassigned_curve_account());
+}
+
+#[test]
+fn owner_with_unknown_key_preserves_exact_membership_without_allocating() {
+    assert_exact_domain_membership(unknown_account_commitment());
+}
+
+fn assert_exact_domain_membership(owner: AccountId) {
+    let mut world = one_domain(owner.clone(), id("live"));
+    without_allocations(|| CheckedDomainOwnership::capture(&world, LIVE_WORK)).unwrap();
+    assert_eq!(
+        error(&world, LIVE_WORK - 1),
+        DomainOwnershipError::WorkLimit
+    );
+    world.domains_by_owner = Storage::from_iter([((ALICE_ID.clone(), id("live")), ())]);
+    assert_eq!(
+        error(&world, 1_000_000),
+        DomainOwnershipError::Corrupt {
+            image: OwnershipImage::Current,
+            mismatch: OwnershipMismatch::MissingDomain,
+        }
+    );
+    world.domains_by_owner = Storage::from_iter([
+        ((owner.clone(), id("live")), ()),
+        ((owner, id("ghost")), ()),
+    ]);
+    assert_eq!(
+        error(&world, 1_000_000),
+        DomainOwnershipError::Corrupt {
+            image: OwnershipImage::Current,
+            mismatch: OwnershipMismatch::ForeignDomain,
+        }
+    );
 }
 
 #[test]
@@ -487,7 +518,7 @@ fn predecessor_masking_funds_every_physical_candidate_after_an_equal_key() {
 }
 
 #[test]
-fn complete_account_id_work_precedes_equality_even_when_class_or_id_differs() {
+fn complete_commitment_work_precedes_equality_even_when_class_or_curve_differs() {
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
     let multisig = AccountId::new_multisig(
         MultisigPolicy::new(
@@ -499,11 +530,17 @@ fn complete_account_id_work_precedes_equality_even_when_class_or_id_differs() {
         )
         .unwrap(),
     );
-    let exact = 2 * 50;
+    let protocol = AccountId::protocol(
+        iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
+        &[b"domain owner"],
+    );
+    let exact = 2 * ACCOUNT_WORK;
     for (left, right) in [
         (ALICE_ID.clone(), BOB_ID.clone()),
         (ALICE_ID.clone(), multisig.clone()),
         (multisig.clone(), multisig),
+        (protocol.clone(), protocol),
+        (unassigned_curve_account(), ALICE_ID.clone()),
     ] {
         assert_eq!(
             without_allocations(|| equal(&left, &right, &mut Work(exact - 1))),

@@ -10,7 +10,7 @@ use iroha_data_model::{
     execution_proofs::RaceTrackV1,
     game::{
         GameAccessV1, GameManifestV1, GamePayoutPolicyV1, GamePhaseV1, game_custody_account_v1,
-        game_dispute_root_v1, game_message_hash_v1,
+        game_message_hash_v1, replay_game_dispute_root_v1,
         stock::{stock_application_id_v1, stock_replay_profile_id_v1},
     },
     isi::game::OpenGameSessionV1,
@@ -193,7 +193,7 @@ fn taira_policy_requires_independent_pins_and_cannot_select_another_chain() -> R
     Ok(())
 }
 
-fn keyed_lobby(network_id: NetworkId) -> GameSessionRecordV1 {
+fn keyed_lobby(network_id: NetworkId) -> ReplayGameSessionV1 {
     let session_id = Hash::new(b"stock-wallet-synthetic-record");
     let profile_id = stock_replay_profile_id_v1();
     let asset_definition = AssetDefinitionId::derive_from_components(
@@ -214,7 +214,7 @@ fn keyed_lobby(network_id: NetworkId) -> GameSessionRecordV1 {
         access: GameAccessV1::Public,
         payout_policy: GamePayoutPolicyV1::EqualWinnersOrRefund,
     };
-    let mut row = GameSessionRecordV1 {
+    let mut row = ReplayGameSessionV1 {
         version: 1,
         network_id,
         session_id,
@@ -247,7 +247,7 @@ fn keyed_lobby(network_id: NetworkId) -> GameSessionRecordV1 {
         terminal_at_height: None,
         result: None,
     };
-    row.dispute_root = game_dispute_root_v1(&row);
+    row.dispute_root = replay_game_dispute_root_v1(&row);
     row
 }
 
@@ -463,7 +463,7 @@ fn round_trip() -> Result<()> {
     let mut block = builder.build(BlockSignatures::default());
     NativeFinalityFixture::install_network_results(&mut block, vec![Ok(Vec::new())]);
     let position = StateKeyV1 {
-        table: "world.game_sessions".into(),
+        table: "world.replay_game_sessions".into(),
         key: session.encode(),
     };
     let mut tree = KeyedStateTreeV1::new(SCHEMA, &AllocationBudget::new(16 * 1024 * 1024));
@@ -531,6 +531,10 @@ fn round_trip() -> Result<()> {
     assert!(publication::witness(&read, &homes[3]).is_err());
     let mut wrong = rows.clone();
     wrong.height = 3;
+    put(&wrong)?;
+    assert!(publication::witness(&read, &homes[0]).is_err());
+    wrong = rows.clone();
+    wrong.rows[0].position.table = "world.game_sessions".into();
     put(&wrong)?;
     assert!(publication::witness(&read, &homes[0]).is_err());
     wrong = rows.clone();

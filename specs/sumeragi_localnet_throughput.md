@@ -177,9 +177,11 @@ before sizing the window. If the remaining FIFO suffix is shorter than the
 available slots, it adds distinct entries from the front in admission order,
 within the scan ceiling. Only the original suffix advances the retry cursor.
 The lease has the same hard ceiling. For an entire window of external
-single asset transfers, the proposer resolves eligibility in chunks of
-256 through the first chunk that can fill the slots. Skips resume the
-same window. Every chunk checks the original admission incarnations under
+single asset transfers under an unmetered codec root, the proposer initially
+checks one identity per usable slot, up to the captured window length.
+Skips resume the same window in groups of up to 256 identities. The handle
+buffer still reserves space for the first refill before eligibility checks.
+Each group of at most 256 checks the original admission incarnations under
 the Queue mutation fence and releases it before routing. Mixed windows
 retain the full scan, including ballot, exemption and newest keepalive
 selection. Expiry, replay, byte budgets and committed input policies
@@ -408,12 +410,19 @@ the work on the caller's thread.
 
 The ordered executor repeats envelope admission against the actual block-start
 network, clock drift, transaction limits, policy and carrier time. For at least
-256 ordinary signed instruction inputs with no attachments or metadata, one
+64 ordinary signed instruction inputs with no attachments or metadata, one
 receipt per input and multiple workers, the pipeline pool checks immutable
 envelopes into the already reserved source slots. Only the exact matching
 signature receipt can save signature verification. A missing receipt vector,
 genesis, a mixed entrypoint kind or an active caller codec budget keeps this
 pass serial. A worker with a codec budget leaves its slot for the caller.
+
+A successful frozen slot carries a borrow of the exact admitted entrypoint.
+The block owns the source and its validation clock throughout execution.
+This avoids reserving an owned transaction variant and six queue caches
+per input. The serial owner takes each verdict once and checks the input
+against its authenticated projection before executing it. Genesis still
+requires its own authority, time and signature validation.
 
 The caller visits the slots in source order. It checks the original physical
 route first and propagates a local refusal before the creation-time and fraud
@@ -427,8 +436,9 @@ For an admitted single native Ed25519 payment, the executor can prepare the
 canonical FASTPQ digest before applying balances. The sender, recipient, asset
 definition, amount and execution call hash determine that digest. The pipeline
 pool hashes packed words. For an unmetered block in original input order with
-at least 1,024 inputs and multiple workers, a first sorted run covers the
-128-input prefix and one complete 1,024-input window per 6,144 inputs. State
+at least 64 inputs and multiple workers, a first sorted run covers the
+observation prefix (half the inputs rounded down, up to 128) and one
+complete 1,024-input window per 6,144 inputs. State
 executes this prefix and those windows while workers hash and sort the remaining
 packed rows. During this overlap State computes the lead windows’ numerical
 commitments locally, including any resumed scan. This prevents State from
@@ -554,6 +564,8 @@ exist, execution still constructs and reads the exact canonical key. Retry
 validation checks each recorded read in order, including absences. Custody
 checks skip iterator construction only for empty live escrow, lease or
 route tables. Even a closed escrow still blocks an ordinary debit.
+For one movement, UID accounting keeps temporary rows inline after
+reserving both original layouts. Additional legs use the charged buffers.
 
 The quantity journal reserves physical parent backing before applying each
 child. With sufficient headroom it doubles capacity, so 2,048 distinct payments
@@ -582,8 +594,18 @@ Fee admission and fee charging each read the committed root scope once during
 their respective fee calculations. Each reuses that scope while borrowing the
 same World. The fee calculation checks the typed currency against the signed
 NPoS XOR identity, or the protocol default on a global root without NPoS.
+Only the parameter key is constant. Every call reads the current parameters.
+Torii can transfer the completed preflight worker's single compute permit to
+the first local dispatch on that same limiter. A separate entry, remote
+await or subsequent run receives no such permit. The original admission
+deadline and per-entry outcomes still apply.
+
+Within one ingress batch an unmetered first read can reuse one successful
+root-scope decode for byte-identical metadata. Metered quotes retain their
+original charge. Each input still runs its own routing, fee and reservation
+checks. Each successful enqueue emits its own notification after unlocking.
 Private roots check the fee definition's ownership and the debit's data space.
-Balance, supply and scope checks borrow the stored definition in the current
+Balance, supply, issuer policy and scope checks borrow the stored definition in the current
 overlay. They still reject conflicting home assignments and follow changes
 and rollbacks without copying display metadata or resolving an alias.
 
@@ -697,10 +719,21 @@ A different inventory or active meter repeats bundle verification. A dense
 sealed projection still compares all current data space bindings and the
 transaction-set hash on every access. The independent proof checks remain.
 
+After reserving the output plan, State can start the ordered transaction-set
+digest on the pipeline pool alongside ordered execution. This requires an
+exclusive checked proposal with at least 256 plain external transfers and
+an unmetered root. Only the original proposal can use the result after the
+finalizer. A different instruction registry, chain discriminant, active
+codec scope or incomplete job uses the ordinary traversal at that point.
+
 Before sealing outputs, State independently remeasures the retained rows
 against the producer's byte counter. At an unmetered root with at least 256
-rows, the pipeline pool can sum canonical lengths in chunks of 64 without
-allocating a second row array. Any worker refusal or overflow replays the
+simple network successes, the pipeline pool can sum canonical lengths in
+chunks of 64 without
+allocating a second row array. The immutable count can overlap FASTPQ source
+inventory finalization. State retains first refusal and joins the worker
+before consuming its count. Rows with callbacks, failures or embedded
+instructions stay on the caller. Any worker refusal or overflow replays the
 measurement in row order. The attachment still checks every policy limit.
 
 When a block's external execution contexts share the same lane, data space,
@@ -737,6 +770,12 @@ measured receipt and output lengths by signed width. Payer, height,
 source, asset, fee cap and metered bytes remain checked. Nested or
 metered encodings perform the ordinary work.
 
+Authored effect accounting can reuse the last measured compact boxed asset
+transfer length on that thread. It binds the measurement to the current
+registry wire ID, and compares its length, balance scope variant and signed
+mantissa width for nonnegative values that fit a u64. A limit miss uses the
+ordinary writer to preserve its first refusal.
+
 For an unmerged proposal, the encoder can write canonical fields and
 patch lengths and checksum in the reserved destination. A size mismatch,
 merged suffix or active codec budget uses the ordinary writer. This
@@ -754,6 +793,10 @@ Pipeline edits stay local. Rust callers replace an entire field through its
 mutable dereference, for example `*transaction.nexus = updated`.
 
 The World journal reserves a two-pointer slot for each ordinary map child.
+The release flag, execution phase and map admission fields are grouped
+near the start of each parent to reduce cache traffic on wide traversals.
+Only the in-memory layout changes. Publication and cleanup owners still
+drop in their original order.
 An untouched pair of attached writers can reuse its successful cursor
 and generation checks across siblings. Any mutable loan clears that
 result before use. Releasing, suspending or publishing the pair also
@@ -858,7 +901,7 @@ across both passes and computes at most 1,024 commitment pairs. A second
 miss leaves the rest of the window to ordinary execution.
 
 Workers compute canonical effect frames and ordered commitment prefixes
-from these values. With at least 128 positions and an available parallel
+from these values. With at least 32 positions and an available parallel
 pool, State starts with the first sixteenth of the window rounded up.
 Workers finish the remaining predictions while State executes that prefix.
 The two pieces share the original row budget. The caller joins the workers
@@ -884,6 +927,26 @@ reserving the same layout charges as larger plans. Adjacent ports sharing
 an asset definition and incarnation can share a post-state lifecycle check.
 Retirement lookup uses the sorted port index. Each physical write still
 has its own post-state check.
+
+On commit, the block and the execution witness each take ownership of
+their own first transcript vector for a call. Later fragments append in
+order. Source capture checks the full context of a repeated call before
+retaining its earliest fragment. A conflict still invalidates the capture.
+
+The FASTPQ source ledger stores the first occurrence slot inside the
+entry. Replacing a complete bundle updates that one slot, even when the
+bundle contains many transcripts. A second independent slot creates the
+ordered slot and maximum indexes. Undoing that insertion restores the
+original inline slot and generation. All quota dimensions, the block
+maximum and stale-handle checks remain in force.
+
+The source ledger appends owners to pages of 32 in opening order. A handle
+identifies the original ledger, context, row and generation. Undo pops
+only the last matching owner. A reused row receives a fresh generation,
+even after a full abort. A recent entry binding can avoid a second tree
+lookup while the same owner remains live. Rollback invalidates the binding.
+Small transactions can reuse empty undo and creation buffers. No usage,
+eligibility decision or checkpoint crosses a transaction this way.
 
 Native validation can project events before witness extraction from the
 original measured attachment and a freshly checked execution seal. An
@@ -923,6 +986,12 @@ and check them again against the original journal. The State thread keeps
 the source census and manifest in order. Sparse inventories, active codec
 accounting and smaller blocks use the serial passes. A failed worker check
 repeats the ordered pass to preserve the first error.
+
+After transcript shape and digest checks, the public seal for at least
+128 keys can stream on a worker while the State owner checks call identity,
+context and order. Both threads must be at unmetered codec roots. They
+join even on failure and the ordered census retains first error priority.
+Quota reconciliation and capture still follow both checks.
 
 An unmetered public transcript seal collects complete canonical field
 frames in 2 KiB of scratch. The last batch hash, recipient, asset and
@@ -1148,6 +1217,13 @@ a prior ordinary read also permits the prepared result to run alongside
 the payload. Both paths use the generated record walk, original field
 decoder and final canonical frame comparison.
 
+For an admitted prepared result of at least 512 KiB containing only simple
+successful network rows and no AXT envelopes, the reader can compare its
+canonical compact encoding with the entire original result slice while
+the caller compares signatures and payload. Only a successful match whose
+charges fit at the original field position can substitute those exact bytes.
+A miss uses the original writer there. Earlier field errors take precedence.
+
 Two process-wide slots each allow 64 MiB
 of speculative codec charges. When more than 8 MiB follows the payload and
 the remaining caller allocation quota exceeds one slot, the worker reserves
@@ -1243,9 +1319,17 @@ The borrow ends within this call and grants no publication authority.
 Under Kura's exclusive writer, an unstaged append can omit a post-flush
 resize only when metadata from the same open regular file reports the
 exact required data or index length. A stale tail, staged rewrite or
-failed observation still calls `set_len`. Hash-file sizing, disk quota,
-sidecars, sync order, marker confirmation, recovery and the publication
-barrier are unchanged.
+failed observation still calls `set_len`. A single unstaged hash write can
+extend the same open regular file when it starts exactly at EOF. Other
+hash writes retain pre-sizing. A failed extension attempts to restore the
+aligned length and returns an error before writing the index. Disk quota,
+sidecars, sync order, marker confirmation, recovery and publication barriers
+are unchanged.
+
+The reverse entrypoint index stores a single height inline. A second distinct
+height promotes the entry to an ordered set. Removal collapses a singleton
+back to its inline form. Sorted query output, signal positions and nested
+association counts remain exact across replacement and truncation.
 
 After durable append or exact durable retry, the Kura transaction index can
 reuse the checked output tree only on that same immutable allocation for

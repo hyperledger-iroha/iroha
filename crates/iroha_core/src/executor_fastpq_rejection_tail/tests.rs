@@ -153,6 +153,7 @@ fn bootstrap_covers_combined_ballot_penalty_and_gas_tail_at_widest_quantities() 
         (mldsa_tail_account(1, 17), mldsa_tail_account(1, 23)),
         (mldsa_tail_account(16, 17), mldsa_tail_account(16, 23)),
     ] {
+        assert_ne!(from, to);
         // These two occurrences stand for the retained penalty and PipelineGas
         // shapes, which the preflight deliberately measures with maximum quantities.
         let tails = [
@@ -198,6 +199,8 @@ fn bootstrap_covers_combined_ballot_penalty_and_gas_tail_at_widest_quantities() 
         assert_eq!(usage.max_statement_bytes, usage.total_statement_bytes);
         assert!(exact(usage).fits_within(ceiling));
         let one = measure_tail(hash, &tails[..1], ceiling).unwrap();
+        assert_eq!(one.input_transcript_bytes, 849);
+        assert_eq!(one.max_statement_bytes, 1_796);
         assert_eq!(usage.input_transcript_bytes, 2 * one.input_transcript_bytes);
         assert!(usage.total_statement_bytes < 2 * one.total_statement_bytes);
 

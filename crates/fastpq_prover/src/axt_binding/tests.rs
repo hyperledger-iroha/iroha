@@ -1508,13 +1508,16 @@ fn canonical_remote_account_preserves_enclosing_parse_allocation_budget() {
     reserved.unwrap();
     let exact = usage.total_allocated_bytes();
     assert!(exact > 0);
-    let (result, usage) = norito::core::with_decode_limits_measured(limits(exact), || {
-        canonical_remote_account(&literal, "from")
-    });
-    assert_eq!(result.unwrap(), *iroha_test_samples::ALICE_ID);
-    assert_eq!(usage.total_allocated_bytes(), exact);
-    for available in [0, exact - 1] {
-        norito::core::with_decode_limits_scope(limits(available), || {
+    // Both endpoints must spend the caller's single budget. A successful
+    // parse of the first account leaves no scratch for the second.
+    for available in [0, exact - 1, exact] {
+        let ((), usage) = norito::core::with_decode_limits_measured(limits(available), || {
+            if available == exact {
+                assert_eq!(
+                    canonical_remote_account(&literal, "from").unwrap(),
+                    *iroha_test_samples::ALICE_ID
+                );
+            }
             let error = canonical_remote_account(&literal, "to").unwrap_err();
             assert!(matches!(
                 error,
@@ -1522,11 +1525,38 @@ fn canonical_remote_account_preserves_enclosing_parse_allocation_budget() {
                     if norito::core::decode_error_matches_active_limits(&source)
             ));
         });
+        assert_eq!(
+            usage.total_allocated_bytes(),
+            if available == exact { exact } else { 0 }
+        );
     }
     assert_eq!(
         canonical_remote_account(&literal, "from").unwrap(),
         *iroha_test_samples::ALICE_ID
     );
+}
+
+#[test]
+fn canonical_remote_account_accepts_only_literal_i105() {
+    let id = &*iroha_test_samples::ALICE_ID;
+    let literal = id.canonical_i105().unwrap();
+    let other_chain = iroha_data_model::account::address::chain_discriminant().wrapping_add(1);
+    let mut checksum = literal.clone();
+    let last = checksum.pop().unwrap();
+    checksum.push(if last == '1' { '2' } else { '1' });
+    let mut chars = literal.chars();
+    let first = u32::from(chars.next().unwrap());
+    for invalid in [
+        format!("\"{literal}\""),
+        format!("\\u{first:04x}{}", chars.as_str()),
+        checksum,
+        id.to_i105_for_discriminant(other_chain).unwrap(),
+    ] {
+        assert!(matches!(
+            canonical_remote_account(&invalid, "to"),
+            Err(Error::InvalidAxtBinding { .. })
+        ));
+    }
 }
 
 #[test]

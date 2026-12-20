@@ -39,6 +39,74 @@ fn install(set: &Set, id: &str, action: SpecializedAction<TimeEventFilter>) {
 }
 
 #[test]
+fn billing_one_shot_matches_once_at_the_later_of_registration_and_due_time() {
+    use iroha_torii_shared::subscriptions::SUBSCRIPTION_BILLING_PROGRAM;
+
+    // Registration is in block 1 at 100 ms. Signing can finish after an
+    // immediate first charge or after a renewal calculated from an older date.
+    for (due, expected) in [(10, 100), (99, 100), (100, 100), (150, 150)] {
+        let set = Set::default();
+        let mut billing = action(due, None, Repeats::Exactly(1));
+        billing.executable = Executable::Ivm(IvmBytecode::from_compiled(
+            SUBSCRIPTION_BILLING_PROGRAM.to_vec(),
+        ));
+        billing
+            .metadata
+            .insert("__registered_at_ms".parse().unwrap(), Json::new(100_u64));
+        let signed = billing.filter;
+        install(&set, "bill", billing);
+        let view = set.view();
+        let id: TriggerId = "bill".parse().unwrap();
+        let loaded = view.time_triggers().get(&id).unwrap();
+        assert_eq!(loaded.filter, signed);
+        assert_eq!(view.next_scheduled_progress_at_ms(100, 1), None);
+        assert_eq!(
+            view.next_scheduled_progress_at_ms(100, 2),
+            Some(expected + 1)
+        );
+        assert_eq!(view.next_scheduled_progress_at_ms(expected + 1, 3), None);
+        for (height, from, to, count) in [
+            (1, 0, 101, 0),
+            (2, 100, expected, 0),
+            (2, expected, expected + 1, 1),
+            (2, 100, 1_000, 1),
+            (3, expected + 1, 1_000, 0),
+        ] {
+            let event = TimeEvent {
+                interval: TimeInterval::new_since_to(
+                    Duration::from_millis(from),
+                    Duration::from_millis(to),
+                ),
+            };
+            assert_eq!(
+                time_trigger_action_is_due(loaded, &event, height, to),
+                count != 0
+            );
+            assert_eq!(view.match_time_event(event, height, to, 16).count(), count);
+        }
+    }
+}
+
+#[test]
+fn late_registration_does_not_revive_unrelated_one_shots() {
+    let set = Set::default();
+    let mut other = action(10, None, Repeats::Exactly(1));
+    other
+        .metadata
+        .insert("__registered_at_ms".parse().unwrap(), Json::new(100_u64));
+    install(&set, "other", other);
+    let view = set.view();
+    assert_eq!(view.next_scheduled_progress_at_ms(100, 2), None);
+    let event = TimeEvent {
+        interval: TimeInterval::new_since_to(
+            Duration::from_millis(100),
+            Duration::from_millis(101),
+        ),
+    };
+    assert_eq!(view.match_time_event(event, 2, 101, 16).count(), 0);
+}
+
+#[test]
 fn scheduled_deadline_matches_native_right_open_intervals_and_periodic_cursor() {
     for period in [None, Some(1), Some(7), Some(100)] {
         let set = Set::default();

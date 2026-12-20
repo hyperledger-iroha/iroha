@@ -1069,6 +1069,12 @@ mod tests {
     fn compiled_profile_rejects_the_pre_commitment_wallet_projection() {
         let (sha, p256, binding) = compiled_profile_schedule_digests_v1().unwrap();
         let fields = compiled_profile_fields_v1(&sha, &p256, &binding);
+        let mut supplied =
+            super::super::stark::construct_zk_x509_main_verifier_profile_v1().unwrap();
+        assert_eq!(
+            independent_compiled_profile_digest_v1(&fields),
+            supplied.compiled_profile_digest
+        );
         let pre_order = pre_sibling_order_fields_v1(&fields);
         let mut fields = pre_order.iter().map(Vec::as_slice).collect::<Vec<_>>();
         // In that profile, only the five-shape Projection digest changed.
@@ -1084,10 +1090,11 @@ mod tests {
             hex::encode(old),
             "694620f9af23d340e017f201ac25aebe7bc15d36eef90ddb16220e2a3a1fb018"
         );
-        let mut supplied =
-            super::super::stark::construct_zk_x509_main_verifier_profile_v1().unwrap();
         supplied.compiled_profile_digest = old;
-        assert!(super::super::stark::validate_zk_x509_main_verifier_profile_v1(supplied).is_err());
+        assert!(matches!(
+            super::super::stark::validate_zk_x509_main_verifier_profile_v1(supplied),
+            Err(ZkX509StarkErrorV1::ProfileMismatch)
+        ));
     }
     #[test]
     fn one_changed_cell_in_any_bound_table_moves_the_compiled_profile_pin() {

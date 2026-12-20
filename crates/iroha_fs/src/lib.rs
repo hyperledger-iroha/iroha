@@ -1568,9 +1568,32 @@ impl OwnerDirectory {
         name: impl AsRef<OsStr>,
         removed: impl FnOnce(FileIdentity) -> io::Result<()>,
     ) -> io::Result<Option<FileIdentity>> {
-        let name = checked_name(name.as_ref())?;
+        self.remove_regular_checked(name.as_ref(), None, removed)
+    }
+
+    /// Remove a regular file only when it still matches the retained snapshot.
+    /// An absent name returns `false`.
+    ///
+    /// # Errors
+    /// Returns an error if the name, snapshot, custody or durability check fails.
+    pub fn remove_regular_if_snapshot(
+        &self,
+        name: impl AsRef<OsStr>,
+        expected: &FileSnapshot,
+    ) -> io::Result<bool> {
+        self.remove_regular_checked(name.as_ref(), Some(&expected.inner), |_| Ok(()))
+            .map(|identity| identity.is_some())
+    }
+
+    fn remove_regular_checked(
+        &self,
+        name: &OsStr,
+        expected: Option<&platform::FileSnapshot>,
+        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
+    ) -> io::Result<Option<FileIdentity>> {
+        let name = checked_name(name)?;
         self.revalidate()?;
-        let result = self.inner.remove_regular_native(name, removed);
+        let result = self.inner.remove_regular_native(name, expected, removed);
         self.revalidate()?;
         result
     }

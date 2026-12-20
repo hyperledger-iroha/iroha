@@ -1,10 +1,8 @@
 //! One-time adoption checks for Minamoto and Taira.
 //!
-//! [`bpng`] compares Taira’s Digital Kina balances, authority bindings and
-//! KAGEMUSHA ledger originals at its own independently certified checkpoint.
-//! The separate `taira-proof-export` binary converts the predecessor BLS
+//! The `taira-proof-export` binary converts the predecessor BLS
 //! certificate container into untrusted, current-format proof files. It never
-//! authorizes a checkpoint. Remove both Taira tools after adoption.
+//! authorizes a checkpoint. Remove the Taira tools after adoption.
 //!
 //! Minamoto retains XOR balances and SORA 2 claim rights.
 //! See `specs/account_id_commitment.md` sections 9.3.2 through 9.3.6.
@@ -39,9 +37,10 @@
 //!
 //! TODO: delete this crate after Minamoto's adoption. `AGENTS.md` requires
 //! every bridge or import used up to and including adoption to be deleted
-//! afterwards. The version 1 remark parser goes at the version 1 issuance end
-//! (plan step 6) if that comes first; after adoption the claim path keeps it
-//! outside this repository (section 9.3.6).
+//! afterwards. Delete the version 1 parser once the final recipient table
+//! has been reproduced and frozen (plan step 6). The independent
+//! [`iroha_claim_issuer`] library retains the approved lookup and current
+//! issuance logic. No retired decoder is needed for a restart.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
@@ -66,7 +65,6 @@ use self::predecessor::{
     predecessor_i105, predecessor_id_bytes, predecessor_non_signing_key,
 };
 
-pub mod bpng;
 pub mod predecessor;
 pub mod sora2_claim;
 pub mod xor_balances;

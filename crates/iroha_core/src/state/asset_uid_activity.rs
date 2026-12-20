@@ -68,7 +68,7 @@ pub(super) fn charge_activity(
     world: &WorldTransaction<'_, '_>,
     movement: &Movement<'_>,
     now_ms: u64,
-    activities: &mut ChargedBuffer<Activity>,
+    activities: &mut Activities,
 ) -> Result<(), Error> {
     if movement.activity == MovementActivity::RetainedCustody {
         return Ok(());

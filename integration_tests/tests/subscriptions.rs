@@ -7,7 +7,8 @@ use iroha::data_model::subscription::{
 };
 use iroha::{
     blocking::Client,
-    data_model::{Level, asset::AssetId, prelude::*},
+    client::TransactionFinalityFailure,
+    data_model::{Level, asset::AssetId, isi::error::InstructionExecutionError, prelude::*},
 };
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::metadata::Metadata;
@@ -15,7 +16,7 @@ use iroha_model_base::name::Name;
 use iroha_test_network::*;
 use iroha_test_samples::{ALICE_ID, BOB_ID, BOB_KEYPAIR};
 use iroha_torii_shared::subscriptions::{
-    SubscriptionCancelMode, SubscriptionRevision, subscription_billing_binding_key,
+    SubscriptionCancelMode, SubscriptionRevision, subscription_billing_binding_key, usage,
 };
 use ivm::{ProgramMetadata, syscalls};
 use std::{
@@ -164,7 +165,10 @@ async fn register_subscription(
         )),
     ];
     if let Some((usage_trigger_id, usage_args)) = usage {
-        let usage_program = ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE);
+        let usage_program = IvmBytecode::from_compiled(
+            usage::program(nft_id)
+                .ok_or_else(|| eyre!("cannot encode usage trigger for {nft_id}"))?,
+        );
         let usage_action = Action::new(
             Executable::Ivm(usage_program),
             Repeats::Indefinitely,
@@ -339,23 +343,30 @@ async fn subscription_scenarios() -> Result<()> {
     subscription_retry_grace_failure_marks_past_due_scenario(&network, &client).await?;
     signed_resume_after_immediate_cancel(&client).await?;
     cancel_paused_subscription_after_trigger_reuse(&client).await?;
-    delayed_charge_now_bills_once(&client, network.sync_timeout()).await
+    delayed_charge_now_bills_once(&client, network.sync_timeout()).await?;
+    delegated_usage_stays_on_enrolled_subscription(&network, &client).await
 }
 
 async fn sign_subscription_draft(
     account: &iroha::client::AccountClient,
     draft: iroha::subscriptions::SubscriptionDraft,
 ) -> Result<SignedTransaction> {
-    use iroha::{
-        client::{AccountTransactionDraft, FeeQuoteRequest},
-        subscriptions::SubscriptionDraftArtifact,
-    };
+    use iroha::subscriptions::SubscriptionDraftArtifact;
 
     assert_eq!(draft.network_id(), account.network_id());
     assert_eq!(draft.authority(), account.authority());
     let SubscriptionDraftArtifact::Instructions(instructions) = draft.into_artifact() else {
         return Err(eyre!("expected subscription instructions"));
     };
+    sign_subscription_instructions(account, instructions).await
+}
+
+async fn sign_subscription_instructions(
+    account: &iroha::client::AccountClient,
+    instructions: Vec<InstructionBox>,
+) -> Result<SignedTransaction> {
+    use iroha::client::{AccountTransactionDraft, FeeQuoteRequest};
+
     let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
         instructions,
         FeePaymentIntent::authority(Vec::new(), None),
@@ -371,6 +382,201 @@ async fn sign_subscription_draft(
     );
     payload.fee_payment = quote.intent;
     Ok(account.sign_transaction(payload)?)
+}
+
+async fn register_metered_plan(client: &Client, unit: &Name) -> Result<AssetDefinitionId> {
+    use iroha::data_model::asset::AssetBalancePolicy;
+
+    let domain = DomainId::try_new("wonderland", "universal")?;
+    let id = AssetDefinitionId::derive_from_components(domain.clone(), "metered_plan".parse()?);
+    let plan = SubscriptionPlan {
+        provider: BOB_ID.clone(),
+        billing: SubscriptionBilling {
+            cadence: SubscriptionCadence::FixedPeriod(SubscriptionFixedPeriodCadence {
+                period_ms: 3_600_000,
+            }),
+            bill_for: SubscriptionBillFor::PreviousPeriod,
+            retry_backoff_ms: 60_000,
+            max_failures: 3,
+            grace_ms: 0,
+        },
+        pricing: SubscriptionPricing::Usage(SubscriptionUsagePricing {
+            unit_price: Quantity::from(2_u32),
+            unit_key: unit.clone(),
+            // The arrears scenario already registered the charge asset.
+            asset_definition: AssetDefinitionId::derive_from_components(
+                domain.clone(),
+                "usd".parse()?,
+            ),
+        }),
+    };
+    let owner = client.account_client().authority().clone();
+    let instructions: Vec<InstructionBox> = vec![
+        Register::asset_definition(AssetDefinition::numeric(
+            id.clone(),
+            "metered_plan".to_owned(),
+            AssetBalancePolicy::Global,
+            Some(domain),
+        ))
+        .into(),
+        SetKeyValue::asset_definition(
+            id.clone(),
+            SUBSCRIPTION_PLAN_METADATA_KEY.parse()?,
+            Json::new(plan),
+        )
+        .into(),
+        Transfer::asset_definition(owner, id.clone(), BOB_ID.clone()).into(),
+    ];
+    run_on_dedicated_thread({
+        let client = client.clone();
+        move || client.submit_all(instructions, FeePaymentIntent::authority(Vec::new(), None))
+    })
+    .await??;
+    Ok(id)
+}
+
+async fn create_metered_subscription(
+    account: &iroha::client::AccountClient,
+    plan: &AssetDefinitionId,
+    id: &NftId,
+    trigger: &TriggerId,
+    grant: bool,
+) -> Result<SubscriptionState> {
+    use iroha::subscriptions::SubscriptionCreate;
+
+    let create = account
+        .subscriptions()
+        .prepare(&SubscriptionCreate {
+            subscription_id: id.clone(),
+            plan_id: plan.clone(),
+            billing_trigger_id: None,
+            usage_trigger_id: Some(trigger.clone()),
+            first_charge_ms: None,
+            grant_usage_to_provider: Some(grant),
+        })
+        .await?;
+    let initial = create
+        .resulting_subscription()
+        .expect("initial usage state")
+        .clone();
+    assert_eq!(&initial.provider, &*BOB_ID);
+    assert_eq!(&initial.subscriber, account.authority());
+    assert!(initial.usage_accumulated.is_empty());
+    let signed = sign_subscription_draft(account, create).await?;
+    account.submit_transaction_and_wait(&signed).await?;
+    let recorder = account
+        .query_single(FindTriggerById::new(trigger.clone()))
+        .await?;
+    assert_eq!(recorder.action().authority(), account.authority());
+    assert_eq!(recorder.action().repeats(), Repeats::Indefinitely);
+    let Executable::Ivm(code) = recorder.action().executable() else {
+        return Err(eyre!("expected usage program on {trigger}"));
+    };
+    assert_eq!(usage::inspect(code.as_ref()).as_ref(), Some(id));
+    Ok(initial)
+}
+
+async fn committed_meter(
+    subscriber: &iroha::client::AccountClient,
+    id: &NftId,
+    expected: SubscriptionState,
+) -> Result<Nft> {
+    let nft = subscriber
+        .query_single(FindNftById::new(id.clone()))
+        .await?;
+    assert_eq!(nft.id(), id);
+    assert_eq!(nft.owned_by(), subscriber.authority());
+    let mut metadata = Metadata::default();
+    metadata.insert(SUBSCRIPTION_METADATA_KEY.parse()?, Json::new(expected));
+    metadata.insert(SubscriptionRevision::INITIAL.key(), Json::new(true));
+    assert_eq!(nft.content(), &metadata);
+    Ok(nft)
+}
+
+async fn delegated_usage_stays_on_enrolled_subscription(
+    network: &sandbox::SerializedNetwork,
+    client: &Client,
+) -> Result<()> {
+    use iroha::subscriptions::{SubscriptionDraftArtifact, SubscriptionUsage};
+
+    // Keep both signers on the validator used by network.client().
+    let bob = network.peers()[0].client_for(&BOB_ID, BOB_KEYPAIR.private_key().clone());
+    let provider = bob.account_client();
+    let subscriber = client.account_client();
+    assert_ne!(provider.authority(), subscriber.authority());
+    let unit: Name = "requests".parse()?;
+    let plan = register_metered_plan(client, &unit).await?;
+    let first: NftId = "meter_one$wonderland.universal".parse()?;
+    let second: NftId = "meter_two$wonderland.universal".parse()?;
+    let trigger: TriggerId = "record_meter_one".parse()?;
+    let mut recorded =
+        create_metered_subscription(subscriber, &plan, &first, &trigger, true).await?;
+    let untouched = create_metered_subscription(
+        subscriber,
+        &plan,
+        &second,
+        &"record_meter_two".parse()?,
+        false,
+    )
+    .await?;
+
+    let usage = SubscriptionUsage {
+        unit_key: unit.clone(),
+        delta: Quantity::from(3_u32),
+        usage_trigger_id: Some(trigger.clone()),
+    };
+    let draft = provider
+        .subscriptions()
+        .prepare_usage(&first, &usage)
+        .await?;
+    assert_eq!(draft.network_id(), provider.network_id());
+    assert_eq!(draft.authority(), provider.authority());
+    let SubscriptionDraftArtifact::Payload(payload) = draft.into_artifact() else {
+        return Err(eyre!("expected a quoted usage payload"));
+    };
+    let signed = provider.sign_transaction(*payload)?;
+    provider.submit_transaction_and_wait(&signed).await?;
+    recorded
+        .usage_accumulated
+        .insert(unit.clone(), usage.delta.clone());
+
+    let snapshots = [
+        committed_meter(subscriber, &first, recorded).await?,
+        committed_meter(subscriber, &second, untouched).await?,
+    ];
+
+    // The provider has permission to invoke this trigger. Only the NFT in
+    // the argument changes. Both subscriptions have the same owner and unit.
+    let wrong = ExecuteTrigger::new(trigger).with_args(SubscriptionUsageDelta {
+        subscription_nft_id: second,
+        unit_key: unit,
+        delta: usage.delta,
+    });
+    let signed = sign_subscription_instructions(provider, vec![wrong.into()]).await?;
+    let hash = signed.hash();
+    let error = run_on_dedicated_thread(move || bob.submit_transaction_and_wait(&signed))
+        .await?
+        .expect_err("a usage grant must be confined to the enrolled subscription");
+    let failure = error
+        .downcast_ref::<TransactionFinalityFailure>()
+        .ok_or_else(|| eyre!("missing state-resolved usage rejection: {error:?}"))?;
+    failure.validate_for_hash(hash)?;
+    assert_eq!(failure.response().status.kind, "Rejected");
+    assert!(
+        error.chain().any(|cause| matches!(
+            cause.downcast_ref::<InstructionExecutionError>(),
+            Some(InstructionExecutionError::Conversion(reason)) if reason.contains("AssertionFailed")
+        )),
+        "unexpected usage rejection: {error:?}"
+    );
+    for before in snapshots {
+        let after = subscriber
+            .query_single(FindNftById::new(before.id().clone()))
+            .await?;
+        assert_eq!(after.owned_by(), before.owned_by());
+        assert_eq!(after.content(), before.content());
+    }
+    Ok(())
 }
 
 async fn create_fixed_subscription(
@@ -408,11 +614,7 @@ async fn create_fixed_subscription(
 }
 
 async fn signed_resume_after_immediate_cancel(client: &Client) -> Result<()> {
-    use iroha::{
-        client::TransactionFinalityFailure,
-        data_model::{isi::error::InstructionExecutionError, query::error::FindError},
-        query::AsyncQueryBuilderExt as _,
-    };
+    use iroha::{data_model::query::error::FindError, query::AsyncQueryBuilderExt as _};
 
     let account = client.account_client();
     let subscriptions = account.subscriptions();
@@ -676,6 +878,11 @@ async fn delayed_charge_now_bills_once(client: &Client, sync_timeout: Duration) 
     );
     assert_billing_binding(&pending, &id);
 
+    // Sign before the callback. Billing will change the invoice and advance
+    // the schedule while preserving the owner revision and trigger binding.
+    let old_pause = account.subscriptions().prepare_pause(&id).await?;
+    let old_pause = sign_subscription_draft(account, old_pause).await?;
+
     tick_block(client).await?;
     let billed = account.query_single(FindNftById::new(id.clone())).await?;
     let invoice: SubscriptionInvoice = billed
@@ -715,6 +922,26 @@ async fn delayed_charge_now_bills_once(client: &Client, sync_timeout: Duration) 
         &EventFilterBox::Time(TimeEventFilter::new(ExecutionTime::Schedule(
             TimeSchedule::starting_at(Duration::from_millis(next)),
         )))
+    );
+
+    let hash = old_pause.hash();
+    let error = run_on_dedicated_thread({
+        let client = client.clone();
+        move || client.submit_transaction_and_wait(&old_pause)
+    })
+    .await?
+    .expect_err("a pause signed before payment cannot overwrite the paid period");
+    let failure = error
+        .downcast_ref::<TransactionFinalityFailure>()
+        .ok_or_else(|| eyre!("missing state-resolved pause rejection: {error:?}"))?;
+    failure.validate_for_hash(hash)?;
+    assert_eq!(failure.response().status.kind, "Rejected");
+    assert!(
+        error.chain().any(|cause| matches!(
+            cause.downcast_ref::<InstructionExecutionError>(),
+            Some(InstructionExecutionError::Conversion(reason)) if reason.contains("AssertionFailed")
+        )),
+        "unexpected pause rejection: {error:?}"
     );
 
     tick_block(client).await?;

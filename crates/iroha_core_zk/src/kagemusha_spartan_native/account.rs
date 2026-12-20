@@ -410,10 +410,10 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
         pins: &pq::Pins<'_>,
         request: &[u8],
         signature: &[u8],
-    ) -> Result<native::PreparedOperation, ProviderError> {
+    ) -> Result<PreparedReview, ProviderError> {
         self.require_pq_original(slot, pins.payer_credential())?;
         pq::verify_request(&self.parameters, pins, request, signature).map_err(provider_error)?;
-        self.wallet_prepare_send(slot, request)
+        self.wallet_prepare_send(slot, request).map(PreparedReview)
     }
 
     /// Verify both ML-DSA endorsements, the exact durable Request and the
@@ -429,7 +429,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
         request_id: &[u8; 32],
         request: (&[u8], &[u8]),
         payment: (&[u8], &[u8]),
-    ) -> Result<native::PreparedOperation, ProviderError> {
+    ) -> Result<PreparedReview, ProviderError> {
         self.require_pq_original(slot, pins.receiver_credential())?;
         if *request_id == [0; 32] || self.issued_request_wire(slot, request_id)? != request.0 {
             return Err(rejected("Spartan PQ hosted Request"));
@@ -445,6 +445,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
         )
         .map_err(provider_error)?;
         self.wallet_prepare_receive(slot, request_id, verified.exact_bytes())
+            .map(PreparedReview)
     }
 
     pub(super) fn require_account(
@@ -481,7 +482,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     pub fn reviewed_asset_scale(
         &self,
         slot: &Slot,
-        capsule: &RecoveryCapsule,
+        ReviewCapsule(capsule): &ReviewCapsule,
     ) -> Result<u8, ProviderError> {
         self.require_account_wallet(capsule.wallet())?;
         self.account_asset_scale(slot, capsule.asset())

@@ -26,7 +26,7 @@ pub fn run(args: &Args, output: impl Write, errors: impl Write, i18n: Localizer)
     };
     let command_args = match command {
         DataspaceCommand::Plan(args)
-        | DataspaceCommand::Apply(args)
+        | DataspaceCommand::Apply { args, .. }
         | DataspaceCommand::Status(args) => args,
         DataspaceCommand::ExportProfile(_) | DataspaceCommand::VerifyAuthority(_) => {
             bail!("profile export must use the credential-free dispatcher")
@@ -44,6 +44,7 @@ pub fn run(args: &Args, output: impl Write, errors: impl Write, i18n: Localizer)
     let trust: DeploymentTrustV1 =
         norito::json::from_slice(&trust_input.bytes).wrap_err("invalid public trust profile")?;
     let network_id = trusted_network(&trust)?;
+    let parent = trust.admit_parent(&endpoint)?;
     command.verification_origins(&trust)?;
     if definition
         .dataspace
@@ -93,7 +94,13 @@ pub fn run(args: &Args, output: impl Write, errors: impl Write, i18n: Localizer)
     };
     definition_input.revalidate()?;
     trust_input.revalidate()?;
-    taira_dataspace_deploy::run_definition(&mut context, command, &definition, trust)
+    taira_dataspace_deploy::run_definition(
+        &mut context,
+        command,
+        &definition,
+        trust,
+        parent.as_ref(),
+    )
 }
 
 /// Fail closed on platforms without the required direct-file custody primitives.
@@ -343,6 +350,7 @@ mod tests {
             })
             .collect();
         let mut trust = DeploymentTrustV1 {
+            parent_tls: None,
             chain: "explicit-selected-chain".into(),
             account_chain_discriminant: 901,
             genesis_public_key: signer.public_key().clone(),

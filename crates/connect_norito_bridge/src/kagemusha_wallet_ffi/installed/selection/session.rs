@@ -7,9 +7,7 @@ use p256::{
 use zeroize::Zeroizing;
 
 mod boi;
-mod bpng;
 pub(super) use boi::{Authority as BoiAuthority, authorities as boi_authorities};
-pub(super) use bpng::{Authority as BpngAuthority, authority as bpng_authority};
 
 const FIS: [&str; 6] = ["anz", "bred", "bsp", "ezipei", "m-selen", "pob"];
 const FIELDS: &[&str] = &[
@@ -355,7 +353,6 @@ pub(crate) struct Session {
     proof: Zeroizing<Vec<u8>>,
     root: Vec<u8>,
     // CBSI renewal cannot switch the signed registered device or its bound DPoP key.
-    // BPNG has its separately authenticated registered-device request proof at Core.
     device_binding: Option<(String, String)>,
     pub(crate) config: iroha_core_zk::kagemusha_wallet_enrollment_v1::EnrollmentConfigV1,
 }
@@ -381,9 +378,6 @@ impl Selection {
         android: bool,
         originals: [&[u8]; 3],
     ) -> Result<Session> {
-        if let Some(selected) = &self.bpng_session {
-            return bpng::authenticate(self, selected, android, originals);
-        }
         if !self.boi_sessions.is_empty() {
             return boi::authenticate(self, &self.boi_sessions, android, originals);
         }

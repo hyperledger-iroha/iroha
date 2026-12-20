@@ -155,14 +155,13 @@ python3 scripts/taira_devnet.py up \
   --full-doctor
 ```
 
-The diagnostic uses the same-revision `iroha` CLI and the same three standard
-devnet binaries (`kagami`, `iroha3d_taira`, and `iroha`). The command requires
-Linux/AArch64, uid 0, KVM API version 12, and the canonical locked Inrou
-identities before it builds or replaces a cohort. The mandatory
-`--inrou-canary-dir <owner-only-workspace>` path builds `sorafs-node`, preseeds
-the exact guest and bundle commitments into four disjoint stores, and proves
-four hosted replicas plus the authoritative route. `--full-doctor` adds the
-broader public product-route surface to that qualification.
+The rehearsal requires Linux x86_64, uid 0, KVM API version 12 and the canonical
+locked Inrou identities before it builds or replaces a cohort. It builds
+`kagami`, `iroha3d_taira`, `iroha`, `sorafs-node` and `attachment_sanitizer`
+from the same revision. The required `--inrou-canary-dir <owner-only-workspace>`
+supplies guest and bundle inputs for four separate stores. The harness verifies
+all four hosted replicas and their authoritative route. `--full-doctor` adds
+read-only checks of the broader public product routes.
 
 This optional local diagnostic is not public-ingress qualification. Run the
 same-revision `iroha taira doctor` directly against a public ingress when

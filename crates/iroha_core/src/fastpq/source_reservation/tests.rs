@@ -51,7 +51,11 @@ pub(super) fn assert_consistent(tx: &ReservationTransaction<'_>) {
         };
         let mut local_sums = [0_u128; 3];
         let mut local_maxima = BTreeMap::new();
-        for slot in owner.slots.values() {
+        for index in 0..owner.slots.len() {
+            let slot = owner
+                .slots
+                .get(u64::try_from(index).unwrap())
+                .expect("live slot IDs form a dense prefix");
             local.transcripts += slot.usage.transcripts;
             local.deltas += slot.usage.deltas;
             local_sums[0] += u128::from(slot.usage.input_bytes);
@@ -64,7 +68,19 @@ pub(super) fn assert_consistent(tx: &ReservationTransaction<'_>) {
         local.input_transcript_bytes = local_sums[0].try_into().unwrap();
         local.total_statement_bytes = local_sums[1].try_into().unwrap();
         assert_eq!(owner.usage, local);
-        assert_eq!(owner.maxima, local_maxima);
+        match &owner.slots {
+            OwnerSlots::Empty => assert!(local_maxima.is_empty()),
+            OwnerSlots::One(slot) => {
+                assert_eq!(
+                    local_maxima,
+                    BTreeMap::from([(slot.usage.statement_bytes, 1)])
+                );
+            }
+            OwnerSlots::Many { slots, maxima } => {
+                assert!(slots.len() >= 2);
+                assert_eq!(maxima, &local_maxima);
+            }
+        }
         block.executed_entries += 1;
         block.transcripts += local.transcripts;
         sum[0] += u128::from(local.deltas);
@@ -78,6 +94,75 @@ pub(super) fn assert_consistent(tx: &ReservationTransaction<'_>) {
     block.total_statement_bytes = sum[2].try_into().unwrap();
     assert_eq!(tx.usage(), block);
     assert_eq!(tx.ledger.maxima, maxima);
+}
+
+#[test]
+fn singleton_promotion_and_rollback_preserve_slot_identity_and_duplicate_maxima() {
+    let mut ledger = ledger();
+    let mut tx = ledger.transaction(context()).unwrap();
+    let owner = tx.open_owner().unwrap();
+    let empty = tx.checkpoint();
+    let first = tx.reserve(&owner, occurrence(1, 2, 40)).unwrap();
+    assert_eq!(first.id, 0);
+    let singleton = tx.checkpoint();
+    let usage = tx.usage();
+    let generation = tx.ledger.next_generation;
+    assert!(matches!(
+        tx.reserve(&owner, occurrence(1, 2, 1001)),
+        Err(ReservationError::Intrinsic { .. })
+    ));
+    assert_eq!(tx.usage(), usage);
+    assert_eq!(tx.ledger.next_generation, generation);
+    assert!(matches!(
+        tx.validate_owner(&owner).unwrap().slots,
+        OwnerSlots::One(_)
+    ));
+    assert_consistent(&tx);
+
+    let second = tx.reserve(&owner, occurrence(2, 4, 40)).unwrap();
+    let changed = tx.replace(&owner, &first, occurrence(1, 1, 8)).unwrap();
+    assert_eq!(tx.usage().max_statement_bytes, 40);
+    assert!(matches!(
+        tx.validate_owner(&owner).unwrap().slots,
+        OwnerSlots::Many { .. }
+    ));
+    assert_consistent(&tx);
+
+    assert_eq!(tx.rollback(&singleton).unwrap(), usage);
+    assert!(matches!(
+        tx.validate_owner(&owner).unwrap().slots,
+        OwnerSlots::One(_)
+    ));
+    assert!(tx.validate_slot(&owner, &first).is_ok());
+    assert!(tx.validate_slot(&owner, &changed).is_err());
+    let reused = tx.reserve(&owner, occurrence(2, 4, 50)).unwrap();
+    assert_eq!(second.id, reused.id);
+    assert_ne!(second.generation, reused.generation);
+    invariant(
+        tx.replace(&owner, &second, occurrence(1, 1, 3))
+            .unwrap_err(),
+        ReservationInvariant::StaleSlot,
+    );
+    assert_consistent(&tx);
+    tx.rollback(&empty).unwrap();
+    assert!(matches!(
+        tx.validate_owner(&owner).unwrap().slots,
+        OwnerSlots::Empty
+    ));
+    let new_first = tx.reserve(&owner, occurrence(1, 2, 40)).unwrap();
+    assert_eq!(new_first.id, first.id);
+    assert_ne!(new_first.generation, first.generation);
+    assert!(tx.validate_slot(&owner, &first).is_err());
+    assert_consistent(&tx);
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn inline_slots_fit_the_previous_owner_storage() {
+    let original = size_of::<u64>() // next slot
+        + size_of::<BTreeMap<u64, SlotState>>()
+        + size_of::<BTreeMap<u64, u64>>();
+    assert!(size_of::<OwnerSlots>() <= original);
 }
 
 #[test]
@@ -267,6 +352,72 @@ fn checkpoint_rollback_restores_old_handles_without_reviving_discarded_generatio
         tx.rollback(&(future_checkpoint)).unwrap_err(),
         ReservationInvariant::StaleCheckpoint,
     );
+    assert_consistent(&tx);
+    tx.commit();
+}
+
+#[test]
+fn paged_owners_restore_exact_generations_across_boundaries() {
+    let mut limits = generous();
+    limits.executed_entries = (3 * OWNERS_PER_PAGE) as u64;
+    let mut ledger = ReservationLedger::new(
+        context(),
+        ReservationPolicy {
+            intrinsic: limits,
+            block: limits,
+        },
+    )
+    .unwrap();
+    let mut tx = ledger.transaction(context()).unwrap();
+    let mut stable = Vec::new();
+    for _ in 0..OWNERS_PER_PAGE - 1 {
+        stable.push(tx.open_owner().unwrap());
+    }
+    let marker = tx.checkpoint();
+    let mut discarded = Vec::new();
+    for _ in 0..OWNERS_PER_PAGE + 2 {
+        let owner = tx.open_owner().unwrap();
+        let slot = tx.reserve(&owner, occurrence(1, 2, 3)).unwrap();
+        discarded.push((owner, slot));
+    }
+    let abandoned = tx.checkpoint();
+    assert_eq!(tx.ledger.owners.pages.len(), 3);
+    tx.rollback(&marker).unwrap();
+    assert_eq!(tx.ledger.owners.pages.len(), 1);
+    for (old, slot) in discarded {
+        let current = tx.open_owner().unwrap();
+        assert_eq!(old.binding.row, current.binding.row);
+        assert_ne!(old.binding.generation, current.binding.generation);
+        invariant(
+            tx.owner_usage(&old).unwrap_err(),
+            ReservationInvariant::StaleOwner,
+        );
+        tx.reserve(&current, occurrence(1, 2, 3)).unwrap();
+        invariant(
+            tx.replace(&current, &slot, occurrence(1, 2, 3))
+                .unwrap_err(),
+            ReservationInvariant::ForeignSlotOwner,
+        );
+    }
+    invariant(
+        tx.rollback(&abandoned).unwrap_err(),
+        ReservationInvariant::StaleCheckpoint,
+    );
+    for owner in &stable {
+        assert_eq!(tx.owner_usage(owner).unwrap().transcripts, 0);
+    }
+    assert_consistent(&tx);
+    tx.commit();
+    assert_eq!(ledger.spare.capacity(), 0);
+    let usage = ledger.usage();
+    let mut tx = ledger.transaction(context()).unwrap();
+    tx.reserve(&stable[0], occurrence(1, 2, 4)).unwrap();
+    let backing = tx.journal.as_ptr();
+    drop(tx);
+    assert_eq!(ledger.usage(), usage);
+    let tx = ledger.transaction(context()).unwrap();
+    assert_eq!(tx.journal.as_ptr(), backing);
+    assert!(tx.journal.is_empty());
     assert_consistent(&tx);
     tx.commit();
 }

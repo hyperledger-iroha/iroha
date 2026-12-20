@@ -208,7 +208,7 @@ so decoders must also verify the tagged ML-DSA representation against the
 result codec. Deployment still requires coordinated decoder qualification.
 Recompile and re-sign contracts
 for the selected host profile before activation.
-Before C10 activation the rollout also covers BPNG and CBSI consumers of certified block
+Before C10 activation the rollout also covers all application consumers of certified block
 output and transaction proofs. The opt-in event subprotocol `iroha.events.c10.norito.v1`
 uses a single `EventSubscriptionC10V1` and sends `EventMessageC10V1` for matching certified
 Network executions on the authenticated events WebSocket.

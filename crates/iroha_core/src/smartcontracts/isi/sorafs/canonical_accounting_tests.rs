@@ -190,17 +190,24 @@ fn pin_accounting_key_ignores_ambient_norito_layout() {
         hex::encode(blake3_hash(&canonical).as_bytes()),
     ))
     .expect("expected authority accounting key");
+    // AccountId is a fixed 50-byte commitment. A structured usage record
+    // makes an alternate caller layout observable before and after hashing.
+    let usage = PinResourceUsage {
+        manifest_count: 7,
+        content_bytes: 9_876_543,
+    };
+    let canonical_usage = norito::encode_canonical(&usage).expect("canonical usage");
+    let mut distinct_layout = false;
     for flags in 0..=u8::MAX {
         if norito::core::validate_header_flags(flags).is_err() {
             continue;
         }
         let _ambient = norito::core::DecodeFlagsGuard::enter(flags);
-        let before = norito::to_bytes(&authority).expect("ambient account identity");
-        // An account ID is 50 fixed bytes (`specs/account_id_commitment.md` section 2), so no
-        // ambient layout changes the identity the key hashes.
+        let before = norito::to_bytes(&usage).expect("ambient usage");
+        distinct_layout |= before != canonical_usage;
         assert_eq!(
-            before, canonical,
-            "account identity bytes are layout-independent"
+            norito::to_bytes(&authority).expect("ambient account identity"),
+            canonical
         );
         assert_eq!(
             pin_authority_usage_key(&authority).expect("accounting key"),
@@ -210,11 +217,10 @@ fn pin_accounting_key_ignores_ambient_norito_layout() {
             pin_authority_usage_key(&bob()).expect("different authority key"),
             expected
         );
-        assert_eq!(
-            norito::to_bytes(&authority).expect("restored layout"),
-            before
-        );
+        assert_eq!(norito::core::get_decode_flags(), flags);
+        assert_eq!(norito::to_bytes(&usage).expect("restored layout"), before);
     }
+    assert!(distinct_layout);
 }
 
 #[test]
