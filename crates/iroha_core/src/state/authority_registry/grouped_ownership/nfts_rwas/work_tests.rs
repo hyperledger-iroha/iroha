@@ -295,7 +295,8 @@ fn borrowed_account_geometry_prepays_one_commitment_per_operand() {
     let protocol = AccountId::protocol(protocol_domains::NFT_CUSTODY, &[b"owner work"]);
     exact_equality(&*ALICE_ID, &wide, 100, false);
     exact_equality(&wide, &protocol, 100, false);
-    for id in [&*ALICE_ID, &wide, &protocol] {
+    let unassigned = unassigned_curve_account();
+    for id in [&*ALICE_ID, &wide, &protocol, &unassigned] {
         exact_equality(id, id, 100, true);
         let mut admissions = Vec::new();
         assert_eq!(
@@ -555,23 +556,25 @@ fn changed_original_sources_precede_stable_work_or_corruption_results() {
 }
 #[test]
 fn unused_record_fields_and_unknown_accounts_domains_add_no_authority() {
-    let mut world = fixture();
-    let unknown = AccountId::protocol(protocol_domains::NFT_CUSTODY, &[b"unknown owner"]);
-    let mut nft = world.nfts.view().get(&nft_id()).unwrap().clone();
-    nft.owned_by = unknown.clone();
-    let mut rwa = world.rwas.view().get(&rwa_id()).unwrap().clone();
-    rwa.owned_by = unknown;
-    rwa.quantity = iroha_primitives::numeric::Quantity::zero();
-    rwa.primary_reference = String::new();
-    rwa.controls.freeze_enabled = false;
-    world.accounts = Storage::default();
-    world.domains = Storage::default();
-    world.nfts.insert(nft_id(), nft);
-    world.rwas.insert(rwa_id(), rwa);
-    world.rebuild_nft_owner_index();
-    world.rebuild_rwa_indexes();
-    assert_eq!(check(&world, false), Ok(()));
-    assert_eq!(check(&world, true), Ok(()));
+    let protocol = AccountId::protocol(protocol_domains::NFT_CUSTODY, &[b"unknown owner"]);
+    for unknown in [protocol, unassigned_curve_account()] {
+        let mut world = fixture();
+        let mut nft = world.nfts.view().get(&nft_id()).unwrap().clone();
+        nft.owned_by = unknown.clone();
+        let mut rwa = world.rwas.view().get(&rwa_id()).unwrap().clone();
+        rwa.owned_by = unknown;
+        rwa.quantity = iroha_primitives::numeric::Quantity::zero();
+        rwa.primary_reference = String::new();
+        rwa.controls.freeze_enabled = false;
+        world.accounts = Storage::default();
+        world.domains = Storage::default();
+        world.nfts.insert(nft_id(), nft);
+        world.rwas.insert(rwa_id(), rwa);
+        world.rebuild_nft_owner_index();
+        world.rebuild_rwa_indexes();
+        assert_eq!(check(&world, false), Ok(()));
+        assert_eq!(check(&world, true), Ok(()));
+    }
     let source = include_str!("../nfts_rwas.rs");
     let source = source.split("#[cfg(test)]").next().unwrap();
     for retired in [

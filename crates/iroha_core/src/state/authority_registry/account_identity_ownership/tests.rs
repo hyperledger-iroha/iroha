@@ -487,11 +487,16 @@ fn full_reverse_opaque_tail_and_fixed_multisig_id_geometry_are_admitted() {
         Some(IdentityOwnershipError::WorkLimit)
     );
     without_allocations(|| CheckedAccountIdentities::capture(&world, 1388)).unwrap();
+    let protocol = AccountId::protocol(
+        iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
+        &[b"identity comparison"],
+    );
     let exact = 2 * 50;
     for (left, right) in [
         (ALICE_ID.clone(), BOB_ID.clone()),
         (ALICE_ID.clone(), owner.clone()),
         (owner.clone(), owner),
+        (protocol.clone(), protocol),
     ] {
         assert_eq!(
             without_allocations(|| equal(&left, &right, &mut Work(exact - 1))),
@@ -510,6 +515,15 @@ fn protocol_account_identity_requires_exact_membership_without_a_signing_key() {
         iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
         &[b"account identity ownership"],
     );
+    assert_exact_identity_membership(owner);
+}
+
+#[test]
+fn unassigned_curve_commitment_keeps_exact_membership_without_key_admission() {
+    assert_exact_identity_membership(unassigned_curve_account());
+}
+
+fn assert_exact_identity_membership(owner: AccountId) {
     let mut world = World::default();
     world
         .accounts

@@ -79,9 +79,13 @@ impl<'world> CheckedRepoAgreements<'world> {
     }
 }
 
-/// Fifteen-byte Name and three 50-byte participant IDs on both images, no undo.
-/// This local scheduling reference is neither a validity limit nor a worst-case bound.
-pub(in crate::state) const REPO_AGREEMENT_WORK_PER_ROW: u64 = 1588;
+/// A 15-byte name with all three participants in both images without undo.
+/// Each group pays eight advances and eight complete pair widths. Four custodian
+/// projections also pay for the option. This is a local scheduling reference.
+pub(in crate::state) const REPO_AGREEMENT_WORK_PER_ROW: u64 = {
+    let account = iroha_data_model::account::commitment::ACCOUNT_ID_LEN as u64;
+    3 * (8 + 8 * (account + 15)) + 4
+};
 
 struct RepoWork(u64);
 impl RepoWork {

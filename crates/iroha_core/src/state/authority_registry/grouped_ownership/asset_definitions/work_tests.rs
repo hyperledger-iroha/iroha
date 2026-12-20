@@ -240,6 +240,15 @@ fn asset_id_domain_commitment_policy_and_count_geometry_preserve_typed_refusal()
 fn malformed_typed_identity_and_unused_policy_fields_add_no_validity_rule() {
     let mut owner = ALICE_ID.clone();
     owner.zeroize_for_confidential_discard();
+    assert_unused_policy_fields_are_ignored(owner);
+}
+
+#[test]
+fn unassigned_curve_and_unused_policy_fields_add_no_validity_rule() {
+    assert_unused_policy_fields_are_ignored(unassigned_curve_account());
+}
+
+fn assert_unused_policy_fields_are_ignored(owner: AccountId) {
     let mut value = reference::definition(1, &owner, false, None); // embedded id differs from stored key
     let mut policy = AssetConfidentialPolicy::transparent();
     policy.vk_set_hash = Some(Hash::new(b"unused"));

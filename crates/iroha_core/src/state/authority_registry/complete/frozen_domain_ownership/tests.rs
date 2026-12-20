@@ -300,15 +300,15 @@ fn exact_storage_key_owner_relation_has_no_account_or_embedded_id_predicate() {
         without_allocations(|| validate_original_domain_ownership(
             &original.rows,
             &original.index,
-            511
+            LIVE_WORK - 1
         )),
         Err(DomainOwnershipError::WorkLimit)
     );
     without_allocations(|| {
-        validate_original_domain_ownership(&original.rows, &original.index, 512)
+        validate_original_domain_ownership(&original.rows, &original.index, LIVE_WORK)
     })
     .unwrap();
-    let snapshot = capture(&block, limits(), 512).unwrap().unwrap();
+    let snapshot = capture(&block, limits(), LIVE_WORK).unwrap().unwrap();
     assert_equal(
         &snapshot,
         &capture_domains_table_once(&state, limits())
@@ -323,12 +323,21 @@ fn protocol_owner_equality_is_allocation_free_in_both_original_images() {
         iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
         &[b"frozen domain ownership"],
     );
+    assert_original_domain_owner_equality(&owner);
+}
+
+#[test]
+fn unassigned_curve_owner_equality_is_allocation_free_in_both_original_images() {
+    assert_original_domain_owner_equality(&unassigned_curve_account());
+}
+
+fn assert_original_domain_owner_equality(owner: &AccountId) {
     for previous in [false, true] {
         let mut state = state(one_domain());
         // Place the extra membership in exactly one original image.
         if previous {
             state.world.domains =
-                Storage::from_iter([(id("live"), Domain::new(id("live")).build(&owner))]);
+                Storage::from_iter([(id("live"), Domain::new(id("live")).build(owner))]);
             state.world.domains_by_owner = Storage::from_iter([
                 ((owner.clone(), id("live")), ()),
                 ((owner.clone(), id("ghost")), ()),
@@ -344,7 +353,7 @@ fn protocol_owner_equality_is_allocation_free_in_both_original_images() {
             block
                 .world
                 .domains
-                .insert(id("live"), Domain::new(id("live")).build(&owner));
+                .insert(id("live"), Domain::new(id("live")).build(owner));
             block
                 .world
                 .domains_by_owner

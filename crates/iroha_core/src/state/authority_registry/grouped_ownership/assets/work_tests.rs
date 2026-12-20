@@ -356,6 +356,15 @@ fn asset_group_reference_and_image_phases_keep_original_failure_precedence() {
 fn retained_malformed_keys_and_unused_values_add_no_asset_authority() {
     let mut account = ALICE_ID.clone();
     account.zeroize_for_confidential_discard();
+    assert_unused_asset_values_are_ignored(&account);
+}
+
+#[test]
+fn unassigned_curve_and_unused_values_add_no_asset_authority() {
+    assert_unused_asset_values_are_ignored(&unassigned_curve_account());
+}
+
+fn assert_unused_asset_values_are_ignored(account: &AccountId) {
     let asset = AssetId::new(definition("coin"), account.clone());
     let mut world = fixture(false);
     world.accounts = Storage::default();
@@ -374,13 +383,17 @@ fn retained_malformed_keys_and_unused_values_add_no_asset_authority() {
     world.rebuild_asset_definition_indexes().unwrap();
     assert_eq!(check(&world, 16_777_216), Ok(()));
     assert_eq!(
-        equal(&account, &account, &mut AssetBalanceWork::bounded(99)),
+        equal(account, account, &mut AssetBalanceWork::bounded(99)),
         Err(GroupedOwnershipError::WorkLimit)
     );
     assert_eq!(
-        equal(&account, &account, &mut AssetBalanceWork::bounded(100)),
+        equal(account, account, &mut AssetBalanceWork::bounded(100)),
         Ok(true)
     );
+}
+
+#[test]
+fn balance_checks_do_not_use_unfunded_accessors() {
     let source = include_str!("../assets.rs");
     let source = source.split("#[cfg(test)]").next().unwrap();
     for retired in [
