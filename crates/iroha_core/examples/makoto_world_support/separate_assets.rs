@@ -5,6 +5,12 @@ use iroha_model_base::domain::DomainId;
 #[path = "role_amendment.rs"]
 mod role_amendment;
 
+#[path = "direct_scale.rs"]
+mod direct_scale;
+
+#[path = "ledger_bounds.rs"]
+mod ledger_bounds;
+
 pub(super) const INVALID_TRANSFER: &str = r#"Permission { name: "CanTransferAsset", payload: Json("null") }: Invalid permission payload (Deserialize(ExpectedObjectStart { byte: 0, line: 1, col: 1 }))"#;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -34,6 +40,8 @@ pub(super) enum Mode {
     RoleLifecycle,
     SupplyDelegation,
     TransferDelegation,
+    DirectScale,
+    LedgerBounds,
 }
 impl Mode {
     pub(super) fn parse(option: Option<&str>) -> Option<Self> {
@@ -53,6 +61,8 @@ impl Mode {
             Some("--role-amendments") => Some(Self::Amendments),
             Some("--role-entry-limit") => Some(Self::EntryLimit),
             Some("--resources") => Some(Self::Resources),
+            Some("--direct-scale") => Some(Self::DirectScale),
+            Some("--ledger-bounds") => Some(Self::LedgerBounds),
             Some("--role-scale") => Some(Self::RoleScale),
             Some("--role-verify") => Some(Self::RoleVerify),
             Some("--role-book-limit") => Some(Self::BookLimit),
@@ -223,6 +233,8 @@ pub(super) fn genesis(
             | Mode::RoleVerify
             | Mode::BookLimit
             | Mode::Resources
+            | Mode::DirectScale
+            | Mode::LedgerBounds
             | Mode::RoleLifecycle
             | Mode::TransferDelegation
             | Mode::MultiCurrency
@@ -291,6 +303,17 @@ pub(super) fn genesis(
     }
     let permissions: Vec<iroha_data_model::permission::Permission> = match mode {
         Mode::Resources => resource_genesis(cfg, business, accounts),
+        Mode::DirectScale => {
+            let mut granted = resource_genesis(cfg, business, accounts);
+            direct_scale::genesis(cfg);
+            granted.push(iroha_executor_data_model::permission::executor::CanUpgradeExecutor.into());
+            granted
+        }
+        Mode::LedgerBounds => {
+            let mut granted = resource_genesis(cfg, business, accounts);
+            ledger_bounds::genesis(cfg, &mut granted);
+            granted
+        }
         Mode::RoleScale => vec![iroha_executor_data_model::permission::role::CanManageRoles.into()],
         Mode::RoleVerify => role_amendment::verify_genesis(cfg, accounts),
         Mode::Amendments => vec![iroha_executor_data_model::permission::smart_contract::CanGrantSmartContractCodeManagement.into()],
@@ -361,7 +384,10 @@ pub(super) fn cases(
             codes,
             &out,
             Round::Fresh,
-            if matches!(mode, Mode::RoleScale | Mode::RoleVerify) {
+            if matches!(
+                mode,
+                Mode::RoleScale | Mode::RoleVerify | Mode::DirectScale | Mode::LedgerBounds
+            ) {
                 2_000_000
             } else if mode == Mode::Resources {
                 100_000
@@ -514,6 +540,12 @@ pub(super) fn cases(
     }
     if mode == Mode::RoleScale {
         return role_amendment::scale(chain, &accounts, business, publish);
+    }
+    if mode == Mode::DirectScale {
+        return direct_scale::cases(chain, &accounts, business, &funded_account(), root, publish);
+    }
+    if mode == Mode::LedgerBounds {
+        return ledger_bounds::cases(chain, &accounts, business, root, publish);
     }
     if mode == Mode::RoleVerify {
         return role_amendment::verify(chain, &accounts, business, publish);

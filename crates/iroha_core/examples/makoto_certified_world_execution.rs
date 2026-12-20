@@ -255,7 +255,7 @@ fn main() -> Result<()> {
     let contract = contract_state::selected();
     let funded = if matches!(
         env::args().nth(2).as_deref(),
-        Some("--role-scale" | "--role-verify")
+        Some("--role-scale" | "--role-verify" | "--direct-scale" | "--ledger-bounds")
     ) {
         100_000_000
     } else if registration
@@ -1549,7 +1549,24 @@ fn capture_executables<'a>(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
                 ),
-            )) if &**reason == separate_assets::INVALID_TRANSFER => 169,
+            )) if &**reason == separate_assets::INVALID_TRANSFER
+                || (reason
+                    .starts_with(r#"Permission { name: "CanTransferAsset", payload: Json("#)
+                    && reason.contains(": Invalid permission payload (")) =>
+            {
+                169
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::InvalidParameter(
+                            iroha_data_model::isi::error::InvalidParameterError::SmartContract(
+                                reason,
+                            ),
+                        ),
+                    ),
+                ),
+            )) if reason.starts_with("Migration failed: ") => 190,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
