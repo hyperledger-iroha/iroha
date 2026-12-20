@@ -59,17 +59,23 @@ const MAX_AUTHORIZATION_LIFETIME_MS: u64 = 15 * 60 * 1_000;
 const EXECUTION_SAFETY_MARGIN_MS: u64 = 5 * 60 * 1_000;
 const MAX_EXECUTION_LIFETIME_MS: u64 = 12 * 60 * 60 * 1_000;
 const MAX_CLOCK_SKEW_MS: u64 = 30_000;
+use crate::taira::RELEASE_BINARIES;
 use crate::taira_config_retirement_evidence::VALIDATOR_SLUGS;
-const VALIDATOR_ARTIFACT_ROLES: [&str; 8] = [
-    "iroha3d",
-    "iroha_cli",
-    "kagami",
-    "sorafs_node",
-    "config",
-    "genesis",
-    "genesis_hash",
-    "validator_unit",
-];
+const VALIDATOR_SUPPORT_ROLES: [&str; 4] = ["config", "genesis", "genesis_hash", "validator_unit"];
+const VALIDATOR_ARTIFACT_COUNT: usize = RELEASE_BINARIES.len() + VALIDATOR_SUPPORT_ROLES.len();
+const VALIDATOR_ARTIFACT_ROLES: [&str; VALIDATOR_ARTIFACT_COUNT] = {
+    let mut roles = [""; VALIDATOR_ARTIFACT_COUNT];
+    let mut index = 0;
+    while index < roles.len() {
+        roles[index] = if index < RELEASE_BINARIES.len() {
+            RELEASE_BINARIES[index].0
+        } else {
+            VALIDATOR_SUPPORT_ROLES[index - RELEASE_BINARIES.len()]
+        };
+        index += 1;
+    }
+    roles
+};
 // Rollback admits the prior validator runtime independently of candidate build tools.
 const OCCUPIED_VALIDATOR_ARTIFACT_ROLES: [&str; 5] = [
     "iroha3d",
@@ -2375,6 +2381,16 @@ fn validate_validator(
     revision: &RevisionV1,
     scope: QualificationScopeV1,
 ) -> Result<()> {
+    validate_validator_binding(validator, slug, revision, scope, &VALIDATOR_ARTIFACT_ROLES)
+}
+
+fn validate_validator_binding(
+    validator: &ValidatorV1,
+    slug: &str,
+    revision: &RevisionV1,
+    scope: QualificationScopeV1,
+    roles: &[&str],
+) -> Result<()> {
     if validator.slug != slug {
         return Err(eyre!("validator order is canonical; expected `{slug}`"));
     }
@@ -2408,32 +2424,21 @@ fn validate_validator(
     )?;
     validate_artifacts(
         &validator.artifacts,
-        &VALIDATOR_ARTIFACT_ROLES,
+        roles,
         &service_root,
         revision,
         BUILD_TARGET,
     )?;
     let release_root = format!("{service_root}/releases/{}", revision.commit);
-    require_remote_artifact(
-        &validator.artifacts,
-        "iroha3d",
-        &format!("{release_root}/bin/iroha3d_taira"),
-    )?;
-    require_remote_artifact(
-        &validator.artifacts,
-        "iroha_cli",
-        &format!("{release_root}/bin/iroha"),
-    )?;
-    require_remote_artifact(
-        &validator.artifacts,
-        "kagami",
-        &format!("{release_root}/bin/kagami"),
-    )?;
-    require_remote_artifact(
-        &validator.artifacts,
-        "sorafs_node",
-        &format!("{release_root}/bin/sorafs-node"),
-    )?;
+    for &(role, name, _) in RELEASE_BINARIES {
+        if roles.contains(&role) {
+            require_remote_artifact(
+                &validator.artifacts,
+                role,
+                &format!("{release_root}/bin/{name}"),
+            )?;
+        }
+    }
     require_remote_artifact(
         &validator.artifacts,
         "config",
@@ -2980,7 +2985,7 @@ fn validate_cleanup(cleanup: &CleanupV1) -> Result<()> {
 fn artifact_role_policy(role: &str) -> Result<(u16, u64)> {
     const MIB: u64 = 1024 * 1024;
     match role {
-        "iroha3d" | "iroha_cli" | "kagami" | "sorafs_node" => Ok((0o755, 512 * MIB)),
+        _ if RELEASE_BINARIES.iter().any(|entry| role == entry.0) => Ok((0o755, 512 * MIB)),
         "config" => Ok((0o600, MIB)),
         "genesis" => Ok((0o644, 64 * MIB)),
         "genesis_hash" => Ok((0o644, 65)),
@@ -3340,18 +3345,18 @@ fn validate_known_host_endpoints(endpoints: &[&EndpointV1], path: &Path) -> Resu
     })
 }
 
-fn validate_shared_validator_closure(inventory: &InventoryV1) -> Result<()> {
-    let first = &inventory.validators[0].artifacts;
-    for role in [
-        "iroha3d",
-        "iroha_cli",
-        "kagami",
-        "sorafs_node",
-        "genesis",
-        "genesis_hash",
-    ] {
+fn validate_shared_validator_artifacts(validators: &[ValidatorV1], edge: &EdgeV1) -> Result<()> {
+    let first = &validators
+        .first()
+        .ok_or_else(|| eyre!("validator cohort absent"))?
+        .artifacts;
+    for role in RELEASE_BINARIES
+        .iter()
+        .map(|entry| entry.0)
+        .chain(["genesis", "genesis_hash"])
+    {
         let expected = artifact(first, role)?;
-        for validator in inventory.validators.iter().skip(1) {
+        for validator in validators.iter().skip(1) {
             let actual = artifact(&validator.artifacts, role)?;
             if actual.sha256 != expected.sha256
                 || actual.size != expected.size
@@ -3363,8 +3368,7 @@ fn validate_shared_validator_closure(inventory: &InventoryV1) -> Result<()> {
             }
         }
     }
-    let config_hashes = inventory
-        .validators
+    let config_hashes = validators
         .iter()
         .map(|validator| artifact(&validator.artifacts, "config").map(|value| value.sha256.clone()))
         .collect::<Result<BTreeSet<_>>>()?;
@@ -3372,16 +3376,27 @@ fn validate_shared_validator_closure(inventory: &InventoryV1) -> Result<()> {
         return Err(eyre!("each validator configuration must be distinct"));
     }
     let first_cli = artifact(first, "iroha_cli")?;
-    let edge_cli = artifact(&inventory.edge.artifacts, "iroha_cli")?;
+    let edge_cli = artifact(&edge.artifacts, "iroha_cli")?;
     if first_cli.target != BUILD_TARGET
         || edge_cli.target != host_pair::NATIVE_EDGE_TARGET
         || first_cli.source_commit != edge_cli.source_commit
         || first_cli.mode != 0o755
         || edge_cli.mode != 0o755
-        || edge_cli.sha256 != inventory.hosts.native_edge.dispatcher_sha256
     {
         return Err(eyre!(
             "guest and native edge CLI artifacts must share source with their independently admitted targets"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_shared_validator_closure(inventory: &InventoryV1) -> Result<()> {
+    validate_shared_validator_artifacts(&inventory.validators, &inventory.edge)?;
+    if artifact(&inventory.edge.artifacts, "iroha_cli")?.sha256
+        != inventory.hosts.native_edge.dispatcher_sha256
+    {
+        return Err(eyre!(
+            "native edge CLI differs from the admitted dispatcher"
         ));
     }
     Ok(())
@@ -7034,7 +7049,10 @@ mod executor_model {
             })
             .expect("shared artifact sources must validate");
 
-            assert_eq!(pinned.len(), 4 * VALIDATOR_ARTIFACT_ROLES.len() + 2);
+            assert_eq!(
+                pinned.len(),
+                VALIDATOR_SLUGS.len() * VALIDATOR_ARTIFACT_ROLES.len() + EDGE_ARTIFACT_ROLES.len()
+            );
             assert_eq!(
                 pinned
                     .iter()
@@ -7048,7 +7066,11 @@ mod executor_model {
                 pinned.len(),
                 "deduplication must retain every host/role/remote-path entry"
             );
-            assert_eq!(hash_counts.len(), 16);
+            // Shared binaries and genesis pair, distinct config/unit per validator and edge inputs.
+            assert_eq!(
+                hash_counts.len(),
+                RELEASE_BINARIES.len() + 2 + 2 * VALIDATOR_SLUGS.len() + EDGE_ARTIFACT_ROLES.len()
+            );
             assert!(hash_counts.values().all(|count| *count == 1));
             let iroha3d = PathBuf::from(&inventory.validators[0].artifacts[0].local_path);
             assert_eq!(hash_counts.get(&iroha3d), Some(&1));
@@ -7598,7 +7620,13 @@ mod executor_model {
             let inventory = sample_inventory();
             let base = execution_lifetime_ms(&inventory).expect("base lifetime");
             let timeouts = &inventory.timeouts;
-            let action_seconds = 46 * timeouts.install_secs
+            let installs = inventory
+                .validators
+                .iter()
+                .map(|v| v.artifacts.len() as u64 + 3)
+                .sum::<u64>()
+                + 2;
+            let action_seconds = installs * timeouts.install_secs
                 + 4 * timeouts.stop_secs
                 + 4 * timeouts.reset_secs
                 + 2 * timeouts.preseed_secs
@@ -7625,7 +7653,7 @@ mod executor_model {
                     );
                 }};
             }
-            assert_delta!(install_secs, 46);
+            assert_delta!(install_secs, installs);
             assert_delta!(stop_secs, 4);
             assert_delta!(reset_secs, 4);
             assert_delta!(preseed_secs, 2);
@@ -7640,8 +7668,8 @@ mod executor_model {
 
             let mut boundary = inventory.clone();
             boundary.timeouts = TimeoutsV1 {
-                stop_secs: 1,
-                install_secs: 600,
+                stop_secs: 4,
+                install_secs: 418,
                 reset_secs: 1,
                 preseed_secs: 3_600,
                 start_secs: 1,
@@ -7676,7 +7704,7 @@ mod executor_model {
             assert_eq!(
                 execution_lifetime_ms(&multi_host).expect("four-host install delta")
                     - multi_host_lifetime,
-                49_000
+                (installs + 3) * 1_000
             );
         }
 
@@ -9830,6 +9858,47 @@ mod executor_model {
         }
 
         #[test]
+        fn every_guest_release_binary_is_mandatory_and_shared() {
+            let inventory = sample_inventory();
+            for (index, &(role, name, _)) in RELEASE_BINARIES.iter().enumerate() {
+                let validator = &inventory.validators[0];
+                let entry = &validator.artifacts[index];
+                assert_eq!(entry.role, role);
+                assert!(entry.remote_path.ends_with(&format!("/bin/{name}")));
+                assert_eq!(
+                    artifact_role_policy(role).unwrap(),
+                    (0o755, 512 * 1024 * 1024)
+                );
+                let mut wrong = inventory.clone();
+                wrong.validators[1].artifacts[index].sha256 = "0".repeat(64);
+                assert!(validate_shared_validator_closure(&wrong).is_err(), "{role}");
+                let mut wrong = validator.clone();
+                wrong.artifacts[index].remote_path.push_str(".other");
+                assert!(
+                    validate_validator(
+                        &wrong,
+                        &wrong.slug,
+                        &inventory.revision,
+                        inventory.qualification_scope
+                    )
+                    .is_err(),
+                    "{role}"
+                );
+                wrong.artifacts.remove(index);
+                assert!(
+                    validate_validator(
+                        &wrong,
+                        &wrong.slug,
+                        &inventory.revision,
+                        inventory.qualification_scope
+                    )
+                    .is_err(),
+                    "{role}"
+                );
+            }
+        }
+
+        #[test]
         fn retired_inventory_fields_and_seven_artifact_closure_are_rejected() {
             let inventory = sample_inventory();
             validate_inventory_structure(&inventory).expect("complete current role fixture");
@@ -10191,22 +10260,21 @@ mod executor_model {
                 .iter()
                 .map(|role| {
                     let file_name = match *role {
-                        "iroha3d" => "bin/iroha3d_taira",
-                        "iroha_cli" => "bin/iroha",
-                        "kagami" => "bin/kagami",
-                        "sorafs_node" => "bin/sorafs-node",
-                        "config" => "config/config.toml",
-                        "genesis" => "genesis/genesis.json",
-                        "genesis_hash" => "genesis/genesis.sha256",
-                        "validator_unit" => "systemd/unit",
-                        "edge_config" => "taira.conf",
-                        _ => panic!("unknown fixture artifact role"),
-                    };
-                    let file_name = if *role == "validator_unit" {
-                        let slug = Path::new(root).file_name().unwrap().to_str().unwrap();
-                        format!("systemd/iroha3d-{slug}.service")
-                    } else {
-                        file_name.to_owned()
+                        "config" => "config/config.toml".to_owned(),
+                        "genesis" => "genesis/genesis.json".to_owned(),
+                        "genesis_hash" => "genesis/genesis.sha256".to_owned(),
+                        "validator_unit" => {
+                            let slug = Path::new(root).file_name().unwrap().to_str().unwrap();
+                            format!("systemd/iroha3d-{slug}.service")
+                        }
+                        "edge_config" => "taira.conf".to_owned(),
+                        binary => {
+                            let (_, name, _) = RELEASE_BINARIES
+                                .iter()
+                                .find(|entry| entry.0 == binary)
+                                .expect("known fixture artifact role");
+                            format!("bin/{name}")
+                        }
                     };
                     // Use the same content/name projection as materialize_artifact_sources:
                     // binaries/genesis are shared, while each node's config is distinct.

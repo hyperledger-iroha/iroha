@@ -7,8 +7,8 @@ development diagnostics in the sibling .taira-testnet-build-targets/routine
 lane (override with --target-dir or TAIRA_TESTNET_CARGO_TARGET_DIR; both must agree).
 `prepare` keeps repo target/ by default, ignoring the development-only environment
 selector. The fixed default directories are created privately on first use.
-Explicit target directories must already exist. Preparation builds the four
-Linux release binaries for --target
+Explicit target directories must already exist. Preparation builds the complete
+Linux release for --target
 (x86_64-unknown-linux-gnu for OVH by default, or an explicit artifact target)
 from one fixed Git-object source capture with six jobs and captures read-only
 copies. Explicit --source-mode canonical-checkout instead compiles the selected
@@ -112,8 +112,17 @@ from taira_cargo_artifact import cargo_hash_path, cargo_open_relative
 
 # The existing explicit CLI default; helpers always receive the selected target.
 TARGET = "x86_64-unknown-linux-gnu"
-BINARIES = (("iroha3d_taira", "irohad"), ("iroha", "iroha_cli"),
-            ("sorafs-node", "sorafs_node"), ("kagami", "iroha_kagami"))
+BINARIES = (
+    ("iroha3d_taira", "irohad"),
+    ("iroha", "iroha_cli"),
+    ("sorafs-node", "sorafs_node"),
+    ("kagami", "iroha_kagami"),
+    ("attachment_sanitizer", "iroha_torii"),
+    ("iroha-taira-connect", "iroha_torii"),
+    ("taira_bootle_lantern_broker", "irohad"),
+    ("sorafs_governance_dag", "irohad"),
+    ("sorafs_external_software_signer", "irohad"),
+)
 NATIVE_RUNTIME_BINARIES = (
     ("iroha", "iroha_cli", "crates/iroha_cli/bins/Cargo.toml", "crates/iroha_cli/bins/src/bin/iroha.rs"),
     ("kagami", "iroha_kagami", "crates/iroha_kagami/Cargo.toml", "crates/iroha_kagami/src/main.rs"),
@@ -1209,8 +1218,11 @@ def build_command(root: Path, target_dir: Path, cargo: str, target: str) -> list
     command = [cargo, "zigbuild", "--config", str(root / ".cargo/config.toml"),
                "--manifest-path", str(root / "Cargo.toml"), "--target-dir", str(target_dir), "--locked", "--offline",
                "--profile", "release", "--target", target]
-    for name, package in BINARIES:
-        command.extend(("-p", package, "--bin", name))
+    for package in dict.fromkeys(package for _, package in BINARIES):
+        command.extend(("-p", package))
+    command.extend(("--features", "irohad/external-software-signer-bin"))
+    for name, _ in BINARIES:
+        command.extend(("--bin", name))
     return command
 
 

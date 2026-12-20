@@ -91,7 +91,16 @@ impl ReleaseCatalog {
                     let Some(expected) = compiled else {
                         return false;
                     };
-                    if binding.implementation != expected.implementation
+                    let owner = if crate::runtime::stock_replay::selected(selection) {
+                        self.stock
+                            .replacements
+                            .get(&expected.implementation)
+                            .copied()
+                            .unwrap_or(expected.implementation)
+                    } else {
+                        expected.implementation
+                    };
+                    if binding.implementation != owner
                         || expected.interfaces.get(wire) != Some(&binding.interface)
                     {
                         return false;

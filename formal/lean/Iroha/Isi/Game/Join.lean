@@ -55,7 +55,8 @@ def stockEntry (ctx : Ctx A) (s : Session) (who : AccountId) (a : JoinArgs) : Bo
   s.custody == ctx.crypto.custody s.network s.id s.asset && s.claims.isEmpty &&
   s.liability == s.stake * s.players.length &&
   ctx.crypto.admitted (joined ctx s who a) &&
-  (joined ctx s who a).players.all (fun p => (ctx.crypto.requirements s.manifest p.data).isSome)
+  (joined ctx s who a).players.all (fun p => (ctx.crypto.requirements s.manifest p.data).isSome) &&
+  ctx.policy.stock == .admitting
 
 def joinFunding (ctx : Ctx A) (s : Session) (who : AccountId) (a : JoinArgs) : Bool :=
   if s.profile = ctx.crypto.stockProfile then stockEntry ctx s who a

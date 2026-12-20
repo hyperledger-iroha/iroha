@@ -425,6 +425,28 @@ pub fn step(
     instruction: &InstructionBox,
     world: &crate::state::WorldTransaction<'_, '_>,
 ) -> Option<Step> {
+    if let Some(checkpoint) = instruction
+        .as_any()
+        .downcast_ref::<iroha_data_model::isi::game::CommitStockCheckpointV1>(
+    ) {
+        use iroha_data_model::game::{GamePhaseV1, stock_replay_profile_id_v1};
+        // This certificate only protects already admitted stakes. It cannot open a
+        // lobby, add a player or increase exposure. The handler still checks every signature.
+        return (super::stock_replay::selected(world.runtime_selection.get())
+            && world
+                .replay_game_sessions
+                .get(&checkpoint.session_id)
+                .is_some_and(|session| {
+                    session.profile_id == stock_replay_profile_id_v1()
+                        && matches!(
+                            session.phase,
+                            GamePhaseV1::Playing
+                                | GamePhaseV1::ForcedCommit
+                                | GamePhaseV1::SelectingCheckpoint
+                        )
+                }))
+        .then_some(Step::Complete);
+    }
     if let Some(request) = instruction.as_any().downcast_ref::<
         iroha_data_model::isi::kagemusha_wallet::spartan::UnloadKagemushaSpartanV1,
     >() {

@@ -4532,10 +4532,10 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.kwargs["pass_fds"], (77,))
             self.assertIn("iroha3d_taira", spawn.call_args.args[0])
 
-    def test_focused_four_peer_build_omits_only_unused_sorafs_shipping_binary(self):
-        shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+    def test_focused_four_peer_build_omits_only_unused_shipping_binaries(self):
+        shipping = ShippingMetadataCheckTests.shipping
         for focused, expected_names in (
-            (False, {"iroha3d", "iroha", "iroha3d_taira", "sorafs-node", "kagami"}),
+            (False, {"iroha3d", *(gate.HARNESS_TARGETS[key][1] for key in shipping)}),
             (True, {"iroha3d", "iroha", "iroha3d_taira", "kagami"}),
         ):
             events = [{"reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
@@ -4560,6 +4560,7 @@ class EarlyReleaseCheckTests(unittest.TestCase):
             self.assertEqual(built_names, expected_names)
             self.assertEqual(len(records), len(expected_names))
             self.assertEqual("-p" in command and "sorafs_node" in command, not focused)
+            self.assertEqual("irohad/external-software-signer-bin" in command, not focused)
 
     def test_beacon_fixture_broker_has_a_separate_explicit_feature_build(self):
         event = {"reason": "compiler-artifact", "target": {"name": "iroha_test_runtime_provider_broker", "kind": ["bin"]},
@@ -5716,7 +5717,8 @@ class NativeTestMetadataCheckTests(unittest.TestCase):
 class ShippingMetadataCheckTests(unittest.TestCase):
     env = NativeTestMetadataCheckTests.env
     process = NativeTestBatchBuildTests.process
-    shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami")
+    shipping = ("taira-launcher", "cli-bin", "sorafs-bin", "kagami", "attachment-sanitizer",
+                "taira-connect", "taira-broker", "sorafs-governance", "sorafs-signer")
 
     @staticmethod
     def artifact(name, *, test=False, kind="bin"):
@@ -5725,7 +5727,7 @@ class ShippingMetadataCheckTests(unittest.TestCase):
             "profile": {"test": test}, "executable": None,
             "filenames": ["/warm/production.rmeta"]}) + "\n"
 
-    def test_shipping_metadata_uses_authoritative_default_feature_binaries_and_warm_custody(self):
+    def test_shipping_metadata_uses_authoritative_binaries_and_warm_custody(self):
         root = SCRIPT.parent.parent
         self.assertEqual(gate.shipping_harnesses(root), self.shipping)
         lines = "[cargo-fast] existing warm target\n" + "".join(self.artifact(name) for name in self.shipping)
@@ -5738,10 +5740,14 @@ class ShippingMetadataCheckTests(unittest.TestCase):
             "/fixed/cargo", "--config", str(root / ".cargo/config.toml"), "check", "--keep-going",
             "--manifest-path", str(root / "Cargo.toml"), "--locked", "--offline",
             "-p", "irohad", "-p", "iroha_cli", "-p", "sorafs_node", "-p", "iroha_kagami",
+            "-p", "iroha_torii",
             "--bin", "iroha3d_taira", "--bin", "iroha", "--bin", "sorafs-node", "--bin", "kagami",
+            "--bin", "attachment_sanitizer", "--bin", "iroha-taira-connect",
+            "--bin", "taira_bootle_lantern_broker", "--bin", "sorafs_governance_dag",
+            "--bin", "sorafs_external_software_signer", "--features", "irohad/external-software-signer-bin",
             "--message-format=json-render-diagnostics",
         ])
-        for forbidden in ("--profile", "--tests", "--test", "--lib", "--all-targets", "--features",
+        for forbidden in ("--profile", "--tests", "--test", "--lib", "--all-targets",
                           "--all-features", "--no-default-features", "--target-dir", "--jobs", "-j"):
             self.assertNotIn(forbidden, spawn.call_args.args[0])
         self.assertEqual(spawn.call_args.kwargs["cwd"], "/")

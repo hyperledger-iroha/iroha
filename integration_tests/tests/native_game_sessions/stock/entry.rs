@@ -111,7 +111,7 @@ pub(super) async fn play(
     other: &KeyPair,
     evidence: Evidence<'_>,
     browser_post: bool,
-) -> Result<(GameSessionRecordV1, SignedTransaction)> {
+) -> Result<(ReplayGameSessionV1, SignedTransaction)> {
     let session_id = Hash::new(b"stock-retained-checkpoint-four-validator-gate-v1");
     let mut rules = manifest(stock_application_id_v1(), stock_replay_profile_id_v1());
     rules.payout_policy = GamePayoutPolicyV1::EqualWinnersOrRefund;
@@ -180,7 +180,7 @@ pub(super) async fn play(
     let replay = [1u8, 0].repeat(usize::try_from(RACE_MAX_TICKS_V1)?);
     let checkpoint = derive_stock_checkpoint_v1(&started, &replay)?;
     let dir = exchange.create_child("checkpoint")?;
-    let admission = iroha_data_model::game::GameAdmissionBodyV1::from_session(&started);
+    let admission = iroha_data_model::game::GameAdmissionBodyV1::from_replay_session(&started);
     dir.write_atomic(
         "unsigned.norito",
         &checkpoint.encode(),
@@ -199,7 +199,7 @@ pub(super) async fn play(
         }))?,
         PublishMode::CreateNew,
     )?;
-    let mut signed = SignedGameCheckpointV1 {
+    let mut signed = SignedStockCheckpointV1 {
         checkpoint,
         replay,
         signatures: Vec::new(),
@@ -222,7 +222,7 @@ pub(super) async fn play(
         result.winner_slots == [0] && result.terminal_tick == RACE_MAX_TICKS_V1,
         "unexpected race outcome"
     );
-    let checkpoint = CommitGameCheckpointV1 {
+    let checkpoint = CommitStockCheckpointV1 {
         session_id,
         checkpoint: signed,
         frontier: None,
@@ -263,7 +263,7 @@ impl EntryGate<'_> {
 
     async fn read(
         &mut self,
-        row: &GameSessionRecordV1,
+        row: &ReplayGameSessionV1,
         exchange: &PrivateDirectory,
         prior: Option<StockPositionV1>,
         executed: bool,
@@ -291,8 +291,8 @@ impl EntryGate<'_> {
         &mut self,
         exchange: &PrivateDirectory,
         instruction: InstructionBox,
-        before: Option<&GameSessionRecordV1>,
-    ) -> Result<(GameSessionRecordV1, SignedTransaction)> {
+        before: Option<&ReplayGameSessionV1>,
+    ) -> Result<(ReplayGameSessionV1, SignedTransaction)> {
         let session_id = self.session_id;
         let network = self.network.network_id();
         let approval = if let Some(row) = before {

@@ -626,7 +626,7 @@ impl Deployment {
 
     fn publish_race(
         &self,
-        settled: &GameSessionRecordV1,
+        settled: &ReplayGameSessionV1,
         checkpoint_tx: &SignedTransaction,
         tx: &SignedTransaction,
         recovered: &std::path::Path,
@@ -762,7 +762,7 @@ impl Deployment {
     pub(in super::super) fn entry_read(
         &self,
         exchange: &PrivateDirectory,
-        row: &GameSessionRecordV1,
+        row: &ReplayGameSessionV1,
         height: u64,
         previous: Option<StockPositionV1>,
         executed: bool,

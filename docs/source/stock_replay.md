@@ -47,9 +47,12 @@ participant data is a single cosmetic index from zero through five. Each
 account and its distinct gameplay key must use ML-DSA-65. An invitation also
 uses ML-DSA-65. This profile has no NFT or equipment path.
 
-The first-release Norito type `SignedGameCheckpointV1` ends with the required
-`replay` byte vector. Other profiles and native genesis encode an empty
-vector. A Stock certificate publishes one control byte per tick per slot,
+The [governed Stock addition](../../specs/runtime_upgrades.md#release-additions)
+activates only at the session migration cutover. The installed
+`CommitGameCheckpointV1` keeps the two-field `SignedGameCheckpointV1`.
+`CommitStockCheckpointV1` carries `SignedStockCheckpointV1` with a required
+`replay` byte vector. Migrated ordinary checkpoints and Stock genesis
+carry an empty vector. A Stock certificate publishes one control byte per tick per slot,
 in chronological order, then ascending slot order. Only the low six bits
 are used. Removed slots have zero controls. Each original driver signs the
 48-byte digest from [stock_checkpoint_message_v1](../../crates/iroha_data_model/src/game/stock.rs).
@@ -60,7 +63,7 @@ must be resolved. The forced path remains usable without a new certificate.
 
 At settlement the [adapter](../../crates/iroha_core_privacy/src/execution_proofs/stock.rs)
 reads the selected checkpoint controls and retained forced batches from
-`world.game_sessions`. It rechecks the selected certificate, genesis,
+`world.replay_game_sessions`. It rechecks the selected certificate, genesis,
 original admission, anchors and every batch and removal through the accepted
 history. Removals at a six-tick boundary count for that boundary. The first
 terminal state fixes the result. Later controls and removals remain
@@ -98,7 +101,7 @@ and the [native wallet](../../crates/iroha_wallet/src/stock.rs).
    committee, locally selected commitment scheme and exact session row.
    The baseline World accumulator requires a complete authenticated
    snapshot. Keyed State uses one membership witness at the bare Norito
-   session key in `world.game_sessions`. A mirror cannot choose the scheme. It derives a proposal
+   session key in `world.replay_game_sessions`. A mirror cannot choose the scheme. It derives a proposal
    from a terminal race or replays a settled race and checks its receipt,
    original awards and unpaid liability. Both validator and wallet perform
    this step locally.

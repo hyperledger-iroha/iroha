@@ -14,9 +14,9 @@ The helper resolves existing path components without following symlinks; missing
 destination directories use their nearest existing directory's filesystem.
 
 The native inventory requires an explicit `qualification_scope`. For
-`core_testnet`, the fresh topology is **3A + explicit headroom**. All 34 artifact
-roles are included: eight per validator (including Kagami and its unit), plus two edge
-roles. Core requires the stage/SF1 inputs to be explicit null, stage lists empty,
+`core_testnet`, the fresh topology is **3A + explicit headroom**. The 54 artifact
+roles cover thirteen per validator (nine binaries, config, genesis, genesis hash
+and service unit) plus two edge roles. Core requires the stage/SF1 inputs to be explicit null, stage lists empty,
 and store/runtime path lists empty. It never needs an Inrou preparation.
 
 For `full_inrou` with coordinator and four validators on one guest, the complete

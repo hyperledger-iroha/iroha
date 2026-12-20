@@ -88,8 +88,10 @@ caller cannot discard newer work. Retire obsolete reads before funding parent
 and pending frame arrays so a full pool can recover. Evidence refunds notify
 waiters after queue and cache unlock. Root, lane and SCCP penalties sum liable
 principal inline and charge the final slash exposure to the execution pool
-through debit verification. Semantic proof and nested header decoding and
-mutable State graphs remain open.
+through debit verification. Whole lots debit inline. Splits use the original
+pool. Both observation amounts and the ordered list retain their charges until
+publication or discard. Semantic proof and nested header decoding, mutable
+State graphs and post-publication status updates remain open.
 
 ### Current validation contract (2026-10-12)
 

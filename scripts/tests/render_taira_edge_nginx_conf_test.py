@@ -29,6 +29,32 @@ def _location_block(server: str, marker: str) -> str:
     return rest[:next_location]
 
 
+def _assert_torii_websockets(server: str, upstream: str, *, trusted_edge: bool = False) -> None:
+    # All six WebSocket transports in iroha_torii_shared::route_catalog.
+    paths = (
+        "/v1/connect/ws",
+        "/v1/events/ws",
+        "/v1/blocks/stream",
+        "/v1/sorafs/orderbook/events/ws",
+        "/v1/sorafs/reputation/events/ws",
+        "/v1/sorafs/reserve/events/ws",
+    )
+    assert server.count("proxy_set_header Upgrade $http_upgrade;") == len(paths)
+    for path in paths:
+        marker = f"  location = {path} {{"
+        assert server.count(marker) == 1
+        block = _location_block(server, marker)
+        assert f"proxy_pass http://{upstream};" in block
+        assert "proxy_http_version 1.1;" in block
+        assert "proxy_set_header Upgrade $http_upgrade;" in block
+        assert 'proxy_set_header Connection "upgrade";' in block
+        assert "proxy_set_header Host $host;" in block
+        source = "$http_x_forwarded_for" if trusted_edge else "$remote_addr"
+        assert f"proxy_set_header X-Forwarded-For {source};" in block
+        assert "proxy_pass_request_headers off;" not in block
+        assert "rewrite " not in block and "proxy_next_upstream" not in block
+
+
 def _write_roster(
     path: Path,
     *,
@@ -62,6 +88,21 @@ def _write_roster(
             parts.append(f'edge_torii_upstream = "127.0.0.1:{18079 + index}"')
         parts.append("")
     path.write_text("\n".join(parts), encoding="utf-8")
+
+
+def test_custom_web_roots_are_single_absolute_nginx_paths() -> None:
+    import pytest
+
+    validators = MODULE.load_edge_validators(EXAMPLE_ROSTER_PATH)
+    rendered = MODULE.render_edge_nginx_conf(
+        validators, explorer_root="/srv/taira/explorer", certbot_root="/srv/acme"
+    )
+    assert "root /srv/taira/explorer;" in rendered
+    assert "root /srv/acme;" in rendered
+    for field in ("explorer_root", "certbot_root"):
+        for path in ("relative/path", "/srv/../tmp", "/srv/html; include /tmp/foo", "/srv//web"):
+            with pytest.raises(ValueError, match="canonical absolute nginx path"):
+                MODULE.render_edge_nginx_conf(validators, **{field: path})
 
 
 def test_taira_mlkem_opt_in_keeps_other_routes_unchanged(tmp_path: Path) -> None:
@@ -329,7 +370,7 @@ def test_render_edge_nginx_conf_includes_all_public_routes() -> None:
         assert "proxy_pass http://taira_validator_1_upstream;" in block
         assert "proxy_next_upstream" not in block
         assert marker not in explorer_server
-    assert "root /Users/administrator/dev/iroha2-block-explorer-web/dist;" in explorer_server
+    assert "root /var/www/taira-explorer;" in explorer_server
     assert "location / {" in explorer_server
     assert "try_files $uri $uri/ /index.html;" in explorer_server
     assert "proxy_pass" not in explorer_server
@@ -342,6 +383,22 @@ def test_render_edge_nginx_conf_includes_all_public_routes() -> None:
     assert "location = /v1/mcp" in rendered
     assert "location ^~ /v1/app-api/" in rendered
     assert "client_max_body_size 1g;" in rendered
+
+
+def test_native_websockets_follow_the_selected_public_peer_and_each_validator() -> None:
+    validators = MODULE.load_edge_validators(EXAMPLE_ROSTER_PATH)
+    rendered = MODULE.render_edge_nginx_conf(
+        validators, public_upstream_validator="taira-validator-3",
+    )
+    servers = _server_blocks(rendered)
+    for host, upstream in [
+        ("taira.sora.org", "taira_validator_3_upstream"),
+        *((peer.validator_host, peer.upstream_name + "_upstream") for peer in validators),
+    ]:
+        server, = [server for server in servers if f"server_name {host};" in server]
+        _assert_torii_websockets(server, upstream)
+    # No WebSocket upgrade on the static Explorer or any alias or CID host.
+    assert rendered.count("proxy_set_header Upgrade $http_upgrade;") == 6 * 5
 
 
 def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> None:
@@ -452,6 +509,16 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
         "x-iroha-nonce",
         "x-iroha-witness",
         "x-iroha-public-key",
+        "x-iroha-finality-challenge",
+        "if-none-match",
+        "range",
+        "dag-scope",
+        "x-sorafs-nonce",
+        "x-sorafs-chunker",
+        "x-sorafs-stream-token",
+        "sora-req-blinded-cid",
+        "sora-req-nonce",
+        "sora-req-salt-epoch",
     ):
         assert header in allowed_headers
     assert (
@@ -460,10 +527,24 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
     )
     assert "location" in MODULE.PUBLIC_TORII_CORS_EXPOSED_HEADERS
     assert "retry-after" in MODULE.PUBLIC_TORII_CORS_EXPOSED_HEADERS
-    # The browser verifies both before reporting a successful submission.
-    assert {"x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash"} <= set(
-        MODULE.PUBLIC_TORII_CORS_EXPOSED_HEADERS.split(", ")
-    )
+    # Browser clients must be able to verify submissions, batch receipts and ranges.
+    exposed_headers = set(MODULE.PUBLIC_TORII_CORS_EXPOSED_HEADERS.split(", "))
+    assert {
+        "x-iroha-entrypoint-hash",
+        "x-iroha-signed-transaction-hash",
+        "x-iroha-transactions-accepted",
+        "x-iroha-reject-code",
+        "x-iroha-route-lane-id",
+        "x-iroha-route-dataspace-id",
+        "accept-ranges",
+        "content-range",
+        "x-sora-chunk-range",
+        "x-sorafs-chunk-digest",
+        "x-sorafs-nonce",
+        "x-sorafs-chunker",
+        "sora-content-cid",
+    } <= exposed_headers
+    assert exposed_headers.isdisjoint({"*", "x-sorafs-stream-token", "x-api-token", "authorization"})
 
 
 def test_public_edge_is_the_only_trusted_torii_forwarding_hop() -> None:
@@ -1002,7 +1083,7 @@ def test_scoped_validator_listeners_bind_explicit_interfaces_and_preserve_paths(
         assert "proxy_set_header Host $host;" in block
         assert "proxy_set_header X-Forwarded-For $remote_addr;" in block
         assert "location = /v1/mcp {" in block
-        assert "location = /v1/connect/ws {" in block
+        _assert_torii_websockets(block, f"taira_validator_{index}_upstream")
 
 
 def test_verification_request_allowlist_covers_native_reads_and_rejects_writes() -> None:
@@ -1057,6 +1138,7 @@ def test_verification_listeners_keep_each_signed_request_on_exact_peer(tmp_path:
     assert rendered.count('map "$request_method:$request_uri"') == 1
     assert "rewrite " not in rendered and "native-peer-" not in rendered
     assert "location = /v1/mcp" not in rendered and "location = /v1/connect/ws" not in rendered
+    assert "proxy_set_header Upgrade" not in rendered
     for index, port in enumerate(range(8443, 8447), start=1):
         block = rendered.split(f"listen 203.0.113.10:{port} ssl;", 1)[1].split("\n}", 1)[0]
         assert "if ($taira_peer_verification_read = 0) { return 404; }" in block
@@ -1167,6 +1249,7 @@ def test_private_backends_restrict_one_edge_and_preserve_sanitized_caller_header
         assert 'if ($http_x_forwarded_for != $http_x_real_ip) { return 400; }' in block
         assert 'if ($http_x_forwarded_proto != "https") { return 400; }' in block
         assert 'if ($http_x_real_ip = "") { return 400; }' in block
+        _assert_torii_websockets(block, f"taira_validator_{index + 1}_upstream", trusted_edge=True)
 
 
 def test_private_backends_refuse_public_bindings_port_overflow_and_nonloopback_upstreams(tmp_path: Path) -> None:
@@ -1317,6 +1400,9 @@ def test_cid_routes_select_only_serving_approved_replicas(tmp_path, monkeypatch)
     assert f"~^{TEST_SITE_CID}\\.sorafs\\.taira\\.sora\\.org$ taira_cid_read_0;" in rendered
     pinned = _location_block(rendered, "location ^~ /v1/sorafs/storage/")
     assert "proxy_pass http://taira_public_edge_upstream;" in pinned
+    assert "proxy_set_header Accept-Encoding identity;" in pinned
+    assert "gzip off;" in pinned
+    assert rendered.count("proxy_set_header Accept-Encoding identity;") == 1
     block = _location_block(rendered, "location ^~ /sorafs/cid/")
     assert "proxy_pass http://$taira_cid_path_origin;" in block
     assert "proxy_pass_request_headers off;" in block

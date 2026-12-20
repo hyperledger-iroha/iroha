@@ -5,8 +5,8 @@ use iroha_data_model::{
     game::{
         GAME_CHECKPOINT_WINDOW_BLOCKS_V1, GAME_INPUT_WINDOW_BLOCKS_V1, GameAccessV1,
         GameAdmissionBodyV1, GameForcedBatchV1, GamePayoutClaimV1, GameTranscriptAnchorV1,
-        game_dispute_root_v1, game_input_commitment_v1, game_input_message_hash_v1,
-        game_message_hash_v1, game_roster_hash_v1,
+        game_input_commitment_v1, game_input_message_hash_v1, game_message_hash_v1,
+        game_roster_hash_v1, replay_game_dispute_root_v1,
     },
     isi::game::{
         AdvanceGameDeadlineV1, ChallengeGameSessionV1, CommitGameInputsV1, ExpireGameSessionV1,
@@ -30,7 +30,7 @@ pub enum StockRecoveryV1 {
 }
 
 fn verify_player(
-    row: &GameSessionRecordV1,
+    row: &ReplayGameSessionV1,
     slot: u8,
     signature: &Signature,
     digest: Hash,
@@ -49,7 +49,7 @@ fn verify_player(
     Ok(())
 }
 
-pub(super) fn validate_dispute(row: &GameSessionRecordV1) -> Result<()> {
+pub(super) fn validate_dispute(row: &ReplayGameSessionV1) -> Result<()> {
     ensure!(
         row.profile_id == stock_replay_profile_id_v1()
             && row.manifest.application_id == stock_application_id_v1()
@@ -69,7 +69,7 @@ pub(super) fn validate_dispute(row: &GameSessionRecordV1) -> Result<()> {
 ///
 /// # Errors
 /// Rejects an early cancellation, changed roster, surplus liability or unearned claim.
-pub fn validate_stock_refund_v1(row: &GameSessionRecordV1) -> Result<()> {
+pub fn validate_stock_refund_v1(row: &ReplayGameSessionV1) -> Result<()> {
     let count = row.participants.len();
     ensure!(
         row.phase == GamePhaseV1::Cancelled
@@ -81,9 +81,9 @@ pub fn validate_stock_refund_v1(row: &GameSessionRecordV1) -> Result<()> {
                 == game_roster_hash_v1(
                     &row.network_id,
                     &row.session_id,
-                    &GameAdmissionBodyV1::from_session(row)
+                    &GameAdmissionBodyV1::from_replay_session(row)
                 )
-            && row.dispute_root == game_dispute_root_v1(row)
+            && row.dispute_root == replay_game_dispute_root_v1(row)
             && row.payout_claims.len() == count
             && row.revision >= 2 + count as u64,
         "invalid Stock refund history"
@@ -104,11 +104,11 @@ pub fn validate_stock_refund_v1(row: &GameSessionRecordV1) -> Result<()> {
         );
         original.liability.clone_from(&row.stake);
     }
-    original.dispute_root = game_dispute_root_v1(&original);
+    original.dispute_root = replay_game_dispute_root_v1(&original);
     validate_stock_lobby_v1(&original)
 }
 
-fn finish_batch(row: &mut GameSessionRecordV1, height: u64) -> Result<()> {
+fn finish_batch(row: &mut ReplayGameSessionV1, height: u64) -> Result<()> {
     let mut dnf_slots = Vec::new();
     for (slot, player) in row.participants.iter_mut().enumerate() {
         if player.dnf_at_tick.is_none() && row.input_reveals[slot].is_none() {
@@ -168,7 +168,7 @@ impl StockRecoveryV1 {
     ///
     /// # Errors
     /// Rejects invalid or stale signatures, phases, openings and deadlines.
-    pub fn validate(&self, source: &GameSessionRecordV1, tip: u64) -> Result<()> {
+    pub fn validate(&self, source: &ReplayGameSessionV1, tip: u64) -> Result<()> {
         self.successor(
             source,
             tip.checked_add(1)
@@ -180,10 +180,10 @@ impl StockRecoveryV1 {
 
     fn successor(
         &self,
-        old: &GameSessionRecordV1,
+        old: &ReplayGameSessionV1,
         height: u64,
         paid: bool,
-    ) -> Result<GameSessionRecordV1> {
+    ) -> Result<ReplayGameSessionV1> {
         use GamePhaseV1::*;
         if old.phase == Lobby {
             validate_stock_lobby_v1(old)?;
@@ -215,7 +215,7 @@ impl StockRecoveryV1 {
                 row.roster_hash = game_roster_hash_v1(
                     &old.network_id,
                     &old.session_id,
-                    &GameAdmissionBodyV1::from_session(old),
+                    &GameAdmissionBodyV1::from_replay_session(old),
                 );
                 if !old.participants.is_empty() {
                     if paid {
@@ -342,7 +342,7 @@ impl StockRecoveryV1 {
             .revision
             .checked_add(1)
             .ok_or_else(|| eyre!("Stock revision overflow"))?;
-        row.dispute_root = game_dispute_root_v1(&row);
+        row.dispute_root = replay_game_dispute_root_v1(&row);
         if row.phase == Cancelled {
             validate_stock_refund_v1(&row)?;
         } else {
@@ -392,33 +392,16 @@ impl VerifiedStockReadV1<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{forced_source, key};
+    use super::super::tests::{key, started};
     use super::*;
     use iroha_data_model::{
         game::{GameInputCommitmentV1, GameInputRevealV1},
         sumeragi_finality::test_fixtures::NativeFinalityFixture,
     };
 
-    fn started() -> GameSessionRecordV1 {
-        let mut row = forced_source(
-            NativeFinalityFixture::start_pq("stock-dispute").network_id(),
-            &[1],
-        );
-        row.phase = GamePhaseV1::Playing;
-        row.next_tick = 0;
-        row.epoch = 0;
-        row.revision = 4;
-        row.forced_batches.clear();
-        row.transcript_anchors.clear();
-        row.participants[1].dnf_at_tick = None;
-        row.dispute_root = game_dispute_root_v1(&row);
-        validate_stock_lobby_v1(&row).unwrap();
-        row
-    }
-
     #[test]
     fn challenge_commit_reveal_and_forced_dnf() {
-        let mut row = started();
+        let mut row = started(NativeFinalityFixture::start_pq("stock-dispute").network_id());
         let session_id = row.session_id;
         let sign = |digest: Hash| Signature::new(key(16).private_key(), digest.as_ref());
         let challenge = StockRecoveryV1::Challenge(ChallengeGameSessionV1 {
@@ -492,7 +475,7 @@ mod tests {
 
     #[test]
     fn only_unstartable_lobby_can_expire_and_refund_original_owner() {
-        let mut row = started();
+        let mut row = started(NativeFinalityFixture::start_pq("stock-dispute").network_id());
         let expire = StockRecoveryV1::Expire(ExpireGameSessionV1 {
             session_id: row.session_id,
         });
@@ -505,7 +488,7 @@ mod tests {
         row.roster_hash = Hash::new([]);
         row.input_commitments.clear();
         row.input_reveals.clear();
-        row.dispute_root = game_dispute_root_v1(&row);
+        row.dispute_root = replay_game_dispute_root_v1(&row);
         assert!(expire.validate(&row, row.deadline_height - 1).is_err());
         let mut refunded = expire
             .successor(&row, row.deadline_height + 1, true)

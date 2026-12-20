@@ -10,13 +10,13 @@ use iroha_data_model::{
     asset::AssetId,
     block::consensus::NexusFeeSettlementV1,
     game::{
-        GamePhaseV1, GameSessionRecordV1, GameSlotSignatureV1, SignedGameCheckpointV1,
+        GamePhaseV1, GameSlotSignatureV1, ReplayGameSessionV1, SignedStockCheckpointV1,
         stock::stock_checkpoint_message_v1,
     },
     isi::{
         InstructionBox, Mint, Register,
         game::{
-            CommitGameCheckpointV1, JoinGameSessionV1, SettleGameSessionV1, StartGameSessionV1,
+            CommitStockCheckpointV1, JoinGameSessionV1, SettleGameSessionV1, StartGameSessionV1,
         },
     },
     nexus::FeeDebitSource,
@@ -46,7 +46,7 @@ fn funded_config(
     relay: &KeyPair,
     pq: bool,
 ) -> (TestChainConfig, AssetDefinitionId) {
-    let mut config = keyed_config(World::new());
+    let mut config = keyed_config(World::new(), true);
     let mut policy = iroha_config::parameters::defaults::nexus::fees::genesis_policy();
     let asset = policy.fee_asset_id.clone();
     let sink = account(&key(0x64));
@@ -99,7 +99,7 @@ impl Race<'_> {
         &mut self,
         signer: &KeyPair,
         instruction: InstructionBox,
-    ) -> GameSessionRecordV1 {
+    ) -> ReplayGameSessionV1 {
         let height = self.chain.height() + 1;
         let mut builder = TransactionBuilder::new(
             self.chain.network_id(),
@@ -165,7 +165,7 @@ impl Race<'_> {
         let [row] = proof.rows.as_slice() else {
             panic!("expected one selected session")
         };
-        assert_eq!(row.position.table, TABLE);
+        assert_eq!(row.position.table, REPLAY_TABLE);
         assert_eq!(
             row.position.key,
             norito::codec::encode_adaptive(&self.session_id)
@@ -178,7 +178,11 @@ impl Race<'_> {
             Some(value),
         ));
         let view = self.chain.state().view();
-        let record = view.world().game_sessions.get(&self.session_id).unwrap();
+        let record = view
+            .world()
+            .replay_game_sessions
+            .get(&self.session_id)
+            .unwrap();
         norito::codec::verify_exact_payload(record, value).unwrap();
         assert_eq!(record.session_id, self.session_id);
         assert_eq!(record.network_id, self.chain.network_id());
@@ -309,7 +313,7 @@ async fn settle(directory: &PrivateDirectory, pq: bool) {
     let checkpoint = derive_stock_checkpoint_v1(&started, &replay).unwrap();
     assert!(checkpoint.terminal);
     assert_eq!(checkpoint.tick, 2520);
-    let mut signed = SignedGameCheckpointV1 {
+    let mut signed = SignedStockCheckpointV1 {
         checkpoint,
         replay,
         signatures: vec![],
@@ -321,7 +325,7 @@ async fn settle(directory: &PrivateDirectory, pq: bool) {
             signature: Signature::new(key.private_key(), &message),
         });
     }
-    let commit = CommitGameCheckpointV1 {
+    let commit = CommitStockCheckpointV1 {
         session_id,
         checkpoint: signed,
         frontier: None,

@@ -1051,6 +1051,7 @@ pub mod json {
     pub use bounded::{
         write_json_container, write_json_field_prefix, write_json_field_value,
         write_json_named_field, write_json_unit_variant, write_json_variant_header,
+        write_with_unbounded_sink,
     };
     #[doc(hidden)]
     pub use bounded_frame_hex::write_upper_hex_json_string_to;
@@ -1059,7 +1060,7 @@ pub mod json {
     pub use canonical_base64::{
         write_bare_norito_base64_json, write_bare_norito_base64_json_to, write_base64_json,
         write_base64_json_to, write_canonical_base64_json, write_canonical_base64_json_to,
-        write_frame_base64_json_to, write_with_unbounded_sink,
+        write_frame_base64_json_to,
     };
     #[doc(hidden)]
     pub use validated::write_validated_json_to;
@@ -1181,52 +1182,24 @@ pub mod json {
                 }
             }
             pub fn from_f64(v: f64) -> Option<Self> {
-                if v.is_finite() {
-                    Some(Number::F64(v))
-                } else {
-                    None
-                }
-            }
-        }
-        impl From<i64> for Number {
-            fn from(v: i64) -> Self {
-                Number::I64(v)
-            }
-        }
-        impl From<u64> for Number {
-            fn from(v: u64) -> Self {
-                Number::U64(v)
-            }
-        }
-        impl From<u128> for Number {
-            fn from(v: u128) -> Self {
-                Number::U128(v)
-            }
-        }
-        impl From<f64> for Number {
-            fn from(v: f64) -> Self {
-                Number::F64(v)
+                v.is_finite().then_some(Self::F64(v))
             }
         }
         impl PartialEq for Number {
             fn eq(&self, other: &Self) -> bool {
+                use Number::{F64, I64, U64, U128};
+
                 match (self, other) {
-                    (Number::I64(a), Number::I64(b)) => a == b,
-                    (Number::U64(a), Number::U64(b)) => a == b,
-                    (Number::U128(a), Number::U128(b)) => a == b,
-                    (Number::F64(a), Number::F64(b)) => a == b,
-                    (Number::I64(a), Number::U64(b)) => *a >= 0 && (*a as u64) == *b,
-                    (Number::U64(a), Number::I64(b)) => *b >= 0 && *a == (*b as u64),
-                    (Number::I64(a), Number::U128(b)) => *a >= 0 && (*a as u128) == *b,
-                    (Number::U128(a), Number::I64(b)) => *b >= 0 && *a == (*b as u128),
-                    (Number::U64(a), Number::U128(b)) => u128::from(*a) == *b,
-                    (Number::U128(a), Number::U64(b)) => *a == u128::from(*b),
-                    (Number::I64(a), Number::F64(b)) => i64_equals_f64(*a, *b),
-                    (Number::F64(a), Number::I64(b)) => i64_equals_f64(*b, *a),
-                    (Number::U64(a), Number::F64(b)) => u64_equals_f64(*a, *b),
-                    (Number::F64(a), Number::U64(b)) => u64_equals_f64(*b, *a),
-                    (Number::U128(a), Number::F64(b)) => u128_equals_f64(*a, *b),
-                    (Number::F64(a), Number::U128(b)) => u128_equals_f64(*b, *a),
+                    (I64(a), I64(b)) => a == b,
+                    (U64(a), U64(b)) => a == b,
+                    (U128(a), U128(b)) => a == b,
+                    (F64(a), F64(b)) => a == b,
+                    (I64(i), U64(u)) | (U64(u), I64(i)) => u64::try_from(*i) == Ok(*u),
+                    (I64(i), U128(u)) | (U128(u), I64(i)) => u128::try_from(*i) == Ok(*u),
+                    (U64(a), U128(b)) | (U128(b), U64(a)) => u128::from(*a) == *b,
+                    (I64(i), F64(f)) | (F64(f), I64(i)) => i64_equals_f64(*i, *f),
+                    (U64(u), F64(f)) | (F64(f), U64(u)) => u64_equals_f64(*u, *f),
+                    (U128(u), F64(f)) | (F64(f), U128(u)) => u128_equals_f64(*u, *f),
                 }
             }
         }
@@ -1357,33 +1330,23 @@ pub mod json {
                     None
                 }
             }
-            pub fn as_u64(&self) -> Option<u64> {
-                if let Value::Number(n) = self {
-                    n.as_u64()
-                } else {
-                    None
+            fn number(&self) -> Option<&Number> {
+                match self {
+                    Self::Number(number) => Some(number),
+                    _ => None,
                 }
+            }
+            pub fn as_u64(&self) -> Option<u64> {
+                self.number()?.as_u64()
             }
             pub fn as_u128(&self) -> Option<u128> {
-                if let Value::Number(n) = self {
-                    n.as_u128()
-                } else {
-                    None
-                }
+                self.number()?.as_u128()
             }
             pub fn as_i64(&self) -> Option<i64> {
-                if let Value::Number(n) = self {
-                    n.as_i64()
-                } else {
-                    None
-                }
+                self.number()?.as_i64()
             }
             pub fn as_f64(&self) -> Option<f64> {
-                if let Value::Number(n) = self {
-                    n.as_f64()
-                } else {
-                    None
-                }
+                self.number()?.as_f64()
             }
             /// Resolve a JSON pointer, returning `None` for an invalid or missing path.
             pub fn pointer(&self, pointer: &str) -> Option<&Value> {
@@ -1410,66 +1373,34 @@ pub mod json {
                 Value::Bool(v)
             }
         }
-        impl From<u64> for Value {
-            fn from(v: u64) -> Self {
-                Value::Number(Number::U64(v))
-            }
+        // Only Value accepts the narrower integer inputs. Keep its signed,
+        // unsigned and floating representations identical to Number's.
+        macro_rules! native_number {
+            ($variant:ident($stored:ty) $(, $narrow:ty)*) => {
+                impl From<$stored> for Number {
+                    fn from(value: $stored) -> Self {
+                        Self::$variant(value)
+                    }
+                }
+                impl From<$stored> for Value {
+                    fn from(value: $stored) -> Self {
+                        Self::Number(Number::from(value))
+                    }
+                }
+                $(
+                    impl From<$narrow> for Value {
+                        fn from(value: $narrow) -> Self {
+                            Self::from(value as $stored)
+                        }
+                    }
+                )*
+            };
         }
-        impl From<u128> for Value {
-            fn from(v: u128) -> Self {
-                Value::Number(Number::U128(v))
-            }
-        }
-        impl From<u32> for Value {
-            fn from(v: u32) -> Self {
-                Value::Number(Number::U64(v as u64))
-            }
-        }
-        impl From<u16> for Value {
-            fn from(v: u16) -> Self {
-                Value::Number(Number::U64(v as u64))
-            }
-        }
-        impl From<u8> for Value {
-            fn from(v: u8) -> Self {
-                Value::Number(Number::U64(v as u64))
-            }
-        }
-        impl From<i64> for Value {
-            fn from(v: i64) -> Self {
-                Value::Number(Number::I64(v))
-            }
-        }
-        impl From<i32> for Value {
-            fn from(v: i32) -> Self {
-                Value::Number(Number::I64(v as i64))
-            }
-        }
-        impl From<i16> for Value {
-            fn from(v: i16) -> Self {
-                Value::Number(Number::I64(v as i64))
-            }
-        }
-        impl From<i8> for Value {
-            fn from(v: i8) -> Self {
-                Value::Number(Number::I64(v as i64))
-            }
-        }
-        impl From<usize> for Value {
-            fn from(v: usize) -> Self {
-                Value::Number(Number::U64(v as u64))
-            }
-        }
-        impl From<isize> for Value {
-            fn from(v: isize) -> Self {
-                Value::Number(Number::I64(v as i64))
-            }
-        }
-        impl From<f64> for Value {
-            fn from(v: f64) -> Self {
-                Value::Number(Number::F64(v))
-            }
-        }
+        native_number!(U64(u64), u8, u16, u32, usize);
+        native_number!(U128(u128));
+        native_number!(I64(i64), i8, i16, i32, isize);
+        native_number!(F64(f64));
+
         impl From<String> for Value {
             fn from(v: String) -> Self {
                 Value::String(v)
@@ -1939,9 +1870,8 @@ pub mod json {
     /// Convenience: parse a JSON `Value` from `&str` using Norito's parser.
     pub fn parse_value(s: &str) -> Result<Value, Error> {
         let mut parser = Parser::new(s);
-        let mut value = IterativeValueDropGuard::new(parse_value_internal(&mut parser, 1)?);
-        parser.finish_document()?;
-        Ok(value.take())
+        let value = Value::json_deserialize(&mut parser)?;
+        finish_decoded(value, parser.finish_document())
     }
     /// Validate one complete JSON document without constructing an owned recursive [`Value`] tree.
     ///
@@ -2004,28 +1934,25 @@ pub mod json {
     mod number;
     mod value_drop;
     pub use value_drop::drop_json_value_iteratively;
-    use value_drop::{IterativeValueDropGuard, ValueParseFrame, ValueParseState};
-    fn parse_value_internal(p: &mut Parser<'_>, depth: usize) -> Result<Value, Error> {
-        let (profile, _) = p.preflight_value(depth)?;
-        let frame_capacity = profile.max_nesting_depth().saturating_sub(depth);
+    use value_drop::{ValueParseFrame, ValueParseState};
+    fn parse_value_internal(p: &mut Parser<'_>) -> Result<Value, Error> {
+        use std::collections::btree_map::Entry;
+
+        let (profile, _) = p.preflight_value(1)?;
+        let frame_capacity = profile.max_nesting_depth().saturating_sub(1);
         let mut state = ValueParseState::with_frame_capacity(frame_capacity)?;
-        let mut next_depth = depth;
+        let mut next_depth = 1;
         'parse: loop {
             ensure_json_value_depth(next_depth)?;
             p.skip_ws();
             state.completed = match p.peek() {
-                Some(b'"') => Some(Value::String(p.parse_string()?)),
-                Some(b'n') => {
-                    p.parse_null()?;
-                    Some(Value::Null)
-                }
-                Some(b't') | Some(b'f') => Some(Value::Bool(p.parse_bool()?)),
+                Some(b'"') => Value::String(p.parse_string()?),
                 Some(b'[') => {
                     let entries = p.preflight_container_entries(b'[')?;
                     let values = try_decode_vec_with_capacity(entries)?;
                     p.bump();
                     if p.try_consume_char(b']')? {
-                        Some(Value::Array(values))
+                        Value::Array(values)
                     } else {
                         let child_depth = next_depth.saturating_add(1);
                         state.frames.push(ValueParseFrame::Array {
@@ -2042,39 +1969,31 @@ pub mod json {
                         .map_err(Error::from_decode_resource)?;
                     p.bump();
                     if p.try_consume_char(b'}')? {
-                        Some(Value::Object(Map::new()))
+                        Value::Object(Map::new())
                     } else {
                         let key = p.parse_object_key()?;
                         let child_depth = next_depth.saturating_add(1);
                         state.frames.push(ValueParseFrame::Object {
                             values: Map::new(),
-                            key: Some(key),
+                            key,
                             child_depth,
                         });
                         next_depth = child_depth;
                         continue 'parse;
                     }
                 }
-                Some(b'-') | Some(b'0'..=b'9') => {
-                    Some(Value::Number(number::parse(p, number::Target::Value)?))
-                }
-                Some(_) => return Err(p.err_unexpected_char()),
-                None => {
-                    let (byte, line, col) = p.pos_meta(p.position());
-                    return Err(Error::UnexpectedEof { byte, line, col });
-                }
+                _ => p.parse_primitive()?,
             };
             loop {
-                let mut completed = IterativeValueDropGuard::new(state.take_completed());
                 let Some(frame) = state.frames.last_mut() else {
-                    return Ok(completed.take());
+                    return Ok(state.completed.take());
                 };
                 match frame {
                     ValueParseFrame::Array {
                         values,
                         child_depth,
                     } => {
-                        values.push(completed.take());
+                        values.push(state.completed.take());
                         if p.consume_separator_or_end(b']')? {
                             next_depth = *child_depth;
                             continue 'parse;
@@ -2085,20 +2004,27 @@ pub mod json {
                         key,
                         child_depth,
                     } => {
-                        let name = key.take().expect("pending JSON object key");
-                        if values.contains_key(&name) {
-                            return Err(Error::duplicate_field(name));
+                        match values.entry(std::mem::take(key)) {
+                            Entry::Vacant(slot) => {
+                                slot.insert(state.completed.take());
+                            }
+                            Entry::Occupied(slot) => {
+                                // Reuse the stored key for the error. Both values can
+                                // be deeply nested, so neither may drop recursively.
+                                let (name, previous) = slot.remove_entry();
+                                drop_json_value_iteratively(previous);
+                                return Err(Error::duplicate_field(name));
+                            }
                         }
-                        values.insert(name, completed.take());
                         if p.consume_separator_or_end(b'}')? {
-                            *key = Some(p.parse_object_key()?);
+                            *key = p.parse_object_key()?;
                             next_depth = *child_depth;
                             continue 'parse;
                         }
                     }
                 }
                 let frame = state.frames.pop().expect("completed JSON container");
-                state.completed = Some(frame.finish());
+                state.completed = frame.finish();
             }
         }
     }
@@ -2397,6 +2323,23 @@ pub mod json {
             ));
         }
         #[test]
+        fn tape_read_failure_leaves_both_cursors_available_for_retry() {
+            let mut walker = TapeWalker::new("[ null, false ]");
+            walker.expect_array_start().unwrap();
+            assert!(walker.try_consume_null().unwrap());
+            assert!(walker.consume_comma_if_present().unwrap());
+            let before = (walker.raw_pos(), walker.idx);
+            let failed = walker.with_parser(|parser| {
+                parser.parse_bool()?;
+                parser.expect(b',')
+            });
+            assert!(failed.is_err());
+            assert_eq!((walker.raw_pos(), walker.idx), before);
+            assert!(!walker.parse_bool_inline().unwrap());
+            walker.expect_array_end().unwrap();
+            assert_eq!(walker.raw_pos(), walker.input().len());
+        }
+        #[test]
         fn tape_typed_read_syncs_only_on_success_and_checks_the_enclosing_depth() {
             let mut walker = TapeWalker::new("[12,false]");
             walker.sync_to_raw(1);
@@ -2616,6 +2559,14 @@ pub mod json {
                         return Err("iterative JSON writer changed the boundary value".to_owned());
                     }
                     drop_json_value_iteratively(value);
+                    // Both branches reach the depth limit. Rejecting the second
+                    // key must dismantle the stored and the pending value safely.
+                    let child = &at_255[1..at_255.len() - 1];
+                    let duplicate = format!(r#"{{"key":{child},"\u006bey":{child}}}"#);
+                    let result = parse_value(&duplicate).map(drop_json_value_iteratively);
+                    if !matches!(result, Err(Error::DuplicateField { field }) if field == "key") {
+                        return Err("expected a duplicate after two deep children".into());
+                    }
                     let value = from_json::<Value>(&at_255).map_err(|error| error.to_string())?;
                     let raw = from_value::<RawValue>(value).map_err(|error| error.to_string())?;
                     if raw.get() != at_255 {
@@ -3898,6 +3849,26 @@ pub mod json {
                 col,
             }
         }
+        // Parsing and semantic skipping apply the same numeric range checks.
+        // Strings stay separate so skipping never allocates their contents.
+        fn parse_primitive(&mut self) -> Result<Value, Error> {
+            match self.peek() {
+                Some(b'n') => {
+                    self.parse_null()?;
+                    Ok(Value::Null)
+                }
+                Some(b't' | b'f') => self.parse_bool().map(Value::Bool),
+                Some(b'-' | b'0'..=b'9') => {
+                    number::parse(self, number::Target::Value).map(Value::Number)
+                }
+                Some(_) => Err(self.err_unexpected_char()),
+                None => {
+                    let (byte, line, col) = self.pos_meta(self.i);
+                    Err(Error::UnexpectedEof { byte, line, col })
+                }
+            }
+        }
+
         /// Skip over the next exact JSON value without constructing an owned
         /// recursive [`Value`] tree.
         ///
@@ -3942,17 +3913,8 @@ pub mod json {
                         }
                     }
                     Some(b'"') => self.skip_string()?,
-                    Some(b't') | Some(b'f') => {
-                        self.parse_bool()?;
-                    }
-                    Some(b'n') => self.parse_null()?,
-                    Some(b'-') | Some(b'0'..=b'9') => {
-                        number::parse(self, number::Target::Value)?;
-                    }
-                    Some(_) => return Err(self.err_unexpected_char()),
-                    None => {
-                        let (byte, line, col) = self.pos_meta(self.i);
-                        return Err(Error::UnexpectedEof { byte, line, col });
+                    _ => {
+                        self.parse_primitive()?;
                     }
                 }
                 while let Some(frame) = frames.last_mut() {
@@ -4356,7 +4318,7 @@ pub mod json {
 
     impl JsonDeserialize for Value {
         fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            parse_value_internal(p, 1)
+            parse_value_internal(p)
         }
         fn json_drop_after_error(self) {
             drop_json_value_iteratively(self);
@@ -4427,14 +4389,22 @@ pub mod json {
             }
             Ok(Parser::new_at(self.input, self.raw))
         }
+        // Raw and structural offsets advance together only after the complete
+        // operation succeeds. Callers decide when leading whitespace commits.
+        fn with_parser<T>(
+            &mut self,
+            parse: impl FnOnce(&mut Parser<'a>) -> Result<T, Error>,
+        ) -> Result<T, Error> {
+            let mut parser = self.parser_at_raw()?;
+            let value = parse(&mut parser)?;
+            self.sync_to_raw(parser.position());
+            Ok(value)
+        }
         /// Read one derived JSON value, advancing the tape only after a successful parse.
         #[doc(hidden)]
         pub fn deserialize_value<T: JsonDeserialize>(&mut self) -> Result<T, FastPathError> {
             self.ensure_document_depth()?;
-            let mut parser = self.parser_at_raw()?;
-            let value = T::json_deserialize(&mut parser)?;
-            self.sync_to_raw(parser.position());
-            Ok(value)
+            self.with_parser(T::json_deserialize).map_err(Into::into)
         }
         pub fn input(&self) -> &'a str {
             self.input
@@ -4469,11 +4439,17 @@ pub mod json {
 
         // A tape entry is only a candidate. Bytes before it must be JSON
         // whitespace, never an unparsed suffix of the preceding value.
-        fn expect_delimiter(&mut self, delimiter: u8) -> Result<(), Error> {
+        fn try_consume_structural(&mut self, delimiter: u8) -> bool {
             self.skip_ws();
-            if self.peek_struct() == Some((self.raw, delimiter)) {
-                self.idx += 1;
-                self.raw += 1;
+            if self.peek_struct() != Some((self.raw, delimiter)) {
+                return false;
+            }
+            self.idx += 1;
+            self.raw += 1;
+            true
+        }
+        fn expect_delimiter(&mut self, delimiter: u8) -> Result<(), Error> {
+            if self.try_consume_structural(delimiter) {
                 return Ok(());
             }
             let (byte, line, col) = pos_from_offset(self.input, self.raw);
@@ -4549,13 +4525,7 @@ pub mod json {
         }
         /// Consume an optional comma at the next non-whitespace byte.
         pub fn consume_comma_if_present(&mut self) -> Result<bool, Error> {
-            self.skip_ws();
-            if self.peek_struct() == Some((self.raw, b',')) {
-                self.idx += 1;
-                self.raw += 1;
-                return Ok(true);
-            }
-            Ok(false)
+            Ok(self.try_consume_structural(b','))
         }
 
         fn finish_item(&mut self, end: u8) -> Result<(), Error> {
@@ -4591,7 +4561,7 @@ pub mod json {
         fn skip_ws_raw(&mut self) {
             self.raw = skip_json_whitespace(self.input.as_bytes(), self.raw);
         }
-        /// Skip over the next JSON value using the structural index when possible.
+        /// Validate and skip the next JSON value, keeping the structural index in sync.
         pub fn skip_value(&mut self) -> Result<(), Error> {
             self.ensure_document_depth()?;
             self.skip_ws_raw();
@@ -4600,15 +4570,8 @@ pub mod json {
                 let (byte, line, col) = pos_from_offset(self.input, self.raw.min(bytes.len()));
                 return Err(Error::UnexpectedEof { byte, line, col });
             }
-            // Reuse the iterative parser walk so an unknown value cannot use
-            // mismatched delimiters, malformed container syntax, duplicate
-            // keys, or an unbounded skipped subtree. The complete document's
-            // global depth was checked above, so the local walk only needs to
-            // validate the exact subtree grammar while advancing `raw`.
-            let mut parser = self.parser_at_raw()?;
-            parser.skip_value()?;
-            self.sync_to_raw(parser.position());
-            Ok(())
+            // Semantic skipping also rejects duplicate keys and out-of-range numbers.
+            self.with_parser(Parser::skip_value)
         }
         /// Return the last read key slice (without quotes), borrowed from input.
         pub fn last_key(&self) -> &'a str {
@@ -4616,18 +4579,12 @@ pub mod json {
         }
         /// Consume a JSON `null` if present, leaving any other value unread.
         pub fn try_consume_null(&mut self) -> Result<bool, Error> {
-            let mut parser = self.parser_at_raw()?;
-            let consumed = parser.try_consume_null()?;
-            self.sync_to_raw(parser.position());
-            Ok(consumed)
+            self.with_parser(Parser::try_consume_null)
         }
         /// Fast inline parse of a boolean at the current raw position.
         /// Advances `raw` past the token.
         pub fn parse_bool_inline(&mut self) -> Result<bool, Error> {
-            let mut parser = self.parser_at_raw()?;
-            let value = parser.parse_bool()?;
-            self.sync_to_raw(parser.position());
-            Ok(value)
+            self.with_parser(Parser::parse_bool)
         }
         /// Fast inline parse of a non-negative u64 at the current raw position.
         /// Advances `raw` past the number.

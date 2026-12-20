@@ -499,7 +499,7 @@ mod tests {
     }
     #[test]
     fn pending_payload_lease_keeps_exact_original_custody_across_unrelated_admissions() {
-        // Only the lease and admission owners may change the measured pool balance.
+        // Pin the epoch so deferred State setup refunds cannot change the measured queue balance.
         let _fixture_retirement = crossbeam_epoch::pin();
         let config = TestChainConfig::new(World::new(), 1_000);
         let key = config.genesis_key.clone();
@@ -624,6 +624,7 @@ mod tests {
         assert!(!queue.is_expired_at(&selected[0], time.now()));
         assert!(!queue.pending_payload_lease_is_current(chain.state(), &view, &lease));
         drop(lease);
+        crate::unit_test_support::exercise_fixture_reclamation();
         assert_eq!(budget.reserved_bytes(), before);
     }
 
@@ -778,6 +779,7 @@ mod tests {
         assert!(queue.pending_payload_lease_is_current(chain.state(), &view, &replacement));
         drop(replacement);
         drop(original);
+        crate::unit_test_support::exercise_fixture_reclamation();
         assert_eq!(
             budget.reserved_bytes(),
             baseline + shell_bytes,

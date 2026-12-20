@@ -192,24 +192,7 @@ impl NativeBeaconProducer {
             .then(|| current.authorization.last_height.checked_sub(1))
             .flatten()
             .filter(|height| *height >= context.height);
-        let local = current
-            .committee
-            .iter()
-            .position(|seat| {
-                seat.validator
-                    .public_key()
-                    .try_to_bytes()
-                    .is_ok_and(|(algorithm, bytes)| {
-                        matches!(
-                            algorithm,
-                            iroha_crypto::Algorithm::BlsNormal | iroha_crypto::Algorithm::MlDsa
-                        ) && self
-                            .local_validator
-                            .as_ref()
-                            .is_some_and(|key| key.as_bytes() == bytes)
-                    })
-            })
-            .and_then(|index| u16::try_from(index + 1).ok());
+        let local = local_seat(current, self.local_validator.as_ref());
         let mut horizon = BeaconHorizonStatusV1 {
             epoch_length_blocks: if current.mode == ConsensusMode::Npos {
                 current.authorization.last_height - current.authorization.first_height + 1

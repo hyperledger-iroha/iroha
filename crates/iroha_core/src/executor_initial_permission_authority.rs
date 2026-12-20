@@ -1827,6 +1827,7 @@ fn initial_native_instruction_is_explicitly_admitted(instruction: &InstructionBo
         iroha_data_model::isi::game::JoinGameSessionV1,
         iroha_data_model::isi::game::StartGameSessionV1,
         iroha_data_model::isi::game::CommitGameCheckpointV1,
+        iroha_data_model::isi::game::CommitStockCheckpointV1,
         iroha_data_model::isi::game::ChallengeGameSessionV1,
         iroha_data_model::isi::game::CommitGameInputsV1,
         iroha_data_model::isi::game::RevealGameInputsV1,

@@ -1114,8 +1114,9 @@ text that should become a JSON string uses `Json::new` or `Json::from`.
 Each generic or tape-first typed document entry point preflights the complete
 document's maximum value depth with an allocation-free, quote-aware scalar
 scan before generated `JsonDeserialize` or custom `FastFromJson` recursion
-begins. Fast entry checks depth before allocating the Stage-1 tape and retains
-the walker's cached-depth guard; constructing the walker scans depth again.
+begins. Fast entry checks depth before allocating the Stage-1 tape and gives
+the walker that same depth for its cached guard. A standalone
+`TapeWalker::new` computes its own depth once.
 Generic-to-tape adapters may validate the exact next subtree again to
 find its boundary, but construct their tape over only that non-overlapping
 slice and never rescan unrelated enclosing bytes. The security bound is
@@ -1182,12 +1183,18 @@ Owned JSON cleanup threads parent ownership through existing child slots and
 releases only leaves or empty containers with ordinary drop. It therefore uses
 constant native stack space and allocates no cleanup storage, including for
 manually constructed branching trees beyond the parser's fixed depth ceiling.
+The native parser checks for a duplicate object key after decoding its
+complete value. On a duplicate, it reuses the stored key in the error and
+releases both the original and incoming subtrees iteratively.
 
 Checked JSON writers stream into the original `JsonWriteSink`. Every container
 they successfully enter is released when the write returns, including byte,
 depth and unsupported-leaf refusals. A refused entry never releases an inherited
 level. Partial bytes and the exact original error remain with the sink owner;
 cleanup does not retry through an unbounded string or grant allocation credit.
+The streaming base64 writers retain the first sink refusal even if the binary
+serializer ignores the I/O error. They stop before any further digits, padding
+or closing quote.
 Generated empty tuple enum variants retain their tuple pattern and canonical
 tag/content bytes.
 
@@ -1980,8 +1987,11 @@ limits. This JSON contract does not change the binary map layout above.
 Persisted MV maps use the distinct `norito::json::JsonKeyCodec` contract: its
 writer emits a complete quoted JSON key and its decoder receives unquoted text.
 Norito owns the single trait and primitive/tuple implementations; domain types
-own their implementations and MV owns only map serialization. Moving this
-contract does not change key spellings, decoding, or the map wire layout.
+own their implementations and MV owns only map serialization. Tuple components
+use the unit separator (U+001F). In `(K, u64, u64)` the first component is the
+complete quoted JSON key for `K`, escaped inside the outer string. The checked
+writer streams it directly. The ordinary writer buffers only that component
+so it can use a key that implements only ordinary output.
 
 
 ## Heap Encoding

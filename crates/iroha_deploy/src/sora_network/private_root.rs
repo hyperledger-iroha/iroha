@@ -971,7 +971,7 @@ mod tests {
             &peers,
         )
         .unwrap();
-        let private = append_localnet_private_root_admission_policy(private, chain).unwrap();
+        let private = append_private_root_admission_policy(private).unwrap();
         assert!(
             !private
                 .effective_parameters()

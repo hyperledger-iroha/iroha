@@ -14,7 +14,7 @@ WORKFLOWS = ROOT / ".github/workflows"
 
 
 class ComposeCandidateTest(unittest.TestCase):
-    def run_smoke(self, mode=""):
+    def run_smoke(self, mode="", *, prepare=False):
         with tempfile.TemporaryDirectory() as temp:
             tmp = Path(temp)
             runner = tmp / "runner scratch"
@@ -51,7 +51,9 @@ if args[0] == "run":
         assert args[args.index("--image")+1] == "candidate:123"
         (scratch / "compose.yml").write_text("generated")
 elif args[0] == "compose":
-    if "-p" not in args:
+    if args[1:] == ["version"]:
+        sys.exit(0)
+    if args.count("-f") == 1:
         assert args[-2:] == ["config", "--quiet"]
         for i in range(4):
             config = Path(os.environ[f"IROHA_PEER{i}_CONFIG_FILE"])
@@ -60,6 +62,7 @@ elif args[0] == "compose":
         overlay = Path(args[args.index("-f")+3]).read_text()
         for i in range(4):
             assert f'irohad{i}:\n    user: "{os.getuid()}:{os.getgid()}"' in overlay
+        assert overlay.count(f"/config/runtime:uid={os.getuid()},gid={os.getgid()},mode=0700") == 4
         if "up" in args:
             assert "--wait" in args and "--no-build" in args and args[args.index("--pull")+1] == "never"
             if mode == "startup":
@@ -68,15 +71,40 @@ else:
     sys.exit(99)
 ''')
             docker.chmod(0o700)
+            directory = tmp / "prepared localnet"
+            options = ["--prepare", str(directory)] if prepare else []
+            if mode == "existing":
+                directory.mkdir()
+                (directory / "compose.yml").write_text("keep this")
             result = subprocess.run(
-                [str(SCRIPT), "candidate:123"], cwd=tmp, text=True, capture_output=True,
+                [str(SCRIPT), *options, "candidate:123"], cwd=tmp, text=True, capture_output=True,
                 timeout=30, env={**os.environ, "PATH": f"{tmp}:{os.environ['PATH']}",
                                  "RUNNER_TEMP": str(runner), "STUB_FAILURE": mode,
                                  "SOURCE_ROOT": str(ROOT)},
             )
-            calls = [json.loads(line) for line in (tmp / "docker.log").read_text().splitlines()]
+            log = tmp / "docker.log"
+            calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
             self.assertEqual(list(runner.iterdir()), [])
+            if prepare and result.returncode == 0:
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                for name in ("compose.yml", "compose.override.yml", "localnet/genesis.signed.nrt"):
+                    self.assertTrue((directory / name).is_file(), name)
+            if mode == "existing":
+                self.assertEqual((directory / "compose.yml").read_text(), "keep this")
             return result, calls
+
+    def test_prepare_keeps_a_private_project_without_starting_it(self):
+        result, calls = self.run_smoke(prepare=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(call[0] == "run" for call in calls), 2)
+        self.assertEqual(calls[-1][-2:], ["config", "--quiet"])
+        self.assertFalse(any(set(call) & {"up", "down", "--seed"} for call in calls))
+        self.assertIn("docker compose up", result.stdout)
+
+    def test_prepare_never_overwrites_an_existing_project(self):
+        result, calls = self.run_smoke("existing", prepare=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(call[0] == "run" for call in calls))
 
     def test_all_snapshots_then_prepared_startup(self):
         result, calls = self.run_smoke()
@@ -113,9 +141,8 @@ else:
                     revision = "${{ github.sha }}"
                 for step in body.split("uses: docker/build-push-action@")[1:]:
                     action = step.split("\n      - ", 1)[0]
-                    if "file: Dockerfile.musl" not in action:
-                        self.assertIn(f'"IROHA_GIT_COMMIT_HASH={revision}"', action)
-                        self.assertIn(f'"VERGEN_GIT_SHA={revision}"', action)
+                    self.assertIn(f'"IROHA_GIT_COMMIT_HASH={revision}"', action)
+                    self.assertIn(f'"VERGEN_GIT_SHA={revision}"', action)
                 if name in ("publish", "pr_docker_compose"):
                     self.assertIn("bash scripts/check_docker_compose.sh", body)
                     self.assertNotIn("sora-network generate", body)

@@ -6317,11 +6317,13 @@ closed browser instruction registry rejects unknown instructions; native racing
 instruction aliases are not supported.
 
 Stock requires a dedicated ML-DSA-65 gameplay key, distinct from the ML-DSA-65
-spending authority. Every `SignedGameCheckpointV1` includes a final `replay`
-field. Stock signs the length-delimited network, manifest, admission, checkpoint
-and replay with `stockCheckpointDigestV1`. Replay controls are in tick order and
-then slot order, with zero for removed slots. Other profiles supply an empty
-array. All signatures in a certificate must use one suite.
+spending authority. On a root that has activated the governed Stock release,
+`CommitStockCheckpointV1` carries `SignedStockCheckpointV1` with a final
+`replay` field. Stock signs the length-delimited network, manifest, admission,
+checkpoint and replay with `stockCheckpointDigestV1`. Replay controls are in
+tick order and then slot order, with zero for removed slots. All signatures
+in a certificate must use one suite. The installed `CommitGameCheckpointV1`
+continues to carry the two-field `SignedGameCheckpointV1`.
 
 For browser game transactions, include the approval's opaque `nativeIdentity`
 and the inspected Torii `baseUrl` with `networkId`, `networkPrefix` and
@@ -6388,9 +6390,9 @@ Check the verified remaining balance before requesting a separate claim.
 The requesting app supplies **only** the unsigned transaction bytes to this
 wallet path. The wallet owns all pins and callbacks, including the exact
 session ID, XOR asset, Nexus fee cap and authority key. Read the current
-canonical `GameSessionRecordV1` from the wallet's independently authenticated
-finalized ledger view. An endpoint response or an app-provided record alone
-cannot establish finality.
+canonical `ReplayGameSessionV1` from `world.replay_game_sessions` in the
+wallet's independently authenticated finalized ledger view. An endpoint
+response or an app-provided record alone cannot establish finality.
 
 ```js
 import {

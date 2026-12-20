@@ -139,7 +139,7 @@ fn transaction_proof_opens_exact_mixed_envelopes_at_each_index() {
     let block = block(&raw);
     for target in 0..raw.len() {
         let server = MockServer::start(replies(&raw, target));
-        let (client, _guard) = proof_client(&server, HttpConfig::default().max_response_bytes);
+        let (client, _guard) = proof_client(&server, HttpConfig::default().buffer_limit());
         let deadline = client.transport().budget().deadline();
         let proof = client
             .block_transaction_proof(&block, target as u64, 4096)
@@ -276,7 +276,7 @@ fn transaction_proof_refuses_invalid_header_target_limits_and_count_without_io()
             _ => target = u64::MAX,
         }
         let server = MockServer::start(vec![]);
-        let (client, _guard) = proof_client(&server, HttpConfig::default().max_response_bytes);
+        let (client, _guard) = proof_client(&server, HttpConfig::default().buffer_limit());
         assert!(
             client
                 .block_transaction_proof(&block, target, limit)
@@ -396,7 +396,7 @@ fn transaction_proof_enforces_native_per_node_bound() {
     let raw = vec![vec![0x7f; MAX_MPT_NODE_BYTES]];
     let block = block(&raw);
     let server = MockServer::start(replies(&raw, 0));
-    let (client, _guard) = proof_client(&server, HttpConfig::default().max_response_bytes);
+    let (client, _guard) = proof_client(&server, HttpConfig::default().buffer_limit());
     let error = client
         .block_transaction_proof(&block, 0, MAX_MPT_PROOF_BYTES)
         .unwrap_err();

@@ -387,7 +387,7 @@ fn selection(
     read: &Read,
     block: &VerifiedSumeragiBlock,
     schema: StockStatePolicyV1,
-) -> Result<(GameSessionRecordV1, StockMembershipV1)> {
+) -> Result<(ReplayGameSessionV1, StockMembershipV1)> {
     let height = block.height();
     let hash = block.header().hash();
     let session = hex::encode(read.session.as_ref());
@@ -408,7 +408,8 @@ fn selection(
     );
     let row = rows.rows.remove(0);
     ensure!(
-        row.position.table == "world.game_sessions" && row.position.key == read.session.encode(),
+        row.position.table == "world.replay_game_sessions"
+            && row.position.key == read.session.encode(),
         "wrong session selector"
     );
     let value = row
@@ -429,7 +430,7 @@ fn selection(
     );
     let record = norito::core::with_decode_limits_scope(
         norito::canonical_decode_limits(value.len()),
-        || GameSessionRecordV1::decode_all(&mut value.as_slice()),
+        || ReplayGameSessionV1::decode_all(&mut value.as_slice()),
     )?;
     ensure!(record.encode() == value, "noncanonical Stock session");
     ensure!(

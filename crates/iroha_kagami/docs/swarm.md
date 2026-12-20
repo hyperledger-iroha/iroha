@@ -1,6 +1,27 @@
 # Kagami Docker Compose
 
-Tools for generating Docker Compose configuration for Iroha.
+## Prepare a localnet
+
+From the repository root on Linux, use a local image that contains both
+`kagami` and `iroha3d`. The Docker daemon must be able to bind-mount your
+chosen directory with the same numeric file owners.
+
+```bash
+docker pull hyperledger/iroha:dev
+bash scripts/check_docker_compose.sh --prepare "$HOME/iroha-compose" hyperledger/iroha:dev
+cd "$HOME/iroha-compose"
+docker compose up --no-build --pull never --wait --wait-timeout 180
+```
+
+`--prepare` requires a new directory. It runs the image's Kagami twice,
+first for `localnet generate`, then for `docker`. It validates the project
+with Compose v2 and leaves the validators stopped. Compose automatically reads
+`compose.yml` and `compose.override.yml` from the project directory. The override
+runs each daemon as the user who generated the bundle and gives it a writable
+`/config/runtime` tmpfs. Keep both files and the private `localnet/` directory
+together. Use `docker compose down` to stop, then repeat the `up` command to
+resume the same network. If preparation fails, the new directory may contain
+private keys.
 
 ## Usage
 
@@ -88,8 +109,8 @@ nor migrates an existing live validator state tree into those volumes.
 Fresh-state admission checks every effective path that the projection
 replaces; relative paths, including omitted defaults, are resolved against the
 prepared bundle directory instead of Kagami's ambient working directory. The
-generator cannot silently produce a roster different from the one signed into
-genesis:
+generator checks that the roster matches signed genesis. To generate the
+manifest manually, use Kagami from the same revision as the image.
 
 ```bash
 kagami localnet generate --peers 4 --out-dir ./localnet
@@ -97,9 +118,11 @@ kagami docker \
     --peers 4 \
     --config-dir ./localnet \
     --image hyperledger/iroha:dev \
-    --out-file ./my-configs/docker-compose.yml
-docker compose -f ./my-configs/docker-compose.yml up
+    --out-file ./compose.yml
 ```
+
+Before starting a manually rendered project, check the daemon UID and
+`/config/runtime` permissions described in [Prepare a localnet](#prepare-a-localnet).
 
 `kagami localnet generate` emits and cross-checks the complete prepared bundle. An
 equivalent manually prepared bundle may use
@@ -210,17 +233,23 @@ custody path.
 
 ## Examples
 
-Generate a normal configuration from an authoritative prepared bundle and build
-the image locally:
+To build the repository Dockerfile locally, export the digest-pinned base
+images as `IROHA_RUST_BUILDER_IMAGE` and `IROHA_RUNTIME_IMAGE`. Run this
+from a clean checkout before generating any local keys.
 
 ```bash
-kagami docker \
-    --peers 4 \
-    --config-dir ./localnet \
-    --image myiroha:local \
-    --build . \
-    --out-file ./my-configs/docker-compose.build.yml
+revision="$(git rev-parse HEAD)"
+docker build \
+    --build-arg IROHA_RUST_BUILDER_IMAGE \
+    --build-arg IROHA_RUNTIME_IMAGE \
+    --build-arg IROHA_GIT_COMMIT_HASH="$revision" \
+    --build-arg VERGEN_GIT_SHA="$revision" \
+    --tag myiroha:local .
+bash scripts/check_docker_compose.sh --prepare "$HOME/iroha-compose-local" myiroha:local
 ```
+
+The short `kagami docker --build` form only selects a build directory.
+It does not supply the repository Dockerfile's required arguments.
 
 Generate an explicit deterministic development manifest using an existing image.
 The output is printed to stdout; the target path is still required for relative
@@ -258,15 +287,12 @@ kagami docker \
        --peers 4 \
        --config-dir ./cfg \
        --image hyperledger/iroha:dev \
-       --out-file ./my-configs/docker-compose.npos.yml
-   docker compose -f ./my-configs/docker-compose.npos.yml up
+       --out-file ./compose.yml
    ```
 
-Kagami derives the runtime identities from the validated configs, so there is no
-separate “use the same roster” operator step to get wrong. The source localnet
-configs retain account-onboarding and faucet services for bare-metal operation.
-Generated Compose retains configured services only after replacing their
-private-key paths with dedicated Compose secrets.
+Kagami derives the runtime identities from the validated configs. Use the same
+daemon ownership and writable runtime settings as for a fixed committee.
+Developer localnets omit account onboarding and faucet services.
 
 The exact `3f + 1` committee and projection checks do not remove the standard
 BFT assumptions: liveness remains conditional on at most `f` Byzantine

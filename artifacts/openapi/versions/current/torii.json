@@ -14011,6 +14011,7 @@
             "type": "boolean"
           },
           "profiles": {
+            "description": "Compiled execution profiles for the current selection. The Stock replay profile appears only after the governed cutover.",
             "items": {
               "$ref": "#/components/schemas/ExecutionProofProfileV1"
             },
@@ -14792,7 +14793,11 @@
                       "type": "array"
                     },
                     "table": {
-                      "const": "world.game_sessions",
+                      "description": "The table committed by the execution root for this height.",
+                      "enum": [
+                        "world.game_sessions",
+                        "world.replay_game_sessions"
+                      ],
                       "type": "string"
                     }
                   },
@@ -39989,6 +39994,270 @@
         ],
         "type": "object"
       },
+      "ReplayGameSessionV1": {
+        "additionalProperties": false,
+        "properties": {
+          "asset_definition": {
+            "description": "Numeric asset funding the optional entry stakes.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "checkpoint": {
+            "description": "Cumulative certified checkpoint; the native genesis checkpoint needs no signatures.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SignedStockCheckpointV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "custody": {
+            "$ref": "#/components/schemas/CanonicalAccountId",
+            "description": "Derived non-signing custody account, permanently protected from generic debits."
+          },
+          "deadline_height": {
+            "description": "Consensus height through which the current phase accepts evidence.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dispute_root": {
+            "$ref": "#/components/schemas/Hash",
+            "description": "Commitment to exact checkpoint, epoch, immutable anchors and all forced batches."
+          },
+          "epoch": {
+            "description": "Consensus-owned generation preventing replay of previous forced input batches.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "forced_batches": {
+            "description": "Complete immutable native forced progress.",
+            "items": {
+              "$ref": "#/components/schemas/GameForcedBatchV1"
+            },
+            "type": "array"
+          },
+          "input_commitments": {
+            "description": "Exact accepted commitments for the current forced batch, indexed by slot.",
+            "items": {
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/Hash"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "input_reveals": {
+            "description": "Available matching opaque reveals for the current forced batch.",
+            "items": {
+              "oneOf": [
+                {
+                  "items": {
+                    "format": "uint8",
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "item_stakes": {
+            "description": "Explicit item stakes ordered by original slot; frozen into the starting roster commitment.",
+            "items": {
+              "$ref": "#/components/schemas/GameItemStakeV1"
+            },
+            "type": "array"
+          },
+          "liability": {
+            "$ref": "#/components/schemas/Quantity",
+            "description": "Exact unpaid stake pool or outstanding claim sum, matching the exclusive custody balance."
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/GameManifestV1",
+            "description": "Immutable application, execution profile, limits, access and payout policy."
+          },
+          "manifest_hash": {
+            "$ref": "#/components/schemas/Hash",
+            "description": "Network-bound canonical manifest commitment."
+          },
+          "network_id": {
+            "$ref": "#/components/schemas/NetworkId",
+            "description": "Canonical network id bound by the session or proof."
+          },
+          "next_tick": {
+            "description": "Next batch boundary for permissionless forced progress.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "participants": {
+            "description": "Immutable wallet/key/data roster with consensus-owned removal markers.",
+            "items": {
+              "$ref": "#/components/schemas/GameParticipantV1"
+            },
+            "type": "array"
+          },
+          "payout_claims": {
+            "description": "Immutable awards with bounded outstanding amounts; closed sessions retain custody until paid.",
+            "items": {
+              "$ref": "#/components/schemas/GamePayoutClaimV1"
+            },
+            "type": "array"
+          },
+          "payout_scale": {
+            "description": "Immutable payout quantum: asset scale, or the protocol maximum for unrestricted assets.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pending_certificate": {
+            "description": "Certified pending input frontier that cannot be discarded after disclosure.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GameCommitmentSetV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "phase": {
+            "$ref": "#/components/schemas/GamePhaseV1",
+            "description": "Current native lifecycle phase."
+          },
+          "profile_id": {
+            "$ref": "#/components/schemas/Hash",
+            "description": "Immutable compiled execution-verifier profile identifier."
+          },
+          "resources": {
+            "description": "Explicit returnable equipment retained in permanent slot and role order.",
+            "items": {
+              "$ref": "#/components/schemas/GameResourceReservationRecordV1"
+            },
+            "type": "array"
+          },
+          "result": {
+            "description": "Opaque canonical application result, authenticated by the execution proof.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GameOutcomeV1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revision": {
+            "description": "Monotone native state revision used by clients and transition events.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "roster_hash": {
+            "$ref": "#/components/schemas/Hash",
+            "description": "Commitment to the original admitted roster before removal markers change."
+          },
+          "session_id": {
+            "$ref": "#/components/schemas/Hash",
+            "description": "Exact immutable session identifier."
+          },
+          "stake": {
+            "$ref": "#/components/schemas/Quantity",
+            "description": "Exact equal stake per wallet; zero enables a session without custody transfers."
+          },
+          "terminal_at_height": {
+            "description": "Consensus height of the legal Settled or Cancelled transition.",
+            "oneOf": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "transcript_anchors": {
+            "description": "Canonical forced batches bound by the session or proof.",
+            "items": {
+              "$ref": "#/components/schemas/GameTranscriptAnchorV1"
+            },
+            "type": "array"
+          },
+          "verification_id": {
+            "description": "Compact first mathematical-verification receipt; it may predate settlement.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Hash"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "description": "Canonical version bound by the session or proof.",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "network_id",
+          "session_id",
+          "manifest",
+          "profile_id",
+          "manifest_hash",
+          "asset_definition",
+          "stake",
+          "payout_scale",
+          "custody",
+          "liability",
+          "payout_claims",
+          "item_stakes",
+          "resources",
+          "participants",
+          "roster_hash",
+          "phase",
+          "revision",
+          "epoch",
+          "deadline_height",
+          "checkpoint",
+          "pending_certificate",
+          "next_tick",
+          "input_commitments",
+          "input_reveals",
+          "transcript_anchors",
+          "forced_batches",
+          "dispute_root",
+          "verification_id",
+          "terminal_at_height",
+          "result"
+        ],
+        "type": "object"
+      },
       "ReplicationOrderId": {
         "description": "Exact native Norito JSON byte-array representation of a first-release SoraFS replication-order identifier.",
         "items": {
@@ -47767,6 +48036,17 @@
         ],
         "type": "object"
       },
+      "SelectedGameSessionV1": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/GameSessionRecordV1"
+          },
+          {
+            "$ref": "#/components/schemas/ReplayGameSessionV1"
+          }
+        ],
+        "description": "The committed selection determines the session table and checkpoint layout. A lobby without a checkpoint has the same JSON shape in both tables."
+      },
       "ServiceConfigDeleteRequest": {
         "additionalProperties": false,
         "properties": {
@@ -48390,16 +48670,6 @@
             "$ref": "#/components/schemas/GameCheckpointV1",
             "description": "Cumulative certified checkpoint; the native genesis checkpoint needs no signatures."
           },
-          "replay": {
-            "description": "Canonical input prefix signed with a Stock checkpoint. Empty for genesis and other profiles.",
-            "items": {
-              "format": "uint8",
-              "maximum": 255,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
-          },
           "signatures": {
             "description": "Every original participant signature in increasing slot order.",
             "items": {
@@ -48410,7 +48680,6 @@
         },
         "required": [
           "checkpoint",
-          "replay",
           "signatures"
         ],
         "type": "object"
@@ -48636,6 +48905,39 @@
         "required": [
           "payload",
           "provenance"
+        ],
+        "type": "object"
+      },
+      "SignedStockCheckpointV1": {
+        "additionalProperties": false,
+        "properties": {
+          "checkpoint": {
+            "$ref": "#/components/schemas/GameCheckpointV1",
+            "description": "Cumulative certified checkpoint; the native genesis checkpoint needs no signatures."
+          },
+          "replay": {
+            "description": "Canonical Stock input prefix, empty at genesis and for other profiles in replay storage.",
+            "items": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 524288
+          },
+          "signatures": {
+            "description": "Every original participant signature in increasing slot order.",
+            "items": {
+              "$ref": "#/components/schemas/GameSlotSignatureV1"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "checkpoint",
+          "replay",
+          "signatures"
         ],
         "type": "object"
       },
@@ -83975,7 +84277,7 @@
             "IrohaApiToken": []
           }
         ],
-        "summary": "Read native game and compiled verifier capabilities.",
+        "summary": "Read native game and selected verifier capabilities.",
         "tags": [
           "Applications"
         ],
@@ -84070,7 +84372,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/GameSessionRecordV1"
+                  "$ref": "#/components/schemas/SelectedGameSessionV1"
                 }
               }
             },
@@ -84104,7 +84406,7 @@
     },
     "/v1/games/sessions/{session_id}/proof": {
       "get": {
-        "description": "Returns one original game record and its lookup witness. No account signature, table selector, height or query input is accepted. Match the exact session key and verify the witness against an independently authenticated execution and pinned schema before use. A chain without the keyed State commitment cannot serve this proof.",
+        "description": "Returns one original game record and its lookup witness. No account signature, table selector, height or query input is accepted. Match the table selected at this height and the exact session key and verify the witness against an independently authenticated execution and pinned schema before use. A chain without the keyed State commitment cannot serve this proof.",
         "parameters": [
           {
             "in": "path",

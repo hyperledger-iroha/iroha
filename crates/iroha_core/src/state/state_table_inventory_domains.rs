@@ -2032,6 +2032,8 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.events.data.ironwood.v1",
             r"iroha.events.data.v1",
             r"iroha.events.ivm_c10.v1",
+            r"iroha.game.stock_replay.v1",
+            r"iroha.game.stock_replay_migration.v1",
             r"iroha.game_partition.v1",
             r"iroha.governance.parliament.anonymous.v1",
             r"iroha.governance.parliament.anonymous.v1:RuntimeEnactmentReceiptV1:RuntimeEnactmentResultsV1:per-block-16:receipt-max-1024:admit-before-apply-v1",

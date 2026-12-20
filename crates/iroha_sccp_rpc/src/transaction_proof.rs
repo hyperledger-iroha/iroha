@@ -58,7 +58,7 @@ pub fn build(
             "transaction proof byte limit is outside the native MPT bounds".into(),
         ));
     }
-    let input_limit = transport.config().max_response_bytes;
+    let input_limit = transport.config().buffer_limit();
     // A hash is at least 68 JSON bytes: two quotes, `0x`, and 64 hex digits.
     // Bound caller-constructed blocks too, before allocating keys or requesting raw bytes.
     if block.transactions.len() > EVM_BLOCK_RESPONSE_BYTES.min(input_limit) / 68 {

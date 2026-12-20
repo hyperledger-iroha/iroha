@@ -1,41 +1,53 @@
-//! Exercise the case's actual SDK read with scripted Torii responses.
+//! Exercise the case's actual SDK reads with scripted Torii responses.
 
 use super::*;
 use iroha::http::{HttpTransport, Method, Response, TransportFuture, TransportRequest};
+use iroha_sccp::api::{
+    SccpCapabilitiesV1, SccpFastPauseViewV1, SccpFinalityConstantsV1, SccpReadLimitsV1,
+};
 use iroha_torii_shared::{ErrorDetails, ErrorEnvelope};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
 
+type ExpectedGet = (&'static str, Response<Vec<u8>>);
+const GENERATION_TWO: &str = "/v1/sccp/committees/2";
+const CAPABILITIES: &str = "/v1/sccp/capabilities";
+const FAST_PAUSE: &str = "/v1/sccp/fast-pause";
+
 #[derive(Debug)]
 struct CommitteeTransport {
-    responses: Mutex<VecDeque<Response<Vec<u8>>>>,
+    responses: Mutex<VecDeque<ExpectedGet>>,
     timeouts: Mutex<Vec<Duration>>,
 }
 
 impl HttpTransport for CommitteeTransport {
     fn send_blocking(&self, _: TransportRequest) -> Result<Response<Vec<u8>>> {
-        panic!("the SDK committee GET uses asynchronous dispatch")
+        panic!("the SDK SCCP GET uses asynchronous dispatch")
     }
 
     fn send(&self, request: TransportRequest) -> TransportFuture<'_> {
         Box::pin(async move {
-            assert_eq!(request.method, Method::GET);
-            assert_eq!(request.url.path(), "/v1/sccp/committees/2");
-            assert!(request.url.query().is_none() && request.body.is_empty());
-            self.timeouts.lock().unwrap().push(request.timeout.unwrap());
-            Ok(self
+            let (path, response) = self
                 .responses
                 .lock()
                 .unwrap()
                 .pop_front()
-                .expect("unexpected extra request"))
+                .expect("unexpected extra request");
+            assert_eq!(request.method, Method::GET);
+            assert_eq!(
+                request.url.as_str(),
+                format!("http://committee.invalid{path}")
+            );
+            assert!(request.body.is_empty());
+            self.timeouts.lock().unwrap().push(request.timeout.unwrap());
+            Ok(response)
         })
     }
 }
 
-fn client_for(responses: Vec<Response<Vec<u8>>>) -> Result<(Client, Arc<CommitteeTransport>)> {
+fn client_for(responses: Vec<ExpectedGet>) -> Result<(Client, Arc<CommitteeTransport>)> {
     let config = iroha::config::Config {
         chain: "sccp-committee-read-control".into(),
         network_id: NetworkId::from_genesis_hash(iroha::crypto::HashOf::from_untyped_unchecked(
@@ -78,6 +90,21 @@ fn refusal(status: u16, code: &str, message: &str) -> Result<Response<Vec<u8>>> 
         .body(norito::json::to_vec(&envelope)?)?)
 }
 
+fn busy() -> Result<Response<Vec<u8>>> {
+    refusal(
+        503,
+        "sccp_state_busy",
+        "The SCCP committed state is temporarily busy.",
+    )
+}
+
+fn success(value: &impl norito::json::JsonSerialize) -> Result<Response<Vec<u8>>> {
+    Ok(Response::builder()
+        .status(200)
+        .header("Content-Type", "application/json")
+        .body(norito::json::to_vec(value)?)?)
+}
+
 fn generation_two() -> SccpGenerationV1 {
     let policy = SccpParametersV1::taira_default();
     SccpGenerationV1 {
@@ -103,17 +130,9 @@ fn generation_two() -> SccpGenerationV1 {
 #[test]
 fn generation_two_busy_repeats_only_its_get_within_the_original_deadline() -> Result<()> {
     let generation = generation_two();
-    let success = Response::builder()
-        .status(200)
-        .header("Content-Type", "application/json")
-        .body(norito::json::to_vec(&generation)?)?;
     let (client, transport) = client_for(vec![
-        refusal(
-            503,
-            "sccp_state_busy",
-            "The SCCP committed state is temporarily busy.",
-        )?,
-        success,
+        (GENERATION_TWO, busy()?),
+        (GENERATION_TWO, success(&generation)?),
     ])?;
     assert_eq!(read_sccp_committee(&client, 2)?, generation);
     let timeouts = transport.timeouts.lock().unwrap();
@@ -127,17 +146,159 @@ fn generation_two_busy_repeats_only_its_get_within_the_original_deadline() -> Re
 fn generation_two_rejects_a_successful_get_for_another_generation_without_retry() -> Result<()> {
     let mut wrong = generation_two();
     wrong.generation = 1;
-    let response = Response::builder()
-        .status(200)
-        .header("Content-Type", "application/json")
-        .body(norito::json::to_vec(&wrong)?)?;
-    let (client, transport) = client_for(vec![response])?;
+    let (client, transport) = client_for(vec![(GENERATION_TWO, success(&wrong)?)])?;
     let error = read_sccp_committee(&client, 2).unwrap_err();
     assert_eq!(
         error.to_string(),
         "SCCP committee response names another generation"
     );
     assert_eq!(transport.timeouts.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+fn capabilities(ballot_available: bool) -> Result<ExpectedGet> {
+    let view = SccpCapabilitiesV1 {
+        network_id: [1; 32],
+        consensus_instance: [2; 32],
+        finality: SccpFinalityConstantsV1::current(),
+        current_generation: None,
+        coalition_slashable_floor: None,
+        liability_clock: 1000,
+        forgery_max_generation: None,
+        pause_panel_ids: None,
+        parliament_binding_ballot_available: ballot_available,
+        reconciliation_available: false,
+        parameters: None,
+        committed_height: TARGET_FIRST,
+        light_client_profiles: vec![],
+        chain_id: "sccp-committee-read-control".into(),
+        profiles: vec![],
+        profiles_policy_hash: [0; 32],
+        limits: SccpReadLimitsV1::v1(),
+        path_templates: vec![],
+    };
+    Ok((CAPABILITIES, success(&view)?))
+}
+
+fn fast_pause(eligibility_available: bool) -> Result<ExpectedGet> {
+    let view = SccpFastPauseViewV1 {
+        panel: None,
+        seats: None,
+        eligibility_available,
+        rounds: vec![],
+        active: vec![],
+        suspended: vec![],
+    };
+    Ok((FAST_PAUSE, success(&view)?))
+}
+
+// Distinct byte patterns test lossless SDK transport. The live caller authenticates
+// every certificate against the independently certified native journal.
+fn certificate(height: u64) -> SccpCertificateV1 {
+    SccpCertificateV1 {
+        height,
+        qc: [1; 116],
+        aggregate_signature: [2; 96],
+        header: [3; 221],
+        committee: vec![[4; 48]],
+    }
+}
+
+#[test]
+fn handoff_reads_retry_only_the_exact_busy_get_and_preserve_the_height() -> Result<()> {
+    for (index, height, path) in [
+        (0, CUTOFF - 1, "/v1/sccp/finality/127"),
+        (1, CUTOFF, "/v1/sccp/finality/128"),
+        (2, TARGET_FIRST, "/v1/sccp/finality/129"),
+    ] {
+        let expected = certificate(height);
+        let mut script = vec![
+            capabilities(false)?,
+            fast_pause(false)?,
+            (path, success(&expected)?),
+        ];
+        script.insert(index, (script[index].0, busy()?));
+        let (client, transport) = client_for(script)?;
+        let actual = read_sccp_handoff_certificate(&client, NonZeroU64::new(height).unwrap())?;
+        assert_eq!(actual, expected);
+        let timeouts = transport.timeouts.lock().unwrap();
+        assert_eq!(timeouts.len(), 4);
+        assert!(
+            timeouts
+                .iter()
+                .all(|&t| t > Duration::ZERO && t <= client.client().torii_request_timeout())
+        );
+        assert!(timeouts[index + 1] < timeouts[index]);
+    }
+    Ok(())
+}
+
+#[test]
+fn handoff_reads_preserve_non_busy_refusals_without_retry() -> Result<()> {
+    for (index, path, operation) in [
+        (0, CAPABILITIES, "sccp.capabilities.read"),
+        (1, FAST_PAUSE, "sccp.fast_pause"),
+        (2, "/v1/sccp/finality/128", "sccp.finality"),
+    ] {
+        let mut script = vec![capabilities(false)?, fast_pause(false)?];
+        script.truncate(index);
+        let refusal = refusal(503, "sccp_capacity", "retained source refused the read")?;
+        let body = refusal.body().clone();
+        script.push((path, refusal));
+        let (client, transport) = client_for(script)?;
+        let failure =
+            read_sccp_handoff_certificate(&client, NonZeroU64::new(CUTOFF).unwrap()).unwrap_err();
+        let Some(iroha::Error::Http {
+            operation: actual,
+            status,
+            body: retained,
+            retry_after,
+        }) = failure.downcast_ref::<iroha::Error>()
+        else {
+            panic!("lost the original HTTP refusal for {operation}: {failure}");
+        };
+        assert_eq!(*actual, operation);
+        assert_eq!(*status, 503);
+        assert_eq!(*retry_after, Some(Duration::from_secs(1)));
+        assert_eq!(*retained, body);
+        assert_eq!(transport.timeouts.lock().unwrap().len(), index + 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn handoff_reads_reject_another_height_without_retry() -> Result<()> {
+    let (client, transport) = client_for(vec![
+        capabilities(false)?,
+        fast_pause(false)?,
+        (
+            "/v1/sccp/finality/128",
+            success(&certificate(TARGET_FIRST))?,
+        ),
+    ])?;
+    let failure =
+        read_sccp_handoff_certificate(&client, NonZeroU64::new(CUTOFF).unwrap()).unwrap_err();
+    assert!(matches!(
+        failure.downcast_ref::<iroha::Error>(),
+        Some(iroha::Error::ResponseBinding {
+            operation: "sccp.finality",
+            field: "height",
+        })
+    ));
+    assert_eq!(transport.timeouts.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn handoff_reads_stop_before_finality_if_ballot_or_eligibility_is_available() -> Result<()> {
+    for script in [
+        vec![capabilities(true)?],
+        vec![capabilities(false)?, fast_pause(true)?],
+    ] {
+        let (client, transport) = client_for(script)?;
+        assert!(read_sccp_handoff_certificate(&client, NonZeroU64::new(CUTOFF).unwrap()).is_err());
+        assert!(transport.responses.lock().unwrap().is_empty());
+    }
     Ok(())
 }
 
@@ -280,7 +441,7 @@ fn missing_pruned_and_unavailable_generations_do_not_repeat_the_get() -> Result<
     ] {
         let response = refusal(status, code, "retained source refused the read")?;
         let body = response.body().clone();
-        let (client, transport) = client_for(vec![response])?;
+        let (client, transport) = client_for(vec![(GENERATION_TWO, response)])?;
         let failure = read_sccp_committee(&client, 2).unwrap_err();
         assert!(
             matches!(failure.downcast_ref::<iroha::Error>(), Some(iroha::Error::Http {

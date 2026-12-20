@@ -1276,15 +1276,13 @@ impl<'state> StateBlock<'state> {
         drop(autoscale_lifecycle_guard);
         {
             for slash in pending_public_lane_slash_observability.iter() {
-                crate::status::record_public_lane_bonded_delta(
-                    slash.lane_id,
-                    &slash.bonded_amount,
-                    false,
-                );
-                if !slash.pending_unbond_amount.is_zero() {
+                let bonded = slash.bonded_amount.get();
+                let pending = slash.pending_unbond_amount.get();
+                crate::status::record_public_lane_bonded_delta(slash.lane_id, bonded, false);
+                if !pending.is_zero() {
                     crate::status::record_public_lane_pending_unbond_delta(
                         slash.lane_id,
-                        &slash.pending_unbond_amount,
+                        pending,
                         false,
                     );
                 }
@@ -1298,12 +1296,11 @@ impl<'state> StateBlock<'state> {
                     );
                     state_ref
                         .telemetry
-                        .decrease_public_lane_bonded(slash.lane_id, &slash.bonded_amount);
-                    if !slash.pending_unbond_amount.is_zero() {
-                        state_ref.telemetry.decrease_public_lane_pending_unbond(
-                            slash.lane_id,
-                            &slash.pending_unbond_amount,
-                        );
+                        .decrease_public_lane_bonded(slash.lane_id, bonded);
+                    if !pending.is_zero() {
+                        state_ref
+                            .telemetry
+                            .decrease_public_lane_pending_unbond(slash.lane_id, pending);
                     }
                     state_ref.telemetry.record_public_lane_slash(slash.lane_id);
                 }

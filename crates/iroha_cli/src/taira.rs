@@ -55,6 +55,31 @@ const DEFAULT_CHAIN_ID: &str = iroha_torii_shared::TAIRA_CHAIN_ID;
 const DEFAULT_CHAIN_DISCRIMINANT: u16 = iroha_torii_shared::TAIRA_CHAIN_DISCRIMINANT;
 /// Canonical first-release Taira fee/faucet asset definition.
 pub const DEFAULT_GAS_ASSET_ID: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
+/// Guest release order for reset and preserved-state runtime updates.
+/// Each tuple identifies an artifact role, installed filename and Cargo package.
+pub(crate) const RELEASE_BINARIES: &[(&str, &str, &str)] = &[
+    ("iroha3d", "iroha3d_taira", "irohad"),
+    ("iroha_cli", "iroha", "iroha_cli"),
+    ("sorafs_node", "sorafs-node", "sorafs_node"),
+    ("kagami", "kagami", "iroha_kagami"),
+    (
+        "attachment_sanitizer",
+        "attachment_sanitizer",
+        "iroha_torii",
+    ),
+    ("iroha_taira_connect", "iroha-taira-connect", "iroha_torii"),
+    (
+        "taira_bootle_lantern_broker",
+        "taira_bootle_lantern_broker",
+        "irohad",
+    ),
+    ("sorafs_governance_dag", "sorafs_governance_dag", "irohad"),
+    (
+        "sorafs_external_software_signer",
+        "sorafs_external_software_signer",
+        "irohad",
+    ),
+];
 const CANARY_ALIAS_PREFIX: &str = "tairarolloutcanary";
 const DEFAULT_WRITE_TTL_MS: u64 = 120_000;
 const DEFAULT_WRITE_STATUS_TIMEOUT_MS: u64 = 120_000;

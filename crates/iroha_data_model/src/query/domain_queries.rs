@@ -2259,6 +2259,15 @@ pub mod game {
             /// Immutable session identifier.
             pub session_id: iroha_crypto::Hash,
         }
+        /// Read the selected replay session including its complete signed input prefix.
+        #[derive(Display)]
+        #[display("Find replay game session `{session_id}`")]
+        #[repr(transparent)]
+        #[norito_schema(name = "iroha_data_model::query::game::model::FindReplayGameSessionById")]
+        pub struct FindReplayGameSessionById {
+            /// Immutable session identifier.
+            pub session_id: iroha_crypto::Hash,
+        }
         /// Read one compact receipt identifying a proof in a finalized block.
         #[derive(Display)]
         #[display("Find execution proof verification `{verification_id}`")]
@@ -2271,7 +2280,9 @@ pub mod game {
     }
     /// Generic game session and proof-receipt query exports.
     pub mod prelude {
-        pub use super::{FindExecutionProofVerificationById, FindGameSessionById};
+        pub use super::{
+            FindExecutionProofVerificationById, FindGameSessionById, FindReplayGameSessionById,
+        };
     }
 }
 

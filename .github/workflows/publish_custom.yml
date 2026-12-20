@@ -150,6 +150,8 @@ jobs:
           labels: commit=${{ steps.checkout_meta.outputs.sha }}
           file: Dockerfile.musl
           build-args: |
+            "IROHA_GIT_COMMIT_HASH=${{ needs.release-feature-graph.outputs.revision }}"
+            "VERGEN_GIT_SHA=${{ needs.release-feature-graph.outputs.revision }}"
             "IROHA_MUSL_BUILDER_IMAGE=${{ env.IROHA_MUSL_BUILDER_IMAGE }}"
             "IROHA_MUSL_RUNTIME_IMAGE=${{ env.IROHA_MUSL_RUNTIME_IMAGE }}"
           context: .

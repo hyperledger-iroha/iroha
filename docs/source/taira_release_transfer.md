@@ -1,9 +1,23 @@
 # Prepared Taira transfer
 
-`scripts/taira_release_transfer.py` imports the four executables from a completed
+`scripts/taira_release_transfer.py` imports all nine executables from a completed
 `taira_release.py prepare` result, its public check/build evidence and the exact signed Git source into fresh,
 inactive custody on the OVH x86_64 Linux host that runs all four validators and the edge.
 The import operation has no activation or service effects.
+
+The binary receipt follows this exact order.
+
+| Executable | Cargo package |
+| --- | --- |
+| `iroha3d_taira` | `irohad` |
+| `iroha` | `iroha_cli` |
+| `sorafs-node` | `sorafs_node` |
+| `kagami` | `iroha_kagami` |
+| `attachment_sanitizer` | `iroha_torii` |
+| `iroha-taira-connect` | `iroha_torii` |
+| `taira_bootle_lantern_broker` | `irohad` |
+| `sorafs_governance_dag` | `irohad` |
+| `sorafs_external_software_signer` | `irohad` |
 
 Use Python 3.11+, Git and the relevant signature verifiers (OpenSSH, GnuPG or both).
 Both roles connect directly as `ubuntu@51.161.218.175` with `-T -p 2222`. The
@@ -17,7 +31,7 @@ The transfer plan pins two signed commits. The script verifies its own controlle
 checkout and every module it sends to OVH against the controller commit. It then
 verifies the candidate commit independently in the exact checkout used for release
 preparation, selected by `--repo-root`. Both checkouts must use `optimizations`.
-Only the candidate supplies the four Linux executables and imported Git tree.
+Only the candidate supplies the Linux executables and imported Git tree.
 A controller update cannot change a candidate's embedded CLI or confer reset authority.
 
 For an SSH-signed controller, include `--controller-public-key` with an absolute owner-held
@@ -70,10 +84,10 @@ before touching the native configuration.
 
 Before remote I/O, the command verifies the signed controller sources, the exact
 preparation request/result/capture and its actual typed check evidence, the
-frozen source snapshot and all four captured ELF hashes and headers.
+frozen source snapshot and every captured ELF hash and header.
 The only OVH target is `x86_64-unknown-linux-gnu`. Every capacity, import and native
 operation checks the receiver platform and effective UID. The receiver checks all
-four ELF files and the bound preparation target before publishing or reusing an
+nine ELF files and the bound preparation target before publishing or reusing an
 import. The original mode 0500 captures remain unchanged. Source export covers
 only the selected commit and its complete tree and object closure. Parent history,
 working-tree changes and gitlink contents stay local.
@@ -112,7 +126,8 @@ mode 0400 `preparation/result.json`, `preparation/request.json`,
 `preparation/checks.json` and `preparation/capture.json`; the latter is the exact
 completed attempt capture and must match the result bytes. These files retain
 the original producer records without rewriting their local build paths. The
-closed stream requires all ten payloads; a six-payload import is incomplete.
+closed stream requires all 15 payloads in order, including the nine binaries,
+the source pack and its manifest, and all four preparation records.
 Their bytes, file entries and parent directory are included in capacity admission.
 No separate proof upload is required. No tar
 extraction is used. Each stream length and SHA256 is checked before publication.
@@ -228,7 +243,7 @@ exit zero proves only process completion: require native reset completion or
 the exact transaction's verified Applied evidence for the actual operation.
 
 Public-reset preflight, apply and dispatcher transitions run on the OVH validator
-host under Linux descriptor custody. Musubi stays outside the four-binary import.
+host under Linux descriptor custody. The transfer adds no separate Musubi executable.
 
 Offline checks (no SSH or Cargo):
 

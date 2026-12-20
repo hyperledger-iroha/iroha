@@ -35,7 +35,7 @@ const BATCH_TICKS = 6;
 
 /** Decode a wallet-validated signable with exactly one authority-paid entry operation. */
 export function inspectStockEntryPayloadV1(signable, assetDefinitionId, maxAmount, operation) {
-  requireStock(["OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitGameCheckpointV1",
+  requireStock(["OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitStockCheckpointV1",
     "AdvanceGameDeadlineV1", "ExpireGameSessionV1", "ChallengeGameSessionV1", "CommitGameInputsV1", "RevealGameInputsV1"].includes(operation),
     "unsupported entry operation");
   const verified = validateBrowserInstructionTransactionSignable(signable);

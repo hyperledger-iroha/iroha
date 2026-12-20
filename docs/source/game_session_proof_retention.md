@@ -10,8 +10,8 @@ exports. It grants no custody, signing or settlement authority.
 ## Local inputs
 
 Add `--retain-public-stock` to `iroha3d_pq enroll` to capture public Stock
-session creations and changes without any per-session approval. This uses
-the frozen game journal for each new live execution. It selects only
+session creations and changes without any per-session approval. Automatic
+capture uses the replay journal after the governed Stock cutover. It selects only
 version-one records with matching network and session IDs, the compiled
 Stock application and replay profile, and public access. An invitation or
 unrelated game cannot trigger automatic export. An unchanged session can
@@ -41,8 +41,12 @@ leaves earlier files intact.
 ## Output and validation
 
 Each file under `pq-finality/export/sessions/` is a canonical
-`KeyedStateRowsV1` of at most 32 MiB with exactly one present
-`world.game_sessions` row. The name is
+`KeyedStateRowsV1` of at most 32 MiB with exactly one present session row.
+The original execution's selection determines the table for a subscription.
+Before cutover it is `world.game_sessions`. After cutover it is
+`world.replay_game_sessions`, including for previously opened games. A
+Stock witness requires the latter table and the exact `ReplayGameSessionV1`
+bytes. The name is
 `session-<session>-<height>-<block>.norito`. Both hashes use 64 lowercase
 hex digits and the decimal height has 20 digits with leading zeros.
 The proof comes from the original pre-tail execution. Its value must also

@@ -548,7 +548,9 @@ mod tests {
         pyo3::Python::initialize();
         let (keyed, scoped) = scoped_transition(&merged_selections_for_testing()[0]);
         let (candidate_keyed, candidate_scoped) = (keyed.id().unwrap(), scoped.id().unwrap());
-        // Independently recorded in the CLI candidate_keyed and CANDIDATE_SCOPED fixtures.
+        // Core and the CLI independently derive these test-only catalog selections.
+        assert_ne!(candidate_keyed, KEYED_PREDECESSOR);
+        assert_ne!(candidate_scoped, SCOPED_SUCCESSOR);
         assert_eq!(
             hex::encode(candidate_keyed.0),
             "1dc0a1e04d9b646901874a4ccbd8135ffccba9e83f0c1fa6e2678d3fe6701a23"

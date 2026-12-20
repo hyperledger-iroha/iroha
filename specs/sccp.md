@@ -6112,8 +6112,12 @@ the control step of step 5.
     keeps up to 16 matching events plus an adjacent rotation so that a
     checkpoint and its rotation stay together. It checks every log's
     position, including unrelated events, the receipt status and gas
-    progression, and the final gas total. Each receipt must fit the HTTP
-    response limit (64 MiB by default). Missing or inconsistent receipts,
+    progression, and the final gas total. The reader processes the entire
+    receipt even when it exceeds 64 MiB. It retains up to 4,096 data
+    bytes per selected event. A larger matching event fails inspection.
+    For a larger unrelated event, the reader checks its encoding and
+    binds its length and digest to the continuation, even if the emitter
+    and topics follow the data. Missing or inconsistent receipts,
     removed logs and invalid positions stop the page. Even on ordinary
     pages, each rotation requires the complete successful receipt to agree
     with the transaction's filtered history and its position in the block.
@@ -6267,11 +6271,18 @@ the control step of step 5.
       the whole answer (a body that trickles in is cut off at the deadline, not
       merely between reads), and an optional per-poll budget (`PollBudget`)
       past which no attempt starts and no backoff sleeps;
-    - a byte cap per route sized to its real answers (beacon light-client
+    - a byte cap per buffered route sized to its real answers (beacon light-client
       updates scale with the requested count; `eth_getBlockReceipts` uses the
       64 MiB transport ceiling), and per TON query kind, checked against the
       announced size before reading;
-    - JSON admitted by an allocation-free lexical preflight (at most one value
+    - individual EVM receipt reads stream under the same deadlines. By
+      default their wire length is independent of the 64 MiB buffer budget.
+      An explicit `HttpConfig::max_response_bytes` also bounds the stream,
+      with or without `Content-Length`. Typed reads charge retained log
+      storage. Receipt proofs charge one canonical RLP spool at a time and
+      release unrelated receipts after hashing. The selected receipt and
+      proof path remain subject to their original proof limits;
+    - buffered JSON admitted by an allocation-free lexical preflight (at most one value
       per 8 bytes of the cap, nesting depth 32) and then built under a Norito
       decode budget of 6 × the cap. All limits derive from the cap alone, so
       every node applies the same bounds to the same route. Bodies over a cap

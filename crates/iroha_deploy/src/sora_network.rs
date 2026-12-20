@@ -941,7 +941,7 @@ pub fn generate_network_with_faucet<T: Write>(
         &chain_id,
         localnet_staking_policy(&genesis_public_key, Some(sora_profile), taira)?,
     )?;
-    genesis = append_localnet_private_root_admission_policy(genesis, &chain_id)?;
+    genesis = append_private_root_admission_policy(genesis)?;
     genesis = append_localnet_service_accounts(
         genesis,
         &[
@@ -2686,10 +2686,22 @@ fn render_peer_config(
                 .expect("LOCALNET_TORII_MAX_CONTENT_LEN fits i64"),
         ),
     );
-    // Generated localnet and prepared-Compose bundles do not yet project an
-    // immutable prover-key directory into every validator container.
-    // TODO: enable this profile once the key directory is captured and mounted.
-    torii.insert("zk_prover_enabled".into(), Value::Boolean(false));
+    // Native Taira can use registry keys immediately. Keep any file-backed
+    // keys under the same peer-specific root as the worker's reports.
+    // Prepared Compose has no immutable key mount for its localnet peers.
+    torii.insert("zk_prover_enabled".into(), Value::Boolean(taira));
+    if taira {
+        torii.insert(
+            "zk_prover_keys_dir".into(),
+            Value::String(
+                storage_paths
+                    .torii
+                    .join("zk_prover/keys")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        );
+    }
     if mcp_enabled {
         let mut mcp = Table::new();
         mcp.insert("enabled".into(), Value::Boolean(true));
@@ -2997,16 +3009,12 @@ pub(crate) fn localnet_npos_stake_amount(
         .map_or_else(|| requested.clone(), |params| params.min_self_bond);
     Ok(requested.max(min_self_bond).max(Quantity::from(1_u64)))
 }
-fn append_localnet_private_root_admission_policy(
+fn append_private_root_admission_policy(
     genesis: RawGenesisTransaction,
-    chain_id: &str,
 ) -> Result<RawGenesisTransaction> {
-    // Parent admission is explicitly enabled only on disposable global localnets.
-    // Public Taira requires its own qualified operator release; child roots cannot
-    // admit descendants through the global parent registry.
-    if chain_id == PUBLIC_TAIRA_CHAIN_ID
-        || genesis.sumeragi_context_parameters().root_scope != SumeragiRootScope::Global
-    {
+    // Fresh Taira and disposable global roots share the same bounded registry.
+    // Private roots cannot admit descendants.
+    if genesis.sumeragi_context_parameters().root_scope != SumeragiRootScope::Global {
         return Ok(genesis);
     }
     let policy = PrivateDataspaceAdmissionPolicy {
@@ -4512,6 +4520,7 @@ fn generated_config_parameter_name(id: &iroha_config::base::ParameterId) -> Opti
                 "api_high_load_tx_threshold",
                 "max_content_len",
                 "zk_prover_enabled",
+                "zk_prover_keys_dir",
             ],
         ),
         (
@@ -4938,6 +4947,7 @@ fn validate_private_beacon_state(
                 .as_ref()
                 == paths.soranet_ticket_revocations.to_string_lossy()
             && config.torii.data_dir == paths.torii
+            && config.torii.zk_prover_keys_dir == paths.torii.join("zk_prover/keys")
             && config.torii.da_ingest.replay_cache_store_dir == paths.torii_da_replay_cache
             && config.torii.da_ingest.manifest_store_dir == paths.torii_da_manifests
             && config.torii.sorafs_storage.data_dir == paths.sorafs
@@ -4956,6 +4966,7 @@ fn validate_private_beacon_state(
         &paths.da_store,
         &paths.streaming_sessions,
         &paths.torii,
+        &config.torii.zk_prover_keys_dir,
         &paths.torii_da_replay_cache,
         &paths.torii_da_manifests,
         &paths.sorafs,
@@ -5420,12 +5431,16 @@ mod private_beacon_launch_tests {
             .into_owned()
             .into();
         config.torii.data_dir = paths.torii.clone();
+        config.torii.zk_prover_keys_dir = paths.torii.join("zk_prover/keys");
         config.torii.da_ingest.replay_cache_store_dir = paths.torii_da_replay_cache.clone();
         config.torii.da_ingest.manifest_store_dir = paths.torii_da_manifests.clone();
         config.torii.sorafs_storage.data_dir = paths.sorafs.clone();
         config.torii.sorafs_por.state_dir = paths.sorafs_por.clone();
         *config.snapshot.store_dir.value_mut() = paths.kura.join("snapshot");
         validate_private_beacon_state(&config, &network, 0).unwrap();
+        config.torii.zk_prover_keys_dir = paths.state.join("other-keys");
+        assert!(validate_private_beacon_state(&config, &network, 0).is_err());
+        config.torii.zk_prover_keys_dir = paths.torii.join("zk_prover/keys");
         config.sumeragi.records_dir = PathBuf::from("/var/lib/taira/serving/sumeragi-records");
         assert!(validate_private_beacon_state(&config, &network, 0).is_err());
         config.sumeragi.records_dir = paths.state.join(LOCALNET_SUMERAGI_RECORDS_DIR);

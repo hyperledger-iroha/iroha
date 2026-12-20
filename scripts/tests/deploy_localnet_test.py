@@ -15,7 +15,7 @@ SCRIPT = REPO_ROOT / "scripts" / "deploy_localnet.sh"
 
 
 class DeployLocalnetShellSafetyTest(unittest.TestCase):
-    def _run_network(self, *args: str, **overrides: str):
+    def _run_network(self, *args: str, default_output: bool = False, **overrides: str):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -26,6 +26,7 @@ class DeployLocalnetShellSafetyTest(unittest.TestCase):
         for path, code in {
             workspace / "scripts" / "cargo_fast.sh": r"""#!/bin/sh
 printf '%s\n' "$@" > "$STUB_ROOT/build"
+exit "${BUILD_STATUS:-0}"
 """,
             tools / "iroha": r"""#!/bin/sh
 echo "$@" >> ledger
@@ -48,8 +49,10 @@ if args[0] == "keys":
 assert args[:2] == ['localnet', 'generate']
 print("client_account: test-sender")
 root = Path(args[args.index('--out-dir') + 1])
-root.mkdir()
+root.mkdir(exist_ok=True)
+assert not any(root.iterdir())
 (root / 'args').write_text(json.dumps(args))
+(root / 'genesis.signed.nrt').touch()
 (root / 'start.sh').write_text('#!/bin/sh\ntest -x "$IROHAD_BIN"\n')
 (root / 'stop.sh').write_text('#!/bin/sh\ntouch stopped\n')
 for index in range(4):
@@ -70,13 +73,70 @@ esac
             path.write_text(code)
             path.chmod(0o700)
         result = subprocess.run(
-            [str(SCRIPT), "--iroha-dir", "workspace", "--out-dir", "network",
+            [str(SCRIPT), "--iroha-dir", "workspace",
+             *([] if default_output else ["--out-dir", "network"]),
              "--target-dir", "target", "--queue-capacity", "128", *args],
             env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
-                 "STUB_ROOT": str(root), "SKIP_TOOL_BUILD": "false", **overrides},
+                 "TMPDIR": str(root), "STUB_ROOT": str(root), "SKIP_TOOL_BUILD": "false", **overrides},
             cwd=root, capture_output=True, text=True, timeout=45,
         )
         return root, result
+
+    def test_default_launch_uses_a_fresh_private_directory_each_time(self):
+        root, first = self._run_network("--no-build", default_output=True)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        second = subprocess.run(
+            first.args, cwd=root, capture_output=True, text=True, timeout=20,
+            env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                 "TMPDIR": str(root), "STUB_ROOT": str(root)},
+        )
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        networks = list(root.glob("iroha-localnet-*"))
+        self.assertEqual(len(networks), 2)
+        for network in networks:
+            self.assertEqual(network.stat().st_mode & 0o777, 0o700)
+            self.assertTrue((network / "args").exists())
+            self.assertIn(f"Client config: {network}/client.toml", first.stdout + second.stdout)
+
+    def test_force_preserves_the_previous_network_if_build_fails(self):
+        root, first = self._run_network("--no-build")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        failed = subprocess.run(
+            [str(SCRIPT), "--iroha-dir", "workspace", "--out-dir", "network", "--force", "--fast"],
+            cwd=root, capture_output=True, text=True, timeout=20,
+            env={**os.environ, "STUB_ROOT": str(root), "SKIP_TOOL_BUILD": "false", "BUILD_STATUS": "89"},
+        )
+        self.assertEqual(failed.returncode, 89, failed.stdout + failed.stderr)
+        self.assertNotIn("Stopping existing Iroha peers", failed.stdout)
+        self.assertTrue((root / "network/genesis.signed.nrt").exists())
+
+    def test_force_rechecks_the_original_directory_after_build(self):
+        root, first = self._run_network("--no-build")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        build = root / "workspace/scripts/cargo_fast.sh"
+        build.write_text("#!/bin/sh\nset -e\nmv ../network ../original\nmkdir ../network\n")
+        result = subprocess.run(
+            [str(SCRIPT), "--iroha-dir", "workspace", "--out-dir", "network", "--force", "--fast"],
+            cwd=root, capture_output=True, text=True, timeout=20,
+            env={**os.environ, "SKIP_TOOL_BUILD": "false"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed during the build", result.stderr)
+        self.assertTrue((root / "original/genesis.signed.nrt").exists())
+        self.assertTrue((root / "network").is_dir())
+
+    def test_native_generation_options_reach_kagami(self):
+        options = [
+            "--validator-algorithm", "ml-dsa", "--extra-accounts", "3",
+            "--asset-definition-id", "66owaQmAQMuHxPzxUN3bqZ6FJfDa",
+            "--asset-definition-id", "7EAD8EFYUx1aVKZPUU1fyKvr8dF1",
+            "--npos-epoch-blocks", "8",
+        ]
+        root, result = self._run_network("--no-build", "--consensus-mode", "npos", *options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        args = json.loads((root / "network/args").read_text())
+        self.assertEqual(args[2:2 + len(options)], options)
+        self.assertEqual(args[args.index("--consensus-mode") + 1], "npos")
 
     def test_fast_build_split_and_ready_committee(self) -> None:
         root, result = self._run_network("--fast", "--fast-zero-debug",

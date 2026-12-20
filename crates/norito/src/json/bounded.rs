@@ -391,22 +391,17 @@ fn write_string_content_scalar<S: JsonWriteSink + ?Sized>(
     output: &mut S,
 ) -> Result<(), BoundedJsonError> {
     for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\"")?,
-            '\\' => output.push_str("\\\\")?,
-            '\n' => output.push_str("\\n")?,
-            '\r' => output.push_str("\\r")?,
-            '\t' => output.push_str("\\t")?,
-            '\u{08}' => output.push_str("\\b")?,
-            '\u{0C}' => output.push_str("\\f")?,
-            control if (control as u32) < 0x20 => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                let byte = control as u8;
-                output.push_str("\\u00")?;
-                output.push(HEX[(byte >> 4) as usize] as char)?;
-                output.push(HEX[(byte & 0x0f) as usize] as char)?;
+        match super::escape::escaped(character) {
+            None => output.push(character)?,
+            // Custom sinks can refuse either hex digit independently.
+            Some(escape) if escape.len() == 6 => {
+                let (prefix, digits) = escape.split_at(4);
+                output.push_str(prefix)?;
+                for digit in digits.chars() {
+                    output.push(digit)?;
+                }
             }
-            ordinary => output.push(ordinary)?,
+            Some(escape) => output.push_str(escape)?,
         }
     }
     Ok(())
@@ -485,14 +480,10 @@ pub fn visit_json_display_text<T: fmt::Display + ?Sized>(
 }
 fn write_json_object_key<K: JsonObjectKey + ?Sized>(key: &K, output: &mut String) {
     output.push('"');
-    let result: Result<(), core::convert::Infallible> = key.visit_json_key_text(|chunk| {
+    let Ok(()) = key.visit_json_key_text(|chunk| {
         super::escape::write_content(chunk, output);
-        Ok(())
+        Ok::<(), core::convert::Infallible>(())
     });
-    match result {
-        Ok(()) => {}
-        Err(error) => match error {},
-    }
     output.push('"');
 }
 /// Stream the key owner's checked canonical text as one quoted JSON string.
@@ -668,6 +659,17 @@ fn write_i64_to<S: JsonWriteSink + ?Sized>(
     }
     write_u128_to(u128::from(value.unsigned_abs()), output)
 }
+pub(super) fn write_number_to<S: JsonWriteSink + ?Sized>(
+    number: native::Number,
+    output: &mut S,
+) -> Result<(), BoundedJsonError> {
+    match number {
+        native::Number::I64(value) => write_i64_to(value, output),
+        native::Number::U64(value) => write_u128_to(u128::from(value), output),
+        native::Number::U128(value) => write_u128_to(value, output),
+        native::Number::F64(value) => write_f64_to(value, output),
+    }
+}
 fn write_f64_to<S: JsonWriteSink + ?Sized>(
     value: f64,
     output: &mut S,
@@ -718,6 +720,19 @@ pub trait FastJsonWrite {
         Ok(())
     }
 }
+/// Run a checked JSON writer against an ordinary string destination.
+///
+/// Manual serializers use this to share one direct implementation between
+/// bounded and ordinary output without materializing an intermediate [`super::Value`].
+#[doc(hidden)]
+pub fn write_with_unbounded_sink(
+    output: &mut String,
+    write: impl FnOnce(&mut dyn JsonWriteSink) -> Result<(), BoundedJsonError>,
+) {
+    let mut sink = UnboundedJsonSink::new(output);
+    write(&mut sink).expect("checked JSON serialization must accept an unbounded sink");
+}
+
 /// Run a checked typed writer against the legacy unbounded destination.
 #[doc(hidden)]
 pub fn write_json_unbounded<T: FastJsonWrite + ?Sized>(value: &T, output: &mut String) {
@@ -899,18 +914,19 @@ impl<T: JsonSerialize> JsonSerialize for Vec<T> {
     }
 }
 
-macro_rules! impl_unsigned_fast_json {
-    ($($ty:ty),+ $(,)?) => {$(impl_unsigned_fast_json!(@one $ty);)+};
-    (@one $ty:ty) => {
+// Each family uses the same decimal representation for ordinary output,
+// checked output and object keys. These casts only widen or preserve width.
+macro_rules! integer_writers {
+    ($wide:ty, $write:ident, $checked:ident, $visit:ident; $($ty:ty),+ $(,)?) => {$(
         impl FastJsonWrite for $ty {
             fn write_json(&self, output: &mut String) {
-                super::write_u128_json(output, u128::from(*self));
+                super::$write(output, *self as $wide);
             }
             fn write_json_to(
                 &self,
                 output: &mut dyn JsonWriteSink,
             ) -> Result<(), BoundedJsonError> {
-                write_u128_to(u128::from(*self), output)
+                $checked(*self as $wide, output)
             }
         }
         impl JsonObjectKey for $ty {
@@ -918,63 +934,14 @@ macro_rules! impl_unsigned_fast_json {
                 &self,
                 visitor: impl FnMut(&str) -> Result<(), E>,
             ) -> Result<(), E> {
-                visit_u128_text(u128::from(*self), visitor)
+                $visit(*self as $wide, visitor)
             }
         }
-    };
+    )+};
 }
-macro_rules! impl_signed_fast_json {
-    ($($ty:ty),+ $(,)?) => {$(impl_signed_fast_json!(@one $ty);)+};
-    (@one $ty:ty) => {
-        impl FastJsonWrite for $ty {
-            fn write_json(&self, output: &mut String) {
-                super::write_i64_json(output, i64::from(*self));
-            }
-            fn write_json_to(
-                &self,
-                output: &mut dyn JsonWriteSink,
-            ) -> Result<(), BoundedJsonError> {
-                write_i64_to(i64::from(*self), output)
-            }
-        }
-        impl JsonObjectKey for $ty {
-            fn visit_json_key_text<E>(
-                &self,
-                visitor: impl FnMut(&str) -> Result<(), E>,
-            ) -> Result<(), E> {
-                visit_i64_text(i64::from(*self), visitor)
-            }
-        }
-    };
-}
-impl_unsigned_fast_json!(u8, u16, u32, u64, u128);
-impl_signed_fast_json!(i8, i16, i32, i64);
-impl FastJsonWrite for usize {
-    fn write_json(&self, output: &mut String) {
-        super::write_u128_json(output, u128::from(*self as u64));
-    }
-    fn write_json_to(&self, output: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
-        write_u128_to(u128::from(*self as u64), output)
-    }
-}
-impl JsonObjectKey for usize {
-    fn visit_json_key_text<E>(&self, visitor: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
-        visit_u128_text(u128::from(*self as u64), visitor)
-    }
-}
-impl FastJsonWrite for isize {
-    fn write_json(&self, output: &mut String) {
-        super::write_i64_json(output, *self as i64);
-    }
-    fn write_json_to(&self, output: &mut dyn JsonWriteSink) -> Result<(), BoundedJsonError> {
-        write_i64_to(*self as i64, output)
-    }
-}
-impl JsonObjectKey for isize {
-    fn visit_json_key_text<E>(&self, visitor: impl FnMut(&str) -> Result<(), E>) -> Result<(), E> {
-        visit_i64_text(*self as i64, visitor)
-    }
-}
+integer_writers!(u128, write_u128_json, write_u128_to, visit_u128_text; u8, u16, u32, u64, u128, usize);
+integer_writers!(i64, write_i64_json, write_i64_to, visit_i64_text; i8, i16, i32, i64, isize);
+
 impl<T: JsonSerialize + Ord> FastJsonWrite for BTreeSet<T> {
     fn write_json(&self, output: &mut String) {
         write_array(self, output);
@@ -1145,10 +1112,7 @@ fn write_value_to<S: JsonWriteSink + ?Sized>(
         match value {
             Value::Null => output.push_str("null")?,
             Value::Bool(value) => output.push_str(if *value { "true" } else { "false" })?,
-            Value::Number(native::Number::I64(value)) => write_i64_to(*value, output)?,
-            Value::Number(native::Number::U64(value)) => write_u128_to(u128::from(*value), output)?,
-            Value::Number(native::Number::U128(value)) => write_u128_to(*value, output)?,
-            Value::Number(native::Number::F64(value)) => write_f64_to(*value, output)?,
+            Value::Number(number) => write_number_to(*number, output)?,
             Value::String(text) => write_json_string_to(text, output)?,
             Value::Array(items) => return Ok(Some(Children::Array(items.iter()))),
             Value::Object(items) => return Ok(Some(Children::Object(items.iter()))),
@@ -1470,6 +1434,54 @@ mod tests {
         assert_json_bytes(&bytes[..], "[0,1,254,255]");
         assert_json_bytes(&bytes[..0], "[]");
         assert_json_bytes(&[bytes, bytes][..], r#"["0001FEFF","0001FEFF"]"#);
+    }
+
+    #[test]
+    fn integer_widths_keep_their_native_kind_and_decimal_spelling() {
+        use native::Number;
+
+        fn check<T: JsonSerialize + JsonObjectKey + std::fmt::Display>(value: T) -> Number
+        where
+            Value: From<T>,
+        {
+            let text = value.to_string();
+            assert_json_bytes(&value, &text);
+            let mut key = String::new();
+            value
+                .visit_json_key_text_checked(|chunk| {
+                    key.push_str(chunk);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(key, text);
+            let native = Value::from(value);
+            assert_json_bytes(&native, &text);
+            let Value::Number(number) = native else {
+                panic!("expected a native number")
+            };
+            number
+        }
+
+        for number in [
+            check(u8::MAX),
+            check(u16::MAX),
+            check(u32::MAX),
+            check(u64::MAX),
+            check(usize::MAX),
+        ] {
+            assert!(matches!(number, Number::U64(_)));
+        }
+        for number in [
+            check(i8::MIN),
+            check(i16::MIN),
+            check(i32::MIN),
+            check(i64::MIN),
+            check(isize::MIN),
+        ] {
+            assert!(matches!(number, Number::I64(_)));
+        }
+        assert!(matches!(check(0_u128), Number::U128(0)));
+        assert!(matches!(check(u128::MAX), Number::U128(u128::MAX)));
     }
 
     #[test]

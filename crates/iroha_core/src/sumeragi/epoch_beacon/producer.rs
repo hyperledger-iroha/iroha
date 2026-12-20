@@ -4,9 +4,9 @@
 //! pulse. View changes and empty payload fallback never reset the pulse. Followers do not read
 //! this owner: they decode the exact signed header witness and validate it in pristine State.
 //!
-//! TODO: the lower beacon session/transcript and cryptographic scratch still own
-//! ordinary allocations. The reducer payload, partial slots and selected subset are
-//! bounded inline; complete the remaining original-pool admission before qualification.
+//! The round shares the original charged session and borrows each sender key from the
+//! authenticated height schedule. Payload, partial slots and selected subset are inline.
+//! TODO: complete original-pool admission for lower cryptographic scratch.
 
 mod readiness;
 pub use readiness::{NativeBeaconReadiness, NativeBeaconReadinessError};
@@ -28,7 +28,7 @@ use iroha_data_model::{
         GlobalThresholdBeaconPulseContextV1,
     },
     parameter::system::ConsensusMode,
-    sumeragi::epoch::ValidatorEpochContextV1,
+    sumeragi::epoch::{ValidatorCommitteeMemberV1, ValidatorEpochContextV1},
 };
 use iroha_sumeragi::{
     api::{ApplicationControlContext, ControlWitnessContext},
@@ -116,7 +116,6 @@ pub enum IngressOutcome {
 
 struct ActiveRound {
     aggregator: GlobalThresholdBeaconPulseAggregatorV1,
-    roster: Vec<PublicKey>,
     local: Option<u16>,
     own: Option<ControlWitness>,
     finalized: Option<Pulse>,
@@ -242,14 +241,14 @@ impl NativeBeaconProducer {
         sender: &PublicKey,
         message: &ApplicationControl,
     ) -> Result<IngressOutcome, NativeBeaconError> {
-        self.ensure_source(state, &message.context, applied)?;
+        let current = self.ensure_source(state, &message.context, applied)?;
         let active = self.active.as_mut().ok_or(NativeBeaconError::Context)?;
         let partial = control::decode_partial(&message.bytes)?;
-        let index = usize::from(partial.signer_index)
+        let seat = usize::from(partial.signer_index)
             .checked_sub(1)
-            .filter(|index| *index < active.roster.len())
+            .and_then(|index| current.committee.get(index))
             .ok_or(NativeBeaconError::Sender)?;
-        if sender != &active.roster[index] {
+        if !seat_matches(seat, sender) && !cfg!(all(test, sumeragi_core_mutation = "HC932")) {
             return Err(NativeBeaconError::Sender);
         }
         let inserted = active.aggregator.accept_partial(partial)?;
@@ -342,12 +341,13 @@ impl NativeBeaconProducer {
         Ok(parent)
     }
 
-    fn ensure_source(
+    /// Borrow this call's authenticated roster, even on a retry of a prepared round.
+    fn ensure_source<'state>(
         &mut self,
-        state: &impl StateReadOnly,
+        state: &'state impl StateReadOnly,
         context: &ApplicationControlContext,
         applied: (u64, Hash32),
-    ) -> Result<(), NativeBeaconError> {
+    ) -> Result<&'state ValidatorEpochContextV1, NativeBeaconError> {
         let parent = self.parent_source(state, context, applied)?;
         let retained = state.world().consensus_schedule();
         let scheduled = retained
@@ -369,7 +369,7 @@ impl NativeBeaconProducer {
         let required = super::required(root_scope, state.world(), current, context.height)
             .map_err(NativeBeaconError::Source)?;
         if self.prepared.as_ref() == Some(context) {
-            return Ok(());
+            return Ok(current);
         }
         let pq_duty = match current.authorization.beacon {
             BeaconEpochBindingV1::PqV1 if required => Some(PqDuty::PublicFrame),
@@ -398,8 +398,30 @@ impl NativeBeaconProducer {
         self.active = active;
         self.pq_duty = pq_duty;
         self.prepared = Some(*context);
-        Ok(())
+        Ok(current)
     }
+}
+
+/// The authenticated epoch has already checked suite, width, order and every PoP.
+/// Compare the full key without creating another owner for its bytes.
+fn seat_matches(seat: &ValidatorCommitteeMemberV1, key: &PublicKey) -> bool {
+    seat.validator
+        .public_key()
+        .borrowed_parts()
+        .is_ok_and(|(algorithm, bytes)| {
+            algorithm == crate::sumeragi::crypto::validator_algorithm(key)
+                && bytes == key.as_bytes()
+        })
+}
+
+/// DKG indices start at one. Observers and keys outside this epoch own no share.
+fn local_seat(current: &ValidatorEpochContextV1, validator: Option<&PublicKey>) -> Option<u16> {
+    let key = validator?;
+    let index = current
+        .committee
+        .iter()
+        .position(|seat| seat_matches(seat, key))?;
+    u16::try_from(index + 1).ok()
 }
 
 /// Fixed-width projection used only after independently checking the native source above.
@@ -462,25 +484,12 @@ impl ActiveRound {
                 transcript_hash: record.session.transcript_hash,
             })
             .map_err(|error| NativeBeaconError::Source(error.to_string()))?;
-        // The authenticated roster includes every key byte. The transport
-        // sender and local share owner must each match the exact native slot.
-        let mut roster = Vec::with_capacity(current.committee.len());
-        let mut local = None;
-        for (index, seat) in current.committee.iter().enumerate() {
-            let key =
-                schedule::consensus_key(&seat.validator).map_err(|_| NativeBeaconError::Context)?;
-            if Some(&key) == local_validator {
-                local = Some(u16::try_from(index + 1).map_err(|_| NativeBeaconError::Context)?);
-            }
-            roster.push(key);
-        }
         Ok(Self {
             aggregator: GlobalThresholdBeaconPulseAggregatorV1::new(
                 session, height, anchor, context,
             )
             .map_err(|error| NativeBeaconError::Source(error.to_string()))?,
-            roster,
-            local,
+            local: local_seat(current, local_validator),
             own: None,
             finalized: None,
         })

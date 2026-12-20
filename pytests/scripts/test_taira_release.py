@@ -194,7 +194,7 @@ class TairaPrepareTests(unittest.TestCase):
         self.assertEqual(events, ["build"])
         gate.assert_not_called()
         self.assertEqual(compile.call_count, 1)
-        self.assertEqual(len(result["artifacts"]), 4)
+        self.assertEqual(len(result["artifacts"]), len(release.BINARIES))
         self.assertFalse(result["release_qualified"])
         self.assertFalse(result["deployed"])
         for row in result["artifacts"]:
@@ -210,7 +210,7 @@ class TairaPrepareTests(unittest.TestCase):
         result, gate, build = self.prepare(check=development_gate.CheckError("fixture gate failed"))
         gate.assert_not_called()
         build.assert_called_once()
-        self.assertEqual(len(result["artifacts"]), 4)
+        self.assertEqual(len(result["artifacts"]), len(release.BINARIES))
         self.assertIs(release.read_record(self.out / "checks.json")["passed"], False)
 
     def test_captured_source_drift_stops_before_linux_build(self):
@@ -699,7 +699,7 @@ class TairaPrepareTests(unittest.TestCase):
         self.assertFalse(result["release_qualified"])
         self.assertFalse(result["deployed"])
         self.assertEqual(result["native_check_scope"], "build-only")
-        self.assertEqual(len(result["artifacts"]), 4)
+        self.assertEqual(len(result["artifacts"]), len(release.BINARIES))
         self.assertNotIn("native CLI checks", result["timings_seconds"])
         for row in result["artifacts"]:
             self.assertEqual(stat.S_IMODE(Path(row["path"]).stat().st_mode), 0o500)
@@ -761,11 +761,17 @@ class TairaPrepareTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             release.parser().parse_args(["prepare", "--build-only", *options])
 
-    def test_build_command_uses_four_fixed_binaries_six_jobs_and_warm_lane(self):
+    def test_build_command_includes_taira_helpers_and_uses_the_warm_lane(self):
         command = release.build_command(Path("/frozen"), self.target, "/fixed/cargo", self.args.target)
         self.assertEqual(command[:4], ["/fixed/cargo", "zigbuild", "--config", "/frozen/.cargo/config.toml"])
         self.assertEqual(command[4:6], ["--manifest-path", "/frozen/Cargo.toml"])
-        self.assertEqual(command.count("--bin"), 4)
+        self.assertEqual([command[i + 1] for i, flag in enumerate(command) if flag == "--bin"], [
+            "iroha3d_taira", "iroha", "sorafs-node", "kagami", "attachment_sanitizer",
+            "iroha-taira-connect", "taira_bootle_lantern_broker", "sorafs_governance_dag",
+            "sorafs_external_software_signer",
+        ])
+        self.assertEqual(command[command.index("--features") + 1], "irohad/external-software-signer-bin")
+        self.assertEqual(command.count("-p"), len(set(package for _, package in release.BINARIES)))
         self.assertEqual(command[command.index("--profile") + 1], "release")
         self.assertNotIn("clean", command)
 
@@ -2820,7 +2826,7 @@ class TairaPrepareTests(unittest.TestCase):
         self.assertEqual(result["source_root"], str(self.source))
         self.assertEqual(result["source_snapshot_sha256"], hashlib.sha256(release.canonical_json_bytes([])).hexdigest())
         self.assertEqual(result["jobs"], 6)
-        self.assertEqual(len(result["artifacts"]), 4)
+        self.assertEqual(len(result["artifacts"]), len(release.BINARIES))
         self.assertTrue(result["source_unchanged"])
         self.assertEqual(compile.call_count, 1)
         gate.assert_not_called()

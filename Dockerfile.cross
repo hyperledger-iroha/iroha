@@ -19,28 +19,20 @@ FROM --platform=$BUILDPLATFORM ${IROHA_CROSS_RUST_IMAGE} AS xx-build
 WORKDIR /app
 COPY --from=xx / /
 
-# NOTE: `git` for `VERGEN_GIT_SHA`; `clang` for `xx-cargo`;
+# NOTE: `clang` for `xx-cargo`;
 # `clang21-libclang` for bindgen users such as zstd-sys.
 RUN apk add mold git clang clang21-libclang jq
 
-COPY Cargo.toml Cargo.lock rust-toolchain.toml .
-COPY artifacts/poseidon artifacts/poseidon
-COPY crates crates
-COPY data_model data_model
-COPY fixtures fixtures
-COPY integration_tests integration_tests
-COPY mochi mochi
-COPY python python
-COPY tools tools
-COPY vendor vendor
-COPY xtask xtask
+# Use the same filtered context as the native image. Cargo requires
+# all workspace members and path dependencies, and Kagami embeds codec tables.
+COPY . /app/
 # PERF: Cache mounts as in https://github.com/tonistiigi/xx#rust
 #       Using _before_ `ARG TARGETPLATFORM` to re-use between platform jobs
 #       (not sure it works exactly this way, but it is said to be done this way)
 RUN --mount=type=cache,target=/root/.cargo/git/db \
     --mount=type=cache,target=/root/.cargo/registry/cache \
     --mount=type=cache,target=/root/.cargo/registry/index \
-    cargo fetch
+    cargo fetch --locked
 
 # NOTE: rust-src is required for cross-compilation; clippy and rustfmt are
 #       installed for linting and formatting on stable. Cache the rustup and
@@ -89,7 +81,7 @@ RUN --mount=type=cache,target=/root/.cargo/git/db \
     case "$cuda_inputs" in 0|13) ;; *) echo "Incomplete IVM CUDA bundle" >&2; exit 1 ;; esac; \
     if [ -n "${CARGO_BUILD_JOBS}" ]; then export CARGO_BUILD_JOBS; else unset CARGO_BUILD_JOBS; fi; \
     RUSTFLAGS="${RUSTFLAGS}" mold --run \
-    xx-cargo build ${CARGOFLAGS} \
+    xx-cargo build --locked ${CARGOFLAGS} \
     --target $(xx-cargo --print-target-triple) \
     --profile "${PROFILE}" \
     --features "${FEATURES}" \
@@ -97,6 +89,7 @@ RUN --mount=type=cache,target=/root/.cargo/git/db \
 
 RUN --mount=type=cache,target=/app/target <<EOF
   set -ex
+  test ! -e /app/bins && test ! -L /app/bins || exit 1
   mkdir -p ./bins
   target_triple="$(xx-cargo --print-target-triple)"
   bins="${BINARIES}"

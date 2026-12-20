@@ -156,7 +156,7 @@ platform default. When the exact four-peer beacon regression is focused, the
 diagnostic audits the complete shipping binary table but compiles only its
 runtime inputs: `iroha3d`, `iroha`, `iroha3d_taira`, and `kagami`. A future different network runtime selection
 uses the complete diagnostic shipping build. Authenticated `prepare`
-continues to compile and capture `sorafs-node` with all shipping binaries.
+builds and captures the [full Linux inventory](taira_release_transfer.md).
 
 Both scopes also require the signed stopped-predecessor controls: strict state
 decoding, retained directory identity across archive/restore, complete process
@@ -302,7 +302,8 @@ retention frontier, and reject corrupt or missing retained history. Discarded lo
 certificate history cannot be resurrected after replica application advances. The remaining startup
 groups collect their failures before stopping expensive work. On success, the
 four-peer fixture's shipping codegen builds the authoritative shipping binaries with
-default features, without test targets, a test profile or fixture-feature overrides.
+package defaults and `irohad/external-software-signer-bin` for the software
+signer. It excludes test targets, the test profile and fixture features.
 It preserves the warm target, tool environment and locks, and must observe every
 production binary. Core and Torii library artifact events must exclude their
 `iroha-core-tests` and `test-fixtures` features, so a dependency/default-feature

@@ -424,7 +424,13 @@ fn recover_original_decision_after_rotation(setup: &mut RotationSetup) -> Result
     let custody = perform_second_rotation_handoff(setup, &pending, first)?;
     let receipts = release_original_rotation_payment(&mut setup.exchange, &pending)?;
     let handoffs = evidence::wait_bank_handoffs(&setup.exchange, &custody.boundaries)?;
-    verify_final_rotation_effects(&setup.exchange, &setup.workload, &receipts, &handoffs)
+    verify_final_rotation_effects(
+        &setup.exchange,
+        &setup.workload,
+        &receipts,
+        &handoffs,
+        &custody.boundaries,
+    )
 }
 
 #[inline(never)]
@@ -824,6 +830,7 @@ fn verify_final_rotation_effects(
     workload: &rotation_payments::CustomerWorkload,
     receipts: &amx::ExchangeReceipt,
     handoffs: &evidence::BankHandoffs,
+    boundaries: &[evidence::BoundaryId; 3],
 ) -> Result<()> {
     let final_heights = exchange.quiescent_heights()?;
     ensure!(
@@ -831,7 +838,15 @@ fn verify_final_rotation_effects(
         "the three-handoff workload must end at its exact first successor, without later Global traffic"
     );
     for (root, height) in exchange.roots.iter().zip(final_heights) {
-        fee_audit::audit(root, height, &exchange.runtime, receipts, handoffs)?;
+        fee_audit::audit(
+            root,
+            height,
+            &exchange.runtime,
+            receipts,
+            handoffs,
+            boundaries,
+            workload,
+        )?;
     }
     assert_final_customer_effects(exchange, workload)?;
     exchange.assert_no_background_blocks(final_heights)

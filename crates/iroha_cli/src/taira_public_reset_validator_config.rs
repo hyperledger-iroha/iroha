@@ -244,6 +244,11 @@ fn state_paths(peer: usize) -> Vec<(Vec<&'static str>, PathBuf, &'static str)> {
         ),
         (vec!["torii", "data_dir"], state.join("torii"), "torii-data"),
         (
+            vec!["torii", "zk_prover_keys_dir"],
+            state.join("torii/zk_prover/keys"),
+            "torii-data/zk_prover/keys",
+        ),
+        (
             vec!["torii", "da_ingest", "replay_cache_store_dir"],
             state.join("torii/da_replay"),
             "torii-data/da_replay",
@@ -797,6 +802,13 @@ mod tests {
                 );
             }
             assert_ne!(source_operator(), operator());
+            assert_eq!(
+                actual["torii"]["zk_prover_keys_dir"].as_str(),
+                Path::new("/var/lib/taira")
+                    .join(role)
+                    .join("torii-data/zk_prover/keys")
+                    .to_str()
+            );
             assert_eq!(
                 actual["torii"]["operator_signatures"]["allowed_public_keys"],
                 toml::Value::Array(vec![operator().to_string().into()])

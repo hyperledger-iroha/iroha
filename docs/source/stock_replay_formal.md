@@ -1,10 +1,19 @@
 # Stock replay formal review
 
-**The focused Lean check passed for 14 game instructions and 82 catalog
-obligations.** The review used Lean 4.30.0 at commit
+The governed release gives `CommitStockCheckpointV1` its own instruction
+and retains the two-field certificate in `CommitGameCheckpointV1`. The
+[play model](../../formal/lean/Iroha/Isi/Game/Play.lean) distinguishes the
+wire identity from the root's selection. A new build and catalog check
+must include both instruction registrations.
+
+## Earlier review scope
+
+The earlier focused Lean check covered 14 game instructions and 82 catalog
+obligations. It used Lean 4.30.0 at commit
 `d024af099ca4bf2c86f649261ebf59565dc8c622`. It covered 51 Rust source
 items, including the paid Stock entry guards. The full repository catalog
-was outside this check.
+was outside this check. These numbers predate the separate Stock instruction
+and do not qualify the governed release.
 
 The following 22 [previously pinned Rust items](../../formal/lean/anchors.json)
 changed during the Stock implementation. Each instruction name stands for its
@@ -16,7 +25,7 @@ changed during the Stock implementation. Each instruction name stands for its
 | [game_items.rs](../../crates/iroha_core/src/smartcontracts/isi/game_items.rs) | `StakeGameItemV1` | `prepare_item_reservation`, `validate_item_admission`, `prepare_item_payouts` |
 | [game_resources.rs](../../crates/iroha_core/src/smartcontracts/isi/game_resources.rs) | | `prepare_admission` |
 
-## What the check covers
+## Model obligations
 
 * [Types](../../formal/lean/Iroha/Isi/Game/Types.lean) and
   [State](../../formal/lean/Iroha/Isi/Game/State.lean) select the signature
@@ -39,11 +48,13 @@ changed during the Stock implementation. Each instruction name stands for its
   the same ledger, transfer controls and asset kernel. Transaction fees
   and network admission are outside those equalities.
 * [Play](../../formal/lean/Iroha/Isi/Game/Play.lean) requires every original
-  participant to approve the checkpoint. `commitCheckpoint_stock` requires a
-  bounded, nonempty replay, an accepted prefix and no outstanding frontier.
-  The [witnesses](../../formal/lean/Iroha/Isi/Witness/GamePlay.lean) include
-  a six-tick Stock prefix relayed by a nonparticipant. A 64-byte signature or
-  ineligible relayer fails even when the abstract signature verifier returns true.
+  participant to approve the checkpoint. `commitGameCheckpoint_authority`
+  excludes Stock. `commitStockCheckpoint_selected` requires the Stock profile,
+  a selected release, a bounded nonempty replay, an accepted prefix and no
+  outstanding frontier. The [witnesses](../../formal/lean/Iroha/Isi/Witness/GamePlay.lean)
+  exercise a six-tick prefix relayed by a nonparticipant, rejection while
+  dormant and completion through an admission restriction. A 64-byte signature
+  or ineligible relayer fails even when the abstract verifier returns true.
 * [Settle](../../formal/lean/Iroha/Isi/Game/Settle.lean) proves in
   `settle_stock` that the relay account satisfies the Stock account predicate,
   no frontier remains and the replay predicate accepts the full selected session.

@@ -9655,7 +9655,8 @@ fn decode_world_fields_for_chain(
         take_optional(&mut map, "execution_proof_profiles")?.unwrap_or_default();
     let execution_proof_verifications =
         take_optional(&mut map, "execution_proof_verifications")?.unwrap_or_default();
-    let game_sessions = take_optional(&mut map, "game_sessions")?.unwrap_or_default();
+    let game_sessions = take_required(&mut map, "game_sessions")?;
+    let replay_game_sessions = take_required(&mut map, "replay_game_sessions")?;
     let game_partitions: Storage<Hash, iroha_data_model::game_partition::GamePartitionStateV1> =
         take_required(&mut map, "game_partitions")?;
     let account_signing_keys: Storage<
@@ -9852,6 +9853,7 @@ fn decode_world_fields_for_chain(
         execution_proof_profiles,
         execution_proof_verifications,
         game_sessions,
+        replay_game_sessions,
         game_partitions,
         account_signing_keys,
         account_signing_key_reservations,
@@ -10150,6 +10152,9 @@ fn decode_world_fields_for_chain(
     Ok(world)
 }
 
+#[path = "deserialize_world_game_sessions.rs"]
+mod game_session_snapshot;
+
 // Shape checks cover both exact snapshot cuts. Service admission separately binds the
 // selected history owner and the certified root; an included receipt is only data here.
 fn validate_runtime_manifest_and_retirement_shapes(
@@ -10182,6 +10187,7 @@ fn validate_runtime_manifest_and_retirement_shapes(
     }
     let current = world.view();
     validate(&current, "world.runtime_retirements")?;
+    game_session_snapshot::validate(&current, "world.replay_game_sessions")?;
     crate::kagemusha_wallet_v1::redemption::validate_generation(&current).map_err(|error| {
         json::Error::InvalidField {
             field: "world.kagemusha_wallet_ledger".into(),
@@ -10198,6 +10204,7 @@ fn validate_runtime_manifest_and_retirement_shapes(
     drop(current);
     let previous = world.try_block_and_revert(budget)?;
     validate(&previous, "world.runtime_retirements.revert")?;
+    game_session_snapshot::validate(&previous, "world.replay_game_sessions.revert")?;
     crate::kagemusha_wallet_v1::redemption::validate_generation(&previous).map_err(|error| {
         json::Error::InvalidField {
             field: "world.kagemusha_wallet_ledger.revert".into(),

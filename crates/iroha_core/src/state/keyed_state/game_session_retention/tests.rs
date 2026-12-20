@@ -25,7 +25,7 @@ use crate::{
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
 
-fn fixture() -> (CertifiedTestChain, AssetDefinitionId, KeyPair) {
+fn fixture(replay: bool) -> (CertifiedTestChain, AssetDefinitionId, KeyPair) {
     let stock = KeyPair::from_seed(vec![0x54; 32], Algorithm::MlDsa);
     let payer = AccountId::new(stock.public_key().clone());
     let domain = DomainId::try_new("wonderland", "universal").unwrap();
@@ -38,13 +38,16 @@ fn fixture() -> (CertifiedTestChain, AssetDefinitionId, KeyPair) {
                 .build(&payer),
         ],
     );
-    let mut chain = certified(keyed_config(world));
+    let mut chain = certified(keyed_config(world, replay));
     advance(&mut chain, &stock, 1_100);
     (chain, asset, stock)
 }
 
-fn keyed_config(mut world: World) -> TestChainConfig {
+fn keyed_config(mut world: World, replay: bool) -> TestChainConfig {
     runtime::keyed_state::install_for_test(&mut world);
+    if replay {
+        runtime::stock_replay::install_for_test(&mut world);
+    }
     let mut config = TestChainConfig::new(world, 1_000);
     config.genesis_key = KeyPair::from_seed(vec![0x55; 32], Algorithm::MlDsa);
     config.validator_keys = Some(
@@ -210,7 +213,8 @@ async fn exports_only_selected_originals_across_live_publication_and_restart() {
     ids.sort_unstable();
     let plan = || GameSessionProofRetentionV1::new(dir.retain().unwrap(), ids.clone()).unwrap();
 
-    let (mut chain, asset, signer) = fixture();
+    let (mut chain, asset, signer) = fixture(false);
+    assert!(GameSessionProofRetentionV1::recover_public_stock(chain.state(), 2, id).is_err());
     let worker = plan().start(chain.state()).unwrap();
     assert!(plan().start(chain.state()).is_err());
     let signed = chain.sign(
@@ -323,7 +327,7 @@ async fn automatic_retention_selects_only_public_stock_touches_without_a_manifes
     let temp = tempfile::tempdir().unwrap();
     let root = PrivateDirectory::open_or_create(temp.path().join("config")).unwrap();
     let dir = root.ensure_child("proofs").unwrap();
-    let (mut chain, asset, signer) = fixture();
+    let (mut chain, asset, signer) = fixture(true);
     let plan = || {
         GameSessionProofRetentionV1::watch(dir.retain().unwrap(), root.retain().unwrap()).unwrap()
     };
@@ -367,6 +371,7 @@ async fn automatic_retention_selects_only_public_stock_touches_without_a_manifes
     let proof: KeyedStateRowsV1 = norito::decode_canonical(&bytes).unwrap();
     assert_eq!(proof.height, 3);
     assert_eq!(proof.rows.len(), 1);
+    assert_eq!(proof.rows[0].position.table, REPLAY_TABLE);
     assert_eq!(
         proof.rows[0].position.key,
         norito::codec::encode_adaptive(&id)

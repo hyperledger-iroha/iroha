@@ -37,6 +37,7 @@ structure NftTables where
   domainRefs : Nat → Nat
 
 structure State (A : Type) where
+  /-- Logical rows of the selected storage definition. Staged copies are invisible to handlers. -/
   sessions : Nat → Option Session
   /-- `game_custody_by_account`. -/
   custodyOf : AccountId → Option Nat
@@ -109,6 +110,19 @@ structure Crypto where
   verifyHistory : Proof → Manifest → Outcome → History → Bool
   verifyExecution : Proof → Bool
 
+/-- Projection of the root's committed replay binding and its effective admission restrictions. -/
+inductive StockAccess where
+  | dormant
+  | admitting
+  | restricted
+  deriving DecidableEq
+
+/-- Entry terms can change between blocks without rewriting an admitted session. -/
+structure EntryPolicy where
+  /-- The original committed root policy's fee asset. Absence precludes a paid Stock entry. -/
+  asset : Option AssetDefId
+  stock : StockAccess
+
 /-- Block context. -/
 structure Ctx (A : Type) where
   height : Nat
@@ -117,8 +131,7 @@ structure Ctx (A : Type) where
   kernel : Kernel A
   /-- Authenticated submitter for permissionless transitions. -/
   relayer : AccountId
-  /-- The original committed root policy's fee asset. Absence precludes a paid Stock entry. -/
-  entryAsset : Option AssetDefId
+  policy : EntryPolicy
 
 /-- The custody balance key: V1 game stakes are globally scoped. -/
 def custodyKey (s : Session) : AssetKey := ⟨s.custody, s.asset, .global⟩

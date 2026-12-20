@@ -12445,12 +12445,13 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
     let mut network = carrier_types(envelope);
     assert_eq!(network[0].0, "NetworkMessage");
     assert_eq!(network[0].1.len(), 13);
-    for packet in ["DaProposal", "PqBeacon"] {
+    for variant in ["DaProposal", "PqBeacon"] {
         assert!(
             network[0]
                 .1
                 .iter()
-                .any(|(name, kind)| name == packet && kind == "Arc<Vec<u8>>")
+                .any(|(name, kind)| name == variant && kind == "Arc<Vec<u8>>"),
+            "unexpected frame representation for {variant}"
         );
     }
     assert!(state_fields("node_network_envelope").is_empty());
@@ -12465,8 +12466,25 @@ fn protocol_carriers_classify_every_hash_bearing_field() {
         unclassified_value_fields(&network, envelope.hashes, envelope.opaque),
         ["unclassified hash field NetworkMessage.StateDigest: [u8; 32]"]
     );
+    let execution = carrier("execution_result");
+    let binding = carrier_types(execution)
+        .into_iter()
+        .find(|(name, _)| *name == "BeaconEpochBindingV1")
+        .expect("the epoch beacon selection is walked");
+    assert!(
+        binding
+            .1
+            .iter()
+            .any(|(name, kind)| name == "PqV1" && kind.is_empty())
+    );
+    assert!(
+        execution
+            .content
+            .iter()
+            .any(|(field, _)| *field == "BeaconEpochBindingV1.PqV1")
+    );
     assert_eq!(
-        carrier("execution_result").embeds,
+        execution.embeds,
         [
             (
                 "ExecutionResultCommitment.schedule",

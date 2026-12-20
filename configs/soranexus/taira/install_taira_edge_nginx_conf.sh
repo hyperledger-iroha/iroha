@@ -14,7 +14,7 @@ readonly INSTALL_LOCK_BASENAME=".taira-edge-install.lock"
 readonly INSTALL_LOCK_FD=9
 INSTALL=0
 RELOAD=0
-ALIAS_ROUTES=()
+EDGE_OPTIONS=()
 REQUIRED_ALIASES=()
 NGINX_TEST_DIRS=()
 INSTALL_BACKUP_DIR=""
@@ -206,6 +206,10 @@ usage() {
   cat <<'EOF'
 Usage: install_taira_edge_nginx_conf.sh [--roster PATH] [--output PATH]
                                        [--target-conf PATH]
+                                       [--public-upstream-validator SLUG]
+                                       [--explorer-root PATH]
+                                       [--taira-mlkem-loopback-port PORT]
+                                       [--sorafs-site CID:SHA256=SLUG[,SLUG...]]
                                        [--soracloud-alias-route ALIAS=HOST:PORT]
                                        [--require-alias ALIAS]
                                        [--install] [--reload]
@@ -216,6 +220,8 @@ Default behavior is safe: render and validate the generated file, but do not
 copy it into nginx and do not reload nginx. The validator is pinned to
 /usr/sbin/nginx. Run the script as root with `--install --reload` only on the
 edge host after reviewing the rendered config.
+Supply each site and alias on every render. Site routing probes the selected
+origins even in a dry run. The Connect relay must already listen on its port.
 
 For the current Solswap indexer edge binding:
   sudo bash configs/soranexus/taira/install_taira_edge_nginx_conf.sh \
@@ -254,12 +260,12 @@ while [[ $# -gt 0 ]]; do
       TARGET_CONF="$2"
       shift 2
       ;;
-    --soracloud-alias-route)
-      [[ $# -ge 2 ]] || {
-        echo "missing value for --soracloud-alias-route" >&2
+    --soracloud-alias-route|--sorafs-site|--taira-mlkem-loopback-port|--public-upstream-validator|--explorer-root)
+      [[ $# -ge 2 && -n "${2:-}" && "$2" != -* ]] || {
+        echo "missing value for $1" >&2
         exit 1
       }
-      ALIAS_ROUTES+=("$2")
+      EDGE_OPTIONS+=("$1" "$2")
       shift 2
       ;;
     --require-alias)
@@ -328,10 +334,8 @@ render_args=(
   --roster "$ROSTER"
   --output "$OUTPUT"
 )
-if ((${#ALIAS_ROUTES[@]} > 0)); then
-  for route in "${ALIAS_ROUTES[@]}"; do
-    render_args+=(--soracloud-alias-route "$route")
-  done
+if ((${#EDGE_OPTIONS[@]} > 0)); then
+  render_args+=("${EDGE_OPTIONS[@]}")
 fi
 
 python3 "${render_args[@]}"
@@ -773,8 +777,11 @@ require_in_rendered_conf 'proxy_next_upstream[[:space:]].*non_idempotent' 'share
 
 if ((${#REQUIRED_ALIASES[@]} > 0)); then
   for alias in "${REQUIRED_ALIASES[@]}"; do
+    # The dollar sign is a literal member of the sed character class.
+    # shellcheck disable=SC2016
     escaped_alias="$(printf '%s' "$alias" | sed 's/[.[\*^$()+?{}|\\]/\\&/g')"
     pretty_host="${alias}.mon.taira.sora.net"
+    # shellcheck disable=SC2016
     escaped_pretty="$(printf '%s' "$pretty_host" | sed 's/[.[\*^$()+?{}|\\]/\\&/g')"
     require_in_rendered_conf "server_name[[:space:]]+${escaped_pretty};" "exact Mon host for ${alias}"
     require_in_rendered_conf "proxy_set_header[[:space:]]+Host[[:space:]]+${escaped_alias};" "Host header pin for ${alias}"

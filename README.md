@@ -233,7 +233,7 @@ genesis for the collected roster and writes the files every node shares; see
 [the daemon guide](./crates/irohad/README.md#configuration).
 
 See [Kagami](./crates/iroha_kagami/README.md) for native package builds, context
-selection and private dataspace commands. Explicit artifact generation uses
+selection and private data space commands. Explicit artifact generation uses
 `kagami localnet generate`; the [swarm guide](./crates/iroha_kagami/docs/swarm.md)
 covers generated bundles and Docker Compose. Current runtime and release gates
 remain tracked in the [developer goals](./specs/kagami_mochi_devex_goals.md).
@@ -242,9 +242,21 @@ For a disposable four-validator smoke test, run
 `scripts/deploy_localnet.sh --release --smoke-transfer`. It generates fresh
 development keys, checks all validator configs, waits for a committed block on
 each peer, verifies XOR, then registers a recipient and transfers one unit.
-Stop it with the generated `stop.sh`. Use `--no-build` with matching prebuilt
-binaries or `--seed` for reproducible development fixtures. Operator-signed
+Each run prints its private temporary directory and stop command. Use
+`--out-dir <path>` for a fixed location and add `--force` only to replace
+that localnet. The script checks the binaries before stopping the old peers.
+Use `--no-build` with matching prebuilt binaries or `--seed` for reproducible
+development fixtures. Add `--validator-algorithm ml-dsa` to exercise ML-DSA
+or `--consensus-mode npos --npos-epoch-blocks 8` for short epochs. Operator-signed
 networks use the [Kagami genesis tools](./crates/iroha_kagami/README.md).
+
+For Docker Compose v2 on Linux, prepare a four-validator project using a
+local image that includes Kagami. This writes private keys to a new directory
+and prints the start command.
+
+```sh
+bash scripts/check_docker_compose.sh --prepare "$HOME/iroha-compose" hyperledger/iroha:dev
+```
 
 `scripts/check_docker_compose.sh <local-image>` checks the three development
 snapshots and runs a fresh four-validator bundle prepared by the same image.
@@ -332,10 +344,17 @@ python3 "${CODEX_HOME:-$HOME/.codex}"/skills/.system/skill-installer/scripts/ins
 Restart Codex after installation so the selected skill appears in the Skills
 tab.
 
+## Taira deployment
+
+For a history-compatible release, use the [Taira updater](./docs/source/taira_release.md#updating-an-initialized-testnet).
+`--plan-only` previews the change offline and `--deploy` stages, verifies
+and installs every release binary. Check the [current cutover status](./status.md)
+before updating. A fresh network uses the [signed reset workflow](./configs/soranexus/taira/README.md).
+
 Start a disposable four-validator Taira network with
 `python3 scripts/taira_devnet.py up --inrou-canary-dir <owner-only-workspace>`;
 inspect it with `check` and stop it with `down`. `up` is a
-Linux/AArch64/root/KVM and mandatory guest-workload qualification run bound to
+Linux x86_64 guest-workload qualification run requiring root and KVM, bound to
 the current `optimizations` worktree and freshly built target-specific
 binaries. Taira peer lifecycle state is recorded only in owner-only
 `peerN.process.json` V1 identities and is controlled through held Linux pidfds;

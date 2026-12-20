@@ -3,7 +3,7 @@ use iroha_crypto::Hash;
 use norito::codec::Encode;
 use sha3::{Digest, Sha3_384};
 
-use super::{GameAdmissionBodyV1, GameSessionRecordV1, SignedGameCheckpointV1};
+use super::{GameAdmissionBodyV1, ReplayGameSessionV1, SignedStockCheckpointV1};
 
 /// Exact Stock release descriptor and ordered SHA3-384 source inventory.
 /// Checked by `scripts/check_stock_replay_profile.py` against the workspace.
@@ -32,15 +32,15 @@ pub fn stock_application_id_v1() -> Hash {
 /// are excluded. Field lengths are unsigned little-endian octet counts.
 #[must_use]
 pub fn stock_checkpoint_message_v1(
-    session: &GameSessionRecordV1,
-    signed: &SignedGameCheckpointV1,
+    session: &ReplayGameSessionV1,
+    signed: &SignedStockCheckpointV1,
 ) -> [u8; 48] {
     let mut digest = Sha3_384::new();
     digest.update(b"sora-cars/iroha/stock/checkpoint/v1\0");
     for field in [
         session.network_id.encode().as_slice(),
         session.manifest.encode().as_slice(),
-        GameAdmissionBodyV1::from_session(session)
+        GameAdmissionBodyV1::from_replay_session(session)
             .encode()
             .as_slice(),
         signed.checkpoint.encode().as_slice(),
@@ -55,7 +55,7 @@ pub fn stock_checkpoint_message_v1(
 /// The entire canonical, externally selected pre-settlement record is the source.
 /// No part of the record is supplied or overridden by a settlement submitter.
 #[must_use]
-pub fn stock_source_commitment_v1(session: &GameSessionRecordV1) -> [u8; 52] {
+pub fn stock_source_commitment_v1(session: &ReplayGameSessionV1) -> [u8; 52] {
     let mut digest = Sha3_384::new();
     digest.update(b"sora-cars/iroha/stock/source/v1\0");
     digest.update(session.encode());
@@ -70,7 +70,7 @@ pub fn stock_source_commitment_v1(session: &GameSessionRecordV1) -> [u8; 52] {
 /// independently pinned validator roster. No consensus vote signs this domain.
 #[must_use]
 pub fn stock_state_witness_v1(
-    session: &GameSessionRecordV1,
+    session: &ReplayGameSessionV1,
     height: u64,
     core_hash: &[u8; 32],
     result_hash: &[u8; 32],

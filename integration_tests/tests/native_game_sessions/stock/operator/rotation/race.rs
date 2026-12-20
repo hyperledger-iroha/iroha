@@ -56,7 +56,7 @@ fn paid_input(block: &SignedBlock) -> Result<()> {
     assert_paid_game_transaction(block, input)
 }
 
-async fn agree(network: &Network, at: u64, expected: &GameSessionRecordV1) -> Result<()> {
+async fn agree(network: &Network, at: u64, expected: &ReplayGameSessionV1) -> Result<()> {
     applied(network, at).await?;
     for (index, peer) in peers(network).enumerate() {
         ensure!(
@@ -279,7 +279,7 @@ fn history(
 
 fn checkpoint_position(
     deployment: &Deployment,
-    source: &GameSessionRecordV1,
+    source: &ReplayGameSessionV1,
 ) -> Result<StockPositionV1> {
     let id = hex::encode(source.session_id.as_ref());
     let row = publication(

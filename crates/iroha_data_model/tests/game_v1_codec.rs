@@ -285,6 +285,19 @@ fn every_generic_game_instruction_roundtrips_through_the_native_registry() {
             .into(),
         ),
         (
+            "CommitStockCheckpointV1",
+            CommitStockCheckpointV1::new(
+                session_id,
+                iroha_data_model::game::SignedStockCheckpointV1 {
+                    checkpoint: checkpoint.checkpoint,
+                    signatures: checkpoint.signatures.clone(),
+                    replay: vec![0, 1, 2, 3],
+                },
+                None,
+            )
+            .into(),
+        ),
+        (
             "ChallengeGameSessionV1",
             ChallengeGameSessionV1::new(session_id, 5, 0, signature.clone()).into(),
         ),

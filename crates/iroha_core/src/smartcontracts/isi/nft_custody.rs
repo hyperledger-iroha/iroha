@@ -467,6 +467,9 @@ impl World {
                 return Err("invalid native NFT offer terms or terminal decision".into());
             }
         }
+        let replay = crate::runtime::stock_replay::selected(self.runtime_selection.view().get());
+        let original = self.game_sessions.view();
+        let successor = self.replay_game_sessions.view();
         for (_, record) in records.iter() {
             if record.purpose == NftCustodyPurposeV1::Sale {
                 let sale = offers
@@ -476,32 +479,41 @@ impl World {
                     return Err("sale custody lacks its exact permanent offer record".into());
                 }
             }
-            if record.purpose == NftCustodyPurposeV1::GameResource {
-                let sessions = self.game_sessions.view();
-                let session = sessions
-                    .get(&record.reservation_id)
-                    .ok_or("equipment custody lacks its retained session")?;
-                if session.network_id != record.network_id
-                    || session
-                        .resources
-                        .iter()
-                        .filter(|item| {
-                            item.nft_id == record.nft_id && item.custody == record.custody
-                        })
-                        .count()
-                        != 1
-                {
-                    return Err("equipment custody lacks its exact unique retained resource".into());
+            if matches!(
+                record.purpose,
+                NftCustodyPurposeV1::GameResource | NftCustodyPurposeV1::GameWager
+            ) {
+                // Borrow the small custody projection, never clone a replay for each reservation.
+                let (network, resources, wagers) = if replay {
+                    successor
+                        .get(&record.reservation_id)
+                        .map(|row| (row.network_id, &row.resources, &row.item_stakes))
+                } else {
+                    original
+                        .get(&record.reservation_id)
+                        .map(|row| (row.network_id, &row.resources, &row.item_stakes))
                 }
-            }
-            if record.purpose == NftCustodyPurposeV1::GameWager {
-                let sessions = self.game_sessions.view();
-                let session = sessions
-                    .get(&record.reservation_id)
-                    .ok_or("game NFT custody lacks its retained session")?;
-                if session.network_id != record.network_id
-                    || !session
-                        .item_stakes
+                .ok_or(if record.purpose == NftCustodyPurposeV1::GameResource {
+                    "equipment custody lacks its retained session"
+                } else {
+                    "game NFT custody lacks its retained session"
+                })?;
+                if record.purpose == NftCustodyPurposeV1::GameResource {
+                    if network != record.network_id
+                        || resources
+                            .iter()
+                            .filter(|item| {
+                                item.nft_id == record.nft_id && item.custody == record.custody
+                            })
+                            .count()
+                            != 1
+                    {
+                        return Err(
+                            "equipment custody lacks its exact unique retained resource".into()
+                        );
+                    }
+                } else if network != record.network_id
+                    || !wagers
                         .iter()
                         .any(|item| item.nft_id == record.nft_id && item.custody == record.custody)
                 {
@@ -509,11 +521,13 @@ impl World {
                 }
             }
         }
+        drop(original);
+        drop(successor);
         // Check forward session records as well as every custody record's inverse reference.
-        for (_, session) in self.game_sessions.view().iter() {
+        self.visit_selected_game_sessions(|_, session| {
             super::game::items::validate_restored_items(self, session)?;
-            super::game::resources::validate_restored_resources(self, session)?;
-        }
+            super::game::resources::validate_restored_resources(self, session)
+        })?;
         drop(offers);
         drop(records);
         drop(nfts);
@@ -522,5 +536,71 @@ impl World {
         self.nft_custody_owner_refs = owners.into_iter().collect();
         self.nft_custody_domain_refs = domains.into_iter().collect();
         Ok(())
+    }
+}
+
+#[test]
+fn restored_wager_custody_cannot_be_backed_only_by_the_inactive_table() {
+    use iroha_data_model::{
+        Registrable,
+        game::{
+            GameAdmissionBodyV1, GameItemStakeV1, GameParticipantV1, GamePhaseV1,
+            game_roster_hash_v1,
+        },
+    };
+    let id = Hash::new(b"cancelled game with a returned wager");
+    let mut row = crate::state::original_session_for_test(id);
+    let nft_id = "skin0$session.universal".parse().unwrap();
+    let purpose = NftCustodyPurposeV1::GameWager;
+    let custody = nft_custody_account_v1(&row.network_id, &id, purpose, &nft_id);
+    let owner = iroha_test_samples::ALICE_ID.clone();
+    let record = NftCustodyRecordV1 {
+        version: 1,
+        network_id: row.network_id,
+        reservation_id: id,
+        purpose,
+        nft_id: nft_id.clone(),
+        custody: custody.clone(),
+        original_owner: owner.clone(),
+        metadata_hash: Hash::new(b"skin"),
+        released_to: Some(owner.clone()),
+    };
+    row.participants.push(GameParticipantV1 {
+        account: owner.clone(),
+        input_key: iroha_test_samples::BOB_KEYPAIR.public_key().clone(),
+        application_data: vec![0],
+        dnf_at_tick: None,
+    });
+    row.item_stakes.push(GameItemStakeV1 {
+        slot: 0,
+        nft_id,
+        custody: custody.clone(),
+        metadata_hash: record.metadata_hash,
+        recipient: Some(owner.clone()),
+        claimed: true,
+    });
+    row.phase = GamePhaseV1::Cancelled;
+    row.terminal_at_height = Some(11);
+    row.roster_hash = game_roster_hash_v1(
+        &row.network_id,
+        &id,
+        &GameAdmissionBodyV1::from_session(&row),
+    );
+    for replay in [false, true] {
+        let mut world = World::with([], [Account::new(custody.clone()).build(&owner)], []);
+        if replay {
+            crate::runtime::stock_replay::install_for_test(&mut world);
+            world.game_sessions = [(id, row.clone())].into_iter().collect();
+        } else {
+            world.replay_game_sessions = [(id, row.clone().into())].into_iter().collect();
+        }
+        world.nft_custody_records = [(custody.clone(), record.clone())].into_iter().collect();
+        assert_eq!(
+            world.rebuild_nft_custody_indexes().unwrap_err(),
+            "game NFT custody lacks its retained session"
+        );
+        world.game_sessions = [(id, row.clone())].into_iter().collect();
+        world.replay_game_sessions = [(id, row.clone().into())].into_iter().collect();
+        world.rebuild_nft_custody_indexes().unwrap();
     }
 }

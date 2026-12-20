@@ -1,12 +1,16 @@
 //! Bounds on untrusted RPC responses (spec §4.13.4, §8).
 //!
-//! Every response is read under a byte cap: the cap of its route
+//! Buffered responses use the byte cap of each route
 //! ([`json_rpc_response_cap`], [`http_response_cap`]) clipped to the
-//! transport's [`HttpConfig::max_response_bytes`](crate::http::HttpConfig).
+//! transport's [buffer limit](crate::http::HttpConfig::buffer_limit).
 //! The caps are sized to the real answers of each route with headroom; a route
 //! this table does not know is bounded by the transport ceiling only.
 //!
-//! A JSON body is then admitted in two steps, both derived from the byte cap
+//! Single-receipt methods on [`EvmClient`](crate::EvmClient) decode directly
+//! from the transport. Their deadline, optional wire ceiling and retained
+//! output budgets apply independently of the JSON tree limits below.
+//!
+//! A buffered JSON body is admitted in two steps, both derived from the byte cap
 //! alone ([`JsonLimits::for_cap`]), so every validator applies the same bounds
 //! to the same route whatever its hardware:
 //!
@@ -61,8 +65,8 @@ pub const EVM_PROOF_RESPONSE_BYTES: usize = 4 * MIB;
 /// `eth_getBlockBy*` with transaction hashes: a full BSC block lists a few
 /// thousand hashes (under 0.5 MiB).
 pub const EVM_BLOCK_RESPONSE_BYTES: usize = 4 * MIB;
-/// `eth_getTransactionReceipt`: one receipt, whose logs are bounded by the
-/// transaction gas limit.
+/// Buffered `eth_getTransactionReceipt` requests through generic JSON-RPC
+/// or batches. The typed single-receipt methods stream instead.
 pub const EVM_RECEIPT_RESPONSE_BYTES: usize = 16 * MIB;
 /// `eth_getRawTransactionByHash`: an opaque hex-encoded transaction envelope.
 pub const EVM_RAW_TRANSACTION_RESPONSE_BYTES: usize = 16 * MIB;

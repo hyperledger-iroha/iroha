@@ -36,6 +36,7 @@ def test_timestamp_width_changes_the_lean_program(gate, items):
     ("carrier", "carrier.header(),", "different_header(),"),
     ("start", ".fill_from_preblock(&sb.world, source)", ".fill_from_preblock(&other.world, source)"),
     ("construct", "network_signatures: Vec::new()", "network_signatures: prechecked"),
+    ("construct", "Some(SlashObservations::default())", "Some(previous_observations)"),
     ("construct", "_curr_block: curr_block,", "_curr_block: other,"),
     ("construct", "BlockField::new(commit_topology)", "BlockField::new(prev_commit_topology)"),
     ("start", "let now_h = sb._curr_block.height().get();", "let now_h = sb._curr_block.height().get() + 1;"),

@@ -3,6 +3,7 @@
 //! Original deployment intent and genesis/peer/config authority are never rewritten.
 
 use super::*;
+use crate::taira::RELEASE_BINARIES;
 use base64::Engine as _;
 use iroha_crypto::Hash;
 
@@ -788,16 +789,22 @@ fn validate_records(
     let units = rows(field(plan, "units")?)?;
     let artifacts = rows(field(plan, "artifacts")?)?;
     require(
-        units.len() == 4 && artifacts.len() == 3,
+        units.len() == 4 && artifacts.len() == RELEASE_BINARIES.len(),
         "runtime update artifact or cohort count differs",
     )?;
-    for (artifact, expected) in artifacts.iter().zip(["iroha3d_taira", "iroha", "kagami"]) {
+    for (artifact, &(role, name, package)) in artifacts.iter().zip(RELEASE_BINARIES) {
+        let sha256 = text(artifact, "sha256")?;
+        // Only the daemon has the deployed size floor. Helpers can be small but
+        // must still accommodate a complete ELF64 header.
+        let minimum = if role == "iroha3d" { 1_000_001 } else { 64 };
         require(
-            text(artifact, "name")? == expected
-                && text(artifact, "sha256")?.len() == 64
-                && field(artifact, "size")?
-                    .as_u64()
-                    .is_some_and(|n| n > 1_000_000 && n < 1024 * 1024 * 1024),
+            text(artifact, "name")? == name
+                && text(artifact, "package")? == package
+                && sha256.len() == 64
+                && sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                && (minimum..1024 * 1024 * 1024).contains(&number(artifact, "size")?),
             "runtime update artifact identity differs",
         )?;
     }
@@ -1630,9 +1637,9 @@ mod tests {
             stopped.push(norito::json!({"role":(role.clone()),"cohort_stopped":true,"checkpoint_height":12,"kura_tip":{"height":12,"hash":(hex::encode(Hash::new(b"retained fixture block").as_ref()))}}));
             restored.push(norito::json!({"role":role,"native_strict_checkpoint_verified":true,"restored_height":12}));
         }
-        let artifacts: Vec<_> = ["iroha3d_taira", "iroha", "kagami"]
-            .into_iter()
-            .map(|name| norito::json!({"name":name,"sha256":("a".repeat(64)),"size":2_000_000}))
+        let artifacts: Vec<_> = RELEASE_BINARIES
+            .iter()
+            .map(|&(_, name, package)| norito::json!({"name":name,"package":package,"sha256":("a".repeat(64)),"size":2_000_000}))
             .collect();
         let intent = norito::json!({"schema":"taira.daemon-update.plan.v2","operation":(operation.clone()),"commit":SOURCE,
             "network_id":(network.to_string()),"secret_contents_read":false,"transaction_submission":false,
@@ -2725,6 +2732,48 @@ mod tests {
                 .unwrap()
                 .insert(key.into(), value);
             assert!(validate_records(&bad, &operation, network, SOURCE, &trust, VERSION).is_err());
+        }
+    }
+
+    #[test]
+    fn runtime_transition_requires_every_ordered_release_artifact() {
+        let (records, operation, network, trust) = fixture();
+        let artifacts = rows(field(&records["intent.json"], "artifacts").unwrap()).unwrap();
+        let validate = |candidate: Vec<json::Value>| {
+            let mut changed = records.clone();
+            put(
+                changed.get_mut("intent.json").unwrap(),
+                "artifacts",
+                norito::json!(candidate),
+            );
+            validate_records(&changed, &operation, network, SOURCE, &trust, VERSION)
+        };
+        validate(artifacts.clone()).unwrap();
+        for (index, &(_, name, _)) in RELEASE_BINARIES.iter().enumerate() {
+            let mut missing = artifacts.clone();
+            missing.remove(index);
+            assert!(validate(missing).is_err(), "missing {name}");
+            let mut reordered = artifacts.clone();
+            reordered.swap(index, (index + 1) % artifacts.len());
+            assert!(validate(reordered).is_err(), "reordered {name}");
+            let floor = if name == "iroha3d_taira" {
+                1_000_001_u64
+            } else {
+                64
+            };
+            let mut smallest = artifacts.clone();
+            put(&mut smallest[index], "size", norito::json!(floor));
+            validate(smallest).unwrap();
+            for (key, value) in [
+                ("package", norito::json!("unexpected")),
+                ("sha256", norito::json!("G".repeat(64))),
+                ("size", norito::json!(floor - 1)),
+                ("size", norito::json!(1024_u64 * 1024 * 1024)),
+            ] {
+                let mut malformed = artifacts.clone();
+                put(&mut malformed[index], key, value);
+                assert!(validate(malformed).is_err(), "{name}/{key}");
+            }
         }
     }
 

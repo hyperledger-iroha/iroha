@@ -36,6 +36,8 @@ pub(super) struct KeyedCut {
     pub execution: Option<KeyedStateTreeV1>,
     pub published: KeyedStateTreeV1,
     pub schema: SelectedSchemaHandle,
+    /// Session table selected by this original execution. A restored cut serves no proofs.
+    replay_sessions: bool,
     /// Optional local export hints only. Never used for State roots or validation.
     public_stock: Option<Arc<game_session_retention::PublicStockTouches>>,
 }
@@ -324,6 +326,8 @@ use iroha_data_model::sumeragi_finality::{KeyedStateRoot, keyed_state::KeyedStat
 /// Original sealed execution. This value stays with its overlay across local retry and is
 /// published only alongside that overlay's native tip.
 pub(super) struct ExecutionVersion {
+    /// Storage installation alone does not move readers while the copy is staged.
+    replay_sessions: bool,
     schema: SelectedSchemaHandle,
     parent: KeyedStateRoot,
     tree: KeyedStateTreeV1,
@@ -431,6 +435,7 @@ impl StateBlockFields<'_> {
         )
         .map_err(capture_error)?;
         Ok(ExecutionVersion {
+            replay_sessions: runtime::stock_replay::selected(self.world.runtime_selection.get()),
             parent,
             tree,
             schema,
@@ -474,7 +479,12 @@ impl StateBlockFields<'_> {
             published,
             execution: Some(execution.tree.clone()),
             schema,
-            public_stock: self.public_stock_touches(tip),
+            replay_sessions: execution.replay_sessions,
+            public_stock: if execution.replay_sessions {
+                self.public_stock_touches(tip)
+            } else {
+                None
+            },
         })
     }
 }

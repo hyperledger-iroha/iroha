@@ -114,6 +114,7 @@ pub const ADDITIONS: &[Addition] = &[
     SCCP_RISK,
     PRIVATE_SETTLEMENT_PADDING,
     KAGEMUSHA_REDEMPTION,
+    STOCK_REPLAY,
 ];
 
 /// Commit a pool's capsule class in new governed instructions and storage. The two
@@ -264,6 +265,14 @@ fn install_child_admin_initial(
     *world.runtime_child_admin_state.get_mut() = value;
     Ok(())
 }
+
+/// Replay-bearing Stock checkpoints and the separately migrated session table.
+pub const STOCK_REPLAY: Addition = Addition {
+    module: "iroha.game.stock_replay.v1",
+    instructions: &[iroha_data_model::isi::game::CommitStockCheckpointV1::WIRE_ID],
+    rebinds: &[],
+    storage: &[StorageAddition::Table("world.replay_game_sessions")],
+};
 
 /// Ordinary ledger with reserve-attributed payout links and a root-local debt index.
 /// The existing ledger table carries the new tags only under this implementation.

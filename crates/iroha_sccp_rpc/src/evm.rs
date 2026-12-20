@@ -17,11 +17,9 @@
 //! `0x` followed by an even number of digits; fixed-size data must have exactly
 //! its size. Anything else is an [`RpcError::InvalidResponse`].
 //!
-//! Every answer is decoded inside its attempt
-//! ([`HttpTransport::json_rpc_then`]) under its method's byte cap
-//! ([`crate::limits::json_rpc_response_cap`]), so an endpoint that answers
-//! with malformed data is discredited and the next call starts at the next
-//! endpoint.
+//! Every answer is decoded inside its attempt. Buffered requests use the
+//! [route limits](crate::limits). Single receipts are decoded incrementally
+//! under the request deadline, retained output budget and any explicit wire cap.
 
 use std::fmt;
 
@@ -673,7 +671,8 @@ impl EvmClient {
     ///
     /// # Errors
     /// Refuses invalid queries, inconsistent or missing receipts, malformed
-    /// answers and spent budgets. Every receipt has a transport byte limit.
+    /// answers and spent budgets. A caller-supplied response cap also applies
+    /// to streamed receipts.
     pub fn destination_log_page(
         &self,
         address: [u8; 20],
@@ -774,7 +773,7 @@ impl EvmClient {
                                 .first()
                                 .is_some_and(|topic| topics.contains(topic))
                             || log.topics.len() > 4
-                            || log.data.len() > 4_096
+                            || log.data.len() > discovery::EVENT_DATA_LIMIT
                             || log.log_index.is_none()
                             || log.block_hash.is_none()
                         {
@@ -825,20 +824,17 @@ impl EvmClient {
     }
 
     /// `eth_getTransactionReceipt`; `None` for an unknown or pending
-    /// transaction.
+    /// transaction. The decoder charges retained log storage against
+    /// [`HttpConfig::buffer_limit`](crate::HttpConfig::buffer_limit) and skips
+    /// unknown metadata without buffering the body.
     ///
     /// # Errors
     /// Any [`RpcError`].
     pub fn transaction_receipt(&self, hash: &[u8; 32]) -> Result<Option<EvmReceipt>, RpcError> {
-        self.transport.json_rpc_then(
-            "eth_getTransactionReceipt",
-            vec![Value::from(format_data(hash))],
-            |value| {
-                if value.is_null() {
-                    return Ok(None);
-                }
-                parse_receipt(&value).map(Some)
-            },
+        self.transport.evm_stream(
+            crate::http::EvmStream::Receipt,
+            hash,
+            crate::receipt_stream::typed::decode,
         )
     }
 
@@ -859,7 +855,7 @@ impl EvmClient {
         limit: usize,
     ) -> Result<Option<Vec<u8>>, RpcError> {
         self.transport.evm_stream(
-            "eth_getRawTransactionByHash",
+            crate::http::EvmStream::RawTransaction,
             hash,
             |input, id, endpoint, cap| {
                 let raw = crate::receipt_stream::decode_raw_transaction(
@@ -912,7 +908,7 @@ impl EvmClient {
     /// The visitor can encode/hash each receipt and release its JSON/decoded graph before the
     /// next request. Every receipt is checked against the exact requested hash, block, index
     /// and cumulative gas progression; no missing receipt or reorganized response is skipped.
-    /// Individual answers retain the transaction-receipt route and transport limits.
+    /// Each typed answer fits its own retained log budget.
     /// # Errors
     /// Any transport, receipt consistency or visitor refusal. Callers must discard partial
     /// output on error; the complete receipt trie root remains a separate cryptographic check.
@@ -951,13 +947,11 @@ impl EvmClient {
     }
 
     /// Build the selected receipt proof while retaining only unrelated leaf hashes.
-    /// Receipt JSON is decoded incrementally under the transport's whole-response ceiling;
-    /// target canonical bytes and the final path also fit `max_proof_bytes`.
-    /// Each attempt retains the configured deadline and `HttpConfig::max_response_bytes`
-    /// ceiling (64 MiB by default), even without Content-Length. One receipt's canonical
-    /// RLP spool is released after its leaf is hashed; only the selected path and hashes
-    /// for the block's transactions survive the iteration. Transport limits can still
-    /// refuse a proof whose source receipt exceeds the configured ceiling.
+    /// Decode the receipt stream into one canonical RLP spool bounded by
+    /// [`HttpConfig::buffer_limit`](crate::HttpConfig::buffer_limit). Release it
+    /// after hashing each leaf. The target bytes and the final path must also
+    /// fit `max_proof_bytes`. The request deadline and any explicit wire limit
+    /// apply even when the endpoint omits Content-Length.
     /// # Errors
     /// Refuses incomplete, changed or over-budget receipts and a trie root mismatch.
     pub fn block_receipt_proof(
@@ -972,7 +966,7 @@ impl EvmClient {
         for (index, hash) in block.transactions.iter().enumerate() {
             let index = index as u64;
             let receipt = self.transport.evm_stream(
-                "eth_getTransactionReceipt",
+                crate::http::EvmStream::Receipt,
                 hash,
                 |input, id, endpoint, cap| {
                     crate::receipt_stream::decode(
@@ -1311,8 +1305,17 @@ fn parse_log(value: &Value) -> Result<EvmLog, RpcError> {
 }
 
 pub(crate) fn parse_receipt(value: &Value) -> Result<EvmReceipt, RpcError> {
+    let map = expect_object(value, "receipt")?;
+    let logs = required_array(map, "logs", "receipt")?
+        .iter()
+        .map(parse_log)
+        .collect::<Result<_, _>>()?;
+    parse_receipt_fields(map, logs)
+}
+
+/// Decode shared receipt metadata after collecting the ordered logs.
+pub(crate) fn parse_receipt_fields(map: &Map, logs: Vec<EvmLog>) -> Result<EvmReceipt, RpcError> {
     let what = "receipt";
-    let map = expect_object(value, what)?;
     let status = optional_hex_field(map, "status", what, parse_quantity_u64)?
         .map(|status| match status {
             0 => Ok(0),
@@ -1330,10 +1333,7 @@ pub(crate) fn parse_receipt(value: &Value) -> Result<EvmReceipt, RpcError> {
         state_root,
         cumulative_gas_used: hex_field(map, "cumulativeGasUsed", what, parse_quantity_u64)?,
         logs_bloom: hex_field(map, "logsBloom", what, parse_data_array::<256>)?,
-        logs: required_array(map, "logs", what)?
-            .iter()
-            .map(parse_log)
-            .collect::<Result<_, _>>()?,
+        logs,
         transaction_hash: hex_field(map, "transactionHash", what, parse_data_array::<32>)?,
         transaction_index: hex_field(map, "transactionIndex", what, parse_quantity_u64)?,
         block_hash: hex_field(map, "blockHash", what, parse_data_array::<32>)?,

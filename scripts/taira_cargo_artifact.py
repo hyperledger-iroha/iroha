@@ -3,7 +3,7 @@
 
 Callers must hold their maintained Cargo profile and lane locks. Single-link
 inputs retain the generic custody contract. Published debug/release binaries and
-the disposable devnet's four local-release tools may have exactly their
+the disposable devnet's local-release tools may have exactly their
 conventional deps/<crate_name>-<16hex> hardlink. Both names and
 parent directories remain pinned and revalidated; captured evidence stays
 single-link. This module never modifies a Cargo file or consumes signing inputs.
@@ -22,6 +22,17 @@ if __package__:
     from . import release_artifact_contract as contract
 else:
     import release_artifact_contract as contract
+
+
+# Build, capture and retained evidence must cover the same executables. Torii
+# launches the sanitizer beside its daemon without a separate CLI invocation.
+DEVNET_BINARIES = {
+    "kagami": "iroha_kagami",
+    "iroha3d_taira": "irohad",
+    "iroha": "iroha_cli",
+    "sorafs-node": "sorafs_node",
+    "attachment_sanitizer": "iroha_torii",
+}
 
 
 @dataclass(frozen=True)
@@ -128,7 +139,7 @@ def _digest(source, size):
 def capture_devnet_pair(path: Path, *, output=None):
     """Validate a local devnet pair for removal or copy it to a fresh file."""
     _need(path.is_absolute() and path.parent.name == 'local-release'
-          and path.name in ('kagami', 'iroha3d_taira', 'iroha', 'sorafs-node'),
+          and path.name in DEVNET_BINARIES,
           'expected a published local-release devnet executable')
     with _pinned_pair(path, 4 * 1024**3) as (source, info, *_):
         if output is None:

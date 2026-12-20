@@ -1,7 +1,7 @@
 //! Portable Stock reads. Only the policy comes from the wallet's trust store.
 //! A publisher can be an untrusted cache of publicly verifiable artifacts.
 use super::{
-    CommittedTransaction, GameSessionRecordV1, Hash, HashOf, NetworkId, PublicKey,
+    CommittedTransaction, Hash, HashOf, NetworkId, PublicKey, ReplayGameSessionV1,
     SettleGameSessionV1, Signature, StockMembershipV1, StockStatePolicyV1, StockTrustV1,
     SumeragiFinalityProof, SumeragiPqVerifierV1, TransactionEntrypoint, VerifiedStockReadV1,
     VerifiedSumeragiBlock,
@@ -62,7 +62,7 @@ pub struct StockEvidenceV1 {
     /// All decisions from height two through the claimed tip inclusive.
     pub successors: Vec<StockSuccessorV1>,
     /// Original game session.
-    pub session: GameSessionRecordV1,
+    pub session: ReplayGameSessionV1,
     /// State membership proof for the exact canonical session.
     pub membership: StockMembershipV1,
     /// Canonical, individually signed Stock witness frames.
@@ -86,7 +86,7 @@ pub struct StockSourceV1 {
     /// Creation time of the authenticated block for the caller's freshness policy.
     pub creation_time_ms: u64,
     /// Session authenticated at that height.
-    pub session: GameSessionRecordV1,
+    pub session: ReplayGameSessionV1,
     block: VerifiedSumeragiBlock,
     trust_profile: super::StockTrustProfileV1,
     last_witness_height: u64,
@@ -166,7 +166,7 @@ pub struct StockHistoryPageV1 {
 #[norito_schema(name = "iroha_wallet::stock::StockObservationV1")]
 pub struct StockObservationV1 {
     /// Original game session.
-    pub session: GameSessionRecordV1,
+    pub session: ReplayGameSessionV1,
     /// State membership proof for the exact canonical session.
     pub membership: StockMembershipV1,
     /// Canonical, individually signed Stock witness frames.

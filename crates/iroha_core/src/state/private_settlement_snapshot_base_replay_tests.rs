@@ -18,8 +18,8 @@
 // World layout change at that base.
 //
 // The snapshot is the full `to_json` form of the base World, so it holds every member the
-// base had, installed or not. The controller, priced swap, SCCP risk and public padding tables
-// are uninstalled under the base selection and absent from the snapshot. The test
+// base had, installed or not. The controller, replay session, priced swap, SCCP risk and public
+// padding tables are uninstalled under the base selection and absent from the snapshot. The test
 // reads each such member as its empty default and re-encodes the World without it, as a
 // release reads a snapshot written before the addition (`specs/live_runtime_upgrades.md`
 // §5.5).
@@ -118,6 +118,7 @@ fn frozen_pool_fields() -> (SnapshotJsonMap<'static>, Vec<&'static str>) {
             "private_swap_head_locks",
             "private_swap_pools",
             "private_swap_transitions",
+            "replay_game_sessions",
             "sccp_release_at",
             "sccp_risk",
         ],

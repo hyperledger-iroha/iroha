@@ -953,6 +953,7 @@ impl ExecuteSingularQuery for SingularQueryBox {
             FindAssetDefinitionDirectHome,
             FindNftSaleOfferById,
             FindGameSessionById,
+            FindReplayGameSessionById,
             FindExecutionProofVerificationById,
             FindAssetEscrowById,
             FindBondById,

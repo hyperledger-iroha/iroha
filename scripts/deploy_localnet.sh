@@ -24,12 +24,16 @@ waits for readiness, and verifies the built-in XOR fee asset alias.
 
 Options:
   --iroha-dir <DIR>          Workspace root (default: repo root)
-  --out-dir <DIR>            Localnet output directory (default: /tmp/iroha-localnet)
+  --out-dir <DIR>            Localnet output directory (default: fresh private temporary directory)
   --peers <N>                Exact Sumeragi committee: 4, 7, ..., 31 (default: 4)
+  --validator-algorithm <ALG> Select bls_normal (default) or ml-dsa
   --seed <SEED>              Deterministic development keys (default: fresh keys)
+  --extra-accounts <N>       Pre-register additional development accounts
+  --asset-definition-id <ID> Register and fund an additional asset (repeatable)
   --block-cadence-ms <MS>    Override the signed block cadence (ms) in generated genesis
   --consensus-mode <MODE>    Override consensus mode (permissioned or npos)
-  --perf-profile <NAME>      Select 10k-permissioned, 10k-npos, or 20k-transfers
+  --npos-epoch-blocks <N>    Set the signed NPoS epoch length (minimum: 3)
+  --perf-profile <NAME>      Select 10k-permissioned, 10k-npos, 20k-transfers, or 20k-transfers-1s
   --queue-capacity <N>       Override transaction queue capacity in peer configs
   --queue-capacity-per-user <N> Override per-user transaction queue capacity (defaults to --queue-capacity when set)
   --queue-ttl-ms <MS>        Override queue transaction_time_to_live_ms (ms)
@@ -53,7 +57,7 @@ Options:
   --asset-alias <ALIAS>      Built-in XOR fee alias to verify (default: xor#universal)
   --telemetry-profile <NAME> Set telemetry_profile in generated peer configs (e.g., extended)
   --timeout <SECS>           Seconds to wait for readiness (default: 30)
-  --force                    Remove existing out-dir before regenerating
+  --force                    Replace the localnet at the specified --out-dir
   -h, --help                 Show this help
 EOF
 }
@@ -85,7 +89,8 @@ resolve_dir() {
   )
 }
 
-OUT_DIR="/tmp/iroha-localnet"
+OUT_DIR=""
+KAGAMI_ARGS=(localnet generate)
 PEERS=4
 SEED=""
 BASE_API_PORT=29080
@@ -128,6 +133,11 @@ while [[ $# -gt 0 ]]; do
       require_option_value "$1" "${2-}" ;;
   esac
   case "$1" in
+    --validator-algorithm|--npos-epoch-blocks|--extra-accounts|--asset-definition-id)
+      require_option_value "$1" "${2-}"
+      KAGAMI_ARGS+=("$1" "$2")
+      shift 2
+      ;;
     --iroha-dir)
       IROHA_DIR="$2"
       shift 2
@@ -329,7 +339,7 @@ fi
 
 # Resolve the caller's paths before changing into the workspace or the bundle.
 IROHA_DIR="$(cd "$IROHA_DIR" && pwd)"
-[[ "$OUT_DIR" == /* ]] || OUT_DIR="$PWD/$OUT_DIR"
+if [[ -n "$OUT_DIR" && "$OUT_DIR" != /* ]]; then OUT_DIR="$PWD/$OUT_DIR"; fi
 if [[ "$PYTHON_BIN" == */* && "$PYTHON_BIN" != /* ]]; then PYTHON_BIN="$PWD/$PYTHON_BIN"; fi
 cargo_runner=(cargo)
 if [[ "${USE_CARGO_FAST}" == true ]]; then
@@ -428,9 +438,8 @@ stop_existing_localnet() {
   fi
 }
 
-if [[ -d "$OUT_DIR" ]]; then
-  if [[ "$FORCE" == true ]]; then
-    "$PYTHON_BIN" - "$OUT_DIR" <<'PYDIR'
+localnet_replacement_identity() {
+  "$PYTHON_BIN" - "$OUT_DIR" <<'PYDIR'
 from pathlib import Path
 import os
 import stat
@@ -440,6 +449,7 @@ root = Path(sys.argv[1])
 info = root.lstat()
 if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
     raise SystemExit(f"Refusing to replace an unowned or linked directory: {root}")
+print(info.st_dev, info.st_ino)
 if any(root.iterdir()):
     if info.st_mode & 0o077:
         raise SystemExit(f"Refusing to replace a public directory: {root}")
@@ -452,15 +462,60 @@ if any(root.iterdir()):
                 or info.st_nlink != 1 or info.st_mode & 0o077):
             raise SystemExit(f"Refusing to replace a linked or non-private localnet file: {name}")
 PYDIR
-    echo "Stopping existing Iroha peers in $OUT_DIR with guarded pid ownership checks..."
-    stop_existing_localnet "$OUT_DIR" \
-      || { echo "Out-dir $OUT_DIR still has live or mismatched pidfiles; not removing it." >&2; exit 1; }
-    echo "Removing existing out-dir $OUT_DIR..."
-    rm -rf -- "$OUT_DIR"
-  else
+}
+
+previous_localnet=""
+if [[ -e "$OUT_DIR" || -L "$OUT_DIR" ]]; then
+  if [[ "$FORCE" != true ]]; then
     echo "Out-dir $OUT_DIR already exists. Re-run with --force to regenerate." >&2
     exit 1
   fi
+  previous_localnet="$(localnet_replacement_identity)"
+fi
+
+echo "Building Iroha tools ($PROFILE)..."
+cd "$IROHA_DIR"
+build_tool_bins() {
+  "${cargo_runner[@]}" build --locked "$@" \
+    -p iroha_kagami --bin kagami \
+    -p irohad --bin iroha3d \
+    -p iroha_cli --bin iroha
+}
+if [[ "$SKIP_TOOL_BUILD" == "true" ]]; then
+  echo "Skipping Iroha tool build; using existing binaries."
+elif [[ "$PROFILE" == "release" ]]; then
+  build_tool_bins --release
+else
+  build_tool_bins
+fi
+
+KAGAMI_BIN="${KAGAMI_BIN:-"$TARGET_DIR/$PROFILE/kagami"}"
+IROHAD_BIN="${IROHAD_BIN:-"$TARGET_DIR/$PROFILE/iroha3d"}"
+CLI_BIN="${IROHA_BIN:-"$TARGET_DIR/$PROFILE/iroha"}"
+for bin_path in "$KAGAMI_BIN" "$IROHAD_BIN" "$CLI_BIN"; do
+  if [[ ! -f "$bin_path" || ! -x "$bin_path" ]]; then
+    echo "Required binary is missing or not executable: $bin_path" >&2
+    exit 1
+  fi
+done
+
+[[ "$KAGAMI_BIN" == /* ]] || KAGAMI_BIN="$PWD/$KAGAMI_BIN"
+[[ "$IROHAD_BIN" == /* ]] || IROHAD_BIN="$PWD/$IROHAD_BIN"
+[[ "$CLI_BIN" == /* ]] || CLI_BIN="$PWD/$CLI_BIN"
+
+# Keep the previous network running until the replacement tools are ready.
+# Check the same private bundle again after the potentially long Cargo build.
+if [[ -n "$previous_localnet" ]]; then
+  current_localnet="$(localnet_replacement_identity)"
+  if [[ "$current_localnet" != "$previous_localnet" ]]; then
+    echo "Out-dir $OUT_DIR changed during the build; refusing to remove it." >&2
+    exit 1
+  fi
+  echo "Stopping existing Iroha peers in $OUT_DIR with guarded pid ownership checks..."
+  stop_existing_localnet "$OUT_DIR" \
+    || { echo "Out-dir $OUT_DIR still has live or mismatched pidfiles; not removing it." >&2; exit 1; }
+  echo "Removing existing out-dir $OUT_DIR..."
+  rm -rf -- "$OUT_DIR"
 fi
 
 port_range_free() {
@@ -521,39 +576,13 @@ if (( BASE_P2P_PORT < BASE_API_PORT + PEERS && BASE_P2P_PORT + PEERS > BASE_API_
   BASE_P2P_PORT="$new_base"
 fi
 
-echo "Building Iroha tools ($PROFILE)..."
-cd "$IROHA_DIR"
-build_tool_bins() {
-  "${cargo_runner[@]}" build --locked "$@" \
-    -p iroha_kagami --bin kagami \
-    -p irohad --bin iroha3d \
-    -p iroha_cli --bin iroha
-}
-if [[ "$SKIP_TOOL_BUILD" == "true" ]]; then
-  echo "Skipping Iroha tool build; using existing binaries."
-elif [[ "$PROFILE" == "release" ]]; then
-  build_tool_bins --release
-else
-  build_tool_bins
+if [[ -z "$OUT_DIR" ]]; then
+  OUT_DIR="$("$PYTHON_BIN" -c 'from pathlib import Path
+from tempfile import mkdtemp
+print(Path(mkdtemp(prefix="iroha-localnet-")).absolute())')"
 fi
-
-KAGAMI_BIN="${KAGAMI_BIN:-"$TARGET_DIR/$PROFILE/kagami"}"
-IROHAD_BIN="${IROHAD_BIN:-"$TARGET_DIR/$PROFILE/iroha3d"}"
-CLI_BIN="${IROHA_BIN:-"$TARGET_DIR/$PROFILE/iroha"}"
-for bin_path in "$KAGAMI_BIN" "$IROHAD_BIN" "$CLI_BIN"; do
-  if [[ ! -f "$bin_path" || ! -x "$bin_path" ]]; then
-    echo "Required binary is missing or not executable: $bin_path" >&2
-    exit 1
-  fi
-done
-
-[[ "$KAGAMI_BIN" == /* ]] || KAGAMI_BIN="$PWD/$KAGAMI_BIN"
-[[ "$IROHAD_BIN" == /* ]] || IROHAD_BIN="$PWD/$IROHAD_BIN"
-[[ "$CLI_BIN" == /* ]] || CLI_BIN="$PWD/$CLI_BIN"
-
 echo "Generating localnet in $OUT_DIR..."
-KAGAMI_ARGS=(
-  localnet generate
+KAGAMI_ARGS+=(
   --out-dir "$OUT_DIR"
   --peers "$PEERS"
   --base-api-port "$BASE_API_PORT"
@@ -902,4 +931,4 @@ echo "Iroha localnet is running in $OUT_DIR."
 echo "CLI binary: $CLI_BIN"
 echo "Client config: $CFG"
 echo "Built-in XOR fee asset: $ASSET_NAME ($ASSET_ID) alias $ASSET_ALIAS"
-echo "To stop: cd $OUT_DIR && ./stop.sh"
+printf 'To stop: cd %q && ./stop.sh\n' "$OUT_DIR"

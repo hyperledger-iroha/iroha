@@ -279,6 +279,9 @@ at compile time. The allocation guard releases its physical owner before one
 concrete notification destructor runs. Core owns the block used for a certified
 World snapshot while the caller supplies the response callback. Check the
 aggregate model, Core and Torii for changes in elapsed time and peak RSS.
+For schema registration, compare distinct type keys and replacement behavior.
+For State capture, check the two encoding passes and the retained key on retry.
+These paths share the map insertion and row writer across concrete types.
 Generated code size can help explain a change but cannot establish a speedup.
 
 ## Cold architecture qualification

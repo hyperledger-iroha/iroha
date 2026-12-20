@@ -1533,7 +1533,7 @@ class TairaDevnetTests(unittest.TestCase):
             self.target_dir / self.rust_target / module.TAIRA_BUILD_PROFILE
         )
         self.bin_dir.mkdir(parents=True)
-        for name in ("kagami", "iroha3d_taira", "iroha", "sorafs-node"):
+        for name in module.COMPILED_TOOLCHAIN_NAMES_V1:
             executable(self.bin_dir / name)
         self.inrou_operator_preseed_commands: list[tuple[str, ...]] = []
 
@@ -2377,7 +2377,7 @@ class TairaDevnetTests(unittest.TestCase):
             if not args or args[0] != "rb":
                 return stream
             fdopen_calls += 1
-            if fdopen_calls == 5:
+            if fdopen_calls == len(module.COMPILED_TOOLCHAIN_NAMES_V1) + 1:
                 return FailingReadStream(stream)
             return stream
 
@@ -2388,7 +2388,7 @@ class TairaDevnetTests(unittest.TestCase):
             ):
                 module.up(self.up_args(), run=runtime.run, request=runtime.request)
 
-        self.assertGreaterEqual(fdopen_calls, 5)
+        self.assertGreater(fdopen_calls, len(module.COMPILED_TOOLCHAIN_NAMES_V1))
         self.assertFalse(runtime.process_commands)
         self.assertTrue(
             any(
@@ -2552,7 +2552,7 @@ class TairaDevnetTests(unittest.TestCase):
         )
         self.assertEqual(
             set(report["toolchain"]),
-            {"kagami", "iroha3d_taira", "iroha", "sorafs-node"},
+            {"kagami", "iroha3d_taira", "iroha", "sorafs-node", "attachment_sanitizer"},
         )
         for name, evidence in report["toolchain"].items():
             self.assertEqual(evidence["path"], str(self.bin_dir / name))
@@ -3831,6 +3831,10 @@ class TairaDevnetTests(unittest.TestCase):
         ]
         self.assertTrue(
             any(command[0].endswith("sorafs-node") for command in help_commands)
+        )
+        # Torii starts this executable inside a sandbox with framed input.
+        self.assertFalse(
+            any(command[0].endswith("attachment_sanitizer") for command in help_commands)
         )
         self.assertTrue(any("inrou-stage" in command for command in help_commands))
         self.assertTrue(any("inrou-canary" in command for command in help_commands))
@@ -5293,7 +5297,7 @@ class TairaDevnetTests(unittest.TestCase):
         )
         self.assertEqual(
             set(report["toolchain"]),
-            {"kagami", "iroha3d_taira", "iroha", "sorafs-node"},
+            {"kagami", "iroha3d_taira", "iroha", "sorafs-node", "attachment_sanitizer"},
         )
         self.assertFalse(
             any("doctor" in command and "--help" not in command for command in runtime.commands)
@@ -5852,10 +5856,11 @@ class TairaDevnetTests(unittest.TestCase):
         self.assertIn("--no-sccache", command)
         self.assertEqual(command[command.index("--target-dir") + 1], "/tmp/taira-target")
         self.assertEqual(command[command.index("--target") + 1], self.rust_target)
-        self.assertEqual(command.count("--bin"), 4)
+        self.assertEqual(command.count("--bin"), 5)
         rendered = " ".join(command)
         self.assertIn("iroha3d_taira", rendered)
         self.assertIn("sorafs-node", rendered)
+        self.assertIn("-p iroha_torii --bin attachment_sanitizer", rendered)
         self.assertNotIn("external-software-signer-bin", rendered)
         self.assertIn("--locked", command)
         self.assertNotIn("--features", command)
@@ -5965,7 +5970,7 @@ class TairaDevnetTests(unittest.TestCase):
         target_dir = self.root / "target"
         bin_dir = target_dir / self.rust_target / module.TAIRA_BUILD_PROFILE
         bin_dir.mkdir(parents=True, exist_ok=True)
-        for name in ("kagami", "iroha3d_taira", "iroha", "sorafs-node"):
+        for name in module.COMPILED_TOOLCHAIN_NAMES_V1:
             executable(bin_dir / name)
         args = module.parser().parse_args(
             [
@@ -6002,14 +6007,14 @@ class TairaDevnetTests(unittest.TestCase):
                 "TAIRA_TEST_ENV_RETAINED": "yes",
             },
         ):
-            paths = module.binary_paths(args, run)
+            paths, target = module.binary_paths(args, run)
 
         self.assertEqual(
-            paths[:3],
-            tuple(bin_dir / name for name in ("kagami", "iroha3d_taira", "iroha")),
+            paths,
+            {name: bin_dir / name for name in module.COMPILED_TOOLCHAIN_NAMES_V1},
         )
-        self.assertEqual(paths[3], bin_dir / "sorafs-node")
-        self.assertEqual(paths[4], self.rust_target)
+        self.assertEqual(paths["attachment_sanitizer"].parent, paths["iroha3d_taira"].parent)
+        self.assertEqual(target, self.rust_target)
         build_command, build_kwargs = next(
             (command, kwargs) for command, kwargs in calls if "env" in kwargs
         )
@@ -6041,7 +6046,7 @@ class TairaDevnetTests(unittest.TestCase):
         deps.mkdir(parents=True)
         aliases = {
             name: deps / (name.replace("-", "_") + "-0123456789abcdef")
-            for name in ("kagami", "iroha3d_taira", "iroha", "sorafs-node")
+            for name in module.COMPILED_TOOLCHAIN_NAMES_V1
         }
 
         def build(
@@ -6056,8 +6061,8 @@ class TairaDevnetTests(unittest.TestCase):
 
         # A failed earlier build may have left a conventional Cargo pair.
         os.link(executable(self.bin_dir / "kagami", b"stale"), aliases["kagami"])
-        paths = module.binary_paths(self.up_args(), build)
-        evidence = module.compiled_toolchain_evidence(*paths[:4])
+        paths, _ = module.binary_paths(self.up_args(), build)
+        evidence = module.compiled_toolchain_evidence(paths)
         for name, alias in aliases.items():
             published = self.bin_dir / name
             self.assertEqual(published.stat().st_nlink, 1)
@@ -6123,6 +6128,25 @@ class TairaDevnetTests(unittest.TestCase):
                     for command in runtime.commands[start:]
                 ))
                 self.assertEqual(len(runtime.process_commands), module.PEER_COUNT)
+
+    def test_missing_sanitizer_fails_before_replacing_the_running_cohort(self) -> None:
+        runtime = FakeRuntime()
+        module.up(self.up_args(), run=runtime.run, request=runtime.request)
+        start = len(runtime.commands)
+
+        def without_sanitizer(command, **kwargs):
+            result = runtime.run(command, **kwargs)
+            if Path(command[0]).name == "cargo_fast.sh":
+                (self.bin_dir / "attachment_sanitizer").unlink()
+            return result
+
+        with self.assertRaisesRegex(module.DevnetError, "unavailable.*attachment_sanitizer"):
+            module.up(self.up_args(), run=without_sanitizer, request=runtime.request)
+        self.assertEqual(len(runtime.process_commands), module.PEER_COUNT)
+        self.assertFalse(any(
+            command[0] == "/bin/bash" and command[1].endswith("/stop.sh")
+            for command in runtime.commands[start:]
+        ))
 
     def test_compiled_surface_preflight_precedes_destructive_replacement(self) -> None:
         runtime = FakeRuntime()

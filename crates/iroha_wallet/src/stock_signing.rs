@@ -9,7 +9,7 @@ use iroha_crypto::{Algorithm, Hash, PublicKey};
 use iroha_data_model::{
     account::AccountId,
     asset::AssetDefinitionId,
-    game::{GameOutcomeV1, GameSessionRecordV1, game_winner_amounts_v1},
+    game::{GameOutcomeV1, ReplayGameSessionV1, game_winner_amounts_v1},
     isi::game::ClaimGamePayoutV1,
     transaction::{
         FeeChargeKind, FeeChargeLimit, FeePaymentIntent, SignedTransaction, TransactionBuilder,
@@ -63,7 +63,7 @@ pub struct StockReviewV1<'a> {
     /// Original account selection, action, amount, fee and lifetime.
     pub order: &'a StockOrderV1,
     /// Original entrants, stake, asset, custody, liability and complete history.
-    pub session: &'a GameSessionRecordV1,
+    pub session: &'a ReplayGameSessionV1,
     /// Height authenticated by both the Global decision and the witness quorum.
     pub height: u64,
     /// Exact terminal result for either operation.

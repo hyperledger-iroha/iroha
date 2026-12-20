@@ -371,6 +371,79 @@ fn check_replay_error_is_described() {
     assert!(message.contains("replay"), "{message}");
 }
 
+/// Re-execute the original signed frames from height zero into a separate, pristine State.
+/// A live fixture tip has no snapshot claim and cannot authorize an inspection.
+pub(super) fn replay_certified_fixture(
+    mut config: TestChainConfig,
+    tip: u64,
+) -> (
+    CertifiedTestChain,
+    Arc<State>,
+    ReplayCheckReport,
+    replay_check::PreparedReplayIdentity,
+) {
+    config.clock_bootstrap_in_genesis = true;
+    let mut destination = TestChainConfig::new(World::new(), config.genesis_time_ms);
+    destination.clock_bootstrap_in_genesis = true;
+    destination.genesis_instructions = config.genesis_instructions.clone();
+    let mut chain = CertifiedTestChain::start(config).expect("original signed genesis");
+    for _ in 2..=tip {
+        chain.commit(Vec::new());
+    }
+    assert_eq!(chain.height(), tip);
+    let before = tree(&chain.kura().store_root());
+    let destination = CertifiedTestChain::prepare(destination).unwrap();
+    let state = destination.state;
+    assert_eq!(state.network_id, chain.network_id());
+    assert_eq!(state.committed_height(), 0);
+    for height in 1..=tip {
+        destination
+            .kura
+            .store_block(chain.committed(height).block().clone())
+            .unwrap();
+    }
+    let mut replayed = Vec::new();
+    let (core, prepared) = replay_check::check_replay_with_identity(
+        ReplayCheckInputs {
+            state: Arc::clone(&state),
+            source_lanes: chain.kura().store_root().join("lanes"),
+            genesis_account: chain.genesis_account().clone(),
+            consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
+        },
+        &mut |height, _| replayed.push(height),
+    )
+    .expect("replay the original frames in a pristine State");
+    assert_eq!(core.start, ReplayCheckStart::Genesis);
+    assert_eq!(replayed, (1..=tip).collect::<Vec<_>>());
+    assert_eq!(core.outcome, ReplayCheckOutcome::Matched);
+    assert_eq!(core.replayed_to, tip);
+    assert_eq!(
+        state.view().native_execution_tip(),
+        chain.state().view().native_execution_tip()
+    );
+    assert_eq!(tree(&chain.kura().store_root()), before);
+    let identity = prepared.expect("a matched nonempty replay must retain its prepared identity");
+    assert_eq!(identity.consensus_fingerprint, chain.instance().0);
+    (chain, state, core, identity)
+}
+
+#[test]
+fn matched_genesis_replay_cannot_authorize_taira_archive_inspection() {
+    let (chain, state, core, identity) =
+        replay_certified_fixture(TestChainConfig::new(World::new(), 1_000), 2);
+    let probe = store_config(&state.kura().store_root());
+    let refused = taira_compatibility::capture(
+        &probe,
+        crate::test_build_metadata(),
+        &state,
+        &core,
+        chain.height(),
+        Some(identity),
+    )
+    .expect_err("a matched current genesis has no Taira archive authority");
+    assert!(format!("{refused:?}").contains("missing signed Taira origin"));
+}
+
 #[test]
 fn matched_replay_inventory_uses_real_final_state_and_keeps_replay_success_on_refusal() {
     use iroha_data_model::{
@@ -384,7 +457,6 @@ fn matched_replay_inventory_uses_real_final_state_and_keeps_replay_success_on_re
     // source tip cannot serve as an authenticated snapshot start.
     for protected in 0..3 {
         let mut config = TestChainConfig::new(World::new(), 1_000);
-        config.clock_bootstrap_in_genesis = true;
         let authority = AccountId::new(config.genesis_key.public_key().clone());
         match protected {
             0 => {}
@@ -401,11 +473,7 @@ fn matched_replay_inventory_uses_real_final_state_and_keeps_replay_success_on_re
             ),
             _ => unreachable!(),
         }
-        let mut destination = TestChainConfig::new(World::new(), 1_000);
-        destination.clock_bootstrap_in_genesis = true;
-        destination.genesis_instructions = config.genesis_instructions.clone();
-        let mut chain = CertifiedTestChain::start(config).expect("real original signed genesis");
-        chain.commit(Vec::new());
+        let (chain, state, core, _) = replay_certified_fixture(config, 2);
         let selection = chain
             .state()
             .view()
@@ -414,46 +482,8 @@ fn matched_replay_inventory_uses_real_final_state_and_keeps_replay_success_on_re
             .id()
             .unwrap();
         let tip = chain.height();
-        let destination = CertifiedTestChain::prepare(destination).unwrap();
-        let state = destination.state;
-        assert_eq!(state.network_id, chain.network_id());
-        assert_eq!(state.committed_height(), 0);
-        for height in 1..=tip {
-            destination
-                .kura
-                .store_block(chain.committed(height).block().clone())
-                .unwrap();
-        }
-        let mut replayed = Vec::new();
-        let (core, prepared) = replay_check::check_replay_with_identity(
-            ReplayCheckInputs {
-                state: Arc::clone(&state),
-                source_lanes: destination.kura.store_root().join("lanes"),
-                genesis_account: chain.genesis_account().clone(),
-                consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
-            },
-            &mut |height, _| replayed.push(height),
-        )
-        .expect("replay the original frames in a pristine State");
-        assert_eq!(prepared.unwrap().consensus_fingerprint, chain.instance().0);
-        assert_eq!(core.start, ReplayCheckStart::Genesis);
-        assert_eq!(replayed, [1, 2]);
-        assert!(matches!(core.outcome, ReplayCheckOutcome::Matched));
         let mut report = ReplayCheckReportV1::from_core(tip, &core);
         assert!(report.taira_replay_compatibility.is_none());
-        if protected == 0 {
-            let probe = store_config(&destination.kura.store_root());
-            let refused = taira_compatibility::capture(
-                &probe,
-                crate::test_build_metadata(),
-                &state,
-                &core,
-                tip,
-                prepared,
-            )
-            .expect_err("a real matched current genesis still has no Taira archive authority");
-            assert!(format!("{refused:?}").contains("missing signed Taira origin"));
-        }
         assert_eq!(
             report.sorafs_authority_inventory, None,
             "verdict projection alone has no inventory"

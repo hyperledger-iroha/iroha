@@ -2686,6 +2686,46 @@ fn authenticated_transaction_nullable_fields_are_required_and_nullable() {
     );
 }
 #[test]
+fn selected_game_session_layouts_keep_the_installed_checkpoint_closed() {
+    let document = canonical_document();
+    let schemas = component_schemas(&document);
+    assert_strict_object_schema(
+        schemas,
+        "SignedGameCheckpointV1",
+        &["checkpoint", "signatures"],
+        &[],
+    );
+    assert_strict_object_schema(
+        schemas,
+        "SignedStockCheckpointV1",
+        &["checkpoint", "signatures", "replay"],
+        &[],
+    );
+    assert_eq!(
+        schemas["SignedStockCheckpointV1"]["properties"]["replay"]["maxItems"].as_u64(),
+        Some(iroha_data_model::game::GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1 as u64),
+    );
+    for (index, record, checkpoint) in [
+        (0, "GameSessionRecordV1", "SignedGameCheckpointV1"),
+        (1, "ReplayGameSessionV1", "SignedStockCheckpointV1"),
+    ] {
+        assert_eq!(
+            schemas["SelectedGameSessionV1"]["anyOf"][index]["$ref"],
+            Value::from(format!("{COMPONENT_SCHEMA_REF_PREFIX}{record}")),
+        );
+        assert_eq!(
+            schemas[record]["properties"]["checkpoint"]["oneOf"][0]["$ref"],
+            Value::from(format!("{COMPONENT_SCHEMA_REF_PREFIX}{checkpoint}")),
+        );
+    }
+    let row = &schemas["GameSessionProofV1"]["properties"]["rows"]["items"];
+    assert_eq!(
+        row["properties"]["position"]["properties"]["table"]["enum"],
+        norito::json!(["world.game_sessions", "world.replay_game_sessions"]),
+    );
+}
+
+#[test]
 fn incoming_static_openapi_contracts_remain_bound_to_runtime_routes() {
     let document = canonical_document();
     let schemas = component_schemas(&document);
@@ -2707,7 +2747,7 @@ fn incoming_static_openapi_contracts_remain_bound_to_runtime_routes() {
     for (path, schema) in [
         ("/v1/games/capabilities", "GameCapabilitiesV1"),
         ("/v1/games/sessions", "GameSessionListResponseV1"),
-        ("/v1/games/sessions/{session_id}", "GameSessionRecordV1"),
+        ("/v1/games/sessions/{session_id}", "SelectedGameSessionV1"),
         (
             "/v1/games/sessions/{session_id}/proof",
             "GameSessionProofV1",

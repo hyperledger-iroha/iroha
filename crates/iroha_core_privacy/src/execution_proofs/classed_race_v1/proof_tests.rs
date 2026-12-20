@@ -262,7 +262,6 @@ fn retained_session(
         epoch: 2,
         deadline_height: 30,
         checkpoint: Some(SignedGameCheckpointV1 {
-            replay: Vec::new(),
             checkpoint,
             signatures,
         }),

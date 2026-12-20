@@ -1484,6 +1484,8 @@ mod model {
         FindBondById(bond::prelude::FindBondById),
         /// Fetch an account's controller record (its key or multisig policy).
         FindAccountController(account::prelude::FindAccountController),
+        /// Read one session under the governed Stock replay storage definition.
+        FindReplayGameSessionById(game::FindReplayGameSessionById),
     }
     /// An enum of all possible singular query outputs
     #[derive(
@@ -1715,6 +1717,8 @@ mod model {
         BondRecord(crate::bond::BondRecord),
         /// An account's controller record.
         AccountController(crate::account::AccountController),
+        /// Complete replay session and terminal receipt.
+        ReplayGameSession(crate::game::ReplayGameSessionV1),
     }
     /// The results of a single iterable query request.
     #[derive(
@@ -4920,6 +4924,7 @@ impl_iter_queries! {
 impl_singular_queries! {
     nft_market::FindNftSaleOfferById => crate::nft_market::NftSaleRecordV1,
     game::FindGameSessionById => crate::game::GameSessionRecordV1,
+    game::FindReplayGameSessionById => crate::game::ReplayGameSessionV1,
     game::FindExecutionProofVerificationById => crate::execution_proofs::ExecutionProofVerificationV1,
     FindParameters => crate::parameter::Parameters,
     FindExecutorDataModel => crate::executor::ExecutorDataModel,

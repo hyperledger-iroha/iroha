@@ -12,15 +12,45 @@ not present the local harness below as a public-network join procedure.
 
 ## Update an existing testnet
 
-Use [the retained-ledger update procedure](../../../docs/source/taira_release.md#updating-an-initialized-testnet)
-for an existing deployment. Prepare the signed x86_64 Linux build with
-`scripts/taira_release.py prepare`. Review the local plan with
-`scripts/taira_update.py --plan-only` and the existing deployment record.
-Planning contacts no host. Preserve the installed genesis, ledger, validator
-custody and committed catalog. A fresh catalog is never an update input.
+**Check history compatibility first.** The [account ID cutover](../../../status.md)
+requires a fresh Taira genesis under the signed reset procedure. The updater
+preserves the existing ledger, signing custody, genesis and committed catalog.
+It cannot perform the cutover.
 
-The disposable guest rehearsal, the full product diagnostic and the fresh
-network reset workflow below are separate from an ordinary update.
+For a compatible candidate, [prepare the signed Linux release](../../../docs/source/taira_release.md)
+and run this from the `optimizations` checkout with a fresh output path under a
+private directory (mode 0700).
+
+```sh
+python3 scripts/taira_update.py --deploy \
+  --deployment /absolute/private/taira/deployment.json \
+  --prepared-result /absolute/private/build/result.json \
+  --output /absolute/private/taira/update-output
+```
+
+The updater stages and verifies [all nine executables](../../../docs/source/taira_release_transfer.md)
+before changing validator services. Replace `--deploy` with `--plan-only` and
+use a new file path to preview without SSH. See [update and recovery](../../../docs/source/taira_release.md#updating-an-initialized-testnet)
+for the first installation observation, pinning a preview or splitting staging and apply.
+
+## Feature coverage on a fresh network
+
+Use `qualification_scope = "full_inrou"` for a public Taira rollout with guest
+workloads. Supply the host runtime, guest image and signed inputs described
+below. Both scopes install the complete release. The narrower `core_testnet`
+scope explicitly omits the guest workload.
+
+- Fresh global genesis enables private data space registration with SNS
+  ownership checks and limits of 64 total and eight per owner. Existing
+  networks keep their committed admission policy.
+- Generated Taira peers enable the Torii ZK prover. It can use registry keys
+  or matching keys under each peer's `torii/zk_prover/keys`. Attachment
+  processing requires the adjacent `attachment_sanitizer` and working Linux
+  `bwrap` isolation.
+- Configure the Connect relay, Bootle/Lantern broker and SoraFS signer with
+  their own operator inputs. Installing the programs does not create service
+  credentials, grant issuer authority or register storage providers. See
+  [SoraFS on Taira](#sorafs-on-taira) and the edge options below.
 
 ## Disposable four-validator guest rehearsal
 
@@ -31,12 +61,14 @@ python3 scripts/taira_devnet.py up \
   --inrou-canary-dir /private/runtime/taira-inrou-canary
 ```
 
-It builds the current `kagami`, `iroha3d_taira`, `iroha`, and `sorafs-node`
-binaries, replaces
-the previous script-owned bundle under `/var/lib/iroha-taira-devnet/` by
-default, generates exactly four fresh-key NPoS validators for the canonical
-Taira chain, with Kagami directly owning the exact storage and closed egress
-profile. It validates every base configuration, then the compiled
+It builds `kagami`, `iroha3d_taira`, `iroha`, `sorafs-node` and
+`attachment_sanitizer` from the current sources. Torii runs the ZK prover
+and uses the adjacent sanitizer under Bubblewrap for attachment uploads.
+The harness checks all five binaries before replacing its previous bundle,
+which defaults to `/var/lib/iroha-taira-devnet/`. Kagami generates four
+fresh-key NPoS validators for the canonical Taira chain with the required
+storage and closed egress profile. The harness validates each configuration,
+then the compiled
 `iroha taira inrou-stage` command stages the trusted guest and, through the
 required `--bind-validator-config-dir`, atomically binds each peer to the
 complete first-release Inrou backend: one
@@ -168,7 +200,7 @@ before packaging the closure:
 
 ```bash
 sudo apt-get update
-sudo apt-get install -t trixie-backports qemu-system-arm qemu-utils
+sudo apt-get install -t trixie-backports qemu-system-x86 qemu-utils
 ```
 
 The packager probes the exact executable with `-run-with help` and requires
@@ -412,7 +444,7 @@ Prepare the inventory and owner signature locally before SSH preflight.
 endpoints and host pins, target occupancy, previous genesis anchor,
 source/artifact paths, onboarding request, faucet/fee intent, nonce and timeouts.
 Computed release/config/artifact pins, administrator identity, and generated
-beacon/supervisor plans are not intent fields. Native preparation derives them
+beacon plans are not intent fields. Native preparation derives them
 from the actual inputs. Do not copy a predecessor's generated plans into the intent.
 The required `qualification_scope` is `core_testnet` for basic Taira testing
 or `full_inrou` for the additional Inrou workload. Both scopes use onboarding,
@@ -423,8 +455,8 @@ canaries and restart proofs are optional. The inventory, authorization,
 journal and report bind the selected scope through recovery. Both scopes
 retain the installation barrier and host rollback plan.
 Render initial validator units using the authenticated same-revision
-`scripts/taira_validator_unit.py`, then bind those bytes into the eight validator
-artifact roles, including same-release Kagami. The separately rendered final
+`scripts/taira_validator_unit.py`, then bind those bytes into the thirteen validator
+artifact roles with all nine same-release binaries, config, genesis and genesis hash. The separately rendered final
 beacon units select `beacon.toml` and FD200 custody. Type=exec waits for the inline signer custody launcher; native
 checks still require the actual daemon and readiness. Native assembly fills
 derived hashes, sizes, modes, source/stage identities and validator fingerprints
@@ -622,9 +654,7 @@ actual prior configuration commit, canonical `releases/<commit>` directory, and
 exactly five ordered runtime artifacts: `iroha3d`, `config`, `genesis`,
 `genesis_hash`, and `validator_unit`. Each artifact independently binds its source
 revision, path, hash, size and mode; the daemon may come from a different pinned
-release. Candidate validators still require all eight artifacts. Prior CLI/Kagami
-for an occupied epoch supervisor remain pinned by that supervisor's own signed
-plan, whose tool release is protected from cleanup alongside the validator roots.
+release. Candidate validators require all thirteen artifacts.
 Every occupied validator record also requires `service_state`: explicitly
 `running` with null content, or `stopped` with the independently selected state
 root's `device` and nonzero `inode`. Missing state has no default. Running requires
@@ -1075,13 +1105,13 @@ authorization headers in this repository.
 
 ## SoraFS on Taira
 
-Taira validators do not run the embedded SoraFS storage provider. The
-`iroha3d_taira` launcher refuses `sorafs.storage.enabled = true`, and Inrou V1
-hosting, which every Taira validator runs, requires the provider to stay
-disabled. The SoraFS routes are present, but the storage-backed ones (for
-example `/v1/sorafs/capacity/state`) answer `feature_disabled` with HTTP 404.
+The Taira launcher accepts the regular 4 GiB disk budget with a 2.5 GiB
+storage cap and the provider profile with a 12 GiB budget and a 7.5 GiB cap.
+Inrou V1 requires its own preseeded store and disallows running the embedded
+provider on the same validator. On these validators, storage-backed endpoints
+such as `/v1/sorafs/capacity/state` return HTTP 404 with `feature_disabled`.
 
-Serving SoraFS content on Taira therefore needs separate provider nodes and:
+To serve content alongside Inrou, provision separate provider nodes with
 
 - provider admission in finalized chain state, either the genesis
   `InitializeSorafsProviderAdmissionV1` instruction or Parliament
@@ -1124,14 +1154,21 @@ publication assertions.
   fixed public Torii origin, and `toriiForceBaseUrl: true`; retired feature
   flags are not accepted by the first-release Explorer.
 - `validator_roster.example.toml`, the edge renderer, nginx template, and edge
-  installer remain the public-ingress configuration surface. The production
-  `taira-explorer.sora.org` TLS vhost serves only the Explorer release symlink
-  at `/Users/administrator/dev/iroha2-block-explorer-web/dist`; it does not
-  proxy `/status` or `/v1`. Both Torii CORS and the public-edge CORS map admit
+  installer manage public ingress. The `taira-explorer.sora.org` TLS vhost
+  serves static files from `/var/www/taira-explorer` by default. Pass
+  `--explorer-root` for a different absolute path. Keep `/status` and `/v1`
+  on the Torii host. Both Torii CORS and the public-edge CORS map admit
   the exact `https://taira-explorer.sora.org` browser origin.
   The public Torii virtual host streams request bodies to its selected peer
   with `proxy_request_buffering off`, so signed fee quotes and transaction
   bodies do not depend on nginx client-body temporary-directory permissions.
+
+The edge upgrades WebSockets for Connect, events, block streams and SoraFS
+orderbook, reputation and reserve events. The installer accepts
+`--public-upstream-validator`, repeated `--sorafs-site` and
+`--soracloud-alias-route` bindings, and `--taira-mlkem-loopback-port` for a
+running Connect relay. Supply every binding on each render. Site verification
+contacts the selected origins even without `--install`.
 
 The edge renderer's `--validator-listeners-only` scope emits only the four peer
 upstreams and TLS listeners. It requires explicit `--validator-listen-address`

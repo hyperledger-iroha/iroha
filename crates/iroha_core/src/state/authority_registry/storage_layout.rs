@@ -49,13 +49,6 @@ struct ChangedSincePin {
 /// and all reachable changed Rust types in the fresh-genesis evidence.
 const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
     ChangedSincePin {
-        // f75448594b added the Stock replay prefix to the signed checkpoint.
-        name: "iroha_data_model::game::SignedGameCheckpointV1",
-        reached_by: iroha_schema::MetaMap::contains_key::<
-            iroha_data_model::game::SignedGameCheckpointV1,
-        >,
-    },
-    ChangedSincePin {
         // The genesis-selected PqV1 variant reaches every stored epoch authorization.
         name: "iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1",
         reached_by: iroha_schema::MetaMap::contains_key::<
@@ -245,6 +238,34 @@ fn baseline_storage_layouts_stay_frozen() {
         delta, FRESH_GENESIS_DELTA,
         "unreviewed storage layout drift. A retained network must preserve its codec or use a governed storage successor and migration"
     );
+}
+
+#[test]
+fn stock_checkpoint_is_reachable_only_through_its_distinct_dormant_table() {
+    use iroha_data_model::game::{SignedGameCheckpointV1, SignedStockCheckpointV1};
+
+    let catalog = crate::runtime::release_catalog().unwrap();
+    let mut fields = BTreeMap::new();
+    flatten(WORLD_FIELDS, &mut fields);
+    for (name, replay) in [
+        ("world.game_sessions", false),
+        ("world.replay_game_sessions", true),
+    ] {
+        let field = fields[name];
+        let Role::Canonical(Canonical::Table { value, .. }) = field.role else {
+            panic!("missing game table");
+        };
+        let (_, graph) = schema_structure(field.id, value);
+        assert_eq!(graph.contains_key::<SignedGameCheckpointV1>(), !replay);
+        assert_eq!(graph.contains_key::<SignedStockCheckpointV1>(), replay);
+        assert_eq!(
+            catalog
+                .baseline
+                .installed_storage
+                .contains(&catalog.world_storage[name]),
+            !replay
+        );
+    }
 }
 
 #[test]

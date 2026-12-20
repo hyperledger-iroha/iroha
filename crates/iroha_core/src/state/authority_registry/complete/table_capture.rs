@@ -252,6 +252,11 @@ capture_world_table_once!(
     "world.game_sessions"
 );
 capture_world_table_once!(
+    capture_replay_game_sessions_once,
+    replay_game_sessions,
+    "world.replay_game_sessions"
+);
+capture_world_table_once!(
     capture_game_partitions_once,
     game_partitions,
     "world.game_partitions"
@@ -1025,6 +1030,7 @@ const TABLE_MATERIALIZERS: &[TableMaterializer] = &[
     capture_execution_proof_profiles_once::MATERIALIZER,
     capture_execution_proof_verifications_once::MATERIALIZER,
     capture_game_sessions_once::MATERIALIZER,
+    capture_replay_game_sessions_once::MATERIALIZER,
     capture_game_partitions_once::MATERIALIZER,
     capture_account_signing_keys_once::MATERIALIZER,
     capture_account_signing_key_reservations_once::MATERIALIZER,
@@ -1520,6 +1526,7 @@ mod tests {
             "world.execution_proof_profiles",
             "world.execution_proof_verifications",
             "world.game_sessions",
+            "world.replay_game_sessions",
             "world.game_partitions",
             "world.account_signing_keys",
             "world.account_signing_key_reservations",

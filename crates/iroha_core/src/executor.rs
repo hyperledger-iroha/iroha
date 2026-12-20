@@ -389,6 +389,7 @@ fn native_singular_query_access(query: &SingularQueryBox) -> NativeQueryAccess {
         // through the subsystem-specific gates.
         SingularQueryBox::FindExecutorDataModel(_)
         | SingularQueryBox::FindGameSessionById(_)
+        | SingularQueryBox::FindReplayGameSessionById(_)
         | SingularQueryBox::FindExecutionProofVerificationById(_)
         | SingularQueryBox::FindParameters(_)
         | SingularQueryBox::FindAccountRecoveryPolicyByAlias(_)

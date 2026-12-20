@@ -24,6 +24,7 @@ use iroha_sccp::{
         finality::{SccpFinalityHeaderV1, verify_certificate},
     },
 };
+use iroha_torii_shared::route_catalog::sccp as routes;
 
 #[path = "../sccp_lanes/native_read.rs"]
 mod native_read;
@@ -104,16 +105,28 @@ struct SccpObservations {
 }
 
 fn read_sccp_committee(client: &Client, generation: u64) -> Result<SccpGenerationV1> {
-    let record = native_read::read(
-        client,
-        iroha_torii_shared::route_catalog::sccp::COMMITTEE,
-        |bounded| bounded.sccp().committee(generation),
-    )?;
+    let record = native_read::read(client, routes::COMMITTEE, |bounded| {
+        bounded.sccp().committee(generation)
+    })?;
     ensure!(
         record.generation == generation,
         "SCCP committee response names another generation"
     );
     Ok(record)
+}
+
+/// Each committed-state GET keeps its own original deadline. A busy read may
+/// repeat only that GET on the same peer, at the same explicit height.
+fn read_sccp_handoff_certificate(client: &Client, height: NonZeroU64) -> Result<SccpCertificateV1> {
+    let capabilities = native_read::read(client, routes::CAPABILITIES, |bounded| {
+        bounded.sccp().capabilities()
+    })?;
+    ensure!(!capabilities.parliament_binding_ballot_available);
+    let pause = native_read::read(client, routes::FAST_PAUSE, |bounded| {
+        bounded.sccp().fast_pause()
+    })?;
+    ensure!(!pause.eligibility_available);
+    native_read::finality(client, height)
 }
 
 /// Bind the discovery records to the certified handoff and the original staking
@@ -246,10 +259,8 @@ fn original_sccp_observations(
         let mut first = None;
         let mut certified = None;
         for client in clients {
-            let capabilities = client.sccp().capabilities()?;
-            ensure!(!capabilities.parliament_binding_ballot_available);
-            ensure!(!client.sccp().fast_pause()?.eligibility_available);
-            let certificate = native_read::finality(client, NonZeroU64::new(height).unwrap())?;
+            let certificate =
+                read_sccp_handoff_certificate(client, NonZeroU64::new(height).unwrap())?;
             ensure!(certificate.height == height && certificate.committee == keys);
             let checked = verify_certificate(
                 instance,

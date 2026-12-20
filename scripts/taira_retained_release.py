@@ -2,7 +2,7 @@
 """Archive, then retire explicitly selected inactive Taira public executables.
 
 Python 3.11+, Git/GPG locally; Python and root on the approved OVH x86_64 Linux
-host. Only the four named executables of at most twelve pinned, rolled-back
+host. Only complete sets of public executables from pinned, rolled-back
 releases are eligible. Source trees, transport packs, receipts, ledger, runtime
 configuration and credentials are never archive/removal inputs. SSH uses the
 strict paired OVH validator and edge routes. No service or deployment operation is
@@ -33,12 +33,25 @@ import types
 
 sys.dont_write_bytecode = True
 SCHEMA = "taira.retained-public-release.v1"
-NAMES = ("iroha3d_taira", "iroha", "sorafs-node", "kagami")
+# Match native inventory roles to the signed release's exact transfer order.
+ROLE_NAMES = {
+    "iroha3d": "iroha3d_taira",
+    "iroha_cli": "iroha",
+    "sorafs_node": "sorafs-node",
+    "kagami": "kagami",
+    "attachment_sanitizer": "attachment_sanitizer",
+    "iroha_taira_connect": "iroha-taira-connect",
+    "taira_bootle_lantern_broker": "taira_bootle_lantern_broker",
+    "sorafs_governance_dag": "sorafs_governance_dag",
+    "sorafs_external_software_signer": "sorafs_external_software_signer",
+}
+NAMES = tuple(ROLE_NAMES.values())
 MODULES = ("release_artifact_contract", "taira_disk_capacity", "taira_retry", "taira_retained_release")
 MAX_RECORD = 8 * 1024**2
 MAX_BINARY = 4 * 1024**3
 MAX_TOTAL = 32 * 1024**3
 MAX_FILES = 48
+MAX_RELEASES = MAX_FILES // len(NAMES)
 CHUNK = 1024**2
 RESERVE = 256 * 1024**2
 RETIRE_GUEST_RESERVE = 32 * 1024**2
@@ -264,7 +277,8 @@ def validate_plan(plan):
     for index, unit in enumerate(plan["units"], 1):
         reference(unit)
         need(unit["path"] == f"/etc/systemd/system/iroha3d-taira-validator-{index}.service", "canonical current unit path required")
-    need(isinstance(plan["releases"], list) and 1 <= len(plan["releases"]) <= 12, "one to twelve explicit retained releases required")
+    need(isinstance(plan["releases"], list) and 1 <= len(plan["releases"]) <= MAX_RELEASES,
+         f"1 to {MAX_RELEASES} explicit retained releases required")
     seen = set()
     for release in plan["releases"]:
         need(isinstance(release, dict) and set(release) == {"inventory", "terminal", "binary_manifest", "source_manifest"}, "exact retained release authority required")
@@ -379,21 +393,19 @@ def authority_rows(plan, deployment):
         bins = direct(binary["destination"])
         need(bins.is_relative_to(runtime) and bins.name == "bin"
              and Path(release["binary_manifest"]["path"]) == bins.parent / "verified-manifest.json", "binary namespace differs")
-        need(len(binary["artifacts"]) == 4 and [row["name"] for row in binary["artifacts"]] == list(NAMES), "exact four binary roles required")
-        roles = {"iroha3d": "iroha3d_taira", "iroha_cli": "iroha", "sorafs_node": "sorafs-node", "kagami": "kagami"}
+        need(isinstance(binary["artifacts"], list)
+             and [row["name"] for row in binary["artifacts"]] == list(NAMES),
+             "exact ordered release binary roles required")
         by_name = {row["name"]: row for row in binary["artifacts"]}
         admitted = set()
         for host in inventory["validators"] + [inventory["edge"]]:
             for row in host["artifacts"]:
-                if row["role"] in roles:
-                    name = roles[row["role"]]
+                if row["role"] in ROLE_NAMES:
+                    name = ROLE_NAMES[row["role"]]
                     need(row["local_path"] == str(bins / name) and row["sha256"] == by_name[name]["sha256"]
                          and row["size"] == by_name[name]["size"], "native artifact binding differs")
                     admitted.add(name)
-        # The native runtime inventory consumes daemon, CLI and SoraFS only.
-        # Kagami belongs to the pinned complete transfer receipt and signed
-        # source identity; do not manufacture an absent native role for it.
-        need(set(NAMES[:3]) <= admitted <= set(NAMES), "native inventory omits runtime binary role")
+        need(admitted == set(NAMES), "native inventory omits runtime binary role")
         identities.append({"commit": revision["commit"], "tree": revision["tree"]})
         for row in binary["artifacts"]:
             path = bins / row["name"]

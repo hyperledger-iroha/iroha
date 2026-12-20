@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Install completed Taira artifacts while preserving the current ledger and custody.
 
-Requires completed maintained preparation and an owner-public deployment record.
---plan-only contacts no host. The default command
-requires previously prepared same-release daemon, CLI and Kagami and executes
-the reviewed guest controller. --prepare-artifacts creates those exact binaries
-via native cat/SSH before the reviewed update. No secret files are read. Failed attempts are never overwritten.
+Use --plan-only for an offline preview or --deploy to stage the complete
+signed-source build and update all four validators. The phased workflow uses
+--prepare-artifacts followed by --apply-prepared with the same operation ID.
+No secret files are read. Failed attempts are never overwritten.
 An explicit --failed-start-chain authenticates every failed startup since the
 completed deployment. Unchanged binaries can be retried in a fresh operation.
 The OVH validator and unprivileged edge accounts must pin the same host. Storage admission runs
@@ -26,7 +25,7 @@ from urllib.parse import urlsplit
 import taira_retry as retry
 from taira_update_guest import (COHORT_MAX_TIMEOUT_SECONDS, MAX_FAILED_START_ATTEMPTS,
                                 reject_retired_worker_plan, validate_update_plan_shape,
-                                OVH_TARGET, require_ovh_elf)
+                                OVH_TARGET, UPDATE_BINARIES, artifact_identity, require_ovh_elf)
 import base64
 import hashlib
 import importlib.util
@@ -44,6 +43,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 GUEST_OPERATION_TIMEOUT_SECONDS = COHORT_MAX_TIMEOUT_SECONDS + 60 * 60 + MAX_FAILED_START_ATTEMPTS * 4 * 20
 GUEST_PROGRESS_SECONDS = 30
+UPDATE_NAMES = tuple(name for name, _ in UPDATE_BINARIES)
 
 
 def need(value, reason):
@@ -204,16 +204,13 @@ def validate_build(build, commit):
          and build.get('native_check_scope') in ('build-only', 'basic', 'full') and 'exit_code' not in build,
          'completed maintained preparation required')
     rows = build.get('artifacts', [])
-    need(len(rows) == 4 and {row.get('name') for row in rows}
-         == {'iroha3d_taira', 'iroha', 'kagami', 'sorafs-node'}, 'maintained four-artifact result required')
-    selected = []
-    for name, package in [('iroha3d_taira', 'irohad'), ('iroha', 'iroha_cli'),
-                          ('kagami', 'iroha_kagami')]:
-        artifact = next(row for row in rows if row['name'] == name)
-        need(artifact.get('package') == package and re.fullmatch('[0-9a-f]{64}', artifact.get('sha256', ''))
-             and type(artifact.get('size')) is int and 1_000_000 < artifact['size'] < 1024 ** 3,
-             'invalid candidate artifact identity: ' + name)
-        selected.append(artifact)
+    need(isinstance(rows, list) and len(rows) == len(UPDATE_NAMES)
+         and all(isinstance(row, dict) and row.get('name') in UPDATE_NAMES for row in rows),
+         'complete Taira release required')
+    by_name = {row['name']: row for row in rows}
+    need(len(by_name) == len(UPDATE_NAMES), 'duplicate Taira release artifact')
+    selected = [by_name[name] for name in UPDATE_NAMES]
+    artifact_identity(selected)
     return selected
 
 
@@ -315,14 +312,14 @@ def successor_deployment(plan, raw, output):
 
 
 def transfer_code(name, create_release, plan, admission):
-    need(name in ('iroha3d_taira', 'iroha', 'kagami'), 'unexpected transfer artifact')
+    need(name in UPDATE_NAMES, 'unexpected transfer artifact')
     source = capacity_source(plan)
     need(admission['operation'] == plan['operation'] and admission['commit'] == plan['commit']
          and admission['phase'] == 'prepare' and admission['capacity_sha256'] == plan['capacity_sha256'],
          'artifact storage admission differs')
     # Earlier successful transfers already consume their allocation. Keep every
     # remaining artifact and all evidence/reserve charges until its own write.
-    earlier = ('iroha3d_taira', 'iroha', 'kagami')[:('iroha3d_taira', 'iroha', 'kagami').index(name)]
+    earlier = UPDATE_NAMES[:UPDATE_NAMES.index(name)]
     guest_plan = dict(admission['guest_plan'], allocations=[row for row in admission['guest_plan']['allocations']
                       if row['label'] not in {'candidate artifact ' + item for item in earlier}])
     # stdin is inherited directly from the local artifact descriptor. Python
@@ -394,8 +391,15 @@ def retained_artifacts(artifacts):
     return retained
 
 
-def verify_prepared_remote(plan, argv, output):
+def reviewed_guest_source(plan):
+    """Check the exact bytes that will be sent, even after a long transfer."""
     source = read_public(HERE / 'taira_update_guest.py')
+    need(sha(source) == plan['guest_sha256'], 'reviewed guest controller changed')
+    return source
+
+
+def verify_prepared_remote(plan, argv, output):
+    source = reviewed_guest_source(plan)
     payload = source + b'\nverify_prepared_artifacts(' + repr(plan).encode() + b')\n'
     with (output / 'prepared-artifacts.stdout.json').open('xb') as out, \
          (output / 'prepared-artifacts.stderr').open('xb') as err:
@@ -431,8 +435,7 @@ def admit_storage(plan, phase, output):
     deployment = plan['deployment']
     guest = module(HERE / 'taira_update_guest.py', 'update_storage_admission')
     sizes = sum(row[3] for row in guest.artifact_identity(plan['artifacts'])) if phase == 'prepare' else 0
-    guest_source = read_public(HERE / 'taira_update_guest.py')
-    need(sha(guest_source) == plan['guest_sha256'], 'reviewed guest controller changed')
+    guest_source = reviewed_guest_source(plan)
     request = dict(plan=plan, phase=phase, capacity_source=base64.b64encode(source).decode())
     payload = guest_source + b'\nstorage_capacity_locked(' + repr(request).encode() + b')\n'
     admission = storage_remote(deployment['guest_ssh'], payload, output, 'guest-capacity-' + phase)
@@ -477,20 +480,19 @@ def prepare_artifacts(args, deployment, build_raw):
         need(result.returncode == 0, 'native artifact preparation failed; retain partial release for inspection')
         write_new(args.output / (artifact['name'] + '-transfer.json'),
             json.dumps({'exit_code': 0, 'name': artifact['name'], 'size': artifact['size']}).encode())
-    report = verify_prepared_remote(plan, argv, args.output)
-    print(json.dumps(report | {'next_action': 'review the update plan for the prepared candidate artifacts'}))
+    return verify_prepared_remote(plan, argv, args.output)
 
 
-def apply_plan(args):
+def apply_plan(args, *, stage=False):
     raw = read_public(args.plan)
     need(sha(raw) == args.plan_sha256, 'reviewed plan digest differs')
-    plan = json.loads(raw)
+    plan = retry.decode(raw)
     reject_retired_worker_plan(plan)
     validate_update_plan_shape(plan)
     validate_deployment(plan['deployment'])
     build_raw = read_public(Path(plan['build_result_path']))
     need(sha(build_raw) == plan['build_result_sha256'], 'bound preparation result changed')
-    need(validate_build(json.loads(build_raw), plan['commit']) == plan['artifacts'],
+    need(validate_build(retry.decode(build_raw), plan['commit']) == plan['artifacts'],
          'plan artifacts differ from the bound completed preparation')
     for name, field in [('taira_update_guest.py', 'guest_sha256'), ('taira_update.py', 'runner_sha256'),
                         ('taira_disk_capacity.py', 'capacity_sha256')]:
@@ -503,7 +505,7 @@ def apply_plan(args):
         prior = retry.decode(retry.public_record(current['local_plan'], current['local_plan_sha256']))
         guest = module(HERE / 'taira_update_guest.py', 'runtime_update_recovery_validation')
         reference = {key: value for key, value in plan['failed_start'].items() if key != 'installed'}
-        rebound = make_plan(json.loads(build_raw), plan['deployment'], prior, guest,
+        rebound = make_plan(retry.decode(build_raw), plan['deployment'], prior, guest,
                             plan['operation'], reference,
                             retained_renderer=plan.get('retained_renderer_path'))
         need(rebound['failed_start'] == plan['failed_start'] and rebound['units'] == plan['units']
@@ -512,15 +514,19 @@ def apply_plan(args):
     need(args.output.is_absolute() and args.output.parent.resolve() == args.output.parent
          and not args.output.exists(), 'fresh absolute local output required')
     argv = retry.validate_ovh_guest(plan['deployment']['guest_ssh'])
-    artifacts = plan['artifacts']
-    need([row['name'] for row in artifacts] == ['iroha3d_taira', 'iroha', 'kagami'],
-         'exact same-release daemon, CLI and Kagami required')
-    retained_artifacts(artifacts)
     args.output.mkdir(mode=0o700)
     write_new(args.output / 'plan.json', raw)
+    if stage:
+        # Use only the already bound inputs. A failed transfer leaves its evidence
+        # here and cannot fall through to the validator stop/start operation.
+        preparation = argparse.Namespace(operation=plan['operation'],
+            prepared_result=Path(plan['build_result_path']), output=args.output / 'artifacts')
+        prepare_artifacts(preparation, plan['deployment'], build_raw)
+    else:
+        retained_artifacts(plan['artifacts'])
     admit_storage(plan, 'apply', args.output)
     verify_prepared_remote(plan, argv, args.output)
-    guest_source = read_public(HERE / 'taira_update_guest.py')
+    guest_source = reviewed_guest_source(plan)
     payload = guest_source + b'\napply_locked(' + repr(plan).encode() + b',' + repr(capacity_source(plan)).encode() + b')\n'
     started = time.monotonic()
     with (args.output / 'stdout.json').open('xb') as out, (args.output / 'stderr.log').open('xb') as err:
@@ -569,16 +575,22 @@ def observe_installation(args, deployment):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--deployment', type=Path, required=True)
     parser.add_argument('--prepared-result', type=Path)
     parser.add_argument('--retained-renderer', type=Path,
                         help='explicit public renderer source matching the unchanged deployment and predecessor digest pins')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--operation',
-                        help='explicit fresh update-<32hex> operation identity')
+                        help='fresh update-<32hex> identity (generated for --plan-only and --deploy)')
+    parser.add_argument('--deploy', action='store_true',
+                        help='stage, verify and install the complete release in one operation')
+    parser.add_argument('--apply-prepared', action='store_true',
+                        help='install an already staged release with the same --operation')
+    parser.add_argument('--expect-plan-sha256',
+                        help='require the exact offline preview digest before deployment, with its --operation')
     parser.add_argument('--prepare-artifacts', action='store_true',
-                        help='create and verify the exact three candidate binaries before the reviewed runtime update')
+                        help='create and verify the complete release before the reviewed runtime update')
     parser.add_argument('--plan-only', action='store_true', help='write the exact local plan without SSH')
     parser.add_argument('--observe-installation', action='store_true',
                         help='capture actual public units, native identity and private metadata for first adoption; no stop')
@@ -591,26 +603,33 @@ def main():
     parser.add_argument('--edge-route', type=Path,
                         help='owner-public JSON containing the approved edge SSH argv and exact host-key pins')
     args = parser.parse_args()
+    need(not args.prepare_artifacts or (not args.plan_only and args.failed_start_chain is None
+                                       and args.retained_renderer is None and args.installed_observation is None),
+         'prepare-artifacts is separate from plan-only and recovery')
+    need(sum((args.deploy, args.apply_prepared, args.prepare_artifacts, args.plan_only,
+              args.observe_installation, args.bind_edge_route)) == 1,
+         'choose one action: --plan-only, --deploy, --prepare-artifacts, --apply-prepared, '
+         '--observe-installation or --bind-edge-route')
+    need(args.expect_plan_sha256 is None or ((args.deploy or args.apply_prepared)
+         and args.operation is not None and re.fullmatch('[0-9a-f]{64}', args.expect_plan_sha256)),
+         'a preview digest requires its --operation and --deploy or --apply-prepared')
     if args.bind_edge_route:
         need(args.edge_route is not None
              and args.prepared_result is None and args.operation is None
-             and not args.prepare_artifacts
-             and not args.observe_installation and args.installed_observation is None
-             and not args.plan_only and args.failed_start_chain is None and args.retained_renderer is None,
+             and args.installed_observation is None
+             and args.failed_start_chain is None and args.retained_renderer is None,
              'edge authoring requires only deployment, edge-route and fresh output')
     elif args.observe_installation:
-        need(args.prepared_result is None and args.operation is None and not args.prepare_artifacts
-             and not args.plan_only and args.failed_start_chain is None
+        need(args.prepared_result is None and args.operation is None and args.failed_start_chain is None
              and args.installed_observation is None and args.edge_route is None
              and args.retained_renderer is None,
              'initial observation is a separate read-only command')
     else:
+        if args.operation is None and (args.deploy or args.plan_only):
+            args.operation = 'update-' + os.urandom(16).hex()
         need(args.edge_route is None
              and args.prepared_result is not None and args.operation is not None,
              'update requires prepared-result and operation; edge authoring is a separate local command')
-    need(not args.prepare_artifacts or (not args.plan_only and args.failed_start_chain is None
-                                       and args.retained_renderer is None),
-         'prepare-artifacts is separate from plan-only and failed-start recovery')
     os.umask(0o077)
     need(subprocess.check_output(['git', 'branch', '--show-current'], cwd=ROOT, text=True).strip()
          == 'optimizations', 'only optimizations is allowed')
@@ -635,7 +654,8 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         build_raw = read_public(args.prepared_result)
         if args.prepare_artifacts:
-            prepare_artifacts(args, deployment, build_raw)
+            report = prepare_artifacts(args, deployment, build_raw)
+            print(json.dumps(report))
             return
         if deployment['current'].get('kind') == 'observed-installation':
             need(args.installed_observation is not None, 'first adoption requires an actual maintained observation')
@@ -652,17 +672,24 @@ def main():
                           retained_renderer=args.retained_renderer)
         value.update(build_result_path=str(args.prepared_result), build_result_sha256=sha(build_raw))
         raw = (json.dumps(value, sort_keys=True)+'\n').encode()
+        digest = sha(raw)
         if args.plan_only:
             write_new(args.output, raw)
-            print(json.dumps({'plan':str(args.output), 'host_contacted':False}))
+            print(json.dumps({'plan':str(args.output), 'plan_sha256':digest,
+                              'operation':args.operation, 'host_contacted':False}))
         else:
+            need(args.expect_plan_sha256 is None or args.expect_plan_sha256 == digest,
+                 'update differs from the reviewed preview; generate a fresh --plan-only')
             path = parent / (value['operation']+'.plan.json')
             write_new(path, raw)
-            args.plan, args.plan_sha256 = path, sha(raw)
-            apply_plan(args)
+            args.plan, args.plan_sha256 = path, digest
+            apply_plan(args, stage=args.deploy)
     finally:
         os.close(lock)
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (RuntimeError, OSError, ValueError) as error:
+        raise SystemExit(f'Taira update failed: {error}') from None

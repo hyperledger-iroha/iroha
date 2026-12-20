@@ -89,7 +89,7 @@ class TransferTests(unittest.TestCase):
         os.chmod(self.root, 0o700)
         self.runtime = self.root / "runtime"
         self.runtime.mkdir(mode=0o700)
-        binaries = [elf() + bytes([index]) * 64 for index in range(4)]
+        binaries = [elf() + bytes([index]) * 64 for index in range(len(transfer.NAMES))]
         artifacts = [dict(name=name, package=package, path=str(self.root / name),
                           size=len(raw), sha256=transfer.sha(raw))
                      for name, package, raw in zip(transfer.NAMES, transfer.PACKAGES, binaries)]
@@ -120,10 +120,18 @@ class TransferTests(unittest.TestCase):
         return transfer.receive(self.request, io.BytesIO(b"".join(self.data) if data is None else data),
                                 self.owner, self.capacity)
 
+    def test_transfer_and_retirement_cover_the_prepared_release(self):
+        import taira_release
+        import taira_retained_release
+        import taira_retry
+        self.assertEqual(transfer.BINARIES, taira_release.BINARIES)
+        self.assertEqual(transfer.NAMES, taira_retained_release.NAMES)
+        self.assertEqual(taira_retained_release.ROLE_NAMES, taira_retry.BINARY_ROLES)
+
     def test_round_trip_publishes_exact_receipts_and_reuses_without_writes(self):
         result = self.receive()
         self.assertFalse(result["activated"])
-        self.assertEqual(result["binary"]["artifacts"], self.request["rows"][:4])
+        self.assertEqual(result["binary"]["artifacts"], self.request["rows"][:len(transfer.NAMES)])
         self.assertEqual(result["source"]["result_sha256"], self.request["result_sha256"])
         self.assertTrue(result["source"]["signature_verified"])
         self.assertFalse(result["source"]["history_included"])
@@ -137,7 +145,7 @@ class TransferTests(unittest.TestCase):
         pack = self.destination / "source/source.pack"
         self.assertEqual(stat.S_IMODE(pack.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE((self.destination / "source/source-capture.json").stat().st_mode), 0o400)
-        for index, name in enumerate(transfer.PROOF_NAMES, start=6):
+        for index, name in enumerate(transfer.PROOF_NAMES, start=transfer.PROOF_START):
             path = self.destination / name
             self.assertEqual(path.read_bytes(), self.data[index])
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o400)
@@ -238,10 +246,11 @@ class TransferTests(unittest.TestCase):
             lambda value: value["rows"][1].update(name=value["rows"][0]["name"]),
             lambda value: value["rows"][0].update(size=True),
             lambda value: value["rows"][0].update(size=transfer.MAX_BINARY + 1),
-            lambda value: value["rows"][6].update(size=transfer.MAX_PROOF + 1),
-            lambda value: value["rows"][9].update(sha256="e" * 64),
+            lambda value: value["rows"][transfer.PROOF_START].update(size=transfer.MAX_PROOF + 1),
+            lambda value: value["rows"][-1].update(sha256="e" * 64),
             lambda value: value.update(result_sha256="e" * 64),
-            lambda value: value.update(rows=value["rows"][:6]),
+            lambda value: value.update(rows=value["rows"][:transfer.PROOF_START]),
+            lambda value: value["rows"].pop(len(transfer.NAMES) - 1),
             lambda value: value.update(extra=True),
         ):
             value = copy.deepcopy(self.request)
@@ -410,15 +419,17 @@ def remote_entry(e, stream):
             self.runtime = self.root / kind
             self.runtime.mkdir(mode=0o700)
             self.request["runtime_root"] = str(self.runtime)
-            build = transfer.decode(self.data[6])
+            result = transfer.PROOF_START
+            last_binary = len(transfer.NAMES) - 1
+            build = transfer.decode(self.data[result])
             if kind == "receipt":
                 build["target"] = "aarch64-unknown-linux-gnu"
             # Match every supplied digest while crossing the receiver architecture.
-            self.data[3] = elf(183 if kind == "header" else 62)
-            build["artifacts"][3].update(size=len(self.data[3]), sha256=transfer.sha(self.data[3]))
-            self.data[6] = self.data[9] = canonical_json_bytes(build)
-            self.request["result_sha256"] = transfer.sha(self.data[6])
-            for index in (3, 6, 9):
+            self.data[last_binary] = elf(183 if kind == "header" else 62)
+            build["artifacts"][last_binary].update(size=len(self.data[last_binary]), sha256=transfer.sha(self.data[last_binary]))
+            self.data[result] = self.data[-1] = canonical_json_bytes(build)
+            self.request["result_sha256"] = transfer.sha(self.data[result])
+            for index in (last_binary, result, -1):
                 self.request["rows"][index].update(size=len(self.data[index]), sha256=transfer.sha(self.data[index]))
             with self.subTest(kind=kind), self.assertRaisesRegex(transfer.TransferError, "imported ELF|preparation identity"):
                 self.receive()
@@ -628,7 +639,8 @@ class NativeInvocationTests(unittest.TestCase):
 
     def test_closed_plan_rejects_shell_programs_paths_fd_aliases_and_unbounded_inputs(self):
         self.assertIs(transfer.validate_native_plan(self.plan), self.plan)
-        changes = [dict(program="iroha3d_taira"), dict(program="/bin/sh"), dict(argv=["bad\narg"]),
+        changes = [dict(program=name) for name in transfer.NAMES if name not in ("iroha", "kagami")]
+        changes += [dict(program="/bin/sh"), dict(argv=["bad\narg"]),
                    dict(argv=["x" * 8193]), dict(timeout_seconds=True), dict(timeout_seconds=86401),
                    dict(invocation_id=""), dict(extra="ignored"), dict(stdout_file="/tmp/output"),
                    dict(files=[{"fd": 0, "path": str(self.runtime / "key")}]),
@@ -968,7 +980,7 @@ class SignedTransferIntegrationTests(unittest.TestCase):
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
 
-    def test_actual_signed_source_and_four_binary_receiver_completion_and_reuse(self):
+    def test_actual_signed_source_and_full_binary_receiver_completion_and_reuse(self):
         source = self.fixture_module.source
         exported = self.fixture.export()
         runtime = self.fixture.case / "runtime"

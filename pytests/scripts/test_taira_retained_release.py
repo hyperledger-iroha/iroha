@@ -118,7 +118,7 @@ class RetainedReleaseTests(unittest.TestCase):
         first = self.retire()
         self.assertEqual(first, self.retire())
         self.assertFalse(first["deployment_authorized"])
-        self.assertEqual(first["files"], 4)
+        self.assertEqual(first["files"], len(self.rows))
         self.assertEqual(list(self.bins.iterdir()), [])
         self.assertEqual(receipt.read_bytes(), b"retained source identity")
 
@@ -131,7 +131,7 @@ class RetainedReleaseTests(unittest.TestCase):
             return original(path, *args, **kwargs)
         with patch.object(os, "unlink", side_effect=unlink):
             self.retire()
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), len(self.rows))
 
     def test_current_authority_changes_during_quarantine_unlinks_nothing(self):
         rename = owner.rename_exclusive
@@ -211,7 +211,7 @@ class RetainedReleaseTests(unittest.TestCase):
         with patch.object(os, "unlink", side_effect=unlink):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 self.retire()
-        self.assertEqual(sum(path.exists() for path in self.quarantines()), 3)
+        self.assertEqual(sum(path.exists() for path in self.quarantines()), len(self.rows) - 1)
         self.assertTrue(self.retire()["retired"])
 
     def test_quarantine_corruption_on_resume_stops(self):
@@ -273,17 +273,18 @@ class RetainedReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "public inventory namespace"):
                 owner.current_bindings(plan, self.deployment)
 
-    def test_actual_three_runtime_roles_join_four_receipt_binaries(self):
-        # Match the current production public records: Kagami is a transfer
-        # artifact, while native runtime hosts consume the other three roles.
+    def test_all_native_roles_join_the_exact_ordered_release_receipt(self):
         release = dict(inventory=dict(path=str(self.root / "assembly85/inventory.json"), sha256="1" * 64),
             terminal=dict(path=str(self.root / "journal-v1/rolled-back" / ("2" * 64 + ".json")), sha256="3" * 64),
             binary_manifest=dict(path=str(self.root / "release85/verified-manifest.json"), sha256="4" * 64),
             source_manifest=dict(path=str(self.root / "source-transfer85/verified-manifest.json"), sha256="5" * 64))
         plan = {**self.plan, "releases": [release]}
         revision = dict(commit="a" * 40, tree="b" * 40, source_root="/opt/iroha/signed-source")
+        roles = ("iroha3d", "iroha_cli", "sorafs_node", "kagami", "attachment_sanitizer",
+                 "iroha_taira_connect", "taira_bootle_lantern_broker", "sorafs_governance_dag",
+                 "sorafs_external_software_signer")
         artifacts = [dict(role=role, local_path=row["path"], sha256=row["sha256"], size=row["size"])
-            for role, row in zip(("iroha3d", "iroha_cli", "sorafs_node"), self.rows)]
+            for role, row in zip(roles, self.rows, strict=True)]
         inventory = dict(revision=revision, deployment_id="closed-release", authorization_nonce="nonce",
             validators=[dict(artifacts=artifacts)] * 4, edge=dict(artifacts=artifacts))
         terminal = dict(inventory_sha256="1" * 64, authorization_nonce="nonce", authorization_sha256="2" * 64)
@@ -296,7 +297,17 @@ class RetainedReleaseTests(unittest.TestCase):
         with patch.object(owner, "pin_json", side_effect=lambda ref: records[ref["path"]]), \
              patch.object(taira_retry, "_retire_validate_terminal") as native_admission:
             rows, sources = owner.authority_rows(plan, self.deployment)
-        native_admission.assert_called_once()
+            native_admission.assert_called_once()
+            missing = artifacts.pop()
+            with self.assertRaisesRegex(ValueError, "omits runtime binary role"):
+                owner.authority_rows(plan, self.deployment)
+            artifacts.append({**missing, "sha256": "0" * 64})
+            with self.assertRaisesRegex(ValueError, "native artifact binding"):
+                owner.authority_rows(plan, self.deployment)
+            artifacts[-1] = missing
+            binary["artifacts"].reverse()
+            with self.assertRaisesRegex(ValueError, "ordered release binary roles"):
+                owner.authority_rows(plan, self.deployment)
         self.assertEqual([Path(row["path"]).name for row in rows], list(owner.NAMES))
         self.assertEqual(sources, [dict(commit=revision["commit"], tree=revision["tree"])])
 
@@ -365,7 +376,7 @@ class RetainedReleaseTests(unittest.TestCase):
                 row["size"] += 1024**3
             owner.retirement_capacity(larger, "0" * 64)
         self.assertLess(abs(captured[1][0] - captured[0][0]), 1024)
-        self.assertEqual(captured[0][1:], (24, 2))
+        self.assertEqual(captured[0][1:], (3 * len(self.rows) + 12, 2))
         self.assertEqual(owner.RESERVE, 256 * 1024**2)
         self.assertEqual(owner.RETIRE_GUEST_RESERVE, 32 * 1024**2)
 
@@ -404,7 +415,7 @@ class RetainedReleaseTests(unittest.TestCase):
             with patch.object(owner, "authority_locks", return_value=contextlib.nullcontext()), \
                  patch.object(owner, "inspect", return_value=self.admission) as inspect:
                 owner.archive_stream(self.plan, self.deployment, self.admission, write_fd)
-            self.assertEqual(len(inspect.call_args.kwargs["own_fds"]), 4)
+            self.assertEqual(len(inspect.call_args.kwargs["own_fds"]), len(self.rows))
             reader = owner.Reader(read_fd, timeout=1)
             self.assertEqual(reader.frame(), self.admission)
             for row in self.rows:
@@ -552,7 +563,7 @@ class RetainedReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "intent exceeds"):
             owner.retirement_capacity(maximum, "0" * 64)
         with self.assertRaisesRegex(ValueError, "bounded.*census"):
-            owner.retirement_intent({**self.admission, "rows": self.rows * 13}, "0" * 64)
+            owner.retirement_intent({**self.admission, "rows": self.rows * (owner.MAX_RELEASES + 1)}, "0" * 64)
 
     def test_large_fragment_metadata_peak_refuses_before_writes(self):
         large_bound = capacity.allocation_bound(3 * owner.MAX_RECORD + (3 * owner.MAX_FILES + 8) * 4096,
@@ -687,6 +698,16 @@ class RetainedReleaseTests(unittest.TestCase):
         self.assertTrue(all(Path(row["path"]).exists() for row in self.rows))
         self.assertFalse(any(path.exists() for path in self.quarantines()))
         self.assertTrue(self.retire()["retired"])
+
+    def test_complete_release_count_respects_the_retained_file_bound(self):
+        releases = []
+        for index in range(owner.MAX_FILES // len(owner.NAMES) + 1):
+            release = copy.deepcopy(self.plan["releases"][0])
+            release["inventory"]["sha256"] = f"{index:064x}"
+            releases.append(release)
+        owner.validate_plan({**self.plan, "releases": releases[:-1]})
+        with self.assertRaisesRegex(ValueError, "retained releases"):
+            owner.validate_plan({**self.plan, "releases": releases})
 
     def test_plan_rejects_unknown_fields_duplicates_and_traversal(self):
         owner.validate_plan(self.plan)

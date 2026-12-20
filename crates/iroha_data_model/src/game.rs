@@ -10,7 +10,7 @@ use iroha_schema::IntoSchema;
 use norito::codec::{Decode, Encode};
 /// Maximum participants admitted by the generic bounded lifecycle.
 pub const GAME_MAX_PARTICIPANTS_V1: usize = 32;
-/// Maximum canonical replay bytes on a signed checkpoint, before profile-specific checks.
+/// Maximum canonical replay bytes on a signed Stock checkpoint, before profile-specific checks.
 pub const GAME_MAX_CHECKPOINT_REPLAY_BYTES_V1: usize = 512 * 1024;
 /// Consensus blocks for the immutable checkpoint selection window.
 pub const GAME_CHECKPOINT_WINDOW_BLOCKS_V1: u64 = 30;
@@ -185,9 +185,42 @@ game_record! {
   pub checkpoint:GameCheckpointV1,
   /// Every original participant signature in increasing slot order.
   pub signatures:Vec<GameSlotSignatureV1>,
-  /// Canonical input prefix signed with a Stock checkpoint. Empty for genesis and other profiles.
+ }
+}
+game_record! {
+ /// Certified checkpoint in the replay session storage and Stock instruction definitions.
+ #[derive(norito::NoritoSchema)]
+ #[norito_schema(name = "iroha_data_model::game::SignedStockCheckpointV1")]
+ pub struct SignedStockCheckpointV1 {
+  /// Cumulative certified checkpoint.
+  pub checkpoint:GameCheckpointV1,
+  /// Every original participant signature in increasing slot order.
+  pub signatures:Vec<GameSlotSignatureV1>,
+  /// Canonical Stock input prefix. Required even when empty at genesis or for other profiles.
   pub replay:Vec<u8>,
  }
+}
+impl From<SignedGameCheckpointV1> for SignedStockCheckpointV1 {
+    fn from(signed: SignedGameCheckpointV1) -> Self {
+        Self {
+            checkpoint: signed.checkpoint,
+            signatures: signed.signatures,
+            replay: Vec::new(),
+        }
+    }
+}
+impl TryFrom<SignedStockCheckpointV1> for SignedGameCheckpointV1 {
+    type Error = &'static str;
+
+    fn try_from(signed: SignedStockCheckpointV1) -> Result<Self, Self::Error> {
+        if !signed.replay.is_empty() {
+            return Err("the installed game checkpoint cannot represent a Stock replay");
+        }
+        Ok(Self {
+            checkpoint: signed.checkpoint,
+            signatures: signed.signatures,
+        })
+    }
 }
 game_record! {
  /// Canonical `GameCommitmentSetV1` with application-independent bounded fields.
@@ -313,11 +346,77 @@ game_record! {
   pub claimed:bool,
  }
 }
-game_record! {
- /// Canonical `GameSessionRecordV1` with application-independent bounded fields.
- #[derive(norito::NoritoSchema)]
- #[norito_schema(name = "iroha_data_model::game::GameSessionRecordV1")]
- pub struct GameSessionRecordV1 {
+// Keep the common fields in wire order and move each exactly once during migration.
+// Both rows have their own schema identity and exactly one checkpoint decoder.
+macro_rules! game_session_records {
+    (
+        $($(#[$head_doc:meta])* pub $head:ident : $head_ty:ty,)*
+        @checkpoint
+        $($(#[$tail_doc:meta])* pub $tail:ident : $tail_ty:ty,)*
+    ) => {
+        game_record! {
+            /// Installed game session row and public game session query result.
+            #[derive(norito::NoritoSchema)]
+            #[norito_schema(name = "iroha_data_model::game::GameSessionRecordV1")]
+            pub struct GameSessionRecordV1 {
+                $($(#[$head_doc])* pub $head: $head_ty,)*
+                /// Cumulative certified checkpoint. Genesis needs no signatures.
+                pub checkpoint: Option<SignedGameCheckpointV1>,
+                $($(#[$tail_doc])* pub $tail: $tail_ty,)*
+            }
+        }
+        game_record! {
+            /// Game session row selected by the Stock replay release.
+            #[derive(norito::NoritoSchema)]
+            #[norito_schema(name = "iroha_data_model::game::ReplayGameSessionV1")]
+            pub struct ReplayGameSessionV1 {
+                $($(#[$head_doc])* pub $head: $head_ty,)*
+                /// Cumulative certified checkpoint including the explicit replay prefix.
+                pub checkpoint: Option<SignedStockCheckpointV1>,
+                $($(#[$tail_doc])* pub $tail: $tail_ty,)*
+            }
+        }
+        impl From<GameSessionRecordV1> for ReplayGameSessionV1 {
+            fn from(row: GameSessionRecordV1) -> Self {
+                Self {
+                    $($head: row.$head,)*
+                    checkpoint: row.checkpoint.map(Into::into),
+                    $($tail: row.$tail,)*
+                }
+            }
+        }
+        impl ReplayGameSessionV1 {
+            /// Check an exact staged copy against the installed source without cloning either row.
+            #[must_use]
+            pub fn matches_predecessor(&self, original: &GameSessionRecordV1) -> bool {
+                let checkpoint_matches = match (&self.checkpoint, &original.checkpoint) {
+                    (None, None) => true,
+                    (Some(copy), Some(source)) => {
+                        copy.replay.is_empty()
+                            && copy.checkpoint == source.checkpoint
+                            && copy.signatures == source.signatures
+                    }
+                    _ => false,
+                };
+                checkpoint_matches
+                    $(&& self.$head == original.$head)*
+                    $(&& self.$tail == original.$tail)*
+            }
+        }
+        impl TryFrom<ReplayGameSessionV1> for GameSessionRecordV1 {
+            type Error = &'static str;
+
+            fn try_from(row: ReplayGameSessionV1) -> Result<Self, Self::Error> {
+                Ok(Self {
+                    $($head: row.$head,)*
+                    checkpoint: row.checkpoint.map(SignedGameCheckpointV1::try_from).transpose()?,
+                    $($tail: row.$tail,)*
+                })
+            }
+        }
+    };
+}
+game_session_records! {
   /// Canonical version bound by the session or proof.
   pub version:u16,
   /// Canonical network id bound by the session or proof.
@@ -358,8 +457,7 @@ game_record! {
   pub epoch:u64,
   /// Consensus height through which the current phase accepts evidence.
   pub deadline_height:u64,
-  /// Cumulative certified checkpoint; the native genesis checkpoint needs no signatures.
-  pub checkpoint:Option<SignedGameCheckpointV1>,
+  @checkpoint
   /// Certified pending input frontier that cannot be discarded after disclosure.
   pub pending_certificate:Option<GameCommitmentSetV1>,
   /// Next batch boundary for permissionless forced progress.
@@ -380,7 +478,6 @@ game_record! {
   pub terminal_at_height:Option<u64>,
   /// Opaque canonical application result, authenticated by the execution proof.
   pub result:Option<GameOutcomeV1>,
- }
 }
 /// Monotone lifecycle phases; only proof validation authorizes settlement.
 #[derive(
@@ -555,10 +652,28 @@ game_record! {
 impl GameAdmissionBodyV1 {
     /// Project immutable facts without sorting, normalizing or accepting aliases.
     pub fn from_session(session: &GameSessionRecordV1) -> Self {
+        Self::from_admission_parts(
+            &session.participants,
+            &session.item_stakes,
+            &session.resources,
+        )
+    }
+    /// Project the same immutable admission from a replay session.
+    pub fn from_replay_session(session: &ReplayGameSessionV1) -> Self {
+        Self::from_admission_parts(
+            &session.participants,
+            &session.item_stakes,
+            &session.resources,
+        )
+    }
+    fn from_admission_parts(
+        participants: &[GameParticipantV1],
+        item_stakes: &[GameItemStakeV1],
+        resources: &[GameResourceReservationRecordV1],
+    ) -> Self {
         Self {
             version: 1,
-            participants: session
-                .participants
+            participants: participants
                 .iter()
                 .map(|p| GameAdmissionParticipantV1 {
                     account: p.account.clone(),
@@ -566,8 +681,7 @@ impl GameAdmissionBodyV1 {
                     application_data: p.application_data.clone(),
                 })
                 .collect(),
-            wagers: session
-                .item_stakes
+            wagers: item_stakes
                 .iter()
                 .map(|item| GameAdmissionWagerV1 {
                     slot: item.slot,
@@ -575,8 +689,7 @@ impl GameAdmissionBodyV1 {
                     metadata_hash: item.metadata_hash,
                 })
                 .collect(),
-            resources: session
-                .resources
+            resources: resources
                 .iter()
                 .map(|r| GameAdmissionResourceV1 {
                     slot: r.slot,
@@ -735,15 +848,45 @@ pub fn game_custody_account_v1(
 
 /// Hash the exact chain-selected history, not a relayer-provided projection.
 pub fn game_dispute_root_v1(session: &GameSessionRecordV1) -> Hash {
-    game_message_hash_v1(
+    dispute_root(
         &session.network_id,
+        session.session_id,
+        session.epoch,
+        session.checkpoint.as_ref().map(|c| c.checkpoint),
+        &session.transcript_anchors,
+        &session.forced_batches,
+    )
+}
+
+/// Hash the same dispute history after the replay storage migration.
+pub fn replay_game_dispute_root_v1(session: &ReplayGameSessionV1) -> Hash {
+    dispute_root(
+        &session.network_id,
+        session.session_id,
+        session.epoch,
+        session.checkpoint.as_ref().map(|c| c.checkpoint),
+        &session.transcript_anchors,
+        &session.forced_batches,
+    )
+}
+
+fn dispute_root(
+    network: &NetworkId,
+    session_id: Hash,
+    epoch: u64,
+    checkpoint: Option<GameCheckpointV1>,
+    anchors: &[GameTranscriptAnchorV1],
+    batches: &[GameForcedBatchV1],
+) -> Hash {
+    game_message_hash_v1(
+        network,
         "dispute-history",
         &(
-            session.session_id,
-            session.epoch,
-            session.checkpoint.as_ref().map(|c| c.checkpoint),
-            session.transcript_anchors.clone(),
-            session.forced_batches.clone(),
+            session_id,
+            epoch,
+            checkpoint,
+            anchors.to_vec(),
+            batches.to_vec(),
         ),
     )
 }

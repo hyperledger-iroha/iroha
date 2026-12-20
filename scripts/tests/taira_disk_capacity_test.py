@@ -198,7 +198,7 @@ class CoreDerivationTests(unittest.TestCase):
             "artifacts": [
                 {"slug": f"taira-validator-{i}", "role": role, "bytes": 128}
                 for i in range(1, 5)
-                for role in ("iroha3d", "iroha_cli", "kagami", "sorafs_node", "config", "genesis", "genesis_hash", "validator_unit")
+                for role in (*capacity.BINARY_ROLES, "config", "genesis", "genesis_hash", "validator_unit")
             ] + [{"slug": "taira-edge", "role": role, "bytes": 128} for role in ("iroha_cli", "edge_config")],
             "stage_files": [], "stage_directories": [], "inventory_inrou_stage_bytes": None,
             "native_sf1_manifest_bindings": None,
@@ -206,8 +206,8 @@ class CoreDerivationTests(unittest.TestCase):
         self.build = {"commit": "a" * 40, "source_unchanged": True, "toolchain_unchanged": True,
                       "target": "x86_64-unknown-linux-gnu", "profile": "release", "jobs": 6,
                       "deployed": False, "release_qualified": False,
-                      "artifacts": [{"name": name, "size": size} for name, size in (
-                          ("iroha", 101), ("iroha3d_taira", 103), ("sorafs-node", 107), ("kagami", 109))]}
+                      "artifacts": [{"name": name, "size": 101 if name == "iroha" else 103}
+                                    for name in capacity.BINARY_ROLES.values()]}
         self.kwargs = dict(expected_commit="a" * 40, coordinator_path="/coordinator", upload_path="/uploads", service_path="/services",
                            store_paths=[], runtime_paths=[], guest_headroom_path="/runtime", edge_service_path="/home/edge/service")
 
@@ -216,21 +216,21 @@ class CoreDerivationTests(unittest.TestCase):
 
     def test_core_derivation_charges_all_native_roles_without_stage_or_runtime(self):
         result = self.derive()
-        # Four daemon/SoraFS/Kagami, five CLI, four config bounds, thirteen public artifacts.
-        logical = 4 * 103 + 4 * 107 + 4 * 109 + 5 * 101 + 4 * 1024**2 + 13 * 128
-        artifact = logical + 34 * 4095 + 64 * 4096
+        # Eight validator tools per peer, five CLI, four config bounds, thirteen public artifacts.
+        logical = 4 * 8 * 103 + 5 * 101 + 4 * 1024**2 + 13 * 128
+        artifact = logical + 54 * 4095 + 64 * 4096
         expected = 3 * artifact + 2 * 1024**3
         self.assertEqual(result["derivation"]["artifact_logical_bytes"], logical)
         self.assertEqual(result["derivation"]["required_bytes"], expected)
-        self.assertEqual(len(result["derivation"]["artifact_role_sizes"]), 34)
-        self.assertEqual(result["derivation"]["artifacts"]["inodes"], 34 + 64)
+        self.assertEqual(len(result["derivation"]["artifact_role_sizes"]), 54)
+        self.assertEqual(result["derivation"]["artifacts"]["inodes"], 54 + 64)
         self.assertEqual(len(result["guest_plan"]["allocations"]), 6)
         self.assertNotIn("backing_plan", result)
         self.assertNotIn("backing_required_bytes", result["derivation"])
         self.assertIsNone(result["derivation"]["per_replica_runtime"])
         self.assertFalse(result["derivation"]["reservation_created"])
         self.assertFalse(result["derivation"]["existing_inputs_credited"])
-        self.inputs["artifacts"][6]["bytes"] += 4096
+        next(row for row in self.inputs["artifacts"] if row["role"] == "genesis")["bytes"] += 4096
         self.assertEqual(self.derive()["derivation"]["required_bytes"] - expected, 3 * 4096)
 
     def test_edge_capacity_is_charged_once_on_its_actual_filesystem(self):
@@ -265,14 +265,21 @@ class CoreDerivationTests(unittest.TestCase):
             values = re.findall(r'"([a-z_0-9]+)"', definition[2])
             self.assertEqual(len(values), int(definition[1]))
             return values
+        release = (PATH.parents[1] / "crates/iroha_cli/src/taira.rs").read_text()
+        definition = release.split("const RELEASE_BINARIES:", 1)[1].split("];", 1)[0]
+        triples = re.findall(r'\(\s*"([a-z_0-9]+)",\s*"([a-z_0-9-]+)",\s*"([a-z_0-9]+)",?\s*\)', definition)
+        self.assertEqual([(role, name) for role, name, _ in triples], list(capacity.BINARY_ROLES.items()))
+        with mock.patch.object(sys, "path", [str(PATH.parent), *sys.path]):
+            from taira_release import BINARIES
+        self.assertEqual(tuple((name, package) for _, name, package in triples), BINARIES)
         self.inputs["artifacts"] = [
             {"slug": f"taira-validator-{i}", "role": role, "bytes": 128}
-            for i in range(1, 5) for role in roles("VALIDATOR_ARTIFACT_ROLES")
+            for i in range(1, 5) for role in (*capacity.BINARY_ROLES, *roles("VALIDATOR_SUPPORT_ROLES"))
         ] + [
             {"slug": "taira-edge", "role": role, "bytes": 128}
             for role in roles("EDGE_ARTIFACT_ROLES")
         ]
-        self.assertEqual(len(self.derive()["derivation"]["artifact_role_sizes"]), 34)
+        self.assertEqual(len(self.derive()["derivation"]["artifact_role_sizes"]), 54)
 
     def test_kagami_growth_is_charged_at_every_rollout_copy(self):
         old = self.derive()
