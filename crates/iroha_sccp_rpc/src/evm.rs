@@ -32,6 +32,9 @@ use crate::http::{
     optional_array, optional_str, required_array, required_str,
 };
 
+mod discovery;
+pub use discovery::{DestinationReceiptCursor, DestinationReceiptPage};
+
 /// Why a hex string was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HexError {
@@ -440,6 +443,32 @@ pub struct EvmLog {
     pub removed: bool,
 }
 
+/// Maximum number of contiguous blocks in one destination log query.
+pub const MAX_DESTINATION_LOG_BLOCKS: u64 = 2_048;
+
+/// Which edge of a destination log query to keep when a response exceeds a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationLogDirection {
+    /// Start at the requested first block and scan towards the tip.
+    Forward,
+    /// End at the requested last block and scan towards genesis.
+    Backward,
+}
+
+/// One bounded destination response. A pending receipt cursor means the
+/// single named block is still incomplete, including when no logs matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationLogPage {
+    /// First block queried.
+    pub from: u64,
+    /// Last block queried.
+    pub through: u64,
+    /// Untrusted discovery data in the order returned by the endpoint.
+    pub logs: Vec<EvmLog>,
+    /// Receipt scan progress when even one block exceeded the log query limits.
+    pub receipts: Option<DestinationReceiptPage>,
+}
+
 /// Decode a published certificate for independent original-state verification.
 /// The endpoint and the decoded signature carry no authority on their own.
 ///
@@ -629,7 +658,79 @@ impl EvmClient {
         through: u64,
         topics: &[[u8; 32]],
     ) -> Result<Vec<EvmLog>, RpcError> {
-        if through.checked_sub(from).is_none_or(|range| range >= 2_048)
+        self.query_destination_logs(address, from, through, topics, false)?
+            .ok_or_else(|| invalid_response("destination log result exceeds bounds"))
+    }
+
+    /// Read a contiguous page from one edge of an inclusive destination range.
+    ///
+    /// If a response exceeds the log count, byte, JSON or 16-rotation limit,
+    /// or the provider explicitly reports too many results, retry the retained
+    /// half under the same transport budget. At most twelve queries reach a
+    /// single block. If that block is still too large,
+    /// walk its receipts in transaction order. Finish any continuation with
+    /// [`Self::resume_destination_log_page`] before advancing across the block.
+    ///
+    /// # Errors
+    /// Refuses invalid queries, inconsistent or missing receipts, malformed
+    /// answers and spent budgets. Every receipt has a transport byte limit.
+    pub fn destination_log_page(
+        &self,
+        address: [u8; 20],
+        mut from: u64,
+        mut through: u64,
+        topics: &[[u8; 32]],
+        direction: DestinationLogDirection,
+    ) -> Result<DestinationLogPage, RpcError> {
+        loop {
+            match self.query_destination_logs(address, from, through, topics, true) {
+                Ok(Some(logs)) => {
+                    // The monitor checks at most 16 installations on a pass.
+                    // Even a small response can exceed that inspection bound.
+                    let mut rotations = logs.iter().filter(|log| {
+                        log.topics.first()
+                            == Some(&iroha_sccp::v1::destination_abi::TOPIC_COMMITTEE_ROTATED)
+                    });
+                    if rotations.nth(16).is_none() {
+                        return Ok(DestinationLogPage {
+                            from,
+                            through,
+                            logs,
+                            receipts: None,
+                        });
+                    }
+                }
+                Ok(None) => {}
+                // A later unavailable peer must not hide an earlier peer
+                // that could serve a smaller range. Never restart a spent poll.
+                Err(error) if discovery::log_capacity_error(&error) => {}
+                Err(error) => return Err(error),
+            }
+            if from == through {
+                return self.receipt_page(address, topics, from, None, discovery::LOGS_PER_PAGE);
+            }
+            // The difference is bounded and computing it first also works at u64::MAX.
+            let half = (through - from) / 2;
+            match direction {
+                DestinationLogDirection::Forward => through = from + half,
+                DestinationLogDirection::Backward => from = through - half,
+            }
+        }
+    }
+
+    // Only paginated callers can replace an overfull answer with a smaller
+    // query or a receipt walk. Exact requests still refuse inside the attempt.
+    fn query_destination_logs(
+        &self,
+        address: [u8; 20],
+        from: u64,
+        through: u64,
+        topics: &[[u8; 32]],
+        can_narrow: bool,
+    ) -> Result<Option<Vec<EvmLog>>, RpcError> {
+        if through
+            .checked_sub(from)
+            .is_none_or(|range| range >= MAX_DESTINATION_LOG_BLOCKS)
             || topics.is_empty()
             || topics.len() > 4
         {
@@ -652,8 +753,14 @@ impl EvmClient {
             .json_rpc_then("eth_getLogs", vec![Value::Object(filter)], |value| {
                 let values = value
                     .as_array()
-                    .filter(|logs| logs.len() <= 4_096)
                     .ok_or_else(|| invalid_response("destination log result exceeds bounds"))?;
+                if values.len() > 4_096 {
+                    return if can_narrow {
+                        Ok(None)
+                    } else {
+                        Err(invalid_response("destination log result exceeds bounds"))
+                    };
+                }
                 values
                     .iter()
                     .map(|value| {
@@ -677,7 +784,8 @@ impl EvmClient {
                         }
                         Ok(log)
                     })
-                    .collect()
+                    .collect::<Result<_, _>>()
+                    .map(Some)
             })
     }
 

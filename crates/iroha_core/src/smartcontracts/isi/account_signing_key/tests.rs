@@ -8,7 +8,7 @@ use crate::{
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     Registrable,
-    account::{Account, MultisigMember, MultisigPolicy},
+    account::{Account, AccountController, MultisigMember, MultisigPolicy},
     isi::{InstructionBox, error::InstructionExecutionError},
     prelude::BlockHeader,
     runtime::lifecycle::RuntimeRejectionV1,
@@ -38,7 +38,8 @@ fn multisig() -> AccountId {
     AccountId::new_multisig(multisig_policy())
 }
 
-/// Registered accounts: `account(1)`, `account(2)`, `account(3)` and the 2-of-2 [`multisig`].
+/// Registered accounts: `account(1)`, `account(2)`, `account(3)` and the 2-of-2 [`multisig`],
+/// whose policy only its controller record holds (`specs/account_id_commitment.md` section 7.3).
 fn state() -> State {
     let owner = account(1);
     let accounts = [account(1), account(2), account(3), multisig()]

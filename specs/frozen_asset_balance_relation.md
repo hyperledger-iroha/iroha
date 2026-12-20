@@ -13,8 +13,9 @@ and the existing quantity-zero metadata predicate. Shared helpers charge
 16 bytes per definition ID and 50 bytes per account ID for every account class.
 Domain bytes and Global/Dataspace asset tags follow actual retained fields.
 No native Ord/get/contains/range, normalization, parse, clone, sort or collection
-growth remains in the production relation. Typed Eq does not validate discarded
-malformed keys. Local source work is separate from physical backing and protocol gas.
+growth remains in the production relation. Comparing a commitment establishes
+no controller authority. Local source work is separate from physical backing
+and protocol gas.
 
 The single-row Global reference uses a 67-byte asset ID and a 126-byte domain.
 Each image costs 168 for the definition source, 168 for its inverse, 943 for

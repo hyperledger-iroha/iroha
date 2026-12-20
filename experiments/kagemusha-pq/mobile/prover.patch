@@ -1,0 +1,58 @@
+--- a/src/recursive/setup.rs
++++ b/src/recursive/setup.rs
+@@ -145,7 +145,16 @@
+     /// parameters, including the entire cap, match the approved verifier.
+     pub fn from_verifier(mut verifier: Verifier) -> Result<Self> {
+         let (builder, targets) = build_step(&verifier.data.common, Some(&verifier.base_key));
+-        let data = builder.build::<Config>();
++        // Reuse only an independently pinned file or a locally rebuilt
++        // public oracle. Compare every selector, constant and sigma
++        // coefficient with the local circuit before sharing its tree.
++        let data = match verifier.fixed.take() {
++            None => builder.build::<Config>(),
++            Some(Ok(fixed::Source::Public(batch))) => {
++                builder.build_with_public_columns::<Config>(*batch)?
++            }
++            _ => bail!("invalid public cache state"),
++        };
+         ensure!(
+             data.common == verifier.data.common
+                 && data.verifier_only == verifier.data.verifier_only,
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -271,18 +271,29 @@
+             report(&verifier, &[]);
+             return timed("verify_public", || audit(&verifier, Path::new(path)));
+         }
+-        ["run", pin, _, _, file, hash] => {
++        ["run", pin, _, _, file, hash, extra @ ..] if matches!(extra.len(), 0 | 2) => {
+             let verifier = approved(file, hash, pin)?;
+-            (
+-                timed("build_prover", || Engine::from_verifier(verifier))?,
+-                Vec::new(),
+-            )
++            let engine = timed("build_prover", || {
++                if let [columns, checksum] = extra {
++                    let mut bytes = Vec::new();
++                    File::open(columns)?
++                        .take((Verifier::MAX_PUBLIC_COLUMNS + 1) as u64)
++                        .read_to_end(&mut bytes)?;
++                    verifier.install_public_columns(
++                        &bytes,
++                        parse_hex(checksum)?,
++                        parse_hex(hash)?,
++                    )?;
++                }
++                Engine::from_verifier(verifier)
++            })?;
++            (engine, Vec::new())
+         }
+         [] | ["pin"] | ["prepare", _, _] | ["run", _, _, _] | ["verify", _, _] => {
+             timed("compile", Engine::compile_with_stats)?
+         }
+         _ => bail!(
+-            "expected pin, prepare PIN FILE, run PIN ROUNDS NEW_DIR [SETUP SHA384], columns PIN SETUP SHA384 OUTPUT, verify PIN DIR [SETUP SHA384 [COLUMNS SHA384]], or no arguments"
++            "expected pin, prepare PIN FILE, run PIN ROUNDS NEW_DIR [SETUP SHA384 [COLUMNS SHA384]], columns PIN SETUP SHA384 OUTPUT, verify PIN DIR [SETUP SHA384 [COLUMNS SHA384]], or no arguments"
+         ),
+     };
+     report(&engine, &counts);

@@ -78,6 +78,18 @@ fn only_packed_ballots_get_the_reserved_prefix_beyond_the_advisory_hint() {
         "parent work budget still binds"
     );
     assert_eq!(generous.slots, 3);
+    let full = select_with_input_limit(
+        &state.view(),
+        &queue,
+        usize::MAX,
+        0,
+        &MergeProposal::default(),
+        now,
+    )
+    .unwrap();
+    assert_eq!((full.slots, full.inspected, full.candidates), (0, 0, 0));
+    assert!(full.transactions.is_empty());
+    assert_eq!(queue.active_len(), 3);
 }
 
 /// Transaction bytes the fixture chain's global proposer can select: the smallest
@@ -1156,6 +1168,22 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
     let prefix = queue
         .bounded_pending_inputs(&chain.state().view(), NonZeroUsize::new(cap + 1).unwrap())
         .unwrap();
+    // A full merge must leave the cursor on the last resident. The retry below
+    // must still include that resident alongside the oldest eligible entries.
+    let full = select_with_input_limit(
+        &chain.state().view(),
+        &queue,
+        budget,
+        usize::MAX,
+        &MergeProposal {
+            transactions: cap,
+            ..MergeProposal::default()
+        },
+        iroha_primitives::time::TimeSource::new_system().now(),
+    )
+    .unwrap();
+    assert_eq!((full.slots, full.candidates, full.inspected), (0, 0, 0));
+    assert!(full.transactions.is_empty());
     let retry = select_with_input_limit(
         &chain.state().view(),
         &queue,
@@ -1193,7 +1221,9 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
             assert!(crate::queue::QueuedTransaction::ptr_eq(selected, original));
         }
         assert_eq!(fresh.slots, expected_fresh);
-        assert_eq!(fresh.candidates, cap + 2);
+        // An exhausted advisory limit also skips the FIFO entirely.
+        let expected_candidates = if expected_fresh == 0 { 0 } else { cap + 2 };
+        assert_eq!(fresh.candidates, expected_candidates);
         assert_eq!(fresh.inspected, expected_fresh);
         assert_eq!(fresh.byte_skips, 0);
         assert_eq!(fresh.bytes == 0, expected_fresh == 0);

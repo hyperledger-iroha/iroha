@@ -4212,7 +4212,7 @@ state_test! { sync state_json_rejects_autoscale_committee_with_misaligned_pop
     assert!(
         error
             .to_string()
-            .contains("invalid BLS proof-of-possession"),
+            .contains("invalid validator proof-of-possession"),
         "unexpected snapshot rejection: {error}"
     );
 }
@@ -15802,7 +15802,7 @@ state_test! { sync autoscale_committee_rejects_misaligned_pinned_pop_without_liv
             false,
             true,
         ),
-        Err(LaneLifecycleError::InvalidAutoscaleManagedLane { reason: "autoscale committee contains an invalid BLS proof-of-possession", .. })
+        Err(LaneLifecycleError::InvalidAutoscaleManagedLane { reason: "autoscale committee contains an invalid validator proof-of-possession", .. })
     ));
     assert_eq!(state.nexus_snapshot().lane_catalog, catalog_before);
 }
@@ -23853,137 +23853,137 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
                 .expect("hosted-service reporter placement"),
             placement_reconciled_at_ms: reporter_placement.reconciled_at_ms,
         };
-    let mut pre_rollover_lease = deployment
+    // A stateful Inrou slot keeps its exact placement for the whole lease, and
+    // the manifest admits only Alice, so every reporting row belongs to its own
+    // retained revision of that one slot. Revision `index` opens and finalizes
+    // its reporter; the revision after the last full row opens the next epoch.
+    let checkpoint_limit =
+        iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1;
+    let revisions = (0..=checkpoint_limit)
+        .map(|index| {
+            let mut revision = bundle.clone();
+            if index > 0 {
+                revision.service.service_version =
+                    format!("{}-r{index:04}", bundle.service.service_version);
+            }
+            revision
+        })
+        .collect::<Vec<_>>();
+    let assignment_for = |revision: &SoraDeploymentBundleV1| {
+        let mut assignment = reporter_assignment.clone();
+        assignment
+            .service_version
+            .clone_from(&revision.service.service_version);
+        assignment
+    };
+    let mut lease = deployment
         .service_lease
         .clone()
         .expect("hosted-service fixture lease");
     let mut rollover_history = vec![deploy_event.clone()];
-    // The manifest admits only Alice. Vary the placement incarnation and keep
-    // the original validator, peer and guest image for every checkpoint.
-    let mut historical_incarnations =
-        (0..iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1)
-            .map(|index| {
-                Hash::new(
-                    u64::try_from(index)
-                        .expect("checkpoint index fits u64")
-                        .to_le_bytes(),
-                )
-            })
-            .collect::<Vec<_>>();
-    historical_incarnations.sort_unstable();
-    for (index, incarnation) in historical_incarnations.into_iter().enumerate() {
-        let mut assignment = reporter_assignment.clone();
-        assignment.placement.placement_incarnation = incarnation;
-        let index = u64::try_from(index).expect("checkpoint index fits u64");
-        let block_height = 2_u64
-            .checked_add(index)
-            .expect("fixture block height");
-        let open_sequence = 2_u64
-            .checked_add(index.checked_mul(2).expect("fixture audit sequence"))
-            .expect("fixture audit sequence");
-        pre_rollover_lease.egress_reporter_checkpoints.push(
-            iroha_data_model::soracloud::SoraServiceLeaseEgressCheckpointV1 {
-                reporting_epoch: 1,
-                assignment: assignment.clone(),
-                accounted_egress_bytes: 0,
-                last_updated_height: block_height,
-                finalize_reporter: false,
-            },
-        );
-        pre_rollover_lease
-            .refresh_accounted_egress_bytes()
-            .expect("historical reporter aggregate");
-        let mut open_event = deploy_event.clone();
-        open_event.sequence = open_sequence;
-        open_event.block_height = block_height;
-        open_event.block_timestamp_ms = block_height.saturating_mul(1_000);
-        open_event.action =
-            iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseUsage;
-        open_event.from_version = Some(bundle.service.service_version.clone());
-        open_event.lease_usage = Some(
-            iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
-                schema_version:
-                    iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
-                reporting_epoch: 1,
-                assignment: assignment.clone(),
-                replica_accounted_egress_bytes: 0,
-                finalize_reporter: false,
-            },
-        );
-        open_event.service_lease_commitment = Some(
-            iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(
-                &pre_rollover_lease,
-            ),
-        );
-        open_event
-            .validate()
-            .expect("historical reporter opener audit fixture");
-        rollover_history.push(open_event);
-
-        let checkpoint = pre_rollover_lease
-            .egress_reporter_checkpoints
-            .iter_mut()
-            .find(|checkpoint| checkpoint.assignment == assignment)
-            .expect("newly opened historical reporter checkpoint");
+    let mut sequence = 1_u64;
+    let mut last_rollout = None;
+    for (index, revision) in revisions.iter().enumerate() {
+        let version = &revision.service.service_version;
+        let generation = u64::try_from(index + 1).expect("fixture process generation");
+        if index > 0 {
+            sequence += 1;
+            let baseline_version = &revisions[index - 1].service.service_version;
+            let mut upgrade = sample_snapshot_service_audit_event(revision, sequence);
+            upgrade.action = iroha_data_model::soracloud::SoraServiceLifecycleActionV1::Upgrade;
+            upgrade.from_version = Some(baseline_version.clone());
+            upgrade.process_generation = generation;
+            upgrade.service_lease_commitment = Some(
+                iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(&lease),
+            );
+            upgrade.rollout_state = Some(iroha_data_model::soracloud::SoraServiceRolloutStateV1 {
+                schema_version: iroha_data_model::soracloud::SORA_SERVICE_ROLLOUT_STATE_VERSION_V1,
+                rollout_handle: format!("{}:rollout:{sequence}", revision.service.service_name),
+                baseline_version: baseline_version.clone(),
+                candidate_version: version.clone(),
+                canary_percent: 0,
+                traffic_percent: 100,
+                stage: iroha_data_model::soracloud::SoraRolloutStageV1::Promoted,
+                health_failures: 0,
+                max_health_failures: revision.service.rollout.automatic_rollback_failures.get(),
+                health_window_secs: revision.service.rollout.health_window_secs.get(),
+                created_sequence: sequence,
+                updated_sequence: sequence,
+            });
+            upgrade.validate().expect("promoted revision upgrade audit fixture");
+            last_rollout.clone_from(&upgrade.rollout_state);
+            rollover_history.push(upgrade);
+        }
+        if index == checkpoint_limit {
+            break;
+        }
+        let assignment = assignment_for(revision);
         let terminal_bytes = u64::from(index == 0);
-        let terminal_block_height = block_height
-            .checked_add(1)
-            .expect("fixture terminal block height");
-        checkpoint.accounted_egress_bytes = terminal_bytes;
-        checkpoint.finalize_reporter = true;
-        checkpoint.last_updated_height = terminal_block_height;
-        pre_rollover_lease
-            .refresh_accounted_egress_bytes()
-            .expect("historical terminal reporter aggregate");
-        let mut terminal_event = deploy_event.clone();
-        terminal_event.sequence = open_sequence
-            .checked_add(1)
-            .expect("fixture terminal audit sequence");
-        terminal_event.block_height = terminal_block_height;
-        terminal_event.block_timestamp_ms = terminal_block_height.saturating_mul(1_000);
-        terminal_event.action =
-            iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseUsage;
-        terminal_event.from_version = Some(bundle.service.service_version.clone());
-        terminal_event.lease_usage = Some(
-            iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
-                schema_version:
-                    iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
+        for terminal in [false, true] {
+            sequence += 1;
+            if terminal {
+                let checkpoint = lease
+                    .egress_reporter_checkpoints
+                    .last_mut()
+                    .expect("this revision's open reporter checkpoint");
+                checkpoint.accounted_egress_bytes = terminal_bytes;
+                checkpoint.finalize_reporter = true;
+                checkpoint.last_updated_height = sequence;
+            } else {
+                lease.egress_reporter_checkpoints.push(
+                    iroha_data_model::soracloud::SoraServiceLeaseEgressCheckpointV1 {
+                        reporting_epoch: 1,
+                        assignment: assignment.clone(),
+                        accounted_egress_bytes: 0,
+                        last_updated_height: sequence,
+                        finalize_reporter: false,
+                    },
+                );
+            }
+            lease
+                .refresh_accounted_egress_bytes()
+                .expect("historical reporter aggregate");
+            let mut usage = sample_snapshot_service_audit_event(revision, sequence);
+            usage.action = iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseUsage;
+            usage.from_version = Some(version.clone());
+            usage.process_generation = generation;
+            usage.lease_usage = Some(iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
+                schema_version: iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
                 reporting_epoch: 1,
-                assignment,
-                replica_accounted_egress_bytes: terminal_bytes,
-                finalize_reporter: true,
-            },
-        );
-        terminal_event.service_lease_commitment = Some(
-            iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(
-                &pre_rollover_lease,
-            ),
-        );
-        terminal_event
-            .validate()
-            .expect("historical reporter terminal audit fixture");
-        rollover_history.push(terminal_event);
+                assignment: assignment.clone(),
+                replica_accounted_egress_bytes: if terminal { terminal_bytes } else { 0 },
+                finalize_reporter: terminal,
+            });
+            usage.service_lease_commitment = Some(
+                iroha_data_model::soracloud::derive_soracloud_service_lease_commitment_v1(&lease),
+            );
+            usage.validate().expect("historical reporter usage audit fixture");
+            rollover_history.push(usage);
+        }
     }
-    let rollover_height = 2_u64
-        .checked_add(
-            u64::try_from(
-                iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
-            )
-            .expect("checkpoint limit fits u64"),
-        )
-        .expect("rollover fixture block height");
-    let mut rolled_deployment = deployment;
-    let lease = rolled_deployment
+    assert_eq!(lease.egress_reporter_checkpoints.len(), checkpoint_limit);
+    let active = revisions.last().expect("the successor revision");
+    let active_generation =
+        u64::try_from(revisions.len()).expect("fixture process generation");
+    sequence += 1;
+    let rollover_height = sequence;
+    let mut rolled_deployment = sample_snapshot_hosted_service_deployment(active);
+    rolled_deployment.revision_count =
+        u32::try_from(revisions.len()).expect("fixture revision count");
+    rolled_deployment.process_generation = active_generation;
+    rolled_deployment.process_started_sequence = rollover_height - 1;
+    rolled_deployment.last_rollout = last_rollout;
+    let rolled_lease = rolled_deployment
         .service_lease
         .as_mut()
         .expect("hosted-service fixture lease");
-    lease.reporting_epoch = 2;
-    lease.settled_egress_bytes = settled_egress_bytes;
-    lease.accounted_egress_bytes = settled_egress_bytes;
-    lease.egress_reporter_checkpoints = vec![
+    rolled_lease.reporting_epoch = 2;
+    rolled_lease.settled_egress_bytes = settled_egress_bytes;
+    rolled_lease.accounted_egress_bytes = settled_egress_bytes;
+    rolled_lease.egress_reporter_checkpoints = vec![
         iroha_data_model::soracloud::SoraServiceLeaseEgressCheckpointV1 {
             reporting_epoch: 2,
-            assignment: reporter_assignment.clone(),
+            assignment: assignment_for(active),
             accounted_egress_bytes: 0,
             last_updated_height: rollover_height,
             finalize_reporter: false,
@@ -23992,28 +23992,17 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
     rolled_deployment
         .validate()
         .expect("post-rollover deployment fixture remains valid");
-    let mut rollover_event = deploy_event.clone();
-    rollover_event.sequence = 2_u64
-        .checked_add(
-            u64::try_from(
-                iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
-            )
-            .expect("checkpoint limit fits u64")
-            .checked_mul(2)
-            .expect("rollover fixture audit sequence"),
-        )
-        .expect("rollover audit sequence");
-    rollover_event.block_height = rollover_height;
-    rollover_event.block_timestamp_ms = rollover_height.saturating_mul(1_000);
+    let mut rollover_event = sample_snapshot_service_audit_event(active, rollover_height);
     rollover_event.action =
         iroha_data_model::soracloud::SoraServiceLifecycleActionV1::LeaseReportingEpochRollover;
-    rollover_event.from_version = Some(bundle.service.service_version.clone());
+    rollover_event.from_version = Some(active.service.service_version.clone());
+    rollover_event.process_generation = active_generation;
     rollover_event.lease_usage = Some(
         iroha_data_model::soracloud::SoraServiceLeaseUsageAuditV1 {
             schema_version:
                 iroha_data_model::soracloud::SORA_SERVICE_LEASE_USAGE_AUDIT_VERSION_V1,
             reporting_epoch: 2,
-            assignment: reporter_assignment,
+            assignment: assignment_for(active),
             replica_accounted_egress_bytes: 0,
             finalize_reporter: false,
         },
@@ -24034,13 +24023,11 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
             previous_reporting_epoch: 1,
             new_reporting_epoch: 2,
             reporter_account_id: ALICE_ID.clone(),
-            active_service_version: bundle.service.service_version.clone(),
+            active_service_version: active.service.service_version.clone(),
             replica_slot: 1,
             placement_incarnation: Hash::new(b"placement-1"),
-            finalized_checkpoint_count: u32::try_from(
-                iroha_data_model::soracloud::SORA_SERVICE_LEASE_MAX_EGRESS_REPORTER_CHECKPOINTS_V1,
-            )
-            .expect("checkpoint limit fits u32"),
+            finalized_checkpoint_count: u32::try_from(checkpoint_limit)
+                .expect("checkpoint limit fits u32"),
             settled_egress_bytes_delta: settled_egress_bytes,
             settled_egress_bytes,
         },
@@ -24048,8 +24035,22 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
     rollover_event
         .validate()
         .expect("canonical rollover audit fixture remains valid");
+    let world_with_revisions = |deployment: SoraServiceDeploymentStateV1,
+                                events: Vec<iroha_data_model::soracloud::SoraServiceAuditEventV1>| {
+        let mut world = world_with(deployment, events);
+        for revision in &revisions {
+            world.soracloud_service_revisions.insert(
+                (
+                    revision.service.service_name.as_ref().to_owned(),
+                    revision.service.service_version.clone(),
+                ),
+                revision.clone(),
+            );
+        }
+        world
+    };
     rollover_history.push(rollover_event.clone());
-    let canonical_rollover = norito::json::to_value(&snapshot_state_from_world(world_with(
+    let canonical_rollover = norito::json::to_value(&snapshot_state_from_world(world_with_revisions(
         rolled_deployment.clone(),
         rollover_history.clone(),
     )))
@@ -24063,7 +24064,7 @@ state_test! { sync hosted_service_restore_requires_lease_and_latest_rollover_ope
         .expect("hosted-service fixture lease")
         .egress_reporter_checkpoints
         .clear();
-    let missing_opener = norito::json::to_value(&snapshot_state_from_world(world_with(
+    let missing_opener = norito::json::to_value(&snapshot_state_from_world(world_with_revisions(
         rolled_deployment,
         rollover_history,
     )))

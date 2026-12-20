@@ -595,7 +595,7 @@ pub(super) fn assemble_genesis_dkg_command(
         chain_discriminant,
         budget,
     )?;
-    write_new(output, &json_bytes(&bundle)?, false)
+    write_ceremony_json(output, &bundle)
 }
 
 /// Sign the exact genesis-roster installation draft with one native identity.
@@ -622,7 +622,7 @@ pub(super) fn sign_genesis_install_command(
         (None, Some(198)) => (198, true),
         _ => return Err(Error::InvalidInput),
     };
-    let bundle: GenesisPublicBundle = read_json(bundle_path)?;
+    let bundle: GenesisPublicBundle = read_ceremony_bundle(bundle_path)?;
     let roster = validate_genesis_bundle(
         &bundle,
         chain_id,
@@ -659,7 +659,7 @@ pub(super) fn assemble_genesis_install_command(
     let _profile =
         iroha_data_model::account::address::ChainDiscriminantGuard::enter(chain_discriminant);
     iroha_genesis::init_instruction_registry();
-    let bundle: GenesisPublicBundle = read_json(bundle_path)?;
+    let bundle: GenesisPublicBundle = read_ceremony_bundle(bundle_path)?;
     let roster = validate_genesis_bundle(
         &bundle,
         chain_id,
@@ -676,7 +676,7 @@ pub(super) fn assemble_genesis_install_command(
     let instructions = vec![InstructionBox::from(
         ApplyThresholdKeyLifecycleCertificateV1 { certificate },
     )];
-    write_new(output, &json_bytes(&instructions)?, false)
+    write_ceremony_json(output, &instructions)
 }
 
 #[cfg(test)]

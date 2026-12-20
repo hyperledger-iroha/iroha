@@ -792,7 +792,7 @@ fn sorafs_fetch_help_is_accessible() {
 fn sorafs_repair_help_is_accessible() {
     expect_subcommand_help(
         &["app", "sorafs", "repair", "--help"],
-        "Repair queue helpers",
+        "Inspect repair tasks, plan replacements, claim, close or escalate",
     );
 }
 #[test]

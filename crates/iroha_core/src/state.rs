@@ -662,8 +662,161 @@ pub enum TleKeySessionLifecycleErrorV1 {
 
 /// Fixed threshold-key lifecycle certificate version.
 pub const THRESHOLD_KEY_LIFECYCLE_CERTIFICATE_VERSION_V1: u16 = 1;
-/// Maximum canonical public transcript bytes carried by one lifecycle action.
-pub const THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1: usize = 4 * 1024 * 1024;
+/// Base allowance for the canonical lifecycle transcript, including threshold material.
+const LIFECYCLE_BASE_BYTES: usize = 4 * 1024 * 1024;
+/// Absolute public-state ceiling for one lifecycle action. A full all-edge DKG
+/// has two signed publications per seat, two per directed edge and one
+/// validator identity per seat. The authorizing roster can be smaller than
+/// the target. Transaction, block and decode budgets apply independently.
+pub const THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1: usize =
+    ml_dsa_beacon_public_state_bytes(iroha_data_model::sumeragi::epoch::MAX_VALIDATORS);
+
+const fn ml_dsa_beacon_public_state_bytes(n: usize) -> usize {
+    // Canonical Norito frames each byte element with its compact length.
+    // The base already covers the enclosing field and sequence headers.
+    let signatures = 2 * n * (n + 1) * iroha_crypto::ML_DSA_65_SIGNATURE_BYTES;
+    let keys = n * (1 + iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES);
+    LIFECYCLE_BASE_BYTES + 2 * (signatures + keys)
+}
+
+/// Sizing guidance for a fresh ML-DSA network with equal maximum incumbent
+/// and target committee sizes. Includes the lifecycle signatures on top of
+/// the public-state allowance. Invalid committee sizes have no estimate.
+/// This is only an authoring estimate. The signed transaction and actual
+/// block budgets remain authoritative at ingress and execution.
+#[must_use]
+pub fn ml_dsa_beacon_install_budget_v1(seats: u16) -> Option<usize> {
+    let n = usize::from(seats);
+    if !(4..=iroha_data_model::sumeragi::epoch::MAX_VALIDATORS).contains(&n)
+        || !(n - 1).is_multiple_of(3)
+    {
+        return None;
+    }
+    let quorum = 2 * ((n - 1) / 3) + 1;
+    Some(ml_dsa_beacon_public_state_bytes(n) + 2 * quorum * iroha_crypto::ML_DSA_65_SIGNATURE_BYTES)
+}
+
+pub(crate) fn lifecycle_public_state_limit(
+    action: iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleActionV1,
+    ordered_roster: &[PeerId],
+) -> usize {
+    use iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey;
+
+    // Without a certified voting upgrade the target must use the incumbent
+    // suite. Public-state bytes supplied in a certificate cannot select a suite.
+    if !cfg!(all(test, sumeragi_core_mutation = "HC1013"))
+        && action == FinalizeGlobalBeaconKey
+        && (4..=iroha_data_model::sumeragi::epoch::MAX_VALIDATORS).contains(&ordered_roster.len())
+        && (ordered_roster.len() - 1).is_multiple_of(3)
+        && crate::beacon::dkg_roster_algorithm(ordered_roster)
+            == Some(iroha_crypto::Algorithm::MlDsa)
+    {
+        THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1
+    } else {
+        LIFECYCLE_BASE_BYTES
+    }
+}
+
+/// Small projection of an independently authenticated E+1 preparation. Never
+/// decode this authority from the threshold certificate or its public state.
+/// The incumbent roster remains the sole source of quorum and signing keys.
+pub(crate) struct FrozenLifecycleTarget {
+    network_id: NetworkId,
+    roster_hash: [u8; 32],
+    incumbent: [u8; 32],
+    target: [u8; 32],
+    selection_height: u64,
+    cutoff: u64,
+    voting_upgrade: bool,
+}
+
+impl FrozenLifecycleTarget {
+    fn frozen(
+        preparation: &iroha_data_model::nexus::ValidatorCommitteePreparationV1,
+        roster_hash: [u8; 32],
+        incumbent: [u8; 32],
+    ) -> Option<Self> {
+        // The session commits to the complete validated target, including the
+        // preparation version, every possession proof and the incumbent authorization.
+        Some(Self {
+            network_id: preparation.network_id,
+            roster_hash,
+            incumbent,
+            target: preparation.beacon_session_id().ok()?,
+            selection_height: preparation.selection_height,
+            cutoff: preparation.first_height.checked_sub(1)?,
+            voting_upgrade: preparation.version
+                == iroha_data_model::sumeragi::epoch::VOTING_UPGRADE_VERSION,
+        })
+    }
+
+    pub(crate) fn from_selection(
+        selected: &crate::validator_committee_evidence::VerifiedValidatorCommitteeSelectionV1,
+    ) -> Option<Self> {
+        Self::frozen(
+            selected.preparation(),
+            crate::beacon::global_threshold_beacon_roster_hash_v1(
+                &selected.incumbent_authority().validators,
+            ),
+            selected.incumbent_beacon().session_id,
+        )
+    }
+
+    /// Read the same scheduled authority and frozen transition at ingress and
+    /// execution. Do no extra committee work for ordinary-sized certificates.
+    pub(crate) fn from_world(
+        world: &impl WorldReadOnly,
+        height: u64,
+        certificate: &iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleCertificateV1,
+    ) -> Option<Self> {
+        use iroha_data_model::{
+            isi::consensus_keys::ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey,
+            sumeragi::epoch::{BeaconEpochBindingV1, VOTING_UPGRADE_VERSION},
+        };
+
+        if certificate.action != FinalizeGlobalBeaconKey
+            || certificate.effective_height != height
+            || certificate.public_state.len() <= LIFECYCLE_BASE_BYTES
+            || certificate.public_state.len() > THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1
+        {
+            return None;
+        }
+        let epoch = &world.consensus_schedule().ready(height).ok()?.epoch;
+        let BeaconEpochBindingV1::Installed(incumbent) = epoch.authorization.beacon else {
+            return None;
+        };
+        let transition = world
+            .validator_committee_transitions()
+            .get(&epoch.authorization.epoch.checked_add(1)?)?;
+        if transition.outcome.is_some()
+            || transition.preparation.version != VOTING_UPGRADE_VERSION
+            || certificate.network_id != epoch.network_id
+            || world.active_global_beacon_key_session() != Some(incumbent.session_id)
+        {
+            return None;
+        }
+        epoch.validate_preparation(&transition.preparation).ok()?;
+        let roster_hash = crate::beacon::global_threshold_beacon_roster_hash_iter_v1(
+            epoch.committee.iter().map(|seat| &seat.validator),
+        );
+        Self::frozen(&transition.preparation, roster_hash, incumbent.session_id)
+    }
+
+    pub(crate) fn matches(
+        &self,
+        certificate: &iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleCertificateV1,
+    ) -> bool {
+        use iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey;
+        certificate.action == FinalizeGlobalBeaconKey
+            && certificate.network_id == self.network_id
+            && certificate.roster_hash == self.roster_hash
+            && certificate.expected_active_session_id == Some(self.incumbent)
+            && (cfg!(all(test, sumeragi_core_mutation = "HC1015"))
+                || certificate.session_id == self.target)
+            && self.selection_height < certificate.effective_height
+            && certificate.effective_height < self.cutoff
+    }
+}
 
 /// Closed failures while authenticating a threshold-key lifecycle certificate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -748,6 +901,30 @@ pub fn verify_threshold_key_lifecycle_certificate_v1(
     current_height: u64,
     ordered_roster: &[PeerId],
 ) -> Result<(), ThresholdKeyLifecycleCertificateErrorV1> {
+    verify_lifecycle_certificate_with_target_v1(
+        certificate,
+        network_id,
+        current_height,
+        ordered_roster,
+        None,
+    )
+}
+
+pub(crate) fn verify_lifecycle_certificate_with_target_v1(
+    certificate: &iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleCertificateV1,
+    network_id: &NetworkId,
+    current_height: u64,
+    ordered_roster: &[PeerId],
+    target: Option<FrozenLifecycleTarget>,
+) -> Result<(), ThresholdKeyLifecycleCertificateErrorV1> {
+    let limit = if target.is_some_and(|target| target.voting_upgrade && target.matches(certificate))
+        && crate::beacon::dkg_roster_algorithm(ordered_roster)
+            == Some(iroha_crypto::Algorithm::BlsNormal)
+    {
+        THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1
+    } else {
+        lifecycle_public_state_limit(certificate.action, ordered_roster)
+    };
     use iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleActionV1 as Action;
     let installing = matches!(
         certificate.action,
@@ -760,7 +937,7 @@ pub fn verify_threshold_key_lifecycle_certificate_v1(
             .expected_active_session_id
             .is_some_and(|session_id| session_id == [0; 32])
         || certificate.transcript_hash == [0; 32]
-        || certificate.public_state.len() > THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1
+        || certificate.public_state.len() > limit
         || installing == certificate.public_state.is_empty()
     {
         return Err(ThresholdKeyLifecycleCertificateErrorV1::InvalidShape);
@@ -869,6 +1046,45 @@ mod threshold_key_lifecycle_certificate_tests {
     }
 
     #[test]
+    fn lifecycle_transcript_allowance_follows_the_authorizing_suite() {
+        use ThresholdKeyLifecycleActionV1::{FinalizeGlobalBeaconKey, InstallParliamentTleKey};
+
+        let (_, _, bls) = certified_fixture();
+        let mut pq = (1..=4)
+            .map(|seed| {
+                let pair =
+                    KeyPair::try_from_seed(vec![seed; 32], iroha_crypto::Algorithm::MlDsa).unwrap();
+                PeerId::new(pair.public_key().clone())
+            })
+            .collect::<Vec<_>>();
+        pq.sort();
+        // Four incumbent seats can authorize a 31-seat target. The identity
+        // signatures alone must fit before accounting for any threshold data.
+        // Use actual Norito frames, including their standalone headers as
+        // a conservative cross-check independent of the production formula.
+        let signature = Signature::from_bytes(&[1; iroha_crypto::ML_DSA_65_SIGNATURE_BYTES]);
+        let identity_bytes = 2 * 31 * 32 * norito::encode_canonical(&signature).unwrap().len()
+            + 31 * norito::encode_canonical(&pq[0]).unwrap().len();
+        assert!(
+            lifecycle_public_state_limit(FinalizeGlobalBeaconKey, &pq) > identity_bytes,
+            "ML-DSA lifecycle must admit a full target transcript"
+        );
+        assert_eq!(
+            lifecycle_public_state_limit(InstallParliamentTleKey, &pq),
+            LIFECYCLE_BASE_BYTES
+        );
+        assert_eq!(
+            lifecycle_public_state_limit(FinalizeGlobalBeaconKey, &bls),
+            LIFECYCLE_BASE_BYTES
+        );
+        pq[0] = bls[0].clone();
+        assert_eq!(
+            lifecycle_public_state_limit(FinalizeGlobalBeaconKey, &pq),
+            LIFECYCLE_BASE_BYTES
+        );
+    }
+
+    #[test]
     fn current_exact_roster_qc_is_required() {
         let (certificate, _keys, roster) = certified_fixture();
         assert_eq!(
@@ -960,13 +1176,8 @@ mod threshold_key_lifecycle_certificate_tests {
     }
 
     fn schedule_world(entries: &[Vec<PeerId>; 3], first_height: u64) -> World {
-        use crate::sumeragi::schedule::{
-            ChainParamsRecord, ConsensusSchedule, RetainedConsensusSchedule, ScheduledConfig,
-            ScheduledSlot,
-        };
-        let world = World::new();
         if entries.iter().all(Vec::is_empty) {
-            return world;
+            return World::new();
         }
         let signed = crate::sumeragi::epoch::tests::genesis_fixture(
             iroha_data_model::parameter::system::SumeragiConsensusMode::Permissioned,
@@ -982,6 +1193,18 @@ mod threshold_key_lifecycle_certificate_tests {
             .map(|member| member.validator.clone())
             .collect::<Vec<_>>();
         assert!(entries.iter().all(|entry| entry == &roster));
+        scheduled_epoch_world(&epoch, first_height)
+    }
+
+    fn scheduled_epoch_world(
+        epoch: &iroha_data_model::sumeragi::epoch::ValidatorEpochContextV1,
+        first_height: u64,
+    ) -> World {
+        use crate::sumeragi::schedule::{
+            ChainParamsRecord, ConsensusSchedule, RetainedConsensusSchedule, ScheduledConfig,
+            ScheduledSlot,
+        };
+        let world = World::new();
         let params = ChainParamsRecord::from_parameters(
             &iroha_data_model::parameter::system::SumeragiParameters::default(),
         );
@@ -1024,6 +1247,136 @@ mod threshold_key_lifecycle_certificate_tests {
             })
             .collect();
         certificate
+    }
+
+    #[test]
+    fn oversized_upgrade_requires_the_exact_frozen_session() {
+        use ThresholdKeyLifecycleCertificateErrorV1::{InvalidQuorum, InvalidShape};
+        use iroha_data_model::{
+            nexus::{
+                ValidatorCommitteePreparationV1, ValidatorCommitteeTransitionV1,
+                ValidatorElectionPolicyV1,
+            },
+            parameter::system::{SumeragiConsensusMode, SumeragiNposParameters},
+            sumeragi::epoch::{
+                BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, VOTING_UPGRADE_VERSION,
+                ValidatorCommitteeMemberV1, ValidatorEpochDecisionV1,
+            },
+        };
+        let (mut certificate, keys, roster) = certified_fixture();
+        let genesis =
+            crate::sumeragi::epoch::tests::genesis_fixture(SumeragiConsensusMode::Npos, 10, false);
+        let mut epoch = crate::sumeragi::epoch::authenticated_genesis(&genesis)
+            .unwrap()
+            .into_parts()
+            .0;
+        let incumbent = InstalledBeaconEpochBindingV1 {
+            session_id: [0x41; 32],
+            transcript_hash: [0x43; 32],
+        };
+        for _ in 0..2 {
+            let previous = epoch.clone();
+            let auth = &mut epoch.authorization;
+            auth.previous_authorization_id = previous.authorization.authorization_id().unwrap();
+            auth.epoch += 1;
+            auth.first_height += 10;
+            auth.last_height += 10;
+            auth.beacon = BeaconEpochBindingV1::Installed(incumbent);
+            auth.decision = ValidatorEpochDecisionV1::Retain;
+            epoch.validate_successor(&previous).unwrap();
+        }
+        let mut committee = (1..=31)
+            .map(|seed| {
+                let key = KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa).unwrap();
+                ValidatorCommitteeMemberV1 {
+                    validator: PeerId::new(key.public_key().clone()),
+                    proof_of_possession: iroha_crypto::consensus_pop_prove(key.private_key())
+                        .unwrap(),
+                }
+            })
+            .collect::<Vec<_>>();
+        committee.sort_by(|a, b| a.validator.cmp(&b.validator));
+        let preparation = ValidatorCommitteePreparationV1 {
+            version: VOTING_UPGRADE_VERSION,
+            network_id: epoch.network_id,
+            selection_epoch: 1,
+            selection_height: 20,
+            selection_anchor: HashOf::from_untyped_unchecked(Hash::new(b"selected upgrade")),
+            target_epoch: 3,
+            first_height: 31,
+            last_height: 40,
+            authority_generation: 1,
+            preparing_authorization_id: epoch.authorization.authorization_id().unwrap(),
+            election_seed: [9; 32],
+            eligibility:
+                ValidatorElectionPolicyV1 {
+                    epoch_length_blocks: 10,
+                    ..ValidatorElectionPolicyV1::from_npos_parameters(
+                        &SumeragiNposParameters::default(),
+                    )
+                    .unwrap()
+                },
+            committee,
+        };
+        epoch.validate_preparation(&preparation).unwrap();
+        let mut world = scheduled_epoch_world(&epoch, 24);
+        let height = 25;
+        assert_eq!(
+            threshold_key_lifecycle_roster_v1(&world.view(), height).unwrap(),
+            roster
+        );
+        world
+            .global_beacon_active_session
+            .insert(GLOBAL_THRESHOLD_BEACON_SINGLETON_KEY, incumbent.session_id);
+        certificate.action = ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey;
+        certificate.network_id = epoch.network_id;
+        certificate.session_id = preparation.beacon_session_id().unwrap();
+        // Isolate the certificate check. Transcript validity is a separate
+        // execution obligation and a quorum alone never installs this payload.
+        certificate.public_state = vec![0x44; LIFECYCLE_BASE_BYTES + 1];
+        let certificate = sign_at_height(certificate, &keys, height);
+        let check = |world: &World, cert: &ThresholdKeyLifecycleCertificateV1| {
+            verify_lifecycle_certificate_with_target_v1(
+                cert,
+                &epoch.network_id,
+                height,
+                &roster,
+                FrozenLifecycleTarget::from_world(&world.view(), height, cert),
+            )
+        };
+        assert_eq!(check(&world, &certificate), Err(InvalidShape));
+        world.validator_committee_transitions.insert(
+            preparation.target_epoch,
+            ValidatorCommitteeTransitionV1 {
+                preparation,
+                credentials: None,
+                readiness: Vec::new(),
+                pq_readiness: Vec::new(),
+                outcome: None,
+            },
+        );
+        assert_eq!(check(&world, &certificate), Ok(()));
+        let target =
+            FrozenLifecycleTarget::from_world(&world.view(), height, &certificate).unwrap();
+        let mut changed = certificate.clone();
+        for excluded in [20, 30] {
+            changed.effective_height = excluded;
+            assert!(!target.matches(&changed));
+        }
+        changed.effective_height = height;
+        changed.signatures.pop();
+        assert_eq!(check(&world, &changed), Err(InvalidQuorum));
+        changed.expected_active_session_id = Some([0x51; 32]);
+        let mut changed = sign_at_height(changed, &keys, height);
+        assert_eq!(check(&world, &changed), Err(InvalidShape));
+        changed.expected_active_session_id = Some(incumbent.session_id);
+        changed.session_id[0] ^= 1;
+        let changed = sign_at_height(changed, &keys, height);
+        assert_eq!(
+            check(&world, &changed),
+            Err(InvalidShape),
+            "a foreign beacon session must not inherit the upgrade allowance"
+        );
     }
 
     #[test]
@@ -1594,7 +1947,7 @@ mod world_commit;
     )
 )]
 mod world_journals;
-pub use keyed_state::FundedKeyedStateRows;
+pub use keyed_state::{FundedKeyedStateRows, GameSessionProofRetentionV1};
 pub(crate) mod world_projection;
 pub use world_projection::world_state_accumulator::{
     NativeProviderSnapshotV1, NativeResourceNamesSnapshotV1, NativeZkX509StateV1,
@@ -13455,6 +13808,8 @@ mod view_lock_contention_log_tests {
 pub struct State {
     /// The world. Contains `domains`, `triggers`, `roles` and other data representing the current state of the blockchain.
     pub world: World,
+    /// Bounded local proposal evidence. Never persisted as authority.
+    pub(crate) pq_beacon_staging: crate::sumeragi::pq_beacon::BeaconStaging,
     /// Opt-in delivery of the original published block to local C10 event readers.
     c10_event_blocks:
         OnceLock<tokio::sync::broadcast::Sender<iroha_data_model::block::SharedSignedBlock>>,
@@ -13970,6 +14325,9 @@ pub(crate) use publication::capture_deferral::buffer_refusal_for_test as capture
 
 mod history_reader_releases;
 pub(crate) use history_reader_releases::StateViewReleases;
+#[cfg(test)]
+#[path = "state/queue_admission_view_tests.rs"]
+mod queue_admission_view_tests;
 #[path = "state/view_acquisition.rs"]
 pub(crate) mod view_acquisition;
 pub use view_acquisition::{StateViewError, StateViewWaiter};
@@ -16159,7 +16517,7 @@ fn time_trigger_action_requires_clock_progress(
     parent_creation_time: Duration,
 ) -> bool {
     time_action_requires_clock_progress(
-        &action.filter,
+        &crate::smartcontracts::triggers::set::effective_time_filter(action),
         action.metadata(),
         action.repeats,
         action.retry_state.is_some(),
@@ -30055,6 +30413,7 @@ impl State {
             stateless_validation_cache: parking_lot::Mutex::new(StatelessValidationCache::new(
                 stateless_cache_cap,
             )),
+            pq_beacon_staging: Default::default(),
             c10_event_blocks: OnceLock::new(),
             trigger_ivm_cache: parking_lot::Mutex::new(IvmCache::with_prepared_contract_cache(
                 pipeline_cache_size, PreparedContractCache::with_execution_budget(
@@ -32526,7 +32885,7 @@ impl State {
         &self,
         certificate: &iroha_data_model::isi::consensus_keys::ThresholdKeyLifecycleCertificateV1,
     ) -> core::result::Result<(HashOf<BlockHeader>, Vec<PeerId>), String> {
-        let (parent_hash, height, roster) = {
+        let (parent_hash, height, roster, upgrade) = {
             let view = self.view();
             let parent_hash = view
                 .latest_block_hash()
@@ -32536,13 +32895,15 @@ impl State {
                 .and_then(|parent| parent.checked_add(1))
                 .ok_or_else(|| "lifecycle execution height overflows".to_owned())?;
             let roster = threshold_key_lifecycle_roster_v1(view.world(), height)?;
-            (parent_hash, height, roster)
+            let upgrade = FrozenLifecycleTarget::from_world(view.world(), height, certificate);
+            (parent_hash, height, roster, upgrade)
         };
-        verify_threshold_key_lifecycle_certificate_v1(
+        verify_lifecycle_certificate_with_target_v1(
             certificate,
             self.network_id_ref(),
             height,
             &roster,
+            upgrade,
         )
         .map_err(|error| error.to_string())?;
         Ok((parent_hash, roster))

@@ -19,6 +19,16 @@ pub(in crate::state) fn prepay_account_id<E>(
     prepay(ACCOUNT_ID_LEN)
 }
 
+/// An assigned single-key ID whose digest matches no fixture key.
+#[cfg(test)]
+pub(in crate::state) fn unknown_account_commitment() -> AccountId {
+    use iroha_data_model::account::AccountIdBytes;
+
+    let mut bytes = iroha_test_samples::ALICE_ID.id_bytes().to_array();
+    bytes[2] ^= 0xff;
+    AccountId::from_id_bytes(AccountIdBytes::parse(&bytes).unwrap())
+}
+
 /// A well-formed single-key commitment with an unassigned curve byte.
 /// Ownership checks can compare the ID without admitting a signing algorithm.
 #[cfg(test)]
@@ -56,6 +66,16 @@ mod tests {
     }
 
     #[test]
+    fn unknown_commitment_preserves_the_assigned_curve_and_changes_the_digest() {
+        let unknown = unknown_account_commitment();
+        assert_eq!(
+            unknown.single_key_algorithm(),
+            ALICE_ID.single_key_algorithm()
+        );
+        assert_ne!(unknown.id_bytes().digest(), ALICE_ID.id_bytes().digest());
+    }
+
+    #[test]
     fn unassigned_curve_fixture_changes_only_the_clear_curve_byte() {
         let account = unassigned_curve_account();
         assert_eq!(
@@ -80,6 +100,7 @@ mod tests {
             multisig(),
             protocol,
             unassigned_curve_account(),
+            unknown_account_commitment(),
         ] {
             let mut total = 0;
             let mut calls = 0;

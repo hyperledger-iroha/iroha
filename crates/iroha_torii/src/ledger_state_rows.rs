@@ -1,4 +1,6 @@
 //! Exact table/key lookups at the current certified Global State root.
+use crate::history_producer::HistoryProducerOwner;
+use crate::native_projection_response::capacity;
 use crate::*;
 use iroha_allocation::AllocationBudget;
 use iroha_core::{
@@ -210,6 +212,63 @@ impl ReadAuthority {
     }
 }
 
+/// Authorization stays live through egress. Queue both working sets atomically so
+/// two requests cannot each hold an authorization owner while waiting for a proof.
+async fn row_owners(
+    app: &SharedAppState,
+) -> Result<(HistoryProducerOwner, QueryFanoutMemoryReservation), Error> {
+    let pool = &app.query_fanout_inflight;
+    let bytes = u64::try_from(app.query_fanout_working_set_bytes).map_err(|_| capacity())?;
+    if HistoryProducerOwner::current_if_admitted()?.is_some() {
+        // Validate the inherited generation and never queue against our own credit.
+        let auth = HistoryProducerOwner::authentication_read(app)?;
+        let proof = pool.try_acquire_parts([bytes]).ok_or_else(capacity)?;
+        return Ok((auth, QueryFanoutMemoryReservation::new(proof)));
+    }
+    let envelope =
+        QueryFanoutMemoryEnvelope::for_body_admission(app.query_fanout_working_set_bytes)
+            .map_err(|_| capacity())?;
+    let pair = pool
+        .permits_for_parts([bytes, bytes])
+        .ok_or_else(capacity)?;
+    let single = pool.permits_for_parts([bytes]).ok_or_else(capacity)?;
+    let mut permit = acquire_query_pool_permits(app, pool, pair)
+        .await
+        .ok_or_else(capacity)?;
+    let proof = permit
+        .split(usize::try_from(single.get()).map_err(|_| capacity())?)
+        .ok_or_else(capacity)?;
+    let reservation =
+        QueryFanoutMemoryReservation::from_admitted_fanout(permit, envelope, pool.generation())
+            .map_err(|_| capacity())?;
+    let auth = HistoryProducerOwner::from_reservation(&reservation)?;
+    Ok((auth, QueryFanoutMemoryReservation::new(proof)))
+}
+
+/// Charge the exact request buffer independently before retaining it in the proof queue.
+async fn read_body(
+    app: &SharedAppState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Bytes, Response> {
+    let declared = preflight_app_routed_read_content_length(headers, MAX_REQUEST_BYTES)?;
+    let memory =
+        acquire_app_routed_read_body_memory(app, declared.unwrap_or(MAX_REQUEST_BYTES)).await?;
+    let admitted = tokio::time::timeout(
+        app.app_api_routed_read_body_read_timeout,
+        collect_app_routed_read_body(body, MAX_REQUEST_BYTES, declared, memory),
+    )
+    .await
+    .map_err(|_| {
+        torii_proxy_error_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "request_body_timeout",
+            "State row proof request body timed out.",
+        )
+    })??;
+    Ok(admitted.bytes)
+}
+
 /// Serve a signed batch of exact row reads from one certified Global execution.
 ///
 /// # Errors
@@ -222,7 +281,7 @@ pub async fn handler(
     method: Method,
     uri: Uri,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
-    body: Bytes,
+    body: Body,
 ) -> Result<AxResponse, Error> {
     let height = height_selector(&height)?;
     if method != Method::POST
@@ -233,27 +292,50 @@ pub async fn handler(
             "State row proof requires exact signed request target".into(),
         ));
     }
-    let auth = crate::history_producer::HistoryProducerOwner::authentication_read(&app)?;
-    let verified = auth
-        .scope(|| {
-            crate::app_auth::verify_canonical_network_request(
-                &app.state,
-                app.state.network_id_ref(),
-                &headers,
-                crate::app_auth::CanonicalRequestParts {
-                    method: &method,
-                    uri: &uri,
-                    body: &body,
-                },
-                None,
-                auth.allocation_context(),
-            )
-        })
+    let missing_auth = || Error::AppUnauthorized {
+        code: "state_rows_authentication_required",
+        message: "canonical signed account authentication is required".into(),
+    };
+    if !crate::app_auth::canonical_request_auth_headers_present(&headers)
         .map_err(crate::app_auth::canonical_authentication_error)?
-        .ok_or_else(|| Error::AppUnauthorized {
-            code: "state_rows_authentication_required",
-            message: "canonical signed account authentication is required".into(),
-        })?;
+    {
+        return Err(missing_auth());
+    }
+    let deadline = tokio::time::Instant::now() + query_admission_remaining(&app);
+    let body = match APP_ROUTED_READ_DEADLINE
+        .scope(deadline, read_body(&app, &headers, body))
+        .await
+    {
+        Ok(body) => body,
+        Err(response) => return Ok(response),
+    };
+    let (auth, memory) = APP_ROUTED_READ_DEADLINE
+        .scope(deadline, row_owners(&app))
+        .await?;
+    let (verified, _) = crate::app_auth::authorize_after_publication_outcome(
+        &app.auth_publication_waiters,
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        || {
+            auth.scope(|| {
+                crate::app_auth::verify_canonical_network_request(
+                    &app.state,
+                    app.state.network_id_ref(),
+                    &headers,
+                    crate::app_auth::CanonicalRequestParts {
+                        method: &method,
+                        uri: &uri,
+                        body: &body,
+                    },
+                    None,
+                    auth.allocation_context(),
+                )
+            })
+        },
+    )
+    .await;
+    let verified = verified
+        .map_err(crate::app_auth::canonical_authentication_error)?
+        .ok_or_else(missing_auth)?;
     let principal = validate_api_token(app.as_ref(), &headers)?.authenticated_principal();
     let format = match negotiate_heavy_query_response_format(&headers) {
         Ok(value) => value,
@@ -261,13 +343,11 @@ pub async fn handler(
     };
     let rate_key = rate_limit_key(&headers, Some(remote.ip()), ROUTE, principal);
     rate_limit_requests_with_cost(&app, &rate_key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
-    let admission = acquire_query_admission(app.as_ref(), true).await?;
+    // Other workers can be queued on this pool. Never wait for one with the pair held.
+    let admission = acquire_query_admission(app.as_ref(), true)
+        .now_or_never()
+        .ok_or_else(capacity)??;
     let bytes = app.query_fanout_working_set_bytes;
-    let capacity = crate::native_projection_response::capacity;
-    let memory = crate::acquire_query_pool_credit(&app, bytes)
-        .await
-        .ok_or_else(capacity)?;
-    let memory = QueryFanoutMemoryReservation::new(memory);
     let budget = AllocationBudget::new(bytes);
     let body_charge = budget
         .try_reserve_bytes(body.len())
@@ -391,6 +471,175 @@ pub async fn handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn two_owner_app() -> SharedAppState {
+        let mut app = crate::mk_app_state_for_tests();
+        let inner = Arc::get_mut(&mut app).unwrap();
+        inner.query_fanout_inflight =
+            ByteWeightedMemoryPool::new(2 * inner.query_fanout_working_set_bytes).unwrap();
+        inner.query_queue_timeout = Duration::from_secs(5);
+        inner.app_routed_read_waiters = Arc::new(tokio::sync::Semaphore::new(2));
+        app
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_duplicate_credentials_never_enter_the_body_or_proof_queue() {
+        let app = two_owner_app();
+        let body_pool = &app.app_routed_read_body_inflight;
+        let _busy = body_pool
+            .try_acquire_parts([body_pool.capacity_bytes()])
+            .unwrap();
+        let mut incomplete = HeaderMap::new();
+        incomplete.insert(HEADER_ACCOUNT, HeaderValue::from_static("account"));
+        let mut duplicate = HeaderMap::new();
+        duplicate.append(HEADER_WITNESS, HeaderValue::from_static("one"));
+        duplicate.append(HEADER_WITNESS, HeaderValue::from_static("two"));
+        let mut mixed = HeaderMap::new();
+        mixed.insert(HEADER_WITNESS, HeaderValue::from_static("witness"));
+        mixed.insert(HEADER_SIGNATURE, HeaderValue::from_static("signature"));
+        for headers in [HeaderMap::new(), incomplete, duplicate, mixed] {
+            let result = handler(
+                State(app.clone()),
+                axum::extract::Path("2".to_owned()),
+                headers,
+                Method::POST,
+                Uri::from_static("/v1/ledger/state-proof/2"),
+                crate::loopback_connect_info(),
+                Body::empty(),
+            )
+            .now_or_never();
+            assert!(matches!(result, Some(Err(Error::AppUnauthorized { .. }))));
+        }
+        assert_eq!(app.app_routed_read_waiters.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn request_bytes_are_charged_while_queued_and_refunded_on_cancellation() {
+        let app = two_owner_app();
+        let body_pool = &app.app_routed_read_body_inflight;
+        let initial = body_pool.available_bytes();
+        let held = row_owners(&app).await.unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_LENGTH,
+            HeaderValue::from_static("2"),
+        );
+        headers.insert(HEADER_WITNESS, HeaderValue::from_static("unverified"));
+        let mut queued = Box::pin(handler(
+            State(app.clone()),
+            axum::extract::Path("2".to_owned()),
+            headers.clone(),
+            Method::POST,
+            Uri::from_static("/v1/ledger/state-proof/2"),
+            crate::loopback_connect_info(),
+            Body::from("{}"),
+        ));
+        assert!(queued.as_mut().now_or_never().is_none());
+        assert_eq!(body_pool.available_bytes(), initial - 2);
+        assert_eq!(app.app_routed_read_waiters.available_permits(), 1);
+        drop(queued);
+        assert_eq!(app.app_routed_read_waiters.available_permits(), 2);
+        assert_eq!(body_pool.available_bytes(), initial);
+        drop(held);
+        assert_eq!(
+            read_body(&app, &headers, Body::from("{"))
+                .await
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            read_body(
+                &app,
+                &HeaderMap::new(),
+                Body::from(vec![0; MAX_REQUEST_BYTES + 1])
+            )
+            .await
+            .unwrap_err()
+            .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(body_pool.available_bytes(), initial);
+    }
+
+    #[tokio::test]
+    async fn queued_rows_acquire_both_owners_together_and_release_them_independently() {
+        let app = two_owner_app();
+        let pool = &app.query_fanout_inflight;
+        let bytes = u64::try_from(app.query_fanout_working_set_bytes).unwrap();
+        let busy = pool.try_acquire_parts([bytes]).unwrap();
+        let mut first = Box::pin(row_owners(&app));
+        let mut second = Box::pin(row_owners(&app));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(second.as_mut().now_or_never().is_none());
+        assert!(row_owners(&app).now_or_never().unwrap().is_err());
+        drop(busy);
+        let (auth, proof) = first.await.unwrap();
+        assert!(second.as_mut().now_or_never().is_none());
+        drop(auth);
+        assert!(second.as_mut().now_or_never().is_none());
+        drop(proof);
+        let (auth, proof) = second.await.unwrap();
+        drop(proof);
+        assert_eq!(pool.available_bytes(), bytes);
+        drop(auth);
+        assert_eq!(pool.available_bytes(), 2 * bytes);
+        assert_eq!(app.app_routed_read_waiters.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_nonwaiting_rows_leave_no_partial_reservation() {
+        let mut app = two_owner_app();
+        let bytes = u64::try_from(app.query_fanout_working_set_bytes).unwrap();
+        let busy = app
+            .query_fanout_inflight
+            .try_acquire_parts([bytes])
+            .unwrap();
+        assert!(row_owners(&app).now_or_never().is_none());
+        assert!(
+            APP_ROUTED_READ_DEADLINE
+                .scope(tokio::time::Instant::now(), row_owners(&app))
+                .await
+                .is_err()
+        );
+        assert_eq!(app.app_routed_read_waiters.available_permits(), 2);
+        assert_eq!(app.query_fanout_inflight.available_bytes(), bytes);
+        Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::ZERO;
+        assert!(row_owners(&app).now_or_never().unwrap().is_err());
+        drop(busy);
+        drop(row_owners(&app).now_or_never().unwrap().unwrap());
+        assert_eq!(app.query_fanout_inflight.available_bytes(), 2 * bytes);
+    }
+
+    #[tokio::test]
+    async fn the_two_owners_round_up_independently_in_a_coarse_pool() {
+        let mut app = two_owner_app();
+        let bytes = app.query_fanout_working_set_bytes.next_multiple_of(4);
+        // One working set costs two permits. Rounding their sum only once would book three.
+        Arc::get_mut(&mut app).unwrap().query_fanout_inflight =
+            ByteWeightedMemoryPool::with_max_permits(3 * bytes, 4).unwrap();
+        let pool = &app.query_fanout_inflight;
+        let (auth, proof) = row_owners(&app).await.unwrap();
+        assert_eq!(pool.available_permits(), 0);
+        drop(proof);
+        assert_eq!(pool.available_permits(), 2);
+        drop(auth);
+        assert_eq!(pool.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn inherited_row_auth_cannot_wait_for_itself_or_cross_pool_generations() {
+        let app = two_owner_app();
+        let owner = HistoryProducerOwner::authentication_read(&app).unwrap();
+        let pair = owner.scope(|| row_owners(&app).now_or_never().unwrap().unwrap());
+        assert_eq!(app.query_fanout_inflight.available_bytes(), 0);
+        assert!(owner.scope(|| row_owners(&app).now_or_never().unwrap().is_err()));
+        drop(pair);
+        let other = two_owner_app();
+        assert!(owner.scope(|| row_owners(&other).now_or_never().unwrap().is_err()));
+        let pool = &other.query_fanout_inflight;
+        assert_eq!(pool.available_bytes(), pool.capacity_bytes());
+    }
 
     #[test]
     fn direct_grants_authorize_the_whole_batch_and_revocation_stops_egress() {

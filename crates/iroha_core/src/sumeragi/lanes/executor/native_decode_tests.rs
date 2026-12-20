@@ -47,6 +47,17 @@ impl AnchorView for Anchor {
     }
 }
 impl AnchorSource for Anchor {
+    fn admits_applied_anchor(
+        &self,
+        record: &SumeragiLaneRecord,
+        height: u64,
+        expected: HashOf<BlockHeader>,
+    ) -> Result<Option<bool>, PublicationError> {
+        Ok(self
+            .applied_hash(height)
+            .map(|hash| hash == expected && record.admits_anchor(height)))
+    }
+
     fn wait_for(&self, height: u64, _: Duration) -> bool {
         height == 7
     }
@@ -408,9 +419,28 @@ fn live_and_recovered_lane_admission_agree_at_committed_closing_anchor() {
                 live.execute(&at_close, &hash, false),
                 Err(PublicationError::Retryable(_))
             ));
+            let pending = live.admission.as_ref().unwrap().batch.transactions.as_ptr();
+            state.with_held_header_for_reader_test(|release| {
+                assert!(matches!(
+                    live.execute(&at_close, &hash, false),
+                    Err(PublicationError::Deferred(PublicationDeferral::StateViewBusy(actual)))
+                        if actual == release
+                ));
+                let retained = live.admission.as_ref().unwrap();
+                assert_eq!(retained.batch.transactions.as_ptr(), pending);
+                assert_eq!(retained.body, at_close);
+                assert!(live.cache.is_empty());
+            });
             follower.replay_from(&chain).unwrap();
             watch.publish(closing, chain.committed(closing).block_hash());
             assert_eq!(record().closing, Some(closing));
+            let mut foreign = original;
+            foreign.incarnation[0] ^= 1;
+            let previous = LaneBatch::from_payload(before_close.payload().as_slice()).unwrap();
+            assert!(matches!(
+                live.anchors.admits_applied_anchor(&foreign, previous.anchor_height, previous.anchor_hash),
+                Err(PublicationError::Retryable(_))
+            ));
             let mut restarted = recover();
             for lane in [&mut restarted, &mut live] {
                 assert!(
@@ -422,10 +452,24 @@ fn live_and_recovered_lane_admission_agree_at_committed_closing_anchor() {
                     Ok(Some(ExecOutcome::Valid { .. }))
                 ));
             }
+            let cached = before_close.hash(&*crypto);
+            let due = record().retirement_height().unwrap();
+            while chain.height() < due {
+                advance_retirement(&mut chain);
+            }
+            follower.replay_from(&chain).unwrap();
+            assert!(state.view().world().sumeragi_lanes().lane(foreign.lane).is_none());
+            for lane in [&mut restarted, &mut live] {
+                assert!(matches!(
+                    lane.execute(&before_close, &cached, false),
+                    Err(PublicationError::Retryable(_))
+                ));
+                assert!(lane.cache.contains_key(&cached));
+            }
         })
         .unwrap()
         .join()
-        .unwrap();
+        .expect("closing-anchor worker");
 }
 
 fn allocation_scope<T>(run: impl FnOnce() -> T) -> T {
@@ -725,6 +769,49 @@ fn signed_lane_clock_wait_cannot_reuse_a_foreign_anchor_identity() {
     assert!(
         matches!(lane.execute(&fixture.body, &fixture.qc.block_hash, true), Ok(Some(ExecOutcome::Valid { result, .. })) if result == fixture.qc.result)
     );
+}
+
+#[test]
+fn cached_lane_verdict_requires_its_original_anchor_before_execution_or_preparation() {
+    let fixture = Fixture::new(true);
+    let mut lane = fixture
+        .recovery()
+        .complete()
+        .unwrap_or_else(|_| panic!("lane recovery"));
+    let hash = fixture.qc.block_hash;
+    assert!(matches!(
+        lane.execute(&fixture.body, &hash, true),
+        Ok(Some(ExecOutcome::Valid { result, .. })) if result == fixture.qc.result
+    ));
+    let original = std::ptr::from_ref(&*lane.cache[&hash].admission);
+    let bytes = lane.budget.reserved_bytes();
+    lane.anchors = Arc::new(Anchor(
+        HashOf::from_untyped_unchecked(Hash::new(b"another global anchor")),
+        fixture.anchor.1.clone(),
+    ));
+    assert!(
+        matches!(
+            lane.execute(&fixture.body, &hash, true),
+            Err(PublicationError::Retryable(_))
+        ),
+        "a cached lane verdict cannot authorize a different applied anchor"
+    );
+    assert!(matches!(
+        lane.prepare(&fixture.body, &fixture.qc),
+        Err(PublicationError::Retryable(_))
+    ));
+    assert_eq!(lane.budget.reserved_bytes(), bytes);
+    lane.anchors = fixture.anchor.clone();
+    assert!(matches!(
+        lane.execute(&fixture.body, &hash, true),
+        Ok(Some(ExecOutcome::Valid { result, .. })) if result == fixture.qc.result
+    ));
+    assert_eq!(
+        lane.prepare(&fixture.body, &fixture.qc).unwrap(),
+        Some(fixture.qc.result)
+    );
+    assert_eq!(original, std::ptr::from_ref(&*lane.cache[&hash].admission));
+    assert_eq!(lane.budget.reserved_bytes(), bytes);
 }
 
 #[test]

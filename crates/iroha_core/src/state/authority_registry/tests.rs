@@ -98,6 +98,10 @@ fn authority_registry_declares_every_owner_and_typed_canonical_schema() {
         Role::Local(_)
     ));
     assert!(matches!(
+        fields()["state.pq_beacon_staging"].role,
+        Role::Local(_)
+    ));
+    assert!(matches!(
         fields()["state.c10_event_blocks"].role,
         Role::Local(_)
     ));

@@ -1,7 +1,7 @@
 //! Physically prepared output rows; only exact initialized bytes may change before signing.
 
 use super::*;
-use crate::beacon::LocalGlobalThresholdBeaconDkgErrorV1;
+use crate::beacon::{LocalGlobalThresholdBeaconDkgErrorV1, dkg_identity_algorithm};
 use iroha_crypto::{Algorithm, KeyPair};
 
 pub(in crate::beacon) trait SignedRow {
@@ -35,6 +35,7 @@ signed_row!(GlobalThresholdBeaconDkgShareAcceptanceV1, ShareAcceptance);
 /// Field order keeps every actual allocation before its original refund ledger.
 pub(in crate::beacon) struct PendingRow<T> {
     payload: Option<T>,
+    algorithm: Algorithm,
     signature: Option<ChargedBuffer<u8>>,
     charges: Option<ChargedBuffer<AllocationCharge>>,
     budget: AllocationBudget,
@@ -42,14 +43,18 @@ pub(in crate::beacon) struct PendingRow<T> {
 impl<T> PendingRow<T> {
     fn prepare(
         mut demand: Demand,
+        algorithm: Algorithm,
         budget: &AllocationBudget,
         build: impl FnOnce(&mut Construction<'_, '_>) -> Result<T, SessionGraphError>,
     ) -> Result<Self, SessionGraphError> {
-        demand.array::<u8>(Algorithm::BlsNormal.signature_payload_len())?;
+        if !matches!(algorithm, Algorithm::BlsNormal | Algorithm::MlDsa) {
+            return Err(SessionGraphError::PlanChanged);
+        }
+        demand.array::<u8>(algorithm.signature_payload_len())?;
         let mut reservation = budget.try_reserve_bytes(demand.total_bytes()?)?;
         let mut construction = Construction::with_demand(demand, budget, &mut reservation)?;
         let payload = build(&mut construction)?;
-        let signature = construction.buffer(Algorithm::BlsNormal.signature_payload_len())?;
+        let signature = construction.buffer(algorithm.signature_payload_len())?;
         let charges = construction
             .charges
             .take()
@@ -64,6 +69,7 @@ impl<T> PendingRow<T> {
         }
         Ok(Self {
             payload: Some(payload),
+            algorithm,
             signature: Some(signature),
             charges: Some(charges),
             budget: budget.clone(),
@@ -91,6 +97,9 @@ impl<T> PendingRow<T> {
     where
         T: SignedRow,
     {
+        if dkg_identity_algorithm(signer.public_key()) != Some(self.algorithm) {
+            return Err(SessionGraphError::PlanChanged.into());
+        }
         let bytes = workspace.write(T::preimage(session, self.record()))?;
         let output = self
             .signature
@@ -103,19 +112,32 @@ impl<T> PendingRow<T> {
             drop(output);
             let mut reservation = self
                 .budget
-                .try_reserve_bytes(Algorithm::BlsNormal.signature_payload_len())
+                .try_reserve_bytes(self.algorithm.signature_payload_len())
                 .map_err(SessionGraphError::from)?;
             ChargedBuffer::from_reservation(
-                Algorithm::BlsNormal.signature_payload_len(),
+                self.algorithm.signature_payload_len(),
                 &mut reservation,
             )
             .map_err(SessionGraphError::from)?
         };
-        let signature = match Signature::try_new_bls_prepaid(signer.private_key(), bytes, output) {
+        let signed = match self.algorithm {
+            Algorithm::BlsNormal => {
+                Signature::try_new_bls_prepaid(signer.private_key(), bytes, output).map_err(
+                    |(output, error)| (output, LocalGlobalThresholdBeaconDkgErrorV1::from(error)),
+                )
+            }
+            Algorithm::MlDsa => {
+                Signature::try_new_mldsa_prepaid(signer.private_key(), bytes, output).map_err(
+                    |(output, error)| (output, LocalGlobalThresholdBeaconDkgErrorV1::from(error)),
+                )
+            }
+            _ => return Err(SessionGraphError::PlanChanged.into()),
+        };
+        let signature = match signed {
             Ok(signature) => signature,
             Err((output, error)) => {
                 self.signature = Some(output);
-                return Err(error.into());
+                return Err(error);
             }
         };
         self.publish_signature(signature)
@@ -133,7 +155,7 @@ impl<T> PendingRow<T> {
             .ok_or(SessionGraphError::PlanChanged)?;
         if !output.belongs_to(&self.budget)
             || !output.as_slice().is_empty()
-            || output.capacity() != Algorithm::BlsNormal.signature_payload_len()
+            || output.capacity() != self.algorithm.signature_payload_len()
             || signature.payload().len() != output.capacity()
             || !ledger.belongs_to(&self.budget)
             || ledger.as_slice().len() + 1 != ledger.capacity()
@@ -241,9 +263,10 @@ impl PendingRow<GlobalThresholdBeaconDkgRecipientKeyV1> {
         budget: &AllocationBudget,
     ) -> Result<Self, SessionGraphError> {
         let mut demand = Demand::default();
+        let algorithm = dkg_identity_algorithm(key).ok_or(SessionGraphError::PlanChanged)?;
         demand.add(key.retained_allocation_layout())?;
         demand.array::<u8>(soranet_pq::MlKemSuite::MlKem768.public_key_len())?;
-        Self::prepare(demand, budget, |construction| {
+        Self::prepare(demand, algorithm, budget, |construction| {
             let validator = PeerId::new(construction.key(key)?);
             let bytes = construction.copied(&[0; 1184])?;
             Ok(GlobalThresholdBeaconDkgRecipientKeyV1 {
@@ -295,11 +318,12 @@ impl PendingRow<GlobalThresholdBeaconDkgDealerCommitmentV1> {
     pub(in crate::beacon) fn dealer(
         index: u16,
         threshold: u16,
+        algorithm: Algorithm,
         budget: &AllocationBudget,
     ) -> Result<Self, SessionGraphError> {
         let mut demand = Demand::default();
         demand.array::<[u8; 96]>(usize::from(threshold))?;
-        Self::prepare(demand, budget, |construction| {
+        Self::prepare(demand, algorithm, budget, |construction| {
             let mut coefficients = construction.buffer(usize::from(threshold))?;
             for _ in 0..threshold {
                 coefficients.push_reserved([0; 96]);
@@ -378,12 +402,13 @@ impl PendingRow<GlobalThresholdBeaconDkgEncryptedShareV1> {
     pub(in crate::beacon) fn edge(
         dealer: u16,
         recipient: u16,
+        algorithm: Algorithm,
         budget: &AllocationBudget,
     ) -> Result<Self, SessionGraphError> {
         let mut demand = Demand::default();
         demand.array::<u8>(soranet_pq::MlKemSuite::MlKem768.ciphertext_len())?;
         demand.array::<u8>(124)?;
-        Self::prepare(demand, budget, |construction| {
+        Self::prepare(demand, algorithm, budget, |construction| {
             Ok(GlobalThresholdBeaconDkgEncryptedShareV1 {
                 dealer_index: dealer,
                 recipient_index: recipient,
@@ -450,9 +475,10 @@ impl PendingRow<GlobalThresholdBeaconDkgShareAcceptanceV1> {
     pub(in crate::beacon) fn acceptance(
         dealer: u16,
         recipient: u16,
+        algorithm: Algorithm,
         budget: &AllocationBudget,
     ) -> Result<Self, SessionGraphError> {
-        Self::prepare(Demand::default(), budget, |_| {
+        Self::prepare(Demand::default(), algorithm, budget, |_| {
             Ok(GlobalThresholdBeaconDkgShareAcceptanceV1 {
                 dealer_index: dealer,
                 recipient_index: recipient,

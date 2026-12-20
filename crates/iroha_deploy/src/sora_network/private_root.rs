@@ -954,6 +954,34 @@ mod tests {
     }
 
     #[test]
+    fn parent_admission_is_excluded_from_private_root_genesis() {
+        let _author = ChainDiscriminantGuard::enter(753);
+        let chain = "disposable-child-localnet";
+        let signer =
+            iroha_crypto::KeyPair::from_seed(vec![0x6e; 32], iroha_crypto::Algorithm::Ed25519);
+        let key = signer.public_key();
+        let peers = build_peers(4, Some(chain.as_bytes()), 12000, 13000).unwrap();
+        // Use the private producer so the root has its own signed fee and staking policies.
+        let private = private_genesis(
+            &spec(),
+            chain,
+            key,
+            &AccountId::new(key.clone()),
+            &localnet_gas_account_id(key),
+            &peers,
+        )
+        .unwrap();
+        let private = append_localnet_private_root_admission_policy(private, chain).unwrap();
+        assert!(
+            !private
+                .effective_parameters()
+                .unwrap()
+                .custom()
+                .contains_key(&PrivateDataspaceAdmissionPolicy::parameter_id())
+        );
+    }
+
+    #[test]
     fn private_genesis_authors_local_staking_once_without_public_currency() {
         let _author = ChainDiscriminantGuard::enter(753);
         let spec = spec();

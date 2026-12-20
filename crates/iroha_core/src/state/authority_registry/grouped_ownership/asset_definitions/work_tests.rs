@@ -1,7 +1,9 @@
 //! Independent full geometry and refusal boundaries over real native originals.
 use super::test_support as reference;
 use super::*;
-use crate::state::authority_registry::borrowed_controller_work::unassigned_curve_account;
+use crate::state::authority_registry::borrowed_controller_work::{
+    unassigned_curve_account, unknown_account_commitment,
+};
 use crate::test_allocations::allocations_during;
 use iroha_crypto::Hash;
 use iroha_data_model::{
@@ -246,6 +248,11 @@ fn malformed_typed_identity_and_unused_policy_fields_add_no_validity_rule() {
 #[test]
 fn unassigned_curve_and_unused_policy_fields_add_no_validity_rule() {
     assert_unused_policy_fields_are_ignored(unassigned_curve_account());
+}
+
+#[test]
+fn unknown_commitment_and_unused_policy_fields_add_no_validity_rule() {
+    assert_unused_policy_fields_are_ignored(unknown_account_commitment());
 }
 
 fn assert_unused_policy_fields_are_ignored(owner: AccountId) {

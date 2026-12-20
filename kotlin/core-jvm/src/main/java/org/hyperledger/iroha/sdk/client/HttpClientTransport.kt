@@ -1010,7 +1010,7 @@ class HttpClientTransport private constructor(
         }
         config.requireLocalSigningContext()
         val request = buildKagemushaWalletLedgerOriginalRequestV1(
-            selection.path + "/epochs/$boundaryHeight", 256 * 1024, canonicalAuth)
+            selection.path + "/epochs/$boundaryHeight", ToriiKagemushaWalletLedgerSelectionV1.EPOCH_MAXIMUM_BYTES, canonicalAuth)
         return readKagemushaWalletLedgerOriginalV1(request, requireCurrentOwner)
     }
 

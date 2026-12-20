@@ -492,6 +492,36 @@ fn network_metadata_admits_numeric_loopback_development_but_refuses_insecure_rem
 }
 
 #[test]
+fn network_metadata_accepts_ml_dsa_and_rejects_invalid_peer_bindings() {
+    let mut fixture = NativeFinalityFixture::start_pq("ml-dsa-bootstrap");
+    fixture.certify(fixture.block_with_submitted_work(fixture.next_header()));
+    let checkpoint = fixture.checkpoint();
+    let data = metadata(&checkpoint);
+    assert_eq!(
+        data.peers[0].node_id.public_key().try_algorithm().unwrap(),
+        Algorithm::MlDsa
+    );
+    let bootstrap = authenticated(data.clone(), &checkpoint);
+    assert_eq!(bootstrap.metadata(), &data);
+
+    let mut duplicate = data.clone();
+    duplicate.peers.push(data.peers[0].clone());
+    let mut unsupported = data.clone();
+    unsupported.peers[0].node_id =
+        iroha_model_base::peer::PeerId::new(key(99).public_key().clone());
+    let mut foreign = data;
+    foreign.peers[0].torii_root = "https://foreign.example/".into();
+    for invalid in [duplicate, unsupported, foreign] {
+        assert!(matches!(
+            validate_metadata(&invalid),
+            Err(BootstrapError::Invalid(
+                "invalid selected committee endpoint binding"
+            ))
+        ));
+    }
+}
+
+#[test]
 fn authenticated_bootstrap_only_authorizes_its_exact_http_endpoints() {
     let checkpoint = NativeFinalityFixture::new().checkpoint();
     let key = key(88);

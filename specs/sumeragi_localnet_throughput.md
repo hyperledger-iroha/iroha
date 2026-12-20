@@ -728,10 +728,12 @@ codec scope or incomplete job uses the ordinary traversal at that point.
 
 Before sealing outputs, State independently remeasures the retained rows
 against the producer's byte counter. At an unmetered root with at least 256
-rows, the pipeline pool can sum canonical lengths in chunks of 64 without
+simple network successes, the pipeline pool can sum canonical lengths in
+chunks of 64 without
 allocating a second row array. The immutable count can overlap FASTPQ source
 inventory finalization. State retains first refusal and joins the worker
-before consuming its count. Any worker refusal or overflow replays the
+before consuming its count. Rows with callbacks, failures or embedded
+instructions stay on the caller. Any worker refusal or overflow replays the
 measurement in row order. The attachment still checks every policy limit.
 
 When a block's external execution contexts share the same lane, data space,

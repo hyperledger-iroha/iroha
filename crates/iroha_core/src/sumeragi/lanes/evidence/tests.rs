@@ -51,6 +51,17 @@ impl AnchorView for Anchors {
     }
 }
 impl AnchorSource for Anchors {
+    fn admits_applied_anchor(
+        &self,
+        record: &SumeragiLaneRecord,
+        height: u64,
+        expected: HashOf<GlobalHeader>,
+    ) -> Result<Option<bool>, crate::sumeragi::driver::traits::PublicationError> {
+        Ok(self
+            .applied_hash(height)
+            .map(|hash| hash == expected && record.admits_anchor(height)))
+    }
+
     fn wait_for(&self, height: u64, _timeout: Duration) -> bool {
         self.applied_hash(height).is_some()
     }

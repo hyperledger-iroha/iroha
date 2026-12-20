@@ -1,7 +1,9 @@
 //! Literal full geometry, physical tails, original phase order and native identity.
 use super::test_support::*;
 use super::*;
-use crate::state::authority_registry::borrowed_controller_work::unassigned_curve_account;
+use crate::state::authority_registry::borrowed_controller_work::{
+    unassigned_curve_account, unknown_account_commitment,
+};
 use iroha_data_model::{
     account::{MultisigMember, MultisigPolicy},
     prelude::Registrable,
@@ -362,6 +364,11 @@ fn retained_malformed_keys_and_unused_values_add_no_asset_authority() {
 #[test]
 fn unassigned_curve_and_unused_values_add_no_asset_authority() {
     assert_unused_asset_values_are_ignored(&unassigned_curve_account());
+}
+
+#[test]
+fn unknown_commitment_and_unused_values_add_no_asset_authority() {
+    assert_unused_asset_values_are_ignored(&unknown_account_commitment());
 }
 
 fn assert_unused_asset_values_are_ignored(account: &AccountId) {

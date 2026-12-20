@@ -1953,6 +1953,28 @@ for (const transport of ["NexusAppClient", "ToriiBrowserClient"]) {
     return client.finalizeAndSubmit(fixtureSignable(), fixtureWalletSignature, options);
   };
 
+  test(`${transport} rejects inconsistent delegated progress before notifying the observer`, async () => {
+    let notified = 0;
+    for (const [kind, payload] of [
+      ["Rejected", authoritativeAppliedStatus()],
+      ["Applied", { ...authoritativeAppliedStatus(), scope: "local" }],
+      ["Applied", { ...authoritativeAppliedStatus(), hash: "cd".repeat(32) }],
+      ["Applied", null],
+    ]) {
+      await assert.rejects(submitWithWaiter(async (_hash, { onStatus }) => {
+        await onStatus(kind, payload, 1);
+        return authoritativeAppliedStatus();
+      }, { onStatus() { notified++; } }), (error) => {
+        if (transport === "NexusAppClient") {
+          assert.equal(error.code, "status_wait_failed");
+          assert.equal(error.signedTransactionHashHex, fixtureSignedTransactionHashHex);
+        }
+        return /status|scope|hash/iu.test((error.cause ?? error).message);
+      });
+    }
+    assert.equal(notified, 0);
+  });
+
   test(`${transport} isolates delegated status from observer edits`, async () => {
     const rejected = authoritativeAppliedStatus();
     rejected.status.kind = "Rejected";
@@ -1971,6 +1993,32 @@ for (const transport of ["NexusAppClient", "ToriiBrowserClient"]) {
       : { hashHex: fixtureSignedTransactionHashHex });
     assert.equal(observed, 1);
     assert.equal(rejected.status.kind, "Rejected");
+  });
+
+  test(`${transport} closes delegated progress before processing a waiter's result`, async () => {
+    const seen = [];
+    const options = { onStatus: (_kind, _record, attempt) => { seen.push(attempt); } };
+    await submitWithWaiter((_hash, { onStatus }) => {
+      onStatus(null, null, 1);
+      queueMicrotask(() => onStatus(null, null, 3));
+      return {
+        ...authoritativeAppliedStatus(),
+        get scope() {
+          onStatus(null, null, 2);
+          return "global";
+        },
+      };
+    }, options);
+    const failure = new Error("wait failed");
+    await assert.rejects(submitWithWaiter((_hash, { onStatus }) => {
+      const pending = Promise.withResolvers();
+      queueMicrotask(() => {
+        pending.reject(failure);
+        queueMicrotask(() => onStatus(null, null, 4));
+      });
+      return pending.promise;
+    }, options), (error) => error === failure || error.cause === failure);
+    assert.deepEqual(seen, [1]);
   });
 
   test(`${transport} ignores delegated callbacks after cancellation, expiry or completion`, async (t) => {

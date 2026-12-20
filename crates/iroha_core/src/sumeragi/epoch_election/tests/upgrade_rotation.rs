@@ -70,6 +70,24 @@ fn scheduled(width: u64, signers: &[KeyPair]) -> ChangeSetRecordV1 {
     record
 }
 
+fn request_exit(world: &mut World, validator: &KeyPair) {
+    // An exit request ends eligibility for new elections. Only certified
+    // replacement can set the deactivation height of a global validator.
+    let exiting = (
+        LaneId::SINGLE,
+        AccountId::new(validator.public_key().clone()),
+    );
+    let mut seat = world
+        .public_lane_validators
+        .view()
+        .get(&exiting)
+        .unwrap()
+        .clone();
+    seat.status = PublicLaneValidatorStatus::Exiting(0);
+    seat.election_exit_height = Some(20);
+    world.public_lane_validators.insert(exiting, seat);
+}
+
 fn one_exit(world: &mut World) -> (Vec<KeyPair>, KeyPair) {
     let old = keys(4);
     let spare = keys(5)
@@ -78,15 +96,7 @@ fn one_exit(world: &mut World) -> (Vec<KeyPair>, KeyPair) {
         .unwrap();
     // The ordinary election honors an existing exit. The support gap itself
     // confers no power to evict a key or to nominate this particular spare.
-    let exiting = (LaneId::SINGLE, AccountId::new(old[3].public_key().clone()));
-    let mut seat = world
-        .public_lane_validators
-        .view()
-        .get(&exiting)
-        .unwrap()
-        .clone();
-    seat.election_exit_height = Some(20);
-    world.public_lane_validators.insert(exiting, seat);
+    request_exit(world, &old[3]);
     (old, spare)
 }
 
@@ -117,7 +127,7 @@ fn install_preparation(
     installed.authorization.transition_id = preparation.transition_id().unwrap();
     installed.authorization.beacon =
         BeaconEpochBindingV1::Installed(InstalledBeaconEpochBindingV1 {
-            session_id: [0x41; 32],
+            session_id: preparation.beacon_session_id().unwrap(),
             transcript_hash: [0x42; 32],
         });
     installed.leader_seed = [0x43; 32];
@@ -274,15 +284,7 @@ fn ordinary_rotation_never_removes_an_incumbent_for_missing_support() {
             }
         );
     }
-    let exiting = (LaneId::SINGLE, AccountId::new(old[3].public_key().clone()));
-    let mut seat = world
-        .public_lane_validators
-        .view()
-        .get(&exiting)
-        .unwrap()
-        .clone();
-    seat.election_exit_height = Some(20);
-    world.public_lane_validators.insert(exiting, seat);
+    request_exit(&mut world, &old[3]);
     assert_eq!(inspect(&world), UpgradeRotation::NoPreparation);
     assert_eq!(budget.reserved_bytes(), 0);
 }

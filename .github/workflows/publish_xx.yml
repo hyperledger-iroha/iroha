@@ -25,10 +25,15 @@ env:
 
 jobs:
   release-feature-graph:
+    outputs:
+      revision: ${{ steps.source.outputs.commit }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: source
+        with:
+          ref: ${{ inputs.checkout_ref }}
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
         with:
           toolchain: 1.99.1
@@ -40,6 +45,8 @@ jobs:
     runs-on: [self-hosted, Linux, iroha2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.release-feature-graph.outputs.revision }}
       - name: Validate digest-pinned cross-build base images
         run: |
           python3 scripts/validate_release_image_bases.py \
@@ -68,9 +75,11 @@ jobs:
           file: Dockerfile.cross
           platforms: linux/amd64,linux/arm64
           tags: |
-            hyperledger/iroha:${{ env.TAG_BASE }}-${{ github.sha }}
-          labels: commit=${{ github.sha }}
+            hyperledger/iroha:${{ env.TAG_BASE }}-${{ needs.release-feature-graph.outputs.revision }}
+          labels: commit=${{ needs.release-feature-graph.outputs.revision }}
           build-args: |
+            "IROHA_GIT_COMMIT_HASH=${{ needs.release-feature-graph.outputs.revision }}"
+            "VERGEN_GIT_SHA=${{ needs.release-feature-graph.outputs.revision }}"
             "IROHA_CROSS_XX_IMAGE=${{ env.IROHA_CROSS_XX_IMAGE }}"
             "IROHA_CROSS_RUST_IMAGE=${{ env.IROHA_CROSS_RUST_IMAGE }}"
             "IROHA_CROSS_RUNTIME_IMAGE=${{ env.IROHA_CROSS_RUNTIME_IMAGE }}"
@@ -84,14 +93,15 @@ jobs:
           file: Dockerfile.cross
           platforms: linux/amd64,linux/arm64
           tags: |
-            hyperledger/iroha:${{ env.TAG_BASE }}-profiling-${{ github.sha }}
-          labels: commit=${{ github.sha }}
+            hyperledger/iroha:${{ env.TAG_BASE }}-profiling-${{ needs.release-feature-graph.outputs.revision }}
+          labels: commit=${{ needs.release-feature-graph.outputs.revision }}
           build-args: |
+            "IROHA_GIT_COMMIT_HASH=${{ needs.release-feature-graph.outputs.revision }}"
+            "VERGEN_GIT_SHA=${{ needs.release-feature-graph.outputs.revision }}"
             "IROHA_CROSS_XX_IMAGE=${{ env.IROHA_CROSS_XX_IMAGE }}"
             "IROHA_CROSS_RUST_IMAGE=${{ env.IROHA_CROSS_RUST_IMAGE }}"
             "IROHA_CROSS_RUNTIME_IMAGE=${{ env.IROHA_CROSS_RUNTIME_IMAGE }}"
             "PROFILE=profiling"
             "RUSTFLAGS=-C force-frame-pointers=on"
             "FEATURES=profiling"
-            "CARGOFLAGS=-Z build-std"
           context: .

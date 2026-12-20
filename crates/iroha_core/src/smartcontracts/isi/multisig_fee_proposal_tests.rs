@@ -8,7 +8,7 @@ use crate::{
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     Registrable,
-    account::{Account, MultisigMember, MultisigPolicy},
+    account::{Account, AccountController, MultisigMember, MultisigPolicy},
     block::BlockHeader,
     prelude::{Level, Log},
 };

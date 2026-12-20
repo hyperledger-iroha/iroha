@@ -433,6 +433,119 @@ bytes. Python and PyO3 expose no generic owner-bundle, witness, polynomial,
 blinding, or secret constructor. ZK-X509 retains its separate authenticated
 profile-owned transport.
 
+### Local Ed25519 role vault
+
+Use `PrivacyWalletWorkerControllerV1.role_vault_status()` to check an
+authenticated worker before accessing wrapping material. A locked session
+raises `PrivacyWalletRoleVaultLockedV1`. Call `open_role_vault` with an
+absolute owner-private directory, the 32 network identity bytes, the chain
+discriminant, sorted distinct wallet IDs and a dedicated 32-byte wrapping
+key in a mutable bytearray. The controller erases the buffer after the call.
+Use `create=True` only for explicit initialization in an empty location.
+Use `create=False` to reopen and preserve the exact ordered identities.
+The worker holds an exclusive lock until the session closes. Preserve an
+incomplete directory after an interrupted creation for operator review.
+
+IPWW command 16 carries canonical public JSON fields `vault_dir`, `create`,
+`wallet_ids`, `network_id` (lowercase hex) and `chain_discriminant`, followed
+by the 32 raw wrapping bytes in the same authenticated frame. The encrypted
+store binds the network, discriminant and role selection to the Ed25519 seeds.
+Command 17 accepts `{}` and returns public identities and local readiness.
+No signing seeds are exported. This inventory alone grants no protocol
+execution, funding or settlement capability.
+
+After opening, `build_orchard_pool(network_id=..., pool_id_hex=...,
+asset=..., reserve_account=...)` returns one unsigned
+`BootstrapPrivacyOrchardPoolV1` instruction with Global balances. Supply the
+opened network's 32 bytes, a nonzero 32-byte pool ID in lowercase hex, the
+canonical asset definition address and the reserve account's exact I105
+address for the opened prefix. The controller rebuilds the instruction with
+`Instruction.bootstrap_privacy_orchard_pool` and checks every Norito byte.
+Command 19 also supports `build_public_setup(network_id=..., protocol=...,
+setup_step=..., public_params=...)`. The SDK rebuilds the instruction locally
+with `Instruction.privacy_public_setup_v1` before sending the same frozen
+parameters to the worker. It returns that local instruction only if both
+encoders agree. The request contains exactly `network_id_hex`, `protocol`,
+`setup_step` and `public_params` in compact, key-sorted UTF-8 JSON within
+16 KiB. The response is limited to 128 KiB. Its success result contains
+only `network_id_hex` and `instruction_hex`.
+
+| Protocol | Step | Exact public parameters |
+| --- | --- | --- |
+| `orchard-halo2-actions-v1` | `bootstrap_pool` | `pool_id_hex`, `asset`, `reserve_account` |
+| `monero-fcmp-plus-plus-v1` | `bootstrap_pool` | `pool_id_hex`, `asset`, `initial_outputs` |
+| `iroha-ivm-private-note-stark-v1` | `bootstrap_pool` | `pool_id_hex`, `asset`, `initial_note_commitments_hex`, `program_id_hex`, `reserve_account` |
+| `pq-masp-stark-v1` | `bootstrap_pool` | `pool_id_hex`, `asset`, `initial_note_commitments_hex` |
+| `vega-existing-credential-zk-v1` | `register_issuer` | `issuer_id_hex`, `issuer_public_key_hex` |
+| `iroha-zk-ams-v1` | `bootstrap_registry` | `issuer_id_hex`, `issuer_public_key_hex`, `registry_id_hex`, `policy_id_hex`, `policy_digest_hex`, `initial_registry_root_hex` |
+| `zk-ace-pq-authorization-v1` | `register_policy` | `policy_id_hex`, `identity_commitment_hex`, `policy_digest_hex`, `asset`, `source_allowlist` |
+| `iroha-bootle-lantern-anoncred-v1` | `register_issuer_policy` | `issuer_id_hex`, `policy_id_hex`, `issuer_parameter_id_hex`, `first_column_blocks`, `required_disclosure_bitmap`, `allowed_values` |
+| `iroha-zk-x509-stark-p256-v1` | `register_trust_anchor` | `trust_anchor_id_hex`, `trust_store_digest_hex`, `ca_membership_root_hex` |
+| `iroha-zk-x509-stark-p256-v1` | `register_policy` | `trust_anchor_id_hex`, `policy_id_hex`, `policy_digest_hex`, `required_key_usage`, `required_extended_key_usages`, `required_disclosed_attribute_indices` |
+| `iroha-zk-x509-stark-p256-v1` | `register_crl` | `trust_anchor_id_hex`, `certificate_policy_id_hex`, `crl_number`, `crl_der_digest_hex`, `issuer_spki_digest_hex`, `this_update_unix_seconds`, `next_update_unix_seconds` |
+
+Supply lowercase hex without a prefix. IDs, digests, roots and note
+commitments are nonzero 32-byte values. Use canonical asset definition
+addresses and exact I105 accounts for the opened chain prefix. The SDK
+constructs active epoch-one registrations and computes their record digests.
+Vega and ZK-AMS require a compressed 33-byte SEC1 P-256 issuer public key.
+
+- For proof-managed pools, supply a nonempty ordered list of commitments
+  or FCMP++ outputs. Each output contains only the 32-byte fields
+  `output_key_hex`, `linking_tag_generator_hex` and `amount_commitment_hex`.
+  The ledger orders FCMP++ tuples by native output ID. Both encoders check
+  the model's strict order and compute the initial frontier with the engine.
+  Reserve-backed pools use Global balances.
+- ZK-ACE takes a nonzero 48-byte identity commitment comprising six
+  little-endian Goldilocks integers, each below `0xffffffff00000001`.
+  Supply 1–256 distinct sources in strictly increasing native `AccountId`
+  order. Sorting the I105 strings can produce a different order. The
+  request byte limit still applies.
+- Bootle/Lantern takes eight first-column blocks of 64 integer coefficients
+  each in 0–12288, with at least 256 nonzero coefficients overall. The
+  SDK expands the matrix and computes the issuer parameter digest.
+  `required_disclosure_bitmap` is an integer in 0–255. Supply eight arrays
+  in attribute order. If bit `i` is clear, array `i` must be empty. If set,
+  an empty array permits any disclosed value. Otherwise supply up to 32
+  strictly increasing 16-character lowercase hex strings per array, ordered
+  by their exact eight little-endian bytes. Zero is a valid attribute.
+- X.509 policy registration requires an active trust anchor on the ledger.
+  `required_key_usage` contains exactly four booleans. Set
+  `digital_signature` to `true` and explicitly select `content_commitment`,
+  `key_encipherment` and `key_agreement`. Supply a nonempty ordered subset
+  of `["client_authentication", "document_signing", "wallet_identity"]`
+  and a strictly increasing subset of `[0, 1, 2, 3]` for disclosure
+  indices. The latter may be empty.
+- X.509 CRL registration requires an active anchor and policy. Supply the
+  exact signed DER and issuer SPKI digests, CRL number and update times.
+  The three numeric fields are unsigned 64-bit integers. `thisUpdate` must
+  be at most 253402300799 Unix seconds and `nextUpdate` strictly later.
+  At execution, the block second must fall in `[thisUpdate, nextUpdate)`,
+  within the supported calendar and at most 300 seconds after `thisUpdate`.
+
+Command 19 constructs unsigned instructions only. Matching bytes establish
+local encoding agreement. The caller still verifies the approved artifacts,
+governance authority, active dependencies and chain state. No request signs,
+submits, grants network access, proves issuer key possession or qualifies
+a private action.
+
+For an empty Orchard pool, pass the same independently selected
+`chain_discriminant`, `pool_id_hex`, `asset_definition_id` and
+`reserve_account` to `orchard_bootstrap_rows_v1`. Send all four selectors
+together with `ToriiClient.get_state_rows_proof(height, rows, canonical_auth=auth)`.
+Pass its original bytes to `verify_orchard_bootstrap_rows_v1` with the same
+selection, the expected `height`, original `admission_height`, marked
+`network_id_hex`, a pinned `StateProofSchemaV1`, trusted `checkpoint_hex`
+and consecutive `proof_frames_hex` beginning at that checkpoint. Advance
+longer histories with `advance_public_finality_checkpoint_v1` first. The
+last page accepts 1–64 frames totaling at most 16 MiB. The checkpoint has
+the same byte limit and the State proof is bounded at 32 MiB.
+
+Success establishes the initial pool, Global reserve custody, head and
+root provenance at one certified height. An advanced pool, incomplete row
+set or different admission height fails verification. Any transaction
+attribution, current spendability or action approval requires separate evidence.
+
 Atomic private settlement uses a purpose-separated command family on that
 same authenticated process boundary. Call
 `import_private_settlement_credential()` with an owner-only native `APWB`
@@ -1621,8 +1734,12 @@ status reads, HTTP retry delays and callbacks. The client limits each retry to t
 remaining time. Synchronous readers, callbacks and custom waiters must return
 control before the SDK can report a timeout. At or after the deadline a timeout
 takes precedence over their result or exception, even for `Applied`.
-Each `on_status` callback receives a separate copy of
-the response so its edits cannot affect finality or the result returned to the caller.
+Each `on_status` callback receives a separate copy of the response so its edits
+cannot affect finality or the result returned to the caller. This includes custom
+waiters used by Torii and Nexus submission helpers. A custom waiter must report
+the requested hash and global scope, and the callback kind must match the record.
+For an absent status both kind and record are `None`. Callbacks retained by a
+waiter are ignored after it returns, raises or reaches the polling deadline.
 Nexus submission-and-wait bindings accept only the finalizer's exact `signed_transaction` and
 `hash_hex` fields. Both `payload.entrypoint_hash` and `payload.signed_transaction_hash`
 in a receipt must identify the finalized transaction.

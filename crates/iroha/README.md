@@ -24,6 +24,30 @@ mandatory. Cleartext loopback pools do not load trust roots or follow redirects.
 * Read Torii collections with one filter, sort and cursor language
 * Request data based on Iroha Queries from a Peer
 
+### Replaying a closed Parliament ballot
+
+The [verifier example](examples/parliament_ballot_verify.rs) can retain public
+finality proofs while checking a closed board. Use a dedicated private directory
+for capture. The second invocation needs only public evidence and independently
+trusted chain and network identifiers.
+
+```text
+parliament_ballot_verify --save-finality DIR CLIENT.toml CLOSED_BOARD.nrt SEAL_HEIGHT SEAL_POSITION
+parliament_ballot_verify --offline CHAIN_LABEL NETWORK_ID DIR CLOSED_BOARD.nrt SEAL_HEIGHT SEAL_POSITION
+```
+
+Omit `--save-finality DIR` for a live read without capture. Each file, starting
+with `height-00001.nrt`, holds one canonical Norito finality proof and is never
+overwritten. A failed run may leave a partial archive. Use a fresh directory
+for a new capture. Keep client configuration and wallet files out of the archive.
+Both commands check the entire chain through closure and report the block count
+for the opening-to-closure interval. Supply independently authenticated board
+files for other scopes as trailing arguments where needed. Voter eligibility
+and assignments require separate evidence under the
+[ballot design](../../specs/parliament_private_ballot_design.md).
+
+### Client examples
+
 For account sharing, pass the complete I105 literal to
 `iroha::qr::QrCode::utf8` at `EcLevel::M`. To request a payment, construct
 `iroha::qr::payment::PaymentQrV1` with the wallet's network ID, recipient

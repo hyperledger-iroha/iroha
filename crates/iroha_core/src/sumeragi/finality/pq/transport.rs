@@ -74,7 +74,21 @@ impl PqFinalitySignerV1 {
         verifier: &SumeragiPqVerifierV1,
         next_keys: Option<&[PublicKey]>,
     ) -> VoteResult<(SumeragiFinalityProof, Vec<u8>)> {
-        let candidate = super::LocalCandidate::read(view, verifier, next_keys)?;
+        self.sign_frame_with_beacon(view, verifier, next_keys, None)
+    }
+
+    /// Authenticate the original local beacon frame before reserving a vote.
+    ///
+    /// # Errors
+    /// Rejects wrong or missing beacon evidence and all [`Self::sign_frame`] failures.
+    pub fn sign_frame_with_beacon(
+        &self,
+        view: &impl StateReadOnly,
+        verifier: &SumeragiPqVerifierV1,
+        next_keys: Option<&[PublicKey]>,
+        beacon: Option<&[u8]>,
+    ) -> VoteResult<(SumeragiFinalityProof, Vec<u8>)> {
+        let candidate = super::LocalCandidate::read(view, verifier, next_keys, beacon)?;
         let frame = self.sign_candidate_frame(view, &candidate)?;
         Ok((candidate.proof, frame))
     }
@@ -152,6 +166,7 @@ pub struct PqVoteCollectorV1<'a> {
     verifier: &'a mut SumeragiPqVerifierV1,
     proof: &'a SumeragiFinalityProof,
     next_keys: Option<&'a [PublicKey]>,
+    beacon: Option<&'a [u8]>,
     votes: PendingVotesV1,
 }
 
@@ -176,11 +191,25 @@ impl<'a> PqVoteCollectorV1<'a> {
         proof: &'a SumeragiFinalityProof,
         next_keys: Option<&'a [PublicKey]>,
     ) -> VoteResult<Self> {
-        let challenge = verifier.challenge(proof, next_keys)?;
+        Self::new_with_beacon(verifier, proof, next_keys, None)
+    }
+
+    /// Keep the exact beacon evidence borrowed until quorum verification.
+    ///
+    /// # Errors
+    /// Rejects wrong or missing beacon evidence and all [`Self::new`] failures.
+    pub fn new_with_beacon(
+        verifier: &'a mut SumeragiPqVerifierV1,
+        proof: &'a SumeragiFinalityProof,
+        next_keys: Option<&'a [PublicKey]>,
+        beacon: Option<&'a [u8]>,
+    ) -> VoteResult<Self> {
+        let challenge = verifier.challenge_with_beacon(proof, next_keys, beacon)?;
         Ok(Self {
             verifier,
             proof,
             next_keys,
+            beacon,
             votes: PendingVotesV1::new(challenge),
         })
     }
@@ -200,13 +229,21 @@ impl<'a> PqVoteCollectorV1<'a> {
         self.votes.accept(frame)
     }
 
+    /// Whether this slot has already supplied a valid signature on this exact successor.
+    /// Does not imply a quorum or advance the prefix.
+    #[must_use]
+    pub fn has_verified_slot(&self, slot: u8) -> bool {
+        self.votes.accepted.contains_key(&slot)
+    }
+
     /// Reverify and advance exactly one decision. The returned votes are in
     /// canonical native slot order for independent verification by other readers.
     ///
     /// # Errors
     /// Missing votes or refusal by the contiguous hybrid verifier.
     pub fn finish(self) -> VoteResult<(VerifiedSumeragiBlock, Vec<(u8, Signature)>)> {
-        self.votes.verify(self.verifier, self.proof, self.next_keys)
+        self.votes
+            .verify(self.verifier, self.proof, self.next_keys, self.beacon)
     }
 }
 
@@ -252,6 +289,7 @@ impl PendingVotesV1 {
         verifier: &mut SumeragiPqVerifierV1,
         proof: &SumeragiFinalityProof,
         next_keys: Option<&[PublicKey]>,
+        beacon: Option<&[u8]>,
     ) -> VoteResult<(VerifiedSumeragiBlock, Vec<(u8, Signature)>)> {
         if self.remaining() != 0 {
             return Err(PqVoteErrorV1::Incomplete);
@@ -261,7 +299,7 @@ impl PendingVotesV1 {
             .iter()
             .map(|(&slot, signature)| (slot, signature.clone()))
             .collect();
-        let block = verifier.verify(proof, next_keys, &votes)?;
+        let block = verifier.verify_with_beacon(proof, next_keys, &votes, beacon)?;
         Ok((block, votes))
     }
 }
@@ -299,7 +337,10 @@ mod tests {
 
         let mut verifier = genesis.clone();
         let mut partial = PqVoteCollectorV1::new(&mut verifier, &proof, None).unwrap();
+        assert!(!partial.has_verified_slot(2));
         partial.accept(&frames[2]).unwrap();
+        assert!(partial.has_verified_slot(2));
+        assert!(!partial.has_verified_slot(0));
         assert!(matches!(partial.finish(), Err(PqVoteErrorV1::Incomplete)));
         assert_eq!(verifier.tip_digest(), genesis.tip_digest());
 

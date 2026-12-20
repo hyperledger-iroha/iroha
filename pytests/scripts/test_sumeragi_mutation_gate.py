@@ -270,17 +270,21 @@ def test_ms59_requires_both_original_signing_refusals(monkeypatch, tmp_path, def
         assert result["named"]["causal_failures"] == dict.fromkeys(names, True)
 
 
-@pytest.mark.parametrize("platform,unlink,identity,sync", [
-    ("unix", "unlinkat(", "before.identity", "self.current().sync()?"),
-    ("windows", "FileDispositionInfoEx,\n                    from_ref(&disposition)", "before.0.id", "sync_directory_metadata("),
+@pytest.mark.parametrize("platform,unlinks,identity,sync", [
+    ("unix", ("unlinkat(",), "before.identity", "self.current().sync()?"),
+    # A single-link public file retires its name with POSIX disposition; every
+    # other admitted file takes the ordinary delete-pending disposition.
+    ("windows", ("FileDispositionInfoEx,\n", "custody_io::dispose(&file)?"),
+     "before.0.id", "sync_directory_metadata("),
 ])
-def test_release_notifies_the_original_reader_before_native_sync(platform, unlink, identity, sync):
+def test_release_notifies_the_original_reader_before_native_sync(platform, unlinks, identity, sync):
     """Pin the fault boundary on both native paths, including the non-host target."""
     native = named_rust_function(
         (ROOT / f"crates/iroha_fs/src/{platform}.rs").read_text(), "remove_file_native")
-    assert native.index(unlink) < native.index(f"removed({identity})?") < native.index(sync)
-    if platform == "windows":
-        assert native.index("custody_io::dispose(&file)?") < native.index("removed(before.0.id)?")
+    notified = native.index(f"removed({identity})?")
+    for unlink in unlinks:
+        assert native.rindex(unlink) < notified, unlink
+    assert notified < native.index(sync)
     release = named_rust_function(
         (ROOT / "crates/iroha_core/src/sumeragi/bodies.rs").read_text(), "release")
     assert (release.index("directory.remove_regular_observed(")
@@ -718,8 +722,13 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (895, "sumeragi/runtime_availability/history.rs"),
     (896, "queue/pending_order.rs"),
     (997, "queue/pending_order.rs"),
-    (1000, "queue.rs"),
-    (1001, "queue.rs"),
+    (1016, "queue.rs"),
+    (1017, "queue.rs"),
+    (1018, "queue/pending_order.rs"),
+    (1019, "queue/pending_order.rs"),
+    (1020, "sumeragi/lanes/step.rs"),
+    (1011, "sumeragi/lanes/step.rs"),
+    (1012, "sumeragi/lanes/global.rs"),
     (890, "sumeragi/net.rs"),
     (843, "gossiper.rs"),
     (844, "gossiper.rs"),
@@ -798,6 +807,27 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC995": {"sumeragi/evidence.rs"},
         "HC998": {"sumeragi/evidence.rs"},
         "HC999": {"sumeragi/evidence/admission.rs"},
+        "HC1000": {"sumeragi/epoch_election.rs"},
+        "HC1001": {"smartcontracts/isi/staking.rs"},
+        "HC1002": {"beacon.rs"},
+        "HC1003": {"sumeragi/driver/custody.rs"},
+        "HC1004": {"sumeragi/driver/custody.rs"},
+        "HC1005": {"sumeragi/driver/custody.rs"},
+        "HC1006": {"sumeragi/driver/mod.rs"},
+        "HC1007": {"sumeragi/driver/mod.rs"},
+        "HC1008": {"sumeragi/driver/persist.rs"},
+        "HC1009": {"sumeragi/driver/mod.rs"},
+        "HC1010": {"sumeragi/records.rs"},
+        "HC1011": {"sumeragi/lanes/step.rs"},
+        "HC1012": {"sumeragi/lanes/global.rs"},
+        "HC1013": {"state.rs"},
+        "HC1014": {"state/parameter_publication.rs"},
+        "HC1015": {"state.rs"},
+        "HC1016": {"queue.rs"},
+        "HC1017": {"queue.rs"},
+        "HC1018": {"queue/pending_order.rs"},
+        "HC1019": {"queue/pending_order.rs"},
+        "HC1020": {"sumeragi/lanes/step.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)
     source = gate.REPO / "crates/iroha_core/src"
@@ -2437,7 +2467,11 @@ def test_committee_boundary_mutations_use_their_exact_production_source_owners()
         assert not gate.has_switch(identifier)
         assert not gate.has_switch(identifier, daemon=True)
     plan = (gate.REPO / "crates/iroha_core/src/sumeragi/epoch_election/plan.rs").read_text()
-    assert "let ready = prepared_committee_ready(&source, transition);" in plan
+    ready = re.sub(r"\s+", "", plan.split("let ready = ", 1)[1].split(";", 1)[0])
+    assert ready == (
+        "prepared_committee_ready(&source,transition)&&(draw.is_none()"
+        "||prepared_committee_ready(&CheckedElectionView::new(world,policy,original_budget)?,transition,))"
+    )
     assert 'cfg!(all(test, sumeragi_core_mutation = "HC102"))' in plan
     assert '#[cfg(all(test, sumeragi_core_mutation = "HC101"))]' in plan
     assert '#[cfg(all(test, sumeragi_core_mutation = "HC103"))]' in plan
@@ -3312,6 +3346,10 @@ MODEL_NAMES = {
     "DM60": "account::commitment::tests::i105_allocation_failure_preserves_the_refused_layout_and_exact_retry",
     "DM61": "sumeragi_amx::tests::sumeragi_amx_full_prepare_reclaims_only_obsolete_rows_after_host_success",
     "DM62": "sumeragi_amx::tests::sumeragi_amx_tracker_hands_off_epoch_by_epoch",
+    "DM63": "sumeragi::epoch::tests::activation_preserves_the_genesis_voting_suite",
+    "DM64": "sumeragi::epoch::tests::frozen_preparation_preserves_the_genesis_voting_suite",
+    "DM65": "sumeragi::epoch::tests::voting_upgrade_is_bound_to_the_network_and_a_single_election",
+    "DM66": "sumeragi_finality::preparation::tests::activation_and_cancellation_settle_the_exact_frozen_election",
 }
 MODEL_ALLOCATION_OBSERVER = "amx_prepare_streaming_allocations::observer_counts_all_three_allocation_routes_and_resets_after_unwind"
 
@@ -3601,6 +3639,10 @@ def model_build_script(tmp_path_factory):
     (True, "DM60", "", True, True), (False, "DM60", "", True, False),
     (True, "DM61", "", True, True), (False, "DM61", "", True, False),
     (True, "DM62", "", True, True), (False, "DM62", "", True, False),
+    (True, "DM63", "", True, True), (False, "DM63", "", True, False),
+    (True, "DM64", "", True, True), (False, "DM64", "", True, False),
+    (True, "DM65", "", True, True), (False, "DM65", "", True, False),
+    (True, "DM66", "", True, True), (False, "DM66", "", True, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM41"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM42"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM43"', False, False),
@@ -4807,14 +4849,32 @@ def test_detached_native_amx_source_has_exact_transfer_mutation_and_control():
     assert 'all(test, sumeragi_core_mutation = "HC182")' in transfer
     assert "source.bytes = None;" in transfer
     assert transfer.index("source.acquire_bytes()?") < transfer.index("self.source.take()")
-    body = (source / "sumeragi/amx/proof_tests.rs").read_text().split("fn " + name + "(", 1)[1].split("#[test]", 1)[0]
+    proof_tests = (source / "sumeragi/amx/proof_tests.rs").read_text()
+    body = named_rust_function(proof_tests, name)
+    assert body.index("challenge_pinned_archive(") < body.index("owned.complete().unwrap().unwrap()") < body.index("restore();")
+    # The original name is challenged while the detached source holds the file:
+    # Unix replaces it under the open descriptor, Windows refuses both mutations.
+    challenge = re.sub(r"\s+", "", named_rust_function(proof_tests, "challenge_pinned_archive"))
+    unix, windows = challenge.split("#[cfg(windows)]", 1)
+    windows, restore = windows.split("move||", 1)
+    assert unix.index("#[cfg(not(windows))]") < unix.index(
+        "fs::rename(archive,&retained_path).unwrap();") < unix.index(
+        "fs::write(archive,replacement).unwrap();")
+    for refusal in ["fs::rename(archive,&retained_path).unwrap_err().raw_os_error(),Some(32)",
+                    "fs::write(archive,replacement).unwrap_err().raw_os_error(),Some(32)",
+                    "assert_eq!(fs::read(archive).unwrap(),original);"]:
+        assert refusal in windows, refusal
+    assert restore.index("#[cfg(not(windows))]") < restore.index(
+        "fs::rename(&retained_path,archive).unwrap();") < restore.index(
+        "assert_eq!(fs::read(archive).unwrap(),original);")
     for obligation in ["detached AMX source must retain the exact acquired frame",
                        "drop(read)", "drop(view)", "owned.complete().unwrap_err()",
                        "detach must not retire original prefix or source charges inside the State borrow",
                        "NativeAmxRecordProofErrorV1::Admission(actual)",
                        "AllocationRefusal::Capacity", "budget.try_reserve_bytes(*requested_bytes)",
                        "owned.acquired_frame().unwrap().as_ptr()", "proof.belongs_to(&budget)",
-                       "!proof.belongs_to(&foreign)", "challenge_pinned_archive(&archive, &original_file,", "restore();",
+                       "!proof.belongs_to(&foreign)",
+                       "let restore = challenge_pinned_archive(&archive, &original_file,", "restore();",
                        "let tracker = AmxForeignInstanceV1::new(chain.instance().0,"
                        "authenticated_genesis(chain.genesis()).map(|genesis| genesis.into_parts().0).unwrap(),"
                        "iroha_data_model::sumeragi_finality::CertifiedResultScope::TairaGlobal,).unwrap();",
@@ -6013,7 +6073,7 @@ def test_committee_borrowed_generation_mutations_keep_public_transcript_work_and
     assert 'let identity = ValidatorGenerationV1::generation_id_from_committee(' in context
     assert context.index("let credentials = self.validated_credentials()?") < context.index("target validator seat is out of range") < context.index("transition_id: self.preparation.transition_id()?") < context.index("let identity")
     activation = source.split("ValidatorEpochDecisionV1::Activate => {", 1)[1].split("ValidatorEpochDecisionV1::RetainAndCancel", 1)[0]
-    assert activation.index("self.readiness.len() != preparation.committee.len()") < activation.index("outcome.beacon !=") < activation.index("|| {") < activation.index("let relation")
+    assert activation.index("self.pq_readiness.len()") < activation.index("outcome.beacon !=") < activation.index("self.readiness.len()") < activation.index("count != preparation.committee.len()") < activation.index("|| {") < activation.index("let relation")
     assert 'outcome.validate_against_generation(&preparation.generation());' in activation
     assert 'let relation = outcome.validate_against_committee(' in activation
     assert 'relation.is_err()' in activation
@@ -7532,14 +7592,21 @@ def assert_native_parent_scheduler(checked, cache, scheduler, block):
         let (bytes, value) = credit.charges.with(|| {
     """)
     scheduler("Candidate::admit", """
+        self.admit_with_input(bytes).map(|(value, _)| value)
+    """)
+    scheduler("Candidate::admit_with_input", """
+        if !std::ptr::eq(self.bytes, bytes) { return None; }
+        self.credit.admit()?;
+        Some((self.value, self.bytes))
+    """)
+    scheduler("ResultCredit::admit", """
         let remaining = core::active_decode_limits_remaining()?;
-        if !std::ptr::eq(self.bytes, bytes)
-            || remaining.max_nesting_depth() < self.credit.limits.max_nesting_depth()
-            || remaining.max_field_bytes() < self.credit.limits.max_field_bytes()
-            || remaining.max_sequence_elements() < self.credit.limits.max_sequence_elements()
+        if remaining.max_nesting_depth() < self.limits.max_nesting_depth()
+            || remaining.max_field_bytes() < self.limits.max_field_bytes()
+            || remaining.max_sequence_elements() < self.limits.max_sequence_elements()
         { return None; }
-        self.credit.charges.charge_to_active().ok()?;
-        Some(self.value)
+        self.charges.charge_to_active().ok()?;
+        Some(())
     """)
 
 
@@ -7637,8 +7704,11 @@ def test_original_native_decoder_rejects_broken_handoffs(link):
     ("scheduler", "SignedBlock::decode_fields(bytes, &mut destination)"),
     ("scheduler", "ResultCredit::reserve(tail.len(), limits, workers)"),
     ("scheduler", "norito::codec::verify_exact_payload(&resident.result, field.bytes())"),
+    ("scheduler", "self.admit_with_input(bytes)"),
     ("scheduler", "std::ptr::eq(self.bytes, bytes)"),
-    ("scheduler", "self.credit.charges.charge_to_active()"),
+    ("scheduler", "self.credit.admit()?"),
+    ("scheduler", "Some((self.value, self.bytes))"),
+    ("scheduler", "self.charges.charge_to_active()"),
 ])
 def test_original_native_decoder_rejects_substituted_parent_witness(owner, link):
     sources = native_parent_sources()
@@ -7734,12 +7804,12 @@ def test_native_cursor_output_retention_has_original_owner_and_causal_control():
     assert "ProofError::Deferred(_)" in mutation and "self.projecting = None;" in mutation
     compact = re.sub(r"\s+", "", source)
     for obligation in (
-        "projecting: Option<OutputRead>", "original.finish_output(view, budget, deadline, current, typed)?",
+        "projecting: Option<OutputRead>", "original.finish_output(view, budget, deadline, current, observation)?",
         "if original.native_height == target", "drop(completed)",
         "checkpoint: Option<SumeragiFinalityCheckpoint>", "carrier: Option<Carrier>",
         "admit_verification_slot(budget).map_err(ProofError::from)?",
-        "if !typed { return coherent_height(view).map(Cut::Continue); }",
-        "let cut = captured_cut(view, typed)?;",
+        "if matches!(observation, Observation::Current | Observation::Historical(_)) { return coherent_height(view).map(Cut::Continue); }",
+        "let cut = captured_cut(view, observation)?;",
         "let captured = match cut { Cut::Continue(count) => count, Cut::Break(cut) => cut.height, };",
         "if captured != current", "authenticated.block().hash() != *hash",
         "Ok(match cut { Cut::Continue(_) => None, Cut::Break(cut) => Some(cut), })",

@@ -238,6 +238,18 @@ selection and private dataspace commands. Explicit artifact generation uses
 covers generated bundles and Docker Compose. Current runtime and release gates
 remain tracked in the [developer goals](./specs/kagami_mochi_devex_goals.md).
 
+For a disposable four-validator smoke test, run
+`scripts/deploy_localnet.sh --release --smoke-transfer`. It generates fresh
+development keys, checks all validator configs, waits for a committed block on
+each peer, verifies XOR, then registers a recipient and transfers one unit.
+Stop it with the generated `stop.sh`. Use `--no-build` with matching prebuilt
+binaries or `--seed` for reproducible development fixtures. Operator-signed
+networks use the [Kagami genesis tools](./crates/iroha_kagami/README.md).
+
+`scripts/check_docker_compose.sh <local-image>` checks the three development
+snapshots and runs a fresh four-validator bundle prepared by the same image.
+It requires Docker Compose v2 on Linux and removes its temporary project on exit.
+
 For daemon-specific native deployment steps, see [`crates/irohad/README.md`](./crates/irohad/README.md).
 
 ## API and Observability

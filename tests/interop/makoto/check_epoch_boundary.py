@@ -38,7 +38,7 @@ def check(binary, source, work, timeout, expected_committees=None, *, expect_ret
         assert [(r["epoch"], r["seats"]) for r in rust] == expected_committees
     expected = [{key: row[key] for key in ("height", "core_hash", "result")} for row in rust]
     heights = [v["height"] for v in expected]
-    assert heights in ([2, 3, 4], [2, 3, 4, 5, 6, 7])
+    assert heights in [list(range(2, last + 1)) for last in (4, 7, 10)]
     nominated = json.loads(checkpoint.read_text())
     # Keep the future entry individually well-formed, including the old validators'
     # genuine credentials, while attempting to extend their authority without H3.
@@ -65,7 +65,10 @@ def check(binary, source, work, timeout, expected_committees=None, *, expect_ret
     print(f"Executed-wire replay matched through H{last} and refused a truncated H{last}.",
           flush=True)
 
-    record = archive / "00000000000000000004.sync"
+    # The new preparation epoch keeps the original roster through H6.
+    # Older 4→7→4 exports already changed seat count at H4.
+    challenge = 7 if last >= 7 and rust[2]["seats"] == rust[0]["seats"] else 4
+    record = archive / f"{challenge:020d}.sync"
     with record.open("rb") as stream:
         length, = struct.unpack("<I", stream.read(4))
         stream.seek(length, 1)
@@ -75,22 +78,22 @@ def check(binary, source, work, timeout, expected_committees=None, *, expect_ret
     incumbent = (source / "old-roster-response.nrt").read_bytes()
     assert len(certified) == response_size == len(incumbent)
     # Both Rust signatures use the first quorum in canonical key order on the
-    # same H4 vote. Retention preserves these exact keys and signature bytes.
+    # same vote. Retention preserves these exact keys and signature bytes.
     retained = certified == incumbent
     if expect_retention is not None:
-        assert retained == expect_retention, "unexpected incumbent quorum at H4"
+        assert retained == expect_retention, f"unexpected incumbent quorum at H{challenge}"
     if retained:
-        print("The certified H4 matched the retained committee's signed response.", flush=True)
+        print(f"The certified H{challenge} matched the retained committee's signed response.", flush=True)
     else:
         changed = work / "expired-keys"
         shutil.copytree(archive, changed)
         with (changed / record.name).open("r+b") as stream:
             stream.seek(response_at)
             stream.write(incumbent)
-        replay(binary, checkpoint, changed, 5, expected[:2], timeout)
-        print("Native Makoto rejected H4 signed by the former committee's quorum.", flush=True)
+        replay(binary, checkpoint, changed, 5, expected[:challenge - 2], timeout)
+        print(f"Native Makoto rejected H{challenge} signed by the former committee's quorum.", flush=True)
 
-    successors = [4, 7] if heights[-1] == 7 else [4]
+    successors = range(4, last + 1, 3)
     for height in successors:
         altered = work / f"altered-boundary-{height}"
         shutil.copytree(archive, altered)
@@ -128,13 +131,14 @@ def main():
                            cwd=ROOT, check=True)
             print(f"Checking {incumbent} to {successor} validators.", flush=True)
             check(peer, source, case, args.timeout,
-                  [(0, incumbent), (0, incumbent), (1, successor)], expect_retention=False)
+                  [(0, incumbent)] * 2 + [(1, incumbent)] * 3 + [(2, successor)],
+                  expect_retention=False)
         case = work / "four-seven-four"
         case.mkdir()
         source = case / "rust"
         subprocess.run([args.oracle, source, "rotate"], cwd=ROOT, check=True)
         print("Checking two consecutive activations from the signed genesis.", flush=True)
-        check(peer, source, case, args.timeout, [(0, 4), (0, 4), (1, 7), (1, 7), (1, 7), (2, 4)],
+        check(peer, source, case, args.timeout, [(0, 4)] * 2 + [(1, 4)] * 3 + [(2, 7)] * 3 + [(3, 4)],
               expect_retention=False)
         case = work / "retained-four"
         case.mkdir()

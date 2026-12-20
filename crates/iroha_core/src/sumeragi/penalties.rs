@@ -30,11 +30,16 @@ use iroha_allocation::{
     AllocationBudget, AllocationCharge, AllocationRefusal, AllocationReservation, ChargedBuffer,
     ChargedBufferFromChargeError, PrepaidBufferError,
 };
+use iroha_config::parameters::defaults::nexus::storage::{
+    CONSENSUS_EVIDENCE_PENDING_BLS_KEY_BYTES, CONSENSUS_EVIDENCE_PENDING_ML_DSA_KEY_BYTES,
+};
 use iroha_crypto::{ChargedPublicKey, Hash, PublicKey, PublicKeyAllocationError};
 use iroha_data_model::{
     block::{
         BlockHeader,
-        consensus::{EvidencePenaltyStatus, EvidenceScope, PublicLaneStakingPolicyError},
+        consensus::{
+            EvidenceOffender, EvidencePenaltyStatus, EvidenceScope, PublicLaneStakingPolicyError,
+        },
     },
     consensus::{
         NposConsensusEffects, NposConsensusSlashAction, NposMarkConsensusEvidenceAppliedAction,
@@ -321,27 +326,56 @@ fn consensus_penalty_is_due(
         .checked_add(slashing_delay)
         .is_some_and(|eligible_height| eligible_height <= current_height)
 }
-/// Exact allocation made when a compact public key is cloned into pending
-/// penalty metadata. `PublicKeyCompact` stores one algorithm tag and the
-/// borrowed payload in a `ConstVec<u8>` backed by `Box<[u8]>`.
+/// Measure the original compact owner without cloning or re-parsing the key.
+/// Native evidence verification already authenticated it against its committee.
 fn pending_peer_key_layout(peer: &PeerId) -> Result<Layout, EvidencePreparationError> {
-    let (algorithm, payload) = peer
-        .public_key()
-        .try_to_bytes()
+    let key = peer.public_key();
+    let (algorithm, payload) = key
+        .borrowed_parts()
         .map_err(|_| EvidencePreparationError::Invariant)?;
-    let bytes = payload
-        .len()
-        .checked_add(1)
-        .ok_or(EvidencePreparationError::Admission(
-            AllocationRefusal::DemandOverflow,
-        ))?;
-    if algorithm != iroha_crypto::Algorithm::BlsNormal
-        || bytes != iroha_config::parameters::defaults::nexus::storage::CONSENSUS_EVIDENCE_PENDING_PEER_KEY_BYTES
-    {
+    let expected = match algorithm {
+        iroha_crypto::Algorithm::BlsNormal => CONSENSUS_EVIDENCE_PENDING_BLS_KEY_BYTES,
+        iroha_crypto::Algorithm::MlDsa => CONSENSUS_EVIDENCE_PENDING_ML_DSA_KEY_BYTES,
+        _ => return Err(EvidencePreparationError::Invariant),
+    };
+    let layout = key.retained_allocation_layout();
+    if layout.size() != expected || payload.iter().all(|byte| *byte == 0) {
         return Err(EvidencePreparationError::Invariant);
     }
-    Layout::array::<u8>(bytes)
-        .map_err(|_| EvidencePreparationError::Admission(AllocationRefusal::DemandOverflow))
+    Ok(layout)
+}
+
+/// Enforce the same homogeneous committee bounds used to size the preparation
+/// pool. Different records can come from different committees and suites.
+fn pending_offender_key_bytes(
+    offenders: &[EvidenceOffender],
+) -> Result<usize, EvidencePreparationError> {
+    use iroha_sumeragi::types::{MAX_COMMITTEE_SIZE, MAX_ML_DSA_SIGNATURES};
+    const _: () =
+        assert!(MAX_ML_DSA_SIGNATURES == iroha_model_base::topology::MAX_VALIDATORS_PER_HEIGHT);
+    let Some((first, rest)) = offenders.split_first() else {
+        return Ok(0);
+    };
+    let layout = pending_peer_key_layout(&first.peer_id)?;
+    let limit = match layout.size() {
+        CONSENSUS_EVIDENCE_PENDING_BLS_KEY_BYTES => MAX_COMMITTEE_SIZE,
+        CONSENSUS_EVIDENCE_PENDING_ML_DSA_KEY_BYTES => MAX_ML_DSA_SIGNATURES,
+        _ => return Err(EvidencePreparationError::Invariant),
+    };
+    if offenders.len() > limit {
+        return Err(EvidencePreparationError::Invariant);
+    }
+    for offender in rest {
+        if pending_peer_key_layout(&offender.peer_id)? != layout {
+            return Err(EvidencePreparationError::Invariant);
+        }
+    }
+    offenders
+        .len()
+        .checked_mul(layout.size())
+        .ok_or(EvidencePreparationError::Admission(
+            AllocationRefusal::DemandOverflow,
+        ))
 }
 
 /// Parent-state derivation of native evidence penalties and exact custody effects.
@@ -437,14 +471,11 @@ impl<'a> PenaltyApplier<'a> {
                 .ok_or(EvidencePreparationError::Admission(
                     AllocationRefusal::DemandOverflow,
                 ))?;
-            for offender in &record.attribution.offenders {
-                let peer = &offender.peer_id;
-                peer_key_bytes = peer_key_bytes
-                    .checked_add(pending_peer_key_layout(peer)?.size())
-                    .ok_or(EvidencePreparationError::Admission(
-                        AllocationRefusal::DemandOverflow,
-                    ))?;
-            }
+            peer_key_bytes = peer_key_bytes
+                .checked_add(pending_offender_key_bytes(&record.attribution.offenders)?)
+                .ok_or(EvidencePreparationError::Admission(
+                    AllocationRefusal::DemandOverflow,
+                ))?;
         }
         let mut pending =
             ChargedBuffer::new(due_count, budget).map_err(EvidencePreparationError::from)?;
@@ -1511,6 +1542,10 @@ mod tests {
     /// Component evidence below remains explicit fixture prestate; no retired sidecar
     /// substitutes for the native committed authority required by monetary execution.
     fn native_penalty_state() -> State {
+        native_penalty_state_with_keys(&roster_keys())
+    }
+
+    fn native_penalty_state_with_keys(keys: &[KeyPair]) -> State {
         use crate::sumeragi::{startup, test_chain::signed_genesis_fixture_for_state};
         use iroha_data_model::{
             Registrable as _,
@@ -1522,15 +1557,34 @@ mod tests {
         };
         use iroha_model_base::chain::ChainId;
 
-        let key = KeyPair::try_from_seed(vec![0xEF; 32], Algorithm::Ed25519).unwrap();
+        // This fixture registers a separate stake account for each peer using
+        // its voting key. Admit that account algorithm in the signed policy
+        // alongside the Ed25519 escrow and slash sink before executing H1.
+        let (genesis_algorithm, signing_policy) =
+            if keys[0].public_key().try_algorithm() == Ok(Algorithm::MlDsa) {
+                (
+                    Algorithm::MlDsa,
+                    iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                        Algorithm::Ed25519,
+                        Algorithm::MlDsa,
+                    ])
+                    .expect("explicit ML-DSA penalty fixture policy"),
+                )
+            } else {
+                (
+                    Algorithm::Ed25519,
+                    crate::sumeragi::test_chain::crypto_fixture_policy(),
+                )
+            };
+        let key = KeyPair::try_from_seed(vec![0xEF; 32], genesis_algorithm).unwrap();
         let authority = AccountId::new(key.public_key().clone());
         let chain_id = ChainId::from("native-penalty-custody-fixture");
-        let validators = roster_keys()
+        let validators = keys
             .iter()
             .map(|key| {
                 (
                     PeerId::new(key.public_key().clone()),
-                    iroha_crypto::bls_normal_pop_prove(key.private_key()).unwrap(),
+                    iroha_crypto::consensus_pop_prove(key.private_key()).unwrap(),
                 )
             })
             .collect::<Vec<_>>();
@@ -1562,6 +1616,7 @@ mod tests {
                     ..SumeragiNposParameters::default()
                 }),
                 policy.clone(),
+                signing_policy.clone(),
             ),
             |network| {
                 let world = World::with(
@@ -1632,7 +1687,7 @@ mod tests {
                 .get()
                 .require_crypto_policy()
                 .unwrap(),
-            &crate::sumeragi::test_chain::crypto_fixture_policy()
+            &signing_policy
         );
         state
     }
@@ -1664,10 +1719,13 @@ mod tests {
     }
 
     fn roster_keys() -> Vec<KeyPair> {
+        roster_keys_for(Algorithm::BlsNormal)
+    }
+    fn roster_keys_for(algorithm: Algorithm) -> Vec<KeyPair> {
         let mut keys = (0_u8..4)
             .map(|index| {
-                KeyPair::try_from_seed(vec![0xD0 + index; 32], Algorithm::BlsNormal)
-                    .expect("deterministic penalty-roster BLS key")
+                KeyPair::try_from_seed(vec![0xD0 + index; 32], algorithm)
+                    .expect("deterministic penalty-roster key")
             })
             .collect::<Vec<_>>();
         keys.sort_by(|left, right| left.public_key().cmp(right.public_key()));
@@ -1682,11 +1740,20 @@ mod tests {
     /// Signed native proof used only as explicit prestate for the penalty kernel.
     /// Native admission and restored attribution are tested against actual history separately.
     pub(super) fn fixture_vote_evidence(signer: ValidatorIndex, view: u64) -> Evidence {
+        fixture_vote_evidence_with_keys(signer, view, &roster_keys())
+    }
+    fn fixture_vote_evidence_with_keys(
+        signer: ValidatorIndex,
+        view: u64,
+        keys: &[KeyPair],
+    ) -> Evidence {
         use iroha_sumeragi::{
+            crypto::Signer as _,
             message::{Evidence as NativeEvidence, Vote, VoteKind},
             types::{EpochId, Hash32, Signature as NativeSignature},
         };
-        let keys = roster_keys();
+        let signing_key = crate::sumeragi::crypto::KeyPairSigner::new(&keys[signer as usize])
+            .expect("canonical penalty-roster signer");
         let vote = |seed: u8| {
             let mut vote = Vote {
                 kind: VoteKind::Prepare,
@@ -1702,13 +1769,9 @@ mod tests {
                 signer,
                 sig: NativeSignature([0; iroha_sumeragi::types::SIGNATURE_LEN]),
             };
-            vote.sig = NativeSignature(
-                iroha_crypto::bls::consensus::sign_preimage(
-                    keys[signer as usize].private_key(),
-                    &vote.preimage(),
-                )
-                .expect("canonical native vote signature"),
-            );
+            vote.sig = signing_key
+                .sign(&vote.preimage())
+                .expect("canonical native vote signature");
             vote
         };
         Evidence::from_native(&NativeEvidence::VoteEquivocation(vote(0x31), vote(0x32))).unwrap()
@@ -1725,6 +1788,14 @@ mod tests {
         evidence: Evidence,
         recorded_at_height: u64,
     ) -> Hash {
+        insert_evidence_with_keys(state, evidence, recorded_at_height, &roster_keys())
+    }
+    fn insert_evidence_with_keys(
+        state: &State,
+        evidence: Evidence,
+        recorded_at_height: u64,
+        keys: &[KeyPair],
+    ) -> Hash {
         let key = evidence_key(&evidence);
         let iroha_sumeragi::message::Evidence::VoteEquivocation(first, _) =
             evidence.decode_native().unwrap()
@@ -1738,10 +1809,10 @@ mod tests {
             epoch: first.epoch.epoch,
             context_id: first.epoch.context.0,
             authority_generation: [0x44; 32],
-            offenders: vec![iroha_data_model::block::consensus::EvidenceOffender {
+            offenders: vec![EvidenceOffender {
                 lane_stake: None,
                 signer: first.signer,
-                peer_id: roster()[first.signer as usize].clone(),
+                peer_id: PeerId::new(keys[first.signer as usize].public_key().clone()),
             }],
             safety_violation: false,
         };
@@ -2019,8 +2090,9 @@ mod tests {
                     Quantity,
                     Option<Quantity>,
                 )>()
-                // Four aggregate charges per group, including zero magnitudes.
-                + 8 * std::mem::size_of::<iroha_allocation::AllocationCharge>()
+                // Account IDs are inline. Each group owns four aggregate charges,
+                // including zero magnitudes.
+                + 8 * std::mem::size_of::<AllocationCharge>()
                 // Both groups retain their bonded, self and exposure limbs;
                 // only the first group has a nonzero pending magnitude.
                 + 7 * std::mem::size_of::<usize>()
@@ -2043,6 +2115,9 @@ mod tests {
             .cloned()
             .expect("accepted source share");
         let budget = state.stake_index_budget();
+        validator
+            .for_each_admission_clone_layout(|_| panic!("inline ID requested a nested charge"))
+            .expect("fixture validator has a canonical identity");
         // One self-bonded share and group, with three single-word magnitudes
         // and no pending unbonds, must fit the configured minimum exactly.
         let backing =
@@ -2564,23 +2639,18 @@ mod tests {
                 .unwrap();
         let demand = ValidatorMapDemand::from_world(&view).unwrap();
         assert_eq!(demand.rows, 1);
-        assert_eq!(
-            demand.nested_bytes,
-            original
-                .peer_id
-                .public_key()
-                .retained_allocation_layout()
-                .size()
-        );
+        // The locator stores the account ID and peer charge inline. Only
+        // the actual peer key bytes need an independent allocation.
+        let peer_bytes = original
+            .peer_id
+            .public_key()
+            .retained_allocation_layout()
+            .size();
+        assert_eq!(demand.nested_bytes, peer_bytes);
         let required = demand.retained_bytes().unwrap();
         assert_eq!(
             required,
-            std::mem::size_of::<ValidatorLocator>()
-                + original
-                    .peer_id
-                    .public_key()
-                    .retained_allocation_layout()
-                    .size()
+            std::mem::size_of::<ValidatorLocator>() + peer_bytes
         );
         let budget = AllocationBudget::new(required);
         let held = budget.try_reserve_bytes(1).unwrap();
@@ -3177,6 +3247,117 @@ mod tests {
                 assert_eq!(budget.reserved_bytes(), 0);
             }
         }
+    }
+
+    #[test]
+    fn pending_penalty_peer_keys_require_one_supported_committee_per_record() {
+        use iroha_sumeragi::types::{MAX_COMMITTEE_SIZE, MAX_ML_DSA_SIGNATURES};
+        let offender = |algorithm| {
+            let key = KeyPair::try_from_seed(vec![0xCA; 32], algorithm).unwrap();
+            EvidenceOffender {
+                lane_stake: None,
+                signer: 0,
+                peer_id: PeerId::new(key.public_key().clone()),
+            }
+        };
+        assert_eq!(pending_offender_key_bytes(&[]).unwrap(), 0);
+        for (suite, limit, bytes) in [
+            (Algorithm::BlsNormal, MAX_COMMITTEE_SIZE, 49),
+            (Algorithm::MlDsa, MAX_ML_DSA_SIGNATURES, 1_953),
+        ] {
+            // Repeated peers isolate the allocation bound from proof authentication.
+            let rows = vec![offender(suite); limit + 1];
+            let allocations = crate::test_allocations::allocations_during(|| {
+                assert_eq!(
+                    pending_offender_key_bytes(&rows[..limit]).unwrap(),
+                    limit * bytes
+                );
+                assert!(matches!(
+                    pending_offender_key_bytes(&rows),
+                    Err(EvidencePreparationError::Invariant)
+                ));
+            });
+            assert_eq!(allocations, 0);
+        }
+        let mixed = [offender(Algorithm::BlsNormal), offender(Algorithm::MlDsa)];
+        assert!(matches!(
+            pending_offender_key_bytes(&mixed),
+            Err(EvidencePreparationError::Invariant)
+        ));
+        for algorithm in [Algorithm::Ed25519, Algorithm::MlDsa87] {
+            assert!(matches!(
+                pending_peer_key_layout(&offender(algorithm).peer_id),
+                Err(EvidencePreparationError::Invariant)
+            ));
+        }
+        let mut discarded = mixed[1].peer_id.public_key().clone();
+        discarded.zeroize_for_confidential_discard();
+        assert!(matches!(
+            pending_peer_key_layout(&PeerId::new(discarded)),
+            Err(EvidencePreparationError::Invariant)
+        ));
+    }
+
+    #[test]
+    fn pending_penalty_ml_dsa_custody_retries_and_slashes_the_original_signer() {
+        let keys = roster_keys_for(Algorithm::MlDsa);
+        let state = native_penalty_state_with_keys(&keys);
+        let evidence = fixture_vote_evidence_with_keys(1, 0, &keys);
+        let due = insert_evidence_with_keys(&state, evidence, 1, &keys);
+        let offender = PeerId::new(keys[1].public_key().clone());
+        let budget = state.evidence_preparation_budget();
+        let baseline = budget.reserved_bytes();
+        let bytes = std::mem::size_of::<PendingPenaltyEvidence>() + 1_953;
+        {
+            let view = state.view();
+            let snapshot =
+                || PenaltyApplier::parent_snapshot(&view, 2, budget, state.stake_index_budget());
+            let held = budget
+                .try_reserve_bytes(budget.limit_bytes() - baseline - bytes + 1)
+                .unwrap();
+            let error = snapshot().err().expect("one byte short of the ML-DSA key");
+            assert!(matches!(
+                error.downcast_ref::<EvidencePreparationError>(),
+                Some(EvidencePreparationError::Admission(
+                    AllocationRefusal::Capacity {
+                        requested_bytes: 1_953,
+                        ..
+                    }
+                ))
+            ));
+            drop(error);
+            drop(held);
+            assert_eq!(budget.reserved_bytes(), baseline);
+            let pending = snapshot().expect("retry the same signed evidence after release");
+            assert_eq!(budget.reserved_bytes(), baseline + bytes);
+            let row = &pending.pending.as_slice()[0].0;
+            assert_eq!(row.0, due);
+            let (signer, retained, _, charge) = row.5.as_ref().unwrap();
+            assert_eq!(*signer, 1);
+            assert_eq!(retained, &offender);
+            assert!(charge.belongs_to(budget));
+            assert_eq!(
+                charge.layout(),
+                retained.public_key().retained_allocation_layout()
+            );
+        }
+        assert_eq!(budget.reserved_bytes(), baseline);
+
+        let validator = add_validator_record(&state, &offender);
+        let (actions, _index) = PenaltyApplier::new(&state, None)
+            .derive_npos_penalty_actions(&penalty_header(2))
+            .expect("signed ML-DSA evidence produces a deterministic penalty");
+        assert!(actions.as_slice().iter().any(|action| matches!(
+            action,
+            NposPenaltyAction::ConsensusSlash(slash)
+                if slash.evidence_key == due && slash.signer == 1
+                    && slash.peer_id == offender && slash.validator == validator
+        )));
+        assert!(actions.as_slice().iter().any(|action| matches!(
+            action,
+            NposPenaltyAction::MarkConsensusEvidenceApplied(mark)
+                if mark.evidence_key == due && mark.height == 2
+        )));
     }
 
     #[test]
@@ -4586,7 +4767,6 @@ mod tests {
 
     #[test]
     fn action_demand_reserves_one_marker_slot_per_retained_record() {
-        use iroha_data_model::block::consensus::EvidenceOffender;
         let mut state = native_penalty_state();
         install_one_block_delay_npos(&mut state);
         let key = insert_evidence(&state, fixture_vote_evidence(1, 0), 1);

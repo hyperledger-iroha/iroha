@@ -1,6 +1,8 @@
 //! Both-image source/inverse rules and original four-reader custody.
 use super::*;
-use crate::state::authority_registry::borrowed_controller_work::unassigned_curve_account;
+use crate::state::authority_registry::borrowed_controller_work::{
+    unassigned_curve_account, unknown_account_commitment,
+};
 use crate::{
     state::contract_subject_validation::test_support::*, test_allocations::allocations_during,
 };
@@ -257,9 +259,11 @@ fn malformed_subject_envelopes_and_nested_owner_comparisons_remain_allocation_fr
         MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 1).unwrap(),
     ];
     let multi = AccountId::new_multisig(MultisigPolicy::new(1, members).unwrap());
-    // A well-shaped ID with an unassigned curve is not a contract subject.
-    let unknown = unassigned_curve_account();
-    for subject in [unknown, multi.clone()] {
+    for subject in [
+        unassigned_curve_account(),
+        unknown_account_commitment(),
+        multi.clone(),
+    ] {
         let mut world = world();
         let mut bad = binding();
         bad.subject = subject;

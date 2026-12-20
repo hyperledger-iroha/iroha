@@ -21,7 +21,7 @@ use iroha_data_model::{
     parameter::system::ConsensusMode,
     sumeragi_amx::{
         AmxDebitApprovalProofV1, AmxDebitApprovalV1, AmxLegV1, AmxOutcomeV1, AmxTransactionV1,
-        AmxTransferLegV1,
+        AmxTransferLegV1, AmxVoteV1,
     },
     sumeragi_finality::{
         SignedGenesisPinsV1, SumeragiFinalityVerifier, authenticate_signed_genesis_v1,
@@ -61,6 +61,14 @@ pub const FINALITY_READ_BOUND: Duration = Duration::from_secs(60);
 
 // Fixed principal terms shared by the successful intent and its independent bank audits.
 pub(crate) const LEG_AMOUNTS: [u32; 2] = [125, 250];
+
+/// Signed expiry, in seconds after the intent, for every case whose decision must
+/// come from the banks' votes rather than from `ExpireAmxV1`. It exceeds the sum of
+/// the phase deadlines that may run before Global consumes the deciding vote, so a
+/// slow host fails at the phase that overran. A shorter expiry could instead let
+/// signed time pass first, and Global would then correctly abort a case that expects
+/// Commit or a bank refusal. It stays inside the admitted Begin window.
+pub(crate) const VOTED_DECISION_EXPIRY_SECS: u64 = 3_600;
 
 /// Read one finality proof, backing off on the node's bounded query-capacity refusals.
 pub async fn finality_proof(
@@ -203,9 +211,78 @@ pub struct CarrierReceipt {
     pub(crate) wire: iroha_crypto::Hash,
 }
 
+// Bind the bank's write witness to the exact independently observed execution.
+// Input order matters even when Prepare and Settle share one certified block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrepareSource {
+    block_hash: [u8; 32],
+    result: [u8; 32],
+    after_delivery: bool,
+}
+
+impl PrepareSource {
+    fn check_late_vote(
+        self,
+        block_hash: [u8; 32],
+        result: [u8; 32],
+        vote: AmxVoteV1,
+        effects: [u8; 32],
+    ) -> Result<()> {
+        ensure!(
+            (block_hash, result) == (self.block_hash, self.result),
+            "late Prepared must prove the original bank Prepare block and result"
+        );
+        // This fixture has a funded leg and an unchanged direct owner grant.
+        let expected = if self.after_delivery {
+            AmxVoteV1::No
+        } else {
+            AmxVoteV1::Yes(effects)
+        };
+        ensure!(
+            vote == expected,
+            "late vote disagrees with bank execution order"
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn late_vote_binds_the_bank_result_and_order_of_abort_and_prepare() {
+    let source = PrepareSource {
+        block_hash: [1; 32],
+        result: [2; 32],
+        after_delivery: true,
+    };
+    let effects = [3; 32];
+    let check =
+        |source: PrepareSource, vote| source.check_late_vote([1; 32], [2; 32], vote, effects);
+    assert!(check(source, AmxVoteV1::No).is_ok());
+    assert!(check(source, AmxVoteV1::Yes(effects)).is_err());
+    for changed in [
+        PrepareSource {
+            block_hash: [4; 32],
+            ..source
+        },
+        PrepareSource {
+            result: [4; 32],
+            ..source
+        },
+    ] {
+        assert!(check(changed, AmxVoteV1::No).is_err());
+    }
+    let first = PrepareSource {
+        after_delivery: false,
+        ..source
+    };
+    assert!(check(first, AmxVoteV1::Yes(effects)).is_ok());
+    assert!(check(first, AmxVoteV1::Yes([4; 32])).is_err());
+    assert!(check(first, AmxVoteV1::No).is_err());
+}
+
 #[derive(PartialEq, Eq)]
 pub struct ExchangeReceipt {
     pub(crate) preparations: [Option<CarrierReceipt>; 2],
+    pub(crate) prepare_sources: [Option<PrepareSource>; 2],
     pub(crate) deliveries: [Option<CarrierReceipt>; 2],
     pub(crate) decisions: [Option<iroha_data_model::sumeragi_amx::AmxCertifiedBlockV1>; 2],
     pub(crate) results: [Option<
@@ -215,10 +292,11 @@ pub struct ExchangeReceipt {
 }
 
 #[derive(Clone, Copy)]
-pub enum GlobalProgress<'a> {
+pub(crate) enum GlobalProgress<'a> {
     FirstYes,
     Refusal(&'a [u8]),
     Expiry,
+    LateSecondVote(PrepareSource),
 }
 
 // Observer publishes a decision only after verifying a successful Settle for this
@@ -320,6 +398,26 @@ fn first_escrow_balance_must_finish_within_its_observation_deadline() -> Result<
     )?;
     let late = require_timely_approval(tokio::time::Instant::now(), None, context).unwrap_err();
     assert_eq!(late.to_string(), context);
+    Ok(())
+}
+
+#[test]
+fn voted_decision_expiry_outlasts_the_refusal_phases_within_the_admitted_window() -> Result<()> {
+    let window = iroha_data_model::sumeragi_amx::amx_max_time_window_ms(CADENCE_MS)
+        .map_err(|error| eyre!("{error:?}"))?;
+    ensure!(
+        VOTED_DECISION_EXPIRY_SECS * 1_000 < window,
+        "Global admission refuses a Begin whose expiry exceeds its time window"
+    );
+    // The quorum-loss refusal has the longest bounded path before Global consumes
+    // the deciding vote: three 180 s submissions (concurrent approvals, Begin and
+    // the regrant), two 120 s root restarts, a 120 s service pause and restart,
+    // two 90 s escrow reads, the 120 s interruption and two 240 s Global reads.
+    let refusal_phases = 3 * 180 + 2 * 120 + 2 * 120 + 2 * 90 + 120 + 2 * 240;
+    ensure!(
+        VOTED_DECISION_EXPIRY_SECS > refusal_phases,
+        "signed time must not expire inside the phase deadlines it is meant to outlast"
+    );
     Ok(())
 }
 
@@ -674,11 +772,17 @@ impl Exchange {
                         if !settlement_decision_ready(bank, outcome, observer.decision)? {
                             continue;
                         }
-                        if outcome == AmxOutcomeV1::Commit {
+                        // All observed banks in this fixture have an authorized Begin
+                        // delivery. A held Abort alone can already have final balances
+                        // while the original Prepare is still in flight.
+                        if observer.preparation.is_none() {
                             ensure!(
-                                observer.preparation.is_some(),
+                                outcome == AmxOutcomeV1::Abort,
                                 "Commit requires a successful original Prepare on this bank"
                             );
+                            unavailable[bank] =
+                                "awaiting authorized Prepare after held Abort".into();
+                            continue;
                         }
                         // Keep reading finality on both roots. Only an unchanged
                         // certified header and result can reuse the World proof.
@@ -750,6 +854,9 @@ impl Exchange {
                     {
                         let receipt = ExchangeReceipt {
                             preparations: std::array::from_fn(|bank| observers[bank].preparation),
+                            prepare_sources: std::array::from_fn(|bank| {
+                                observers[bank].prepare_source
+                            }),
                             deliveries: std::array::from_fn(|bank| observers[bank].delivery),
                             decisions: std::array::from_fn(|bank| {
                                 observers[bank].decision_source.clone()
@@ -873,7 +980,8 @@ impl Exchange {
     ) -> Result<iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock> {
         use iroha_data_model::{
             isi::sumeragi_amx::{ExpireAmxV1, RelayAmxPreparedV1},
-            sumeragi_amx::{AmxRecordV1, AmxVoteV1},
+            sumeragi_amx::{AmxForeignInstanceV1, AmxRecordV1, native_transfer_effects_hash},
+            sumeragi_finality::authenticated_genesis,
             transaction::Executable,
         };
         let root = &self.roots[0];
@@ -901,6 +1009,8 @@ impl Exchange {
                                     AmxRecordV1::Prepared(prepared) if prepared.tx == tx && prepared.participant == DATASPACES[0] && matches!(&prepared.vote, AmxVoteV1::Yes(_)))),
                                 GlobalProgress::Refusal(_) => instruction.as_any().downcast_ref::<RelayAmxPreparedV1>().is_some_and(|value| matches!(&value.proof.record,
                                     AmxRecordV1::Prepared(prepared) if prepared.tx == tx && prepared.participant == DATASPACES[1] && matches!(&prepared.vote, AmxVoteV1::No))),
+                                GlobalProgress::LateSecondVote(_) => instruction.as_any().downcast_ref::<RelayAmxPreparedV1>().is_some_and(|value| matches!(&value.proof.record,
+                                    AmxRecordV1::Prepared(prepared) if prepared.tx == tx && prepared.participant == DATASPACES[1])),
                             }
                         });
                         if !selected { continue; }
@@ -917,7 +1027,26 @@ impl Exchange {
                             ensure!(signed.encode_wire_v1()? == original, "bank refusal must recover the exact original signed carrier");
                         }
                         ensure!(block.height() < transaction.deadline, "Global progress must precede the height deadline");
-                        if matches!(progress, GlobalProgress::Expiry) {
+                        if let GlobalProgress::LateSecondVote(source) = progress {
+                            // Global ignores votes after a decision. A successful relay
+                            // alone therefore cannot authenticate this bank's vote.
+                            ensure!(time >= transaction.expires_at_ms, "late vote preceded expiry");
+                            signed.verify_signature()?;
+                            let relay = instructions[0].as_any().downcast_ref::<RelayAmxPreparedV1>()
+                                .ok_or_else(|| eyre!("missing late Prepared"))?;
+                            let AmxRecordV1::Prepared(prepared) = &relay.proof.record else {
+                                return Err(eyre!("missing late bank vote"));
+                            };
+                            let bank = &self.roots[2];
+                            let verified = AmxForeignInstanceV1::new(
+                                bank.instance,
+                                authenticated_genesis(&bank.network.genesis().0)?.into_parts().0,
+                                bank.scope.into(),
+                            )?.verify_record(&relay.proof)?;
+                            let leg = transaction.leg(DATASPACES[1]).ok_or_else(|| eyre!("missing bank B leg"))?;
+                            let effects = native_transfer_effects_hash(&norito::decode_canonical(&leg.payload)?)?;
+                            source.check_late_vote(verified.block_hash, verified.result, prepared.vote, effects)?;
+                        } else if matches!(progress, GlobalProgress::Expiry) {
                             ensure!(time >= transaction.expires_at_ms, "autonomous Expire preceded the signed time boundary");
                         } else {
                             ensure!(time < transaction.expires_at_ms, "the vote must be consumed before signed-time expiry");

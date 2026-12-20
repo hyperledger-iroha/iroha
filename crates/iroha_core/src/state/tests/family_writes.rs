@@ -28,6 +28,7 @@ impl<K: mv::Key, V: mv::Value> ChildWrites for mv::storage::DeferredTransaction<
     }
 }
 
+// Quantity families wrap a value journal; its private rows and checkpoint touches are disjoint.
 impl<K: mv::Key, V: mv::Value> ChildWrites for mv::storage::ValueTransaction<'_, '_, K, V> {
     fn touched_rows(&self) -> usize {
         self.touched_entries().count()
@@ -88,6 +89,27 @@ impl WorldTransaction<'_, '_> {
         counts.retain(|_, count| *count != 0);
         counts
     }
+}
+
+#[test]
+fn runtime_baseline_family_writes_include_private_and_structural_quantity_changes() {
+    use crate::state::fastpq_quantity_storage::QuantityStorageTransaction;
+
+    let storage = mv::storage::Storage::<u32, u32>::default();
+    let mut block = storage.block();
+    let mut setup = QuantityStorageTransaction::new(block.value_transaction());
+    setup.insert(1, 7);
+    setup.apply();
+    {
+        let mut child = QuantityStorageTransaction::new(block.value_transaction());
+        *child.get_mut(&1).unwrap() = 8;
+        assert_eq!(child.touched_rows(), 1);
+        child.insert(1, 7);
+        child.insert(2, 9);
+        assert_eq!(child.touched_rows(), 2);
+    }
+    let sibling = QuantityStorageTransaction::new(block.value_transaction());
+    assert_eq!(sibling.touched_rows(), 0);
 }
 
 #[test]

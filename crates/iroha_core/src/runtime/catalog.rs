@@ -523,6 +523,15 @@ fn flatten(fields: &'static [Field], out: &mut Vec<&'static Field>) {
     }
 }
 
+/// Initial bytes are part of the immutable foundation parameter ID and
+/// therefore also the native bundle IDs. Keep its original consensus key
+/// list here. Genesis and live validator policy use their own parameters.
+fn baseline_parameters() -> iroha_data_model::parameter::system::Parameters {
+    let mut parameters = iroha_data_model::parameter::system::Parameters::default();
+    parameters.sumeragi.key_allowed_algorithms = vec![iroha_crypto::Algorithm::BlsNormal];
+    parameters
+}
+
 fn sorted(mut ids: Vec<DefinitionId>) -> Vec<DefinitionId> {
     ids.sort_unstable();
     ids.dedup();
@@ -762,14 +771,8 @@ impl ReleaseCatalog {
                         iroha_data_model::parameter::system::Parameters,
                     >()
                 )),
-                initial: {
-                    // Changing the genesis defaults must preserve the baseline bundle's ID.
-                    let mut initial = iroha_data_model::parameter::system::Parameters::default();
-                    initial.sumeragi.key_allowed_algorithms =
-                        vec![iroha_crypto::Algorithm::BlsNormal];
-                    norito::encode_canonical(&initial)
-                        .map_err(|error| CatalogError::Parameters(error.to_string()))?
-                },
+                initial: norito::encode_canonical(&baseline_parameters())
+                    .map_err(|error| CatalogError::Parameters(error.to_string()))?,
             }))?;
 
         let mut interfaces = BTreeMap::new();

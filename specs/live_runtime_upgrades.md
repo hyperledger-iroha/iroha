@@ -864,11 +864,13 @@ functionality that stays live (7.4).
 
 A running network adopts the foundation once, at a checkpoint of its own chain that becomes its
 trust anchor. The network's authorization specifies what crosses that boundary. Taira preserved
-accounts, assets, contracts and block history at adoption. On 2026-12-09 the owner approved one
-exception for Taira. The [account ID commitment](account_id_commitment.md) cutover changes
-`AccountId`, which almost every definition in Taira's live selection contains. Taira enters the
-foundation directly at a fresh genesis (`account_id_commitment.md` §9.2). Its adoption record,
-checkpoint and history then remain as evidence of the previous chain.
+accounts, assets, contracts and block history at adoption. The Taira direction of 2026-12-16
+supersedes the proposed reset for the [account ID commitment](account_id_commitment.md#92-owner-decision-and-taira)
+cutover. Preserve Taira’s original network ID, genesis and complete ledger.
+The current live selection stays immutable. Each incompatible definition
+requires a governed successor and each affected obligation requires a verified
+migration. A passing archive audit by itself grants no authority to install a
+candidate snapshot or change the voting suite.
 
 Minamoto has not adopted. The owner's decision of 2026-12-13 limits its one-time import to
 [XOR balances and claimability](account_id_commitment.md#93-minamoto). Minamoto keeps its chain
@@ -1116,7 +1118,7 @@ explicitly for the triggers and pending proposals registered before it activates
 capture; it never infers earlier consent from the current selection.
 
 Minamoto adopts the foundation only after every gate passes on Taira, and only after the
-[account ID commitment](account_id_commitment.md) cutover and Taira's fresh genesis for it: once
+[account ID commitment](account_id_commitment.md) cutover is verified on Taira. Once
 Minamoto's selection contains `AccountId`, its layout cannot change on that network. Publish and
 verify the XOR reconciliation, account mapping, custody evidence, verified SORA 2 burn inventory
 and payment exclusions. Check version 1 remark resolution, ship version 2 remarks in Polkaswap

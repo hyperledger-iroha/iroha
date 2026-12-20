@@ -2634,6 +2634,17 @@ fn storage_keys_use_the_exact_uppercase_frame_spelling() {
 }
 
 #[test]
+fn two_item_json_preserves_numeric_bytes_and_bounded_errors() {
+    let pair = [0_u8, 255];
+    let mut ordinary = String::new();
+    two_items_json::serialize(&pair, &mut ordinary);
+    assert_eq!(ordinary, "[0,255]");
+    crate::checked_container_refusal_controls::audit_write(&ordinary, |out| {
+        two_items_json::serialize_bounded(&pair, out)
+    });
+}
+
+#[test]
 fn two_item_arrays_refuse_another_json_arity() {
     let fixture = fixture(BASE_IN, [0, 1]);
     let manifest = &fixture.barrier.manifest;

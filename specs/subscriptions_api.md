@@ -170,6 +170,18 @@ Period semantics:
   - On success, set `current_period_*` to that next period.
 
 ## Billing Trigger Execution (IVM contract)
+
+For the canonical one-shot billing program without a trigger retry policy,
+Core matches the later of the signed charge time and the ledger registration
+time. A draft signed late or a renewal calculated during a delayed payment
+can therefore match the first eligible interval after registration. The
+original scheduled time still determines accounting and cadence. Registration
+cannot cause a same-block invocation, reopen a previously eligible interval,
+or multiply the charge count by the number of elapsed periods. Per-block
+invocation limits still apply. An owner-declared native progress allowance
+expires with that registration. Renewals preserve the NFT binding and require
+ordinary transaction-driven blocks. The callback cannot renew the allowance.
+
 The billing trigger runs a shared IVM bytecode contract with these steps:
 1. Load subscription NFT and plan metadata.
 2. Reject `paused/canceled/suspended` subscriptions; allow `active` and `past_due` billing retries.
@@ -503,7 +515,7 @@ Prepares an `ExecuteTrigger` transaction carrying `SubscriptionUsageDelta`.
 { "authority": "<i105-account-id>", "charge_at_ms": 1704067200000 }
 ```
 An explicit `charge_at_ms` sets both the accounting time and the one-shot
-schedule. Register a scheduled trigger before its interval passes. With no
+schedule. Delayed registration follows the billing rule above. With no
 timestamp the draft uses the current network time for accounting and a
 `PreCommit` trigger with `Exactly(1)` for execution. This allows the first
 eligible block after registration to invoke billing even if signing took

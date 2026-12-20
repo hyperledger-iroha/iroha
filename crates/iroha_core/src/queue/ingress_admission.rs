@@ -61,7 +61,7 @@ impl Queue {
     /// Evaluate up to `operations` ingress operations under one lane-lifecycle fence and one
     /// committed view.
     ///
-    /// Routing is aligned with State and then with the acquired view exactly as
+    /// Routing is aligned with the acquired view exactly as
     /// [`Self::route_plan_with_state`] aligns it. Retirement custody for every declared
     /// operation is reserved before the fence, as
     /// [`Self::push_batch_with_lane_with_state_and_routing_plans`] reserves it, and released
@@ -104,8 +104,8 @@ impl Queue {
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                // Two slots align routing; each declared operation owns at most one more.
-                let slots = operations.saturating_add(2);
+                // One slot aligns routing; each declared operation owns at most one more.
+                let slots = operations.saturating_add(1);
                 let mut retired =
                     iroha_allocation::ChargedBuffer::new(slots, &state.ivm_execution_budget())
                         .map_err(|error| {
@@ -123,26 +123,25 @@ impl Queue {
                 for _ in 0..slots {
                     retired.push_reserved(QueuePrivacyRetirements::default());
                 }
-                let (alignment, retired) = retired.as_mut_slice().split_at_mut(2);
-                let [retired_state, retired_view] = alignment else {
-                    unreachable!("two alignment slots were reserved");
-                };
-                let _lifecycle = state.lock_lane_lifecycle_work_admission();
-                let view = self
-                    .synced_routing_view(state, retired_state, retired_view)
-                    .map_err(IngressAdmissionUnavailable::Routing)?;
-                let mut admission = IngressAdmission {
-                    queue: self,
-                    view: &view,
-                    retired,
-                    fee_reads: IngressFeeReads::default(),
-                    used: 0,
-                    operations,
-                    authorities: Vec::new(),
-                    enqueued: false,
-                };
-                let value = admit(&mut admission);
-                Ok((value, admission.enqueued))
+                let (alignment, retired) = retired
+                    .as_mut_slice()
+                    .split_first_mut()
+                    .expect("one alignment slot was reserved");
+                self.with_synced_routing_view(state, alignment, |view| {
+                    let mut admission = IngressAdmission {
+                        queue: self,
+                        view,
+                        retired,
+                        fee_reads: IngressFeeReads::default(),
+                        used: 0,
+                        operations,
+                        authorities: Vec::new(),
+                        enqueued: false,
+                    };
+                    let value = admit(&mut admission);
+                    Ok((value, admission.enqueued))
+                })
+                .map_err(IngressAdmissionUnavailable::Routing)
             })
     }
 }

@@ -26,7 +26,7 @@ test("browser QR binds the returned projection to the exact account and signs th
     fetchImpl: async (url, init) => {
       assert.equal(new URL(url).pathname, `/proxy${route}`);
       assert.equal(init.method, "GET");
-      assert.equal(init.signal, signal);
+      assert.equal(init.signal.aborted, false);
       assert.equal(init.credentials, "omit");
       assert.equal(init.redirect, "error");
       assert.ok(init.headers["X-Iroha-Signature"]);
@@ -38,6 +38,32 @@ test("browser QR binds the returned projection to the exact account and signs th
     errorCorrection: "M", modules: 192, qrVersion: qr.qr_version, svg: qr.svg,
   });
   assert.equal(signed.path, `/proxy${route}`);
+});
+
+test("browser QR propagates cancellation during a pending fetch", { timeout: 5000 }, async () => {
+  const controller = new AbortController();
+  const started = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const client = new ToriiBrowserClient("https://torii.example", {
+    fetchImpl: (_url, { signal }) => {
+      // A custom transport can block further listeners and ignore cancellation.
+      signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+      started.resolve(signal);
+      return pending.promise;
+    },
+  });
+  const request = client.getExplorerAccountQr(account, { signal: controller.signal });
+  const fetchSignal = await started.promise;
+  const reason = new Error("cancel account QR");
+  try {
+    assert.equal(fetchSignal.aborted, false);
+    controller.abort(reason);
+    await assert.rejects(request, (error) => error === reason);
+    assert.equal(fetchSignal.aborted, true);
+    assert.equal(fetchSignal.reason, reason);
+  } finally {
+    pending.resolve(Response.json(qr));
+  }
 });
 
 test("browser QR preserves HTTP errors and rejects invalid paths and inconsistent responses", async () => {

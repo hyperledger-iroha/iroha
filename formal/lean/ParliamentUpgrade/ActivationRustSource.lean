@@ -146,7 +146,7 @@ structure Observations where
   is true for Ok(None) (including no installation) and false for Ok(Some(reason)). -/
   support : Support
   native : NativeCheck → Bool
-  /-- All three fallible activated-branch World writes return successfully. -/
+  /-- The successor output check and all three fallible activated-branch World writes succeed. -/
   installs : Bool
 
 /-- Check each encoded identity before inserting its descriptor in the fresh BTreeMap. -/

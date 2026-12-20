@@ -10,6 +10,9 @@ mod mutation_guard;
 pub mod external_software_signer;
 #[cfg(feature = "daemon")]
 mod native_check_binding;
+/// Offline ML-DSA-65 enrollment and supervised PQ execution vote launcher.
+#[cfg(feature = "daemon")]
+pub mod pq_launcher;
 #[cfg(feature = "daemon")]
 mod runtime_credential;
 /// Software or optional hardware signing fenced by authenticated custody and completion.

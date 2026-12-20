@@ -7,7 +7,7 @@ use crate::{
     state::{
         State, World,
         authority_registry::{
-            borrowed_controller_work::unassigned_curve_account,
+            borrowed_controller_work::{unassigned_curve_account, unknown_account_commitment},
             complete::{
                 capture_domains_table_once, table_capture::frozen::capture_original_table_once,
             },
@@ -329,6 +329,11 @@ fn protocol_owner_equality_is_allocation_free_in_both_original_images() {
 #[test]
 fn unassigned_curve_owner_equality_is_allocation_free_in_both_original_images() {
     assert_original_domain_owner_equality(&unassigned_curve_account());
+}
+
+#[test]
+fn owner_with_unknown_key_equality_is_allocation_free_in_both_original_images() {
+    assert_original_domain_owner_equality(&unknown_account_commitment());
 }
 
 fn assert_original_domain_owner_equality(owner: &AccountId) {

@@ -8,7 +8,7 @@ def bounded (n : Nat) : Except Err Nat := do
   check (n <= u64max) .arithmetic
   return n
 
-def eligibleHeight (s : State) (lane ready : Nat) : Except Err Nat := do
+def eligibleHeight (s : State) (lane ready : Nat) (peer : Option Nat := none) : Except Err Nat := do
   let p ← get (← policy s)
   let len := p.epoch
   if lane != 0 then
@@ -17,14 +17,16 @@ def eligibleHeight (s : State) (lane ready : Nat) : Except Err Nat := do
     if ready < endHeight then return first
     return ← bounded (first+len)
   let sched := s.schedule
-  let c ← sched.current s.network
-  check (c.first <= s.height && s.height <= c.last && ready >= s.height)
+  let c ← authenticatedEpoch s peer
+  check (ready >= s.height)
   let nextEpoch ← bounded (c.index+1)
   let futureEpoch ← bounded (nextEpoch+1)
   let next := sched.preparations nextEpoch
   let future := sched.preparations futureEpoch
   if let some n := next then
-    check (n.valid sched && c.valid && n.network == c.network && n.selectionEpoch+1 == c.index &&
+    check (n.valid sched && c.valid &&
+      (c.beacon != .pqV1 || (n.version == 1 && n.seats.keys.head?.bind sched.suite == some .mlDsa)) &&
+      n.network == c.network && n.selectionEpoch+1 == c.index &&
       n.selectionHeight+1 == c.first && c.last+1 == n.first && c.generation+1 == n.generation &&
       sched.epochHash c == some n.previous)
   if let some f := future then
@@ -94,6 +96,15 @@ theorem exit_authority (a key release) {w w' : World State}
 
 isi "iroha.staking.exit_public_lane_validator" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for ExitPublicLaneValidator",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn authenticated_staking_epoch(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_data_model/src/sumeragi/epoch.rs::pub fn validate(&self) -> Result<(), String>",
+    "crates/iroha_data_model/src/sumeragi/epoch.rs::pub fn validate_committee(",
+    "crates/iroha_data_model/src/sumeragi/epoch/generation.rs::fn validate_roster<'a, I>(",
+    "crates/iroha_data_model/src/sumeragi/epoch/generation.rs::fn validator_key(",
+    "crates/iroha_data_model/src/sumeragi/epoch/authorization.rs::pub fn validate(&self) -> Result<(), ValidatorEpochAuthorizationErrorV1>",
+    "crates/iroha_data_model/src/sumeragi/epoch/authorization.rs::fn validate_against_roster<'a, I>(",
+    "crates/iroha_data_model/src/nexus/committee.rs::impl ValidatorCommitteePreparationV1 {",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_lane_allows_staking(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_canonical_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_validator_authority(",
@@ -103,6 +114,7 @@ isi "iroha.staking.exit_public_lane_validator" where
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn next_unfrozen_election_height(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn global_eligibility_from_intervals(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn schedule_validator_deactivation(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn prune_zero_custody_exited_validators("]
   model := exitValidator

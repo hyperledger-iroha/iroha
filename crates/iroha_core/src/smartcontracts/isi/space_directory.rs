@@ -1175,7 +1175,7 @@ mod tests {
             LaneIdentityMetadataError, extract_lane_identity_metadata,
         };
         let (state, registrar, customer, uaid, _) =
-            cross_dataspace_domain_fixture("bpng", "retail");
+            cross_dataspace_domain_fixture("bank", "retail");
         let home = DataSpaceId::new(7);
         let universal = DataSpaceId::UNIVERSAL;
         let mut block = state.block(BlockHeader::new(nonzero!(2_u64), None, None, 2_000, 0));
@@ -1235,7 +1235,7 @@ mod tests {
             "stale-catalog",
         ] {
             let (mut state, registrar, customer, uaid, alias) =
-                cross_dataspace_domain_fixture("bpng", "retail");
+                cross_dataspace_domain_fixture("bank", "retail");
             let target = DataSpaceId::UNIVERSAL;
             {
                 let mut block =
@@ -1264,7 +1264,7 @@ mod tests {
                         } else {
                             "retail"
                         },
-                        "bpng",
+                        "bank",
                     )
                     .unwrap(),
                 );
@@ -1294,7 +1294,7 @@ mod tests {
                     &mut state.world,
                     &registrar,
                     target,
-                    DomainId::try_new("retail", "bpng").unwrap(),
+                    DomainId::try_new("retail", "bank").unwrap(),
                 );
             }
             let mut block = state.block(BlockHeader::new(nonzero!(3_u64), None, None, 2_000, 0));

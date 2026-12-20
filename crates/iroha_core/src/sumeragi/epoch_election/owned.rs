@@ -5,7 +5,7 @@
 //! alive until those fields are destroyed. Each private constructor declares its ledger before
 //! its payload locals, so normal refusal and unwinding destroy those payloads before credits.
 
-use super::BoundaryInputs;
+use super::{BoundaryInputs, plan::FutureMembers};
 use iroha_allocation::{
     AllocationBudget, AllocationCharge, AllocationRefusal, AllocationReservation, ChargedBuffer,
     ChargedBufferError, ChargedBufferFromChargeError, PrepaidBufferError, RetainedPayload,
@@ -203,17 +203,13 @@ impl Demand {
     }
     fn preparation(
         &mut self,
-        target: &super::SelectedCommittee<'_>,
-        policy: &ValidatorElectionPolicyV1,
+        target: &FutureMembers<'_>,
+        policy: Option<&ValidatorElectionPolicyV1>,
     ) -> Result<(), BoundaryCaptureError> {
-        let future_count = target.seats().len();
+        let future_count = target.members().len();
         if future_count > 0 {
-            self.committee(
-                future_count,
-                target
-                    .seats()
-                    .map(|seat| (&seat.record.peer_id, seat.proof)),
-            )?;
+            let policy = policy.ok_or("future committee lacks a policy")?;
+            self.committee(future_count, target.members())?;
             self.quantity(&policy.min_self_bond)?;
             self.quantity(&policy.min_nomination_bond)?;
         }
@@ -474,14 +470,15 @@ impl<'a> Construction<'a> {
     fn preparation(
         &mut self,
         inputs: &BoundaryInputs<'_>,
-        target: &super::SelectedCommittee<'_>,
+        target: &FutureMembers<'_>,
     ) -> Result<Option<ValidatorCommitteePreparationV1>, BoundaryCaptureError> {
-        let future_count = target.seats().len();
+        let future_count = target.members().len();
         if future_count == 0 {
             return Ok(None);
         }
+        let policy = inputs.policy.ok_or("future committee lacks a policy")?;
         Ok(Some(ValidatorCommitteePreparationV1 {
-            version: 1,
+            version: inputs.preparation_version,
             network_id: inputs.current.network_id,
             selection_epoch: inputs.current.authorization.epoch,
             selection_height: inputs.current.authorization.last_height,
@@ -503,13 +500,8 @@ impl<'a> Construction<'a> {
                 .authorization_id()
                 .map_err(|error| BoundaryCaptureError::Invalid(error.to_string()))?,
             election_seed: inputs.entropy.election_seed,
-            eligibility: self.policy(inputs.policy)?,
-            committee: self.committee(
-                future_count,
-                target
-                    .seats()
-                    .map(|seat| (&seat.record.peer_id, seat.proof)),
-            )?,
+            eligibility: self.policy(policy)?,
+            committee: self.committee(future_count, target.members())?,
         }))
     }
     fn policy(
@@ -556,7 +548,7 @@ pub(super) fn generation_id(
 /// The native call always supplies its original, unfiltered selection.
 pub(super) fn preview_transition_id(
     inputs: &BoundaryInputs<'_>,
-    target: &super::SelectedCommittee<'_>,
+    target: &FutureMembers<'_>,
     budget: &AllocationBudget,
 ) -> Result<[u8; 32], BoundaryCaptureError> {
     let mut demand = Demand::default();

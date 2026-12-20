@@ -35,7 +35,7 @@ pub const KAGEMUSHA_WALLET_LEDGER_OUTPUT_MAX_BYTES_V1: usize =
 /// version and canonical framing.
 pub const KAGEMUSHA_WALLET_LEDGER_FINALITY_FRAMING_BYTES_V1: usize = 16 * 1024;
 /// Complete ledger finality frame: one certificate, one complete output row and framing.
-/// This bound is derived from the consensus limits, not measured: 1,327,104 bytes.
+/// The 1 MiB certificate and row limits plus 16 KiB of framing total 2,113,536 bytes.
 pub const KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1: usize = MAX_COMMIT_CERTIFICATE_BYTES_V1
     + KAGEMUSHA_WALLET_LEDGER_OUTPUT_MAX_BYTES_V1
     + KAGEMUSHA_WALLET_LEDGER_FINALITY_FRAMING_BYTES_V1;
@@ -113,7 +113,7 @@ impl KagemushaWalletLedgerFinalityV1 {
     ///
     /// # Errors
     /// Rejects another version, an audit path over 32 siblings, a non-Network output,
-    /// missing or oversized certificate components or an oversized frame.
+    /// missing or oversized certificate components, an oversized row or an oversized frame.
     pub fn validate(&self) -> WalletResult<()> {
         require_version_v1("ledger_finality.version", self.version)?;
         if self.inclusion.entry_proof.audit_path().len() > 32
@@ -127,7 +127,14 @@ impl KagemushaWalletLedgerFinalityV1 {
         self.certificate
             .validate_shape()
             .map_err(|_| invalid_v1("ledger_finality.certificate"))?;
-        // Count the canonical frame without allocating a copy of a megabyte-scale row.
+        // Unused certificate capacity cannot enlarge the genesis output allowance.
+        let row_bytes = norito::canonical_frame_len(&self.inclusion.output)?;
+        if row_bytes > KAGEMUSHA_WALLET_LEDGER_OUTPUT_MAX_BYTES_V1 {
+            return Err(KagemushaWalletValidationErrorV1::EncodedSizeExceeded {
+                actual: row_bytes,
+                max: KAGEMUSHA_WALLET_LEDGER_OUTPUT_MAX_BYTES_V1,
+            });
+        }
         let actual = norito::canonical_frame_len(self)?;
         if actual > KAGEMUSHA_WALLET_LEDGER_FINALITY_MAX_BYTES_V1 {
             return Err(KagemushaWalletValidationErrorV1::EncodedSizeExceeded {

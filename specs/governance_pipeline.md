@@ -136,6 +136,10 @@ creates pulse demand, vetoes a pulse or a block, or gates node startup.
    retains its one candidate until a later generation supersedes it or final
    exhaustion rejects the attempt. Eligibility therefore cannot be withdrawn
    after request intent but before retry, draw, or roster sealing.
+   Both citizenship release and controller rekey consult the transaction's
+   baseline references and up to 16 live anonymous attempts. They search
+   ordered candidate snapshots and retained seats, independent of who cast
+   a ballot. An SCCP pause-panel seat alone retains no bond.
    The complete citizen registry is limited to 65,536 entries and each canonical
    candidate-snapshot payload to 8 MiB. Crossing either limit fails the
    transaction; snapshots are never truncated or sampled, and restore enforces
@@ -822,9 +826,10 @@ current source, including its height-based windows.
    - **Budget.** G1–G3 share `gov.governance_block_start_work_units` (default
      64, range 43–4 096; genesis and parameter updates enforce the range). The
      minimum funds one recurring height-progress ticket (1 unit), the largest
-     Parliament item (a complete generation draw, 32 units), all six possible SCCP
-     conclusions (1 each) and one enactment (4): 1 + 32 + 6 + 4 = 43. It does
-     not promise that every enactment fits a busy pass. Each item has a fixed
+     Parliament item (a complete generation draw, 32 units), six SCCP
+     conclusions (1 each) and one enactment (4). With eight panel conclusions
+     across the four external networks, this combination instead spends 41
+     units before enactment and defers it at the minimum. Each item has a fixed
      cost set by its owner; an enactment costs 4, and a pause-panel conclusion
      or a reconciliation end costs 1. The first
      item of a pass is always processed; after that, processing stops at the

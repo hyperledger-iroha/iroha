@@ -51,6 +51,13 @@ pub(super) fn recount_during_inventory<T, E>(
     if rows.len() >= 256
         && eligible()
         && let Some(pool) = pool.filter(|pool| pool.current_num_threads() > 1)
+        // Rejects and callbacks can embed instruction writers that consult a
+        // replaceable registry. Only closed network successes may run early.
+        && rows.iter().all(|output| matches!(output, ExecutionOutputV1::Network(row)
+            if matches!(&*row.result, Ok(steps) if steps.is_empty())
+                && row.result.batch_transfer_outcomes().is_empty()
+                && row.result.contract_events().is_empty()
+                && row.completions.is_empty()))
     {
         let chain = chain_discriminant();
         let mut total = None;

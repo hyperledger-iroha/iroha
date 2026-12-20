@@ -255,9 +255,9 @@ The owning compiler, admission tool and fixture generators regenerate the
 bundled executor, contracts, manifests, compiler captures and SDK carriers.
 Artifacts with the former header, retired vector/system modes or an obsolete
 ABI hash are refused; their owners must recompile and redeploy. ABI V1 remains
-the sole version, with no alternate decoder or hash alias. The pinned history
-contains no contract or runtime-ABI record, so this ABI cutover alone does not
-require its replacement. A history containing either requires fresh genesis.
+the sole version, with no alternate decoder or hash alias. The synthetic
+history also commits the host through the initial runtime selection.
+The guard's byte search cannot detect that indirect dependency.
 This local artifact update authorizes no live network change.
 
 Declared cutover, 2026-10-05 (ZK delivery plan task F.4): surfaces `genesis` and
@@ -437,15 +437,6 @@ new ABI. Delete the import after adoption. The inventory records
 this declaration under `declared_cutovers`, which the guard does not check.
 This declaration changes no live network.
 
-**Local fixture cutover, 2026-12-20.** The aggregate signature collection
-introduced in `d4897c93dd` changed the stored CommitQC encoding. Four
-validators started afresh with empty stores and the deterministic node-test
-genesis. Its signed proposal retained its hash while the executed genesis
-changed. Both certified successors were recaptured because the second block
-binds the genesis result and the third includes its parent's certificate. The
-inventory pins the new history digest. This local fixture changes no live
-network.
-
 **Architecture review, 2026-12-13.** This first-release cutover replaces
 the prior synthetic history. Its signed execution policy no longer matches
 the policy including Parliament TLE limits and signer-provider binding.
@@ -469,6 +460,22 @@ No previous note verifier or layout decoder is selected on failure. See
 the argument. These changes introduce no ABI version and grant no authority
 to replace a live selection or restart a network. An already selected definition
 remains immutable under the [governed rules](live_runtime_upgrades.md).
+
+**IVM host and certificate framing, 2026-12-20.** The synthetic fixture takes
+`fresh_genesis` for `genesis`, `execution_root` and `wire`. The
+[baseline catalog](runtime_baseline_catalog.json) selects the single ABI V1
+host definition `76021031…` in selection `65da3500…`. Re-executing the
+previous test genesis changes its certified result even though the fixture
+deploys no contract. The successor CommitQCs also require the
+[length-prefixed signature bytes](../crates/iroha_sumeragi/src/types/signatures.rs).
+Four validators with empty stores capture all three frames together. The
+second block binds the genesis result and the third includes its parent's
+certificate. Execution outputs alone leave the genesis header hash unchanged,
+so the signed test genesis sets the payload retry interval to 250 ms. Its
+genesis hash and derived `NetworkId` must differ from the previous fixture's.
+The manifest binds the observer checkpoint to that same genesis. This local
+test history grants no authority to change an installed definition, activate
+a signing suite or reset a live network.
 
 Classify by effect on the stored history, not by intent. When unsure, run the
 pinned-history test and the read-only probes against a store written by the

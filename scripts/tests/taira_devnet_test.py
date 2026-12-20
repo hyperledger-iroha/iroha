@@ -6035,6 +6035,95 @@ class TairaDevnetTests(unittest.TestCase):
             build_command[build_command.index("--target") + 1], self.rust_target
         )
 
+    def test_cargo_binary_pairs_are_copied_before_devnet_qualification(self) -> None:
+        runtime = FakeRuntime()
+        deps = self.bin_dir / "deps"
+        deps.mkdir(parents=True)
+        aliases = {
+            name: deps / (name.replace("-", "_") + "-0123456789abcdef")
+            for name in ("kagami", "iroha3d_taira", "iroha", "sorafs-node")
+        }
+
+        def build(
+            command: list[str] | tuple[str, ...], **kwargs: object,
+        ) -> subprocess.CompletedProcess[str]:
+            result = runtime.run(command, **kwargs)
+            if Path(command[0]).name == "cargo_fast.sh":
+                for name, alias in aliases.items():
+                    alias.unlink(missing_ok=True)
+                    os.link(self.bin_dir / name, alias)
+            return result
+
+        # A failed earlier build may have left a conventional Cargo pair.
+        os.link(executable(self.bin_dir / "kagami", b"stale"), aliases["kagami"])
+        paths = module.binary_paths(self.up_args(), build)
+        evidence = module.compiled_toolchain_evidence(*paths[:4])
+        for name, alias in aliases.items():
+            published = self.bin_dir / name
+            self.assertEqual(published.stat().st_nlink, 1)
+            self.assertFalse(published.samefile(alias))
+            self.assertEqual(alias.read_bytes(), b"current binary\n")
+            self.assertEqual(published.read_bytes(), alias.read_bytes())
+            alias.write_bytes(b"later Cargo build")
+            self.assertEqual(published.read_bytes(), b"current binary\n")
+            self.assertEqual(
+                evidence[name]["sha256"],
+                hashlib.sha256(published.read_bytes()).hexdigest(),
+            )
+
+    def test_unrecognized_binary_links_and_shared_lock_abort_before_build(self) -> None:
+        runtime = FakeRuntime()
+        binary = self.bin_dir / "kagami"
+        extra = self.bin_dir / "unexpected"
+        os.link(binary, extra)
+        with self.assertRaisesRegex(module.DevnetError, "cannot prepare Taira Cargo outputs"):
+            module.binary_paths(self.up_args(), runtime.run)
+        self.assertTrue(binary.samefile(extra))
+        extra.unlink()
+        os.link(self.bin_dir / ".cargo-lock", extra)
+        with self.assertRaisesRegex(module.DevnetError, "unsafe Taira Cargo profile lock"):
+            module.binary_paths(self.up_args(), runtime.run)
+        self.assertEqual(binary.read_bytes(), b"current binary\n")
+        self.assertFalse(any(
+            Path(command[0]).name == "cargo_fast.sh" for command in runtime.commands
+        ))
+
+    def test_bad_cargo_copy_keeps_original_pair_and_single_link_evidence_rule(self) -> None:
+        binary = self.bin_dir / "kagami"
+        deps = self.bin_dir / "deps"
+        deps.mkdir()
+        alias = deps / "kagami-0123456789abcdef"
+        os.link(binary, alias)
+        before = set(self.bin_dir.iterdir())
+        with self.assertRaisesRegex(module.DevnetError, "direct single-link file"):
+            module.executable_evidence(binary)
+        with mock.patch.object(module.cargo_artifact, "capture_devnet_pair", return_value="0" * 64):
+            with self.assertRaisesRegex(module.DevnetError, "changed during capture"):
+                module.prepare_qualification_binary(binary)
+        self.assertEqual(set(self.bin_dir.iterdir()), before)
+        self.assertTrue(binary.samefile(alias))
+
+    def test_reset_signing_option_drift_preserves_running_cohort(self) -> None:
+        runtime = FakeRuntime()
+        module.up(self.up_args(), run=runtime.run, request=runtime.request)
+        sentinel = self.root / "state" / "network" / "preserve-before-kagami-preflight"
+        sentinel.write_text("live cohort\n", encoding="utf-8")
+        for option in ("--sccp-reset-history", "--fresh-sccp-reset-nonce"):
+            with self.subTest(option=option):
+                runtime.help_options.discard(option)
+                start = len(runtime.commands)
+                with self.assertRaisesRegex(
+                    module.DevnetError, rf"kagami genesis sign.*{option}"
+                ):
+                    module.up(self.up_args(), run=runtime.run, request=runtime.request)
+                runtime.help_options.add(option)
+                self.assertEqual(sentinel.read_text(encoding="utf-8"), "live cohort\n")
+                self.assertFalse(any(
+                    command[0] == "/bin/bash" and command[1].endswith("/stop.sh")
+                    for command in runtime.commands[start:]
+                ))
+                self.assertEqual(len(runtime.process_commands), module.PEER_COUNT)
+
     def test_compiled_surface_preflight_precedes_destructive_replacement(self) -> None:
         runtime = FakeRuntime()
         module.up(self.up_args(), run=runtime.run, request=runtime.request)

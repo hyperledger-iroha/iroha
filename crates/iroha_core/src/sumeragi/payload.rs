@@ -920,6 +920,11 @@ pub(super) fn select_with_input_limit(
         byte_skips: 0,
         bytes: 0,
     };
+    // Zero in the queue API selects the shared FIFO. A proposal with no
+    // usable input slots must not advance any cursor or schedule a retry.
+    if max_transactions == 0 {
+        return Ok(selection);
+    }
     let Some(mut pending) =
         queue.pending_input_window(view, queue_scan_limit(max_transactions), max_transactions)
     else {

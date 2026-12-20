@@ -64,7 +64,11 @@ def state0 : State :=
     unbondHash := fun _ => some 1
     peers := [77, 88]
     signatory := fun _ => some 88
-    verifyPop := fun _ _ => true
+    schedule := { fillState.schedule with
+      suite := fun _ => some .bls
+      keyBytes := fun _ => 48
+      popBytes := fun _ => 96
+      verifyPop := fun _ _ => true }
     verifyRegistration := fun _ _ _ _ _ => true
     verifyRebind := fun _ _ _ _ _ _ _ => true
     keyIds := [(1, 6)]

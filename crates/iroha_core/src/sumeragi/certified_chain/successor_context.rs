@@ -20,6 +20,7 @@ type Attempt<T> = Result<T, ExecutionAttemptError<schedule::ScheduleError>>;
 /// No source or completed owner is replaced after an admission or physical refusal.
 #[derive(Default)]
 pub struct SuccessorContextPreparation {
+    pub(crate) pq_beacon: Option<crate::block::pq_beacon::CheckedControl>,
     parent: Option<Parent>,
     portable_parent: Option<iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1>,
     genesis_authentication: Option<OriginalGenesisRead>,

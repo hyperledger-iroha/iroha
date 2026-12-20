@@ -16,7 +16,10 @@ structure CandidateAdmission where
   activation : Nat
   prepared : Option ConsensusKey
 
-def bootstrap (s : State) := s.genesis && s.emptyBlockHashes
+/-- Original genesis may register the initial validators immediately. Every later
+registration uses the earliest unfrozen election after its own key becomes ready. -/
+def scheduledEligibility (s : State) (x : Registration) (ready : Nat) : Except Err Nat :=
+  if bootstrap s then pure s.height else eligibleHeight s x.key.1 ready (some x.peer)
 
 def validateRewardsRegistry (s : State) (l : Ledger) : Except Err Unit := do
   let r := s.rewards
@@ -62,7 +65,7 @@ def registrationDelta (s : State) (l : Ledger) (auth : Authz) (a : AccountId)
     (x : Registration) (ca : Option CandidateAdmission) : Except Err RegistrationEffect := do
   let h ← match ca with
     | some c => pure c.activation
-    | none => if bootstrap s then pure s.height else eligibleHeight s x.key.1 s.height
+    | none => scheduledEligibility s x s.height
   match ca.bind (·.prepared) with
   | some p => check (p.publicKey == x.peer && p.id.1 == roleFor x.key.1 && p.expiry.isNone && p.live h)
   | none => peerRegistered s x.key.1 x.peer h
@@ -148,7 +151,14 @@ theorem registerValidator_conservation (a x) {w v : World State}
 
 isi "iroha.instruction.v1::staking::RegisterPublicLaneValidator" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for RegisterPublicLaneValidator",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn validator_eligibility_height(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn authenticated_staking_epoch(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn admits_candidate(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn register_public_lane_validator(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_registration_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admission_policy(",
     "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",

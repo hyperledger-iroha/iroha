@@ -60,7 +60,7 @@ pub fn rehearse_upgrade_election(
         return Err(Attempt::Rejected(ScheduleError::Malformed));
     }
     let current = &schedule.ready(height).map_err(Attempt::Rejected)?.epoch;
-    let inputs = boundary_inputs(world, hashes, current, policy, height, budget)
+    let inputs = boundary_inputs(world, hashes, current, policy, height, budget, world, None)
         .map_err(|error| error.map_rejection(ScheduleError::from))?
         .ok_or_else(|| invalid("upgrade rehearsal requires an epoch boundary".into()))?;
     if inputs.committee != current.committee.as_slice()
@@ -97,10 +97,20 @@ pub fn rehearse_upgrade_election(
     ) else {
         return Ok(Outcome::WindowTooShort);
     };
+    // A governed voting upgrade can change the suite for E+2. Reuse the
+    // native draw's suite when ranking replacements for that same election.
+    let Some((peer, _)) = inputs.future.members().next() else {
+        return Ok(Outcome::InsufficientSpares);
+    };
+    let elected = peer
+        .public_key()
+        .try_algorithm()
+        .map_err(|error| invalid(error.to_string()))?;
     let source = CheckedElectionView::new(world, policy, budget)
         .map_err(|error| error.map_rejection(ScheduleError::from))?;
     let target = source
         .select_excluding(
+            elected,
             current.network_id,
             current.authorization.epoch,
             inputs.entropy.election_seed,
@@ -110,16 +120,20 @@ pub fn rehearse_upgrade_election(
                 .filter(|_| inputs.authorization.decision == iroha_data_model::sumeragi::epoch::ValidatorEpochDecisionV1::RetainAndCancel)
                 .map(|attempt| super::CancelledPreparation {
                     attempt,
+                    pq: current.authorization.beacon == BeaconEpochBindingV1::PqV1,
                     incumbents: &current.committee,
                 }),
             &missing,
         )
         .map_err(invalid)?;
-    if target.seats().len() != inputs.future.seats().len() || target.seats().len() < committee.len()
+    if target.seats().len() != inputs.future.members().len()
+        || target.seats().len() < committee.len()
     {
         return Ok(Outcome::InsufficientSpares);
     }
     drop(source);
+    let target = plan::FutureMembers::from_selection(&target)
+        .map_err(|error| Attempt::Rejected(ScheduleError::from(error)))?;
     let transition_id = super::owned::preview_transition_id(&inputs, &target, budget)
         .map_err(|error| Attempt::Rejected(ScheduleError::from(error)))?;
     Ok(Outcome::Candidate {
@@ -127,10 +141,7 @@ pub fn rehearse_upgrade_election(
         last_carrier,
         change: *id,
         first_carrier: inputs.future_first,
-        target: target
-            .seats()
-            .map(|seat| seat.record.peer_id.clone())
-            .collect(),
+        target: target.members().map(|(peer, _)| peer.clone()).collect(),
     })
 }
 

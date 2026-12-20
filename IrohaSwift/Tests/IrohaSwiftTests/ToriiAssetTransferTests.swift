@@ -1584,6 +1584,28 @@ final class ToriiAssetTransferTests: XCTestCase {
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testRecoveryRejectsConflictingAbsenceBeforeClockOrReplay() async throws {
+        let fixture = try await makeDraftFixture()
+        let evidence = try fixture.client.finalizeDetachedAssetTransfer(
+            fixture.draft, signingKey: fixture.signingKey
+        )
+        var paths = [String]()
+        AssetTransferStubURLProtocol.handler = { request in
+            paths.append(request.url!.path)
+            return pipelineStatusAbsenceResponse(
+                for: request, hash: evidence.transactionHashHex, rejectCode: "route_unavailable"
+            )
+        }
+        do {
+            _ = try await fixture.client.recoverDetachedAssetTransferSubmission(evidence)
+            XCTFail("A conflicting rejection header cannot establish transaction absence")
+        } catch ToriiClientError.invalidPayload(let message) {
+            XCTAssertTrue(message.contains("x-iroha-reject-code"))
+        }
+        XCTAssertEqual(paths, ["/v1/pipeline/transactions/status"])
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testRecoveryAcceptsIdempotentAppliedReplayAfterStatusRace() async throws {
         let fixture = try await makeDraftFixture()
         let evidence = try fixture.client.finalizeDetachedAssetTransfer(

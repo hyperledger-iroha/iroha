@@ -11,12 +11,36 @@ pub(super) struct Request<'a> {
     pub action: StockActionV1,
 }
 
+pub(super) enum Evidence<'a> {
+    Live(&'a mut TestFinality, &'a StockTrustV1),
+    Commissioned(&'a StockFinalityPolicyV1),
+}
+
 pub(super) async fn sign(
     network: &Network,
     relay: &Client,
     wallet: &RelayWallet,
     finality: &mut TestFinality,
     trust: &StockTrustV1,
+    request: Request<'_>,
+) -> Result<SignedTransaction> {
+    sign_from_policy(
+        network,
+        relay,
+        wallet,
+        Evidence::Live(finality, trust),
+        request,
+    )
+    .await
+}
+
+// The commissioned desktop case supplies public operator pages and a keyed
+// observation. A native wallet still requires its own fresh validator reads.
+pub(super) async fn sign_from_policy(
+    network: &Network,
+    relay: &Client,
+    wallet: &RelayWallet,
+    evidence: Evidence<'_>,
     request: Request<'_>,
 ) -> Result<SignedTransaction> {
     let Request {
@@ -58,16 +82,22 @@ pub(super) async fn sign(
     ensure!(
         payload.fee_payment.has_same_payer_and_gas_bound(&intent)
             && charge.kind == FeeChargeKind::Nexus
-            && charge.asset_definition_id == source.asset_definition
-            && !charge.max_amount.is_zero()
-            && charge.max_amount <= Quantity::from(1_000_000_u32),
+            && charge.asset_definition_id == source.asset_definition,
         "unexpected Stock fee payer, asset or limit"
     );
+    let pricing = match &evidence {
+        Evidence::Live(finality, _) => finality.balances.pricing,
+        Evidence::Commissioned(_) => Pricing::Standard,
+    };
+    pricing.check(&charge.max_amount)?;
     let max_fee = charge.max_amount.clone();
     payload.fee_payment = intent;
     let requested = TransactionBuilder::from_payload(payload)?;
     let approved = match wallet {
         RelayWallet::Native(_) => {
+            let Evidence::Live(finality, trust) = evidence else {
+                return Err(eyre!("missing native wallet reads"));
+            };
             // The wallet owns the approval and signature. Its test-only confirmation
             // checks the exact reviewed digest and outcome, with no ambient signing API.
             let temp = tempfile::tempdir()?;
@@ -82,6 +112,7 @@ pub(super) async fn sign(
                 store.import_key_pair("stock-relayer", &context, relay.client().key_pair())?;
             let order = StockOrderV1 {
                 wallet,
+                trust_profile: iroha_wallet::stock::StockTrustProfileV1::Strict,
                 session_id,
                 revision: source.revision,
                 xor_asset: source.asset_definition.clone(),
@@ -108,7 +139,7 @@ pub(super) async fn sign(
                                 && review.session == source
                                 && review.outcome == outcome
                                 && review.awards
-                                    == [Quantity::from(custody::PRIZE), Quantity::zero()]
+                                    == [Quantity::from(pricing.prize()), Quantity::zero()]
                                 && review.payload_hash == requested.payload_hash(),
                             "Stock wallet review differs from the requested funded action"
                         );
@@ -137,9 +168,13 @@ pub(super) async fn sign(
                 "height": (position.height.to_string()),
                 "digest_hex": (hex::encode(position.digest))
             });
+            let policy = match evidence {
+                Evidence::Live(finality, _) => &finality.policy,
+                Evidence::Commissioned(policy) => policy,
+            };
             exchange.write_atomic(
                 "policy.norito",
-                &norito::encode_canonical(&finality.policy)?,
+                &norito::encode_canonical(policy)?,
                 PublishMode::CreateNew,
             )?;
             exchange.write_atomic("approval.norito", approval_frame, PublishMode::CreateNew)?;

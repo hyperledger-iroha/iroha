@@ -1,4 +1,10 @@
-//! One-time Minamoto import of XOR balances and SORA 2 claim rights.
+//! One-time adoption checks for Minamoto and Taira.
+//!
+//! The `taira-proof-export` binary converts the predecessor BLS
+//! certificate container into untrusted, current-format proof files. It never
+//! authorizes a checkpoint. Remove the Taira tools after adoption.
+//!
+//! Minamoto retains XOR balances and SORA 2 claim rights.
 //! See `specs/account_id_commitment.md` sections 9.3.2 through 9.3.6.
 //!
 //! `R` maps a predecessor account ID (`specs/account_structure.md` §2.3:

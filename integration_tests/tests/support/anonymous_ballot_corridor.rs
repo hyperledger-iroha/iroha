@@ -1192,21 +1192,30 @@ pub(super) fn exercise(
     );
     eprintln!("BALLOT_STAGE stage=closed validators=4 accepted=2 quorum=false");
     store(&pre, "closed.nrt", &before.0)?;
-    let verify = |config: &Path| -> Result<()> {
-        public_example(
-            &examples,
-            "parliament_ballot_verify",
-            &[
-                config.as_os_str(),
-                wallet.join("closed.nrt").as_os_str(),
-                opened.anchor.height.to_string().as_ref(),
-                opened.anchor.position.to_string().as_ref(),
-            ],
-            None,
-        )?;
-        Ok(())
+    let archive = wallet.join("public-finality");
+    let verify = |source: &[&std::ffi::OsStr]| -> Result<Vec<u8>> {
+        let path = wallet.join("closed.nrt");
+        let height = opened.anchor.height.to_string();
+        let position = opened.anchor.position.to_string();
+        let mut args = source.to_vec();
+        args.extend([path.as_os_str(), height.as_ref(), position.as_ref()]);
+        public_example(&examples, "parliament_ballot_verify", &args, None)
     };
-    verify(&config)?;
+    let online = verify(&[
+        "--save-finality".as_ref(),
+        archive.as_os_str(),
+        config.as_os_str(),
+    ])?;
+    ensure!(
+        !online.is_empty()
+            && verify(&[
+                "--offline".as_ref(),
+                network.chain_id().to_string().as_ref(),
+                network.network_id().to_string().as_ref(),
+                archive.as_os_str(),
+            ])? == online,
+        "offline finality replay differs from the live verdict"
+    );
     eprintln!("BALLOT_STAGE stage=replayed");
     restart()?;
     ensure!(
@@ -1215,7 +1224,10 @@ pub(super) fn exercise(
     );
     eprintln!("BALLOT_STAGE stage=closed_restart validators=4");
     vote_config(&pre, network, &network.peers()[3], "restored.toml")?;
-    verify(&wallet.join("restored.toml"))?;
+    ensure!(
+        verify(&[wallet.join("restored.toml").as_os_str()])? == online,
+        "restored peer replay differs from the original verdict"
+    );
     eprintln!("BALLOT_STAGE stage=replayed_after_restart");
     eprintln!(
         "ANONYMOUS_PARLIAMENT_BALLOT validators=4 accepted=2 aye=1 nay=1 quorum=false closed=true restarted=4"

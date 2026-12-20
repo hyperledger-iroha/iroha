@@ -688,18 +688,28 @@ fn signed_rekey_larger_policy_cannot_exceed_committed_native_renewal_allowance()
             )
         );
         let configured = fixture.stored();
-        assert_eq!(configured.owner, fixture.current_owner);
-        assert_eq!(configured.revision, original.revision + 1);
-        assert_eq!(configured.config, original.config);
-        // Adding a signer changes the commitment, but the stored owner
-        // remains fixed-width. Meter the complete renewal transcript below.
+        // Adding a signer grows the stored controller. The renewal carries
+        // only the owner's fixed-width account commitment.
         assert_ne!(configured.owner, original.owner);
+        {
+            let view = fixture.chain.state().view();
+            let old = view.world().account_controller(&original.owner).unwrap();
+            let current = view.world().account_controller(&configured.owner).unwrap();
+            assert!(
+                norito::canonical_frame_len(current).unwrap()
+                    > norito::canonical_frame_len(old).unwrap()
+            );
+        }
+        // Reconfiguration also clears suspension and retry fields. Vary
+        // only the owner when measuring the size of the renewal record.
+        let with_old_owner = AliasAutoRenewStateV1 {
+            owner: original.owner,
+            ..configured.clone()
+        };
         assert_eq!(
-            norito::canonical_frame_len(&configured.owner).unwrap(),
-            norito::canonical_frame_len(&original.owner).unwrap()
+            norito::canonical_frame_len(&configured).unwrap(),
+            norito::canonical_frame_len(&with_old_owner).unwrap()
         );
-        // Reconfiguration clears suspension and retry fields, so the entire
-        // previous state is not a size oracle for the new record.
         assert_eq!(
             configured,
             AliasAutoRenewStateV1::new(

@@ -322,7 +322,9 @@ pub(super) fn fill_time_schedule(
     maximum: usize,
     rows: &mut Vec<TriggerId>,
 ) {
-    use crate::smartcontracts::isi::triggers::set::{SetReadOnly, time_trigger_action_is_due};
+    use crate::smartcontracts::isi::triggers::set::{
+        SetReadOnly, effective_time_filter, time_trigger_action_is_due,
+    };
     use iroha_data_model::events::TriggeringEventType;
     for retry in [true, false] {
         if rows.len() >= maximum {
@@ -341,7 +343,7 @@ pub(super) fn fill_time_schedule(
                 let n = if retry {
                     1
                 } else {
-                    let count = action.filter.count_matches(event);
+                    let count = effective_time_filter(action).count_matches(event);
                     match action.repeats {
                         Repeats::Indefinitely => count,
                         Repeats::Exactly(max) => count.min(max),

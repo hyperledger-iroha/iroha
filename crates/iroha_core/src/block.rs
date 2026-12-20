@@ -1731,6 +1731,8 @@ impl From<crate::state::StateBlockStartError<BlockValidationError>> for BlockVal
 /// Errors occurred on block validation
 #[derive(Debug, displaydoc::Display, Error)]
 pub enum BlockValidationError {
+    /// Required public evidence for the next PQ beacon decision is still unavailable locally
+    PqBeaconPending,
     /// Native source publication changed; reacquire and authenticate before retrying ({authenticated_generation} -> {observed_generation})
     #[expect(
         clippy::doc_markdown,
@@ -2361,8 +2363,10 @@ pub fn check_genesis_block(
 }
 pub(crate) mod genesis_child_runtime;
 pub(crate) mod genesis_crypto_policy;
+mod genesis_keyed_state;
 pub(crate) mod genesis_policies;
 pub(crate) mod genesis_staking_policy;
+pub mod pq_beacon;
 
 /// Authenticate the immutable genesis intent before any bootstrap instruction executes.
 ///
@@ -2415,6 +2419,7 @@ impl AuthenticatedGenesisOutputSource {
             }
         })?;
         Ok(AuthenticatedGenesisTransaction {
+            keyed_intent: genesis_keyed_state::select(block, index, transaction)?,
             header: self.header,
             entrypoint_hash: input.hash(),
             signed_hash: HashOf::new(transaction),
@@ -2425,10 +2430,11 @@ impl AuthenticatedGenesisOutputSource {
 
 /// Admission authority for one signed input of the configured, authenticated genesis.
 ///
-/// A height-one header or component overlay cannot construct this capability. It only
-/// exempts the exact bootstrap input from runtime fraud-assessment metadata, which
-/// canonical genesis transactions cannot carry.
+/// A height-one header or component overlay cannot construct this capability. It owns
+/// the exact bootstrap input's fraud-metadata exemption and any original signed intent
+/// to schedule the two keyed State changes.
 pub(crate) struct AuthenticatedGenesisTransaction {
+    keyed_intent: Option<Box<genesis_keyed_state::KeyedIntent>>,
     header: BlockHeader,
     entrypoint_hash: HashOf<TransactionEntrypoint>,
     signed_hash: HashOf<SignedTransaction>,
@@ -10661,7 +10667,8 @@ mod event {
     ) -> Option<iroha_data_model::block::error::BlockRejectionReason> {
         use iroha_data_model::block::error::BlockRejectionReason as Reason;
         Some(match err {
-            BlockValidationError::NativeSourceChanged { .. }
+            BlockValidationError::PqBeaconPending
+            | BlockValidationError::NativeSourceChanged { .. }
             | BlockValidationError::NativeHistory(_)
             | BlockValidationError::DaIndexHydration(_)
             | BlockValidationError::LocalStorageRecoveryRequired { .. }

@@ -192,6 +192,20 @@ fn fixture_update_gate_requires_exact_one() {
     }
 }
 #[test]
+fn transfer_ordering_matches_independent_transition_frame() {
+    // Keep this reference outside the hash regeneration path so refreshing
+    // the digest cannot silently change the account commitments or row order.
+    let frame = hex::decode(include_str!("fixtures/transfer_ordering.norito.hex").trim())
+        .expect("transfer ordering reference frame");
+    let batch = build_fixture("transfer");
+    assert_eq!(norito::encode_canonical(&batch.transitions).unwrap(), frame);
+    assert_eq!(
+        ordering_hash(&batch).unwrap(),
+        Hash::new_from_chunks(&[b"fastpq:v1:ordering", &frame])
+    );
+}
+
+#[test]
 fn ordering_hash_matches_golden_vectors() {
     if fixture_update_requested() {
         update_hash_fixture("ordering_hash.json", |batch| {

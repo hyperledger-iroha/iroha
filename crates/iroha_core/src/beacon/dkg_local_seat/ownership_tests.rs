@@ -21,6 +21,20 @@ pub(super) fn authenticated_source(
     Vec<PeerId>,
     AllocationBudget,
 ) {
+    authenticated_source_with_algorithm(seats, time, iroha_crypto::Algorithm::BlsNormal)
+}
+
+fn authenticated_source_with_algorithm(
+    seats: u16,
+    time: u64,
+    algorithm: iroha_crypto::Algorithm,
+) -> (
+    crate::sumeragi::test_chain::PreparedTestChainConfig,
+    AuthenticatedGlobalBeaconDkgAttemptV1,
+    crate::sumeragi::native_journal::NativeJournalCursor,
+    Vec<PeerId>,
+    AllocationBudget,
+) {
     use crate::{
         state::World,
         sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
@@ -32,7 +46,7 @@ pub(super) fn authenticated_source(
             system::{SumeragiConsensusMode, SumeragiNposParameters},
         },
     };
-    let (_, keys, _) = super::tests::signed_session(seats);
+    let keys = crate::beacon::fixtures::adaptive_fixture_signing_keys_for(seats, algorithm);
     let mut config = TestChainConfig::new(World::new(), time);
     config.validator_keys = Some(keys);
     config.consensus_mode = SumeragiConsensusMode::Npos;
@@ -41,7 +55,16 @@ pub(super) fn authenticated_source(
     ));
     let root_scope = config.root_scope;
     let chain_id = config.chain_id.clone();
-    let source = CertifiedTestChain::prepare(config).unwrap();
+    let source = if algorithm == iroha_crypto::Algorithm::MlDsa {
+        config.genesis_key = KeyPair::from_seed(vec![0xAD; 32], algorithm);
+        let policy = iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+            algorithm,
+        ])
+        .unwrap();
+        CertifiedTestChain::prepare_with_crypto_policy(config, policy).unwrap()
+    } else {
+        CertifiedTestChain::prepare(config).unwrap()
+    };
     let network = NetworkId::from_genesis_hash(source.genesis.block().hash());
     let authority = AuthenticatedGlobalBeaconDkgAttemptV1::signed_genesis(
         source.genesis.block(),
@@ -242,16 +265,21 @@ fn original_checkpoint(
     ChargedBuffer<u8>,
     VerifiedGlobalBeaconDkgCheckpointContextV1,
 ) {
-    let mut original = PreparedLocalGlobalThresholdBeaconDkgSeatV1::new(
+    let prepared = PreparedLocalGlobalThresholdBeaconDkgSeatV1::new(
         authority.session(),
         roster,
         seat,
         signer,
         budget,
     )
-    .unwrap()
-    .generate(signer)
     .unwrap();
+    let mut generated = None;
+    assert_eq!(
+        allocations_during(|| generated = Some(prepared.generate(signer).unwrap())),
+        0,
+        "initial signatures must use the prepaid buffers",
+    );
+    let mut original = generated.unwrap();
     let bytes = original.publication_frame().unwrap();
     let context = checked_context(authority, clock, seat, signer, bytes, 7);
     let mut public = ChargedBuffer::new(bytes.len(), budget).unwrap();
@@ -266,9 +294,19 @@ fn original_checkpoint(
 #[test]
 fn original_phase_one_restore_keeps_prepaid_signatures_ciphertext_and_publication_at_four_and_thirty_one()
  {
+    phase_one_restore(&[4, 31], iroha_crypto::Algorithm::BlsNormal);
+}
+
+#[test]
+fn mldsa_identity_restart_restores_original_checkpoint_without_allocating_or_signing() {
+    phase_one_restore(&[4, 7, 31], iroha_crypto::Algorithm::MlDsa);
+}
+
+fn phase_one_restore(sizes: &[u16], algorithm: iroha_crypto::Algorithm) {
     use crate::beacon::PreparedGlobalThresholdBeaconDkgPublicationV1;
-    for n in [4, 31] {
-        let (source, authority, clock, roster, budget) = authenticated_source(n, 1000);
+    for &n in sizes {
+        let (source, authority, clock, roster, budget) =
+            authenticated_source_with_algorithm(n, 1000, algorithm);
         let seat = n;
         let signer = &source.validator_keys[usize::from(seat - 1)];
         let (public, encrypted, context) =
@@ -289,6 +327,8 @@ fn original_phase_one_restore_keeps_prepaid_signatures_ciphertext_and_publicatio
         .unwrap();
         let recipient_backing = prepared.recipient.restoration_backing();
         let dealer_backing = prepared.dealer.restoration_backing();
+        assert_eq!(recipient_backing.1, algorithm.signature_payload_len());
+        assert_eq!(dealer_backing.1, algorithm.signature_payload_len());
         let frame_backing = prepared.public_frame.backing();
         let mut bank = PreparedGlobalThresholdBeaconDkgPublicationV1::new(
             authority.session(),

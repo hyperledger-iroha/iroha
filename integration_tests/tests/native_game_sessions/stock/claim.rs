@@ -48,8 +48,15 @@ pub(super) async fn redeem(
     settled_at: StockPositionV1,
 ) -> Result<()> {
     let session_id = owed.session_id;
-    let (position, authenticated, approval_frame) =
-        Box::pin(finality.wallet_read(network, trust, owed, Some(settled_at))).await?;
+    let (position, authenticated, approval_frame) = Box::pin(finality.wallet_read(
+        network,
+        trust,
+        owed,
+        Some(settled_at),
+        wallet.exchange(),
+        false,
+    ))
+    .await?;
     ensure!(
         authenticated.claim_source()? == owed.encode() && position.height > settled_at.height,
         "expected the unchanged claim at a new authenticated height"
@@ -108,8 +115,15 @@ pub(super) async fn redeem(
     .await?;
     let (executed, committed) = Box::pin(finality.prove_through(network, at, &approved)).await?;
     ensure!(executed == at && at > position.height, "wrong claim height");
-    let (tip, after, execution_frame) =
-        Box::pin(finality.wallet_read(network, trust, &paid, Some(position))).await?;
+    let (tip, after, execution_frame) = Box::pin(finality.wallet_read(
+        network,
+        trust,
+        &paid,
+        Some(position),
+        wallet.exchange(),
+        true,
+    ))
+    .await?;
     after.verify_claim(&authenticated, approved.hash_as_entrypoint(), &committed)?;
     ensure!(
         after.claim_source().is_err(),

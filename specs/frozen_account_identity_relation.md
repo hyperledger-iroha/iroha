@@ -27,6 +27,7 @@ share `borrowed_controller_work::prepay_account_id`, which charges `ACCOUNT_ID_L
 (50) once per account operand and preserves the caller's typed refusal. Each
 account comparison costs 100 even when the classes differ. Equality reads only
 the stored commitments and requires no signing key or multisig member list.
+The same check applies when the controller for a commitment is unknown.
 
 One account with one UAID and one opaque identifier costs 296 for the forward
 scan, 166 for the reverse UAID scan and 232 for the reverse opaque scan per image.

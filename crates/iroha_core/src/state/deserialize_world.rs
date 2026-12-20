@@ -12268,6 +12268,7 @@ fn build_state(
         stateless_validation_cache: parking_lot::Mutex::new(StatelessValidationCache::new(
             stateless_cache_cap,
         )),
+        pq_beacon_staging: Default::default(),
         c10_event_blocks: Default::default(),
         trigger_ivm_cache: parking_lot::Mutex::new(IvmCache::with_prepared_contract_cache(
             pipeline_cache_size,

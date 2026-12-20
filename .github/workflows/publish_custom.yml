@@ -32,12 +32,15 @@ jobs:
       contents: read
 
   release-feature-graph:
+    outputs:
+      revision: ${{ steps.source.outputs.commit }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: source
         with:
-          ref: ${{ github.event.inputs.checkout_ref }}
+          ref: ${{ inputs.checkout_ref }}
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
         with:
           toolchain: 1.99.1
@@ -52,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event.inputs.checkout_ref }}
+          ref: ${{ needs.release-feature-graph.outputs.revision }}
       - name: Validate digest-pinned Docker base images
         run: |
           python3 scripts/validate_release_image_bases.py \
@@ -102,6 +105,8 @@ jobs:
           tags: docker.soramitsu.co.jp/iroha3/iroha:glibc-${{ steps.checkout_meta.outputs.sha }}
           labels: commit=${{ steps.checkout_meta.outputs.sha }}
           build-args: |
+            "IROHA_GIT_COMMIT_HASH=${{ needs.release-feature-graph.outputs.revision }}"
+            "VERGEN_GIT_SHA=${{ needs.release-feature-graph.outputs.revision }}"
             "IROHA_RUST_BUILDER_IMAGE=${{ env.IROHA_RUST_BUILDER_IMAGE }}"
             "IROHA_RUNTIME_IMAGE=${{ env.IROHA_RUNTIME_IMAGE }}"
           context: .
@@ -110,16 +115,14 @@ jobs:
       - name: Get the release tag
         if: ${{ inputs.image_type == 'profiling' }}
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.checkout_meta.outputs.tag || inputs.checkout_ref }}
         run: |
-          set -euo pipefail
-          RELEASE_VERSION="${{ steps.checkout_meta.outputs.tag }}"
-          if [[ -z "$RELEASE_VERSION" ]]; then
-            RELEASE_VERSION="${{ github.event.inputs.checkout_ref }}"
-          fi
           RELEASE_VERSION="${RELEASE_VERSION#refs/tags/}"
-          PREFIX='v'
-          TAG=${RELEASE_VERSION#$PREFIX}
-          echo "TAG=$TAG" >>$GITHUB_ENV
+          TAG="${RELEASE_VERSION#v}"
+          # Branch names can contain path separators that Docker tags cannot.
+          TAG="${TAG//[^a-zA-Z0-9_.-]/-}"
+          echo "TAG=${TAG:0:76}" >> "$GITHUB_ENV"
       - name: Build and push iroha:profiling-tag-sha image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         if: ${{ inputs.image_type == 'profiling' }}
@@ -128,12 +131,13 @@ jobs:
           tags: docker.soramitsu.co.jp/iroha3/iroha:profiling-${{ env.TAG }}-${{ steps.checkout_meta.outputs.sha }}
           labels: commit=${{ steps.checkout_meta.outputs.sha }}
           build-args: |
+            "IROHA_GIT_COMMIT_HASH=${{ needs.release-feature-graph.outputs.revision }}"
+            "VERGEN_GIT_SHA=${{ needs.release-feature-graph.outputs.revision }}"
             "IROHA_RUST_BUILDER_IMAGE=${{ env.IROHA_RUST_BUILDER_IMAGE }}"
             "IROHA_RUNTIME_IMAGE=${{ env.IROHA_RUNTIME_IMAGE }}"
             "PROFILE=profiling"
             "RUSTFLAGS=-C force-frame-pointers=on"
-            "FEATURES=profiling"
-            "CARGOFLAGS=-Z build-std"
+            "FEATURES=external-software-signer-bin profiling"
           context: .
 
       # Alpine (difference from glibc is the use of Dockerfile.musl)

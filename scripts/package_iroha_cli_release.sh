@@ -23,8 +23,8 @@ Options:
   --out-dir <path>       Output directory (default: <workspace>/dist/iroha-release).
   --target <triple>      Required reviewed Cargo target triple.
   --profile <name>       Cargo profile to build (default: release).
-  --binary <path>        Prebuilt iroha binary to package instead of building.
-  --target-dir <path>    Cargo target directory override.
+  --binary <path>        Single-link prebuilt iroha binary to package instead of building.
+  --target-dir <path>    Override CARGO_TARGET_DIR (default: <workspace>/target).
   --version <string>     Required release version label.
   --source-commit <hex>  Required reviewed full source commit.
   --source-date-epoch <epoch>
@@ -165,6 +165,7 @@ out_dir=""
 target=""
 profile="release"
 binary_path=""
+built_from_cargo=0
 target_dir=""
 version=""
 source_commit=""
@@ -270,6 +271,14 @@ case "$profile" in
     profile_dir="release"
     build_profile_args=(--release)
     ;;
+  dev|test)
+    profile_dir="debug"
+    build_profile_args=(--profile "$profile")
+    ;;
+  bench)
+    profile_dir="release"
+    build_profile_args=(--profile "$profile")
+    ;;
   *)
     profile_dir="$profile"
     build_profile_args=(--profile "$profile")
@@ -277,17 +286,19 @@ case "$profile" in
 esac
 
 if [[ -z "$binary_path" ]]; then
-  build_cmd=(cargo build --locked -p iroha_cli --bin iroha "${build_profile_args[@]}")
-  if [[ -n "$target" ]]; then
-    build_cmd+=(--target "$target")
-  fi
-  if [[ -n "$target_dir" ]]; then
-    build_cmd+=(--target-dir "$target_dir")
-  fi
+  # Cargo runs in the workspace. Resolve a relative environment override there
+  # and pass the selected directory explicitly so lookup and build cannot drift.
+  cargo_target_dir="${target_dir:-${CARGO_TARGET_DIR:-${workspace}/target}}"
+  case "$cargo_target_dir" in
+    /*) ;;
+    *) cargo_target_dir="${workspace}/${cargo_target_dir}" ;;
+  esac
+  build_cmd=(cargo build --locked -p iroha_cli --bin iroha "${build_profile_args[@]}"
+    --target "$target" --target-dir "$cargo_target_dir")
   echo "Building iroha (${profile}, ${target})..."
   (cd "$workspace" && "${build_cmd[@]}")
-  cargo_target_dir="${target_dir:-${workspace}/target}"
   binary_path="${cargo_target_dir}/${target}/${profile_dir}/${packaged_binary_name}"
+  built_from_cargo=1
 fi
 
 binary_path="$(abs_path "$binary_path")"
@@ -320,11 +331,58 @@ for generated_path in \
 done
 mkdir -m 0755 "$stage_dir"
 mkdir -m 0755 "$stage_dir/include"
-"$package_python" "${workspace}/scripts/copy_release_file.py" \
-  --source "$binary_path" \
-  --output "${stage_dir}/${packaged_binary_name}" \
-  --mode 0755 \
-  --require-executable
+if (( built_from_cargo )) && [[ "$package_python" != python.exe ]]; then
+  # Under Cargo's profile lock, accept only a direct file or its closed
+  # debug/release deps pair. Never alter either name in the build cache.
+  "$package_python" - "${workspace}/scripts" "$binary_path" "${stage_dir}/${packaged_binary_name}" <<'CARGO_PY'
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import stat
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from copy_release_file import MAX_COPY_BYTES
+from release_artifact_contract import ReleaseArtifactError, exclusive_write_bytes
+from taira_cargo_artifact import cargo_hash_path, cargo_open_relative
+
+binary, output = map(Path, sys.argv[2:])
+profile = binary.parent
+lock_path = profile / ".cargo-lock"
+try:
+    lock = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        info = os.fstat(lock)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022):
+            raise ReleaseArtifactError("unsafe Cargo profile lock")
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.samestat(info, lock_path.lstat()):
+            raise ReleaseArtifactError("Cargo profile lock changed")
+        expected = cargo_hash_path(binary, max_size=MAX_COPY_BYTES)
+        if not expected.mode & stat.S_IXUSR:
+            raise ReleaseArtifactError("release input must be owner-executable")
+        with cargo_open_relative(profile, binary.name, expected=expected) as source:
+            with os.fdopen(source, "rb", closefd=False) as stream:
+                payload = stream.read(expected.size + 1)
+        if len(payload) != expected.size or hashlib.sha256(payload).hexdigest() != expected.sha256:
+            raise ReleaseArtifactError("Cargo executable changed during copy")
+        if not os.path.samestat(info, lock_path.lstat()) or os.fstat(lock).st_nlink != 1:
+            raise ReleaseArtifactError("Cargo profile lock changed")
+        exclusive_write_bytes(output, payload, mode=0o755)
+    finally:
+        os.close(lock)
+except (OSError, ReleaseArtifactError) as exc:
+    raise SystemExit(f"release copy error: {exc}") from exc
+CARGO_PY
+else
+  "$package_python" "${workspace}/scripts/copy_release_file.py" \
+    --source "$binary_path" \
+    --output "${stage_dir}/${packaged_binary_name}" \
+    --mode 0755 \
+    --require-executable
+fi
 "$package_python" "${workspace}/scripts/copy_release_file.py" \
   --source "$header_path" \
   --output "${stage_dir}/include/sorafs_reference.h" \

@@ -83,15 +83,35 @@ impl NativeGlobalAvailability {
     ) -> Result<Self, Attempt<io::Error>> {
         let expected = {
             let view = state.try_view_once().map_err(state_view_error)?;
-            CertifiedChain::new(&view)
-                .map_err(|error| {
-                    if cfg!(all(test, sumeragi_core_mutation = "HC47")) {
-                        invalid(error).into()
-                    } else {
-                        error.map_rejection(invalid)
-                    }
-                })?
-                .instance()
+            if let Some(origin) = view.kura().taira_origin() {
+                if view.network_id() != &origin.initial_epoch().network_id
+                    || view.chain_id().as_ref()
+                        != iroha_data_model::sumeragi_finality::pq::TAIRA_CHAIN_ID_V1
+                    || view.native_execution_tip().is_none_or(|tip| {
+                        tip.root_scope()
+                            != iroha_data_model::block::consensus::SumeragiRootScope::Global
+                            || view
+                                .kura()
+                                .upgrade_checkpoint()
+                                .is_none_or(|cut| tip.height() <= cut.height)
+                    })
+                {
+                    return Err(
+                        invalid("Taira availability requires the adopted native tip").into(),
+                    );
+                }
+                origin.instance()
+            } else {
+                CertifiedChain::new(&view)
+                    .map_err(|error| {
+                        if cfg!(all(test, sumeragi_core_mutation = "HC47")) {
+                            invalid(error).into()
+                        } else {
+                            error.map_rejection(invalid)
+                        }
+                    })?
+                    .instance()
+            }
         };
         if expected != instance {
             return Err(invalid("global availability instance differs from State").into());

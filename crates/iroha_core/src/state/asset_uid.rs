@@ -400,7 +400,7 @@ pub fn binding_key(definition: &AssetDefinitionId, account: &AccountId) -> State
 fn uid_keys_keep_the_original_identifier_text_digest_spelling() {
     use iroha_test_samples::ALICE_ID;
     let definition = AssetDefinitionId::derive_from_components(
-        iroha_model_base::domain::DomainId::try_new("retail", "bpng").expect("test domain"),
+        iroha_model_base::domain::DomainId::try_new("retail", "bank").expect("test domain"),
         "kina".parse().expect("asset name"),
     );
     let text_digest = |text: String| hex::encode(Hash::new(text.as_bytes()).as_ref());

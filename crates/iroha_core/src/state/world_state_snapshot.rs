@@ -1456,28 +1456,17 @@ impl State {
                 require_cut(&view, tip)
             }));
         }
-        let result = {
-            // Storage controls belong to the State's original execution pool. The
-            // caller's separate budget still funds snapshot and response material.
-            // State::block would also initialize height-bound execution state.
-            let execution_budget = self.ivm_execution_budget();
-            let world = self
-                .world
-                .try_block(&execution_budget)
-                .map_err(WorldStateSnapshotError::Acquisition)?;
-            let expected = world.state_accumulator.get();
-            if expected.root(world.runtime_selection.get())? != cut.applied_root
-                || expected.entries() != cut.applied_entries
-            {
-                return Err("World snapshot acquired another complete applied World".into());
-            }
-            if let Some(authority) = read_authority {
-                require_names_read_authority(&world, authority)?;
-            }
-            let captured = capture(&world, expected, budget)?;
-            let certified = reconstruct(&captured, &cut, budget)?;
-            consume(&certified.snapshot, &world)
-        };
+        // Keep acquisition, verification and destruction of the entire World
+        // in Core. A generic response writer here would otherwise instantiate
+        // every table's block cleanup in each downstream consumer.
+        let mut consume = Some(consume);
+        let mut result = None;
+        self.visit_world_snapshot(&cut, read_authority, budget, &mut |snapshot, world| {
+            let consume = consume.take().ok_or("repeated World snapshot visit")?;
+            result = Some(consume(snapshot, world));
+            Ok(())
+        })?;
+        let result = result.ok_or("missing World snapshot visit")?;
         finish_snapshot_result(result, || {
             let view = self.try_view_once()?;
             require_cut(&view, tip)?;
@@ -1486,6 +1475,38 @@ impl State {
             }
             Ok(())
         })
+    }
+
+    fn visit_world_snapshot(
+        &self,
+        cut: &CutCapsule,
+        read_authority: Option<&AccountId>,
+        budget: &AllocationBudget,
+        visit: &mut dyn FnMut(
+            &WorldStateSnapshotV1,
+            &WorldBlock<'_>,
+        ) -> Result<(), WorldStateSnapshotError>,
+    ) -> Result<(), WorldStateSnapshotError> {
+        // Storage controls belong to the State's original execution pool. The
+        // caller's separate budget still funds snapshot and response material.
+        // State::block would also initialize height-bound execution state.
+        let execution_budget = self.ivm_execution_budget();
+        let world = self
+            .world
+            .try_block(&execution_budget)
+            .map_err(WorldStateSnapshotError::Acquisition)?;
+        let expected = world.state_accumulator.get();
+        if expected.root(world.runtime_selection.get())? != cut.applied_root
+            || expected.entries() != cut.applied_entries
+        {
+            return Err("World snapshot acquired another complete applied World".into());
+        }
+        if let Some(authority) = read_authority {
+            require_names_read_authority(&world, authority)?;
+        }
+        let captured = capture(&world, expected, budget)?;
+        let certified = reconstruct(&captured, cut, budget)?;
+        visit(&certified.snapshot, &world)
     }
 }
 

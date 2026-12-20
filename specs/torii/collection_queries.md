@@ -364,9 +364,9 @@ dataspace and domain, would return it.
 | `alias_scopes` | List of strings, one per distinct scope: the text after `@` in the alias (`domain.dataspace`, or `dataspace` for a domainless alias). Filterable, not sortable. |
 | `aliases` | List of `{alias, dataspace, domain, is_primary}` (`domain` is absent for a domainless alias), ordered by `alias` as in the by-account response; at most 64 per account, else `query_capacity_exceeded`. Selectable, not filterable. |
 
-`alias_scopes` is a list so that a condition applies to one binding: `alias_scopes = "mibank.bpng"`
-keeps the accounts holding an alias in that scope, and never one with a `mibank` alias in another
-dataspace and a `bpng` alias in another domain. It is computed from the disclosed bindings only, so
+`alias_scopes` is a list so that a condition applies to one binding: `alias_scopes = "banka.paynet"`
+keeps the accounts holding an alias in that scope, and never one with a `banka` alias in another
+dataspace and a `paynet` alias in another domain. It is computed from the disclosed bindings only, so
 a filter cannot reveal an alias the caller may not read; an account without disclosed aliases has
 `alias_scopes = []`, so `alias_scopes != "x"` keeps it. Rows keep the visibility and the
 page/scan limits of every accounts read (see Order and scan cost): a selective filter can return a
@@ -377,10 +377,10 @@ projection: a nonmatching account with more than 64 aliases does not fail a scop
 Alias containers and strings are bounded by the admitted scratch bytes before retention.
 
 ```text
-GET /v1/accounts?filter=alias_scopes = "mibank.bpng"&select=id,uaid,aliases&limit=500
+GET /v1/accounts?filter=alias_scopes = "banka.paynet"&select=id,uaid,aliases&limit=500
 → {"items": [{"id": "sorau…", "uaid": null,
-              "aliases": [{"alias": "alice@mibank.bpng", "dataspace": "bpng",
-                           "domain": "mibank", "is_primary": true}]}, …],
+              "aliases": [{"alias": "alice@banka.paynet", "dataspace": "paynet",
+                           "domain": "banka", "is_primary": true}]}, …],
    "next_cursor": null}
 ```
 

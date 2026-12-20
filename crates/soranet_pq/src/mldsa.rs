@@ -64,7 +64,7 @@ impl MlDsaSuite {
     }
     /// Return the secret key length in bytes for this suite.
     #[must_use]
-    pub fn secret_key_len(self) -> usize {
+    pub const fn secret_key_len(self) -> usize {
         match self {
             MlDsaSuite::MlDsa44 => 2560,
             MlDsaSuite::MlDsa65 => 4032,
@@ -73,7 +73,7 @@ impl MlDsaSuite {
     }
     /// Return the detached signature length in bytes for this suite.
     #[must_use]
-    pub fn signature_len(self) -> usize {
+    pub const fn signature_len(self) -> usize {
         match self {
             MlDsaSuite::MlDsa44 => 2420,
             MlDsaSuite::MlDsa65 => 3309,
@@ -460,11 +460,25 @@ fn sign_with_coin_source(
     message: &[u8],
     draw_coins: impl FnOnce(&mut [u8; 32]) -> Result<(), RngError>,
 ) -> Result<MlDsaSignature, MlDsaError> {
-    let signature = backend::sign(suite, secret_key, context, message, |coins| {
+    let signature = backend::sign(
+        suite,
+        secret_key,
+        context,
+        message,
+        hedged_coins(suite, draw_coins),
+    )?;
+    MlDsaSignature::try_new(suite, signature)
+}
+
+/// Draw hedged signing coins and refuse an all-zero draw from a failing source.
+fn hedged_coins(
+    suite: MlDsaSuite,
+    draw_coins: impl FnOnce(&mut [u8; 32]) -> Result<(), RngError>,
+) -> impl FnOnce(&mut [u8; 32]) -> Result<(), MlDsaError> {
+    move |coins| {
         draw_coins(coins)?;
         validate_mldsa_material_not_all_zero(suite, "ML-DSA signing coins", coins)
-    })?;
-    MlDsaSignature::try_new(suite, signature)
+    }
 }
 
 #[cfg(test)]
@@ -508,11 +522,59 @@ pub fn sign_mldsa_from_rng<R: TryCryptoRng + ?Sized>(
     rng: &mut R,
 ) -> Result<MlDsaSignature, MlDsaError> {
     sign_with_coin_source(suite, secret_key, context, message, |coins| {
-        let mut rng = hedged_chacha20_rng_from_rng(b"soranet-pq:mldsa:sign", rng)?;
-        rng.fill_bytes(coins);
-        Ok(())
+        draw_signing_coins(rng, coins)
     })
 }
+
+fn draw_signing_coins<R: TryCryptoRng + ?Sized>(
+    rng: &mut R,
+    coins: &mut [u8; 32],
+) -> Result<(), RngError> {
+    let mut rng = hedged_chacha20_rng_from_rng(b"soranet-pq:mldsa:sign", rng)?;
+    rng.fill_bytes(coins);
+    Ok(())
+}
+
+/// Sign directly into a fixed ML-DSA-65 output with the same hedged entropy
+/// policy as [`sign_mldsa_from_rng`]. Scratch storage is stack-resident.
+///
+/// # Errors
+/// Rejects invalid key material and oversized contexts before drawing entropy.
+/// A failed seed draw or invalid signing coins leave the output untouched.
+pub fn sign_mldsa65_from_rng_into<R: TryCryptoRng + ?Sized>(
+    secret_key: &[u8; MlDsaSuite::MlDsa65.secret_key_len()],
+    context: &[u8],
+    message: &[u8],
+    rng: &mut R,
+    output: &mut [u8; MlDsaSuite::MlDsa65.signature_len()],
+) -> Result<(), MlDsaError> {
+    sign_mldsa65_with_coin_source_into(secret_key, context, message, output, |coins| {
+        draw_signing_coins(rng, coins)
+    })
+}
+
+fn sign_mldsa65_with_coin_source_into(
+    secret_key: &[u8; MlDsaSuite::MlDsa65.secret_key_len()],
+    context: &[u8],
+    message: &[u8],
+    output: &mut [u8; MlDsaSuite::MlDsa65.signature_len()],
+    draw_coins: impl FnOnce(&mut [u8; 32]) -> Result<(), RngError>,
+) -> Result<(), MlDsaError> {
+    let suite = MlDsaSuite::MlDsa65;
+    // The fixed input and output types rule out length errors. The backend
+    // validates the key once, reusing its expanded matrix for signing, and
+    // draws coins only after the key and context are admitted.
+    backend::sign_into(
+        suite,
+        secret_key,
+        context,
+        message,
+        hedged_coins(suite, draw_coins),
+        output,
+    )?;
+    suite.validate_signature(output)
+}
+
 /// Sign with the FIPS 204 deterministic variant of `ML-DSA.Sign` (`rnd = 0^32`).
 ///
 /// The same secret key, context and message always give the same signature. Use this only
@@ -817,6 +879,60 @@ mod tests {
             Ok(_) => panic!("ML-DSA signing seed RNG failure must be reported"),
             Err(other) => panic!("expected ML-DSA signing RNG error, got {other:?}"),
         }
+    }
+    #[test]
+    fn mldsa65_prepaid_packing_matches_owned_signatures_for_identical_coins() {
+        let suite = MlDsaSuite::MlDsa65;
+        let pair = seeded_keypair(suite, 0x32, b"prepaid-output");
+        let secret = pair.secret_key().try_into().unwrap();
+        let message = b"original authenticated identity statement";
+        let coins = [0x83; 32];
+        for context in [&[][..], &[0x29; ML_DSA_CONTEXT_MAX_LEN][..]] {
+            let ordinary =
+                sign_mldsa_from_coins(suite, pair.secret_key(), context, message, &coins).unwrap();
+            // Every byte, including unused hint positions, must be overwritten.
+            let mut output = [0xa1; MlDsaSuite::MlDsa65.signature_len()];
+            sign_mldsa65_with_coin_source_into(secret, context, message, &mut output, |draw| {
+                *draw = coins;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(ordinary.as_bytes(), output.as_slice());
+            verify_mldsa(suite, pair.public_key(), context, message, &output).unwrap();
+            assert!(verify_mldsa(suite, pair.public_key(), context, b"changed", &output).is_err());
+        }
+    }
+
+    #[test]
+    fn mldsa65_prepaid_rejects_invalid_inputs_and_failed_entropy_before_packing() {
+        let suite = MlDsaSuite::MlDsa65;
+        let pair = seeded_keypair(suite, 0x33, b"prepaid-refusal");
+        let secret: &[u8; MlDsaSuite::MlDsa65.secret_key_len()] =
+            pair.secret_key().try_into().unwrap();
+        let mut invalid = Zeroizing::new(*secret);
+        invalid[ML_DSA_SECRET_TR_OFFSET] ^= 1;
+        let mut output = [0x7b; MlDsaSuite::MlDsa65.signature_len()];
+        let untouched = output;
+        let err = sign_mldsa65_with_coin_source_into(&invalid, &[], b"test", &mut output, |_| {
+            panic!("a malformed secret must fail before entropy")
+        })
+        .unwrap_err();
+        assert_secret_key_mismatch(err);
+        assert!(matches!(
+            sign_mldsa65_with_coin_source_into(secret, &[0; 256], b"test", &mut output, |_| {
+                panic!("a long context must fail before entropy")
+            }),
+            Err(MlDsaError::ContextTooLong { .. })
+        ));
+        assert!(matches!(
+            sign_mldsa65_from_rng_into(secret, &[], b"test", &mut FailingPqSeedRng, &mut output),
+            Err(MlDsaError::RngExt(_))
+        ));
+        assert!(matches!(
+            sign_mldsa65_with_coin_source_into(secret, &[], b"test", &mut output, |_| Ok(())),
+            Err(MlDsaError::InertKeyMaterial { .. })
+        ));
+        assert_eq!(output, untouched);
     }
     #[test]
     fn from_rng_signing_rejects_all_zero_seed_material() {

@@ -32,6 +32,23 @@ with implementation refinement proofs, the sections below identify the source or
 compiler translation, observable behavior and trusted interfaces. Cryptographic
 and compiler correctness remain assumptions.
 
+## Validator admission and readiness
+
+The [voting order](Iroha/Isi/VotingUpgrade.lean) links parameter publication to
+Global staking. Governance publishes before the selecting epoch E. A candidate
+may register a target-suite key through E. An earlier order reserves its election
+and preparation through E+1. The proofs assume canonical decoding and an
+authenticated schedule. They check network identity, the BLS to ML-DSA transition,
+and room for activation at E+2.
+
+The [committee model](Iroha/Isi/Runtime/ParameterCommittee.lean) uses the signed
+beacon protocol to select the readiness evidence. A PQ seat needs its exact
+owner and must be recorded at least two heights before the boundary. During
+the opening block, staking preserves live peer bindings and eligibility at
+the original prepared self-bond floor. The [opening examples](Iroha/Isi/Witness/StakingOpening.lean)
+exercise both directions of that threshold, a submitted slash and renewal
+after a cancelled attempt. Signature and seat proof verification are inputs.
+
 ## Private settlement capsule padding
 
 The [padding model](Iroha/Isi/Privacy/SettlementPadding.lean) covers the two
@@ -945,7 +962,10 @@ retry, successful primitive operations and delivery to a receptive Core.
   `verifyWitness_nodes` supplies `PreparedIdentity.nodes` on either route. The
   laws assume a single seal mint after `set_execution_outputs` accepted the value
   under write-once limits, and checks that read only certificate-free wire
-  values. They also assume a measurement that rechecks every cached internal
+  values. The driver checks pin the block-start capacity capture and both C10
+  helpers. The frozen limits must cover C10 results while the service is
+  selected or any registered C10 contract profile or trigger remains.
+  The laws also assume a measurement that rechecks every cached internal
   node and the current archive cap, and collision resistance of the executed
   wire hash.
   `NativeApply.Ready.checked` derives the frame checks from
@@ -1021,7 +1041,14 @@ authenticated State image skips its existing prefix and replays the missing
 strict Kura suffix. A second restart recovers the same logical prefix and a
 stale application notice is rejected at the recovered watermark. The proof
 assumes a consistent image, confirmed stable marker and faithful historical
-reads. `CrashFeedback.beforeMarker`, `acrossDurable` and `visiblePending`
+reads. The restart source checks cover both the signed-genesis identity
+and the original Taira testnet adoption identity in `node.rs`. For Taira,
+`anchorOk` assumes that the historical and current decisions, adoption
+checkpoint, snapshot root and original tip have already been authenticated.
+That restore path needs a certified successor to the snapshot. The replay
+theorem establishes neither this prerequisite nor its availability.
+
+`CrashFeedback.beforeMarker`, `acrossDurable` and `visiblePending`
 tie the cuts to the actual worker append or archive refusal. `notified` ties
 stale refusal to the specific event the driver selected. Replay may repeat
 physical execution or notifications.
@@ -1342,6 +1369,13 @@ Each target audits its theorems' transitive axiom dependencies. The source check
 
 The transform replay compiles the Rust FFT and checks every bit-reversed index and every forward and inverse output on nine domains of 1 through 8,192 rows. The AMX reservation replay compares the compiled shape, quota and unsigned Prepare deferral checks on 17,220 inputs and tests nine mutations. It checks handoff admission when ordinary capacity is full and tests all five native progress variants before another admission. The carrier search replay varies the status locator and the applied height independently across 14,820 inputs, including pending, stale and failed observations. It compares each search bound and retry decision with Lean and tests HC880 and HC897. The decision replay compares Rust and Lean with an independent enumeration of required heights on 7,872 histories. It checks the restore coverage verdict and the exact list of retained epochs across gaps, changes of witness, settled votes and saturating deadlines. It also runs the original Prepare capacity check and hold method against the Lean guards on 144 cases around the 4,096-row limit. `prepare_space_iff` and `hold_space_iff` characterize exactly when the incoming certificate frees a slot. A deadline at the watermark or an open Yes stays protected. DM61 restores the premature full-table refusal.
 
+The same replay checks 32 handoffs from the current and previous epochs. It compares
+the native code following certificate verification with Lean's `participantHandoff`
+and an independent verdict. It covers early blocks, missing or invalid boundaries,
+the installed successor and conflicting successors. DM62 accepts any prior-epoch
+certificate as a stale replay. Certification and successor validation are inputs to
+these cases. The signed Rust tests exercise those checks with actual certificates.
+
 The degree replay compiles the Rust hash gadget and checks each emitted register's structural degree and masked width, followed by every hash output slot's width, against Lean. The public-column replay compiles the checkout's Rust projection and SMT constructor. It compares both index tables and all 512 phases to Lean and checks the schedule across 65,536 physical rows. Two distinct statements exercise all 704 stored addresses and all 49 values per address. Clearing each of the six digest markers independently checks the rejection path. The field fixture checks six scalar operand pairs, six full-width reductions and five quartic products. The protocol fixture pairs six q77 tapes with their expected outputs and 27 AMX block closures with their expected decision writes and row retention. It exercises both signed boundaries and prior Commit, Abort and pending states. Check the expectations in Lean and replay the checked-in fixtures against Rust with the following commands.
 
 ```sh
@@ -1398,6 +1432,7 @@ cargo test --locked -p fastpq_prover --lib -- backend::compact_transfer_air::tes
 | `RelayExpiry.scan_sound`, `RelayExpiry.discovers_first_decision`, `RelayExpiry.bounded_serviced_scan` | The Global expiry relay recovers the first authenticated decision when captured views cover its height. A Ready result certifies absence from the Begin through its captured end. With recurring successful service of outstanding height reads the scan terminates. With service at every modeled poll it needs at most `deadline + 2 − Begin height` polls. |
 | `RelayDelivery.recover_terminal_iff`, `RelayDelivery.recovery_controls` | Given the reopened authenticated checkpoint for a selected carrier, a terminal result requires matching V1 identity words and the exact certified execution at its target. Either execution result survives a missing status locator. Incomplete progress and a target without this input still allow a corrected locator. |
 | `RelayDelivery.search_advances`, `RelayDelivery.pruned_locator_requires_walk`, `RelayDelivery.unavailable_locator_discovers_tip`, `RelayDelivery.interrupted_search_controls` | After a completed walk, a pending or failed locator still permits a search through a higher independently observed applied tip. A miss on that path cannot authorize a retry. Canonical absence requires inspecting any unexamined suffix through the applied tip before retransmitting the same bytes. Each proof read and the first matching input still require independent authentication. |
+| `RelayDelivery.extend_matches_verifier`, `RelayDelivery.rewind_clears_election` | A lower target restarts the proof walk under the original genesis trust. The restart clears the contiguous decisions and any older retained election evidence. |
 | `RelayDelivery.earlier_execution_survives`, `RelayRestart.propose_checkpoint`, `RelayRestart.early_checkpoint_reopens` | When the walk finds the carrier before the locator's hint, the checkpoint records the actual height. This effective target is an admissible advance of the same identity. The restart and publication histories use the effective target for each advance. Their fixed-target progress results require that target to stabilize. |
 | `RelayDelivery.custody_invariant`, `RelayDelivery.unique_application`, `RelayDelivery.prepare_requires_consent`, `RelayDelivery.fair_funded_replacement`, `RelayDelivery.exhausted_stays_unpaid` | For ordinary funded delivery, every superseded carrier has a certified rejection. Under consistent destination finality, at most one selected identity can have applied. A fresh Prepare requires consent. A durably selected replacement with certified execution is eventually recorded delivered when its locator stabilizes and reads and persistence succeed repeatedly. A certified rejection at the third ordinal leaves delivery unfulfilled permanently. |
 | `RelayDelivery.pending_observation_step`, `pending_ack_iff` | For an admitted handoff with a pending carrier, one more observation within the remaining cadence preserves the selected identity and ordinal. Acknowledgement requires that same completed identity and a freshly verified execution receipt. This models the decision after prefix reads under the original lease and budget, assuming successful persistence. It establishes no timing guarantee. |

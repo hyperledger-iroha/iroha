@@ -218,6 +218,13 @@ export function buildBrowserExecutableBatchPayload(
   input: BrowserExecutableBatchInput,
 ): Uint8Array;
 
+/** External transaction ID for already validated bytes. Does not check signatures or execution. */
+export function browserTransactionIntentHashHex(
+  payloadBytes: BrowserTransactionBytes,
+  networkPrefix: number,
+  options?: BrowserNoritoLayoutOptions,
+): string;
+
 export function browserTransactionPayloadHashHex(
   payloadBytes: BrowserTransactionBytes,
   networkPrefix: number,

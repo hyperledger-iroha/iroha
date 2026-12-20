@@ -1,4 +1,4 @@
-//! Strict decoding of the uncompressed qp-plonky2 1.6 proof inside the Norito envelope.
+//! Strict decoding of the reconstructed qp-plonky2 1.6 proof before cyclic verification.
 //!
 //! Both the circuit and shape template come from local setup. No proof-supplied
 //! count drives iteration, allocation or a field conversion during preflight.

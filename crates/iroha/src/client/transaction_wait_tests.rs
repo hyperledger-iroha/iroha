@@ -881,14 +881,17 @@ fn transaction_wait_repeats_transient_transport_failures_until_state_applied() {
     }
 }
 
+// Schedule a single retry halfway through the budget. A series of short polls
+// accumulates scheduling delays and can leave the last request racing the HTTP
+// deadline, replacing the connection error that these tests need to observe.
+const REFUSED_READ_WAIT: TransactionWaitOptions = TransactionWaitOptions {
+    timeout: Duration::from_millis(500),
+    poll_interval: Duration::from_millis(250),
+};
+
 #[test]
 fn transaction_wait_persistent_transport_failure_ends_unresolved_with_the_last_read_error() {
-    // Coarse polls keep the final read clear of the deadline, so the report keeps the
-    // scripted failure instead of the transport's own refusal at the deadline.
-    let options = TransactionWaitOptions {
-        timeout: Duration::from_millis(500),
-        poll_interval: Duration::from_millis(100),
-    };
+    let options = REFUSED_READ_WAIT;
     for asynchronous in [false, true] {
         let (client, snapshots) =
             scripted_reads(vec![Read::Transport(ErrorKind::ConnectionRefused)]);
@@ -907,7 +910,7 @@ fn transaction_wait_persistent_transport_failure_ends_unresolved_with_the_last_r
             "{report}"
         );
         let snapshots = snapshots.lock().expect("snapshots");
-        assert!(snapshots.len() >= 2, "the read was not repeated: {report}");
+        assert_eq!(snapshots.len(), 2, "{report}");
         assert_eq!(attempts, u64::try_from(snapshots.len()).expect("count"));
         assert_only_exact_status_reads(&snapshots);
         assert!(
@@ -1196,10 +1199,7 @@ fn transaction_wait_survives_real_connection_reset_and_premature_close() {
 
 #[test]
 fn transaction_wait_refused_connections_end_unresolved_at_the_original_deadline() {
-    let options = TransactionWaitOptions {
-        timeout: Duration::from_millis(500),
-        poll_interval: Duration::from_millis(100),
-    };
+    let options = REFUSED_READ_WAIT;
     for asynchronous in [false, true] {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback listener");
         let url = Url::parse(&format!(
@@ -1208,15 +1208,15 @@ fn transaction_wait_refused_connections_end_unresolved_at_the_original_deadline(
         ))
         .expect("loopback URL");
         drop(listener);
+        let client = loopback_client(url);
         let started = Instant::now();
-        let error = wait_with_options(&loopback_client(url), asynchronous, options)
-            .expect_err("nothing listens");
+        let error = wait_with_options(&client, asynchronous, options).expect_err("nothing listens");
         assert!(
             started.elapsed() >= options.timeout,
             "a refused read cannot end the wait before its deadline"
         );
         let attempts = reported_attempts(&error);
-        assert!(attempts >= 2, "the read was not repeated: {error:#}");
+        assert_eq!(attempts, 2, "{error:#}");
         assert_unresolved(&error, attempts);
         assert!(
             carries_transport_failure(&error, ErrorKind::ConnectionRefused),

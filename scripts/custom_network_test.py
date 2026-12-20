@@ -1,153 +1,82 @@
 #!/usr/bin/env python3
-import time
-import subprocess
-import threading
-import sys
-import urllib.request
+"""Check a disposable seven-peer localnet through block 100 without view changes.
+
+Requires Python 3.11+, curl and the Rust toolchain. CARGO_TARGET_DIR selects
+the build directory. Every run uses fresh keys and its own private directory.
+"""
+
+from __future__ import annotations
+
+import argparse
 import json
 import os
+import shutil
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import tomllib
+import urllib.request
 
-# Configuration
+ROOT = Path(__file__).resolve().parents[1]
 PEERS = 7
-TX_INTERVAL = 0.5  # seconds
+TX_INTERVAL = 0.5
 TARGET_BLOCKS = 100
-OUT_DIR = os.path.abspath("target/tmp_localnet")
-CLIENT_CONFIG = os.path.join(OUT_DIR, "client.toml")
-STATUS_URL = "http://127.0.0.1:29080/status"
+STALL_TIMEOUT = 20
 
-def deploy_network():
-    print(f"Deploying localnet with {PEERS} peers to {OUT_DIR}...")
-    cmd = [
-        "bash", "scripts/deploy_localnet.sh",
-        "--peers", str(PEERS),
-        "--out-dir", OUT_DIR,
-        "--block-cadence-ms", "4000",
-        "--force"
-    ]
-    subprocess.check_call(cmd)
 
-def get_status():
-    try:
-        with urllib.request.urlopen(STATUS_URL, timeout=2) as response:
-            return json.loads(response.read().decode('utf-8'))
-    except Exception as e:
-        print(f"Error fetching status: {e}")
-        return None
+def read_status(url: str) -> tuple[int, int]:
+    request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=2) as response:
+        status = json.load(response)
+    return int(status["blocks"]), int(status["view_changes"])
 
-def send_transactions(stop_event):
-    print("Starting transaction generator...")
-    # Find iroha binary
-    # deploy_localnet.sh builds binaries in target/debug or release. 
-    # Default is debug.
-    iroha_bin = "target/debug/iroha"
-    
-    # Check if binary exists
-    if not os.path.exists(iroha_bin):
-         print(f"Warning: {iroha_bin} not found. Trying to find it...")
-         # Try to find it in release
-         if os.path.exists("target/release/iroha"):
-             iroha_bin = "target/release/iroha"
-         else:
-             print("Error: iroha binary not found.")
-             return
 
-    print(f"Using iroha binary: {iroha_bin}")
-
-    # We use "tx ping"
-    count = 0
-    while not stop_event.is_set():
-        try:
-            cmd = [
-                iroha_bin,
-                "--config", CLIENT_CONFIG,
-                "tx", "ping",
-                "--msg", f"ping-{time.time()}"
-            ]
-            
-            # Capture output
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            if result.returncode != 0:
-                print(f"Transaction failed: {result.stderr}")
-            elif count % 10 == 0:
-                 print(f"Sent ping {count}...")
-            count += 1
-            
-        except Exception as e:
-            print(f"Error sending transaction: {e}")
-        
+def monitor_network(client: Path, cli: Path) -> None:
+    # Use the selected port even when the requested range was occupied.
+    url = tomllib.loads(client.read_text())["torii_url"].rstrip("/") + "/status"
+    height, initial_view = read_status(url)
+    last_progress = time.monotonic()
+    while height < TARGET_BLOCKS:
+        subprocess.run(
+            [str(cli), "--config", str(client), "--fee-payer", "authority",
+             "tx", "ping", "--msg", f"ping-{time.time_ns()}", "--no-wait"],
+            timeout=STALL_TIMEOUT, check=True,
+        )
         time.sleep(TX_INTERVAL)
+        current, view = read_status(url)
+        if view > initial_view:
+            raise RuntimeError(f"view increased from {initial_view} to {view}")
+        if current > height:
+            height = current
+            last_progress = time.monotonic()
+            print(f"Height {height}, view {view}")
+        elif time.monotonic() - last_progress > STALL_TIMEOUT:
+            raise RuntimeError(f"no progress beyond block {height} for {STALL_TIMEOUT}s")
 
-def monitor_network():
-    print("Monitoring network...")
-    initial_status = get_status()
-    if not initial_status:
-        print("Could not get initial status. Aborting.")
-        return False
 
-    initial_view_changes = initial_status.get("view_changes", 0)
-    print(f"Initial view changes: {initial_view_changes}")
-
-    last_block = initial_status.get("blocks", 0)
-    last_change_time = time.time()
-    
-    stop_tx = threading.Event()
-    tx_thread = threading.Thread(target=send_transactions, args=(stop_tx,))
-    tx_thread.start()
-
-    success = False
+def main() -> None:
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    target = ROOT / (os.environ.get("CARGO_TARGET_DIR") or "target")
+    cli = ROOT / (os.environ.get("IROHA_BIN") or target / "debug/iroha")
+    temporary = Path(tempfile.mkdtemp(prefix="iroha-localnet-check-"))
+    bundle = temporary / "network"
     try:
-        while True:
-            status = get_status()
-            if not status:
-                time.sleep(1)
-                continue
-
-            blocks = status.get("blocks", 0)
-            view_changes = status.get("view_changes", 0)
-            
-            print(f"Height: {blocks}, View Changes: {view_changes}")
-
-            if view_changes > initial_view_changes:
-                print(f"FAILURE: View changes increased! Initial: {initial_view_changes}, Current: {view_changes}")
-                # We fail immediately if view changes happen, per requirement "without ... view changes"
-                # If the requirement allows *some* view changes during startup, we might need to be lenient, 
-                # but "without hanging or view changes" usually implies stability.
-                # However, sometimes network startup causes 1 view change. 
-                # Let's be strict for now as per instructions.
-                break
-
-            if blocks > last_block:
-                last_block = blocks
-                last_change_time = time.time()
-            elif time.time() - last_change_time > 20: # 20 seconds without block increase
-                print("FAILURE: Network seems hung. No new blocks for 20 seconds.")
-                break
-
-            if blocks >= TARGET_BLOCKS:
-                print("SUCCESS: Reached target block height.")
-                success = True
-                break
-
-            time.sleep(1)
-
-    except KeyboardInterrupt:
-        print("Interrupted.")
+        subprocess.run(
+            [str(ROOT / "scripts/deploy_localnet.sh"), "--peers", str(PEERS),
+             "--out-dir", str(bundle), "--block-cadence-ms", "4000"],
+            cwd=ROOT, check=True,
+        )
+        try:
+            monitor_network(bundle / "client.toml", cli)
+        finally:
+            subprocess.run(["bash", str(bundle / "stop.sh")], check=True)
     finally:
-        stop_tx.set()
-        tx_thread.join()
-        stop_network()
+        if any(bundle.glob("peer*.pid")):
+            print(f"Retained localnet with outstanding validator pidfiles at {bundle}")
+        else:
+            shutil.rmtree(temporary)
 
-    return success
-
-def stop_network():
-    print("Stopping network...")
-    stop_script = os.path.join(OUT_DIR, "stop.sh")
-    if os.path.exists(stop_script):
-        subprocess.run(["bash", stop_script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 if __name__ == "__main__":
-    deploy_network()
-    if monitor_network():
-        sys.exit(0)
-    else:
-        sys.exit(1)
+    main()

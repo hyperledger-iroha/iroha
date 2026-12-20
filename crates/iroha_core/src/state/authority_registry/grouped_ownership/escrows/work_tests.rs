@@ -1,7 +1,9 @@
 //! Literal original escrow geometry, complete physical tails and refusal custody.
 use super::test_support::*;
 use super::*;
-use crate::state::authority_registry::borrowed_controller_work::unassigned_curve_account;
+use crate::state::authority_registry::borrowed_controller_work::{
+    unassigned_curve_account, unknown_account_commitment,
+};
 use iroha_crypto::Hash;
 use iroha_data_model::account::{MultisigMember, MultisigPolicy};
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
@@ -240,12 +242,14 @@ fn complete_escrow_controller_id_status_and_optional_projection_geometry_is_paid
     let mut discarded = ALICE_ID.clone();
     discarded.zeroize_for_confidential_discard();
     let unassigned = unassigned_curve_account();
+    let unknown = unknown_account_commitment();
     for (left, right, exact, truth) in [
         (&*ALICE_ID, &*ALICE_ID, 100, true),
         (&wide, &wide, 100, true),
         (&*ALICE_ID, &wide, 100, false),
         (&discarded, &discarded, 100, true),
         (&unassigned, &unassigned, 100, true),
+        (&unknown, &unknown, 100, true),
         (&unassigned, &*ALICE_ID, 100, false),
     ] {
         assert_eq!(
@@ -450,7 +454,11 @@ fn first_busy_escrow_source_retains_its_actual_release_before_later_changes() {
 fn unassigned_curves_and_unused_escrow_fields_add_no_new_authority() {
     let mut discarded = ALICE_ID.clone();
     discarded.zeroize_for_confidential_discard();
-    for seller in [discarded, unassigned_curve_account()] {
+    for seller in [
+        discarded,
+        unassigned_curve_account(),
+        unknown_account_commitment(),
+    ] {
         let mut world = fixture(false);
         let mut record = world.asset_escrows.view().get(&id()).unwrap().clone();
         record.seller = seller;

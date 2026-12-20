@@ -817,8 +817,6 @@ Generate a Sora network bundle without starting validators
     State Bank of Pakistan dataspace (id 10, lane 3)
   - `cbuae`:
     Central Bank of the UAE dataspace (id 12, lane 4)
-  - `bpng`:
-    Bank of Papua New Guinea local dataspace (id 8648377547929788715, lane 5)
 
 * `--ed25519-faucet` — Use Ed25519 for the shared ledger client and faucet signer on a disposable Nexus network
 * `-p`, `--peers <COUNT>` — Number of validators to generate (an exact `3f + 1` committee, minimum four)

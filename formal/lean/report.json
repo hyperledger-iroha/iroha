@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3785,
+  "proved": 3803,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -221,6 +221,8 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_governance(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_oracle(",
     "crates/iroha_core/src/smartcontracts/isi/multisig/parliament_rekey.rs::pub(super) fn ensure_account_rekey_preserves_bindings(",
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_citizenship_bond(",
     "crates/iroha_core/src/sns.rs::fn prepare_all_account_alias_lease_rekeys(",
     "crates/iroha_core/src/smartcontracts/isi/bond.rs::pub(crate) fn rekey_bond_references(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn preflight_c10_rekey(",
@@ -309,6 +311,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who old : Iroha.AccountId}\n  {target : Iroha.Isi.Account.Rekey.Admission.Controller} {w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State},\n  (Iroha.Isi.Account.Rekey.Whole.replace c who old target).run w = Except.ok ((), v) →\n    Iroha.Isi.Registry.Multisig.candidates c.multisig old w.fam.proposals = [] ∧\n      c.members.account target ≠ old ∧\n        w.ledger.account (c.members.account target) = false ∧\n          Iroha.Isi.Account.Rekey.Retention.custody w.fam.custody old = Except.ok () ∧\n            Iroha.Isi.Account.Rekey.Retention.receiptsClear w.fam.receipts old = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Account.Rekey.Whole.replace_anonymous_clear",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Account.Rekey.Whole.Codec} {who old : Iroha.AccountId}\n  {target : Iroha.Isi.Account.Rekey.Admission.Controller} {w v : Iroha.World Iroha.Isi.Account.Rekey.Whole.State},\n  (Iroha.Isi.Account.Rekey.Whole.replace c who old target).run w = Except.ok ((), v) →\n    w.fam.parliament.anonymousRetained old ≠ true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -14120,6 +14136,7 @@
     "crates/iroha_data_model/src/nexus/staking/lots.rs::pub fn add_bonded_lot(",
     "crates/iroha_data_model/src/nexus/staking/lots.rs::pub fn coalesce_bonded_lots(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn finalize_validator_lifecycle(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn persist_share(",
     "crates/iroha_core/src/smartcontracts/isi/staking_effects.rs::pub(super) fn verify_transfer_plan(",
@@ -14420,7 +14437,14 @@
    "model": "Iroha.Isi.Finance.Staking.registerValidator",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for RegisterPublicLaneValidator",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn validator_eligibility_height(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn authenticated_staking_epoch(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn admits_candidate(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn register_public_lane_validator(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_registration_minimum(",
     "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admission_policy(",
     "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",
@@ -14522,6 +14546,7 @@
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn unbond_liability_release_height(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_public_lane_validator_record_matches_key(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_public_lane_stake_share_matches_key(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn persist_share("
    ],
@@ -14608,6 +14633,7 @@
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn validate_initial_native_instruction_authority(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::pub(crate) fn apply_slash_to_validator(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn apply_slash_to_validator_inner(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn slashable_exposure_from_shares<'a>(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn slash_shares(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn slash_pending_unbonds(",
@@ -14702,6 +14728,20 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.SlashRequest)\n  (w v : Iroha.World Iroha.Isi.Finance.Staking.State),\n  (Iroha.Isi.Finance.Staking.slash a x).run w = Except.ok ((), v) →\n    ∃ s boundary m val src dst rows n,\n      Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n        Iroha.Isi.Finance.Staking.inspectSlash s w.ledger x = Except.ok (boundary, m, val, src, dst, rows, n) ∧\n          x.plan.pre = Iroha.Isi.Finance.Staking.Precondition.slash val.activation n ∧ x.amount ≤ n",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Finance.Staking.slash_preserves_opening",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.SlashRequest)\n  {w w' : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.slash a x).run w = Except.ok ((), w') →\n    ∃ s b m v src dst rs n p,\n      Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n        Iroha.Isi.Finance.Staking.inspectSlash s w.ledger x = Except.ok (b, m, v, src, dst, rs, n) ∧\n          Iroha.Isi.Finance.Staking.slashChanges s x b m v src dst rs n = Except.ok p ∧\n            Iroha.Isi.Finance.Staking.preservesOpening s v p.validator = true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -15886,6 +15926,11 @@
    "model": "Iroha.Isi.Finance.Staking.activate",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for ActivatePublicLaneValidator",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_staking_peer_suite(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn authenticated_staking_epoch(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn admits_candidate(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_lane_allows_staking(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_canonical_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_validator_authority(",
@@ -15943,6 +15988,20 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Finance.Staking.activate_suite",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {key : Iroha.Isi.Finance.Staking.VKey} {w w' : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.activate a key).run w = Except.ok ((), w') →\n    ∃ s v,\n      Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n        Iroha.Isi.Finance.Staking.valAt s key = Except.ok v ∧\n          Iroha.Isi.Finance.Staking.checkPeerSuite s key.fst v.peer = Except.ok ()",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Staking.activate_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -15964,6 +16023,15 @@
    "model": "Iroha.Isi.Finance.Staking.exitValidator",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for ExitPublicLaneValidator",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn authenticated_staking_epoch(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_data_model/src/sumeragi/epoch.rs::pub fn validate(&self) -> Result<(), String>",
+    "crates/iroha_data_model/src/sumeragi/epoch.rs::pub fn validate_committee(",
+    "crates/iroha_data_model/src/sumeragi/epoch/generation.rs::fn validate_roster<'a, I>(",
+    "crates/iroha_data_model/src/sumeragi/epoch/generation.rs::fn validator_key(",
+    "crates/iroha_data_model/src/sumeragi/epoch/authorization.rs::pub fn validate(&self) -> Result<(), ValidatorEpochAuthorizationErrorV1>",
+    "crates/iroha_data_model/src/sumeragi/epoch/authorization.rs::fn validate_against_roster<'a, I>(",
+    "crates/iroha_data_model/src/nexus/committee.rs::impl ValidatorCommitteePreparationV1 {",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_lane_allows_staking(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_canonical_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_validator_authority(",
@@ -15973,6 +16041,7 @@
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn next_unfrozen_election_height(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn global_eligibility_from_intervals(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn schedule_validator_deactivation(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn prune_zero_custody_exited_validators("
    ],
@@ -16041,6 +16110,11 @@
    "model": "Iroha.Isi.Finance.Staking.rebind",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for RebindPublicLaneValidatorPeer",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_staking_peer_suite(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn authenticated_staking_epoch(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn admits_candidate(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_lane_allows_staking(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_canonical_staking_owner(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_validator_authority(",
@@ -16051,8 +16125,10 @@
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn verify_rebind_peer_consent(",
     "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn readiness_cutoff_height(",
     "crates/iroha_core/src/sumeragi/epoch_election.rs::pub(crate) fn missed_readiness(",
+    "crates/iroha_core/src/sumeragi/epoch_election.rs::fn missing_seat_proof(",
     "crates/iroha_data_model/src/isi/staking.rs::pub fn renew_readiness(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_validator_peer_registered(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved("
    ],
    "obligations": [
@@ -16099,10 +16175,24 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Finance.Staking.rebind_suite_and_renewal",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {a : Iroha.AccountId} {x : Iroha.Isi.Finance.Staking.Rebind} {w w' : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.rebind a x).run w = Except.ok ((), w') →\n    ∃ s v,\n      Iroha.Isi.Finance.Staking.lifecycle w.fam = Except.ok s ∧\n        Iroha.Isi.Finance.Staking.valAt s x.key = Except.ok v ∧\n          Iroha.Isi.Finance.Staking.checkPeerSuite s x.key.fst x.peer = Except.ok () ∧\n            ∀ (epoch : Nat),\n              v.status = Iroha.Isi.Finance.Staking.Status.awaitingReadiness epoch →\n                x.peer = v.peer ∧\n                  ∃ p r hash,\n                    s.schedule.preparations epoch = some p ∧\n                      s.readiness epoch = some r ∧\n                        p.target = epoch ∧\n                          r.missed p.seats.keys v.peer = true ∧\n                            s.cutoffHash (p.first - 1) = some hash ∧\n                              s.verifyRenewal s.network x.key.snd v.peer v.activation hash x.signature = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.Staking.rebind_succeeds",
      "kind": "witness",
      "status": "proved",
-     "title": "(Iroha.Isi.Finance.Staking.rebind { id := 6 } { key := (1, { id := 6 }), peer := 88, signature := 0 }).succeeds\n    (Iroha.Isi.Witness.Staking.world\n      (have __src := Iroha.Isi.Witness.Staking.state0;\n      { height := __src.height, nowMs := __src.nowMs, genesis := __src.genesis,\n        emptyBlockHashes := __src.emptyBlockHashes, network := __src.network, catalogs := __src.catalogs,\n        schedule := __src.schedule, monetary := __src.monetary, npos := __src.npos, parentNpos := __src.parentNpos,\n        cadenceMs := __src.cadenceMs, terms := __src.terms,\n        validators :=\n          [((1, { id := 5 }), Iroha.Isi.Witness.Staking.validator5),\n            ((1, { id := 6 }), Iroha.Isi.Witness.Staking.validator6)],\n        shares := __src.shares, custody := __src.custody, numeric := __src.numeric, rewards := __src.rewards,\n        keyIds := __src.keyIds, keyLead := __src.keyLead, blsBatchLimit := __src.blsBatchLimit,\n        allowedBls := __src.allowedBls, blsNormal := __src.blsNormal, verifyPop := __src.verifyPop,\n        deriveKeyId := __src.deriveKeyId, signatory := __src.signatory, verifyRegistration := __src.verifyRegistration,\n        addedPeers := __src.addedPeers, transferBinding := __src.transferBinding,\n        directTransferHash := __src.directTransferHash, unbondHash := __src.unbondHash,\n        globalDefinition := __src.globalDefinition, peers := __src.peers, committed := __src.committed,\n        boundarySeats := __src.boundarySeats, transitions := __src.transitions, indexByPk := __src.indexByPk,\n        consensusKeys := __src.consensusKeys, obligations := __src.obligations, evidence := __src.evidence,\n        sccp := __src.sccp, accountHash := __src.accountHash, verifyRebind := __src.verifyRebind,\n        cancellations := __src.cancellations, verifyRenewal := __src.verifyRenewal })) =\n  true",
+     "title": "(Iroha.Isi.Finance.Staking.rebind { id := 6 } { key := (1, { id := 6 }), peer := 88, signature := 0 }).succeeds\n    (Iroha.Isi.Witness.Staking.world\n      (have __src := Iroha.Isi.Witness.Staking.state0;\n      { height := __src.height, nowMs := __src.nowMs, genesis := __src.genesis,\n        emptyBlockHashes := __src.emptyBlockHashes, network := __src.network, catalogs := __src.catalogs,\n        schedule := __src.schedule, monetary := __src.monetary, npos := __src.npos, parentNpos := __src.parentNpos,\n        cadenceMs := __src.cadenceMs, terms := __src.terms,\n        validators :=\n          [((1, { id := 5 }), Iroha.Isi.Witness.Staking.validator5),\n            ((1, { id := 6 }), Iroha.Isi.Witness.Staking.validator6)],\n        shares := __src.shares, custody := __src.custody, numeric := __src.numeric, rewards := __src.rewards,\n        keyIds := __src.keyIds, keyLead := __src.keyLead, blsBatchLimit := __src.blsBatchLimit,\n        allowedSuites := __src.allowedSuites, deriveKeyId := __src.deriveKeyId, signatory := __src.signatory,\n        verifyRegistration := __src.verifyRegistration, addedPeers := __src.addedPeers,\n        transferBinding := __src.transferBinding, directTransferHash := __src.directTransferHash,\n        unbondHash := __src.unbondHash, globalDefinition := __src.globalDefinition, peers := __src.peers,\n        committed := __src.committed, boundarySeats := __src.boundarySeats, transitions := __src.transitions,\n        indexByPk := __src.indexByPk, consensusKeys := __src.consensusKeys, obligations := __src.obligations,\n        evidence := __src.evidence, sccp := __src.sccp, accountHash := __src.accountHash,\n        verifyRebind := __src.verifyRebind, readiness := __src.readiness, cutoffHash := __src.cutoffHash,\n        verifyRenewal := __src.verifyRenewal })) =\n  true",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -16120,7 +16210,15 @@
    "model": "Iroha.Isi.Finance.Staking.registerCandidate",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for RegisterPublicLaneCandidate",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn scheduled_validator_eligibility_height(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn authenticated_staking_epoch(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn admits_candidate(",
+    "crates/iroha_crypto/src/consensus_signatures.rs::pub fn consensus_pop_verify(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn register_public_lane_validator(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_frozen_validator_binding_preserved(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_pq_opening_preserved(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn prepare_peer_identity_with_pop(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_consensus_key_record(",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn commit_peer_identity_with_pop(",
@@ -16176,6 +16274,20 @@
      "kind": "conservation",
      "status": "proved",
      "title": "∀ (a : Iroha.AccountId) (x : Iroha.Isi.Finance.Staking.Candidate) {w v : Iroha.World Iroha.Isi.Finance.Staking.State},\n  (Iroha.Isi.Finance.Staking.registerCandidate a x).run w = Except.ok ((), v) → v.ledger.supply = w.ledger.supply",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Finance.Staking.registerCandidate_foreign_suite",
+     "kind": "property",
+     "status": "proved",
+     "title": "∀ {w v : Iroha.World Iroha.Isi.Finance.Staking.State} {a : Iroha.AccountId} {x : Iroha.Isi.Finance.Staking.Candidate}\n  {epoch : Iroha.Isi.Finance.Staking.Epoch} {incumbent candidate : Iroha.Isi.VotingUpgrade.Suite},\n  (Iroha.Isi.Finance.Staking.registerCandidate a x).run w = Except.ok ((), v) →\n    x.registration.key.fst = 0 →\n      Iroha.Isi.Finance.Staking.bootstrap w.fam = false →\n        w.fam.schedule.current w.fam.network = Except.ok (epoch, incumbent) →\n          w.fam.schedule.suite x.registration.peer = some candidate →\n            candidate ≠ incumbent →\n              ∃ order,\n                w.fam.schedule.votingUpgrade = Except.ok (some order) ∧\n                  order.valid = true ∧\n                    order.network = epoch.network ∧\n                      epoch.index ≤ order.selectionEpoch ∧\n                        incumbent = Iroha.Isi.VotingUpgrade.Suite.bls ∧ candidate = Iroha.Isi.VotingUpgrade.Suite.mlDsa",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -22709,6 +22821,8 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for gov::UnregisterCitizen",
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_citizenship_bond_releasable(",
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_citizenship_bond(",
     "crates/iroha_core/src/smartcontracts/isi/asset.rs::fn prepare_verified_governance_numeric_movement("
    ],
    "obligations": [
@@ -42531,7 +42645,7 @@
    "model": "Iroha.Isi.Runtime.Threshold.finalizeBeacon",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 {",
-    "crates/iroha_core/src/state.rs::pub fn verify_threshold_key_lifecycle_certificate_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn verify_lifecycle_certificate_with_target_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn threshold_key_lifecycle_frozen_roster_v1(",
     "crates/iroha_core/src/state/validator_committee.rs::pub fn validate_beacon_finalization(",
     "crates/iroha_core/src/state/validator_committee.rs::fn validate_beacon_preparation("
@@ -42589,6 +42703,19 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Runtime.Threshold.finalizeBeacon_excludes_pq",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Runtime.Threshold.Crypto} {a : Iroha.AccountId} {cert : Iroha.Isi.Runtime.Threshold.Cert}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Threshold.State},\n  (Iroha.Isi.Runtime.Threshold.finalizeBeacon c a cert).run w = Except.ok ((), w') →\n    ∃ auth, w.fam.authority = some auth ∧ auth.beacon ≠ Iroha.Isi.Runtime.Threshold.Binding.pqV1",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.RuntimeThreshold.finalize_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -42608,7 +42735,7 @@
    "model": "Iroha.Isi.Runtime.Threshold.installTle",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 {",
-    "crates/iroha_core/src/state.rs::pub fn verify_threshold_key_lifecycle_certificate_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn verify_lifecycle_certificate_with_target_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn put_tle_key_session(",
     "crates/iroha_core/src/state.rs::pub(crate) fn activate_tle_key_session(",
     "crates/iroha_core/src/state.rs::pub(crate) fn validate_tle_key_session_roster_binding_v1(",
@@ -42699,7 +42826,7 @@
    "model": "Iroha.Isi.Runtime.Threshold.retireTle",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 {",
-    "crates/iroha_core/src/state.rs::pub fn verify_threshold_key_lifecycle_certificate_v1(",
+    "crates/iroha_core/src/state.rs::pub(crate) fn verify_lifecycle_certificate_with_target_v1(",
     "crates/iroha_core/src/state.rs::pub(crate) fn retire_tle_key_session(",
     "crates/iroha_core/src/state.rs::fn tle_key_session_retention_deadline_v1("
    ],
@@ -45277,6 +45404,10 @@
     "crates/iroha_core/src/smartcontracts/isi/world.rs::fn validate_da_ingest_admission_policy(",
     "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::pub(crate) fn preserve_sccp_service(",
     "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::fn check_continuity(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn voting_upgrade(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn from_custom_parameter(",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::fn validate(&self)",
+    "crates/iroha_data_model/src/sumeragi/epoch/voting_upgrade.rs::pub fn validate_publication(",
     "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events("
    ],
    "obligations": [
@@ -45397,6 +45528,48 @@
      "kind": "invariant",
      "status": "proved",
      "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {p : Nat} {old : Iroha.Isi.Runtime.Parameters.FeePolicy}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  w.fam.noHistory = false →\n    (w.fam.custom Iroha.Isi.Runtime.Parameters.feesId).bind e.fee = some old →\n      (Iroha.Isi.Runtime.Parameters.setCustom e a Iroha.Isi.Runtime.Parameters.feesId p).run w = Except.ok ((), w') →\n        e.fee p = some old",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Parameters.setCustom_pq_genesis",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {p : Nat}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  (Iroha.Isi.Runtime.Parameters.setCustom e a Iroha.Isi.Runtime.Parameters.pqBeaconId p).run w = Except.ok ((), w') →\n    w.fam.height = 1 ∧ p = e.voting.pqV1 ∧ w'.fam.custom Iroha.Isi.Runtime.Parameters.pqBeaconId = some p",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Parameters.setCustom_voting_order",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {p : Nat}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  (Iroha.Isi.Runtime.Parameters.setCustom e a Iroha.Isi.Runtime.Parameters.votingId p).run w = Except.ok ((), w') →\n    w'.fam.custom Iroha.Isi.Runtime.Parameters.votingId = some p ∧\n      w.fam.height ≠ 1 ∧\n        ∃ plan,\n          e.voting.decode p = some plan ∧\n            plan.valid = true ∧\n              ∃ current,\n                e.voting.ready w.fam.height = some current ∧\n                  current.network = e.voting.network ∧\n                    current.npos = true ∧\n                      current.network = plan.network ∧\n                        current.incumbent = plan.source ∧\n                          current.index < plan.selectionEpoch ∧\n                            ∀ (raw : Nat),\n                              w.fam.custom Iroha.Isi.Runtime.Parameters.votingId = some raw →\n                                ∃ old,\n                                  e.voting.decode raw = some old ∧\n                                    old.valid = true ∧\n                                      old.network = plan.network ∧ old.selectionEpoch + 2 ≤ current.index",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Parameters.setCustom_service",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {a : Iroha.AccountId} {id : String} {p : Nat}\n  {q : Iroha.Isi.Runtime.Parameters.SccpService} {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  Iroha.Isi.Runtime.Parameters.protectedService e w.fam = some q →\n    id ∈ Iroha.Isi.Runtime.Parameters.servicePolicies →\n      (Iroha.Isi.Runtime.Parameters.setCustom e a id p).run w = Except.ok ((), w') →\n        q.bound ≠ 0 ∧\n          q.bound < Iroha.Isi.Runtime.u64Max ∧ q.bound ≤ q.hold ∧ p = (w.fam.custom id).getD (q.defaultPolicy id)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -45663,13 +45836,126 @@
    ]
   },
   {
+   "name": "iroha.set_parameter/Custom.ValidatorCommittee.AdmitPqSeat",
+   "kind": "Runtime",
+   "model": "Iroha.Isi.Runtime.Committee.admitPqSeat",
+   "rust": [
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn apply_validator_committee_operation(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_data_model/src/nexus/committee.rs::pub fn validate_against_preparing_authorization(",
+    "crates/iroha_data_model/src/nexus/committee.rs::impl ValidatorCommitteeTransitionV1 {",
+    "crates/iroha_core/src/state/validator_committee.rs::fn pending_committee_transition(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn validate_readiness_policy(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn verify_progress(",
+    "crates/iroha_core/src/state/validator_committee.rs::fn owns_validator("
+   ],
+   "obligations": [
+    {
+     "id": "Iroha.Isi.Runtime.Committee.admitPqSeat_ok",
+     "kind": "characterization",
+     "status": "proved",
+     "title": "∀ (e : Iroha.Isi.Runtime.Committee.Env) (a : Iroha.AccountId) (c : Iroha.Isi.Runtime.Committee.Command)\n  (seat proof : Nat) (w w' : Iroha.World Iroha.Isi.Runtime.Committee.State),\n  (Iroha.Isi.Runtime.Committee.admitPqSeat e a c seat proof).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err),\n        g ∈ Iroha.Isi.Runtime.Committee.seatGuards Iroha.Isi.Runtime.Committee.Protocol.pq e a c seat proof w.fam →\n          g.fst = true) ∧\n      w' =\n        { ledger := w.ledger, authz := w.authz,\n          fam := Iroha.Isi.Runtime.Committee.seatAfter Iroha.Isi.Runtime.Committee.Protocol.pq c seat proof w.fam }",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Committee.admitPqSeat_within",
+     "kind": "effects",
+     "status": "proved",
+     "title": "∀ (e : Iroha.Isi.Runtime.Committee.Env) (a : Iroha.AccountId) (c : Iroha.Isi.Runtime.Committee.Command)\n  (seat proof : Nat), Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Runtime.Committee.admitPqSeat e a c seat proof)",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Committee.admitPqSeat_authority",
+     "kind": "authority",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {seat proof : Nat} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  (Iroha.Isi.Runtime.Committee.admitPqSeat e a c seat proof).run w = Except.ok ((), w') →\n    (∃ auth, w.fam.authorization = some auth ∧ auth.protocol = Iroha.Isi.Runtime.Committee.Protocol.pq) ∧\n      ∃ t p,\n        w.fam.transitions c.target = some t ∧\n          (t.credentials = none ∧ t.readiness = []) ∧\n            t.committee[seat]? = some p ∧ ∃ v, v ∈ w.fam.validators ∧ v.lane = 0 ∧ v.owner = a ∧ v.peer = p ∧ v.held ≠ 0",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Committee.admitPqSeat_once",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {seat proof : Nat} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  (Iroha.Isi.Runtime.Committee.admitPqSeat e a c seat proof).run w = Except.ok ((), w') →\n    ∀ (b : Iroha.AccountId) (d : Iroha.Isi.Runtime.Committee.Command) (p2 : Nat),\n      d.target = c.target →\n        ∀ (w2 : Iroha.World Iroha.Isi.Runtime.Committee.State),\n          (Iroha.Isi.Runtime.Committee.admitPqSeat e b d seat p2).run w' ≠ Except.ok ((), w2)",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Committee.admitPqSeat_counted",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {seat proof : Nat} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  Iroha.Isi.Runtime.Committee.Counted w.fam →\n    (Iroha.Isi.Runtime.Committee.admitPqSeat e a c seat proof).run w = Except.ok ((), w') →\n      Iroha.Isi.Runtime.Committee.Counted w'.fam",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Runtime.Committee.admitPqSeat_freeze",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {seat proof : Nat} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  (Iroha.Isi.Runtime.Committee.admitPqSeat e a c seat proof).run w = Except.ok ((), w') →\n    w.fam.height + 2 ≤ Iroha.Isi.Runtime.u64Max ∧ ∃ auth, w.fam.authorization = some auth ∧ w.fam.height + 2 ≤ auth.last",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Witness.RuntimeParameter.pq_seat_succeeds",
+     "kind": "witness",
+     "status": "proved",
+     "title": "(Iroha.Isi.Runtime.Committee.admitPqSeat Iroha.Isi.Witness.RuntimeParameter.kenv { id := 1 }\n        { target := 7, transition := 1 } 0 9).succeeds\n    Iroha.Isi.Witness.RuntimeParameter.pqWorld =\n  true",
+     "location": null,
+     "axioms": [
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    }
+   ]
+  },
+  {
    "name": "iroha.set_parameter/Custom.ValidatorCommittee.AdmitSeat",
    "kind": "Runtime",
    "model": "Iroha.Isi.Runtime.Committee.admitSeat",
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",
     "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn apply_validator_committee_operation(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_data_model/src/nexus/committee.rs::pub fn validate_against_preparing_authorization(",
+    "crates/iroha_data_model/src/nexus/committee.rs::impl ValidatorCommitteeTransitionV1 {",
     "crates/iroha_core/src/state/validator_committee.rs::fn pending_committee_transition(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn validate_readiness_policy(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn verify_progress(",
     "crates/iroha_core/src/state/validator_committee.rs::fn owns_validator("
    ],
    "obligations": [
@@ -45677,7 +45963,7 @@
      "id": "Iroha.Isi.Runtime.Committee.admitSeat_ok",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (e : Iroha.Isi.Runtime.Committee.Env) (a : Iroha.AccountId) (c : Iroha.Isi.Runtime.Committee.Command)\n  (seat proof : Nat) (w w' : Iroha.World Iroha.Isi.Runtime.Committee.State),\n  (Iroha.Isi.Runtime.Committee.admitSeat e a c seat proof).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err), g ∈ Iroha.Isi.Runtime.Committee.seatGuards e a c seat proof w.fam → g.fst = true) ∧\n      w' = { ledger := w.ledger, authz := w.authz, fam := Iroha.Isi.Runtime.Committee.seatAfter c seat proof w.fam }",
+     "title": "∀ (e : Iroha.Isi.Runtime.Committee.Env) (a : Iroha.AccountId) (c : Iroha.Isi.Runtime.Committee.Command)\n  (seat proof : Nat) (w w' : Iroha.World Iroha.Isi.Runtime.Committee.State),\n  (Iroha.Isi.Runtime.Committee.admitSeat e a c seat proof).run w = Except.ok ((), w') ↔\n    (∀ (g : Bool × Iroha.Err),\n        g ∈\n            Iroha.Isi.Runtime.Committee.seatGuards Iroha.Isi.Runtime.Committee.Protocol.threshold e a c seat proof\n              w.fam →\n          g.fst = true) ∧\n      w' =\n        { ledger := w.ledger, authz := w.authz,\n          fam :=\n            Iroha.Isi.Runtime.Committee.seatAfter Iroha.Isi.Runtime.Committee.Protocol.threshold c seat proof w.fam }",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -45702,7 +45988,7 @@
      "id": "Iroha.Isi.Runtime.Committee.admitSeat_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {seat proof : Nat} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  (Iroha.Isi.Runtime.Committee.admitSeat e a c seat proof).run w = Except.ok ((), w') →\n    ∃ t p,\n      w.fam.transitions c.target = some t ∧\n        t.committee[seat]? = some p ∧ ∃ v, v ∈ w.fam.validators ∧ v.lane = 0 ∧ v.owner = a ∧ v.peer = p ∧ v.held ≠ 0",
+     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {seat proof : Nat} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  (Iroha.Isi.Runtime.Committee.admitSeat e a c seat proof).run w = Except.ok ((), w') →\n    (∃ auth, w.fam.authorization = some auth ∧ auth.protocol = Iroha.Isi.Runtime.Committee.Protocol.threshold) ∧\n      ∃ t p,\n        w.fam.transitions c.target = some t ∧\n          t.pqReadiness = [] ∧\n            t.committee[seat]? = some p ∧ ∃ v, v ∈ w.fam.validators ∧ v.lane = 0 ∧ v.owner = a ∧ v.peer = p ∧ v.held ≠ 0",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -45739,6 +46025,19 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Runtime.Committee.admitSeat_prepared",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {seat proof : Nat} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  (Iroha.Isi.Runtime.Committee.admitSeat e a c seat proof).run w = Except.ok ((), w') →\n    ∃ t k, w.fam.transitions c.target = some t ∧ t.credentials = some k",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Witness.RuntimeParameter.seat_succeeds",
      "kind": "witness",
      "status": "proved",
@@ -45759,8 +46058,13 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for SetParameter {",
     "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn apply_validator_committee_operation(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn current_authority(",
+    "crates/iroha_data_model/src/nexus/committee.rs::pub fn validate_against_preparing_authorization(",
+    "crates/iroha_data_model/src/nexus/committee.rs::impl ValidatorCommitteeTransitionV1 {",
     "crates/iroha_core/src/state/validator_committee.rs::fn credential_window_open(",
     "crates/iroha_core/src/state/validator_committee.rs::fn pending_committee_transition(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub(crate) fn validate_readiness_policy(",
+    "crates/iroha_core/src/state/validator_committee.rs::pub fn verify_progress(",
     "crates/iroha_core/src/state/validator_committee.rs::fn owns_validator("
    ],
    "obligations": [
@@ -45791,7 +46095,7 @@
      "id": "Iroha.Isi.Runtime.Committee.prepareCredentials_authority",
      "kind": "authority",
      "status": "proved",
-     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {k : Iroha.Isi.Runtime.Committee.Credentials} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  (Iroha.Isi.Runtime.Committee.prepareCredentials e a c k).run w = Except.ok ((), w') →\n    ∃ t p,\n      w.fam.transitions c.target = some t ∧\n        p ∈ t.committee ∧ ∃ v, v ∈ w.fam.validators ∧ v.lane = 0 ∧ v.owner = a ∧ v.peer = p ∧ v.held ≠ 0",
+     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {k : Iroha.Isi.Runtime.Committee.Credentials} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  (Iroha.Isi.Runtime.Committee.prepareCredentials e a c k).run w = Except.ok ((), w') →\n    (∃ auth, w.fam.authorization = some auth ∧ auth.protocol = Iroha.Isi.Runtime.Committee.Protocol.threshold) ∧\n      ∃ t p,\n        w.fam.transitions c.target = some t ∧\n          t.pqReadiness = [] ∧\n            p ∈ t.committee ∧ ∃ v, v ∈ w.fam.validators ∧ v.lane = 0 ∧ v.owner = a ∧ v.peer = p ∧ v.held ≠ 0",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -45830,7 +46134,7 @@
      "id": "Iroha.Isi.Runtime.Committee.prepareCredentials_response_block",
      "kind": "invariant",
      "status": "proved",
-     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {k : Iroha.Isi.Runtime.Committee.Credentials} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  (Iroha.Isi.Runtime.Committee.prepareCredentials e a c k).run w = Except.ok ((), w') →\n    ∃ heights, w.fam.authorization = some heights ∧ w.fam.height + 1 < heights.snd",
+     "title": "∀ {e : Iroha.Isi.Runtime.Committee.Env} {a : Iroha.AccountId} {c : Iroha.Isi.Runtime.Committee.Command}\n  {k : Iroha.Isi.Runtime.Committee.Credentials} {w w' : Iroha.World Iroha.Isi.Runtime.Committee.State},\n  (Iroha.Isi.Runtime.Committee.prepareCredentials e a c k).run w = Except.ok ((), w') →\n    ∃ auth, w.fam.authorization = some auth ∧ w.fam.height + 1 < auth.last",
      "location": null,
      "axioms": [
       "Quot.sound",
@@ -46027,6 +46331,9 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/keepalive.rs::pub(crate) fn checked_clock_parameters(",
     "crates/iroha_data_model/src/parameter/system.rs::pub fn validate_due_work_clock_policy(",
     "crates/iroha_sumeragi/src/pacemaker.rs::pub fn validate_chain(",
+    "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::pub(crate) fn preserve_sccp_service(",
+    "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs::fn check_continuity(",
+    "crates/iroha_core/src/state/parameter_publication.rs::fn prepare_parameter_change_with_events(",
     "crates/iroha_core/src/state/parameter_publication.rs::pub(crate) fn install_parameter_change("
    ],
    "obligations": [
@@ -46049,7 +46356,9 @@
      "status": "proved",
      "title": "∀ (e : Iroha.Isi.Runtime.Parameters.Env) (dflt : Iroha.Isi.Runtime.Parameters.Clock) (a : Iroha.AccountId)\n  (k : Iroha.Isi.Runtime.Parameters.SumeragiKey) (v : Nat),\n  Iroha.Prog.Within Iroha.Effects.tables (Iroha.Isi.Runtime.Parameters.setSumeragi e dflt a k v)",
      "location": null,
-     "axioms": [],
+     "axioms": [
+      "propext"
+     ],
      "counterexample": null,
      "detail": null
     },
@@ -46093,6 +46402,19 @@
      "detail": null
     },
     {
+     "id": "Iroha.Isi.Runtime.Parameters.setSumeragi_service",
+     "kind": "invariant",
+     "status": "proved",
+     "title": "∀ {e : Iroha.Isi.Runtime.Parameters.Env} {dflt : Iroha.Isi.Runtime.Parameters.Clock} {a : Iroha.AccountId}\n  {k : Iroha.Isi.Runtime.Parameters.SumeragiKey} {v : Nat} {q : Iroha.Isi.Runtime.Parameters.SccpService}\n  {w w' : Iroha.World Iroha.Isi.Runtime.Parameters.State},\n  Iroha.Isi.Runtime.Parameters.protectedService e w.fam = some q →\n    (Iroha.Isi.Runtime.Parameters.setSumeragi e dflt a k v).run w = Except.ok ((), w') →\n      w'.fam.sumeragi.drift = w.fam.sumeragi.drift ∧\n        w'.fam.sumeragi.dueLag = w.fam.sumeragi.dueLag ∧\n          w'.fam.sumeragi.maxBlockBytes = w.fam.sumeragi.maxBlockBytes ∧\n            w'.fam.sumeragi.cadence = w.fam.sumeragi.cadence",
+     "location": null,
+     "axioms": [
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
      "id": "Iroha.Isi.Runtime.Parameters.setSumeragi_layout_counterexample",
      "kind": "property",
      "status": "proved",
@@ -46111,7 +46433,9 @@
      "status": "proved",
      "title": "(Iroha.Isi.Runtime.Parameters.setSumeragi Iroha.Isi.Witness.RuntimeParameter.env { workUnits := 43, lag := 4000 }\n        { id := 1 } Iroha.Isi.Runtime.Parameters.SumeragiKey.apply 2).succeeds\n    Iroha.Isi.Witness.RuntimeParameter.world =\n  true",
      "location": null,
-     "axioms": [],
+     "axioms": [
+      "propext"
+     ],
      "counterexample": null,
      "detail": null
     }

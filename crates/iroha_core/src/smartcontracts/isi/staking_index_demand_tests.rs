@@ -74,7 +74,8 @@ fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
         "the minimum must fund all four descriptors and three nonzero magnitudes"
     );
     let first = stake_index_demand_account(0x11);
-    let second = stake_index_demand_account(0x22);
+    let pq = KeyPair::try_from_seed(vec![0x22; 32], Algorithm::MlDsa).unwrap();
+    let second = iroha_test_samples::sample_account_of(pq.public_key());
     let delegator = stake_index_demand_account(0x33);
     let mut rows = [
         stake_index_demand_row(LaneId::new(2), &first, &first),
@@ -87,8 +88,8 @@ fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
             .expect("canonical rows fit both groups");
     assert_eq!(demand.share_rows, 3);
     assert_eq!(demand.validator_groups, 2);
-    // Two inline AccountIds per key and one per group are already paid for
-    // by the three key slots and two group slots.
+    // Both account types occupy the same inline ID, already paid for by the
+    // key and group slots. Cloning one for admission allocates nothing.
     let allocations = crate::test_allocations::allocations_during(|| {
         for account in [&first, &second, &delegator] {
             let cloned = account.try_clone_for_admission().unwrap();

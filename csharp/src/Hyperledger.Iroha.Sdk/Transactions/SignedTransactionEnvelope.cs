@@ -69,13 +69,24 @@ public sealed class SignedTransactionEnvelope
         if (wire.Length is < 2 or > 10 * 1024 * 1024 || wire[0] != SupportedSignedTransactionVersion)
             throw new ArgumentException("Invalid current native signed transaction.", nameof(wire));
         var signed = wire.AsSpan(1).ToArray();
-        var reader = new CanonicalNoritoReader(signed, "Native signed transaction", nameof(wire));
+        var payload = ReadPayloadField(signed, nameof(wire)).ToArray();
+        return new SignedTransactionEnvelope(wire, signed, payload, ComputeTransactionHash(payload));
+    }
+
+    // The intent hash covers the payload. Reading it does not impose the managed
+    // envelope's single-key witness policy on callers submitting an opaque V1 wire.
+    internal static string ComputeSignedTransactionHashHex(ReadOnlySpan<byte> signed, string parameterName) =>
+        Convert.ToHexStringLower(ComputeTransactionHash(ReadPayloadField(signed, parameterName)));
+
+    private static ReadOnlySpan<byte> ReadPayloadField(ReadOnlySpan<byte> signed, string parameterName)
+    {
+        var reader = new CanonicalNoritoReader(signed, "Signed transaction", parameterName);
         _ = reader.ReadField("signature");
-        var payload = reader.ReadField("payload").ToArray();
+        var payload = reader.ReadField("payload");
         _ = reader.ReadField("multisig_signatures");
         _ = reader.ReadField("authority_witness");
         reader.RequireEnd();
-        return new SignedTransactionEnvelope(wire, signed, payload, ComputeTransactionHash(payload));
+        return payload;
     }
 
     public byte[] VersionedNoritoBytes => versionedNoritoBytes.ToArray();

@@ -7,7 +7,7 @@ use crate::{
     state::{
         State,
         authority_registry::{
-            borrowed_controller_work::unassigned_curve_account,
+            borrowed_controller_work::{unassigned_curve_account, unknown_account_commitment},
             complete::capture_accounts_table_once,
             leaf::{LeafError, LeafLimits},
         },
@@ -521,6 +521,11 @@ fn protocol_account_identity_requires_exact_membership_without_a_signing_key() {
 #[test]
 fn unassigned_curve_commitment_keeps_exact_membership_without_key_admission() {
     assert_exact_identity_membership(unassigned_curve_account());
+}
+
+#[test]
+fn unknown_commitment_keeps_exact_membership_without_key_admission() {
+    assert_exact_identity_membership(unknown_account_commitment());
 }
 
 fn assert_exact_identity_membership(owner: AccountId) {

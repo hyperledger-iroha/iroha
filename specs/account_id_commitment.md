@@ -2,7 +2,7 @@
 
 The first release uses one commitment layout across account classes. The
 implementation and its generated artifacts require joint qualification before
-use on a network. Taira requires a fresh genesis (section 9.2). Minamoto
+use on a network. Taira must preserve its signed genesis (section 9.2). Minamoto
 requires a one-time adoption import (section 9.3). Section 11 records the
 remaining decisions and the rulings used for this candidate.
 
@@ -2997,30 +2997,24 @@ Networks:
 
 ### 9.2 Owner decision and Taira
 
-**Decision (owner, 2026-12-09):** implement this design (scoping option A) in
-the first release, and give Taira a fresh genesis for this cutover. Rationale
-(this record): `AccountId` appears in nearly every interface, storage and wire definition of
-the frozen baseline that Taira's live selection contains. Under
-[`live_runtime_upgrades.md`](live_runtime_upgrades.md) a definition in a live
-selection never changes, so on the running chain the change could only ship as
-a parallel definition and migration for each of them, which the first-release
-policy forbids as a compatibility path. A fresh genesis keeps one layout.
+**Taira deployment direction, 2026-12-16.** Preserve the original genesis,
+NPoS elections, the complete ledger and historical signatures. The proposed reset
+of 2026-12-09 is superseded for this deployment. This direction does not
+ratify a block, authorize any new State root or change a live definition.
 
-Consequences:
+Almost every deployed interface contains `AccountId`. The candidate must
+identify each affected immutable definition, provide its governed successor
+and migrate every dependent obligation at the selected boundary. Keep all
+source data until a complete restore, independent read-back, application
+reconciliation and recovery rehearsal succeed. A candidate that lacks any
+required definition, source proof or controller must leave the network on
+its deployed release. Do not reinterpret an existing definition in place.
 
-- The change cannot be deployed to the current Taira chain. It lands together
-  with Taira's fresh genesis, which enters the foundation directly by genesis
-  (`first_release_history_cutover.md`, "Live-upgrade foundation"). Taira's
-  adoption record, checkpoint and history become an obsolete history kept as
-  evidence, never as executable input.
-- This record amends the statement that Taira does not reset in
-  `live_runtime_upgrades.md` §13 for this cutover only; the exception is
-  recorded there.
-- **Ordering constraint:** the cutover lands, and Taira's fresh genesis runs,
-  before Minamoto adopts the foundation (`live_runtime_upgrades.md` §14). After
-  Minamoto adopts, `AccountId` is part of its live selection and cannot change
-  for that network's lifetime except through new definitions for everything
-  that names it.
+Use the [Taira adoption archive](../docs/source/stock_replay.md#check-the-original-taira-archive)
+to prove the original decisions. Keep predecessor decoders in the isolated
+importer only. Account admission, the voting handoff and the NPoS threshold
+beacon each have independent authorization. Selecting a new algorithm never
+authorizes a reset. Minamoto retains the separate scope in section 9.3.
 
 Taira deployment requirements, in the order they are needed. Both are
 additive, deployable to the current chain, and live in Taira's node
@@ -3039,11 +3033,11 @@ configuration and edge renderer:
    `Access-Control-Allow-Headers` (`taira-explorer.nginx.conf`, rendered from
    `PUBLIC_TORII_CORS_HEADERS` in `scripts/render_taira_edge_nginx_conf.py`)
    name `x-iroha-public-key` and are deployed (section 6.3). This is at the
-   latest before the fresh genesis, from which Torii requires the header.
+   latest before the first upgraded Torii request that requires the header.
 
-Inventory: what Taira's fresh genesis invalidates beyond the regeneration
-list of section 9.1, and the decision each needs. Nothing here is decided by
-the owner; one coordinator ruling is in effect (the selection pins, below).
+Historical reset impact assessment from the superseded plan. Preserve the
+original identity and pins. These entries describe the consequences of a
+reset and must not be used as a deployment checklist.
 
 | Item | Why it is affected | Decision needed |
 | --- | --- | --- |

@@ -4,10 +4,13 @@ use super::*;
 use iroha_crypto::{Hash, KeyPair};
 
 pub fn fixture(count: usize) -> ValidatorEpochContextV1 {
+    fixture_with_algorithm(count, Algorithm::BlsNormal)
+}
+
+fn fixture_with_algorithm(count: usize, algorithm: Algorithm) -> ValidatorEpochContextV1 {
     let mut pairs = (1..=count)
         .map(|seed| {
-            KeyPair::try_from_seed(vec![u8::try_from(seed).unwrap(); 32], Algorithm::BlsNormal)
-                .unwrap()
+            KeyPair::try_from_seed(vec![u8::try_from(seed).unwrap(); 32], algorithm).unwrap()
         })
         .collect::<Vec<_>>();
     pairs.sort_by_key(|pair| PeerId::new(pair.public_key().clone()));
@@ -15,7 +18,7 @@ pub fn fixture(count: usize) -> ValidatorEpochContextV1 {
         .iter()
         .map(|pair| ValidatorCommitteeMemberV1 {
             validator: PeerId::new(pair.public_key().clone()),
-            proof_of_possession: iroha_crypto::bls_normal_pop_prove(pair.private_key()).unwrap(),
+            proof_of_possession: iroha_crypto::consensus_pop_prove(pair.private_key()).unwrap(),
         })
         .collect::<Vec<_>>();
     let network_id = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
@@ -87,6 +90,87 @@ fn ml_dsa_epoch_requires_a_uniform_suite_and_exact_proofs_even_after_cache_hits(
         Err("native committee suite, order or proof shape is invalid".into())
     );
     context.validate().unwrap();
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn activation_preserves_the_genesis_voting_suite() {
+    for (suite, foreign) in [
+        (Algorithm::MlDsa, Algorithm::BlsNormal),
+        (Algorithm::BlsNormal, Algorithm::MlDsa),
+    ] {
+        let current = retained(&fixture_with_algorithm(4, suite));
+        for algorithm in [suite, foreign] {
+            let mut next = retained(&current);
+            next.committee = fixture_with_algorithm(7, algorithm).committee;
+            next.authorization.authority_generation = 1;
+            next.authorization.authority_id = next.generation().generation_id().unwrap();
+            next.authorization.decision = ValidatorEpochDecisionV1::Activate;
+            next.authorization.transition_id = [0x55; 32];
+            next.validate().unwrap();
+            next.authorization
+                .validate_successor(&current.authorization)
+                .unwrap();
+            if suite == algorithm {
+                next.validate_successor(&current).unwrap();
+            } else {
+                assert_eq!(
+                    next.validate_successor(&current),
+                    Err("native successor changes validator signature suite".into()),
+                    "activation must preserve the native voting suite"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn frozen_preparation_preserves_the_genesis_voting_suite() {
+    use crate::{nexus::ValidatorElectionPolicyV1, parameter::system::SumeragiNposParameters};
+    let current = fixture_with_algorithm(4, Algorithm::MlDsa);
+    let next = retained(&current);
+    let selection_anchor = HashOf::from_untyped_unchecked(Hash::new(b"preparation cut"));
+    let mut boundary = ValidatorEpochBoundaryV1 {
+        version: 1,
+        height: 10,
+        predecessor_context_id: current.context_id().unwrap(),
+        selection_anchor,
+        preparation: Some(ValidatorCommitteePreparationV1 {
+            version: 1,
+            network_id: current.network_id,
+            selection_epoch: 0,
+            selection_height: 10,
+            selection_anchor,
+            target_epoch: 2,
+            first_height: 21,
+            last_height: 30,
+            authority_generation: 1,
+            preparing_authorization_id: next.authorization.authorization_id().unwrap(),
+            election_seed: [4; 32],
+            eligibility:
+                ValidatorElectionPolicyV1 {
+                    epoch_length_blocks: 10,
+                    ..ValidatorElectionPolicyV1::from_npos_parameters(
+                        &SumeragiNposParameters::default(),
+                    )
+                    .unwrap()
+                },
+            committee: fixture_with_algorithm(4, Algorithm::MlDsa).committee,
+        }),
+        next,
+    };
+    boundary.validate_against(&current).unwrap();
+    let target = boundary.preparation.as_mut().unwrap();
+    target.committee = fixture(4).committee;
+    target
+        .validate_against_preparing_authorization(&boundary.next.authorization)
+        .unwrap();
+    assert_eq!(
+        boundary.validate_against(&current),
+        Err("native preparation changes validator signature suite".into()),
+        "preparation must preserve the native voting suite"
+    );
 }
 
 #[test]
@@ -522,4 +606,155 @@ fn borrowed_epoch_relation_keeps_original_committee_and_authorization_error_orde
         .to_string()),
     );
     assert_eq!(original.validate(), Ok(()));
+}
+
+#[test]
+fn voting_upgrade_is_bound_to_the_network_and_a_single_election() {
+    let current = fixture(4);
+    let plan = ValidatorVotingUpgradeV1 {
+        network_id: current.network_id,
+        selection_epoch: 2,
+        source: Algorithm::BlsNormal,
+        target: Algorithm::MlDsa,
+    };
+    let parameter = plan.into_custom_parameter().unwrap();
+    assert_eq!(
+        ValidatorVotingUpgradeV1::from_custom_parameter(&parameter).unwrap(),
+        plan
+    );
+    plan.validate_publication(&current, None).unwrap();
+    let foreign = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+        Hash::new(b"another genesis"),
+    ));
+    let other = ValidatorVotingUpgradeV1 {
+        network_id: foreign,
+        ..plan
+    };
+    assert!(other.validate_publication(&current, None).is_err());
+    assert!(plan.validate_publication(&current, Some(plan)).is_err());
+    let mut fixed = current.clone();
+    fixed.mode = ConsensusMode::Permissioned;
+    assert!(plan.validate_publication(&fixed, None).is_err());
+    for invalid in [
+        ValidatorVotingUpgradeV1 {
+            selection_epoch: 0,
+            ..plan
+        },
+        ValidatorVotingUpgradeV1 {
+            selection_epoch: u64::MAX - 1,
+            ..plan
+        },
+        ValidatorVotingUpgradeV1 {
+            source: plan.target,
+            target: plan.source,
+            ..plan
+        },
+        ValidatorVotingUpgradeV1 {
+            target: plan.source,
+            ..plan
+        },
+        ValidatorVotingUpgradeV1 {
+            target: Algorithm::Ed25519,
+            ..plan
+        },
+    ] {
+        assert!(invalid.into_custom_parameter().is_err());
+        assert!(invalid.validate_publication(&current, None).is_err());
+    }
+    let selecting = retained(&retained(&current));
+    assert!(plan.validate_publication(&selecting, None).is_err());
+    assert!(plan.admits_candidate(current.network_id, 1, plan.source, plan.target));
+    assert!(!plan.admits_candidate(foreign, 1, plan.source, plan.target));
+    assert!(!plan.admits_candidate(current.network_id, 3, plan.source, plan.target));
+    assert!(!plan.admits_candidate(current.network_id, 1, plan.source, Algorithm::Ed25519));
+    assert!(plan.election_algorithm(foreign, 2, plan.source).is_err());
+    assert!(
+        plan.election_algorithm(current.network_id, 2, plan.target)
+            .is_err()
+    );
+    for (epoch, preparing, expected) in [
+        (1, plan.source, plan.source),
+        (2, plan.source, plan.target),
+        (3, plan.source, plan.source), // missed or cancelled
+        (3, plan.target, plan.target), // activated
+    ] {
+        assert_eq!(
+            plan.election_algorithm(plan.network_id, epoch, preparing)
+                .unwrap(),
+            expected,
+            "a voting order applies only at its exact selection epoch"
+        );
+    }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn voting_upgrade_retains_history_and_requires_explicit_npos_activation() {
+    use crate::{nexus::ValidatorElectionPolicyV1, parameter::system::SumeragiNposParameters};
+    let genesis = fixture(4);
+    let original = genesis.context_id().unwrap();
+    let selecting = retained(&genesis);
+    selecting.validate_successor(&genesis).unwrap();
+    let preparing = retained(&selecting);
+    preparing.validate_successor(&selecting).unwrap();
+    let mut frozen = ValidatorCommitteePreparationV1 {
+        version: VOTING_UPGRADE_VERSION,
+        network_id: genesis.network_id,
+        selection_epoch: 1,
+        selection_height: 20,
+        selection_anchor: HashOf::from_untyped_unchecked(Hash::new(b"voting upgrade cut")),
+        target_epoch: 3,
+        first_height: 31,
+        last_height: 40,
+        authority_generation: 1,
+        preparing_authorization_id: preparing.authorization.authorization_id().unwrap(),
+        election_seed: [9; 32],
+        eligibility: ValidatorElectionPolicyV1 {
+            epoch_length_blocks: 10,
+            ..ValidatorElectionPolicyV1::from_npos_parameters(&SumeragiNposParameters::default())
+                .unwrap()
+        },
+        committee: fixture_with_algorithm(4, Algorithm::MlDsa).committee,
+    };
+    preparing.validate_preparation(&frozen).unwrap();
+    let id = frozen.transition_id().unwrap();
+    frozen.version = 1;
+    assert_ne!(id, frozen.transition_id().unwrap());
+    assert!(preparing.validate_preparation(&frozen).is_err());
+    frozen.version = VOTING_UPGRADE_VERSION;
+    let mut next = retained(&preparing);
+    next.authorization.decision = ValidatorEpochDecisionV1::RetainAndCancel;
+    next.authorization.transition_id = id;
+    next.validate_successor(&preparing).unwrap();
+    next.authorization.version = VOTING_UPGRADE_VERSION;
+    assert!(next.validate_successor(&preparing).is_err());
+    next.authorization.decision = ValidatorEpochDecisionV1::Activate;
+    next.authorization.beacon = BeaconEpochBindingV1::Installed(InstalledBeaconEpochBindingV1 {
+        session_id: frozen.beacon_session_id().unwrap(),
+        transcript_hash: [0x52; 32],
+    });
+    next.authorization.authority_generation = frozen.authority_generation;
+    next.authorization.authority_id = frozen.generation().generation_id().unwrap();
+    next.committee = frozen.committee.clone();
+    next.validate_successor(&preparing).unwrap();
+    let mut early = next.authorization;
+    early.epoch = 2;
+    assert!(early.validate().is_err());
+    assert_eq!(next.network_id, genesis.network_id);
+    assert_eq!(genesis.context_id().unwrap(), original);
+    let mut later = retained(&next);
+    later.authorization.version = 1;
+    later.authorization.transition_id = [0; 32];
+    later.authorization.beacon = next.authorization.beacon;
+    later.validate_successor(&next).unwrap();
+    next.authorization.version = 1;
+    assert!(
+        next.validate_successor(&preparing).is_err(),
+        "vote migration needs explicit activation"
+    );
+    next.authorization.version = VOTING_UPGRADE_VERSION;
+    next.mode = ConsensusMode::Permissioned;
+    assert!(next.validate().is_err());
+    frozen.committee = genesis.committee;
+    assert!(preparing.validate_preparation(&frozen).is_err());
 }

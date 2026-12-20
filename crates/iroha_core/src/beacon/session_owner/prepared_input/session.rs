@@ -26,6 +26,7 @@ impl Transcript {
     fn new(
         session: GlobalThresholdBeaconDkgSessionV1,
         roster: &[PeerId],
+        algorithm: Algorithm,
         budget: &AllocationBudget,
     ) -> Result<Self, SessionGraphError> {
         let n = usize::from(session.committee_size);
@@ -35,13 +36,13 @@ impl Transcript {
             generator_h: [0; 96],
             generator_v: [0; 96],
             dealers: Rows::new(n, budget, |_| {
-                PreparedDealer::new(session.threshold, budget)
+                PreparedDealer::new(session.threshold, algorithm, budget)
             })?,
             recipients: Rows::new(n, budget, |index| {
                 PreparedRecipient::new(roster[index].public_key(), budget)
             })?,
-            edges: Rows::new(edges, budget, |_| Edge::new(budget))?,
-            acceptances: Rows::new(edges, budget, |_| Acceptance::new(budget))?,
+            edges: Rows::new(edges, budget, |_| Edge::new(algorithm, budget))?,
+            acceptances: Rows::new(edges, budget, |_| Acceptance::new(algorithm, budget))?,
             qualified: CopySequence::new(n, 0, budget)?,
             event_hash: [0; 32],
             height: 0,
@@ -212,16 +213,8 @@ impl PreparedSession {
         roster: &[PeerId],
         budget: &AllocationBudget,
     ) -> Result<Self, crate::beacon::GlobalThresholdBeaconSessionError> {
-        crate::beacon::validate_dkg_session(&session)?;
+        let algorithm = input_algorithm(&session, roster)?;
         let n = usize::from(session.committee_size);
-        if roster.len() != n
-            || roster
-                .iter()
-                .any(|peer| peer.public_key().algorithm() != iroha_crypto::Algorithm::BlsNormal)
-            || crate::beacon::global_threshold_beacon_roster_hash_v1(roster) != session.roster_hash
-        {
-            return Err(crate::beacon::GlobalThresholdBeaconError::InvalidDkgSession.into());
-        }
         // Six output vectors; five leaf charges per seat; three ciphertext and
         // one acceptance-signature charge per ordered all-seat edge.
         let edges = n.checked_mul(n).ok_or(AllocationRefusal::DemandOverflow)?;
@@ -246,7 +239,7 @@ impl PreparedSession {
                 },
                 budget,
             )?,
-            transcript: Transcript::new(session, roster, budget)?,
+            transcript: Transcript::new(session, roster, algorithm, budget)?,
             dkg_contribution_hash: [0; 32],
             transcript_hash: [0; 32],
             ledger: Ledger::new(entries, budget)?,

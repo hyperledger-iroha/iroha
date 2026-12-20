@@ -10,11 +10,11 @@ The capture derives it from the signed genesis, the executed genesis receipt
 and the chain label. The observer selects its current certificate reader with
 `wire_profile = 2`. A matching bootstrap alone establishes no successor receipt.
 
-The four validators started with empty stores and the deterministic test
-genesis. Its proposal hash stayed the same while its execution result changed.
-The new certificates use the counted aggregate signatures introduced in
-`d4897c93dd`. The third proposal signs over the parent certificate. Regenerate
-the executed genesis and both certified successors together.
+The synthetic genesis selects the [ABI V1 host](../../../specs/runtime/ivm_host_profiles.md)
+through the baseline runtime catalog. The signed payload retry interval is
+250 ms. Both successors carry CommitQCs with length-prefixed signature bytes.
+The third proposal binds the parent certificate. Regenerate the executed
+genesis and both certified successors together.
 
 The history uses the fixed 221-byte SCCP finality header followed by the canonical
 execution-result body. Its World schema includes SCCP committee generations,

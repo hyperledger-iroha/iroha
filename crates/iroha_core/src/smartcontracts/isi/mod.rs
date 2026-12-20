@@ -1658,9 +1658,11 @@ mod registry_dispatch_tests {
                 core::any::type_name::<privacy::SubmitPrivacyIronwoodProofV1>(),
             ])),
         );
+        // Pool activation and rotation, each also in its padded form, and the three atomic
+        // settlement steps.
         assert_reviewed_asset_effect_family(
             "iroha_data_model::isi::private_settlement::",
-            5,
+            7,
             &(BTreeSet::new()),
         );
         assert_reviewed_initial_family(

@@ -535,6 +535,7 @@ pub struct Observer {
     /// Global execution coordinates from the certified decision, independent of bank delivery.
     pub decision_at: Option<(u64, u64)>,
     pub preparation: Option<CarrierReceipt>,
+    pub(crate) prepare_source: Option<PrepareSource>,
     pub delivery: Option<CarrierReceipt>,
     pub decision_source: Option<iroha_data_model::sumeragi_amx::AmxCertifiedBlockV1>,
     pub delivery_result:
@@ -557,6 +558,7 @@ impl Observer {
             decision: None,
             decision_at: None,
             preparation: None,
+            prepare_source: None,
             delivery: None,
             decision_source: None,
             delivery_result: None,
@@ -646,6 +648,11 @@ impl Observer {
                         };
                         let Some(outcome) = outcome else {
                             record_unique_delivery(&mut self.preparation, receipt)?;
+                            self.prepare_source = Some(PrepareSource {
+                                block_hash: block.core_hash().0,
+                                result: block.result().0,
+                                after_delivery: self.delivery.is_some(),
+                            });
                             continue;
                         };
                         if let Some(original) = self.decision {

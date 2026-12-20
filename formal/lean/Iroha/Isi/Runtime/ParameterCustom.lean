@@ -9,6 +9,16 @@ namespace Iroha.Isi.Runtime.Parameters
 
 def nposId : String := "sumeragi_npos_parameters"
 def clockId : String := "governance_clock_v1"
+def servicePolicies : List String := [clockId, "parliament_lifecycle_v1", "parliament_ballot_v1"]
+
+/-- An absent policy has its canonical default. NPoS contributes only its epoch length,
+which `nposGuards` already preserves in every post-genesis update. -/
+def customContinuity (e : Env) (s : State) (id : String) (p : Nat) : Bool :=
+  (protectedService e s).all fun q =>
+    if servicePolicies.contains id then
+      q.covered && p == (s.custom id).getD (q.defaultPolicy id)
+    else id != nposId || q.covered
+
 def handshakeId : String := "consensus_handshake_meta"
 def feesId : String := "root_fees_v1"
 def codeCapId : String := "max_contract_code_bytes"
@@ -16,6 +26,18 @@ def childId : String := "runtime_child_foundation_v1"
 def candidateId : String := "parliament_candidate_testing_v1"
 def checkpointId : String := "runtime_checkpoint_policy_v1"
 def operatorId : String := "sccp_test_network_operator"
+def pqBeaconId : String := "sumeragi_pq_beacon"
+def votingId : String := "validator_voting_upgrade_v1"
+
+/-- Publication is strictly before selection. Read the previous order from the original table,
+so an undecodable value cannot free the election or its preparation epoch. -/
+def votingPublication (v : VotingInputs) (p : Nat) (s : State) : Bool :=
+  s.height != 1 && (v.decode p).any fun plan =>
+    plan.valid && (v.ready s.height).any fun current =>
+      current.network == v.network && current.npos && current.network == plan.network &&
+      current.incumbent == plan.source && decide (current.index < plan.selectionEpoch) &&
+      (s.custom votingId).all fun raw => (v.decode raw).any fun old =>
+        old.valid && old.network == plan.network && decide (satAdd old.selectionEpoch 2 ≤ current.index)
 
 /-- Policies with a strict payload schema. `typedOk` additionally checks the proposed
 ballot budgets at the signed cadence against the retained live casting windows. -/
@@ -60,6 +82,9 @@ def feeGuards (e : Env) (p : Nat) (s : State) : Guards :=
 
 def classGuards (e : Env) (a : AccountId) (id : String) (p : Nat) (s : State) : Guards :=
   [(!reservedIds.contains id, .closed), (!commandIds.contains id, .malformed),
+   (id != pqBeaconId || (s.height == 1 && p == e.voting.pqV1), .policy),
+   (id != votingId || votingPublication e.voting p s, .policy),
+   (customContinuity e s id p, .policy),
    (id != operatorId || (initialGenesis s && s.authenticatedGlobalInput && (s.custom id).isNone), .policy),
    (id != operatorId || (e.operatorAccount p).isSome, .malformed),
    (id != candidateId || (!s.callback && (s.custom candidateId).isNone && s.candidate == some (p, a)), .unauthorized),
@@ -123,6 +148,49 @@ theorem setCustom_operator_once {e a p} {w w' : World State}
   obtain ⟨auth, empty⟩ := Bool.and_eq_true_iff.mp slot
   obtain ⟨gen, source⟩ := Bool.and_eq_true_iff.mp auth
   exact ⟨gen, source, by simpa using empty, Option.isSome_iff_exists.mp payload⟩
+
+/-- Against a qualified service, the ballot, lifecycle and clock policies retain their
+effective values and the fast-pause hold covers the entire qualified service time. -/
+theorem setCustom_service {e a id p q} {w w' : World State}
+    (active : protectedService e w.fam = some q) (relevant : id ∈ servicePolicies)
+    (h : (setCustom e a id p).run w = .ok ((), w')) :
+    q.bound ≠ 0 ∧ q.bound < u64Max ∧ q.bound ≤ q.hold ∧
+    p = (w.fam.custom id).getD (q.defaultPolicy id) := by
+  have g := ((setCustom_ok ..).1 h).2.1
+  have keep := g (customContinuity e w.fam id p, .policy) (by simp [classGuards])
+  simpa [customContinuity, active, relevant, SccpService.covered, and_assoc] using keep
+
+/-- Only the exact signed-genesis beacon policy can be installed. -/
+theorem setCustom_pq_genesis {e a p} {w w' : World State}
+    (h : (setCustom e a pqBeaconId p).run w = .ok ((), w')) :
+    w.fam.height = 1 ∧ p = e.voting.pqV1 ∧ w'.fam.custom pqBeaconId = some p := by
+  obtain ⟨_, g, _, rfl⟩ := (setCustom_ok ..).1 h
+  have q := g (w.fam.height == 1 && p == e.voting.pqV1, .policy) (by simp [classGuards])
+  simp only [Bool.and_eq_true, beq_iff_eq] at q
+  exact ⟨q.1, q.2, by simp [withCustom, stored, pqBeaconId, settlementId]⟩
+
+/-- A published order belongs to this NPoS network, matches its incumbent and reserves a future
+election. Every previous order must have reached its activation boundary on the same network. -/
+theorem setCustom_voting_order {e a p} {w w' : World State}
+    (h : (setCustom e a votingId p).run w = .ok ((), w')) :
+    w'.fam.custom votingId = some p ∧ w.fam.height ≠ 1 ∧
+    ∃ plan, e.voting.decode p = some plan ∧ plan.valid = true ∧
+    ∃ current, e.voting.ready w.fam.height = some current ∧ current.network = e.voting.network ∧
+      current.npos = true ∧ current.network = plan.network ∧ current.incumbent = plan.source ∧
+      current.index < plan.selectionEpoch ∧
+      ∀ raw, w.fam.custom votingId = some raw → ∃ old, e.voting.decode raw = some old ∧
+        old.valid = true ∧ old.network = plan.network ∧ old.selectionEpoch + 2 ≤ current.index := by
+  obtain ⟨_, g, _, rfl⟩ := (setCustom_ok ..).1 h
+  have q := g (votingPublication e.voting p w.fam, .policy) (by simp [classGuards])
+  simp only [votingPublication, Bool.and_eq_true, bne_iff_ne, Option.any_eq_true, Option.all_eq_true,
+    beq_iff_eq, decide_eq_true_eq, and_assoc] at q
+  obtain ⟨height, plan, decoded, valid, current, ready, network, mode, same, source, future, previous⟩ := q
+  refine ⟨by simp [withCustom, stored, votingId, settlementId], height, plan, decoded, valid,
+    current, ready, network, mode, same, source, future, ?_⟩
+  intro raw storedOld
+  obtain ⟨old, readOld, validOld, sameOld, elapsed⟩ := previous raw storedOld
+  have fits := (old.valid_iff.mp validOld).2.2.1
+  exact ⟨old, readOld, validOld, sameOld, by simpa [satAdd, Nat.min_eq_right fits] using elapsed⟩
 
 /-- Once a block is committed, even a height-one header preserves the fee asset and sponsor custody. -/
 theorem setCustom_fees_preserve_identity {e : Env} {a p old} {w w' : World State}

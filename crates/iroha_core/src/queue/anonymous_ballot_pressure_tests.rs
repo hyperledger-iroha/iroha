@@ -104,7 +104,11 @@ fn global_packing_protects_ballot_slots_and_framing_before_ordinary_work() {
         ))],
         Metadata::default(),
     );
-    let paid_bytes = Queue::compute_tx_encoded_len(&paid);
+    // Global selection charges the signed frame for ordinary work. The
+    // queue's resident charge also includes the outer entrypoint enum.
+    // The builder checks the final assembled wire independently.
+    let paid_bytes = paid.encoded_len();
+    assert!(Queue::compute_tx_encoded_len(&paid) > paid_bytes);
     let ordinary = reside(&queue, &state, paid).expect("saturate ordinary admission first");
     let view = state.view();
     let selected = |bytes, merged| {
@@ -118,6 +122,7 @@ fn global_packing_protects_ballot_slots_and_framing_before_ordinary_work() {
             .map(|tx| tx.hash_as_entrypoint())
             .collect::<Vec<_>>()
     };
+    assert!(selected(paid_bytes - 1, 0).is_empty());
     assert_eq!(selected(paid_bytes, 0), [ordinary]);
     let [first, second, _] = [AYE_0, AYE_1, AYE_2].map(|index| {
         let tx = ballot(envelope(index));

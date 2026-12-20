@@ -5,13 +5,10 @@
 //! additive absorption and padding. Only its permutation is shared here.
 
 use plonky2::{
-    field::{
-        extension::{Extendable, quadratic::QuadraticExtension},
-        types::Field,
-    },
+    field::extension::{Extendable, quadratic::QuadraticExtension},
     hash::{
-        hash_types::{HashOut, NUM_HASH_OUT_ELTS},
-        hashing::{PlonkyPermutation, compress, hash_leaf, hash_n_to_hash_no_pad},
+        hash_types::HashOut,
+        hashing::{compress, hash_leaf, hash_n_to_hash_no_pad},
         poseidon2::{Poseidon2Hash, Poseidon2Permutation},
     },
     iop::target::{BoolTarget, Target},
@@ -23,6 +20,10 @@ use plonky2::{
 };
 
 use crate::F;
+
+mod serializer;
+mod thirds;
+pub(crate) use serializer::WalletGates;
 
 /// Goldilocks with a quadratic extension and a common native and recursive hash.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -62,49 +63,35 @@ impl AlgebraicHasher<F> for H {
     type AlgebraicPermutation = Poseidon2Permutation<Target>;
 
     fn permute_swapped<const D: usize>(
-        mut inputs: Self::AlgebraicPermutation,
+        inputs: Self::AlgebraicPermutation,
         swap: BoolTarget,
         builder: &mut CircuitBuilder<F, D>,
     ) -> Self::AlgebraicPermutation
     where
         F: Extendable<D>,
     {
-        // The upstream Poseidon2 gate ignores its swap argument. Constrain
-        // both child positions before the gate for every Merkle path bit.
-        // Plain sponge calls pass the builder's constant false target.
-        let no_swap = builder._false();
-        if swap != no_swap {
-            builder.assert_bool(swap);
-            for i in 0..NUM_HASH_OUT_ELTS {
-                let j = i + NUM_HASH_OUT_ELTS;
-                let left = inputs.as_ref()[i];
-                let right = inputs.as_ref()[j];
-                let delta = builder.sub(right, left);
-                inputs.set_elt(builder.mul_add(swap.target, delta, left), i);
-                inputs.set_elt(
-                    builder.arithmetic(F::NEG_ONE, F::ONE, swap.target, delta, right),
-                    j,
-                );
-            }
-        }
-        <Poseidon2Hash as AlgebraicHasher<F>>::permute_swapped(inputs, no_swap, builder)
+        thirds::permute(inputs, swap, builder)
     }
 }
 
 /// ZK recursion with a 128-bit target under the backend's conjectured FRI
 /// estimate. This setting alone does not establish quantum security.
 pub(crate) fn config() -> CircuitConfig {
-    // Use exactly the width needed by the Poseidon2 gate
-    // (130 wires, including 24 routed inputs and outputs).
+    // Keep the full permutation, using three narrower degree-seven rows.
     let mut config = CircuitConfig::standard_recursion_zk_config();
-    config.num_wires = 130;
+    config.num_wires = thirds::WIRES;
+    config.num_routed_wires = 40;
     config.security_bits = 128;
-    // Shorter folds reduce the number of opened values, and therefore ZK rows.
+    // Three arity-16 folds at 32,768 rows. The final commitment has degree bound 128.
     config.fri_config.reduction_strategy =
-        plonky2::fri::FriReductionStrategy::ConstantArityBits(3, 3);
-    config.fri_config.rate_bits = 3;
-    config.fri_config.num_query_rounds = 43;
-    // One bit keeps the recursive grinding check to one 63-bit range gate.
+        plonky2::fri::FriReductionStrategy::ConstantArityBits(4, 3);
+    // Spend more work on the expanded domain to shorten each proof.
+    // The conjectured query estimate is 6 * 22 bits before grinding.
+    config.fri_config.rate_bits = 6;
+    // Open to a single root. Shared upper siblings are encoded only once.
+    config.fri_config.cap_height = 0;
+    config.fri_config.num_query_rounds = 22;
+    // Retain the one-bit grinding check with the narrower routed width.
     config.fri_config.proof_of_work_bits = 1;
     config
 }
@@ -112,7 +99,8 @@ pub(crate) fn config() -> CircuitConfig {
 #[cfg(test)]
 mod tests {
     use plonky2::{
-        gates::{gate::Gate, poseidon2::Poseidon2Gate},
+        field::types::Field,
+        gates::gate::Gate,
         hash::merkle_proofs::MerkleProofTarget,
         iop::witness::{PartialWitness, WitnessWrite},
     };
@@ -123,15 +111,25 @@ mod tests {
     fn recursive_config_fits_poseidon2() {
         let c = config();
         c.validate();
-        let gate = Poseidon2Gate::<F, 2>::new();
+        let gate = thirds::PhaseGate::Middle;
         assert!(c.zero_knowledge);
-        assert!(c.num_wires >= gate.num_wires());
-        assert!(c.num_routed_wires >= Poseidon2Gate::<F, 2>::W_EXT_SBOX);
-        assert!(c.max_quotient_degree_factor >= gate.degree());
+        assert_eq!(
+            c.num_wires,
+            <thirds::PhaseGate as Gate<F, 2>>::num_wires(&gate)
+        );
+        assert!(c.num_routed_wires >= 25);
+        assert!(c.max_quotient_degree_factor >= <thirds::PhaseGate as Gate<F, 2>>::degree(&gate));
         assert_eq!(c.security_bits, 128);
-        assert_eq!(c.fri_config.rate_bits, 3);
-        assert_eq!(c.fri_config.num_query_rounds, 43);
+        assert_eq!(c.num_routed_wires, 40);
+        assert_eq!(c.fri_config.cap_height, 0);
+        assert_eq!(c.fri_config.rate_bits, 6);
+        assert_eq!(c.fri_config.num_query_rounds, 22);
         assert_eq!(c.fri_config.proof_of_work_bits, 1);
+        let params = c.fri_config.fri_params(15, true);
+        assert_eq!(params.reduction_arity_bits, [4; 3]);
+        assert_eq!(params.lde_size(), 1 << 21);
+        assert_eq!(c.num_wires, 53);
+        assert!(c.fri_config.num_query_rounds * c.fri_config.rate_bits >= c.security_bits);
     }
 
     #[test]

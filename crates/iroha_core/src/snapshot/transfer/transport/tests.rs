@@ -1,7 +1,7 @@
 //! Original exported bytes cross the bounded transport, then pass the unchanged native startup.
 
 use super::*;
-use std::{io::ErrorKind, sync::Arc};
+use std::{cell::Cell, io::ErrorKind, sync::Arc, time::Duration};
 
 fn limits() -> TransferLimits {
     TransferLimits {
@@ -324,20 +324,24 @@ fn portable_transfer_replays_a_fresh_stopped_received_store_on_a_strict_copy() {
 }
 
 #[derive(Clone, Copy)]
-enum Fault {
+enum Fault<'a> {
     CorruptChunk,
     WrongIndex,
     Truncated,
     Finish,
     ReplaceSealedArtifact,
     Expired,
+    LateDescriptor(&'a Cell<Instant>),
+    LateArtifact(&'a Cell<Instant>),
+    LateRange(&'a Cell<Instant>),
+    LateFinish(&'a Cell<Instant>),
     #[cfg(unix)]
     ReplaceLocalLock,
 }
 struct Changed<'a> {
     source: &'a mut ExportedCheckpoint,
     destination: &'a Path,
-    fault: Fault,
+    fault: Fault<'a>,
 }
 
 struct ChangedDestination<'a> {
@@ -466,14 +470,30 @@ fn portable_transfer_transport_rejects_destination_changes_before_first_sealed_s
 }
 impl CheckpointTransport for Changed<'_> {
     fn deadline(&self) -> Option<Instant> {
-        // The mock can still report success from finish even after the local budget expires.
-        matches!(self.fault, Fault::Expired).then(Instant::now)
+        match self.fault {
+            Fault::Expired => Some(Instant::now()),
+            // Sampling again after the response would incorrectly extend the deadline.
+            Fault::LateDescriptor(clock)
+            | Fault::LateArtifact(clock)
+            | Fault::LateRange(clock)
+            | Fault::LateFinish(clock) => Some(clock.get() + Duration::from_secs(1)),
+            _ => None,
+        }
     }
     fn descriptor(&mut self) -> Attempt<PackageDescriptorV1> {
-        self.source.descriptor()
+        assert!(!matches!(self.fault, Fault::Expired));
+        let descriptor = self.source.descriptor()?;
+        if let Fault::LateDescriptor(clock) = self.fault {
+            clock.set(clock.get() + Duration::from_secs(1));
+        }
+        Ok(descriptor)
     }
     fn artifact(&mut self, index: u64) -> Attempt<ArtifactV1> {
         let mut value = self.source.artifact(index)?;
+        if let Fault::LateArtifact(clock) = self.fault {
+            assert_eq!(index, 0);
+            clock.set(clock.get() + Duration::from_secs(1));
+        }
         if matches!(self.fault, Fault::WrongIndex) {
             value.index += 1;
         }
@@ -482,6 +502,10 @@ impl CheckpointTransport for Changed<'_> {
     fn read_range(&mut self, index: u64, offset: u64, output: &mut [u8]) -> Attempt<()> {
         self.source.read_range(index, offset, output)?;
         match self.fault {
+            Fault::LateRange(clock) => {
+                assert_eq!((index, offset), (0, 0));
+                clock.set(clock.get() + Duration::from_secs(1));
+            }
             Fault::CorruptChunk => output[0] ^= 1,
             Fault::Truncated => {
                 return Err(io(std::io::Error::new(
@@ -495,6 +519,9 @@ impl CheckpointTransport for Changed<'_> {
     }
     fn finish(&mut self, expected: &PackageDescriptorV1) -> Attempt<()> {
         self.source.finish(expected)?;
+        if let Fault::LateFinish(clock) = self.fault {
+            clock.set(clock.get() + Duration::from_secs(1));
+        }
         let root = self.destination.join("kura");
         assert!(
             crate::kura::Kura::acquire_store_root_lock(&root, false).is_err(),
@@ -524,6 +551,59 @@ impl CheckpointTransport for Changed<'_> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn portable_transfer_rejects_late_responses_before_writing_or_publishing() {
+    run(|| {
+        let fixture = crate::snapshot::tests::transferred_checkpoint_fixture();
+        let budget = AllocationBudget::new(32 * 1024 * 1024);
+        let mut source = provider(&fixture, &budget);
+        let descriptor = source.descriptor().unwrap();
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        for (index, fault) in [
+            Fault::LateDescriptor(&clock),
+            Fault::LateArtifact(&clock),
+            Fault::LateRange(&clock),
+            Fault::LateFinish(&clock),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            clock.set(start);
+            let output = fixture.directory.path().join(format!("late-{index}"));
+            let result = receive_checkpoint_with_clock(
+                &mut Changed {
+                    source: &mut source,
+                    destination: &output,
+                    fault,
+                },
+                &descriptor,
+                fixture.source.state().chain_id_ref(),
+                *fixture.source.state().network_id_ref(),
+                limits(),
+                &budget,
+                &output,
+                || clock.get(),
+            );
+            assert!(matches!(
+                result,
+                Err(ExecutionAttemptError::Rejected(Error::Io(ref original)))
+                    if original.kind() == ErrorKind::TimedOut
+            ));
+            assert_eq!(clock.get(), start + Duration::from_secs(1));
+            assert!(!output.join(TRANSFER_MARKER).exists());
+            let first = output.join(relative(&descriptor, 0).unwrap());
+            match fault {
+                Fault::LateDescriptor(_) => assert!(!output.exists()),
+                Fault::LateArtifact(_) => assert!(!first.exists()),
+                Fault::LateRange(_) => assert_eq!(std::fs::metadata(first).unwrap().len(), 0),
+                Fault::LateFinish(_) => assert!(first.exists()),
+                _ => unreachable!(),
+            }
+        }
+    });
 }
 
 #[test]
@@ -573,6 +653,7 @@ fn portable_transfer_transport_rejects_partial_corrupt_foreign_and_changed_sourc
                 ));
             }
             if matches!(fault, Fault::Expired) {
+                assert!(!output.exists());
                 assert!(matches!(
                     result,
                     Err(ExecutionAttemptError::Rejected(Error::Io(ref original)))

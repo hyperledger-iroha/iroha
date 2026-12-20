@@ -1,7 +1,10 @@
 //! Independent literal schedules, complete typed operands and original native refusals.
 use super::test_support::{Geometry as _, fixture, phase_work, world_work};
 use super::*;
-use crate::test_allocations::allocations_during;
+use crate::{
+    state::authority_registry::borrowed_controller_work::unknown_account_commitment,
+    test_allocations::allocations_during,
+};
 use iroha_data_model::{
     IntoKeyValue,
     account::{
@@ -222,14 +225,20 @@ fn controller_alias_domain_option_and_dataspace_operands_are_fully_prepaid() {
         .unwrap(),
     );
     let protocol = AccountId::protocol(protocol_domains::ESCROW_CUSTODY, &[b"rekey work"]);
-    for account in [&*ALICE_ID, &multisig, &protocol] {
+    let unknown = unknown_account_commitment();
+    for account in [&*ALICE_ID, &multisig, &protocol, &unknown] {
         let units = 50;
         assert_eq!(account.units(), units);
         assert_eq!(
             equal(account, account, &mut RekeyWork(2 * units - 1)),
             Err(GroupedOwnershipError::WorkLimit)
         );
-        assert_eq!(equal(account, account, &mut RekeyWork(2 * units)), Ok(true));
+        let mut result = None;
+        assert_eq!(
+            allocations_during(|| result = Some(equal(account, account, &mut RekeyWork(2 * units)))),
+            0
+        );
+        assert_eq!(result, Some(Ok(true)));
     }
     let alias = AccountAlias::new(
         "é".parse().unwrap(),

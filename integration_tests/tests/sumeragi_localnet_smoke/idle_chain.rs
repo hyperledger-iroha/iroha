@@ -494,6 +494,7 @@ pub(super) async fn run() -> Result<()> {
             .wrap_err("register single-attempt proposal-work scheduled trigger")?;
         let registration_height = external_height.saturating_add(1);
         let internal_height = registration_height.saturating_add(1);
+        let progress_deadline = Instant::now() + PROGRESS_TIMEOUT;
         wait_for_converged_height(&network, internal_height, PROGRESS_TIMEOUT).await?;
         let mut registration_block_hash = None;
         let mut internal_block_hash = None;
@@ -599,9 +600,9 @@ pub(super) async fn run() -> Result<()> {
         let expected_non_empty = baseline_non_empty.saturating_add(3);
         let expected_internal_hash = internal_block_hash
             .ok_or_else(|| eyre!("four-peer gate observed no internal carrier hash"))?;
-        // Height convergence can precede committed queue removal. Bound that
-        // drain separately and start the full idle window only after it completes.
-        let post_work_tips = tokio::time::timeout(STATUS_POLL_TIMEOUT, async {
+        // Height convergence can precede committed queue removal. Require both
+        // within the progress deadline, then start a full idle window.
+        let post_work_tips = tokio::time::timeout_at(progress_deadline.into(), async {
             loop {
                 let statuses = collect_statuses(&network, STATUS_POLL_TIMEOUT).await?;
                 let snapshots = statuses.iter().map(StatusSnapshot::from_status).collect::<Vec<_>>();
@@ -621,7 +622,7 @@ pub(super) async fn run() -> Result<()> {
             }
         })
         .await
-        .wrap_err("queues did not converge at the scheduled carrier within the status deadline")??;
+        .wrap_err("queues did not converge at the scheduled carrier within the progress deadline")??;
         let post_work_deadline = Instant::now() + idle_observation;
         while Instant::now() < post_work_deadline {
             sleep(TIP_POLL).await;

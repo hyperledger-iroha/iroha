@@ -24,7 +24,8 @@ internal class NativeWalletFinalityBoundsV1 {
     init {
         // compact.rs sets the certificate ceiling. ledger_finality.rs adds one bootstrap
         // output row and the fixed framing allowance. Changes to either need separate review.
-        assertTrue(epochBytes == 256 * 1024 || epochBytes == 1024 * 1024, "Unexpected epoch limit $epochBytes")
+        assertEquals(ToriiKagemushaWalletLedgerSelectionV1.EPOCH_MAXIMUM_BYTES, epochBytes)
+        assertEquals(ToriiKagemushaWalletLedgerSelectionV1.FINALITY_MAXIMUM_BYTES, ledgerBytes)
         assertEquals(epochBytes + 1024 * 1024 + 16 * 1024, ledgerBytes, "Unexpected ledger finality limit")
     }
 }
@@ -93,7 +94,7 @@ class KagemushaWalletHostNativeV1Test {
             assertNotNull(KagemushaWalletNativeV1.setup(0, if (selector == 52 || selector == 55) 0 else 1, identity, selector, low, high,
                 token, first, second, third))
         val managedMax = ToriiKagemushaWalletLedgerSelectionV1.EPOCH_MAXIMUM_BYTES
-        assertEquals(262_144, managedMax)
+        assertEquals(1_048_576, managedMax)
         val managed = KagemushaWalletSetupInputV1(53, first = ByteArray(managedMax)).first()
         assertEquals(managedMax, managed.size)
         assertFailsWith<IllegalArgumentException> {
@@ -118,6 +119,22 @@ class KagemushaWalletHostNativeV1Test {
         for (reply in malformed) {
             assertEquals(-1, reply.status)
             assertTrue(reply.bytes().isEmpty())
+        }
+    }
+
+    @Test
+    fun fullLedgerAttemptsReachOwnerLookupOnlyWithinFinalityLimit() {
+        val limit = NativeWalletFinalityBoundsV1().ledgerBytes
+        val claim = ByteArray(16_384)
+        val wire = ByteArray(65_536)
+        // An invalid owner distinguishes accepted intake (-2) from a malformed frame (-1).
+        for ((size, status) in listOf(limit to -2, limit + 1 to -1)) {
+            val proof = ByteArray(size)
+            fun call(selector: Int, first: ByteArray, second: ByteArray, third: ByteArray) =
+                assertNotNull(KagemushaWalletNativeV1.setup(
+                    0, 1, ByteArray(32), selector, 0, 0, 0, first, second, third))
+            assertEquals(status, call(34, claim, wire, proof).status)
+            assertEquals(status, call(36, wire, proof, byteArrayOf()).status)
         }
     }
 

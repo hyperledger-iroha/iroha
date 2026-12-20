@@ -147,6 +147,26 @@ where
 }
 
 #[test]
+fn only_declared_scalars_select_field_readers() {
+    assert!(ScalarFieldDecoder::<General<u16>>::FOR_TYPE.is_none());
+    assert!(ScalarFieldDecoder::<Vec<u16>>::FOR_TYPE.is_none());
+    let decoder = ScalarFieldDecoder::<u16>::FOR_TYPE.expect("scalar readers");
+    assert_eq!(decoder.width, 2);
+    let bytes = [0xa5, 2, 0x34, 0x12, 0x5a];
+    with_payload_ctx_flags(&bytes, DENSE_LAYOUT_CODE, || {
+        let mut offset = 1;
+        let marker = Archived::start_of(&bytes);
+        let member = (decoder.member)(marker, &mut offset, decoder.width).unwrap();
+        assert_eq!(
+            (member, offset, payload_ctx_max_access()),
+            (0x1234, 4, Some(4))
+        );
+        let element = (decoder.element)(&bytes[2..4], decoder.width).unwrap();
+        assert_eq!(element, (member, 2));
+    });
+}
+
+#[test]
 fn every_scalar_field_decodes_exactly_as_the_general_decoder() {
     assert_scalar_matches_general::<u8>(1);
     assert_scalar_matches_general::<i8>(1);

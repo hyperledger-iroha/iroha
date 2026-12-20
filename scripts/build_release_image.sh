@@ -39,7 +39,8 @@ Build inputs and outputs:
   --trusted-prebuilt-provenance-sha256 <hex>
                                       Reviewed SHA256 of the prebuilt provenance manifest.
   --features <list>                  Canonical comma-separated Cargo features.
-  --binaries "<list>"                Space-separated binary inventory.
+  --binaries "<list>"                Exact space-separated binary inventory.
+                                      Include iroha3d_pq or iroha-stock for Stock.
   --tag <tag>                        OCI reference annotation.
   --artifacts-dir <dir>              Existing output directory (default: dist).
   --manifest-out <path>              Builder manifest output path.
@@ -443,10 +444,10 @@ provenance_binaries=()
 requires_external_signer_feature=0
 for binary in "${binary_inventory[@]}"; do
   case "$binary" in
-    iroha3d|iroha3d_taira|sorafs_governance_dag)
+    iroha3d|iroha3d_taira|iroha3d_pq|sorafs_governance_dag)
       package="irohad"
       ;;
-    iroha)
+    iroha|iroha-stock)
       package="iroha_cli"
       ;;
     kagami)

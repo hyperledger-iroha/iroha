@@ -115,7 +115,7 @@ class KagemushaWalletSuffixUnloadHostNativeV1Test {
         assertEquals(544_800, KagemushaWalletSuffixUnloadV1.INSTRUCTION_MAX_BYTES)
         val wire = ByteArray(KagemushaWalletSuffixUnloadV1.SIGNED_WIRE_MAX_BYTES)
         val managedMax = ToriiKagemushaWalletLedgerSelectionV1.FINALITY_MAXIMUM_BYTES
-        assertEquals(1_327_104, managedMax)
+        assertEquals(2_113_536, managedMax)
         val source = ByteArray(managedMax)
         val managed = suffixFinalityOriginal(source)
         assertEquals(managedMax, managed.size)

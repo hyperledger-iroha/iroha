@@ -1400,12 +1400,12 @@ fn canonical_remote_account(value: &str, field: &str) -> Result<AccountId> {
             details: format!("remote-spend {field} account must use canonical I105 text"),
         });
     }
-    // The borrowed-text decoder charges I105 conversion scratch to the caller
-    // before parsing the literal. It does not parse JSON or unescape the claim.
-    <AccountId as norito::json::JsonObjectKeyOwned>::from_json_key_text(value).map_err(|error| {
-        Error::InvalidAxtBinding {
-            details: format!("remote-spend {field} account is not canonical I105: {error}"),
-        }
+    // The inline AccountId parser does not charge its scratch. These literals
+    // come from committed claim metadata, so reserve against the caller's scope.
+    iroha_data_model::account::reserve_account_literal_decode(value)
+        .map_err(|source| Error::TransferMetadataDecode { source })?;
+    AccountId::parse_encoded(value).map_err(|error| Error::InvalidAxtBinding {
+        details: format!("remote-spend {field} account is not canonical I105: {error}"),
     })
 }
 

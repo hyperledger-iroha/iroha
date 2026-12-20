@@ -84,6 +84,19 @@ fn measured<T>(operation: impl FnOnce() -> T) -> (T, usize, usize) {
 }
 
 #[test]
+fn unescaped_pointer_segments_borrow_the_path() {
+    let mut value = norito::json!({ "items": [{ "雪": false }] });
+    let path = "/items/0/雪";
+    let ((), count, bytes) = measured(|| {
+        assert_eq!(value.pointer(path).unwrap().as_bool(), Some(false));
+        *value.pointer_mut(path).unwrap() = json::Value::from(true);
+        assert!(value.pointer("/items/0/missing").is_none());
+    });
+    assert_eq!((count, bytes), (0, 0));
+    assert_eq!(value["items"][0]["雪"].as_bool(), Some(true));
+}
+
+#[test]
 fn built_in_keys_append_without_allocating_scratch() {
     fn check(key: impl json::JsonKeyCodec, expected: &str) {
         let mut output = String::with_capacity(1 + expected.len());

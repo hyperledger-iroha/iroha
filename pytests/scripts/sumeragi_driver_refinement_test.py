@@ -471,6 +471,10 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("kuraWriteMarker", "fresh.as_ref())?;", "None)?;"),
     ("kuraCaptureCapacity", "if self.frozen_execution_output_capacity.is_some()", "if false"),
     ("kuraCaptureCapacity", "crate::runtime::lifecycle_support::c10_outputs_required(&self.world)", "false"),
+    ("kuraC10OutputsRequired", "c10_for_selection(world, world.runtime_selection())", "false"),
+    ("kuraC10ForSelection", "super::catalog::ivm_c10::selected(selection)", "false"),
+    ("kuraC10ForSelection", "!world.c10_contract_profiles().is_empty()", "false"),
+    ("kuraC10ForSelection", "!world.c10_triggers().is_empty()", "false"),
     ("kuraBoundSeal", "attachment.verify_binding(sealed).is_ok()", "true"),
     ("kuraValidWire", "wire.0 <= norito::core::max_archive_len()", "true"),
     ("kuraValidWire", "!norito::core::encode_work_accounting_active()", "true"),
@@ -583,6 +587,11 @@ def test_conditional_module_edges_rejected(gate):
 @pytest.mark.parametrize(("path", "before", "after"), [
     ("crates/iroha_core/src/kura.rs", 'include!("kura/canonical_wire_identity.rs");',
      '#[cfg(test)] include!("kura/canonical_wire_identity.rs");'),
+    ("crates/iroha_core/src/lib.rs", "pub mod runtime;", '#[path = "other.rs"] pub mod runtime;'),
+    ("crates/iroha_core/src/runtime.rs", "pub(crate) mod lifecycle_support;",
+     '#[path = "other.rs"] pub(crate) mod lifecycle_support;'),
+    ("crates/iroha_core/src/lib.rs", "pub mod state;", '#[path = "other.rs"] pub mod state;'),
+    ("crates/iroha_core/src/state.rs", "mod output_capacity;", '#[path = "other.rs"] mod output_capacity;'),
     ("crates/iroha_data_model/src/block/mod.rs", "pub const WIRE_VERSION: u8 = 1;", "pub const WIRE_VERSION: u8 = 2;"),
     ("crates/iroha_sumeragi/src/message.rs", "availability_frames_mut, iter_mut, [mut];",
      "availability_frames_mut, iter_mut, [];"),
@@ -595,7 +604,7 @@ def test_conditional_module_edges_rejected(gate):
     ("crates/iroha_core/src/sumeragi/driver/startup.rs", "WorkerAdmission::new(&driver, &config, &start)?", "admit_another_worker(&driver, &config, &start)?"),
 ])
 def test_changed_platform_and_worker_links_rejected(gate, path, before, after):
-    paths = set(gate._BINDINGS) | {link[0] for link in gate._BINDING_TOKENS.values()} | {gate.STARTUP, gate.kura_append.BLOCK}
+    paths = set(gate._BINDINGS) | {link[0] for link in gate._BINDING_TOKENS.values()} | {gate.STARTUP, gate.kura_append.BLOCK, path}
     texts = {p: (ROOT / p).read_text() for p in paths}
     texts[path] = replace_one(texts[path], before, after)
     with pytest.raises(ValueError):

@@ -335,6 +335,9 @@ fn retained_row_census_matches_ordered_measurement_across_worker_and_codec_scope
     use super::seal::{MEASURED_ROWS, recount_during_inventory, retained_row_bytes};
 
     let rows: Vec<_> = (0..513)
+        .map(|i| ExecutionOutputV1::Network(row(i, 0)))
+        .collect();
+    let mixed: Vec<_> = (0..513)
         .map(|i| match i % 4 {
             0 => ExecutionOutputV1::network_output_limit_rejection(i),
             n => ExecutionOutputV1::Network(row(i, [0, 0, 127, 128][n as usize])),
@@ -357,6 +360,12 @@ fn retained_row_census_matches_ordered_measurement_across_worker_and_codec_scope
             assert_eq!(measured, Ok(expected));
             assert_eq!(MEASURED_ROWS.get() - before, if dispatched { 0 } else { n });
         };
+        let expected = retained_row_bytes(&mixed).unwrap();
+        let before = MEASURED_ROWS.get();
+        let (_, measured) =
+            recount_during_inventory(&mixed, Some(&pool), || Ok::<_, ()>(())).unwrap();
+        assert_eq!(measured, Ok(expected));
+        assert_eq!(MEASURED_ROWS.get() - before, mixed.len());
         let refusal = recount_during_inventory(&rows, Some(&pool), || Err::<(), _>("inventory"));
         assert_eq!(refusal, Err("inventory"));
         for n in [0, 1, 255, 256, 257, rows.len()] {

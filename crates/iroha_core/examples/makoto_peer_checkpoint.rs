@@ -547,7 +547,7 @@ mod tests {
             ..args()
         })?)?;
         assert_eq!(named["chain_discriminant"].as_u64(), Some(753));
-        for (height, expected_epoch, seats) in [(2, 0, 4), (3, 1, 7), (6, 2, 4)] {
+        for (height, expected_epoch, seats) in [(2, 0, 4), (3, 1, 4), (6, 2, 7), (9, 3, 4)] {
             let anchor: Value = norito::json::from_str(&export(Args {
                 output: Output::Anchor(height),
                 ..args()
@@ -573,17 +573,18 @@ mod tests {
             );
         }
         let receipts: Value = norito::json::from_str(&export(Args {
-            output: Output::Receipts(7),
+            output: Output::Receipts(10),
             ..args()
         })?)?;
         let rows = receipts.as_array().expect("certified receipt array");
-        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.len(), 9);
         for (offset, row) in rows.iter().enumerate() {
             let height = 2 + offset as u64;
             let (epoch, seats) = match height {
                 2..=3 => (0, 4),
-                4..=6 => (1, 7),
-                7 => (2, 4),
+                4..=6 => (1, 4),
+                7..=9 => (2, 7),
+                10 => (3, 4),
                 _ => unreachable!(),
             };
             let tip: Value = norito::json::from_str(&export(Args {

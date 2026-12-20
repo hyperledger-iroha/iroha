@@ -69,13 +69,20 @@ class ValidatorStakingNoritoV1FixtureTest {
         assertTrue(policy.maxValidators in 4L..31L)
         assertContentEquals(policy.encode(), ValidatorStakingNoritoV1.ElectionPolicy.decode(policy.encode()).encode())
         for (member in transition.preparation.committee) {
-            assertEquals(48, member.blsPublicKey.bytes().size)
+            assertEquals(48, member.publicKey.bytes().size)
             assertEquals(96, member.proofOfPossession.bytes().size)
             assertContentEquals(member.encode(), ValidatorStakingNoritoV1.CommitteeMember.decode(member.encode()).encode())
         }
+        assertTrue(transition.pqReadiness.isEmpty())
+        val binding = assertIs<ValidatorStakingNoritoV1.BeaconBinding.Installed>(assertNotNull(transition.outcome).beacon)
+        assertContentEquals(binding.beacon.encode(), assertNotNull(transition.credentials).beacon.encode())
         assertContentEquals(ByteArray(32) { 0x31 }, assertNotNull(transition.credentials).beacon.sessionId.bytes())
         assertEquals(ValidatorStakingNoritoV1.EpochAuthorization.Decision.ACTIVATE, assertNotNull(transition.outcome).decision)
         assertContentEquals(rows.getValue("committee_transition"), transition.encode())
+        val retired = fields(transition.encode()).toMutableList()
+        assertEquals(5, retired.size)
+        assertContentEquals(vector(emptyList()), retired.removeAt(3))
+        assertFails { ValidatorStakingNoritoV1.CommitteeTransition.decode(record(retired)) }
 
         val plan = ValidatorStakingNoritoV1.MonetaryPlan.decode(rows.getValue("monetary_plan"))
         assertNotNull(plan.networkScope)
@@ -105,7 +112,7 @@ class ValidatorStakingNoritoV1FixtureTest {
     }
 
     @Test
-    fun validatorGenerationAcceptsOnlyTheCanonicalBlsRoster() {
+    fun validatorGenerationRequiresAnOrderedSingleSuiteRoster() {
         val rows = fixtureRows()
         val original = rows.getValue("validator_generation")
         val generation = fields(original)
@@ -197,7 +204,7 @@ class ValidatorStakingNoritoV1FixtureTest {
         val slashBinding = assertIs<ValidatorStakingNoritoV1.MonetaryPrecondition.Slash>(slash.precondition).slash
         assertEquals(SigningAlgorithm.BLS_NORMAL, bondBinding.peerId.algorithm)
         assertContentEquals(transition.preparation.committee[0].validator.bytes(), bondBinding.peerId.encode())
-        assertEquals(transition.preparation.committee[0].blsPublicKey, bondBinding.peerId.publicKey)
+        assertEquals(transition.preparation.committee[0].publicKey, bondBinding.peerId.publicKey)
         assertContentEquals(ByteArray(32) { 0x75 }, unbondBinding.requestHash.bytes())
         assertEquals(BigInteger.valueOf(1500), slashBinding.slashableExposure.mantissa)
         assertEquals(0L, slashBinding.slashableExposure.scale)
@@ -734,6 +741,60 @@ class ValidatorStakingNoritoV1FixtureTest {
         assertEquals(16, transcript.shareAcceptances.size)
         assertEquals(4, transcript.qualifiedDealers.size)
         assertContentEquals(rows.getValue("dkg_transcript"), transcript.encode())
+    }
+
+    @Test
+    fun pqReadinessAndBeaconAreSeparateFromInstalledThresholdCredentials() {
+        // Synthetic widths and seat order exercise decoding only.
+        val proof = uint(3_309, 64) + ByteArray(3_309) { 5 }
+        val members = (1..4).map { seat ->
+            val key = listOf(byteArrayOf(4)) + List(1_952) { byteArrayOf(seat.toByte()) }
+            record(listOf(record(listOf(vector(key))), proof))
+        }
+        val frozen = preparationFields().toMutableList().apply { this[12] = vector(members) }
+        val authorization = fields(fixtureRows().getValue("epoch_authorization")).toMutableList().apply {
+            this[2] = frozen[5]
+            this[3] = frozen[6]
+            this[4] = frozen[7]
+            this[5] = frozen[8]
+            this[7] = uint(2, 32)
+            this[8] = frozen[9]
+            this[9] = ByteArray(32) { 9 }
+            this[10] = uint(1, 32)
+        }
+        val seats = (0L..3L).map { record(listOf(uint(it, 32), proof)) }
+        val transition = listOf(record(frozen), byteArrayOf(0), vector(emptyList()), vector(seats),
+            option(record(authorization)))
+        val payload = record(transition)
+        val decoded = ValidatorStakingNoritoV1.CommitteeTransition.decode(payload)
+        assertContentEquals(payload, decoded.encode())
+        assertEquals(listOf(0L, 1L, 2L, 3L), decoded.pqReadiness.map { it.validatorIndex })
+        assertTrue(decoded.preparation.committee.all { it.algorithm == SigningAlgorithm.ML_DSA })
+        assertEquals(ValidatorStakingNoritoV1.BeaconBinding.PqV1, assertNotNull(decoded.outcome).beacon)
+        (decoded.pqReadiness as MutableList<*>).clear()
+        assertEquals(4, decoded.pqReadiness.size)
+
+        val mixed = members.dropLast(1) + listOf(vectorFields(preparationFields()[12]).first())
+        val credential = record(listOf(record(listOf(ByteArray(32) { 1 }, ByteArray(32) { 2 }))))
+        for (invalid in listOf(
+            replacing(transition, 0, replacing(frozen, 12, vector(mixed))),
+            replacing(transition, 1, option(credential)),
+            replacing(transition, 2, vector(listOf(record(listOf(uint(0, 32), proof))))),
+            replacing(transition, 3, vector(seats.dropLast(1))),
+            replacing(transition, 3, vector(seats.reversed())),
+            replacing(transition, 3, vector(listOf(seats[0], seats[0], seats[2], seats[3]))),
+            replacing(transition, 4, option(replacing(authorization, 7, uint(0, 32)))),
+            record(transition.dropLast(1)),
+        )) {
+            assertFails { ValidatorStakingNoritoV1.CommitteeTransition.decode(invalid) }
+        }
+        for (tag in listOf(uint(2, 32) + byteArrayOf(0), uint(3, 32))) {
+            assertFails { ValidatorStakingNoritoV1.EpochAuthorization.decode(replacing(authorization, 7, tag)) }
+        }
+        for (width in listOf(3_308, 3_310)) {
+            val signature = uint(width.toLong(), 64) + ByteArray(width) { 1 }
+            assertFails { ValidatorStakingNoritoV1.PqSeatReadiness.decode(record(listOf(uint(1, 32), signature))) }
+        }
     }
 
     @Test

@@ -12,7 +12,7 @@ include!(concat!(
 )]
 #[repr(u8)]
 pub(super) enum RuntimeAuthority {
-    BpngTairaV7 = 1,
+    // Tag 1 is retired and must never select another authority.
     BoiTairaV1 = 2,
     CbsiReleaseV1 = 3,
     ApplicationReleaseV1 = 4,
@@ -46,13 +46,45 @@ static ENCODED_RUNTIME_TRUST: EncodedRuntimeTrust = match INSTALLED_RUNTIME_TRUS
     },
 };
 
+fn authority_from_tag(tag: u8) -> Option<RuntimeAuthority> {
+    match tag {
+        2 => Some(RuntimeAuthority::BoiTairaV1),
+        3 => Some(RuntimeAuthority::CbsiReleaseV1),
+        4 => Some(RuntimeAuthority::ApplicationReleaseV1),
+        _ => None,
+    }
+}
+
 pub(super) fn installed() -> Option<(RuntimeAuthority, &'static [u8; 32])> {
-    let authority = match ENCODED_RUNTIME_TRUST.authority {
-        1 => RuntimeAuthority::BpngTairaV7,
-        2 => RuntimeAuthority::BoiTairaV1,
-        3 => RuntimeAuthority::CbsiReleaseV1,
-        4 => RuntimeAuthority::ApplicationReleaseV1,
-        _ => return None,
-    };
-    Some((authority, &ENCODED_RUNTIME_TRUST.public_key))
+    Some((
+        authority_from_tag(ENCODED_RUNTIME_TRUST.authority)?,
+        &ENCODED_RUNTIME_TRUST.public_key,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_authority_tags_preserve_the_mobile_abi_and_reject_retired_tags() {
+        for tag in 0..=u8::MAX {
+            let expected = match tag {
+                2 => Some(RuntimeAuthority::BoiTairaV1),
+                3 => Some(RuntimeAuthority::CbsiReleaseV1),
+                4 => Some(RuntimeAuthority::ApplicationReleaseV1),
+                _ => None,
+            };
+            assert_eq!(authority_from_tag(tag), expected);
+            if let Some(authority) = expected {
+                assert_eq!(authority as u8, tag);
+            }
+        }
+        assert_eq!(
+            installed(),
+            INSTALLED_RUNTIME_TRUST
+                .as_ref()
+                .map(|(authority, key)| (*authority, key))
+        );
+    }
 }

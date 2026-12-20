@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import errno
 import fcntl
 import grp
@@ -72,6 +73,7 @@ from pathlib import Path
 from typing import Any, NoReturn, TypeVar
 
 try:
+    import taira_cargo_artifact as cargo_artifact
     import taira_source_observation as source_observation
     from taira_constants import (
         CHAIN_ID as DEFAULT_CHAIN_ID,
@@ -80,6 +82,7 @@ try:
         network_id_from_genesis_hash,
     )
 except ModuleNotFoundError:
+    from scripts import taira_cargo_artifact as cargo_artifact
     from scripts import taira_source_observation as source_observation
     from scripts.taira_constants import (
         CHAIN_ID as DEFAULT_CHAIN_ID,
@@ -544,6 +547,8 @@ CLI_SURFACES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "--out-file",
             "--bound-manifest-out",
             "--nexus-context-output",
+            "--sccp-reset-history",
+            "--fresh-sccp-reset-nonce",
             "--expected-hash-out",
         ),
     ),
@@ -2408,19 +2413,81 @@ def qualification_bin_dir(
     return current, (metadata.st_dev, metadata.st_ino)
 
 
+@contextlib.contextmanager
+def qualification_profile_lock(directory: Path, identity: tuple[int, int]):
+    """Serialize published file changes with Cargo, outside the build itself."""
+
+    lock = directory / ".cargo-lock"
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or info.st_mode & 0o022
+            ):
+                fail("unsafe Taira Cargo profile lock")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+            def revalidate() -> None:
+                current = directory.lstat()
+                if (
+                    (current.st_dev, current.st_ino) != identity
+                    or directory.resolve(strict=True) != directory
+                    or not os.path.samestat(info, lock.lstat())
+                    or os.fstat(fd).st_nlink != 1
+                ):
+                    fail("Taira Cargo profile or lock changed")
+
+            revalidate()
+            yield
+            revalidate()
+        finally:
+            os.close(fd)
+    except (OSError, cargo_artifact.contract.ReleaseArtifactError) as error:
+        fail(f"cannot prepare Taira Cargo outputs under {directory}: {error}")
+
+
 def clear_qualification_binary(path: Path) -> None:
     """Remove one exact generated binary so Cargo must produce it in this invocation."""
 
     if not path.exists() and not path.is_symlink():
         return
     metadata = path.lstat()
-    if (
-        not stat.S_ISREG(metadata.st_mode)
-        or stat.S_ISLNK(metadata.st_mode)
-        or metadata.st_nlink != 1
-    ):
+    if not stat.S_ISREG(metadata.st_mode):
         fail(f"refusing non-regular qualification binary output: {path}")
+    if metadata.st_nlink != 1:
+        # A previous Cargo invocation may have stopped before capture.
+        cargo_artifact.capture_devnet_pair(path)
+        if _stable_file_identity(path.lstat()) != _stable_file_identity(metadata):
+            fail(f"qualification binary changed before removal: {path}")
     path.unlink()
+
+
+def prepare_qualification_binary(path: Path) -> Path:
+    """Detach only a verified Cargo pair so execution stays single-link."""
+
+    path = require_executable(path)
+    before = path.lstat()
+    if before.st_nlink == 1:
+        return path
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            digest = cargo_artifact.capture_devnet_pair(path, output=output)
+            os.fchmod(output.fileno(), 0o700)
+            if (
+                executable_evidence(temporary) != {"sha256": digest, "bytes": before.st_size}
+                or not os.path.samestat(os.fstat(output.fileno()), temporary.lstat())
+                or _stable_file_identity(path.lstat()) != _stable_file_identity(before)
+            ):
+                fail(f"qualification binary changed during capture: {path}")
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return path
 
 
 def current_source_observation(run: Runner) -> dict[str, str]:
@@ -2445,9 +2512,9 @@ def binary_paths(
         target_triple,
         target_identity,
     )
-    names = ["kagami", "iroha3d_taira", "iroha", "sorafs-node"]
-    for name in names:
-        clear_qualification_binary(bin_dir / name)
+    with qualification_profile_lock(bin_dir, bin_dir_identity):
+        for name in COMPILED_TOOLCHAIN_NAMES_V1:
+            clear_qualification_binary(bin_dir / name)
     print(f"Building current Taira binaries ({TAIRA_BUILD_PROFILE})...", flush=True)
     run(
         cargo_build_command(
@@ -2465,11 +2532,11 @@ def binary_paths(
         != bin_dir_identity
     ):
         fail("Taira qualification output directory changed during the Cargo build")
-    kagami, irohad, iroha = (
-        require_executable(bin_dir / name)
-        for name in ("kagami", "iroha3d_taira", "iroha")
-    )
-    sorafs_node = require_executable(bin_dir / "sorafs-node")
+    with qualification_profile_lock(bin_dir, bin_dir_identity):
+        kagami, irohad, iroha, sorafs_node = (
+            prepare_qualification_binary(bin_dir / name)
+            for name in COMPILED_TOOLCHAIN_NAMES_V1
+        )
     return kagami, irohad, iroha, sorafs_node, target_triple
 
 

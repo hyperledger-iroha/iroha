@@ -221,6 +221,30 @@ impl NativeBeaconProducer {
             session_covers_next_pulse: false,
             local_provider_ready: false,
         };
+        if current.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+            let demand = super::super::required(root_scope, world, current, context.height)
+                .map_err(NativeBeaconError::Source)?;
+            let available = if demand {
+                self.pq_control
+                    .as_ref()
+                    .is_some_and(|(original, _)| original == context)
+            } else if context.height == current.authorization.last_height {
+                self.pq_election.as_ref() == Some(context)
+            } else {
+                true
+            };
+            // No threshold key, signer probe or BLS session participates.
+            // A prepared current frame does not attest future custody.
+            horizon.local_provider_ready = available;
+            *observation = Some(Observation {
+                generation,
+                height: context.height,
+                applied: applied.0,
+                horizon,
+                ready: local.is_none() || available,
+            });
+            return Ok(());
+        }
         if let Some(id) = horizon.active_session_id {
             let record = world.global_beacon_key_sessions().get(&id).ok_or_else(|| {
                 NativeBeaconError::Source("active readiness session is absent".into())

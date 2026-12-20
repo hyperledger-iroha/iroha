@@ -40,6 +40,7 @@ use iroha_test_samples::{
 };
 use reqwest::Client;
 use std::{
+    collections::BTreeSet,
     env,
     sync::OnceLock,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -407,14 +408,26 @@ fn explorer_account_qr_url(base: &reqwest::Url, account_literal: &str) -> reqwes
     }
     url
 }
-/// Validate every row on this page, including those after a match. The test
-/// genesis has more accounts than one page and the order is by identity.
-fn contains_i105_or_advance(
-    query: &mut iroha::collections::ListQuery,
-    page: iroha::collections::Page<norito::json::Value>,
-    expected: &str,
-) -> Result<bool> {
-    let mut found = false;
+/// Validate the full page even after finding the fixture and reject repeated rows or cursors.
+fn collect_i105_page(
+    query: &ListQuery,
+    page: Page<norito::json::Value>,
+    ids: &mut BTreeSet<String>,
+) -> Result<Option<ListQuery>> {
+    let total = page.total.ok_or_else(|| eyre!("missing account count"))?;
+    eyre::ensure!(
+        query
+            .limit
+            .is_some_and(|limit| page.items.len() <= limit as usize),
+        "account page exceeded the requested limit"
+    );
+    let next = query.next_page(&page);
+    if let Some(cursor) = &page.next_cursor {
+        eyre::ensure!(
+            !page.items.is_empty() && !cursor.is_empty() && query.cursor.as_ref() != Some(cursor),
+            "account listing returned a non-advancing cursor"
+        );
+    }
     for row in page.items {
         let literal = row
             .get("id")
@@ -426,20 +439,21 @@ fn contains_i105_or_advance(
             !literal.contains('@') && id.to_string() == literal,
             "noncanonical account id {literal}"
         );
-        found |= literal == expected;
+        eyre::ensure!(
+            ids.insert(literal.to_owned()),
+            "duplicate account {literal}"
+        );
     }
-    if found {
-        return Ok(true);
-    }
-    let next = page
-        .next_cursor
-        .ok_or_else(|| eyre!("account listing did not contain {expected}"))?;
+    let seen = ids.len() as u64;
     eyre::ensure!(
-        !next.is_empty() && query.cursor.as_ref() != Some(&next),
-        "account listing returned a non-advancing cursor"
+        if next.is_some() {
+            seen < total
+        } else {
+            seen == total
+        },
+        "unexpected account pagination after {seen} of {total} accounts"
     );
-    query.cursor = Some(next);
-    Ok(false)
+    Ok(next)
 }
 
 async fn assert_unfiltered_i105_account(
@@ -449,21 +463,25 @@ async fn assert_unfiltered_i105_account(
     expected: &str,
 ) -> Result<()> {
     let http = http_client();
-    let mut query = iroha::collections::ListQuery::new().limit(limit);
+    let mut query = ListQuery::new().limit(limit).include_total();
+    let mut ids = BTreeSet::new();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         eyre::ensure!(
             Instant::now() < deadline,
             "timed out paging accounts for {expected}"
         );
-        let request = if method == reqwest::Method::GET {
-            let mut url = base.join("/v1/accounts")?;
-            url.query_pairs_mut().extend_pairs(query.to_query_pairs()?);
-            http.get(url)
-        } else {
-            http.post(base.join("/v1/accounts/query")?)
+        let request = match method {
+            reqwest::Method::GET => {
+                let mut url = base.join("/v1/accounts")?;
+                url.query_pairs_mut().extend_pairs(query.to_query_pairs()?);
+                http.get(url)
+            }
+            reqwest::Method::POST => http
+                .post(base.join("/v1/accounts/query")?)
                 .header("Content-Type", "application/json")
-                .body(norito::json::to_vec(&query.to_json_value())?)
+                .body(norito::json::to_vec(&query)?),
+            _ => return Err(eyre!("unsupported accounts method {method}")),
         };
         let response = request
             .header("Accept", "application/json")
@@ -471,9 +489,14 @@ async fn assert_unfiltered_i105_account(
             .await?
             .error_for_status()?;
         let page = norito::json::from_str(&response.text().await?)?;
-        if contains_i105_or_advance(&mut query, page, expected)? {
+        let Some(next) = collect_i105_page(&query, page, &mut ids)? else {
+            eyre::ensure!(
+                ids.contains(expected),
+                "account listing did not contain {expected}"
+            );
             return Ok(());
-        }
+        };
+        query = next;
     }
 }
 
@@ -486,25 +509,30 @@ fn unfiltered_i105_listing_checks_every_row_and_follows_the_cursor() -> Result<(
     let first = Page {
         items: vec![row(&i105_bob_literal())?],
         next_cursor: Some("page-two".to_owned()),
-        total: None,
+        total: Some(2),
     };
-    let mut query = ListQuery::new().limit(1);
-    assert!(!contains_i105_or_advance(
-        &mut query,
-        first.clone(),
-        &expected
-    )?);
-    assert_eq!(query.cursor.as_deref(), Some("page-two"));
-    assert_eq!(query.limit, Some(1));
-    assert!(contains_i105_or_advance(&mut query, first, &expected).is_err());
-    assert!(contains_i105_or_advance(
-        &mut query,
-        Page::last(vec![row(&expected)?]),
-        &expected
-    )?);
-    let malformed = Page::last(vec![row(&expected)?, row(&dotted_i105_alice_literal())?]);
-    assert!(contains_i105_or_advance(&mut query, malformed, &expected).is_err());
-    assert!(contains_i105_or_advance(&mut query, Page::last(Vec::new()), &expected).is_err());
+    let mut ids = BTreeSet::new();
+    let query = ListQuery::new().limit(2).include_total();
+    let next = collect_i105_page(&query, first.clone(), &mut ids)?.expect("second page");
+    assert_eq!(next.cursor.as_deref(), Some("page-two"));
+    assert_eq!(next.limit, query.limit);
+    assert!(next.include_total);
+    assert!(collect_i105_page(&next, first, &mut BTreeSet::new()).is_err());
+    let last = Page {
+        items: vec![row(&expected)?],
+        next_cursor: None,
+        total: Some(2),
+    };
+    assert!(collect_i105_page(&next, last.clone(), &mut ids)?.is_none());
+    assert!(ids.contains(&expected));
+    assert!(collect_i105_page(&next, last.clone(), &mut ids).is_err());
+    assert!(collect_i105_page(&query, last.clone(), &mut BTreeSet::new()).is_err());
+    let malformed = Page {
+        items: vec![row(&expected)?, row(&dotted_i105_alice_literal())?],
+        ..last
+    };
+    assert!(collect_i105_page(&query, malformed, &mut BTreeSet::new()).is_err());
+    assert!(collect_i105_page(&query, Page::last(Vec::new()), &mut ids).is_err());
     Ok(())
 }
 

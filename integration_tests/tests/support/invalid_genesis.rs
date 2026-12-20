@@ -81,7 +81,9 @@ pub(super) async fn assert_rejected_by_all_peers(
         try_join_all(exits).await
     })
     .await
-    .wrap_err_with(|| format!("validators did not reject genesis within {startup_timeout:?}"))??;
+    .wrap_err_with(|| {
+        format!("validators did not reject genesis within {startup_timeout:?} for {expected_cause}")
+    })??;
     for peer in network.peers() {
         let stderr_path = peer
             .latest_stderr_log_path()

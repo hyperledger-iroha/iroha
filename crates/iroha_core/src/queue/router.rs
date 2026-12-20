@@ -15387,7 +15387,7 @@ mod tests {
             DomainId::try_new("unrelated", "universal").expect("id seed"),
             "kina".parse().expect("name"),
         );
-        let catalog = dataspace_catalog(&[(dataspace, "bpng"), (DataSpaceId::new(12), "other")]);
+        let catalog = dataspace_catalog(&[(dataspace, "bank"), (DataSpaceId::new(12), "other")]);
         let lanes = catalog_with_lane_dataspaces(&[
             (LaneId::SINGLE, DataSpaceId::UNIVERSAL),
             (LaneId::new(2), dataspace),
@@ -15460,7 +15460,7 @@ mod tests {
                 .dataspace_id,
                 Some(expected_balance)
             );
-            assert!(asset_definition_scope_matches("bpng", &id, Some(&view)));
+            assert!(asset_definition_scope_matches("bank", &id, Some(&view)));
             assert!(!asset_definition_scope_matches("other", &id, Some(&view)));
         }
     }

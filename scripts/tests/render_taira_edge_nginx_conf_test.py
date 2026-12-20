@@ -64,6 +64,50 @@ def _write_roster(
     path.write_text("\n".join(parts), encoding="utf-8")
 
 
+def test_taira_mlkem_opt_in_keeps_other_routes_unchanged(tmp_path: Path) -> None:
+    path = tmp_path / "validator_roster.toml"
+    _write_roster(path)
+    validators = MODULE.load_edge_validators(path)
+    original = MODULE.render_edge_nginx_conf(validators)
+    prefix = "/v1/connect/ml-kem-768/v1/"
+    assert prefix not in original
+    updated = MODULE.render_edge_nginx_conf(validators, taira_mlkem_loopback_port=18971)
+    snippet = "\n".join(MODULE.render_taira_mlkem_locations(18971)) + "\n"
+    assert updated.count(snippet) == 1
+    assert updated.replace(snippet, "") == original
+    assert updated.index("server_name taira.sora.org;") < updated.index(snippet)
+    for path in (f"= {prefix}ws", f"^~ {prefix}"):
+        route = _location_block(updated, f"  location {path} {{")
+        assert "proxy_pass http://127.0.0.1:18971;" in route
+        assert "proxy_next_upstream off;" in route
+        assert "proxy_request_buffering off;" in route
+        assert "access_log off;" in route
+        assert "proxy_set_header X-Real-IP $remote_addr;" in route
+        assert "proxy_set_header X-Real-IP $http_x_real_ip;" not in route
+        assert ("proxy_set_header Upgrade $http_upgrade;" in route) == path.endswith("ws")
+
+
+def test_taira_mlkem_refuses_untrusted_destinations(tmp_path: Path) -> None:
+    path = tmp_path / "validator_roster.toml"
+    _write_roster(path)
+    validators = MODULE.load_edge_validators(path)
+    for port in (0, 80, 443, 65536, 18080, 18083, True, "18085;"):
+        try:
+            MODULE.render_edge_nginx_conf(validators, taira_mlkem_loopback_port=port)
+        except ValueError as error:
+            assert "Taira ML-KEM" in str(error)
+        else:
+            raise AssertionError("expected rejection of conflicting or malformed port")
+    try:
+        MODULE.render_edge_nginx_conf(
+            validators, public_host="other.example", taira_mlkem_loopback_port=18971,
+        )
+    except ValueError as error:
+        assert "exact Taira public hostname" in str(error)
+    else:
+        raise AssertionError("expected rejection of non-Taira hostname")
+
+
 def test_load_edge_validators_uses_explicit_edge_upstreams(tmp_path: Path) -> None:
     roster_path = tmp_path / "validator_roster.toml"
     _write_roster(roster_path)
@@ -328,11 +372,8 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
         "https://bokolo-bsp.soramitsu.io",
         "https://bokolo-m-selen.soramitsu.io",
         "https://bokolo-ezipei.soramitsu.io",
-        "https://bpng.soramitsu.io",
-        "https://mibank.soramitsu.io",
-        "https://explorer-bpng.soramitsu.io",
         "https://bokolo-explorer.soramitsu.io",
-        "https://bafyr6ihjtvfsyx5nieck2hieoofa677c62drdrmhsoskvphpvpzstnjlf4.sorafs.taira.sora.org",
+        "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org",
     }
     assert len(cors["allowed_origins"]) == len(set(cors["allowed_origins"]))
     assert set(cors["allowed_methods"]) == {"GET", "POST", "DELETE", "OPTIONS"}
@@ -363,10 +404,14 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
     ]
     for rejected_origin in (
         "https://not-allowed.example",
-        "https://mibank.soramitsu.io.attacker.example",
-        "https://explorer-bpng.soramitsu.io.attacker.example",
-        "http://mibank.soramitsu.io",
-        "http://explorer-bpng.soramitsu.io",
+        "https://test.soraswap.org.attacker.example",
+        "https://taira-explorer.sora.org.attacker.example",
+        "http://test.soraswap.org",
+        "http://taira-explorer.sora.org",
+        # A retained content route must not confer access to Torii.
+        f"https://{TEST_SITE_CID}.sorafs.taira.sora.org",
+        "https://*.sorafs.taira.sora.org",
+        "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org.attacker.example",
         "null",
         "*",
     ):
@@ -974,8 +1019,8 @@ def test_verification_request_allowlist_covers_native_reads_and_rejects_writes()
         "GET:/v1/pipeline/transactions/status?hash=abc&scope=global",
         "GET:/v1/bridge/finality/1",
         "GET:/v1/bridge/finality/attestation/31?challenge=abc&node_id=def",
-        "GET:/v1/sns/names/dataspace/bpng",
-        "GET:/v1/sns/names/account-alias/owner@bpng",
+        "GET:/v1/sns/names/dataspace/paynet",
+        "GET:/v1/sns/names/account-alias/owner@paynet",
         "POST:/v1/pipeline/transactions/details",
         "POST:/v1/aliases/resolve", "POST:/v1/aliases/by-account",
     ]
@@ -989,7 +1034,7 @@ def test_verification_request_allowlist_covers_native_reads_and_rejects_writes()
         "POST:/query", "GET:/v1/bridge/finality/0",
         "GET:/v1/bridge/finality/01", "GET:/v1/bridge/finality/1/extra",
         "GET:/v1/sns/names/dataspace/..",
-        "GET:/v1/sns/names/domain/unsupported", "POST:/v1/sns/names/dataspace/bpng",
+        "GET:/v1/sns/names/domain/unsupported", "POST:/v1/sns/names/dataspace/paynet",
     ]
     for request in reads:
         assert sum(bool(pattern.fullmatch(request)) for pattern in patterns) == 1, request

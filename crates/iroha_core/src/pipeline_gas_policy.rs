@@ -60,7 +60,7 @@ use iroha_data_model::{
     account::{
         AccountId,
         address::{AccountAddress, AccountAddressError},
-        reserve_account_literal_json_decode,
+        reserve_account_literal_decode,
     },
     asset::AssetDefinitionId,
     block::consensus::{PublicLaneStakingPolicy, PublicLaneStakingPolicyError, RootFeePolicy},
@@ -524,7 +524,9 @@ fn canonical_asset(value: &str, field: &str) -> Result<AssetDefinitionId, String
 
 /// Decode a committed canonical receiver without consulting node address prefixes.
 pub fn receiver_id(value: &str) -> Result<AccountId, norito::Error> {
-    reserve_account_literal_json_decode(value).map_err(norito::json::Error::into_core_error)?;
+    // A committed receiver literal is charged to the active decode scope like
+    // every committed account literal (`sccp_operator::account_id`).
+    reserve_account_literal_decode(value)?;
     let decode = || AccountAddress::parse_encoded(value, None)?.to_account_id();
     decode().map_err(receiver_error)
 }
@@ -1132,7 +1134,7 @@ mod tests {
         });
         let (reserved, usage) =
             norito::core::with_decode_limits_measured(limits(usize::MAX), || {
-                reserve_account_literal_json_decode(&literal)
+                reserve_account_literal_decode(&literal)
             });
         reserved.unwrap();
         let bytes = usage.total_allocated_bytes();

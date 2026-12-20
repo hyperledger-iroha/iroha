@@ -165,6 +165,10 @@ impl Worker<'_> {
                 return Err(error);
             }
         };
+        self.beacon
+            .as_mut()
+            .expect("attached original producer")
+            .observe_staging(state, &view, context, generation);
         let observed = self
             .beacon
             .as_ref()

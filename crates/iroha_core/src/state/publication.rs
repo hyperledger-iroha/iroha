@@ -104,7 +104,7 @@ pub(super) struct StatePublication<'state> {
         Option<world_projection::world_state_accumulator::world_state_cut::PendingCutCapsule>,
     world_cut_prepared: bool,
     keyed_cut: Option<keyed_state::KeyedCut>,
-    retired_keyed: Option<keyed_state::KeyedVersions>,
+    retired_keyed: Option<(keyed_state::KeyedVersions, Option<NativeExecutionTip>)>,
     // Pure validation success belongs only to these immutable original fields.
     // Generation and exact predecessor installation still run on every attempt.
     musubi_live_validated: bool,
@@ -353,13 +353,15 @@ impl<'state> StateBlock<'state> {
             }
             // Releasing persistent nodes can wake allocation waiters. All publication
             // fences and physical writers must be free before dropping retired versions.
-            drop(
-                self.publication
-                    .as_mut()
-                    .expect("publication")
-                    .retired_keyed
-                    .take(),
-            );
+            let publication = self.publication.as_mut().expect("publication");
+            let retired = publication.retired_keyed.take();
+            if publication.published
+                && let Some((previous, Some(tip))) = retired
+            {
+                // A fixed-size notice only, outside all State and lifecycle writers.
+                // Proof construction and disk I/O belong to the local worker.
+                previous.notify_session_export(tip);
+            }
         }
         // Every attempt scope has ended; reversible fields recovered above and
         // terminal fields retired here before any original Kura release callback.
@@ -1109,7 +1111,11 @@ impl<'state> StateBlock<'state> {
             // block-hash publication. Raw/non-native commits retire authority;
             // decoded restores start absent and must replay genuine execution.
             *state_ref.native_world_cut.lock() = world_cut.take();
-            *retired_keyed = Some(state_ref.keyed_versions.lock().install(keyed_cut.take()));
+            let tip = keyed_cut.as_ref().map(|cut| cut.tip);
+            *retired_keyed = Some((
+                state_ref.keyed_versions.lock().install(keyed_cut.take()),
+                tip,
+            ));
             let block_hashes_hold = block_hashes_start.elapsed();
             world_effects
                 .take()

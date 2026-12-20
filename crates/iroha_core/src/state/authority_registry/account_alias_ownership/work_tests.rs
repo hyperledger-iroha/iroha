@@ -1,6 +1,7 @@
 //! Exact admission and borrowed geometry without new alias/controller predicates.
 
 use super::{test_support::*, *};
+use crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment;
 use iroha_data_model::account::{
     AccountAliasDomain, AccountController, MultisigMember, MultisigPolicy, protocol_domains,
 };
@@ -163,7 +164,13 @@ fn full_alias_bytes_options_dataspaces_and_fixed_account_ids_are_funded() {
     let retained = controller.account_id().unwrap();
     controller.zeroize_for_confidential_discard();
     let protocol = AccountId::protocol(protocol_domains::ESCROW_CUSTODY, &[b"alias work"]);
-    for (id, expected) in [(&multi, false), (&protocol, false), (&retained, true)] {
+    let unknown = unknown_account_commitment();
+    for (id, expected) in [
+        (&multi, false),
+        (&protocol, false),
+        (&unknown, false),
+        (&retained, true),
+    ] {
         assert_eq!(
             without_allocations(|| equal(id, &*ALICE_ID, &mut Work(2 * 50 - 1))),
             Err(AliasOwnershipError::WorkLimit)

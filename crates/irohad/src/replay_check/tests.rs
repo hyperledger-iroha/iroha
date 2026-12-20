@@ -340,10 +340,11 @@ fn matched_replay_inventory_uses_real_final_state_and_keeps_replay_success_on_re
     };
     use iroha_executor_data_model::permission::sorafs::CanSetSorafsReservePolicy;
 
-    // The stores and States here are genuine certified disposable chains at H2. This control
-    // checks Core's at-tip matched/cold-capture path; it does not claim a replayed suffix.
+    // Replay both signed genesis and its certified successor. A live State at the
+    // source tip cannot serve as an authenticated snapshot start.
     for protected in 0..3 {
         let mut config = TestChainConfig::new(World::new(), 1_000);
+        config.clock_bootstrap_in_genesis = true;
         let authority = AccountId::new(config.genesis_key.public_key().clone());
         match protected {
             0 => {}
@@ -360,21 +361,42 @@ fn matched_replay_inventory_uses_real_final_state_and_keeps_replay_success_on_re
             ),
             _ => unreachable!(),
         }
+        let mut destination = TestChainConfig::new(World::new(), 1_000);
+        destination.clock_bootstrap_in_genesis = true;
+        destination.genesis_instructions = config.genesis_instructions.clone();
         let mut chain = CertifiedTestChain::start(config).expect("real original signed genesis");
-        chain.commit(Vec::new()); // Genuine clock input supplies the retained H2 successor.
-        let state = Arc::clone(chain.state());
-        let selection = state.view().world().runtime_selection().id().unwrap();
+        chain.commit(Vec::new());
+        let selection = chain
+            .state()
+            .view()
+            .world()
+            .runtime_selection()
+            .id()
+            .unwrap();
         let tip = chain.height();
+        let destination = CertifiedTestChain::prepare(destination).unwrap();
+        let state = destination.state;
+        assert_eq!(state.network_id, chain.network_id());
+        assert_eq!(state.committed_height(), 0);
+        for height in 1..=tip {
+            destination
+                .kura
+                .store_block(chain.committed(height).block().clone())
+                .unwrap();
+        }
+        let mut replayed = Vec::new();
         let core = replay_check::check_replay(
             ReplayCheckInputs {
                 state: Arc::clone(&state),
-                source_lanes: chain.kura().store_root().join("lanes"),
+                source_lanes: destination.kura.store_root().join("lanes"),
                 genesis_account: chain.genesis_account().clone(),
                 consensus_mode: iroha_data_model::parameter::system::ConsensusMode::Permissioned,
             },
-            &mut |_, _| panic!("the State already owns the fixture's complete certified tip"),
+            &mut |height, _| replayed.push(height),
         )
-        .expect("actual Core replay check of the original temporary State");
+        .expect("replay the original frames in a pristine State");
+        assert_eq!(core.start, ReplayCheckStart::Genesis);
+        assert_eq!(replayed, [1, 2]);
         assert!(matches!(core.outcome, ReplayCheckOutcome::Matched));
         let mut report = ReplayCheckReportV1::from_core(tip, &core);
         assert_eq!(

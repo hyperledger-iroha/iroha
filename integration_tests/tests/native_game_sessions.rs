@@ -136,6 +136,15 @@ async fn prepare_instruction(
     instruction: impl Into<InstructionBox>,
     fee_payment: FeePaymentIntent,
 ) -> Result<SignedTransaction> {
+    prepare_checked_instruction(client, instruction, fee_payment, |_| Ok(())).await
+}
+
+async fn prepare_checked_instruction(
+    client: &Client,
+    instruction: impl Into<InstructionBox>,
+    fee_payment: FeePaymentIntent,
+    check_quote: impl FnOnce(&FeePaymentIntent) -> Result<()>,
+) -> Result<SignedTransaction> {
     let account = client.account_client();
     let instruction: InstructionBox = instruction.into();
     let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
@@ -152,6 +161,7 @@ async fn prepare_instruction(
             .has_same_payer_and_gas_bound(&quote.intent),
         "game fee quote changed the selected payer, sponsor revision, or gas bound"
     );
+    check_quote(&quote.intent)?;
     payload.fee_payment = quote.intent;
     Ok(account.sign_transaction(payload)?)
 }
@@ -473,8 +483,11 @@ async fn assert_finalized_state_at(
     height: u64,
     approved_settlement: Option<&SignedTransaction>,
 ) -> Result<()> {
+    // Reconstructing the proof after a cold restart can take longer than
+    // an ordinary GET. The outer deadline bounds the *entire* comparison
+    // across all peers, including prefix reads and response bodies.
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(network.sync_timeout())
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     Box::pin(timeout(network.sync_timeout(), async {

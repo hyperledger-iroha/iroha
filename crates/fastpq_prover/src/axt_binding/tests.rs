@@ -1502,41 +1502,37 @@ fn remote_spend_claim_rejects_alias_account_text() {
 fn canonical_remote_account_preserves_enclosing_parse_allocation_budget() {
     let literal = iroha_test_samples::ALICE_ID.canonical_i105().unwrap();
     let limits = |bytes| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, 32);
-    // The fixed-width ID itself carries no decode charge. Its borrowed text
-    // decoder reserves scratch for radix conversion before parsing the ID.
-    let expected =
-        norito::core::with_decode_limits_scope(limits(0), || AccountId::parse_encoded(&literal))
-            .expect("canonical account parses");
-    let (parsed, usage) = norito::core::with_decode_limits_measured(limits(usize::MAX), || {
-        <AccountId as norito::json::JsonObjectKeyOwned>::from_json_key_text(&literal)
+    let (reserved, usage) = norito::core::with_decode_limits_measured(limits(usize::MAX), || {
+        iroha_data_model::account::reserve_account_literal_decode(&literal)
     });
-    assert_eq!(parsed.unwrap(), expected);
-    let required = usage.total_allocated_bytes();
-    assert!(required > 0);
-    let ((from, to), charged) = norito::core::with_decode_limits_measured(limits(required), || {
-        (
-            canonical_remote_account(&literal, "from"),
-            canonical_remote_account(&literal, "to"),
-        )
-    });
-    assert_eq!(from.expect("exact parse budget is sufficient"), expected);
-    assert_eq!(charged.total_allocated_bytes(), required);
-    assert!(matches!(
-        to,
-        Err(Error::InvalidAxtBinding { details }) if details.contains("to account is not canonical I105")
-    ));
-    for bytes in [0, required - 1] {
-        let rejected = norito::core::with_decode_limits_scope(limits(bytes), || {
-            canonical_remote_account(&literal, "from")
+    reserved.unwrap();
+    let exact = usage.total_allocated_bytes();
+    assert!(exact > 0);
+    // Both endpoints must spend the caller's single budget. A successful
+    // parse of the first account leaves no scratch for the second.
+    for available in [0, exact - 1, exact] {
+        let ((), usage) = norito::core::with_decode_limits_measured(limits(available), || {
+            if available == exact {
+                assert_eq!(
+                    canonical_remote_account(&literal, "from").unwrap(),
+                    *iroha_test_samples::ALICE_ID
+                );
+            }
+            let error = canonical_remote_account(&literal, "to").unwrap_err();
+            assert!(matches!(
+                error,
+                Error::TransferMetadataDecode { source }
+                    if norito::core::decode_error_matches_active_limits(&source)
+            ));
         });
-        assert!(matches!(
-            rejected,
-            Err(Error::InvalidAxtBinding { details }) if details.contains("from account is not canonical I105")
-        ));
+        assert_eq!(
+            usage.total_allocated_bytes(),
+            if available == exact { exact } else { 0 }
+        );
     }
     assert_eq!(
         canonical_remote_account(&literal, "from").unwrap(),
-        expected
+        *iroha_test_samples::ALICE_ID
     );
 }
 

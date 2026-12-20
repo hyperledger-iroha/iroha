@@ -229,6 +229,9 @@ pub enum MergeError {
 /// What the lane step of a global block reads (§4.3 step 4, §6.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaneStepInput {
+    /// Elastic IDs in the authenticated parent used for routing this block. Execution
+    /// can replace the policy before the lane step runs, even without a merge section.
+    pub parent_elastic: Option<std::ops::Range<LaneId>>,
     /// The block's merges.
     pub merges: Vec<SumeragiLaneMerge>,
     /// Executed transactions per carrying lane (lane `0`: the block's own).
@@ -553,6 +556,9 @@ fn expand_from_view<'state>(
     let inputs = routing.inputs(view.world());
     let own = proposal.external_entrypoints_slice();
     let mut step = LaneStepInput {
+        parent_elastic: policy
+            .and_then(|policy| policy.autoscale.as_ref())
+            .map(|scale| scale.min_lane..scale.max_lane_exclusive),
         time_ms,
         ..LaneStepInput::default()
     };

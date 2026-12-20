@@ -222,6 +222,11 @@ pub enum RpcError {
         /// What is wrong, without echoing large values.
         detail: String,
     },
+    /// A discovery continuation no longer identifies the same block, receipt or filter.
+    DestinationChanged {
+        /// Restart discovery at the beginning of this block.
+        block: u64,
+    },
     /// A JSON-RPC error object.
     JsonRpc {
         /// Endpoint origin.
@@ -356,6 +361,10 @@ impl fmt::Display for RpcError {
                 content_type.as_deref().unwrap_or("no content type")
             ),
             Self::InvalidResponse { detail } => write!(formatter, "invalid RPC response: {detail}"),
+            Self::DestinationChanged { block } => write!(
+                formatter,
+                "destination receipt cursor changed at block {block}. Restart discovery at that block"
+            ),
             Self::JsonRpc {
                 endpoint,
                 code,

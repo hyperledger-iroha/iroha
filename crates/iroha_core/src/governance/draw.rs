@@ -945,6 +945,30 @@ mod tests {
             .expect("encode fixture accounts")
         };
 
+        // Pin the complete rankings before applying the overlap and alternate rules.
+        // Hash the canonical Norito account through the non-streaming reference path.
+        for (body, ranking) in bodies.into_iter().zip([
+            [6, 1, 7, 5, 3, 4, 2],
+            [6, 3, 1, 4, 7, 5, 2],
+            [1, 4, 7, 5, 2, 3, 6],
+            [2, 3, 6, 7, 4, 5, 1],
+        ]) {
+            let seed =
+                sortition::compute_seed(&network, pulse_height, &beacon, body_seed_domain(body));
+            let mut scores = (1..=7)
+                .map(|id| {
+                    let input =
+                        sortition::build_input(body_input_domain(body), &seed, &mk_account(id));
+                    let score: [u8; 32] = Blake2b512::digest(input)[..32].try_into().unwrap();
+                    (std::cmp::Reverse(score), id)
+                })
+                .collect::<Vec<_>>();
+            scores.sort_unstable();
+            assert_eq!(
+                scores.into_iter().map(|(_, id)| id).collect::<Vec<_>>(),
+                ranking
+            );
+        }
         // Fourteen invitations use both places available to each of the seven citizens.
         // Scores hash the encoded 50-byte account commitment. The lists pin the
         // corresponding Ed25519 fixture seeds in invitation order for each body.

@@ -48,6 +48,11 @@ path = "src/bin/iroha3d.rs"
 required-features = ["daemon"]
 
 [[bin]]
+name = "iroha3d_pq"
+path = "src/bin/iroha3d_pq.rs"
+required-features = ["daemon"]
+
+[[bin]]
 name = "iroha3d_taira"
 path = "src/bin/iroha3d_taira.rs"
 required-features = ["daemon"]

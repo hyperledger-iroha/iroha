@@ -122,6 +122,18 @@ fn debug_call(iroha: &Path, artifact: &Path, entrypoint: &str) {
     );
 }
 #[test]
+fn builds_of_the_same_example_have_independent_outputs() {
+    let Some(koto) = tool("KOTO_BIN", "koto") else {
+        return;
+    };
+    let first = compile(&koto, "hello");
+    let second = compile(&koto, "hello");
+    assert_ne!(first.artifact, second.artifact);
+    let bytes = fs::read(&first.artifact).unwrap();
+    drop(first);
+    assert_eq!(fs::read(&second.artifact).unwrap(), bytes);
+}
+#[test]
 fn compile_and_run_hello() {
     let (Some(koto), Some(iroha)) = (tool("KOTO_BIN", "koto"), tool("IROHA_BIN", "iroha")) else {
         return;

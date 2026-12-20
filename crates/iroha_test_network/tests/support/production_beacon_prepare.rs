@@ -361,7 +361,7 @@ fn fixture_clock_keeps_drift_and_meets_cadence_and_retry_bounds() -> Result<()> 
 }
 
 // Peer routing rules select physical policy. The signed Sumeragi policy must
-// independently place the same account on BPNG for native ordering.
+// independently place the same account on the public test lane for native ordering.
 fn bind_routed_account(parameters: &mut Parameters, authority: &str) -> Result<()> {
     let mut policy = parameters
         .custom
@@ -384,7 +384,7 @@ fn bind_routed_account(parameters: &mut Parameters, authority: &str) -> Result<(
 }
 
 #[test]
-fn signed_lane_policy_places_only_the_routed_account_on_bpng() -> Result<()> {
+fn signed_lane_policy_places_only_the_routed_account_on_the_public_test_lane() -> Result<()> {
     use iroha_data_model::sumeragi_lanes::{SumeragiFixedLane, SumeragiLaneMember};
     use iroha_model_base::topology::DataSpaceId;
 

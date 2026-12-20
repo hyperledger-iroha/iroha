@@ -107,26 +107,64 @@ def fresh_destination(output):
     parent = output.parent.resolve(strict=True)
     if output.name in ("", ".", ".."):
         raise ValueError("Expected a fresh staging directory name")
+    destination = parent / output.name
     protected = {registry(), EXPERIMENT.parents[1]}
+    if destination in protected:
+        raise ValueError("Stage outside all checkouts and the Cargo registry")
     for directory in (parent, *parent.parents):
         git = directory / ".git"
         bare = ((directory / "HEAD").is_file() and (directory / "objects").is_dir()
                 and (directory / "refs").is_dir())
         if directory in protected or git.exists() or git.is_symlink() or bare:
             raise ValueError("Stage outside all checkouts and the Cargo registry")
-    destination = parent / output.name
     destination.mkdir(mode=0o700)
     return destination
 
 
-def stage(output, archive=None):
+def install_opening_study(wallet, backend):
+    """Include the measured algebra in a separate, explicitly requested build."""
+    target = backend / "src/plonk/prover"
+    target.mkdir(mode=0o700)
+    (target / "opening").mkdir(mode=0o700)
+    for relative in ("opening.rs", "opening/product.rs", "opening/public.rs"):
+        body = source(wallet / "tests" / relative)
+        # The staged backend owns its own field and FRI types. Copy only
+        # the shared code. Do not ship the dense test or private checker.
+        body, marker, _ = body.partition(b"\n#[cfg(test)]\n")
+        if not marker or b"use plonky2::" not in body:
+            raise ValueError(f"Unknown opening study source layout in {relative}")
+        if not body.endswith(b"\n"):
+            body += b"\n"
+        write_new(target / relative, body.replace(b"use plonky2::", b"use crate::"))
+
+
+def stage(output, archive=None, *, opening_study=False, path_study=False,
+          direct_study=False):
+    if sum((path_study, opening_study, direct_study)) > 1:
+        raise ValueError("Select only one isolated study")
     manifest, lock = wallet_cargo()
     data = archive_bytes(archive)
     overlay = EXPERIMENT / "mobile"
     patch = overlay / "backend.patch"
     if overlay.is_symlink() or patch.is_symlink() or not patch.is_file():
         raise ValueError("Missing regular mobile/backend.patch")
+    cache = overlay / "cache.patch"
+    prover = overlay / "prover.patch"
+    source(cache)
+    source(prover)
+    leaf = overlay / "leaf.patch"
+    source(leaf)
+    patches = [patch, cache, leaf]
+    if opening_study:
+        diagnostic = overlay / "opening.patch"
+        source(diagnostic)
+        patches.append(diagnostic)
+    if path_study:
+        diagnostic = overlay / "paths.patch"
+        source(diagnostic)
+        patches.append(diagnostic)
     striped = source(overlay / "striped.rs")
+    stripes_test = source(overlay / "stripes_test.rs")
     root = fresh_destination(output)
     try:
         backend = root / PACKAGE
@@ -136,15 +174,44 @@ def stage(output, archive=None):
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         subprocess.run(
-            ["git", "apply", "--no-index", "--whitespace=error", str(patch)],
+            ["git", "apply", "--no-index", "--whitespace=error", *map(str, patches)],
             cwd=backend, env=env, check=True, stdin=subprocess.DEVNULL,
         )
         if any(path.is_symlink() for path in backend.rglob("*")):
             raise ValueError("The backend overlay introduced a symbolic link")
         write_new(backend / "src/fri/striped.rs", striped)
+        # Prover and decoder must sample the exact same canonical words.
+        # Only the backend imports its field types from crate::.
+        leaf_source = source(EXPERIMENT / "src/multiproof/leaf.rs")
+        write_new(backend / "src/fri/leaf.rs", leaf_source.replace(b"use plonky2::", b"use crate::"))
         wallet = root / "wallet"
         wallet.mkdir(mode=0o700)
         copy_sources(EXPERIMENT / "src", wallet / "src")
+        copy_sources(EXPERIMENT / "tests", wallet / "tests")
+        copy_sources(EXPERIMENT / "examples", wallet / "examples")
+        subprocess.run(
+            ["git", "apply", "--no-index", "--whitespace=error", str(prover)],
+            cwd=wallet, env=env, check=True, stdin=subprocess.DEVNULL,
+        )
+        if direct_study:
+            # These patches target the already staged compact prover and wallet.
+            for target, name in ((backend, "direct-backend"), (wallet, "direct-wallet")):
+                body = source(overlay / (name + ".patch"))
+                subprocess.run(
+                    ["git", "apply", "--no-index", "--whitespace=error", "-"],
+                    cwd=target, env=env, check=True, input=body,
+                )
+                if any(path.is_symlink() for path in target.rglob("*")):
+                    raise ValueError("The study overlay introduced a symbolic link")
+            copy_sources(overlay / "direct", wallet / "src/recursive/direct")
+        if any(path.is_symlink() for path in wallet.rglob("*")):
+            raise ValueError("The prover overlay introduced a symbolic link")
+        write_new(wallet / "tests/stripes.rs", stripes_test)
+        if opening_study:
+            install_opening_study(wallet, backend)
+        if path_study:
+            write_new(backend / "src/fri/paths.rs", source(overlay / "paths.rs"))
+            write_new(wallet / "tests/paths.rs", source(overlay / "paths_test.rs"))
         write_new(wallet / "Cargo.toml", manifest)
         write_new(wallet / "Cargo.lock", lock)
         return wallet
@@ -158,9 +225,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("new_dir", type=Path, help="New directory outside all checkouts")
     parser.add_argument("--archive", type=Path, help=f"Local {PACKAGE}.crate instead of Cargo cache")
+    study = parser.add_mutually_exclusive_group()
+    study.add_argument("--path-study", action="store_true",
+                       help="Study biased FRI nonce selection in a separate, experimental prover")
+    study.add_argument("--opening-study", action="store_true",
+                        help="Measure an extra in-memory FRI proof, unsuitable for baseline timings")
+    study.add_argument("--direct-study", action="store_true",
+                       help="Test a separate in-memory, non-FRI terminal opening on transfers")
     args = parser.parse_args(argv)
     try:
-        wallet = stage(args.new_dir, args.archive)
+        wallet = stage(args.new_dir, args.archive, opening_study=args.opening_study,
+                       path_study=args.path_study, direct_study=args.direct_study)
     except (OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError) as error:
         parser.error(str(error))
     print(f"Verified {PACKAGE} sha256={SHA256}")

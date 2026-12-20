@@ -85,7 +85,11 @@ The proof guide names the storage, native execution and cryptographic assumption
    `Lapsed` records the identity and height. The keyed State rehearsal names missing signers when
    support is the first unmet condition.
 5. **Stop the unsupported.** Check each successor before staging its writes, even if a later
-   change in the same block removes the definition. Check the final selection as well.
+   change in the same block removes the definition. After deterministic lapse checks, verify
+   that the committed output limits cover that successor and retained C10 registrations.
+   Check the final selection again against the resulting World. Insufficient capacity stops
+   block start with `UnsupportedRuntime` and leaves the scheduled changes unpublished.
+   Restore and the committed release read enforce the same capacity check.
    If a checked selection names a definition this release does not
    implement, block start fails with `StateStorageAdmissionError::UnsupportedRuntime`, which
    consensus classifies as recovery-required: the node halts with
@@ -614,10 +618,11 @@ are refused as before.
   --step start|cut-over|retire --effective-height <height> --qualification <hex>`), and endorses,
   proposes and attests it like any change set.
 
-The typed migration and mutable-suspension paths are now one source candidate; their combined
-compiled execution tests remain pending. No production migration is declared. TODO: qualify the
-combined MV and State retry owners and fund each concrete adapter's callback and scratch graph
-before claiming migration readiness.
+The Core migration tests exercise bounded copying, cutover, draining and retirement with
+a fixture adapter. The State publication tests cover suspension and retry of the same
+barrier journal, including rollback of partial writes and preservation of completed
+callbacks. No production migration is declared. Each production adapter still needs
+qualified retry handling and a resource budget for its callbacks and scratch space.
 
 A storage definition names the definition a release founded or added the field with. A field
 whose definition an identity cutover replaced is migrated by a migration compiled against the
@@ -744,6 +749,8 @@ inventory and buffers before creating a fresh private directory. It creates and 
 Kura store lock through publication so the stopped store can first open read-only for copied
 replay. The lock stays outside the transfer inventory. The receiver checks lengths and digests,
 rechecks the sealed destination bytes, and waits for the source's final inventory check.
+The receiver checks the original deadline around each request and between verification
+chunks. A late response cannot authorize another write. The transport bounds blocking I/O.
 Before publishing the original transfer marker it checks every sealed file identity again,
 the local lock and the receiver's original deadline.
 Substitution, truncation, an unavailable source or original resource refusal cannot complete it.
@@ -1002,6 +1009,59 @@ Both ordinary and anonymous Parliament proposals retain the notice at admission.
 change before enactment can change the window selected at scheduling. The scheduled record
 then fixes both bounds. Certified one-time Taira plans and a change of the wallet ledger
 binding to Spartan use `W = 1`. Later ordinary changes on those roots use the committed window.
+
+## Founding a Global root with scheduled keyed State
+
+A **new** Global root may explicitly authorize the baseline-to-adoption-kernel and
+adoption-kernel-to-keyed-State changes in its original signed genesis. The founding key
+must be a single ML-DSA key distinct from all four fixed ML-DSA validators in the signed
+permissioned schedule. The ordinary crypto admission policy must allow ML-DSA. This choice
+does not grant the founding key a continuing role or change an existing network.
+
+Choose two increasing heights with room for the signed notice, committee support and real
+block production. The first must be at least 3 and the second below `u64::MAX`. Use distinct
+nonzero 32-byte digests of the release qualification evidence for kernel adoption and schema
+cutover. Include the following parameters once, in order, before signing with the genesis key.
+Here `builder` is an `iroha_genesis::GenesisBuilder` with its ordinary policies and topology.
+
+```rust
+use iroha_core::runtime::keyed_state::genesis_recipe;
+use iroha_data_model::parameter::{Parameter, RuntimeUpgradePolicyV1};
+
+let (recipe, expected_schema) = genesis_recipe(
+    [kernel_height, cutover_height],
+    [kernel_qualification, cutover_qualification],
+)?;
+let notice = RuntimeUpgradePolicyV1::default().to_custom_parameter()?;
+let builder = builder
+    .append_parameter(Parameter::Custom(notice))
+    .append_parameter(Parameter::Custom(recipe));
+```
+
+The canonical `runtime_upgrade_to_keyed_v1` JSON pins the baseline, both successors, both
+heights, both qualifications and the expected keyed schema. The final network identity hashes
+this signed input, so Core reconstructs the actual network-bound change sets during authenticated
+genesis execution. A later parameter write has no scheduling effect. Each change passes ordinary
+notice and provenance admission with an empty endorsement set. A genesis that includes a
+provenance policy must use a later endorsed proposal instead, since signatures over the eventual
+network-bound change IDs cannot be supplied inside genesis.
+
+Height one keeps the baseline and records both schedules with **zero** attestations. Check both
+IDs and their selections on `GET /v1/runtime/upgrades`. Before each effective height, obtain the
+signed instruction from each validator using `POST /v1/runtime/upgrades/attest/{id}` and submit it
+in a normal transaction through the universal lane with its Parliament governance module.
+The validator checks release support for the projected successor before signing. All four
+signatures and elapsed committed notice remain mandatory. A missed step lapses and the cutover
+cannot skip a missing predecessor. Verify both activation records and compare the active schema
+digest with `expected_schema` before relying on keyed State receipts.
+
+The [Parliament proof guide](../formal/lean/README.md#sora-parliament-and-governed-runtime-upgrades)
+describes the modeled validator support, notice, activation and lapse rules for scheduled rows.
+Its authorization proofs cover specific Parliament, bootstrap and child-root paths. They do
+not establish the authority of this new signed-genesis recipe, the binding of its transaction
+coordinates, or the derivation of its two schedules. The [genesis tests](../crates/iroha_core/src/block/genesis_keyed_state/tests.rs)
+and [recipe tests](../crates/iroha_core/src/runtime/keyed_state/genesis/tests.rs) exercise those
+boundaries in Rust.
 
 ## Provenance policy
 

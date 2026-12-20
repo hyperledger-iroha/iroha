@@ -1,7 +1,9 @@
 //! Independent literal work, complete original tails and typed refusal controls.
 use super::test_support::*;
 use super::*;
-use crate::state::authority_registry::borrowed_controller_work::unassigned_curve_account;
+use crate::state::authority_registry::borrowed_controller_work::{
+    unassigned_curve_account, unknown_account_commitment,
+};
 use iroha_crypto::Hash;
 use iroha_data_model::account::{MultisigMember, MultisigPolicy, protocol_domains};
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_KEYPAIR};
@@ -296,7 +298,8 @@ fn borrowed_account_geometry_prepays_one_commitment_per_operand() {
     exact_equality(&*ALICE_ID, &wide, 100, false);
     exact_equality(&wide, &protocol, 100, false);
     let unassigned = unassigned_curve_account();
-    for id in [&*ALICE_ID, &wide, &protocol, &unassigned] {
+    let unknown = unknown_account_commitment();
+    for id in [&*ALICE_ID, &wide, &protocol, &unassigned, &unknown] {
         exact_equality(id, id, 100, true);
         let mut admissions = Vec::new();
         assert_eq!(
@@ -557,7 +560,11 @@ fn changed_original_sources_precede_stable_work_or_corruption_results() {
 #[test]
 fn unused_record_fields_and_unknown_accounts_domains_add_no_authority() {
     let protocol = AccountId::protocol(protocol_domains::NFT_CUSTODY, &[b"unknown owner"]);
-    for unknown in [protocol, unassigned_curve_account()] {
+    for unknown in [
+        protocol,
+        unassigned_curve_account(),
+        unknown_account_commitment(),
+    ] {
         let mut world = fixture();
         let mut nft = world.nfts.view().get(&nft_id()).unwrap().clone();
         nft.owned_by = unknown.clone();

@@ -8,10 +8,13 @@ type B = CircuitBuilder<F, 2>;
 
 mod approvals;
 mod auth;
+mod authorization;
 mod codec;
 pub mod grant;
 mod history;
+pub mod journal;
 mod money;
+mod multiproof;
 mod recursive;
 mod relation;
 mod suite;
@@ -20,7 +23,7 @@ mod wire;
 pub use auth::Key;
 pub use wallet::{Identity, Settlement, Wallet, verify_transfer};
 
-pub use recursive::Engine;
+pub use recursive::{Engine, MAX_SETUP, Verifier};
 
 fn digest_bytes(value: relation::Digest) -> [u8; 32] {
     use plonky2::field::types::PrimeField64;

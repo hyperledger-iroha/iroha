@@ -273,6 +273,38 @@ mod tests {
     }
 
     #[test]
+    fn c10_service_selection_preserves_the_ordinary_host_and_artifact_profile() {
+        use crate::runtime::{attestation, catalog};
+        use crate::smartcontracts::ivm::host_profile::ensure_at_height;
+
+        let initial = crate::state::World::new();
+        let enabled = crate::state::World::new();
+        crate::runtime::activate_additions_for_testing(
+            &enabled,
+            catalog::additions::IVM_C10.module,
+        )
+        .expect("activate the full C10 addition");
+        let interface = ResolvedIvmProfile::interface_default();
+        let bytes = header(SyscallPolicy::AbiV1);
+        for (world, selected) in [(&initial, false), (&enabled, true)] {
+            let view = world.view();
+            assert_eq!(
+                catalog::ivm_c10::selected(view.runtime_selection()),
+                selected
+            );
+            assert_eq!(
+                attestation::committed_host_profiles(&view),
+                vec![interface.definition_id()]
+            );
+            assert!(activates(&view, &interface.definition_id(), interface));
+            assert_eq!(resolve_selected(&view, interface.id()), Some(interface));
+            assert_eq!(resolve_abi_hash(&view, &interface.abi()), Some(interface));
+            assert_eq!(resolve_artifact(&view, &bytes), interface);
+            assert!(ensure_at_height(&view, interface.id(), 1).is_ok());
+        }
+    }
+
+    #[test]
     fn artifact_resolution_follows_the_interface_the_advertised_hash_and_the_selection() {
         let initial = crate::state::World::new();
         let selected = selected_world();

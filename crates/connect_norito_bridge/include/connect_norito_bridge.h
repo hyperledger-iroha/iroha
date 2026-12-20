@@ -2319,11 +2319,11 @@ typedef struct {
 // authority is inferred. Unsupported earlier DATA layouts are preserved and rejected, never reset.
 // ActivationOutcome37 (same input) reads that attempt's retained outcome and never writes.
 // ActivationFinality36(first exact signed Activate <=65536, second KagemushaWalletLedgerFinalityV1
-// original <=1,327,104) verifies the inclusion block's CommitQC certificate, the exact entrypoint's
+// original <=2,113,536) verifies the inclusion block's CommitQC certificate, the exact entrypoint's
 // network-input membership and its joined Network output, and retains the first authenticated
 // outcome of the attempt with its exact original.
 // UnloadOutcome33(zero setup_id, first exact Unload claim <=16,384, second exact signed transaction
-// <=65536) reads, and UnloadFinality34(third ledger finality original <=1,327,104) ingests, one
+// <=65536) reads, and UnloadFinality34(third ledger finality original <=2,113,536) ingests, one
 // envelope's outcome. Any account may relay the exact claim; the claim itself binds the paid account.
 // Results: kind46 Awaiting (zero sequence/detail; bytes32 = the entrypoint hash Native derived from the
 // retained wire, which only selects the attempt's finality route), kind70 Confirmed and kind69 Rejected
@@ -2394,7 +2394,7 @@ typedef struct {
 // EpochProgress52(no inputs) returns kind57: sequence_low=epoch, sequence_high/detail=0,
 // bytes16=LE64first_height || LE64boundary_height. These heights select transport, not value.
 // EpochBoundary53 takes expected u64 epoch in amount (high64 zero; epoch0 is valid), first
-// canonical commit certificate <=262144, all other inputs zero/empty. Native authenticates
+// canonical commit certificate <=1048576, all other inputs zero/empty. Native authenticates
 // its incumbent from protected custody, verifies the exact boundary and atomically retains
 // the successor. Exact retries reconcile publication uncertainty and never regress progress.
 // Older epoch checkpoints remain available for delayed Load receipts. Both return kind57.
@@ -2631,7 +2631,7 @@ int32_t connect_norito_kagemusha_wallet_suffix_unload_attempt_outcome_v1(uint64_
     const uint8_t *request_id32, uint64_t ordinal_low, uint64_t ordinal_high,
     const uint8_t *signed_wire, size_t signed_wire_length,
     connect_norito_kagemusha_wallet_result_v1 *out);
-/** Nonempty ledger finality<=1327104 is checked against the signed validators. A Core submission
+/** Nonempty ledger finality<=2113536 is checked against the signed validators. A Core submission
  * is not finality. Confirm Begin before Advance, all Appends before Finalize, and credit only70. */
 int32_t connect_norito_kagemusha_wallet_suffix_unload_ingest_finality_v1(uint64_t handle,
     uint64_t exchange_id, const uint8_t *request_id32, uint64_t ordinal_low, uint64_t ordinal_high,
@@ -2642,7 +2642,7 @@ int32_t connect_norito_kagemusha_wallet_suffix_unload_ingest_finality_v1(uint64_
 // Mandatory original base authenticated under public build-selected Ed25519 trust.
 // Whole app manifest <=8MiB; envelope <=2048; wallet runtime <=128KiB;
 // signed genesis <=64MiB; root UTF-8 <=4096. Verifier pack/catalog retain Native caps.
-// Four signed base originals are mandatory. BPNG signed financialOriginals:null
+// Four signed base originals are mandatory. BOI signed financialOriginals:null
 // with an absent financial trio returns -4/no attempt after authenticating that base.
 // Partial offers or signed full selections without all originals return -1.
 typedef struct {

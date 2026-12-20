@@ -109,7 +109,7 @@ mod tests {
         let reserve =
             KeyPair::try_from_seed(vec![0x52; 32], Algorithm::Ed25519).expect("fixture reserve");
         let definition = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("kina", "bpng").expect("fixture domain"),
+            DomainId::try_new("kina", "bank").expect("fixture domain"),
             "pgk".parse().expect("fixture name"),
         );
         let policy = RetailDailyLimitPolicyV1 {

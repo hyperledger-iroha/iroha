@@ -3642,9 +3642,10 @@ pub mod nexus {
         pub const MAX_WSV_MEMORY_BYTES: Bytes = Bytes(8 * 1024 * 1024 * 1024);
         /// Shared retained carrier shell/effects/descriptor allowance, not total RAM.
         pub const RETAINED_CARRIER_SHELL_BYTES: usize = 256 * 1024 * 1024;
+        const EVIDENCE_RECORDS: usize = 4 * iroha_model_base::topology::MAX_VALIDATORS_PER_HEIGHT;
         /// Exact backing for one maximum-size committed-evidence prune-key plan.
         pub const CONSENSUS_EVIDENCE_PRUNE_PLAN_BYTES: usize =
-            4 * 31 * core::mem::size_of::<iroha_crypto::Hash>();
+            EVIDENCE_RECORDS * core::mem::size_of::<iroha_crypto::Hash>();
         /// Exact in-memory shape of one pending penalty metadata entry.
         /// Each optional peer's compact bytes hold a separate original charge.
         pub type ConsensusPenaltyPendingEntry = (
@@ -3661,22 +3662,33 @@ pub mod nexus {
             )>,
         );
         /// Exact fixed backing for the maximum retained pending penalty plan.
-        pub const CONSENSUS_EVIDENCE_PENDING_PLAN_BYTES: usize = 4
-            * 31
+        pub const CONSENSUS_EVIDENCE_PENDING_PLAN_BYTES: usize = EVIDENCE_RECORDS
             * iroha_data_model::sumeragi_lanes::MAX_LANE_CUSTODY_SIGNERS
             * core::mem::size_of::<ConsensusPenaltyPendingEntry>();
-        /// Sole native BLS-normal compact signer owner: one algorithm tag and 48 key bytes.
-        /// Core validates this exact geometry before retaining a pending signer.
-        pub const CONSENSUS_EVIDENCE_PENDING_PEER_KEY_BYTES: usize = 1 + 48;
-        /// Maximum native peer-key backing in one pending plan, including fixed lane committees.
-        pub const CONSENSUS_EVIDENCE_PENDING_PEER_KEYS_MAX_BYTES: usize = 4
-            * 31
-            * iroha_data_model::sumeragi_lanes::MAX_LANE_CUSTODY_SIGNERS
-            * CONSENSUS_EVIDENCE_PENDING_PEER_KEY_BYTES;
+        /// Compact BLS-normal peer key including its algorithm tag.
+        pub const CONSENSUS_EVIDENCE_PENDING_BLS_KEY_BYTES: usize =
+            1 + iroha_crypto::bls::consensus::PUBLIC_KEY_LEN;
+        /// Compact ML-DSA-65 peer key including its algorithm tag.
+        pub const CONSENSUS_EVIDENCE_PENDING_ML_DSA_KEY_BYTES: usize =
+            1 + iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES;
+        /// Largest complete pending plan. Each native record belongs to one
+        /// homogeneous committee. BLS lane committees can reach 1,024 members,
+        /// while ML-DSA committees are bounded by the Global roster limit.
+        /// Compare complete costs so the wider keys only pay for their own rows.
+        pub const CONSENSUS_EVIDENCE_PENDING_MAX_BYTES: usize = {
+            let bls = CONSENSUS_EVIDENCE_PENDING_PLAN_BYTES
+                + EVIDENCE_RECORDS
+                    * iroha_data_model::sumeragi_lanes::MAX_LANE_CUSTODY_SIGNERS
+                    * CONSENSUS_EVIDENCE_PENDING_BLS_KEY_BYTES;
+            let ml_dsa = EVIDENCE_RECORDS
+                * iroha_model_base::topology::MAX_VALIDATORS_PER_HEIGHT
+                * (core::mem::size_of::<ConsensusPenaltyPendingEntry>()
+                    + CONSENSUS_EVIDENCE_PENDING_ML_DSA_KEY_BYTES);
+            if bls > ml_dsa { bls } else { ml_dsa }
+        };
         /// Minimum pool able to retain one maximum prune plan and one pending plan.
-        pub const CONSENSUS_EVIDENCE_ONE_PLAN_BYTES: usize = CONSENSUS_EVIDENCE_PRUNE_PLAN_BYTES
-            + CONSENSUS_EVIDENCE_PENDING_PLAN_BYTES
-            + CONSENSUS_EVIDENCE_PENDING_PEER_KEYS_MAX_BYTES;
+        pub const CONSENSUS_EVIDENCE_ONE_PLAN_BYTES: usize =
+            CONSENSUS_EVIDENCE_PRUNE_PLAN_BYTES + CONSENSUS_EVIDENCE_PENDING_MAX_BYTES;
         /// Simultaneously retained proposal, validation, application and replay plans.
         pub const CONSENSUS_EVIDENCE_PREPARATION_CONCURRENT_PLANS: usize = 8;
         /// Finite pool for eight maximum prune/pending plans, original peer keys,

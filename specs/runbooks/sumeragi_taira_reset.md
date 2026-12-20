@@ -101,9 +101,9 @@ the checked identity files and `nexus-amx-context.v1.bin`. Validators select the
 identity with `genesis.expected_hash_file`.
 
 Review the complete catalog before authorization: lanes 0–2 are universal/Public; lane 3 is
-dpn/Restricted, 4 is is2/Restricted, 5 is bpng/Public, 6 is cbsi/Restricted and 7 is
+dpn/Restricted, 4 is is2/Restricted, 5 is public/Public, 6 is cbsi/Restricted and 7 is
 is/Restricted. Participant dataspace identities come from the full canonical SNS alias hashes;
-BPNG is `8648377547929788715`. BPNG routes by its target dataspace. The four restricted
+The public test data space is `3023328293465740382` and routes by target data space. The four restricted
 participants retain their explicit account routes and Parliament manifests. No autoscale
 range may consume a participant lane.
 
@@ -112,7 +112,7 @@ this generated bundle. The retained template has separate privacy-bootstrap cons
 contains old application assets; it is not the Phase A reset input. A separately selected
 privacy/NEVO release needs its own reviewed current template and authority before use. Preserve
 the Phase A restricted-home asset guard: create no assets in restricted participant dataspaces.
-Register fresh BPNG application assets later through their actual owner and retain the resulting
+Register application assets through their actual owner and retain the resulting
 IDs and finality; neither this runbook nor a past chain supplies those IDs.
 
 Use `iroha taira public-reset prepare-public-inputs` to export the six public artifacts,

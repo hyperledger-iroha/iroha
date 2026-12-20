@@ -4,7 +4,7 @@
 //! threshold `f + 1` through Core's signed all-edge DKG. Every seat is one
 //! [`super::LocalGlobalThresholdBeaconDkgSeatV1`]: it owns only its own dealer
 //! polynomial and hybrid recipient key, and signs its public frames with its
-//! validator's BLS key. The ceremony relays public frames through the Core
+//! validator's native signing key. The ceremony relays public frames through the Core
 //! reducer and never sees another seat's private contribution.
 //!
 //! The test harness drives the complete ceremony in four steps.
@@ -22,7 +22,7 @@
 //!    their private share; the daemon retains failed export custody for retry.
 //! 4. `GlobalBeaconInstallContextV1` drafts the `FinalizeGlobalBeaconKey`
 //!    lifecycle certificate, signs its preimage for one effective height or a
-//!    contiguous range of heights with a validator's own BLS key, and
+//!    contiguous range of heights with a validator's own native signing key, and
 //!    assembles exactly `2f + 1` signatures that Core's lifecycle verifier
 //!    accepts.
 //!
@@ -61,8 +61,7 @@ use super::credential::ConsensusThresholdCredentialErrorV1;
 use crate::state::ThresholdKeyLifecycleCertificateErrorV1;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 use crate::state::{
-    THRESHOLD_KEY_LIFECYCLE_CERTIFICATE_VERSION_V1,
-    THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1,
+    THRESHOLD_KEY_LIFECYCLE_CERTIFICATE_VERSION_V1, lifecycle_public_state_limit,
     threshold_key_lifecycle_certificate_preimage_v1, verify_threshold_key_lifecycle_certificate_v1,
 };
 #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -201,6 +200,14 @@ pub fn global_beacon_genesis_dkg_session_v1(
     .map_err(|_| GlobalBeaconCeremonyErrorV1::InvalidPlan)?;
     Ok(session)
 }
+
+/// Maximum public ceremony bundle or install instruction JSON. Reserve four
+/// characters per canonical public-state byte (decimal u8 and separator),
+/// two for the structured transcript, and the original allowance for the
+/// genesis, phase proofs and provider bindings. Individual inputs keep their
+/// own tighter limits.
+pub const MAX_GLOBAL_BEACON_CEREMONY_JSON_BYTES_V1: usize =
+    32 * 1024 * 1024 + 6 * crate::state::THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1;
 
 #[cfg(any(test, feature = "iroha-core-tests"))]
 /// Validated public inputs of one beacon deal.
@@ -460,6 +467,18 @@ pub fn deal_global_beacon_at_logical_clock_v1(
     signers: &[&KeyPair],
     budget: &iroha_allocation::AllocationBudget,
 ) -> Result<DealtGlobalBeaconV1, GlobalBeaconCeremonyErrorV1> {
+    let mut seats = Vec::new();
+    let record = deal_with_seat_sink(plan, signers, budget, |seat| seats.push(seat))?;
+    Ok(DealtGlobalBeaconV1 { record, seats })
+}
+
+#[cfg(any(test, feature = "iroha-core-tests"))]
+fn deal_with_seat_sink(
+    plan: &GlobalBeaconCeremonyPlanV1,
+    signers: &[&KeyPair],
+    budget: &iroha_allocation::AllocationBudget,
+    mut sink: impl FnMut(GlobalBeaconSeatCredentialV1),
+) -> Result<RetainedFinalizedGlobalThresholdBeaconSessionV1, GlobalBeaconCeremonyErrorV1> {
     let session = plan.dkg_session;
     if signers.len() != plan.roster.len()
         || signers
@@ -556,17 +575,11 @@ pub fn deal_global_beacon_at_logical_clock_v1(
             original => GlobalBeaconCeremonyErrorV1::Session(original),
         },
     )?;
-    let mut credentials = Vec::with_capacity(seats.len());
     for seat in seats {
         let components = seat
             .aggregate_private_share(&sealed)?
             .into_components_for_runtime_custody();
-        credentials.push(plan.seat_credential(
-            sealed.clone(),
-            seat.seat_index(),
-            components,
-            budget,
-        )?);
+        sink(plan.seat_credential(sealed.clone(), seat.seat_index(), components, budget)?);
     }
     // Every private seat owner has retired. The outgoing lifecycle and install
     // context continue sharing the sole authenticated original public graph.
@@ -575,10 +588,7 @@ pub fn deal_global_beacon_at_logical_clock_v1(
         activated_at_height: None,
         retired_at_height: None,
     };
-    Ok(DealtGlobalBeaconV1 {
-        record,
-        seats: credentials,
-    })
+    Ok(record)
 }
 
 /// Lifecycle-certificate preimage signatures by one host for consecutive effective heights.
@@ -655,7 +665,11 @@ impl GlobalBeaconInstallContextV1 {
         let public_state = norito::encode_canonical(&record)
             .map_err(|_| GlobalBeaconCeremonyErrorV1::InvalidPlan)?;
         if public_state.is_empty()
-            || public_state.len() > THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1
+            || public_state.len()
+                > lifecycle_public_state_limit(
+                    ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey,
+                    &authorization_roster,
+                )
         {
             return Err(GlobalBeaconCeremonyErrorV1::InvalidPlan);
         }

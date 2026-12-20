@@ -99,6 +99,7 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
             },
         }),
         readiness: vec![],
+        pq_readiness: Vec::new(),
         outcome: None,
     };
     transition.validate().unwrap();
@@ -269,6 +270,90 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
     );
     assert_eq!(Hash::new(old.as_slice()), old_digest);
     drop(held);
+    // Starting from a previous two-session frame must not append a
+    // third session. A retained generation can outlive many cancelled
+    // attempts without surrendering its active share.
+    let other = beacon_fixture_v1(network_id, 0x82, &budget);
+    let active = InstalledBeaconEpochBindingV1 {
+        session_id: incumbent.record.session_id,
+        transcript_hash: incumbent.record.transcript_hash,
+    };
+    let generation = incumbent.record.adaptive_dkg.session.authority_generation;
+    let mut inventory =
+        decode_global_beacon_credential_shares_v1(&old, &network_id, binding, &budget).unwrap();
+    inventory.push(RuntimeGlobalBeaconShareProvisioningV1::new(
+        other.validated.clone(),
+        1,
+        other.components,
+    ));
+    let prior_digest =
+        global_beacon_partial_signer_inventory_digest_v1(network_id, &inventory).unwrap();
+    let prior_catalog = beacon_catalog_v1(prior_digest);
+    let prior_binding = prior_catalog.iter().next().unwrap();
+    let prior = beacon_credential_fixture_v1(
+        network_id,
+        HANDLE,
+        REVISION,
+        prior_digest,
+        inventory,
+        &budget,
+    )
+    .unwrap();
+    let prior_hash = Hash::new(prior.as_slice());
+    let mut inventory =
+        decode_global_beacon_credential_shares_v1(&prior, &network_id, prior_binding, &budget)
+            .unwrap();
+    let select = |shares: &mut Vec<_>, peer: &PeerId, index, current, number, height| {
+        super::provisioning_command::retain_certified_incumbent(
+            shares, peer, index, current, number, height,
+        )
+    };
+    let cut = transition.preparation.selection_height;
+    assert!(select(&mut inventory, &local_peer, Some(1), active, generation, 0).is_err());
+    assert!(
+        select(
+            &mut inventory,
+            &local_peer,
+            Some(1),
+            active,
+            generation + 1,
+            cut
+        )
+        .is_err()
+    );
+    assert!(select(&mut inventory, &local_peer, None, active, generation, cut).is_err());
+    assert!(
+        select(
+            &mut inventory,
+            &beacon_fixture_roster_v1(4)[1],
+            Some(1),
+            active,
+            generation,
+            cut
+        )
+        .is_err()
+    );
+    assert_eq!(inventory.len(), 2);
+    select(
+        &mut inventory,
+        &local_peer,
+        Some(1),
+        active,
+        generation,
+        cut,
+    )
+    .unwrap();
+    assert_eq!(inventory.len(), 1);
+    let rotated = super::prepared::prepare_global_beacon_transition_from_retained_v1(
+        Some((inventory.as_slice(), prior_binding)),
+        HANDLE,
+        REVISION + 1,
+        &transition,
+        &local_peer,
+        &pending_original,
+        &budget,
+    )
+    .expect("only the authenticated incumbent and next target are needed");
     let from_originals = super::prepared::prepare_global_beacon_transition_from_retained_v1(
         Some((retained_once.as_slice(), binding)),
         HANDLE,
@@ -292,6 +377,11 @@ fn prepared_beacon_credential_append_retains_incumbent_and_pending_across_restar
     )
     .unwrap();
     assert_eq!(Hash::new(old.as_slice()), old_digest);
+    assert_eq!(Hash::new(prior.as_slice()), prior_hash);
+    assert_eq!(
+        rotated.credential.as_slice(),
+        from_originals.credential.as_slice()
+    );
     assert_eq!(
         from_originals.credential.as_slice(),
         prepared.credential.as_slice()

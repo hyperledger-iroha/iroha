@@ -10,7 +10,7 @@ have the matching ELF64 little-endian machine and executable header.
 regression checks. Optional Basic, Full and focused diagnostics use `check`; none
 is a deployment prerequisite for Taira or production. This replaces per-release
 local build and capture scripts. Python 3.11+, Git, the repository Rust toolchain,
-cargo-zigbuild, Zig and an existing warm Cargo target directory are required.
+cargo-zigbuild, Zig and cached dependencies for offline Cargo builds are required.
 Native checks also require executable `lsof` at `/usr/sbin/lsof` on macOS or
 `/usr/bin/lsof` on Linux. Both full and focused gates reject a missing or
 nonexecutable inspector before compilation; install this prerequisite first.
@@ -262,12 +262,15 @@ Cargo's profile locks remain held through artifact capture. The regression suite
 reproduces the stale host build script with two real source directories and proves
 the corrected build executes the new source.
 
-`check` defaults to the existing sibling `.taira-testnet-build-targets/routine`
+`check` defaults to the sibling `.taira-testnet-build-targets/routine`
 development lane. Set `TAIRA_TESTNET_CARGO_TARGET_DIR` or `--target-dir` to select
 another established development lane; when both are set, they must agree.
-`prepare` defaults to the checkout's existing `target/` release lane and ignores
+`prepare` defaults to the checkout's `target/` release lane and ignores
 the development-only environment override. Its `--target-dir` must select an
-established release lane. The commands enforce separate lane ownership: mutable
+pre-existing release directory. On first use the fixed defaults are created
+with mode `0700` under an owner-held parent. Release preparation verifies the
+signed source before creating `target/`. Existing directories keep their modes.
+The commands enforce separate lane ownership: mutable
 development checks cannot use a captured release lane, and authenticated
 preparation cannot use the routine development lane. Preparation uses the
 unchanged release profile and six jobs for exactly iroha3d_taira, iroha,

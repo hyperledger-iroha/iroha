@@ -537,7 +537,7 @@ test("canonical request signing: rejects padded auth fields", async () => {
 
 test("canonical request signing: JSON helper signs the exact request body with callback signers", async () => {
   const { privateKey, publicKey } = deterministicKeyPair(8);
-  const accountId = "operator-1@mibank.paynet";
+  const accountId = "operator-1@banka.paynet";
   const path = "/v1/aliases/resolve?b=2&a=1";
   const timestampMs = 1_717_171_717_001;
   const nonce = "browser-keystore-nonce";
@@ -621,7 +621,7 @@ test("canonical request signing: callback signatures are bounded canonical bytes
 
 test("canonical request signing: JSON helper includes reverse-proxy base paths", async () => {
   const { privateKey, publicKey } = deterministicKeyPair(9);
-  const accountId = "operator-1@mibank.paynet";
+  const accountId = "operator-1@banka.paynet";
   const timestampMs = 1_717_171_717_002;
   const nonce = "torii-prefix-nonce";
   let signerInput = null;
@@ -724,7 +724,7 @@ test("canonical request signing: retained JSON originals keep their exact bytes"
   const { privateKey, publicKey } = deterministicKeyPair(9);
   const bodyText = '{ "amount": 9007199254740993, "memo": "Kina ₭" }\n';
   const request = await buildCanonicalJsonRequest({
-    accountId: "admin1@mibank.bpng", networkId: TEST_NETWORK_ID,
+    accountId: "admin1@banka.paynet", networkId: TEST_NETWORK_ID,
     path: "/v1/multisig/propose", baseUrl: "https://torii.example/gateway",
     bodyText, privateKey, timestampMs: 1717171717002, nonce: "retained-original",
   });
@@ -740,7 +740,7 @@ test("canonical request signing: retained JSON originals keep their exact bytes"
 
 test("canonical request signing: retained JSON original cannot be replaced by another body", async () => {
   const { privateKey } = deterministicKeyPair(9);
-  const common = {accountId: "admin1@mibank.bpng", networkId: TEST_NETWORK_ID,
+  const common = {accountId: "admin1@banka.paynet", networkId: TEST_NETWORK_ID,
     path: "/v1/multisig/propose", privateKey};
   await assert.rejects(buildCanonicalJsonRequest({...common, bodyText: "{}", body: {amount: 1}}), /cannot be combined/);
   await assert.rejects(buildCanonicalJsonRequest({...common, bodyText: new Uint8Array([123, 125])}), /pre-serialized JSON string/);

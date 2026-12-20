@@ -182,10 +182,29 @@ impl<T: SerializePayload> SerializePayload for CopySequence<T> {
     }
 }
 
+/// Only the authenticated ordered roster can choose the width of an identity
+/// signature. Threshold commitments, shares and group keys retain their own widths.
+pub(super) fn input_algorithm(
+    session: &iroha_data_model::consensus::GlobalThresholdBeaconDkgSessionV1,
+    roster: &[PeerId],
+) -> Result<Algorithm, crate::beacon::GlobalThresholdBeaconError> {
+    use crate::beacon::GlobalThresholdBeaconError::InvalidDkgSession;
+    crate::beacon::validate_dkg_session(session)?;
+    if roster.len() != usize::from(session.committee_size) {
+        return Err(InvalidDkgSession);
+    }
+    let algorithm = crate::beacon::dkg_roster_algorithm(roster).ok_or(InvalidDkgSession)?;
+    if crate::beacon::global_threshold_beacon_roster_hash_v1(roster) != session.roster_hash {
+        return Err(InvalidDkgSession);
+    }
+    Ok(algorithm)
+}
+
 pub(super) fn signature(
+    algorithm: Algorithm,
     budget: &AllocationBudget,
 ) -> Result<PreparedSignatureDecode, SessionGraphError> {
-    let width = iroha_crypto::Algorithm::BlsNormal.signature_payload_len();
+    let width = algorithm.signature_payload_len();
     let layout = Layout::array::<u8>(width).map_err(|_| AllocationRefusal::DemandOverflow)?;
     let mut reservation = budget.try_reserve(layout)?;
     let charge = reservation.try_split(layout)?;
@@ -195,14 +214,14 @@ pub(super) fn signature(
 pub(super) fn public_key(
     source: &PublicKey,
     budget: &AllocationBudget,
-) -> Result<PreparedPublicKeyDecode, SessionGraphError> {
-    if source.algorithm() != iroha_crypto::Algorithm::BlsNormal {
-        return Err(SessionGraphError::PlanChanged);
-    }
+) -> Result<(Algorithm, PreparedPublicKeyDecode), SessionGraphError> {
+    let algorithm =
+        crate::beacon::dkg_identity_algorithm(source).ok_or(SessionGraphError::PlanChanged)?;
     let layout = source.retained_allocation_layout();
     let width = layout.size();
     let mut reservation = budget.try_reserve(layout)?;
     let charge = reservation.try_split(layout)?;
     PreparedPublicKeyDecode::try_from_charge(width, budget, charge)
+        .map(|key| (algorithm, key))
         .map_err(|(_charge, error)| error.into())
 }

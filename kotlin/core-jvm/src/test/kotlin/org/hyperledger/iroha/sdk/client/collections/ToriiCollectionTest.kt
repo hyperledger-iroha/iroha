@@ -121,7 +121,7 @@ class ToriiCollectionTest {
         for (body in listOf(
             """{"id":"asset"}""",
             """{"id":"asset","owning_domain":null,"owning_dataspace":null}""",
-            """{"id":"asset","owning_domain":"treasury.bpng","owning_dataspace":null}""",
+            """{"id":"asset","owning_domain":"banka.paynet","owning_dataspace":null}""",
         )) {
             assertNull(AssetDefinitionRow(Json.parse(body) as JsonObject).owningDataspace)
         }
@@ -143,7 +143,7 @@ class ToriiCollectionTest {
             }
         }
         assertFailsWith<IllegalArgumentException> {
-            AssetDefinitionRow(Json.parse("""{"id":"asset","owning_domain":"treasury.bpng","owning_dataspace":"7"}""") as JsonObject)
+            AssetDefinitionRow(Json.parse("""{"id":"asset","owning_domain":"banka.paynet","owning_dataspace":"7"}""") as JsonObject)
         }
     }
 

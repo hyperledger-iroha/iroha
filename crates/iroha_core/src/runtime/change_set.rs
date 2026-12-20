@@ -944,6 +944,14 @@ pub fn activate_due(
             return Err(original);
         }
         let event = if let Some(applied) = applied {
+            // A later change can close this service in the same block. Check this
+            // successor after the lapse checks and before installing any of its rows.
+            super::lifecycle_support::projected_output_support(&*wtx, &applied.selection).map_err(
+                |reason| crate::state::StateStorageAdmissionError::UnsupportedRuntime {
+                    height,
+                    reason: format!("selection {}: {reason}", record.change_set.successor),
+                },
+            )?;
             for (key, value) in replication_index {
                 wtx.smart_contract_state.insert(key, value);
             }

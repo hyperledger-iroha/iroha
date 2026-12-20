@@ -19,7 +19,8 @@ Owner comparisons prepay `ACCOUNT_ID_LEN` (50) per operand through
 `borrowed_controller_work::prepay_account_id`. Single-key, multisig and protocol
 owners all cost 100 per comparison, even when their classes differ. Equality
 uses the stored commitments directly, without key parsing, member traversal,
-tree lookup, cloning, sorting or scratch allocation.
+tree lookup, cloning, sorting or scratch allocation. An unknown commitment
+must still match its recorded membership exactly.
 
 Every domain scans every original membership row, funding both complete owner
 and domain comparisons even when one differs. Every membership row scans every

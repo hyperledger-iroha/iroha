@@ -163,27 +163,6 @@ fn parent_admission_is_explicit_and_exclusive_to_global_localnets() {
             .custom()
             .contains_key(&policy_id)
     );
-
-    let mut context = original.sumeragi_context_parameters();
-    context.root_scope = SumeragiRootScope::Dataspace {
-        parent_network_id: iroha_data_model::NetworkId::from_genesis_hash(
-            HashOf::from_untyped_unchecked(Hash::new(b"parent admission fixture")),
-        ),
-        dataspace_id: DataSpaceId::new(u64::MAX),
-    };
-    let private = original
-        .into_builder()
-        .with_sumeragi_context_parameters(context)
-        .build_raw()
-        .unwrap();
-    let private = append_localnet_private_root_admission_policy(private, chain_id).unwrap();
-    assert!(
-        !private
-            .effective_parameters()
-            .unwrap()
-            .custom()
-            .contains_key(&policy_id)
-    );
 }
 
 #[test]
@@ -254,7 +233,7 @@ fn localnet_signed_topology_establishes_exact_bls_generation_zero() {
 const EXPECTED_TAIRA_PARTICIPANTS: [(u32, &str, u64, bool); 5] = [
     (3, "dpn", 9_884_542_487_407_331_249, true),
     (4, "is2", 9_700_280_040_122_529_948, true),
-    (5, "bpng", 8_648_377_547_929_788_715, false),
+    (5, "public", 3_023_328_293_465_740_382, false),
     (6, "cbsi", 6_983_892_400_042_691_068, true),
     (7, "is", 6_647_857_470_246_403_404, true),
 ];
@@ -412,7 +391,7 @@ fn assert_taira_nexus_catalog_tables(nexus: &toml::Table) {
             route(6, "cbsi", "account", "*@cbsi"),
             route(7, "is", "account", "*@is"),
         ],
-        "BPNG routes by target dataspace and no nested-scope routes remain"
+        "The public test lane routes by target data space and no nested-scope routes remain"
     );
 }
 
@@ -486,7 +465,7 @@ fn canonical_taira_seated_genesis_stays_within_bootstrap_network_inputs() {
     let manifest = RawGenesisTransaction::from_path(temp.path().join("genesis.json"))
         .expect("parse bound Taira genesis");
     // Root domain and parameters; bootstrap authority, service and fee custody; topology; NPoS
-    // bootstrap with universal validators; public BPNG validator registrations; SCCP init;
+    // bootstrap with universal validators; public test validator registrations; SCCP init;
     // alias setup. Seating appends citizens without repeating the existing SCCP initializer.
     assert_eq!(manifest.transactions().len(), 7);
     let generated_inputs = manifest
@@ -826,9 +805,9 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
             .map(|registration| registration.lane_id.as_u32())
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([0, 5]),
-        "only universal and public BPNG lanes gain public staking pools; restricted lanes are manifest-governed"
+        "only universal and public test lanes gain public staking pools; restricted lanes are manifest-governed"
     );
-    let bpng_registration_transactions = manifest
+    let test_lane_registration_transactions = manifest
         .transactions()
         .iter()
         .filter(|transaction| {
@@ -840,9 +819,9 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
             })
         })
         .collect::<Vec<_>>();
-    assert_eq!(bpng_registration_transactions.len(), 1);
+    assert_eq!(test_lane_registration_transactions.len(), 1);
     assert!(
-        bpng_registration_transactions[0]
+        test_lane_registration_transactions[0]
             .instructions()
             .iter()
             .all(|instruction| {
@@ -855,7 +834,7 @@ fn canonical_taira_generation_binds_four_runtime_signers_to_validator_peers() {
                         .downcast_ref::<ActivatePublicLaneValidator>()
                         .is_some_and(|activation| activation.lane_id == LaneId::new(5))
             }),
-        "the public BPNG lane registrations form their own genesis transaction"
+        "the public test lane registrations form their own genesis transaction"
     );
 
     // Generation already executes this exact body through native State/Kura and

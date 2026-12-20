@@ -14,6 +14,7 @@ WRITE = f"{NODE}/block_store/publication.rs"
 EXECUTION = f"{NODE}/block_store/execution.rs"
 WITNESSED = f"{NODE}/executor/witnessed_block.rs"
 SEAL = "crates/iroha_core/src/state/output_seal.rs"
+LIFECYCLE_SUPPORT = "crates/iroha_core/src/runtime/lifecycle_support.rs"
 VALID = "crates/iroha_core/src/block.rs"
 RESULT = "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs"
 BLOCK = "crates/iroha_data_model/src/block/mod.rs"
@@ -128,6 +129,8 @@ WIRING = {
     "kuraSealAfterAttach": (SEAL, "StateBlock<'_>", "pub(crate) fn execute_and_seal_ordinary_outputs_with_amx<E>("),
     "kuraFrozenCapacity": ("crates/iroha_core/src/state/output_capacity.rs", "StateBlock<'_>", "fn frozen_output_capacity("),
     "kuraCaptureCapacity": ("crates/iroha_core/src/state/output_capacity.rs", "StateBlock<'_>", "pub(super) fn capture_execution_output_capacity("),
+    "kuraC10OutputsRequired": (LIFECYCLE_SUPPORT, None, "pub(crate) fn c10_outputs_required("),
+    "kuraC10ForSelection": (LIFECYCLE_SUPPORT, None, "fn c10_for_selection("),
     "kuraMerkleView": ("crates/iroha_crypto/src/merkle.rs", "impl <T> MerkleTree<T>", "fn serialized_view("),
     "kuraProjection": (PROJECTION, "impl <'a> Proposal<'a>", "pub(super) fn new(block: &'a SignedBlock)"),
     "kuraProjectionLength": (PROJECTION, "impl <'a> Proposal<'a>", "pub(super) fn checked_payload_len("),
@@ -155,6 +158,10 @@ ATTRIBUTES.update({
 })
 
 BINDING_TOKENS = {
+    "kuraStateModule": ("crates/iroha_core/src/lib.rs", "#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod state;"),
+    "kuraOutputCapacityModule": ("crates/iroha_core/src/state.rs", "mod output_capacity;"),
+    "kuraRuntimeModule": ("crates/iroha_core/src/lib.rs", "#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod runtime;"),
+    "kuraLifecycleSupportModule": ("crates/iroha_core/src/runtime.rs", "pub(crate) mod lifecycle_support;"),
     "kuraProposalOwnerModule": (BLOCK, '#[cfg(any(test, feature = "transparent_api"))] mod output_proposal;'),
     "kuraComparisonModule": ("crates/iroha_data_model/src/sumeragi_finality/checked_wire.rs", "mod publication;"),
     "kuraWitnessedBlockModule": (f"{NODE}/executor.rs", "pub(super) mod witnessed_block;"),

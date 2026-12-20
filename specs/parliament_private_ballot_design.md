@@ -2569,8 +2569,12 @@ drafts are separate. A candidate certificate cannot authorize enactment.
   and closure verification require the full interval.
 - **Full-interval execution evidence.** The Rust example
   `parliament_ballot_verify` reads the complete executed proof for every height
-  from its configured genesis through closure over the existing public SDK
-  finality route. The reader verifies each original certificate, the seal's
+  from the pinned genesis through closure. The public SDK finality route
+  and offline archive reader share the same verifier. Online capture writes
+  only create-once canonical proofs keyed by height. Offline replay takes the
+  chain label and network identity separately and requires each exact height
+  under the SDK response bound. A partial archive cannot establish a verdict.
+  The reader verifies each original certificate, the seal's
   canonical credential list and derived body identity, Reflection schedule,
   opening, next-height casting clock and closure at their certified positions.
   It checks each lifecycle receipt against the corresponding board digest

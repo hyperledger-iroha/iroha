@@ -51,6 +51,128 @@ class NexusSubmissionTest {
     }
 
     @Test
+    fun `observer edits cannot turn a delegated rejection into an applied receipt`() {
+        val status = mutableMapOf<String, Any>("kind" to "Rejected", "block_height" to 7)
+        val rejected = applied + ("status" to status)
+        var callbacks = 0
+        val options = PipelineStatusOptions(25, null, 3) { kind, payload, attempt ->
+            callbacks++
+            assertEquals("Rejected", kind)
+            assertEquals(1, attempt)
+            assertEquals(rejected, payload)
+            @Suppress("UNCHECKED_CAST")
+            val editable = payload["status"] as MutableMap<String, Any>
+            try {
+                editable["kind"] = "Applied"
+            } catch (_: UnsupportedOperationException) {
+                // Standard transports already supply immutable snapshots.
+            }
+        }
+        val failure = assertFailsWith<NexusAppError> {
+            submitNexusTransaction(
+                hash, NexusFinalizeOptions(pipelineStatusOptions = options),
+                submit = { CompletableFuture.completedFuture(accepted) },
+                waitForStatus = { delegated ->
+                    checkNotNull(delegated)
+                    assertEquals(25L, delegated.intervalMillis)
+                    assertNull(delegated.timeoutMillis)
+                    assertEquals(3, delegated.maxAttempts)
+                    checkNotNull(delegated.observer).onStatus("Rejected", rejected, 1)
+                    CompletableFuture.completedFuture(rejected)
+                },
+            )
+        }
+        assertEquals("status_wait_non_applied", failure.code)
+        assertEquals(hash, failure.transactionHashHex)
+        assertEquals(1, callbacks)
+        assertEquals("Rejected", status["kind"])
+    }
+
+    @Test
+    fun `a delegated observer stops after completion or a failed wait`() {
+        for (fail in listOf(false, true)) {
+            lateinit var callback: PipelineStatusOptions.StatusObserver
+            val observed = mutableListOf<String>()
+            val options = PipelineStatusOptions { kind, _, _ -> observed.add(kind) }
+            val result = runCatching {
+                submitNexusTransaction(
+                    hash, NexusFinalizeOptions(pipelineStatusOptions = options),
+                    submit = { CompletableFuture.completedFuture(accepted) },
+                    waitForStatus = { delegated ->
+                        callback = checkNotNull(delegated?.observer)
+                        callback.onStatus("", emptyMap(), 1)
+                        if (fail) throw IOException("unavailable")
+                        CompletableFuture.completedFuture(applied)
+                    },
+                )
+            }
+            assertEquals(fail, result.isFailure)
+            callback.onStatus("Applied", applied, 2)
+            assertEquals(listOf(""), observed)
+        }
+    }
+
+    @Test
+    fun `interruption while copying a delegated observation suppresses the callback`() {
+        var callbacks = 0
+        val options = PipelineStatusOptions { _, _, _ -> callbacks++ }
+        val interrupting = object : Map<String, Any> by applied {
+            override fun get(key: String): Any? {
+                if (key == "status") Thread.currentThread().interrupt()
+                return applied[key]
+            }
+        }
+        val error = try {
+            assertFailsWith<NexusAppError> {
+                submitNexusTransaction(
+                    hash, NexusFinalizeOptions(pipelineStatusOptions = options),
+                    submit = { CompletableFuture.completedFuture(accepted) },
+                    waitForStatus = { delegated ->
+                        checkNotNull(delegated?.observer).onStatus("Applied", interrupting, 1)
+                        CompletableFuture.completedFuture(applied)
+                    },
+                )
+            }
+        } finally {
+            Thread.interrupted()
+        }
+        assertIs<InterruptedException>(error.cause)
+        assertEquals(0, callbacks)
+    }
+
+    @Test
+    fun `a callback from cancelling an interrupted delegated read is ignored`() {
+        var callbacks = 0
+        val options = PipelineStatusOptions(timeoutMillis = null) { _, _, _ -> callbacks++ }
+        val error = try {
+            assertFailsWith<NexusAppError> {
+                submitNexusTransaction(
+                    hash, NexusFinalizeOptions(pipelineStatusOptions = options),
+                    submit = { CompletableFuture.completedFuture(accepted) },
+                    waitForStatus = { delegated ->
+                        val observer = checkNotNull(delegated?.observer)
+                        object : CompletableFuture<Map<String, Any>>() {
+                            override fun get(): Map<String, Any> {
+                                Thread.currentThread().interrupt()
+                                return super.get()
+                            }
+
+                            override fun cancel(mayInterruptIfRunning: Boolean): Boolean {
+                                observer.onStatus("Applied", applied, 1)
+                                return super.cancel(mayInterruptIfRunning)
+                            }
+                        }
+                    },
+                )
+            }
+        } finally {
+            Thread.interrupted()
+        }
+        assertIs<InterruptedException>(error.cause)
+        assertEquals(0, callbacks)
+    }
+
+    @Test
     fun `only an explicit no-wait request can omit finality`() {
         var submissions = 0
         var waits = 0

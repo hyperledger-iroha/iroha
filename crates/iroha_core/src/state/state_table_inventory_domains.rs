@@ -399,7 +399,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, native payment return allowances, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root",
+        reason: "Reserved native storage-key prefixes for FI records and attestations, owner links and transfer receipts, escrow completeness scopes, Parliament citizen restrictions, native payment return allowances, UID policy and membership, daily usage, enrollment, system-account classification, reader grants and controlled-lock terms. These name rows of world.smart_contract_state; the prefix literals compute no State digest or separate table root",
         literals: &[
             r"asset_fi_link_attestation_v1/",
             r"asset_fi_link_v1/",
@@ -413,6 +413,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"asset_uid_usage_v1/",
             r"sc/native/asset_escrow_scope_v1/",
             r"sc/native/asset_fi_transfer_receipt_v1/",
+            r"sc/native/parliament_citizen_v1/",
             r"sc/native/payment_return_v1/",
         ],
     },
@@ -702,8 +703,41 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::ResultBinding,
-        reason: "ML-DSA witness message for a certified global execution and its proposed key transition. It carries the original result identity without computing another State root",
-        literals: &[r"iroha:sumeragi-global-execution:ml-dsa-65:v1\0"],
+        reason: "The ML-DSA global execution witness and the Taira activation digest bind the certified block, result and committee keys. Both use the original result identity.",
+        literals: &[
+            r"iroha:sumeragi-global-execution:ml-dsa-65:v1\0",
+            r"iroha:taira-global-execution:ml-dsa-65:activation:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Temporary network ID for deriving network-independent genesis parameters. Execution rebuilds the keyed State profile with the signed network identity.",
+        literals: &[r"iroha:keyed-state:genesis-draft:v1"],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The PQ beacon hashes ceremony messages, cross-points, frozen contributions and the reconstructed pulse for one slot.",
+        literals: &[
+            r"iroha:sumeragi-pq-beacon:cross-point:v1\0",
+            r"iroha:sumeragi-pq-beacon:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::LocalArtifact,
+        reason: "The PQ beacon binds a dealer vault, locally sealed row and stored delivery to their original ceremony and participants.",
+        literals: &[
+            r"iroha:sumeragi-pq-beacon:dealer-vault:v1\0",
+            r"iroha:sumeragi-pq-beacon:local-row:v1\0",
+            r"iroha:sumeragi-pq-beacon:stored-delivery:v1\0",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "PQ beacon transport labels for row encryption key derivation and encapsulation randomness.",
+        literals: &[
+            r"iroha/sumeragi/pq-beacon/v1",
+            r"iroha/sumeragi/pq-beacon/v1/row/encapsulate",
+        ],
     },
     OtherDomains {
         usage: Use::Record,
@@ -1009,6 +1043,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Record,
+        reason: "ML-DSA readiness message for one seat in the frozen target committee. The participant signs the network, transition identity and seat index.",
+        literals: &[r"iroha:validator-committee-seat-readiness:ml-dsa-65:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Record,
         reason: "Signing digest of the complete prospective validator-seat readiness context and its exact canonical occupant: network, frozen preparation attempt, target epoch and bounds, ordered BLS generation identity, seat index and installed target beacon session/transcript. The adaptive share-possession challenge wraps this digest under its separate beacon domain; authenticated transition state supplies preparation, credentials and activation authority, and this record digest authenticates no State opening",
         literals: &[r"iroha:validator-seat-readiness:v1"],
     },
@@ -1058,6 +1097,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:beacon-sortition:v1:parliament:policy_jury|",
             r"iroha:beacon-sortition:v1:parliament:review|",
             r"iroha:beacon-sortition:v1:parliament:rules|",
+            r"iroha:beacon-sortition:v1:sccp:pause-panel|",
             r"iroha:contract-address:v1",
             r"iroha:direct-execution:v1\0",
             r"iroha:lane-relay:committee-member:v1",

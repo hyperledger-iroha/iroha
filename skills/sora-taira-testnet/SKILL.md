@@ -415,7 +415,7 @@ token in the owner-only runtime workspace. Do not replace the compiled protocol
 with a parallel Python implementation.
 
 Public-reset inventory, authorization, journal and report explicitly bind
-`qualification_scope`. Use `core_testnet` for basic Taira and BPNG connectivity:
+`qualification_scope`. Use `core_testnet` for basic Taira connectivity:
 four-validator convergence, onboarding, faucet and an Applied write, restart
 persistence, public Torii/MCP checks and application connectivity. Advanced
 Inrou workloads are qualified separately. The `inrou` scope additionally runs

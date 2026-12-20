@@ -246,7 +246,7 @@
   "pinned_history": {
     "manifest": "fixtures/core/first_release_history/manifest.json",
     "format": "iroha.first_release_history.pinned.v1",
-    "history_sha256": "6aea495c9c5e749d37c8fbe1ee244b32eab4a8b4d865bbe6136a312e533f5fac",
+    "history_sha256": "b3c5265f65befc41a575f885925f8611a0a02fbcccb7b7c21b98290b85d731c2",
     "generator": {
       "path": "crates/iroha_core/src/sumeragi/node/tests/history_cutover_tests.rs",
       "test": "capture_pinned_first_release_history"
@@ -1289,6 +1289,33 @@
       "replacement": "Replace directly at first release. Preserve selected definitions on governed networks.",
       "fresh_genesis": true,
       "fresh_genesis_reason": "The former synthetic history signed a different execution policy. The four-validator capture binds the account commitment, signed policy and new settlement and upgrade layouts in one history."
+    },
+    {
+      "id": "ivm_host_and_certificate_framing",
+      "date": "2026-12-20",
+      "previous_genesis_hash": "6428032e39e6362dbafcf5aca4f0957d2e3f2140d0c25ea5111b1cc4b5ab0237",
+      "contract": "specs/first_release_history_cutover.md",
+      "section": "Deliberately incompatible change",
+      "surfaces": [
+        {
+          "surface": "genesis",
+          "cutover": "fresh_genesis",
+          "change": "Genesis installs the baseline selection containing the single ABI V1 host profile."
+        },
+        {
+          "surface": "execution_root",
+          "cutover": "fresh_genesis",
+          "change": "The selected host definition changes the initial World commitment and the certified results of its successors."
+        },
+        {
+          "surface": "wire",
+          "cutover": "fresh_genesis",
+          "change": "Commit certificate signatures encode a Norito sequence length followed by the exact signature bytes."
+        }
+      ],
+      "replacement": "Capture a signed test genesis and two certified successors from four validators. Live selections and deployment records are unchanged.",
+      "fresh_genesis": true,
+      "fresh_genesis_reason": "The previous synthetic genesis re-executes to a different result and its successor certificates lack the required signature framing."
     }
   ],
   "declared_proof_cutovers": [
@@ -1334,8 +1361,8 @@
     },
     "change": "ABI V1 binds the 48-byte IVM header, the instruction encodings, 32 registers, ZK tag rules, syscall semantics and pointer types. All compiler captures, ordinary programs and predecoder fixtures carry the same descriptor.",
     "redeployment": "Recompile contracts with the first-release compiler and publish the resulting bytecode and signed manifests together. Admission refuses any other layout or ABI hash.",
-    "fresh_genesis": false,
-    "fresh_genesis_reason": "The pinned history holds no contract and no runtime-ABI record: none of its frames contains the ABI hash, which the guard re-checks on every run. A history that holds either needs a fresh genesis with this cutover."
+    "fresh_genesis": true,
+    "fresh_genesis_reason": "The synthetic genesis commits the selected ABI V1 host through the runtime catalog even without a deployed contract or literal ABI hash in the frames."
   },
   "obsolete_history_evidence": {
     "tool": "scripts/first_release_history_evidence.py",

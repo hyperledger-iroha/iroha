@@ -5,7 +5,7 @@
 //! transactions. The harness observes those exact transactions on the same peer.
 use super::*;
 
-pub(super) async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
+pub(super) async fn run(wallet: RelayWallet, gate: &'static str, pricing: Pricing) -> Result<()> {
     init_instruction_registry();
     let RelayWallet::Desktop { key, exchange } = wallet else {
         return Err(eyre!("desktop wallet required"));
@@ -22,7 +22,10 @@ pub(super) async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
     let observer = account(&test_key(84)?);
     let browser_post =
         std::env::var_os("STOCK_TEST_BROWSER_POST").as_deref() == Some(std::ffi::OsStr::new("1"));
-    let builder = custody::builder(&accounts, None)?
+    let (builder, _profile) = wallet_profile(true, || {
+        pricing.configure(custody::builder(&accounts, None, None)?)
+    })?;
+    let builder = builder
         .with_ml_dsa_validators()
         .with_genesis_keypair(stock_genesis::authority())
         .with_genesis_instruction(Register::account(Account::new(observer.clone())))
@@ -31,21 +34,7 @@ pub(super) async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
             observer,
         ));
     let builder = if browser_post {
-        use iroha_config::parameters::defaults::{connect, network};
-        // Exercise the shipping frame and relay budgets with the bounded
-        // session counts from the execution-proof transport profile.
-        let frame = i64::try_from(connect::FRAME_MAX_BYTES)?;
-        let buffer = i64::try_from(connect::SESSION_BUFFER_MAX_BYTES)?;
-        let relay = i64::try_from(network::MAX_FRAME_BYTES_CONNECT.get())?;
-        builder.with_config_layer(|layer| {
-            layer
-                .write(["torii", "connect", "enabled"], true)
-                .write(["torii", "connect", "frame_max_bytes"], frame)
-                .write(["torii", "connect", "session_buffer_max_bytes"], buffer)
-                .write(["torii", "connect", "ws_max_sessions"], 16_i64)
-                .write(["torii", "connect", "ws_per_ip_max_sessions"], 8_i64)
-                .write(["network", "max_frame_bytes_connect"], relay);
-        })
+        browser_transport(builder)?
     } else {
         builder
     };
@@ -53,7 +42,8 @@ pub(super) async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
         .await?
         .ok_or_else(|| eyre!("paid entry requires four running validators"))?;
     let result = Box::pin(timeout(Duration::from_mins(20), async {
-        let mut finality = Box::pin(TestFinality::new(&network, accounts, None)).await?;
+        let mut finality =
+            Box::pin(TestFinality::new(&network, accounts, None, None, pricing)).await?;
         let trust = StockTrustV1::from_pinned_roster(
             finality.policy.network,
             finality.policy.chain.clone(),
@@ -61,125 +51,16 @@ pub(super) async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
             finality.policy.first..=finality.policy.last,
             finality.policy.witnesses.clone(),
         )?;
-        let session_id = Hash::new(b"stock-retained-checkpoint-four-validator-gate-v1");
-        let mut rules = manifest(stock_application_id_v1(), stock_replay_profile_id_v1());
-        rules.payout_policy = GamePayoutPolicyV1::EqualWinnersOrRefund;
-        let asset: AssetDefinitionId =
-            iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
-        let stake = Quantity::from(custody::STAKE);
-        let host = network.peers()[0].client();
-        let mut gate = EntryGate {
-            network: &network,
-            relay: &host,
-            key: &key,
-            finality: &mut finality,
-            trust: &trust,
-            session_id,
-            asset: &asset,
+        let (terminal, _) = Box::pin(play(
+            &network,
+            &key,
+            gameplay,
+            &exchange,
+            &other,
+            Evidence::Baseline(&mut finality, &trust),
             browser_post,
-        };
-        let open = OpenGameSessionV1::new(session_id, rules, asset.clone(), stake.clone(), 200);
-        let opened =
-            Box::pin(gate.execute(&exchange.create_child("open")?, open.into(), None)).await?;
-        let join = |input_key, car| JoinGameSessionV1 {
-            session_id,
-            input_key,
-            application_data: vec![car],
-            resources: Vec::new(),
-            invitation: None,
-            expected_manifest_hash: opened.manifest_hash,
-            expected_asset_definition: asset.clone(),
-            expected_stake: stake.clone(),
-        };
-        let joined = Box::pin(gate.execute(
-            &exchange.create_child("join")?,
-            join(gameplay.clone(), 0).into(),
-            Some(&opened),
         ))
         .await?;
-        ensure!(
-            joined.participants.len() == 1 && joined.participants[0].input_key == gameplay,
-            "wrong driver key"
-        );
-        let other_gameplay = test_key(92)?;
-        let opponent = client(&network.peers()[0], &other)?;
-        let approved = prepare_instruction(
-            &opponent,
-            join(other_gameplay.public_key().clone(), 1),
-            fees(),
-        )
-        .await?;
-        ensure!(
-            opponent
-                .account_client()
-                .submit_transaction_and_wait(&approved)
-                .await?
-                == approved.hash(),
-            "second driver entry failed"
-        );
-        let full = record(&host, session_id).await?;
-        Box::pin(
-            gate.finality
-                .prove_through(&network, height(&host).await?, &approved),
-        )
-        .await?;
-        let started = Box::pin(gate.execute(
-            &exchange.create_child("start")?,
-            StartGameSessionV1 { session_id }.into(),
-            Some(&full),
-        ))
-        .await?;
-        let replay = [1u8, 0].repeat(usize::try_from(RACE_MAX_TICKS_V1)?);
-        let checkpoint = derive_stock_checkpoint_v1(&started, &replay)?;
-        let dir = exchange.create_child("checkpoint")?;
-        let admission = iroha_data_model::game::GameAdmissionBodyV1::from_session(&started);
-        dir.write_atomic(
-            "unsigned.norito",
-            &checkpoint.encode(),
-            PublishMode::CreateNew,
-        )?;
-        dir.write_atomic("replay.bin", &replay, PublishMode::CreateNew)?;
-        dir.write_atomic(
-            "admission.norito",
-            &admission.encode(),
-            PublishMode::CreateNew,
-        )?;
-        dir.write_atomic(
-            "gameplay.json",
-            &norito::json::to_vec(&norito::json!({
-                "network_hex": (hex::encode(network.network_id().encode()))
-            }))?,
-            PublishMode::CreateNew,
-        )?;
-        let mut signed = SignedGameCheckpointV1 {
-            checkpoint,
-            replay,
-            signatures: Vec::new(),
-        };
-        let message = stock_checkpoint_message_v1(&started, &signed);
-        let driver = signature(&dir, "gameplay-signature.bin").await?;
-        driver.verify(&gameplay, &message)?;
-        signed.signatures = vec![
-            GameSlotSignatureV1 {
-                slot: 0,
-                signature: driver,
-            },
-            GameSlotSignatureV1 {
-                slot: 1,
-                signature: Signature::try_new(other_gameplay.private_key(), &message)?,
-            },
-        ];
-        let result = iroha_wallet::stock::stock_checkpoint_result_v1(&started, &signed)?;
-        ensure!(
-            result.winner_slots == [0] && result.terminal_tick == RACE_MAX_TICKS_V1,
-            "unexpected race outcome"
-        );
-        let checkpoint = CommitGameCheckpointV1 {
-            session_id,
-            checkpoint: signed,
-            frontier: None,
-        };
-        let terminal = Box::pin(gate.execute(&dir, checkpoint.into(), Some(&started))).await?;
         let relay = client(&network.peers()[0], &relayer)?;
         let (paid, _) = Box::pin(settle(
             &network,
@@ -199,35 +80,225 @@ pub(super) async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
     result.map_err(|_| eyre!("desktop entry time limit"))?
 }
 
+pub(super) fn browser_transport(builder: NetworkBuilder) -> Result<NetworkBuilder> {
+    use iroha_config::parameters::defaults::{connect, network};
+    // Exercise the shipping frame and relay budgets with the bounded
+    // session counts from the execution-proof transport profile.
+    let frame = i64::try_from(connect::FRAME_MAX_BYTES)?;
+    let buffer = i64::try_from(connect::SESSION_BUFFER_MAX_BYTES)?;
+    let relay = i64::try_from(network::MAX_FRAME_BYTES_CONNECT.get())?;
+    Ok(builder.with_config_layer(|layer| {
+        layer
+            .write(["torii", "connect", "enabled"], true)
+            .write(["torii", "connect", "frame_max_bytes"], frame)
+            .write(["torii", "connect", "session_buffer_max_bytes"], buffer)
+            .write(["torii", "connect", "ws_max_sessions"], 16_i64)
+            .write(["torii", "connect", "ws_per_ip_max_sessions"], 8_i64)
+            .write(["network", "max_frame_bytes_connect"], relay);
+    }))
+}
+
+pub(super) enum Evidence<'a> {
+    Baseline(&'a mut TestFinality, &'a StockTrustV1),
+    Keyed(&'a operator::Deployment, Pricing),
+}
+
+pub(super) async fn play(
+    network: &Network,
+    key: &PublicKey,
+    gameplay: PublicKey,
+    exchange: &PrivateDirectory,
+    other: &KeyPair,
+    evidence: Evidence<'_>,
+    browser_post: bool,
+) -> Result<(GameSessionRecordV1, SignedTransaction)> {
+    let session_id = Hash::new(b"stock-retained-checkpoint-four-validator-gate-v1");
+    let mut rules = manifest(stock_application_id_v1(), stock_replay_profile_id_v1());
+    rules.payout_policy = GamePayoutPolicyV1::EqualWinnersOrRefund;
+    let asset: AssetDefinitionId =
+        iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
+    let pricing = match &evidence {
+        Evidence::Baseline(finality, _) => finality.balances.pricing,
+        Evidence::Keyed(_, pricing) => *pricing,
+    };
+    let stake = Quantity::from(pricing.stake());
+    let host = network.peers()[0].client();
+    let mut gate = EntryGate {
+        network,
+        relay: &host,
+        key,
+        evidence,
+        session_id,
+        asset: &asset,
+        browser_post,
+        pricing,
+    };
+    let open = OpenGameSessionV1::new(session_id, rules, asset.clone(), stake.clone(), 200);
+    let (opened, _) =
+        Box::pin(gate.execute(&exchange.create_child("open")?, open.into(), None)).await?;
+    let join = |input_key, car| JoinGameSessionV1 {
+        session_id,
+        input_key,
+        application_data: vec![car],
+        resources: Vec::new(),
+        invitation: None,
+        expected_manifest_hash: opened.manifest_hash,
+        expected_asset_definition: asset.clone(),
+        expected_stake: stake.clone(),
+    };
+    let (joined, _) = Box::pin(gate.execute(
+        &exchange.create_child("join")?,
+        join(gameplay.clone(), 0).into(),
+        Some(&opened),
+    ))
+    .await?;
+    ensure!(
+        joined.participants.len() == 1 && joined.participants[0].input_key == gameplay,
+        "wrong driver key"
+    );
+    let other_gameplay = test_key(92)?;
+    let opponent = client(&network.peers()[0], other)?;
+    let approved = pricing
+        .prepare(&opponent, join(other_gameplay.public_key().clone(), 1))
+        .await?;
+    ensure!(
+        opponent
+            .account_client()
+            .submit_transaction_and_wait(&approved)
+            .await?
+            == approved.hash(),
+        "second driver entry failed"
+    );
+    let full = record(&host, session_id).await?;
+    Box::pin(gate.prove(height(&host).await?, &approved)).await?;
+    let (started, _) = Box::pin(gate.execute(
+        &exchange.create_child("start")?,
+        StartGameSessionV1 { session_id }.into(),
+        Some(&full),
+    ))
+    .await?;
+    let replay = [1u8, 0].repeat(usize::try_from(RACE_MAX_TICKS_V1)?);
+    let checkpoint = derive_stock_checkpoint_v1(&started, &replay)?;
+    let dir = exchange.create_child("checkpoint")?;
+    let admission = iroha_data_model::game::GameAdmissionBodyV1::from_session(&started);
+    dir.write_atomic(
+        "unsigned.norito",
+        &checkpoint.encode(),
+        PublishMode::CreateNew,
+    )?;
+    dir.write_atomic("replay.bin", &replay, PublishMode::CreateNew)?;
+    dir.write_atomic(
+        "admission.norito",
+        &admission.encode(),
+        PublishMode::CreateNew,
+    )?;
+    dir.write_atomic(
+        "gameplay.json",
+        &norito::json::to_vec(&norito::json!({
+            "network_hex": (hex::encode(network.network_id().encode()))
+        }))?,
+        PublishMode::CreateNew,
+    )?;
+    let mut signed = SignedGameCheckpointV1 {
+        checkpoint,
+        replay,
+        signatures: Vec::new(),
+    };
+    let message = stock_checkpoint_message_v1(&started, &signed);
+    let driver = signature(&dir, "gameplay-signature.bin").await?;
+    driver.verify(&gameplay, &message)?;
+    signed.signatures = vec![
+        GameSlotSignatureV1 {
+            slot: 0,
+            signature: driver,
+        },
+        GameSlotSignatureV1 {
+            slot: 1,
+            signature: Signature::try_new(other_gameplay.private_key(), &message)?,
+        },
+    ];
+    let result = iroha_wallet::stock::stock_checkpoint_result_v1(&started, &signed)?;
+    ensure!(
+        result.winner_slots == [0] && result.terminal_tick == RACE_MAX_TICKS_V1,
+        "unexpected race outcome"
+    );
+    let checkpoint = CommitGameCheckpointV1 {
+        session_id,
+        checkpoint: signed,
+        frontier: None,
+    };
+    Box::pin(gate.execute(&dir, checkpoint.into(), Some(&started))).await
+}
+
 struct EntryGate<'a> {
     network: &'a Network,
     relay: &'a Client,
     key: &'a PublicKey,
-    finality: &'a mut TestFinality,
-    trust: &'a StockTrustV1,
+    evidence: Evidence<'a>,
     session_id: Hash,
     asset: &'a AssetDefinitionId,
     browser_post: bool,
+    pricing: Pricing,
 }
 
 impl EntryGate<'_> {
+    fn policy(&self) -> Result<Vec<u8>> {
+        match &self.evidence {
+            Evidence::Baseline(finality, _) => Ok(norito::encode_canonical(&finality.policy)?),
+            Evidence::Keyed(operator, _) => operator.entry_policy(),
+        }
+    }
+
+    async fn prove(&mut self, through: u64, tx: &SignedTransaction) -> Result<()> {
+        match &mut self.evidence {
+            Evidence::Baseline(finality, _) => {
+                Box::pin(finality.prove_through(self.network, through, tx)).await?;
+                Ok(())
+            }
+            Evidence::Keyed(operator, _) => {
+                operator.entry_receipt(through, self.session_id, tx).await
+            }
+        }
+    }
+
+    async fn read(
+        &mut self,
+        row: &GameSessionRecordV1,
+        exchange: &PrivateDirectory,
+        prior: Option<StockPositionV1>,
+        executed: bool,
+    ) -> Result<(StockPositionV1, Vec<u8>)> {
+        match &mut self.evidence {
+            Evidence::Baseline(finality, trust) => {
+                let (position, _, frame) = Box::pin(finality.wallet_read(
+                    self.network,
+                    trust,
+                    row,
+                    prior,
+                    Some(exchange),
+                    executed,
+                ))
+                .await?;
+                Ok((position, frame))
+            }
+            Evidence::Keyed(operator, _) => {
+                operator.entry_read(exchange, row, height(self.relay).await?, prior, executed)
+            }
+        }
+    }
+
     async fn execute(
         &mut self,
         exchange: &PrivateDirectory,
         instruction: InstructionBox,
         before: Option<&GameSessionRecordV1>,
-    ) -> Result<GameSessionRecordV1> {
+    ) -> Result<(GameSessionRecordV1, SignedTransaction)> {
         let session_id = self.session_id;
         let network = self.network.network_id();
         let approval = if let Some(row) = before {
-            let (position, _, frame) =
-                Box::pin(
-                    self.finality
-                        .wallet_read(self.network, self.trust, row, None),
-                )
-                .await?;
-            exchange.write_atomic("approval.norito", &frame, PublishMode::CreateNew)?;
-            Some((position, frame))
+            let pair = Box::pin(self.read(row, exchange, None, false)).await?;
+            exchange.write_atomic("approval.norito", &pair.1, PublishMode::CreateNew)?;
+            Some(pair)
         } else {
             None
         };
@@ -245,11 +316,10 @@ impl EntryGate<'_> {
         ensure!(
             payload.fee_payment.has_same_payer_and_gas_bound(&intent)
                 && charge.kind == FeeChargeKind::Nexus
-                && charge.asset_definition_id == *self.asset
-                && !charge.max_amount.is_zero()
-                && charge.max_amount <= Quantity::from(1_000_000u32),
+                && charge.asset_definition_id == *self.asset,
             "invalid entry fee"
         );
+        self.pricing.check(&charge.max_amount)?;
         let max_fee = charge.max_amount.to_string();
         payload.fee_payment = intent;
         let requested = TransactionBuilder::from_payload(payload)?;
@@ -276,7 +346,7 @@ impl EntryGate<'_> {
                 norito::json::Value::String(hex::encode(position.digest)),
             );
         }
-        let policy = norito::encode_canonical(&self.finality.policy)?;
+        let policy = self.policy()?;
         exchange.write_atomic("policy.norito", &policy, PublishMode::CreateNew)?;
         exchange.write_atomic(
             "payload.bin",
@@ -326,18 +396,10 @@ impl EntryGate<'_> {
         }
         let row = record(self.relay, session_id).await?;
         let through = height(self.relay).await?;
-        Box::pin(
-            self.finality
-                .prove_through(self.network, through, &approved),
-        )
-        .await?;
-        let (tip, _, frame) = Box::pin(self.finality.wallet_read(
-            self.network,
-            self.trust,
-            &row,
-            approval.as_ref().map(|(pos, _)| *pos),
-        ))
-        .await?;
+        Box::pin(self.prove(through, &approved)).await?;
+        let (tip, frame) =
+            Box::pin(self.read(&row, exchange, approval.as_ref().map(|(pos, _)| *pos), true))
+                .await?;
         let hash = approved.hash_as_entrypoint();
         let checked = if let Some((pos, source)) = approval {
             StockFinalityPolicyV1::verify_receipt(
@@ -361,6 +423,6 @@ impl EntryGate<'_> {
             }))?,
             PublishMode::CreateNew,
         )?;
-        Ok(row)
+        Ok((row, approved))
     }
 }

@@ -714,7 +714,7 @@ def canonical_generated_inputs(events, census):
                 if value == 'None':
                     record['publicInputSelectionFromGeneratedOutput'] = None
                 else:
-                    match = re.fullmatch(r'Some\(\(RuntimeAuthority::(BpngTairaV7|CbsiReleaseV1|ApplicationReleaseV1), (\[[0-9, ]+\])\)\)', value)
+                    match = re.fullmatch(r'Some\(\(RuntimeAuthority::(BoiTairaV1|CbsiReleaseV1|ApplicationReleaseV1), (\[[0-9, ]+\])\)\)', value)
                     if not match:
                         raise ValueError('Unknown canonical runtime trust selection')
                     key = bytes(ast.literal_eval(match[2]))

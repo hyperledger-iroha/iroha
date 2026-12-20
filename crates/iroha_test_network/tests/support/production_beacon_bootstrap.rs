@@ -58,10 +58,10 @@ mod prepare;
 mod public_sequence;
 
 const CHAIN: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
-// BPNG is the public participant on the fresh Taira catalog. Only the
+// Use the public test data space in a fresh Taira catalog. Only the
 // fixture's funded account receives the exact non-default route.
 const ROUTED_LANE: u32 = 5;
-const ROUTED_SPACE: &str = "bpng";
+const ROUTED_SPACE: &str = "public";
 const PHASE_BUDGET: Duration = Duration::from_secs(180);
 
 fn hex(bytes: &[u8]) -> String {
@@ -1919,7 +1919,7 @@ fn assert_native_routes(
             .lanes()
             .iter()
             .find(|lane| lane.id.as_u32() == ROUTED_LANE)
-            .ok_or_else(|| eyre!("native BPNG lane absent"))?;
+            .ok_or_else(|| eyre!("native test lane absent"))?;
         ensure!(
             lane.alias == ROUTED_SPACE
                 && lane.visibility == iroha_data_model::nexus::LaneVisibility::Public
@@ -1929,7 +1929,7 @@ fn assert_native_routes(
                     .entries()
                     .iter()
                     .any(|space| space.alias == ROUTED_SPACE && space.id == lane.dataspace_id),
-            "explicit route must select the public BPNG lane and its data space"
+            "explicit route must select the public test lane and its data space"
         );
         ensure!(
             selected.lane == lane.id
@@ -2167,7 +2167,7 @@ async fn both_public_sequences(
     assert_native_routes(peer_configs, &universal, &routed)?;
     let tip = status_height(runtime.clients, Instant::now() + PHASE_BUDGET).await?;
     runtime.signed_snapshot_restart(tip).await?;
-    for (scope, client) in [("universal", universal), ("explicit BPNG", routed)] {
+    for (scope, client) in [("universal", universal), ("explicit test lane", routed)] {
         let mut height = status_height(runtime.clients, Instant::now() + PHASE_BUDGET).await?;
         for sequence in 1..=3 {
             height =

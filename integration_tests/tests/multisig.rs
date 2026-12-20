@@ -9,6 +9,7 @@ use iroha::{
     blocking::Client,
     client::{
         MultisigProposalEntry, MultisigProposalsQueryRequest, MultisigProposalsResolveRequest,
+        canonical_request_account_header_value, canonical_request_public_key_header_value,
     },
     config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
     crypto::{ExposedPrivateKey, KeyPair, Signature},
@@ -364,16 +365,15 @@ fn post_torii_app_json<T: norito::json::JsonSerialize + ?Sized>(
         &nonce,
     )?;
     let signature = Signature::try_new(key_pair.private_key(), &message)?;
-    let account_header = client.account_client().authority().to_canonical_hex()?;
+    let account_header =
+        canonical_request_account_header_value(client.account_client().authority())?;
+    let public_key_header = canonical_request_public_key_header_value(key_pair.public_key())?;
     let response_body = rt.block_on(async {
         let response = integration_tests::http::client()
             .post(endpoint)
             .header(CONTENT_TYPE, "application/json")
             .header(HEADER_ACCOUNT, account_header)
-            .header(
-                HEADER_PUBLIC_KEY,
-                iroha::client::canonical_request_public_key_header_value(key_pair.public_key())?,
-            )
+            .header(HEADER_PUBLIC_KEY, public_key_header)
             .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
             .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
             .header(HEADER_NONCE, nonce)
@@ -673,19 +673,19 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
             FeePaymentIntent::authority(Vec::new(), None),
         )
         .wrap_err("register multisig account for cancel test")?;
-    let multisig_account_id = canonical_multisig_account_id(&spec);
-    // The unsigned cancellation draft needs Bob's recorded controller to
-    // quote the witness. Record it before the expiring proposal is opened.
+    // A cancellation draft has no detached transaction signature. Torii quotes
+    // its fees from Bob's controller record, established by his first signed
+    // transaction. Authenticate him before starting the proposal's TTL.
     let bob = alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client);
-    bob.submit::<InstructionBox>(
-        iroha_data_model::isi::Log::new(
-            iroha_data_model::Level::INFO,
-            "multisig cancellation proposer".to_owned(),
-        )
-        .into(),
+    bob.submit(
+        Log::new(
+            Level::INFO,
+            "register cancellation signer's controller".to_owned(),
+        ),
         FeePaymentIntent::authority(Vec::new(), None),
     )
-    .wrap_err("record the cancellation proposer's controller")?;
+    .wrap_err("establish Bob's controller before quoting the cancellation draft")?;
+    let multisig_account_id = canonical_multisig_account_id(&spec);
     let proposal_key: Name = "cancel_marker".parse().unwrap();
     let instructions = vec![
         SetKeyValue::account(

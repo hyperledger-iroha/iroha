@@ -22,12 +22,24 @@ use iroha_data_model::{
     },
     transaction::{Executable, TransactionEntrypoint},
 };
+use iroha_model_base::topology::is_valid_committee_size;
 use iroha_primitives::numeric::Quantity;
 use norito::codec::Encode;
+
+#[path = "stock_beacon.rs"]
+mod beacon;
+pub use beacon::StockBeaconVerifierV1;
+
+#[path = "stock_deployment.rs"]
+mod deployment;
+pub use deployment::{StockDeploymentPolicyV1, TairaStockFinalityPolicyV1};
 
 #[path = "stock_entry.rs"]
 mod entry;
 pub use entry::{stock_checkpoint_result_v1, validate_stock_lobby_v1};
+#[path = "stock_recovery.rs"]
+mod recovery;
+pub use recovery::{StockRecoveryV1, validate_stock_refund_v1};
 #[path = "stock_evidence.rs"]
 mod evidence;
 pub use evidence::{
@@ -63,6 +75,15 @@ pub enum StockMembershipV1 {
     Keyed(iroha_data_model::sumeragi_finality::keyed_state::StateLookupProofV1),
 }
 
+/// Trust assumptions selected in the wallet independently of the deployment file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StockTrustProfileV1 {
+    /// Native ML-DSA-65 from genesis with no BLS election beacon.
+    Strict,
+    /// Original Taira testnet only. Trusts historical BLS votes and the BLS beacon.
+    TairaTestnet,
+}
+
 /// An independently authenticated epoch of paired validator keys, provisioned in
 /// canonical consensus order. No wire decoder or response-driven discovery.
 pub struct StockTrustV1 {
@@ -71,6 +92,8 @@ pub struct StockTrustV1 {
     schema: StockStatePolicyV1,
     heights: std::ops::RangeInclusive<u64>,
     validators: Vec<(PublicKey, PublicKey)>,
+    genesis_authority: Option<PublicKey>,
+    taira: Option<deployment::TairaBinding>,
 }
 
 /// A native state read whose ML-DSA witnesses still need to be checked.
@@ -78,6 +101,8 @@ pub struct PendingStockReadV1<'a> {
     session: &'a GameSessionRecordV1,
     validators: &'a [(PublicKey, PublicKey)],
     block: VerifiedSumeragiBlock,
+    trust_profile: StockTrustProfileV1,
+    last_witness_height: u64,
     settlement: Option<SettleGameSessionV1>,
     message: [u8; 48],
 }
@@ -87,6 +112,8 @@ pub struct PendingStockReadV1<'a> {
 pub struct VerifiedStockReadV1<'a> {
     session: &'a GameSessionRecordV1,
     block: VerifiedSumeragiBlock,
+    trust_profile: StockTrustProfileV1,
+    last_witness_height: u64,
     settlement: Option<SettleGameSessionV1>,
 }
 
@@ -104,10 +131,7 @@ impl StockTrustV1 {
         validators: Vec<(PublicKey, PublicKey)>,
     ) -> Result<Self> {
         let n = validators.len();
-        ensure!(
-            (4..=31).contains(&n) && (n - 1).is_multiple_of(3),
-            "invalid Global committee size"
-        );
+        ensure!(is_valid_committee_size(n), "invalid Global committee size");
         ensure!(
             !heights.is_empty() && *heights.start() > 1,
             "invalid witness epoch"
@@ -136,7 +160,51 @@ impl StockTrustV1 {
             schema,
             heights,
             validators,
+            genesis_authority: None,
+            taira: None,
         })
+    }
+
+    fn matches_roster<'a>(&self, committee: impl Iterator<Item = &'a PublicKey>) -> bool {
+        committee.eq(self.validators.iter().map(|(native, _)| native))
+    }
+
+    fn independent_execution_keys(&self, keys: &[PublicKey]) -> bool {
+        self.validators
+            .iter()
+            .all(|(native, witness)| !keys.contains(native) && !keys.contains(witness))
+    }
+
+    // Initial and successor assignments each have their own native order and size.
+    // A historical committee may differ from the selected Stock epoch, but neither
+    // it nor its execution signers may take a pinned witness or genesis key.
+    fn check_roles<'a>(
+        &self,
+        authority: &PublicKey,
+        mut committee: impl ExactSizeIterator<Item = &'a PublicKey>,
+        execution: &[PublicKey],
+    ) -> Result<()> {
+        // The initial assignment comes from a bounded file, before the native
+        // verifier has checked its cardinality. Bound pairwise checks first.
+        ensure!(
+            is_valid_committee_size(committee.len()) && committee.len() == execution.len(),
+            "invalid Stock key assignment size"
+        );
+        ensure!(
+            !execution.contains(authority)
+                && self.independent_execution_keys(execution)
+                && self
+                    .validators
+                    .iter()
+                    .all(|(native, witness)| native != authority && witness != authority)
+                && committee.all(|native| {
+                    native != authority
+                        && !execution.contains(native)
+                        && self.validators.iter().all(|(_, witness)| native != witness)
+                }),
+            "Stock genesis, validator, execution and witness keys must be independent"
+        );
+        Ok(())
     }
 
     /// Recheck the locally verified tip, its Global committee and the exact native
@@ -163,19 +231,10 @@ impl StockTrustV1 {
                 && session.manifest.application_id == stock_application_id_v1(),
             "wrong Stock network, session or profile"
         );
+        self.require_race_verifier(verifier)?;
         ensure!(
-            verifier.native_is_mldsa()
-                && !self
-                    .validators
-                    .iter()
-                    .any(|(consensus, witness)| verifier.keys().contains(consensus)
-                        || verifier.keys().contains(witness))
-                && proof.committee.len() == self.validators.len()
-                && proof
-                    .committee
-                    .iter()
-                    .zip(&self.validators)
-                    .all(|(member, keys)| member.public_key == keys.0),
+            self.independent_execution_keys(verifier.keys())
+                && self.matches_roster(proof.committee.iter().map(|member| &member.public_key)),
             "unrecognized Stock validator roster"
         );
         let block = verifier
@@ -188,12 +247,6 @@ impl StockTrustV1 {
             Some(block.height()) == verifier.authenticated_height()
                 && self.heights.contains(&block.height()),
             "stale or out-of-epoch Stock state"
-        );
-        ensure!(
-            self.validators
-                .iter()
-                .all(|(_, key)| !verifier.keys().contains(key)),
-            "Stock witnesses require dedicated keys"
         );
         match (self.schema, world) {
             (StockStatePolicyV1::World(schema), StockMembershipV1::World(bytes)) => {
@@ -228,6 +281,24 @@ impl StockTrustV1 {
         let settlement = if matches!(session.phase, GamePhaseV1::Lobby | GamePhaseV1::Playing) {
             validate_stock_lobby_v1(session)?;
             None
+        } else if session.phase == GamePhaseV1::Cancelled {
+            ensure!(
+                session
+                    .terminal_at_height
+                    .is_some_and(|h| h <= block.height()),
+                "future Stock refund"
+            );
+            validate_stock_refund_v1(session)?;
+            None
+        } else if matches!(
+            session.phase,
+            GamePhaseV1::SelectingCheckpoint
+                | GamePhaseV1::ForcedCommit
+                | GamePhaseV1::ForcedReveal
+        ) && execution_proofs::derive_stock_settlement_v1(session).is_err()
+        {
+            recovery::validate_dispute(session)?;
+            None
         } else if session.phase == GamePhaseV1::Settled {
             ensure!(
                 session
@@ -258,6 +329,12 @@ impl StockTrustV1 {
             session,
             block,
             validators: &self.validators,
+            trust_profile: if self.taira.is_some() {
+                StockTrustProfileV1::TairaTestnet
+            } else {
+                StockTrustProfileV1::Strict
+            },
+            last_witness_height: *self.heights.end(),
             settlement,
             message,
         })
@@ -296,6 +373,8 @@ impl<'a> PendingStockReadV1<'a> {
         Ok(VerifiedStockReadV1 {
             session: self.session,
             block: self.block,
+            trust_profile: self.trust_profile,
+            last_witness_height: self.last_witness_height,
             settlement: self.settlement,
         })
     }
@@ -327,9 +406,11 @@ impl VerifiedStockReadV1<'_> {
 
     fn require_claim_source(&self) -> Result<()> {
         ensure!(
-            self.session.phase == GamePhaseV1::Settled
+            ((self.session.phase == GamePhaseV1::Settled
                 && self.session.result.is_some()
-                && self.session.verification_id.is_some()
+                && self.session.verification_id.is_some())
+                || (self.session.phase == GamePhaseV1::Cancelled
+                    && validate_stock_refund_v1(self.session).is_ok()))
                 && self
                     .session
                     .terminal_at_height
@@ -461,7 +542,10 @@ fn verify_claim_transition(
 ) -> Result<()> {
     let count = old.participants.len();
     ensure!(
-        (2..=8).contains(&count)
+        ((2..=8).contains(&count)
+            || (count == 1
+                && old.phase == GamePhaseV1::Cancelled
+                && validate_stock_refund_v1(old).is_ok()))
             && old.manifest.payout_policy == GamePayoutPolicyV1::EqualWinnersOrRefund
             && old.stake.scale() <= old.payout_scale
             && !old.stake.is_zero()
@@ -479,14 +563,11 @@ fn verify_claim_transition(
             && owner.account.single_key_algorithm() == Ok(Algorithm::MlDsa),
         "Stock payment must go to the original ML-DSA owner"
     );
-    let outcome = old
-        .result
-        .as_ref()
-        .ok_or_else(|| eyre!("missing Stock result"))?;
-    let slots = if outcome.winner_slots.is_empty() {
-        (0..count as u8).collect()
-    } else {
-        outcome.winner_slots.clone()
+    let slots = match &old.result {
+        Some(outcome) if !outcome.winner_slots.is_empty() => outcome.winner_slots.clone(),
+        Some(_) => (0..count as u8).collect(),
+        None if old.phase == GamePhaseV1::Cancelled => vec![0],
+        None => return Err(eyre!("missing Stock result")),
     };
     ensure!(
         slots.len() == old.payout_claims.len()

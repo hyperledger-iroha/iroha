@@ -270,6 +270,18 @@ impl ExecutionResultCommitment {
         ) {
             return Err(CommitmentError::NativeLaneState);
         }
+        // PqV1 is carried by the original signed native header. No threshold
+        // signature, even an otherwise valid one, is admissible on that path.
+        // check_certificate checks the exact height-dependent control shape.
+        if current.authorization.beacon == BeaconEpochBindingV1::PqV1 {
+            return if self.beacon.is_none() {
+                Ok(())
+            } else {
+                Err(CommitmentError::Beacon(
+                    "threshold pulse in PQ epoch".into(),
+                ))
+            };
+        }
         let required = current.mode == ConsensusMode::Npos
             && self.height > 1
             && self.height.checked_add(1) == Some(current.authorization.last_height);

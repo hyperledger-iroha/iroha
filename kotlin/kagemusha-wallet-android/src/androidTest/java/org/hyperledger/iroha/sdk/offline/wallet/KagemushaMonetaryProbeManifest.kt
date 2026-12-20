@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package org.hyperledger.iroha.sdk.offline.wallet
 
+import org.hyperledger.iroha.sdk.client.ToriiKagemushaWalletLedgerSelectionV1
 import java.math.BigInteger
 
 /** Closed controller DATA, not protocol encoders or monetary authority. */
@@ -47,7 +48,7 @@ internal object KagemushaMonetaryProbeManifest {
         "amount" -> 16
         "epoch" -> 8
         "finality" -> 36 * 1024 * 1024
-        "boundary" -> 256 * 1024
+        "boundary" -> ToriiKagemushaWalletLedgerSelectionV1.EPOCH_MAXIMUM_BYTES
         "signed-wire", "claim" -> 65_536
         "receipt", "fee-certificate", "anchor", "certificate" -> 512
         "fee-schedule", "quote" -> 1024

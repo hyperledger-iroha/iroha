@@ -7,6 +7,41 @@ use crate::consensus::{
 };
 
 #[test]
+fn historical_origin_cannot_supply_a_current_signed_body_or_generic_checkpoint() {
+    let fixture = test_fixtures::NativeFinalityFixture::new_with_explicit_parameters();
+    let mut native = fixture.verifier();
+    let genesis = fixture.genesis_proof();
+    let header = fixture.genesis().header();
+    assert!(
+        SumeragiFinalityVerifier::from_taira_origin(
+            header,
+            native.initial_epoch().clone(),
+            genesis.committee.clone(),
+        )
+        .is_err()
+    );
+    let checkpoint = SumeragiCommitCheckpointV1::from_authenticated_genesis(&native).unwrap();
+    let block = decode_framed_signed_block(&genesis.block_wire).unwrap();
+    let preimage = block.commit_certificate().unwrap().result_preimage();
+    PortablePrefixVerifierV1::new(&native, preimage).unwrap();
+    native.export_checkpoint(fixture.latest()).unwrap();
+
+    // Exercise the private variant against the same valid proofs and network.
+    // Only custody of the current signed body changes.
+    native.genesis = GenesisOrigin::TairaArchive(std::sync::Arc::new(header));
+    assert!(native.initial_chain_parameters().is_err());
+    assert!(SumeragiCommitVerifierV1::new(&native).is_err());
+    assert!(SumeragiCommitCheckpointV1::from_authenticated_genesis(&native).is_err());
+    assert!(SumeragiCommitVerifierV1::from_trusted_epoch_checkpoint(&checkpoint, &native).is_err());
+    assert!(PortablePrefixVerifierV1::new(&native, preimage).is_err());
+    assert!(native.export_checkpoint(fixture.latest()).is_err());
+    assert!(native.verify_retained_decision(fixture.latest()).is_ok());
+    native.decisions.clear();
+    assert!(native.verify(genesis).is_err());
+    assert!(native.decisions.is_empty());
+}
+
+#[test]
 fn prepared_successors_require_order_authority_and_a_successful_final_check() {
     let mut chain = test_fixtures::NativeFinalityFixture::start("prepared-successors");
     let mut verifier = chain.verifier();

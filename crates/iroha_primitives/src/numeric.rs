@@ -169,14 +169,7 @@ impl<'a> DeserializePayload<'a> for NumericSpec {
 }
 impl FastJsonWrite for NumericSpec {
     fn write_json(&self, out: &mut String) {
-        out.push('{');
-        out.push_str("\"scale\":");
-        if let Some(scale) = self.scale {
-            scale.json_serialize(out);
-        } else {
-            out.push_str("null");
-        }
-        out.push('}');
+        json::write_json_unbounded(self, out);
     }
     fn write_json_to(
         &self,
@@ -198,30 +191,19 @@ impl JsonDeserialize for NumericSpec {
         let mut visitor = json::MapVisitor::new(parser)?;
         let mut scale: Option<Option<u32>> = None;
         while let Some(key) = visitor.next_key()? {
-            match key {
-                json::KeyRef::Borrowed("scale") => {
-                    if scale.is_some() {
-                        return Err(json::Error::duplicate_field("scale"));
-                    }
-                    let value = visitor.parse_value::<Option<u32>>()?;
-                    scale = Some(value);
-                }
-                json::KeyRef::Owned(ref key) if key == "scale" => {
-                    if scale.is_some() {
-                        return Err(json::Error::duplicate_field("scale"));
-                    }
-                    let value = visitor.parse_value::<Option<u32>>()?;
-                    scale = Some(value);
-                }
-                _ => visitor.skip_value()?,
+            if key.as_str() != "scale" {
+                visitor.skip_value()?;
+                continue;
             }
+            if scale.is_some() {
+                return Err(json::Error::duplicate_field("scale"));
+            }
+            scale = Some(visitor.parse_value()?);
         }
         visitor.finish()?;
-        NumericSpec::try_from_scale(scale.unwrap_or(None)).map_err(|error| {
-            json::Error::InvalidField {
-                field: "scale".into(),
-                message: error.to_string(),
-            }
+        NumericSpec::try_from_scale(scale.flatten()).map_err(|error| json::Error::InvalidField {
+            field: "scale".into(),
+            message: error.to_string(),
         })
     }
 }
@@ -574,16 +556,12 @@ impl Numeric {
     /// Try to view mantissa as u128 (fails on negative or too-wide values).
     #[inline]
     pub fn try_mantissa_u128(&self) -> Option<u128> {
-        if self.mantissa.is_negative() {
-            None
-        } else {
-            self.mantissa.to_string().parse::<u128>().ok()
-        }
+        self.mantissa.try_to_u128()
     }
     /// Try to view mantissa as i128 (fails if too wide).
     #[inline]
     pub fn try_mantissa_i128(&self) -> Option<i128> {
-        self.mantissa.to_string().parse::<i128>().ok()
+        self.mantissa.inner().to_i128()
     }
     /// Return scale of number
     #[inline]
@@ -2160,17 +2138,27 @@ impl<'a> norito::core::DecodeFromSlice<'a> for Quantity {
         Ok((quantity, used))
     }
 }
-impl FastJsonWrite for Quantity {
-    fn write_json(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        json::write_json_display_to(self, out)
-    }
+// Numeric wrappers have distinct validation rules, but their JSON output is
+// exactly the inner scalar, including how it writes to a bounded sink.
+macro_rules! impl_numeric_json_writer {
+    ($wrapper:ty) => {
+        impl norito::json::FastJsonWrite for $wrapper {
+            fn write_json(&self, out: &mut String) {
+                self.0.write_json(out);
+            }
+
+            fn write_json_to(
+                &self,
+                out: &mut dyn norito::json::JsonWriteSink,
+            ) -> Result<(), norito::json::BoundedJsonError> {
+                self.0.write_json_to(out)
+            }
+        }
+    };
 }
+pub(crate) use impl_numeric_json_writer;
+
+impl_numeric_json_writer!(Quantity);
 impl JsonDeserialize for Quantity {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let mut preflight = *parser;
@@ -2479,17 +2467,7 @@ impl<'a> norito::core::DecodeFromSlice<'a> for XorQuantity {
         Ok((value, used))
     }
 }
-impl FastJsonWrite for XorQuantity {
-    fn write_json(&self, out: &mut String) {
-        self.0.write_json(out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        self.0.write_json_to(out)
-    }
-}
+impl_numeric_json_writer!(XorQuantity);
 impl JsonDeserialize for XorQuantity {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let quantity = Quantity::json_deserialize(parser)?;
@@ -3114,7 +3092,7 @@ impl<'a> DeserializePayload<'a> for Numeric {
 }
 impl FastJsonWrite for Numeric {
     fn write_json(&self, out: &mut String) {
-        json::write_json_string(&self.to_string(), out);
+        json::write_json_unbounded(self, out);
     }
     fn write_json_to(
         &self,
@@ -3125,53 +3103,38 @@ impl FastJsonWrite for Numeric {
 }
 impl JsonDeserialize for Numeric {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        let parsed = value
-            .parse::<Numeric>()
-            .map_err(|err| json::Error::InvalidField {
-                field: "numeric".into(),
-                message: format!("invalid numeric `{value}`: {err}"),
-            })?;
-        if parsed.to_string() != value {
-            return Err(json::Error::InvalidField {
-                field: "numeric".into(),
-                message: format!("noncanonical numeric `{value}`"),
-            });
-        }
-        Ok(parsed)
+        crate::json::parse_canonical_number(&parser.parse_string()?, "numeric")
     }
 }
 impl From<u32> for Numeric {
     fn from(value: u32) -> Self {
-        Self::new(BigInt::from(i128::from(value)), 0)
+        Self::new(value, 0)
     }
 }
 impl From<u64> for Numeric {
     fn from(value: u64) -> Self {
-        Self::new(BigInt::from(i128::from(value)), 0)
+        Self::new(value, 0)
     }
 }
 impl From<i64> for Numeric {
     fn from(value: i64) -> Self {
-        Self::new(BigInt::from(i128::from(value)), 0)
+        Self::new(value, 0)
     }
 }
 impl TryFrom<Numeric> for u32 {
     type Error = TryFromNumericError;
     fn try_from(value: Numeric) -> Result<Self, Self::Error> {
-        value
-            .to_string()
-            .parse::<u32>()
-            .map_err(|_| TryFromNumericError)
+        u32::try_from(u64::try_from(value)?).map_err(|_| TryFromNumericError)
     }
 }
 impl TryFrom<Numeric> for u64 {
     type Error = TryFromNumericError;
     fn try_from(value: Numeric) -> Result<Self, Self::Error> {
-        value
-            .to_string()
-            .parse::<u64>()
-            .map_err(|_| TryFromNumericError)
+        // Canonical integers have scale zero, including normalized zero.
+        if value.scale != 0 {
+            return Err(TryFromNumericError);
+        }
+        value.mantissa.try_to_u64().ok_or(TryFromNumericError)
     }
 }
 impl Ord for Numeric {
