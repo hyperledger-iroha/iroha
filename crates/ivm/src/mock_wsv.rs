@@ -3392,7 +3392,7 @@ impl IVMHost for WsvHost {
                 Ok(Self::json_gas(input_len, body.len()))
             }
             crate::syscalls::SYSCALL_JSON_OBJECT => {
-                let out_json = Json::from(njson::Value::Object(njson::Map::new()));
+                let out_json = crate::json::empty_object()?;
                 let body = encode_canonical_norito(&out_json)?;
                 let mut out = Vec::with_capacity(7 + body.len() + 32);
                 out.extend_from_slice(&(PointerType::Json as u16).to_be_bytes());
@@ -3432,44 +3432,34 @@ impl IVMHost for WsvHost {
                 let json: Json = decode_canonical_norito(json_tlv.payload)
                     .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
                 let mut input_len = json_tlv.payload.len().saturating_add(key_tlv.payload.len());
-                let value: njson::Value = crate::json::json_attempt(|| json.try_into_any_norito())?;
-                let mut obj = match value {
-                    njson::Value::Object(map) => map,
-                    _ => return Err(VMError::Trap(VmTrap::DecodeError)),
-                };
-                let key_name: Name = decode_canonical_norito(key_tlv.payload)
-                    .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
-                let field = match number {
-                    crate::syscalls::SYSCALL_JSON_SET_I64 => {
-                        input_len = input_len.saturating_add(core::mem::size_of::<i64>());
-                        njson::Value::from(vm.public_register(12)? as i64)
-                    }
-                    crate::syscalls::SYSCALL_JSON_SET_ACCOUNT_ID => {
-                        let value_addr = crate::core_host::CoreHost::resolve_code_tlv_addr(
-                            vm,
-                            vm.public_register(12)?,
-                        );
-                        let value_tlv = vm.public_tlv(value_addr)?;
-                        if value_tlv.type_id != PointerType::AccountId {
-                            return Err(VMError::Trap(VmTrap::NoritoInvalid));
+                let out_json =
+                    crate::json::set_object_field(&json, key_tlv.payload, || match number {
+                        crate::syscalls::SYSCALL_JSON_SET_I64 => {
+                            input_len = input_len.saturating_add(core::mem::size_of::<i64>());
+                            Ok(njson::Value::from(vm.public_register(12)? as i64))
                         }
-                        if !pointer_abi::is_type_allowed_for_policy(policy, value_tlv.type_id) {
-                            return Err(VMError::Trap(VmTrap::AbiTypeNotAllowed {
-                                abi: vm.quote().abi_version(),
-                                type_id: value_tlv.type_id as u16,
-                            }));
+                        crate::syscalls::SYSCALL_JSON_SET_ACCOUNT_ID => {
+                            let value_addr = crate::core_host::CoreHost::resolve_code_tlv_addr(
+                                vm,
+                                vm.public_register(12)?,
+                            );
+                            let value_tlv = vm.public_tlv(value_addr)?;
+                            if value_tlv.type_id != PointerType::AccountId {
+                                return Err(VMError::Trap(VmTrap::NoritoInvalid));
+                            }
+                            if !pointer_abi::is_type_allowed_for_policy(policy, value_tlv.type_id) {
+                                return Err(VMError::Trap(VmTrap::AbiTypeNotAllowed {
+                                    abi: vm.quote().abi_version(),
+                                    type_id: value_tlv.type_id as u16,
+                                }));
+                            }
+                            input_len = input_len.saturating_add(value_tlv.payload.len());
+                            let account: AccountId = decode_canonical_norito(value_tlv.payload)
+                                .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
+                            Ok(njson::Value::from(account.to_string()))
                         }
-                        input_len = input_len.saturating_add(value_tlv.payload.len());
-                        let account: AccountId = decode_canonical_norito(value_tlv.payload)
-                            .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
-                        njson::Value::from(account.to_string())
-                    }
-                    _ => return Err(VMError::Trap(VmTrap::UnknownSyscall(number))),
-                };
-                obj.insert(key_name.to_string(), field);
-                let out_json = crate::json::json_attempt(|| {
-                    Json::from_norito_value_ref(&njson::Value::Object(obj))
-                })?;
+                        _ => Err(VMError::Trap(VmTrap::UnknownSyscall(number))),
+                    })?;
                 let body = encode_canonical_norito(&out_json)?;
                 let mut out = Vec::with_capacity(7 + body.len() + 32);
                 out.extend_from_slice(&(PointerType::Json as u16).to_be_bytes());

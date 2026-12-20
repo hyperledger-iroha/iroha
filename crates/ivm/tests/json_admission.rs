@@ -3,7 +3,11 @@ use iroha_crypto::Hash;
 use iroha_data_model::account::AccountId;
 use iroha_model_base::name::Name;
 use iroha_primitives::json::Json;
-use ivm::{CoreHost, IVM, IVMHost, PointerType, VMError, syscalls};
+use ivm::{
+    CoreHost, IVM, IVMHost, PointerType, VMError,
+    mock_wsv::{MockWorldStateView, WsvHost},
+    syscalls,
+};
 use ivm_abi::error::{VmDeferral, VmTrap};
 use norito::core::{DecodeLimits, with_decode_limits_scope};
 
@@ -30,13 +34,60 @@ fn machine(json: &[u8]) -> IVM {
     vm
 }
 
-#[test]
-fn account_getter_returns_the_framed_commitment() {
-    let account = AccountId::new(
+fn owner() -> AccountId {
+    AccountId::new(
         "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
             .parse()
             .unwrap(),
-    );
+    )
+}
+
+#[test]
+fn both_hosts_defer_the_empty_object_writer_and_retry_before_setting_an_account() {
+    fn check(host: &mut impl IVMHost) {
+        let mut vm = IVM::new(1_000_000);
+        let limits = DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        let before = vm.register(10);
+        let refused = with_decode_limits_scope(limits, || {
+            host.syscall(syscalls::SYSCALL_JSON_OBJECT, &mut vm)
+        });
+        assert!(matches!(
+            refused,
+            Err(VMError::Deferred(VmDeferral::DecodeDeferred(_)))
+        ));
+        assert_eq!(vm.register(10), before);
+        host.syscall(syscalls::SYSCALL_JSON_OBJECT, &mut vm)
+            .unwrap();
+        let key = norito::encode_canonical(&"owner".parse::<Name>().unwrap()).unwrap();
+        let account = owner();
+        let name = input(&mut vm, PointerType::Name, &key);
+        let value = input(
+            &mut vm,
+            PointerType::AccountId,
+            &norito::encode_canonical(&account).unwrap(),
+        );
+        vm.set_register(11, name);
+        vm.set_register(12, value);
+        host.syscall(syscalls::SYSCALL_JSON_SET_ACCOUNT_ID, &mut vm)
+            .unwrap();
+        let output = vm.validate_tlv(vm.register(10)).unwrap();
+        assert_eq!(output.type_id, PointerType::Json);
+        let expected = Json::from_raw_json(format!(r#"{{"owner":"{account}"}}"#)).unwrap();
+        assert_eq!(
+            output.payload,
+            norito::encode_canonical(&expected).unwrap().as_slice()
+        );
+    }
+    check(&mut CoreHost::new());
+    check(&mut WsvHost::new_with_subject(
+        MockWorldStateView::new(),
+        owner(),
+    ));
+}
+
+#[test]
+fn account_getter_returns_the_framed_commitment() {
+    let account = owner();
     let json = Json::from_raw_json(format!(r#"{{"owner":"{account}"}}"#)).unwrap();
     let mut vm = machine(&norito::encode_canonical(&json).unwrap());
     ivm::json::typed_getter(
