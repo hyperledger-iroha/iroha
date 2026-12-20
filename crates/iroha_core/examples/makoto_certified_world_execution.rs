@@ -16,6 +16,8 @@ mod application;
 mod contract_state;
 #[path = "makoto_world_support/contract_verifier_tables.rs"]
 mod contract_verifier_tables;
+#[path = "makoto_world_support/decision.rs"]
+mod decision;
 #[path = "makoto_world_support/genesis_anchor.rs"]
 mod genesis_anchor;
 #[path = "makoto_round_support/genesis_world.rs"]
@@ -1313,26 +1315,6 @@ fn capture_executables<'a>(
             Ok(_) => 1,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
-                    iroha_data_model::ValidationFail::InstructionFailed(
-                        iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
-                            reason,
-                        ),
-                    ),
-                ),
-            )) if &**reason == "insufficient fee custody balance" => 130,
-            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
-                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
-                    iroha_data_model::ValidationFail::InstructionFailed(
-                        iroha_data_model::isi::error::InstructionExecutionError::Repetition(error),
-                    ),
-                ),
-            )) if *error.instruction() == iroha_data_model::isi::InstructionType::Register
-                && matches!(error.id, iroha_data_model::id::IdBox::AccountId(_)) =>
-            {
-                131
-            }
-            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
-                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
                 ),
             )) if &**reason == "account registration cannot seed reserved native metadata" => 132,
@@ -1363,15 +1345,6 @@ fn capture_executables<'a>(
                     ),
                 ),
             )) => 144,
-            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
-                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
-                    iroha_data_model::ValidationFail::InstructionFailed(
-                        iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
-                            reason,
-                        ),
-                    ),
-                ),
-            )) if &**reason == "asset mint amount must be non-zero" => 145,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::InstructionFailed(
@@ -1594,6 +1567,13 @@ fn capture_executables<'a>(
             {
                 181
             }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(error),
+                ),
+            )) => decision::instruction_failure(error).ok_or_else(|| {
+                format!("unexpected certified instruction failure at {height}/{index}: {error:?}")
+            })?,
             other => {
                 return Err(
                     format!("unexpected certified result at {height}/{index}: {other:?}").into(),
