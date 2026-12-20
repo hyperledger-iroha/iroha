@@ -56,12 +56,7 @@ impl<'a> SyscallQuote<'a> {
     }
 
     pub(super) fn check_register_index(self, index: usize) -> Result<(), VMError> {
-        if index
-            >= match self.vm.engine() {
-                crate::IvmEngine::C10 => crate::parallel::REGISTER_COUNT,
-                crate::IvmEngine::Baseline => crate::registers::BASELINE_REGISTER_COUNT,
-            }
-        {
+        if index >= crate::parallel::REGISTER_COUNT {
             return Err(VMError::Trap(VmTrap::RegisterOutOfBounds));
         }
         Ok(())

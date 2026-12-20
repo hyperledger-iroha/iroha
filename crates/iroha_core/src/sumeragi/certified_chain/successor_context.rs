@@ -24,7 +24,10 @@ pub struct SuccessorContextPreparation {
     parent: Option<Parent>,
     portable_parent: Option<iroha_data_model::sumeragi_finality::VerifiedPortableCheckpointV1>,
     genesis_authentication: Option<OriginalGenesisRead>,
+    // An offer occupies the same slot as a normal genesis read. It cannot become a
+    // selected acquisition until this successor checks the original parent link.
     genesis: Option<Carrier>,
+    offered_genesis_len: Option<usize>,
     authenticated: Option<(Hash32, SumeragiRootScope)>,
     original: Option<Original>,
     continuation: schedule::continuation::ContinuationPreparation,
@@ -127,6 +130,15 @@ impl Original {
 }
 
 impl Carrier {
+    fn adopt(
+        (acquisition, body): (&NativeCarrierAcquisition<'static>, &MeasuredBlockWire),
+    ) -> Option<Self> {
+        Some(Self {
+            acquisition: acquisition.adopt_delivered(usize::MAX)?,
+            body: Some(body.clone()),
+        })
+    }
+
     fn new(original: &Original, height: u64, hash: HashOf<IrohaHeader>) -> Attempt<Self> {
         let index = usize::try_from(height)
             .ok()
@@ -159,28 +171,23 @@ impl Carrier {
 }
 
 impl SuccessorContextPreparation {
-    /// Adopt the parent body that the same attempt's parent-service preparation already read and
-    /// decoded from the parent's original slot, instead of reading and decoding that frame again.
-    ///
-    /// Only the carrier and its graph-bound measurements are adopted. `prepare` still
-    /// checks the original State cut, storage owner, height, hash and pool. It initializes
-    /// and links the parent frame itself and rechecks the slot on every later lend.
-    /// Nothing changes once the parent acquisition exists, and a portable cut discards
-    /// the adopted carrier.
+    /// Offer the parent and signed genesis bodies read by this attempt's parent service.
+    /// The successor checks its own cut, owner, pool and physical slots. It still initializes
+    /// and links the parent receipt and independently admits and authenticates genesis.
+    /// A portable cut discards both offers. A retry never replaces a started acquisition.
     pub(crate) fn adopt_parent(&mut self, donor: &super::ParentServicePreparation) {
-        if self.parent.is_some() || self.adopted_parent.is_some() {
+        if self.original.is_some() || self.adopted_parent.is_some() {
             return;
         }
-        let Some((acquisition, body)) = donor.completed_parent() else {
-            return;
-        };
-        let Some(acquisition) = acquisition.adopt_delivered(usize::MAX) else {
-            return;
-        };
-        self.adopted_parent = Some(Carrier {
-            body: Some(body.clone()),
-            acquisition,
-        });
+        self.adopted_parent = donor.completed_parent().and_then(Carrier::adopt);
+        if self.adopted_parent.is_some()
+            && let Some(genesis) = donor.completed_genesis()
+            && let Some(bytes) = genesis.0.original_bytes()
+            && let Some(carrier) = Carrier::adopt(genesis)
+        {
+            self.genesis = Some(carrier);
+            self.offered_genesis_len = Some(bytes.as_slice().len());
+        }
     }
 
     /// Complete original parent and signed-genesis work, then check the current proposal context.
@@ -214,6 +221,8 @@ impl SuccessorContextPreparation {
             if self.parent.is_some() {
                 return Err(unavailable(height));
             }
+            self.genesis = None;
+            self.offered_genesis_len = None;
             if self.portable_parent.is_none() {
                 self.portable_parent = Some(
                     super::portable_resume::portable_checkpoint_for_state(state)
@@ -237,7 +246,11 @@ impl SuccessorContextPreparation {
             });
             let carrier = match adopted {
                 Some(carrier) => carrier,
-                None => Carrier::new(original, height, original.tip.iroha_hash())?,
+                None => {
+                    self.genesis = None;
+                    self.offered_genesis_len = None;
+                    Carrier::new(original, height, original.tip.iroha_hash())?
+                }
             };
             self.parent = Some(Parent {
                 frame: AdmittedFrameRead::default(),
@@ -266,6 +279,22 @@ impl SuccessorContextPreparation {
         let genesis = if height == GENESIS_HEIGHT {
             parent.frame.committed().block().clone()
         } else {
+            // Check the codec context at the actual read, including after a parent
+            // receipt refusal. Once selected, even a partially read frame stays put.
+            if let Some(len) = self.offered_genesis_len.take()
+                && let Some(carrier) = &self.genesis
+                && (!norito::core::unmetered_encode_root()
+                    || norito::core::effective_decode_flags().is_some()
+                    || len as u64 > norito::core::max_archive_len()
+                    || !carrier.acquisition.matches_owner(
+                        &original.kura,
+                        GENESIS_HEIGHT,
+                        original.genesis,
+                        &original.budget,
+                    ))
+            {
+                self.genesis = None;
+            }
             if self.genesis.is_none() {
                 self.genesis = Some(Carrier::new(original, GENESIS_HEIGHT, original.genesis)?);
             }

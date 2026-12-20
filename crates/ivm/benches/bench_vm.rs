@@ -20,49 +20,44 @@ fn straight_line_program(instructions: usize) -> Vec<u8> {
 }
 fn bench_predecoded_runs(c: &mut Criterion) {
     use kotodama_lang::compiler::{Compiler, CompilerOptions};
-    for (name, options) in [
-        ("baseline", CompilerOptions::default()),
-        ("c10", CompilerOptions::c10()),
-    ] {
-        let profile = options.target_profile().unwrap();
-        let bytes = Compiler::new_with_options(options)
-            .compile_source("誓約 Bench { view fn answer() authorize(anyone) -> bool { true } }")
-            .unwrap();
-        let budget = iroha_allocation::AllocationBudget::new(16 * 1024 * 1024);
-        let prepare = || {
-            ivm::prepare_contract_with_memory_budget_for_profile(&bytes, &budget, profile).unwrap()
-        };
-        let contract = prepare();
-        let loaded = || {
-            let mut vm = IVM::new(u64::MAX);
-            vm.load_prepared(&contract).unwrap();
-            vm.select_entrypoint("answer").unwrap();
-            vm
-        };
-        let mut check = loaded();
-        check.run().unwrap();
-        assert_eq!(check.public_call_result_word(0).unwrap(), 1);
-        let mut group = c.benchmark_group(format!("ivm_{name}"));
-        group.bench_function("cold_contract_preparation", |b| {
-            b.iter_batched(|| (), |()| prepare(), BatchSize::PerIteration)
-        });
-        let code = &bytes[ProgramMetadata::parse_for_profile(&bytes, profile)
-            .unwrap()
-            .code_offset..];
-        let mut cache = ivm::ivm_cache::IvmCache::new(1);
-        let primed = cache.get_or_predecode(code).unwrap();
-        assert_eq!(
-            primed.as_ptr(),
-            cache.get_or_predecode(code).unwrap().as_ptr()
-        );
-        group.bench_function("decoded_cache_hit", |b| {
-            b.iter(|| cache.get_or_predecode(code).unwrap())
-        });
-        group.bench_function("prepared_execution", |b| {
-            b.iter_batched_ref(loaded, |vm| vm.run().unwrap(), BatchSize::PerIteration)
-        });
-        group.finish();
-    }
+    let options = CompilerOptions::default();
+    let profile = options.target_profile();
+    let bytes = Compiler::new_with_options(options)
+        .compile_source("誓約 Bench { view fn answer() authorize(anyone) -> bool { true } }")
+        .unwrap();
+    let budget = iroha_allocation::AllocationBudget::new(16 * 1024 * 1024);
+    let prepare =
+        || ivm::prepare_contract_with_memory_budget_for_profile(&bytes, &budget, profile).unwrap();
+    let contract = prepare();
+    let loaded = || {
+        let mut vm = IVM::new(u64::MAX);
+        vm.load_prepared(&contract).unwrap();
+        vm.select_entrypoint("answer").unwrap();
+        vm
+    };
+    let mut check = loaded();
+    check.run().unwrap();
+    assert_eq!(check.public_call_result_word(0).unwrap(), 1);
+    let mut group = c.benchmark_group("ivm_c10");
+    group.bench_function("cold_contract_preparation", |b| {
+        b.iter_batched(|| (), |()| prepare(), BatchSize::PerIteration)
+    });
+    let code = &bytes[ProgramMetadata::parse_for_profile(&bytes, profile)
+        .unwrap()
+        .code_offset..];
+    let mut cache = ivm::ivm_cache::IvmCache::new(1);
+    let primed = cache.get_or_predecode(code).unwrap();
+    assert_eq!(
+        primed.as_ptr(),
+        cache.get_or_predecode(code).unwrap().as_ptr()
+    );
+    group.bench_function("decoded_cache_hit", |b| {
+        b.iter(|| cache.get_or_predecode(code).unwrap())
+    });
+    group.bench_function("prepared_execution", |b| {
+        b.iter_batched_ref(loaded, |vm| vm.run().unwrap(), BatchSize::PerIteration)
+    });
+    group.finish();
 }
 fn bench_straight_line_runs(c: &mut Criterion) {
     for (name, instructions) in [

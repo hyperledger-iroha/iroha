@@ -1,4 +1,5 @@
 import Iroha.Core.Catalog
+import Iroha.Isi.Registry.DeferredCapture
 import Std.Data.TreeMap
 
 /-! Contract artifact tables, ordered read-only checks, and submission authority. -/
@@ -30,47 +31,52 @@ structure Manifest where
   provenance : Option (Nat × Nat)
   deriving BEq, DecidableEq, Inhabited
 
-/-- The read-only projections needed for profile selection and code admission. -/
+/-- Contract admission uses the ordinary ABI V1 policy or the selected lifecycle policy.
+The descriptor-owned generic carrier never admits a deployed contract. -/
 inductive Profile where
-  | baseline | c10 | lifecycle
+  | abiV1 | lifecycle
   deriving BEq, DecidableEq, Inhabited
 
 structure Host where
   version : Nat
   abiHash : Nat
+  metering : Nat
   deriving Inhabited
 
-inductive Restriction where
-  | deprecated (height : Nat)
-  | closed (height : Nat)
-  | completionOnly (height : Nat)
-  | disabled (height : Nat)
-
-def Restriction.openAt (height : Nat) : Restriction → Bool
-  | .deprecated _ => true
-  | .closed fromHeight | .completionOnly fromHeight | .disabled fromHeight => height < fromHeight
-
 structure Runtime where
-  /-- Selected service table, projected to the exact C10 compiled service and closure hash. -/
+  /-- The selected service governs registration and result encoding. -/
   c10ServicesProfiles : List Nat
-  servicesProfile : Nat
-  active : List Nat
+  selection : Registry.DeferredCapture.Selection
+  /-- Implementations mapped to the native IVM_C10 module by the release catalog. -/
+  c10Implementations : List Nat
   hosts : Nat → Option Host
-  restriction : Nat → Option Restriction
-  height : Nat
-  c10HostId : Nat
+  hostId : Profile → Nat
   abiHash : Profile → Nat
+  metering : Nat
 
-def Runtime.service (r : Runtime) := r.c10ServicesProfiles.contains r.servicesProfile
+def Runtime.service (r : Runtime) := r.c10ServicesProfiles.contains r.selection.services
+
+def codeWire := "iroha.smart_contract.code.c10.register.v1"
+def triggerWire := "iroha.trigger.c10.register.v1"
+
+/-- Direct registration follows dispatch, which has already checked completion authority. -/
+def Runtime.c10Binding (r : Runtime) (wire : String) : Option Registry.DeferredCapture.Binding := do
+  guard r.service
+  let b ← Registry.DeferredCapture.bindFor r.selection wire
+  guard (r.c10Implementations.contains b.implementation)
+  return b
+
+/-- Activation and nested trigger installation create new work without a registration envelope. -/
+def Runtime.newC10Registration (r : Runtime) (wire : String) (height : UInt64) : Bool :=
+  (r.c10Binding wire).any fun b =>
+    r.selection.restrictions.all fun x =>
+      !((x.id == b.interface || x.id == b.implementation) && Registry.DeferredCapture.blocked x height)
+
+def Runtime.c10HostId (r : Runtime) := r.hostId .abiV1
 
 def Runtime.activates (r : Runtime) (p : Profile) (id : Nat) : Bool :=
-  (p != .c10 || (id == r.c10HostId && r.service)) &&
-  (r.hosts id).any (fun h => h.version == 1 && h.abiHash == r.abiHash p)
-
-/-- New work has no completion exemption. C10 ABI V1 names one exact host definition. -/
-def Runtime.c10Open (r : Runtime) : Bool :=
-  r.active.any (r.activates .c10) &&
-  (r.restriction r.c10HostId).all (Restriction.openAt r.height)
+  id == r.hostId p && (r.hosts id).any (fun h =>
+    h.version == 1 && h.abiHash == r.abiHash p && h.metering == r.metering)
 
 structure Verified where
   cycles : Nat
@@ -112,10 +118,23 @@ structure State where
 
 def cap (s : State) := s.capParameter.getD (16 * 1024 * 1024)
 
+/-- Only an exact, active lifecycle definition selects its named policy. All other
+headers reach the ordinary ABI V1 verifier, which still authenticates the hash. -/
 def profile (s : State) (b : Bytes) : Profile :=
-  ([Profile.lifecycle, .c10].find? fun p =>
-    s.verify.advertisedHash b == some (s.runtime.abiHash p) &&
-    s.runtime.active.any (s.runtime.activates p)).getD .baseline
+  if s.verify.advertisedHash b == some (s.runtime.abiHash .lifecycle) &&
+      s.runtime.selection.active.any (s.runtime.activates .lifecycle) then .lifecycle else .abiV1
+
+/-- The common header binds the selected host policy. Only a ZK trace declares a
+positive bound. Static admission also authenticates an upgrade's predecessor. -/
+def State.admit (s : State) (p : Profile) (b : Bytes) : Option Verified := do
+  guard (s.verify.advertisedHash b == some (s.runtime.abiHash p))
+  let v ← s.verify.artifact p s.budget b
+  guard (v.zk == decide (0 < v.cycles))
+  return v
+
+/-- Upload, manifest registration and activation each use the current committed ceiling. -/
+def State.allowsTrace (s : State) (v : Verified) : Bool :=
+  !v.zk || v.cycles ≤ s.cycleCeiling
 
 def inUse (s : State) (k : Artifact) : Bool := s.instances.contains (some k.space, k.hash)
 

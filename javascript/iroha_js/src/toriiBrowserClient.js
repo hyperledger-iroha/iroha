@@ -199,6 +199,7 @@ const TRANSACTION_STATUS_POLL_OPTION_KEYS = new Set([
   "intervalMs",
   "timeoutMs",
   "maxAttempts",
+  "onStatus",
 ]);
 const SUBMIT_TRANSACTION_AND_WAIT_OPTION_KEYS = new Set([
   ...TRANSACTION_STATUS_POLL_OPTION_KEYS,
@@ -332,17 +333,24 @@ function normalizeTransactionStatusScope(value, context) {
 }
 
 function normalizeTransactionPollOptions(opts) {
+  const { timeoutMs: timeout, maxAttempts: attempts, onStatus } = opts;
+  if (onStatus != null && typeof onStatus !== FIELD_FUNCTION) {
+    rejectType("waitForTransactionStatus.onStatus must be a function");
+  }
   const intervalMs = normalizeOffset(opts.intervalMs, "waitForTransactionStatus.intervalMs", 250);
-  const timeoutMs = normalizePositiveInteger(opts.timeoutMs, "waitForTransactionStatus.timeoutMs", 60_000);
-  const maxAttempts = normalizePositiveInteger(
-    opts.maxAttempts,
+  // Nexus forwards null for disabled limits. Only an omitted option gets a default.
+  const timeoutMs = timeout === null ? null
+    : normalizePositiveInteger(timeout, "waitForTransactionStatus.timeoutMs", 60_000);
+  const maxAttempts = attempts === null ? null : normalizePositiveInteger(
+    attempts,
     "waitForTransactionStatus.maxAttempts",
-    Math.max(1, Math.ceil(timeoutMs / Math.max(1, intervalMs))),
+    timeoutMs === null ? null : Math.max(1, Math.ceil(timeoutMs / Math.max(1, intervalMs))),
   );
   return {
     intervalMs,
     timeoutMs,
     maxAttempts,
+    onStatus,
     signal: followAbortSignal(opts.signal),
     headers: opts.headers === undefined ? undefined : { ...opts.headers },
   };
@@ -1061,7 +1069,8 @@ function normalizeMultisigProposalsResolveBody(value, context) {
 }
 
 function responseStatus(response) {
-  if (typeof response?.status === "number") return response.status;
+  const status = response?.status;
+  if (typeof status === "number") return status;
   return response?.ok === true ? 200 : 0;
 }
 
@@ -2083,7 +2092,7 @@ export class ToriiBrowserClient {
         if (typeof normalizedOptions.responseObserver !== FIELD_FUNCTION) {
           rejectType(`${method} ${path} responseObserver${TEXT_MUST_BE_A_2}function`);
         }
-        normalizedOptions.responseObserver(response);
+        normalizedOptions.responseObserver(response, status);
       }
       if (status === 404 && normalizedOptions.readNotFound !== undefined) {
         return await normalizedOptions.readNotFound(response, signal);
@@ -2346,8 +2355,8 @@ export class ToriiBrowserClient {
       successStatuses: [200, 404],
       maximumBodyBytes: PIPELINE_RESPONSE_MAX_BYTES,
       expectedEndpoint: "transaction status",
-      responseObserver: (response) => {
-        if (response.status !== 200) return;
+      responseObserver: (response, status) => {
+        if (status !== 200) return;
         requireNoRejectionCode((name) => response.headers?.get?.(name), context);
         if (!isExactJsonMediaType(response.headers?.get?.("content-type"))) {
           rejectType(`${context} must use application/json`);
@@ -2360,7 +2369,9 @@ export class ToriiBrowserClient {
           `${context} HTTP 404`,
           signal,
         );
-        assertPipelineTransactionStatusMiss(text, response.headers.get("content-type"), hash, scope);
+        assertPipelineTransactionStatusMiss(
+          text, response.headers.get("content-type"), hash, scope, response.headers.get("x-iroha-reject-code"),
+        );
         return null;
       },
       jsonParser: (text) => {
@@ -2390,7 +2401,7 @@ export class ToriiBrowserClient {
     return pollPipelineTransactionStatus({
       ...pollOptions,
       subscribeAbort,
-      read: (signal) => this.getTransactionStatus(hash, { signal, scope: "global", headers }),
+      client: this, hash, headers,
       classify: (payload) => classifyGlobalPipelineStatusEnvelope(
         payload, hash, "pipeline transaction status",
       ),
@@ -2468,6 +2479,7 @@ export class ToriiBrowserClient {
       expectedEndpoint: "node capabilities",
       maximumBodyBytes: NODE_CAPABILITIES_JSON_MAX_BYTES,
       responseObserver: (response) => {
+        requireNoRejectionCode((name) => response.headers?.get?.(name), "node capabilities");
         if (!isExactJsonMediaType(response.headers?.get?.("content-type"))) {
           rejectType("node capabilities response must use application/json");
         }

@@ -53,12 +53,8 @@ pub enum VmTrapKind {
     UnsupportedProgramAbiVersion,
     MissingMaxCycles,
     MaxCyclesWithoutZk,
-    /// Baseline-engine header vector length above the ABI V1 maximum.
-    ProgramVectorLengthTooLarge,
     ArtifactAbiHashMismatch,
     GenericSyscallNotAllowed,
-    /// Baseline-engine `SETVL` or vector width outside the logical lane bound.
-    InvalidVectorLength,
     MissingHalt,
     PermissionDenied,
     ReentrantCall,
@@ -289,8 +285,7 @@ pub enum VMError {
     Deferred(VmDeferral),
 }
 
-// Baseline execution fixtures retain the original error diagnostic, including
-// the field name of every metering wrapper.
+// Keep the diagnostic field names of nested metering wrappers.
 struct TrapDebug<'a>(&'a VmTrap);
 
 impl fmt::Debug for TrapDebug<'_> {
@@ -375,8 +370,7 @@ pub enum VmTrap {
     DecodeError,
     /// An instruction word is not an admitted opcode.
     ///
-    /// The C10 engine reports the primary opcode byte (bits 31..24). The baseline engine keeps
-    /// its original value, the low 16 bits of the rejected word.
+    /// Carries the primary opcode byte (bits 31..24).
     InvalidOpcode(u16),
     UnknownSyscall(u32),
     /// Syscall number is reserved/known but not implemented by the current host build.
@@ -399,9 +393,7 @@ pub enum VmTrap {
     /// A C10 signed 64-bit register operation overflowed (`i64::MIN / -1`, `ABS(i64::MIN)` or a
     /// ceiling quotient beyond `i64::MAX`).
     ///
-    /// Internal to the C10 engine (numeric tag
-    /// [`crate::numeric::C10_REGISTER_INTEGER_OVERFLOW_TAG`]); the baseline engine reports these
-    /// operations as `AssertionFailed` and its wire numeric enum has no such tag.
+    /// See [`crate::numeric::C10_REGISTER_INTEGER_OVERFLOW_TAG`].
     RegisterIntegerOverflow,
     /// A numeric pointer envelope failed stable ABI validation.
     PointerAbiFault(PointerAbiFaultV1),
@@ -448,13 +440,6 @@ pub enum VmTrap {
         /// Declared, non-zero `max_cycles`.
         max_cycles: u64,
     },
-    /// A baseline-engine fixed header requests more logical vector lanes than ABI V1 permits.
-    ProgramVectorLengthTooLarge {
-        /// Declared vector length.
-        vector_length: u8,
-        /// Maximum accepted vector length.
-        max_allowed: u8,
-    },
     /// A self-describing artifact targets a different canonical ABI descriptor.
     ArtifactAbiHashMismatch {
         /// ABI descriptor hash required by the runtime.
@@ -467,17 +452,8 @@ pub enum VmTrap {
         /// Rejected syscall number.
         syscall: u32,
     },
-    /// A baseline-engine vector instruction selected an invalid logical vector length.
-    InvalidVectorLength {
-        /// Rejected logical lane count.
-        vector_length: usize,
-    },
     /// Program reached the end of the executable region without an explicit terminating syscall or HALT.
     MissingHalt,
-    /// A baseline-engine vector or 128-bit memory instruction ran without the header VECTOR bit.
-    VectorExtensionDisabled,
-    /// A baseline-engine ZK-helper instruction ran outside ZK mode.
-    ZkExtensionDisabled,
     NullifierAlreadyUsed,
     PermissionDenied,
     /// A nested invocation targeted an address already active in its ancestry.
@@ -566,16 +542,11 @@ impl VMError {
     /// Project only deterministic failures of a started invocation.
     ///
     /// Admission errors, application rejections and local host/resource failures
-    /// deliberately have no runtime fault value. The projection belongs to the engine that
-    /// raised the failure ([`crate::IvmEngine::fault_kind`]); this accessor has no profile
-    /// context and applies the engine of the interface profile, the frozen baseline.
-    // TODO: only tests call this accessor; consensus paths project with the engine of the VM
-    // that ran. Delete it once those tests name their engine.
+    /// have no execution fault value. For the service projection including register
+    /// overflow and control-flow violations, see [`crate::profile::c10_wire_fault_kind`].
     #[must_use]
     pub fn fault_kind(&self) -> Option<IvmFaultKindV1> {
-        crate::IvmProfileId::of_policy(crate::SyscallPolicy::AbiV1)
-            .engine()
-            .fault_kind(self)
+        crate::profile::executor_fault_kind(self)
     }
     /// Construct a metered `NotImplemented` error for a known syscall.
     #[must_use]
@@ -697,13 +668,6 @@ impl fmt::Display for VmTrap {
                 f,
                 "IVM program header declares trace bound {max_cycles} without ZK mode"
             ),
-            Self::ProgramVectorLengthTooLarge {
-                vector_length,
-                max_allowed,
-            } => write!(
-                f,
-                "IVM program vector length {vector_length} exceeds maximum {max_allowed}"
-            ),
             Self::ArtifactAbiHashMismatch { expected, actual } => write!(
                 f,
                 "contract artifact ABI hash mismatch (expected={}, actual={})",
@@ -714,12 +678,7 @@ impl fmt::Display for VmTrap {
                 f,
                 "syscall 0x{syscall:02x} is not allowed in a generic IVM program"
             ),
-            Self::InvalidVectorLength { vector_length } => {
-                write!(f, "invalid vector length {vector_length}")
-            }
             Self::MissingHalt => write!(f, "program terminated without HALT, EXIT, or ABORT"),
-            Self::VectorExtensionDisabled => write!(f, "vector extension not enabled"),
-            Self::ZkExtensionDisabled => write!(f, "zk extension not enabled"),
             Self::NullifierAlreadyUsed => write!(f, "nullifier already used"),
             Self::PermissionDenied => write!(f, "permission denied"),
             Self::ReentrantCall => write!(f, "contract address is already active"),
@@ -936,7 +895,7 @@ mod execution_deferral_tests {
     }
 
     #[test]
-    fn diagnostic_text_keeps_the_baseline_metering_and_local_cause() {
+    fn diagnostic_text_keeps_metering_and_local_cause() {
         let plain = VMError::Trap(VmTrap::OutOfGas);
         let retained = VMError::Trap(VmTrap::Metered {
             gas: 17,

@@ -6589,7 +6589,10 @@ pub(crate) mod valid {
             block: &SignedBlock,
             state_block: &StateBlock<'_>,
         ) -> Result<(), BlockValidationError> {
-            use crate::governance::parliament_anonymous::ballot_input::check_block_ballot_budget;
+            use crate::governance::parliament_anonymous::ballot_input::{
+                BallotBudgetErrorV1, check_block_ballot_budget,
+            };
+            use iroha_data_model::governance::anonymous_ballot::AnonymousBallotCodecErrorV1;
             let ballots = block
                 .network_entrypoints()
                 .filter_map(|entrypoint| match entrypoint {
@@ -6609,7 +6612,12 @@ pub(crate) mod valid {
                 ballots,
             )
             .map_err(|error| {
-                if error.is_local() {
+                if let BallotBudgetErrorV1::Unavailable(
+                    AnonymousBallotCodecErrorV1::DecodeUnavailable(original),
+                ) = error
+                {
+                    BlockValidationError::ExecutionDeferred(original.into())
+                } else if error.is_local() {
                     BlockValidationError::ExecutionDeferred(
                         ivm::error::ExecutionDeferral::VerifierArtifactsUnavailable.into(),
                     )
@@ -7738,11 +7746,10 @@ pub(crate) mod valid {
                 })?;
             }
             let start = Instant::now();
-            // Full input/control authority is checked by the caller. The State
-            // owner rechecks proposal/source bindings and owns every actual phase.
-            block
-                .validate_proposal_commitments()
-                .map_err(Self::execution_context_error)?;
+            // Carry the same exclusive proposal borrow through reservation,
+            // production and attachment. No phase can mutate its payload.
+            let proposal = iroha_data_model::block::OutputProposal::new(block);
+            let block = proposal.checked().map_err(Self::execution_context_error)?;
             // Authenticate the common offered parent proof before any overlay mutation.
             // Original source loss and decoder refusal remain local retry outcomes.
             let parent_service = if block.header().height().get() <= 2 {
@@ -7984,7 +7991,7 @@ pub(crate) mod valid {
                 .require_original_execution_recorder()
                 .map_err(Self::execution_context_error)?;
             let result = state_block
-                .execute_and_seal_ordinary_outputs_with_amx(block, genesis, finalize, amx_legs);
+                .execute_and_seal_ordinary_outputs_with_amx(proposal, genesis, finalize, amx_legs);
             let sealed_wire = result.map_err(|error| match error {
                 crate::state::ExecutionOutputSealError::Storage(error) => {
                     BlockValidationError::StateStorageAdmission(error)
@@ -8442,6 +8449,98 @@ pub(crate) mod valid {
         include!("block/parallel_account_profile_tests.rs");
         mod native_validation_tests {
             include!("block/native_validation_tests.rs");
+
+            #[test]
+            fn native_event_projection_matches_full_validation_before_witness_extraction() {
+                use crate::block::event::EventProducer;
+
+                let fixture = NativeValidationFixture::new();
+                let absent = KeyPair::from_seed(vec![0x7C; 32], Algorithm::Ed25519);
+                let rejected = fixture.chain.sign(
+                    &absent,
+                    [InstructionBox::from(Log::new(
+                        Level::INFO,
+                        "absent".to_owned(),
+                    ))],
+                    2_002,
+                );
+                let proposal = fixture.proposal(
+                    vec![fixture.transaction(2_001, None), rejected],
+                    fixture.cadence(),
+                );
+                let mut events = Vec::new();
+                let (valid, overlay) = fixture
+                    .validate(proposal)
+                    .unpack_native(|event| events.push(event))
+                    .unwrap();
+                assert!(valid.measured_execution_wire().is_some());
+                assert!(overlay.verified_valid_execution_output(&valid).is_ok());
+                assert_eq!(events, valid.produce_events().collect::<Vec<_>>());
+                assert_eq!(events.len(), 3);
+                let approved = |i| {
+                    valid
+                        .as_ref()
+                        .network_output_at(i)
+                        .unwrap()
+                        .1
+                        .result
+                        .is_ok()
+                };
+                assert!(approved(0));
+                assert!(!approved(1));
+
+                let mut metered = Vec::new();
+                let (mut valid, overlay) = norito::with_decode_limits_scope(
+                    norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+                    || {
+                        assert!(valid.measured_execution_wire().is_none());
+                        WithEvents::new(Ok::<_, Error>((valid, overlay)))
+                            .unpack_native(|event| metered.push(event))
+                            .unwrap()
+                    },
+                );
+                assert_eq!(metered, events);
+
+                // A changed body loses its measurement. It must still pass the complete
+                // Merkle validation before any event, even with the original overlay.
+                let mut header = valid.as_ref().header();
+                header.merkle_root = None;
+                valid.as_mut().replace_header_for_testing(header);
+                assert!(valid.measured_execution_wire().is_none());
+                assert!(valid.as_ref().validate_output_merkle_cache().is_err());
+                let replay = WithEvents::new(Ok::<_, Error>((valid, overlay)));
+                let _ = replay
+                    .unpack_native(|_| panic!("malformed body emitted a validation event"))
+                    .unwrap();
+            }
+
+            #[test]
+            fn native_event_projection_retains_authenticated_rejection_only() {
+                let fixture = NativeValidationFixture::new();
+                let mut tx = fixture.transaction(2_001, None);
+                tx.set_signature(fixture.transaction(2_002, None).signature().clone());
+                let proposal = fixture.proposal(vec![tx], fixture.cadence());
+                let (header, bytes) = fixture.header(&proposal);
+                let mut events = Vec::new();
+                assert!(
+                    fixture
+                        .validate_bound(proposal.clone(), &header, &bytes)
+                        .unpack_native(|event| events.push(event))
+                        .is_err()
+                );
+                assert!(matches!(
+                    events.as_slice(),
+                    [PipelineEventBox::Block(event)]
+                        if event.header == proposal.header()
+                            && event.status == BlockStatus::Rejected(Reason::TransactionValidationFailed)
+                ));
+                assert!(
+                    fixture
+                        .validate_bound(proposal, &header, &[])
+                        .unpack_native(|_| panic!("unbound proposal emitted a rejection"))
+                        .is_err()
+                );
+            }
         }
         include!("block/post_execution_tail_tests.rs");
         include!("block/sccp_call_site_tests.rs");
@@ -10362,6 +10461,28 @@ mod event {
             }
         }
     }
+    impl<'state, U>
+        WithEvents<Result<(ValidBlock, Box<StateBlock<'state>>), (U, Box<BlockValidationError>)>>
+    {
+        /// Collect validation events while the original attachment and its sealed overlay
+        /// are still together. Recheck the seal here before witness extraction. Finishing
+        /// independently checks it again when building the finality commitment.
+        pub(crate) fn unpack_native(
+            self,
+            emit: impl FnMut(PipelineEventBox),
+        ) -> Result<(ValidBlock, Box<StateBlock<'state>>), (U, Box<BlockValidationError>)> {
+            if self.1.is_none()
+                && let Ok((valid, overlay)) = &self.0
+                && norito::core::unmetered_encode_root()
+                && valid.measured_execution_wire().is_some()
+                && let Ok(verified) = overlay.verified_valid_execution_output(valid)
+            {
+                valid.produce_verified_events(&verified).for_each(emit);
+                return self.0;
+            }
+            self.unpack(emit)
+        }
+    }
     impl WithEvents<Result<iroha_data_model::block::BlockSignatures, SignatureVerificationError>> {
         pub fn unpack<F: FnMut(PipelineEventBox)>(
             self,
@@ -10403,12 +10524,7 @@ mod event {
         /// replaced since. The check is reused only for that exact allocation and only while no
         /// codec meter is active; otherwise the original validation runs. The events, their
         /// order and any logged refusal equal [`EventProducer::produce_events`].
-        #[expect(
-            dead_code,
-            reason = "The executor caller lands with block-fixed's move of event production to \
-                      Finishing (requests/validate-to-block-fixed-verified-events.md)"
-        )]
-        pub(crate) fn produce_verified_events<'a>(
+        fn produce_verified_events<'a>(
             &'a self,
             verified: &crate::state::VerifiedExecutionOutput<'_>,
         ) -> impl Iterator<Item = PipelineEventBox> + use<'a> {

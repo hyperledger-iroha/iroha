@@ -277,6 +277,24 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
         self.decode_original_body()
     }
 
+    /// A query always authenticates its own original slot and strictly decodes
+    /// the complete body. Only this decoder can project its immutable input.
+    pub(super) fn complete_query(
+        &mut self,
+        scope: Option<QueryWireScope>,
+    ) -> Result<QueryBlockWire, ExecutionAttemptError<ChainReadError>> {
+        if self.index.get() == 1 || self.decoded.is_some() || scope.is_none() {
+            return self.complete().map(QueryBlockWire::from);
+        }
+        let budget = self.budget.clone();
+        budget.with_deferred_refund_notifications(|_| {
+            self.read_original()?;
+            let body = self.decode_into(None, |checked, shell| checked.into_query(shell, scope))?;
+            self.delivered = true;
+            Ok(body)
+        })
+    }
+
     /// Deliver a receipt reader's original graph and measurements together. Genesis needs
     /// no receipt. A previously prepared bare graph cannot regain a checked wire borrow.
     pub(super) fn complete_measured(
@@ -298,13 +316,20 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
         budget.with_deferred_refund_notifications(|_| {
             let initial_read = self.source.is_none();
             self.read_original()?;
-            if initial_read
-                && let Some(kura) = parent
-                && let Some(resident) = kura.resident_parent(self.index)
-                && resident.hash() == self.expected
-                && resident.header().height().get() == self.index.get() as u64
+            // Use the same charged snapshot for a reuse miss and for the
+            // optional result comparison. Reopening the slot here would take
+            // the Kura lock and charge the caller for another header hash.
+            let fresh_parent = parent.filter(|_| initial_read).map(|kura| {
+                let resident = kura.resident_parent(self.index).filter(|body| {
+                    body.hash() == self.expected
+                        && body.header().height().get() == self.index.get() as u64
+                        && body.belongs_to(&self.budget)
+                });
+                (kura, resident)
+            });
+            if let Some((kura, Some(resident))) = &fresh_parent
                 && let Some(body) = kura.parent_frames.reuse_prepared(
-                    resident,
+                    resident.clone(),
                     self.bytes
                         .as_ref()
                         .expect("complete original frame")
@@ -315,7 +340,7 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
                 self.delivered = true;
                 return Ok(body);
             }
-            let body = self.decode_into(|checked, shell| match parent {
+            let body = self.decode_into(fresh_parent, |checked, shell| match parent {
                 Some(kura) => checked.into_measured_parent(shell, &kura.parent_frames),
                 None => checked.into_measured(shell),
             })?;
@@ -343,8 +368,9 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
     }
     fn decode_original_body(&mut self) -> Result<(), ExecutionAttemptError<ChainReadError>> {
         if self.decoded.is_none() {
-            self.decoded =
-                Some(self.decode_into(|checked, shell| shell.initialize(checked.into_block()))?);
+            self.decoded = Some(self.decode_into(None, |checked, shell| {
+                shell.initialize(checked.into_block())
+            })?);
         }
         Ok(())
     }
@@ -356,6 +382,7 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
     // retained funding; raw destination custody is not full-graph custody.
     fn decode_into<T>(
         &mut self,
+        fresh_parent: Option<(&Kura, Option<SharedSignedBlock>)>,
         finish: impl FnOnce(CheckedWire<'_>, ReservedSharedSignedBlock) -> T,
     ) -> Result<T, ExecutionAttemptError<ChainReadError>> {
         let height = self.index.get() as u64;
@@ -412,12 +439,17 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
             .as_ref()
             .expect("original complete native frame")
             .charged_source();
-        let result = CheckedWire::decode_prepared(
-            self.decoder
-                .as_mut()
-                .expect("original retained model decoder"),
-            source,
-        );
+        let decoder = self
+            .decoder
+            .as_mut()
+            .expect("original retained model decoder");
+        let result = match fresh_parent {
+            Some((kura, resident)) => {
+                kura.parent_frames
+                    .decode_prepared(height, decoder, source, resident.as_ref())
+            }
+            None => CheckedWire::decode_prepared(decoder, source),
+        };
         #[cfg(all(test, sumeragi_core_mutation = "HC467"))]
         if result.is_err() {
             self.decoder = None;

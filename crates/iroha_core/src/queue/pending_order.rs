@@ -26,6 +26,9 @@ pub(super) struct PendingOrderEntry {
     pub(super) frame: Hash,
     /// The budget the input counts against: the ordinary queue's or the ballot partition's.
     pub(super) partition: ResidentPartition,
+    /// The immutable signed input is exactly one ordinary asset transfer. Such an input
+    /// cannot require whole-window lookahead or a Queue exemption budget.
+    pub(super) plain_transfer: bool,
     /// Links in the gossip FIFO. They are present only while this admission is scheduled.
     pub(super) gossip: GossipLinks,
 }
@@ -45,6 +48,12 @@ pub(super) struct GossipLinks {
 pub(super) struct PendingOrderIndex {
     /// Incarnations increase with admission order, so key order is FIFO order.
     fifo: BTreeMap<u64, PendingOrderEntry>,
+    /// Disjoint ranges over that same FIFO. One integer per resident lets the global
+    /// proposer reach either partition without walking an attacker-sized prefix.
+    ordinary: BTreeSet<u64>,
+    ballots: BTreeSet<u64>,
+    /// Continuation past stale or not-yet-open ballots, independent of ordinary churn.
+    ballot_from: Option<u64>,
     /// `(deadline, incarnation)` of every entry with a finite expiry deadline.
     expiry: BTreeSet<(Duration, u64)>,
     /// Canonical frame digest of every entry, mapped to its incarnation.
@@ -53,8 +62,7 @@ pub(super) struct PendingOrderIndex {
     gossip_front: Option<NonZeroU64>,
     gossip_back: Option<NonZeroU64>,
     gossip_len: usize,
-    /// Advisory local sampling position: the first incarnation of the next bounded window.
-    /// It is never part of proposal validity. Any removal restarts sampling at the FIFO front.
+    /// Advisory local sampling position of the next ordinary or shared FIFO window.
     scan_from: Option<u64>,
 }
 
@@ -70,12 +78,16 @@ impl PendingOrderIndex {
         if let Some(deadline) = entry.expires_at {
             self.expiry.insert((deadline, incarnation));
         }
+        match entry.partition {
+            ResidentPartition::Ordinary => self.ordinary.insert(incarnation),
+            ResidentPartition::Ballot => self.ballots.insert(incarnation),
+        };
         self.frames.insert(entry.frame, incarnation);
         self.fifo.insert(incarnation, entry);
         true
     }
 
-    /// Remove the entry of one admission and restart advisory sampling at the FIFO front.
+    /// Remove the admission from both the common FIFO and its own proposal partition.
     pub(super) fn remove(&mut self, incarnation: u64) -> Option<PendingOrderEntry> {
         let mut entry = self.fifo.remove(&incarnation)?;
         let links = std::mem::take(&mut entry.gossip);
@@ -88,7 +100,20 @@ impl PendingOrderIndex {
         if self.frames.get(&entry.frame) == Some(&incarnation) {
             self.frames.remove(&entry.frame);
         }
-        self.scan_from = None;
+        match entry.partition {
+            ResidentPartition::Ordinary => {
+                self.ordinary.remove(&incarnation);
+                if self.ballots.is_empty() || self.ordinary.is_empty() {
+                    self.scan_from = None;
+                }
+            }
+            ResidentPartition::Ballot => {
+                self.ballots.remove(&incarnation);
+                if self.ballots.is_empty() {
+                    self.ballot_from = None;
+                }
+            }
+        }
         Some(entry)
     }
 
@@ -183,6 +208,11 @@ impl PendingOrderIndex {
         self.fifo.len()
     }
 
+    /// Count only published ballot admissions, excluding unfinished claims and retired readers.
+    pub(super) fn ballot_len(&self) -> usize {
+        self.ballots.len()
+    }
+
     /// Whether no input is resident.
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
@@ -210,25 +240,80 @@ impl PendingOrderIndex {
             .map(|entry| entry.hash)
     }
 
-    /// Take the next advisory window of at most `max` resident inputs in admission order.
+    /// Take the next advisory window of at most `max` resident inputs. A global
+    /// fill request with resident ballots samples each partition in admission
+    /// order using separate cursors. Removed incarnations advance naturally to
+    /// their successors, even when removals happen between every pair of scans.
     ///
-    /// Returns the window and whether further resident inputs follow it. The cursor always
-    /// stays after the last scanned input, so inputs admitted after a window that reached the
-    /// FIFO end are sampled next; only when nothing follows the cursor does sampling start
-    /// again at the front. A global proposer can request enough distinct entries to
-    /// fill its usable slots when the suffix alone is short. This does not move the
-    /// cursor again or arm another wake for the already visited prefix.
+    /// Returns the window, whether further resident inputs follow it and whether every
+    /// captured entry (including the wrapped prefix) is a plain transfer. In the common
+    /// FIFO path the cursor stays after the last scanned input, so later admissions
+    /// are sampled before wrapping to the front. A global proposer can request enough
+    /// distinct entries to fill its usable slots when the suffix alone is short.
+    /// This does not move the cursor again or arm another wake for the visited prefix.
     pub(super) fn next_window(
         &mut self,
         max: usize,
         fill_slots: usize,
-    ) -> (Vec<(u64, EntrypointHash)>, bool) {
+    ) -> (Vec<(u64, EntrypointHash)>, bool, bool) {
+        // SPEC: §13.4 HC1008 — the ordinary prefix cannot consume ballot lookahead.
+        if fill_slots != 0
+            && !self.ballots.is_empty()
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1008"))
+        {
+            let mut window = Vec::with_capacity(max.min(self.fifo.len()));
+            // A ballot page takes at most half the window and one fence chunk.
+            // The offer still checks eligibility and the original view's proof budget.
+            // Return unused lookahead to ordinary transactions in this very scan.
+            let ballot_limit = max.div_ceil(2).min(super::SELECTION_FENCE_CHUNK);
+            let mut append = |ids: &BTreeSet<u64>, cursor: &mut Option<u64>, limit: usize| {
+                // Capturing lookahead does not mean a block used it. Always
+                // revisit the oldest half, and rotate the rest past stale or
+                // differently routed inputs without letting churn reset it.
+                if ids.len() <= limit {
+                    window.extend(ids.iter().map(|&id| (id, self.fifo[&id].hash)));
+                    *cursor = None;
+                    return false;
+                }
+                let head = limit / 2;
+                let mut after_head = 0;
+                for &id in ids.iter().take(head) {
+                    window.push((id, self.fifo[&id].hash));
+                    after_head = id.saturating_add(1);
+                }
+                let limit = limit - head;
+                let start = cursor.take().unwrap_or_default().max(after_head);
+                let mut range = ids.range(start..);
+                let first = window.len();
+                for &id in range.by_ref().take(limit) {
+                    window.push((id, self.fifo[&id].hash));
+                }
+                *cursor = range.next().copied();
+                let more = cursor.is_some();
+                // A short suffix wraps without duplicate handles or a second wake.
+                let suffix = window.len() - first;
+                if suffix < limit {
+                    for &id in ids.range(after_head..start).take(limit - suffix) {
+                        window.push((id, self.fifo[&id].hash));
+                    }
+                    window[first..].rotate_left(suffix);
+                }
+                more
+            };
+            let ballot_more = append(&self.ballots, &mut self.ballot_from, ballot_limit);
+            let ordinary_more = append(
+                &self.ordinary,
+                &mut self.scan_from,
+                max - ballot_limit.min(self.ballots.len()),
+            );
+            return (window, ballot_more || ordinary_more, false);
+        }
         let start = self
             .scan_from
             .take()
             .filter(|first| self.fifo.range(*first..).next().is_some())
             .unwrap_or_default();
-        let (mut window, next) = self.window_from(start.., max);
+        let (mut window, next, mut transfers_only) = self.window_from(start.., max);
         self.scan_from = next.or_else(|| {
             window
                 .last()
@@ -243,30 +328,36 @@ impl PendingOrderIndex {
                 self.fifo
                     .range(..start)
                     .take(shortfall)
-                    .map(|(&incarnation, entry)| (incarnation, entry.hash)),
+                    .map(|(&incarnation, entry)| {
+                        transfers_only &= entry.plain_transfer;
+                        (incarnation, entry.hash)
+                    }),
             );
             window.rotate_left(suffix);
         }
-        (window, next.is_some())
+        (window, next.is_some(), transfers_only)
     }
 
     /// Inspect a caller's FIFO suffix without moving another builder's cursor.
     /// Removal of the first requested admission naturally advances to its successor.
+    /// Classify only captured inputs, excluding the continuation key.
     pub(super) fn window_from(
         &self,
         range: impl core::ops::RangeBounds<u64>,
         max: usize,
-    ) -> (Vec<(u64, EntrypointHash)>, Option<u64>) {
+    ) -> (Vec<(u64, EntrypointHash)>, Option<u64>, bool) {
         let mut window = Vec::with_capacity(max.min(self.fifo.len()));
         let mut next = None;
+        let mut transfers_only = true;
         for (&incarnation, entry) in self.fifo.range(range) {
             if window.len() == max {
                 next = Some(incarnation);
                 break;
             }
+            transfers_only &= entry.plain_transfer;
             window.push((incarnation, entry.hash));
         }
-        (window, next)
+        (window, next, transfers_only)
     }
 
     /// Resident inputs whose expiry deadline is not after `now`, earliest deadline first.
@@ -343,6 +434,7 @@ mod tests {
             expires_at: expires_at_ms.map(Duration::from_millis),
             frame: Hash::new([seed]),
             partition: ResidentPartition::Ordinary,
+            plain_transfer: false,
             gossip: GossipLinks::default(),
         }
     }
@@ -366,6 +458,71 @@ mod tests {
 
     fn hashes(window: &[(u64, EntrypointHash)]) -> Vec<u64> {
         window.iter().map(|(incarnation, _)| *incarnation).collect()
+    }
+
+    #[test]
+    fn global_partitions_advance_independently_through_a_saturated_prefix() {
+        let mut index = PendingOrderIndex::default();
+        for id in 1_u8..=9 {
+            let mut row = entry(id, None);
+            if id > 4 {
+                row.partition = ResidentPartition::Ballot;
+            }
+            assert!(index.insert(u64::from(id), row));
+        }
+        let (window, more, plain) = index.next_window(4, 2);
+        assert_eq!(
+            hashes(&window),
+            [5, 6, 1, 2],
+            "a saturated ordinary prefix cannot hide the ballot partition"
+        );
+        assert!(more && !plain);
+        // Releasing an ordinary input cannot hide ballots behind stale carriers.
+        index.remove(1).unwrap();
+        assert_eq!(hashes(&index.next_window(4, 2).0), [5, 7, 2, 3]);
+        // Releasing a ballot cannot restart the ordinary scan either.
+        index.remove(5).unwrap();
+        let (window, more, _) = index.next_window(4, 2);
+        assert_eq!(hashes(&window), [6, 8, 2, 4]);
+        assert!(more);
+        for id in 6..9 {
+            index.remove(id).unwrap();
+        }
+        let (window, more, _) = index.next_window(4, 2);
+        assert_eq!(hashes(&window), [9, 2, 3, 4]);
+        assert!(!more);
+        assert!(!index.insert(10, entry(9, None)), "duplicate frame");
+        assert_eq!(index.ordinary.len() + index.ballots.len(), index.len());
+        index.remove(9).unwrap();
+        assert!(index.ballots.is_empty());
+        assert_eq!(hashes(&index.next_window(4, 2).0), [2, 3, 4]);
+    }
+
+    #[test]
+    fn mixed_retries_keep_the_fifo_head_and_scan_past_churning_ballots() {
+        let mut index = PendingOrderIndex::default();
+        for id in 1_u64..=900 {
+            let mut row = entry(0, None);
+            row.frame = Hash::new(id.to_le_bytes());
+            row.hash = HashOf::from_untyped_unchecked(row.frame);
+            if id <= 514 {
+                row.partition = ResidentPartition::Ballot;
+            }
+            assert!(index.insert(id, row));
+        }
+        // Two packed slots can leave most of a 512-row lookahead untouched.
+        // The oldest admissions stay first. Even with a ballot released
+        // on every retry, the other half can reach past two stale pages.
+        for (released, first, last) in [(514, 129, 256), (513, 257, 384), (385, 129, 512)] {
+            index.remove(released).unwrap();
+            let (window, _, _) = index.next_window(512, 2);
+            let ids = hashes(&window);
+            assert_eq!(ids.len(), 512);
+            assert_eq!(&ids[..2], &[1, 2]);
+            assert_eq!((ids[128], ids[255]), (first, last));
+            assert_eq!(&ids[256..258], &[515, 516]);
+            assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        }
     }
 
     #[test]
@@ -550,17 +707,26 @@ mod tests {
     fn independent_scans_keep_their_position_through_competing_reads_and_removal() {
         let mut index = PendingOrderIndex::default();
         for seed in 1..=5 {
-            assert!(index.insert(u64::from(seed), entry(seed, None)));
+            let mut row = entry(seed, None);
+            row.plain_transfer = seed != 3;
+            assert!(index.insert(u64::from(seed), row));
+            index.schedule_gossip(u64::from(seed));
         }
-        assert_eq!(hashes(&index.next_window(2, 0).0), [1, 2]);
-        let (first, next) = index.window_from(0..=5, 2);
-        assert_eq!((hashes(&first), next), (vec![1, 2], Some(3)));
-        assert_eq!(hashes(&index.next_window(2, 0).0), [3, 4]);
+        // Admission 3 is outside both first pages. Its shape only matters to
+        // the following global page, which captures it before its removal.
+        let (global, more, plain) = index.next_window(2, 0);
+        assert_eq!((hashes(&global), more, plain), (vec![1, 2], true, true));
+        let (first, next, plain) = index.window_from(0..=5, 2);
+        assert_eq!((hashes(&first), next, plain), (vec![1, 2], Some(3), true));
+        let (global, more, plain) = index.next_window(2, 0);
+        assert_eq!((hashes(&global), more, plain), (vec![3, 4], true, false));
         assert!(index.remove(3).is_some());
         assert!(index.insert(6, entry(6, None)));
-        let (rest, next) = index.window_from(next.unwrap()..=5, 2);
-        assert_eq!((hashes(&rest), next), (vec![4, 5], None));
+        index.schedule_gossip(6);
+        let (rest, next, plain) = index.window_from(next.unwrap()..=5, 2);
+        assert_eq!((hashes(&rest), next, plain), (vec![4, 5], None, true));
         assert_eq!(hashes(&index.next_window(2, 0).0), [1, 2]);
+        assert_eq!(index.gossip_window(&mut [0; 6]), &[1, 2, 4, 5, 6]);
     }
 
     #[test]
@@ -569,26 +735,26 @@ mod tests {
         for seed in 1..=5 {
             assert!(index.insert(u64::from(seed), entry(seed, None)));
         }
-        let (first, more) = index.next_window(2, 0);
+        let (first, more, _) = index.next_window(2, 0);
         assert_eq!((hashes(&first), more), (vec![1, 2], true));
-        let (second, more) = index.next_window(2, 0);
+        let (second, more, _) = index.next_window(2, 0);
         assert_eq!((hashes(&second), more), (vec![3, 4], true));
-        let (third, more) = index.next_window(2, 0);
+        let (third, more, _) = index.next_window(2, 0);
         assert_eq!((hashes(&third), more), (vec![5], false));
-        let (wrapped, more) = index.next_window(2, 0);
+        let (wrapped, more, _) = index.next_window(2, 0);
         assert_eq!(
             (hashes(&wrapped), more),
             (vec![1, 2], true),
             "an exhausted window restarts at the FIFO front"
         );
         assert!(index.remove(1).is_some());
-        let (restarted, more) = index.next_window(2, 0);
+        let (restarted, more, _) = index.next_window(2, 0);
         assert_eq!(
             (hashes(&restarted), more),
             (vec![2, 3], true),
             "removal restarts sampling at the oldest resident input"
         );
-        let (all, more) = index.next_window(usize::MAX, 0);
+        let (all, more, _) = index.next_window(usize::MAX, 0);
         assert_eq!((hashes(&all), more), (vec![4, 5], false));
         assert_eq!(index.next_window(usize::MAX, 0).0.len(), 4);
     }
@@ -597,21 +763,39 @@ mod tests {
     fn a_window_that_reached_the_end_continues_with_inputs_admitted_after_it() {
         let mut index = PendingOrderIndex::default();
         assert!(index.insert(1, entry(1, None)));
-        let (first, more) = index.next_window(8, 0);
+        let (first, more, _) = index.next_window(8, 0);
         assert_eq!((hashes(&first), more), (vec![1], false));
         assert!(index.insert(2, entry(2, None)));
-        let (suffix, more) = index.next_window(8, 0);
+        let (suffix, more, _) = index.next_window(8, 0);
         assert_eq!(
             (hashes(&suffix), more),
             (vec![2], false),
             "inputs admitted after an exhausted window are sampled next"
         );
-        let (wrapped, _) = index.next_window(8, 0);
+        let (wrapped, _, _) = index.next_window(8, 0);
         assert_eq!(
             hashes(&wrapped),
             vec![1, 2],
             "with nothing new after the cursor, sampling wraps to the front"
         );
+    }
+
+    #[test]
+    fn transfer_window_includes_the_last_row_and_any_wrapped_prefix() {
+        let mut index = PendingOrderIndex::default();
+        for seed in 1..=6 {
+            let mut row = entry(seed, None);
+            row.plain_transfer = seed != 2;
+            assert!(index.insert(u64::from(seed), row));
+        }
+        let (first, more, plain) = index.next_window(2, 0);
+        assert_eq!((hashes(&first), more, plain), (vec![1, 2], true, false));
+        let (middle, more, plain) = index.next_window(3, 0);
+        assert_eq!((hashes(&middle), more, plain), (vec![3, 4, 5], true, true));
+        let (last, more, plain) = index.next_window(3, 3);
+        assert_eq!((hashes(&last), more, plain), (vec![1, 2, 6], false, false));
+        index.remove(2).unwrap();
+        assert!(index.next_window(6, 0).2);
     }
 
     #[test]
@@ -621,14 +805,14 @@ mod tests {
             assert!(index.insert(u64::from(seed), entry(seed, None)));
         }
         assert_eq!(hashes(&index.next_window(4, 0).0), vec![1, 2, 3, 4]);
-        let (last, more) = index.next_window(4, 3);
+        let (last, more, _) = index.next_window(4, 3);
         assert_eq!((hashes(&last), more), (vec![1, 2, 5], false));
         assert!(index.insert(6, entry(6, None)));
-        let (added, more) = index.next_window(3, usize::MAX);
+        let (added, more, _) = index.next_window(3, usize::MAX);
         assert_eq!((hashes(&added), more), (vec![1, 2, 6], false));
-        let (front, more) = index.next_window(5, 5);
+        let (front, more, _) = index.next_window(5, 5);
         assert_eq!((hashes(&front), more), (vec![1, 2, 3, 4, 5], true));
-        let (all, more) = index.next_window(8, 8);
+        let (all, more, _) = index.next_window(8, 8);
         assert_eq!((hashes(&all), more), (vec![1, 2, 3, 4, 5, 6], false));
     }
 
@@ -673,7 +857,7 @@ mod tests {
             hashes(&index.expired(Duration::from_millis(5), 8)),
             vec![1, 2]
         );
-        let (window, _) = index.next_window(8, 0);
+        let (window, _, _) = index.next_window(8, 0);
         assert_eq!(hashes(&window), vec![1, 2]);
     }
 }

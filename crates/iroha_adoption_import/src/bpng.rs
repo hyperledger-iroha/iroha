@@ -148,6 +148,65 @@ pub struct BpngCheckpoint {
     wallet: BTreeMap<KagemushaWalletLedgerKeyV1, [u8; 32]>,
 }
 
+fn authority_pins<'a>(
+    authorities: &[(&'a str, &str)],
+) -> Result<BTreeMap<&'a str, Vec<u8>>, BpngError> {
+    let mut pins = BTreeMap::new();
+    for &(alias, literal) in authorities {
+        let retired = decode_retired_literal(literal, PREFIX).map_err(|_| BpngError::Authority)?;
+        if pins.insert(alias, retired).is_some() {
+            return Err(BpngError::Authority);
+        }
+    }
+    if !AUTHORITY_ALIASES
+        .iter()
+        .all(|alias| pins.contains_key(alias))
+        || pins.len() != AUTHORITY_ALIASES.len()
+        || pins.values().collect::<BTreeSet<_>>().len() != 15
+    {
+        return Err(BpngError::Authority);
+    }
+    Ok(pins)
+}
+
+fn check_route(route: &KinaRoute) -> Result<(), BpngError> {
+    if route.definition.canonical_address() != KINA
+        || route.alias != "kina#bpng"
+        || hex::encode(route.registration) != REGISTRATION
+        || route.dataspace != DATASPACE
+        || route.lane != 5
+        || route.scale != SCALE
+        || route.policy != AssetBalancePolicy::Global
+    {
+        return Err(BpngError::Definition);
+    }
+    Ok(())
+}
+
+/// Preflight a separately authenticated runtime's public route and authority
+/// controllers. This checks only the supplied pins, before reading either World.
+/// The returned count is the number of distinct commitment IDs.
+///
+/// # Errors
+/// Reject a foreign network, route or alias set, invalid controllers and collisions.
+pub fn check_runtime_pins(
+    chain: &str,
+    network: [u8; 32],
+    prefix: u16,
+    route: &KinaRoute,
+    authorities: &[(&str, &str)],
+) -> Result<usize, BpngError> {
+    if chain != TAIRA_CHAIN_ID_V1 || network != TAIRA_NETWORK_ID_V1 || prefix != PREFIX {
+        return Err(BpngError::Checkpoint);
+    }
+    check_route(route)?;
+    let pins = authority_pins(authorities)?;
+    let accounts = crate::AdoptionRekey::new()
+        .account_table(pins.into_values(), PREFIX)
+        .map_err(|_| BpngError::Controller)?;
+    Ok(accounts.rows().len())
+}
+
 impl BpngCheckpoint {
     /// Bind the donor inventory to its independent checkpoint and public manifest.
     /// Supply each signed authority alias and its predecessor I105 literal exactly
@@ -175,22 +234,7 @@ impl BpngCheckpoint {
         source: &BpngState<Vec<u8>>,
     ) -> Result<Self, BpngError> {
         anchor.check_identity()?;
-        let mut pins = BTreeMap::new();
-        for &(alias, literal) in authorities {
-            let retired =
-                decode_retired_literal(literal, PREFIX).map_err(|_| BpngError::Authority)?;
-            if pins.insert(alias, retired).is_some() {
-                return Err(BpngError::Authority);
-            }
-        }
-        if !AUTHORITY_ALIASES
-            .iter()
-            .all(|alias| pins.contains_key(alias))
-            || pins.len() != AUTHORITY_ALIASES.len()
-            || pins.values().collect::<BTreeSet<_>>().len() != 15
-        {
-            return Err(BpngError::Authority);
-        }
+        let mut pins = authority_pins(authorities)?;
         for (alias, retired) in &source.aliases {
             if pins
                 .remove(alias.as_str())
@@ -265,16 +309,7 @@ impl BpngCheckpoint {
             return Err(BpngError::Checkpoint);
         }
         let route = &state.route;
-        if route.definition.canonical_address() != KINA
-            || route.alias != "kina#bpng"
-            || hex::encode(route.registration) != REGISTRATION
-            || route.dataspace != DATASPACE
-            || route.lane != 5
-            || route.scale != SCALE
-            || route.policy != AssetBalancePolicy::Global
-        {
-            return Err(BpngError::Definition);
-        }
+        check_route(route)?;
         let owner = resolve(&state.owner)?;
         let mut aliases = BTreeMap::new();
         for (alias, subject) in &state.aliases {

@@ -370,6 +370,34 @@ pub mod wide {
     pub const fn syscall_number(word: u32) -> u32 {
         word & SYSCALL_NUMBER_MAX
     }
+    /// Decode the 24-bit number carried by a `SCALL` word.
+    #[must_use]
+    pub fn decoded_syscall_number(word: u32) -> Option<u32> {
+        (opcode(word) == system::SCALL).then(|| syscall_number(word))
+    }
+
+    /// Signed word offset of a direct branch, `JAL`, `JMP` or `JALS`; `None` for any other word.
+    #[must_use]
+    pub fn direct_transfer_offset(word: u32) -> Option<i64> {
+        Some(match opcode(word) {
+            control::BEQ
+            | control::BNE
+            | control::BLT
+            | control::BGE
+            | control::BLTU
+            | control::BGEU => i64::from(imm14(word)),
+            control::JAL => i64::from(jal_offset(word)),
+            control::JMP | control::JALS => i64::from(imm24(word)),
+            _ => return None,
+        })
+    }
+
+    /// Whether the opcode computes its destination from a register.
+    #[must_use]
+    pub const fn is_indirect_transfer(opcode: u8) -> bool {
+        opcode == control::JALR
+    }
+
     /// Unsigned literal-table index carried by `LDLIT`/`LDI64` (bits 15..0).
     #[inline]
     #[must_use]
@@ -381,6 +409,22 @@ pub mod wide {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn operand_decoding_follows_the_canonical_layout() {
+            use crate::encoding::wide as encoding;
+            let scall = encoding::encode_scall(0x0001_0024);
+            assert_eq!(decoded_syscall_number(scall), Some(0x0001_0024));
+            assert_eq!(decoded_syscall_number(encoding::encode_halt()), None);
+            let branch = encoding::encode_branch(control::BEQ, 1, 2, -300);
+            assert_eq!(direct_transfer_offset(branch), Some(-300));
+            assert_eq!(direct_transfer_offset(encoding::encode_halt()), None);
+            let jal = encoding::encode_jump(control::JAL, 1, -300);
+            assert_eq!(direct_transfer_offset(jal), Some(-300));
+            assert_eq!(rd(jal), 1);
+            assert!(!is_indirect_transfer(control::JAL));
+            assert!(is_indirect_transfer(control::JALR));
+        }
+
         #[test]
         fn every_admitted_opcode_has_one_format_and_rejects_reserved_bits() {
             let mut admitted = 0;

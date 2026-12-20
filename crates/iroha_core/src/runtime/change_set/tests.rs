@@ -684,6 +684,81 @@ fn block_start_lapses_attested_but_unimplemented_storage_effects() {
 }
 
 #[test]
+fn c10_capacity_support_stops_without_publishing_a_tight_successor() {
+    use iroha_data_model::{
+        block::output_budget::{ExecutionOutputPhase as Phase, ExecutionOutputTerminalCeilings},
+        parameter::{ExecutionOutputPolicyV1, Parameter, system::BlockParameter},
+    };
+
+    let catalog = release_catalog().unwrap();
+    let change = catalog
+        .activation(
+            crate::runtime::catalog::additions::IVM_C10.module,
+            &catalog.baseline,
+            &PublishedDefinitions(&published().view()),
+            network(),
+            150,
+            [0xc1; 32],
+        )
+        .unwrap();
+    let state = scheduled_state(&change, &validators(), 4);
+    let old = ExecutionOutputTerminalCeilings::derive().unwrap();
+    let mut policy = ExecutionOutputPolicyV1::bootstrap();
+    policy.max_pipeline_triggers = 0;
+    policy.max_time_triggers = 1;
+    policy.max_time_invocations = 1;
+    policy.max_outputs = 2;
+    policy.max_output_bytes = old
+        .for_phase(Phase::Network)
+        .max(old.for_phase(Phase::Time));
+    policy.validate().unwrap();
+    let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+    crate::state::set_parameter_cell_for_testing(
+        &mut parameters,
+        Parameter::Block(BlockParameter::ExecutionOutput(policy)),
+        state.world.sccp_committee_generations.allocation_budget(),
+    )
+    .unwrap();
+    parameters.commit();
+
+    drop(state.try_block(header_at(149)).expect("ordinary ABI fits"));
+    let error = state
+        .try_block(header_at(150))
+        .err()
+        .expect("C10 does not fit");
+    assert!(
+        matches!(
+            error,
+            crate::state::StateBlockStartError::Storage(
+                crate::state::StateStorageAdmissionError::UnsupportedRuntime { height: 150, ref reason }
+            ) if reason == "execution output envelope has invalid terminal ceilings"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        *state.world.runtime_selection.view().get(),
+        catalog.baseline
+    );
+    assert_eq!(
+        state
+            .world
+            .runtime_change_sets
+            .view()
+            .get(&change.id().unwrap())
+            .unwrap()
+            .status,
+        ChangeSetStatusV1::Scheduled
+    );
+    let definitions = state.world.runtime_definitions.view();
+    assert!(
+        change
+            .publish
+            .iter()
+            .all(|descriptor| { definitions.get(&descriptor.id().unwrap()).is_none() })
+    );
+}
+
+#[test]
 fn merged_lifecycle_capacity_support_stops_at_activation_for_both_owner_profiles() {
     use iroha_data_model::{
         block::output_budget::{ExecutionOutputPhase as Phase, ExecutionOutputTerminalCeilings},
@@ -1215,6 +1290,138 @@ fn ironwood_future_codec_without_a_cutover_refuses_admission_and_lapses() {
                 .is_none()
         }));
     }
+}
+
+#[test]
+fn first_parliament_installation_checks_default_capacity_at_the_attested_cut() {
+    use crate::runtime::catalog::additions::PARLIAMENT_ANONYMOUS;
+    use iroha_data_model::parameter::{BlockParameter, Parameter, ParliamentBallotParametersV1};
+
+    let change = crate::runtime::draft_addition(
+        &crate::state::World::default().view(),
+        network(),
+        PARLIAMENT_ANONYMOUS.module,
+        150,
+        [0x71; 32],
+    )
+    .unwrap();
+    let id = change.id().unwrap();
+    let keys = validators();
+    let committee: Vec<_> = keys.iter().map(|key| key.public_key().clone()).collect();
+    for slots in [1_u64, 2] {
+        let state = scheduled_state(&change, &keys, keys.len());
+        {
+            // Before installation a root may reduce its input limit during notice.
+            let mut world = state.world.block();
+            world
+                .set_parameter_for_testing(Parameter::Block(BlockParameter::MaxTransactions(
+                    slots.try_into().unwrap(),
+                )))
+                .unwrap();
+            assert!(
+                !world
+                    .parameters
+                    .get()
+                    .custom()
+                    .contains_key(ParliamentBallotParametersV1::parameter_id())
+            );
+            world.commit();
+        }
+        {
+            let mut world = state.world.block();
+            let tx = world.transaction_without_telemetry(
+                iroha_config::parameters::actual::LaneConfig::default(),
+                0,
+            );
+            let reason = lapse_reason(&tx, id, 150, 10_000, &committee);
+            if slots == 1 {
+                assert!(reason.unwrap().contains("effective input cap"));
+            } else {
+                assert_eq!(reason, None);
+            }
+        }
+        let block = state.try_block(header_at(150)).expect("activation cut");
+        let installed = slots == 2;
+        assert_eq!(
+            block.world.runtime_change_sets.get(&id).unwrap().status,
+            if installed {
+                ChangeSetStatusV1::Activated(150)
+            } else {
+                ChangeSetStatusV1::Lapsed(150)
+            }
+        );
+        assert_eq!(
+            block.world.runtime_selection.get().id().unwrap(),
+            if installed {
+                change.successor
+            } else {
+                change.predecessor
+            }
+        );
+        for descriptor in &change.publish {
+            assert_eq!(
+                block
+                    .world
+                    .runtime_definitions
+                    .get(&descriptor.id().unwrap())
+                    .is_some(),
+                installed
+            );
+        }
+    }
+}
+
+#[test]
+fn first_parliament_installation_retries_a_local_policy_decode_refusal() {
+    use crate::{
+        governance::parliament_anonymous::ballot_capacity::installation_lapse,
+        runtime::catalog::additions::PARLIAMENT_ANONYMOUS,
+        state::{StateStorageAdmissionError, World},
+    };
+    use iroha_data_model::parameter::{Parameter, ParliamentBallotParametersV1};
+
+    let mut world = World::default();
+    let current = baseline();
+    let change = crate::runtime::draft_addition(
+        &world.view(),
+        network(),
+        PARLIAMENT_ANONYMOUS.module,
+        150,
+        [0x72; 32],
+    )
+    .unwrap();
+    let definitions = published();
+    let successor = change
+        .apply(&current, &PublishedDefinitions(&definitions.view()))
+        .unwrap()
+        .selection;
+    world
+        .set_parameter_for_testing(Parameter::Custom(
+            ParliamentBallotParametersV1::default()
+                .to_custom_parameter()
+                .unwrap(),
+        ))
+        .unwrap();
+    let view = world.view();
+    let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+    norito::with_decode_limits_scope(limits, || {
+        assert_eq!(
+            installation_lapse(&view, &current, &current, 150).unwrap(),
+            None
+        );
+        assert_eq!(
+            installation_lapse(&view, &successor, &successor, 150).unwrap(),
+            None
+        );
+        assert!(matches!(
+            installation_lapse(&view, &current, &successor, 150),
+            Err(StateStorageAdmissionError::RuntimeSupportDecode(_))
+        ));
+    });
+    assert_eq!(
+        installation_lapse(&view, &current, &successor, 150).unwrap(),
+        None
+    );
 }
 
 #[test]

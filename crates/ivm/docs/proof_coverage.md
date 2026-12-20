@@ -56,6 +56,13 @@ calls, the canonical `JALR r0, r1, 0` return and `CALL_CONTRACT*`, bounded by th
 `ZK_VOTE_VERIFY_*` and the AXT-specific `VERIFY_DS_PROOF`; it is not recursive
 composition of IVM execution proofs.
 
+The statement must bind the effective instruction and byte limits on queued
+host output and the exact failure when either is exceeded. Core derives both
+limits from the committed predecessor policy or protocol defaults. The
+[policy tests](../../iroha_core/src/pipeline_validity_policy_tests.rs) check
+agreement across differing local configurations and policy activation in the
+next block. Proof coverage of these limits remains open.
+
 ## Failure origins
 
 Every `(variant, file)` pair in which non-test code constructs a `VMError` is
@@ -116,8 +123,11 @@ tests pin its complete call surface.
 - `complete`: the registered whole-invocation relation discharges every obligation.
   No entry is complete while `COMPLETE_RELATION` is `None`.
 
-Today 55 opcodes are `component_only` and 3 are `uncovered` (`LDLIT`, `HALT` and
-`SCALL`). Every syscall is `uncovered`. Only the `OutOfGas` and `NumericFault` outcomes
+Today 56 opcodes are `component_only` and 2 are `uncovered` (`HALT` and
+`SCALL`). The literal-load equations bind `LDLIT` to the exact admitted TLV
+address and `LDI64` to the scalar bits at the selected index. A syscall that
+consumes a pointer still needs its own validation and effect equations.
+Every syscall is `uncovered`. Only the `OutOfGas` and `NumericFault` outcomes
 have a component relation, for the final attempted step of the public scalar
 segment. `IvmProved` verification rejects unconditionally.
 

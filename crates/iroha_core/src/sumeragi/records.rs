@@ -27,7 +27,7 @@
 
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -125,7 +125,14 @@ impl Faults for NoFaults {
 /// The injected or I/O failure.
 pub fn sync_dir(faults: &dyn Faults, dir: &Path) -> io::Result<()> {
     faults.before(FsStep::SyncDir, dir)?;
-    File::open(dir)?.sync_all()
+    #[cfg(windows)]
+    {
+        iroha_fs::OwnerDirectory::open(dir)?.sync()
+    }
+    #[cfg(not(windows))]
+    {
+        fs::File::open(dir)?.sync_all()
+    }
 }
 
 /// Create `dir` and its missing ancestors; every directory created is made durable in its
@@ -157,6 +164,25 @@ pub fn create_dir_durable(faults: &dyn Faults, dir: &Path) -> io::Result<()> {
 /// # Errors
 /// The injected or I/O failure at the step that failed.
 pub fn write_atomic(faults: &dyn Faults, dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    if cfg!(windows) {
+        use iroha_fs::{AtomicWriteStep, OwnerDirectory, PublishMode};
+
+        // CREATE_NEW and the no-delete-sharing original pin keep the staged
+        // bytes on the retained volume through the native handle rename.
+        let owner = OwnerDirectory::open(dir)?;
+        return owner.write_atomic_observed(name, bytes, PublishMode::Replace, 1, |step, path| {
+            let step = match step {
+                AtomicWriteStep::CreateTemp => FsStep::CreateTemp,
+                AtomicWriteStep::WriteHead => FsStep::WriteTemp,
+                AtomicWriteStep::WriteTail => FsStep::WriteTempRest,
+                AtomicWriteStep::SyncFile => FsStep::SyncFile,
+                AtomicWriteStep::Publish => FsStep::Rename,
+                AtomicWriteStep::Published => return owner.revalidate(),
+                AtomicWriteStep::SyncDirectory => FsStep::SyncDir,
+            };
+            faults.before(step, path)
+        });
+    }
     let temp = dir.join(format!("{name}.{TEMP_SUFFIX}"));
     let target = dir.join(name);
     faults.before(FsStep::CreateTemp, &temp)?;
@@ -1103,6 +1129,51 @@ mod tests {
         assert!(write_atomic(&NoFaults, dir, "record", b"replacement").is_err());
         assert_eq!(fs::read(dir.join("unrelated")).unwrap(), b"original");
         assert!(!dir.join("record").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_atomic_record_refuses_redirected_staging_and_retries_every_step() {
+        struct Redirect {
+            target: PathBuf,
+            steps: Mutex<Vec<FsStep>>,
+        }
+        impl Faults for Redirect {
+            fn before(&self, step: FsStep, path: &Path) -> io::Result<()> {
+                let mut steps = self.steps.lock();
+                if steps.is_empty() && step == FsStep::CreateTemp {
+                    std::os::windows::fs::symlink_file(&self.target, path).unwrap();
+                }
+                steps.push(step);
+                Ok(())
+            }
+        }
+        let node = Node::new();
+        let dir = node.dir.path();
+        let target = dir.join("unrelated");
+        fs::write(&target, b"original").unwrap();
+        let faults = Redirect {
+            target,
+            steps: Mutex::default(),
+        };
+        let error = write_atomic(&faults, dir, "record", b"replacement").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(*faults.steps.lock(), [FsStep::CreateTemp]);
+        assert!(!dir.join("record").exists());
+        write_atomic(&faults, dir, "record", b"replacement").unwrap();
+        assert_eq!(
+            &faults.steps.lock()[1..],
+            &[
+                FsStep::CreateTemp,
+                FsStep::WriteTemp,
+                FsStep::WriteTempRest,
+                FsStep::SyncFile,
+                FsStep::Rename,
+                FsStep::SyncDir,
+            ]
+        );
+        assert_eq!(fs::read(dir.join("record")).unwrap(), b"replacement");
+        assert_eq!(fs::read(faults.target).unwrap(), b"original");
     }
 
     /// `ENOSPC` and `EIO` at any step of a record write fail the write without leaving a

@@ -207,7 +207,7 @@ impl PersistentReplayLedger {
     /// forbids recreating a missing snapshot. Existing ledgers are bound to `namespace`; a file
     /// copied from another credential class is rejected. `path` must be absolute and its parent
     /// chain must be custodied by the process owner or root; snapshots and sidecar locks are
-    /// owner-private. Persistent custody is currently supported only on Unix.
+    /// owner-private. Unix enforces owner/mode custody and Windows retains protected NTFS originals.
     ///
     /// # Errors
     ///
@@ -592,18 +592,7 @@ mod tests {
     fn limits(capacity: usize) -> ReplayLedgerLimits {
         ReplayLedgerLimits::new(capacity, 1_000).expect("valid limits")
     }
-    fn write_private_test_file(path: &std::path::Path, bytes: &[u8]) {
-        use std::io::Write as _;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path).expect("open private test file");
-        file.write_all(bytes).expect("write private test file");
-    }
+    use crate::soranet::snapshot_file::write_private_test_file;
     fn persisted_high_watermark(path: &std::path::Path, limits: ReplayLedgerLimits) -> u64 {
         let bytes = fs::read(path).expect("read replay snapshot");
         let snapshot: ReplayLedgerSnapshotV1 =

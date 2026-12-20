@@ -2,8 +2,8 @@
   "fixture_version": 1,
   "generator": "ivm_fixture_export from the metadata-validated defaults/executor.to artifact",
   "artifact": "defaults/executor.to",
-  "artifact_length": 145,
-  "code_hash_hex": "4d1a75eba0cd1690825edc097868ca3662387b3bc560334a66894e872a08afc7",
-  "abi_hash_hex": "9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623",
+  "artifact_length": 144,
+  "code_hash_hex": "484f538e86c92a75902307009f9f33e06eb195239635d155a8beb5a42df5274f",
+  "abi_hash_hex": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5",
   "abi_version": 1
 }

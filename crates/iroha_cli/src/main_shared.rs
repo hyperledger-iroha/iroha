@@ -32,14 +32,14 @@ mod json_utils;
 mod jurisdiction;
 mod nexus;
 mod offline;
-/// Stock validator and public mirror operations.
-pub mod stock_operator;
 mod operator_key;
 mod runtime;
 mod sccp;
 mod soracloud;
 mod space_directory;
 mod staking;
+/// Stock validator and public mirror operations.
+pub mod stock_operator;
 mod subscriptions;
 mod sumeragi;
 mod taira;
@@ -8763,7 +8763,8 @@ mod settlement {
             fn crosswalk_snapshot(contents: &str) -> ReferenceDataSnapshots {
                 let mut file = NamedTempFile::new().expect("snapshot file");
                 file.write_all(contents.as_bytes()).expect("write snapshot");
-                load_reference_crosswalk(Some(file.path()))
+                let path = file.into_temp_path();
+                load_reference_crosswalk(Some(&path))
                     .expect("load crosswalk")
                     .expect("snapshot present")
             }

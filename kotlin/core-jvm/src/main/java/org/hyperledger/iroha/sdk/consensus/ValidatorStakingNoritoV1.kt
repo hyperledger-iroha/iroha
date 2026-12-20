@@ -3,6 +3,7 @@
 
 package org.hyperledger.iroha.sdk.consensus
 
+import java.math.BigDecimal
 import java.math.BigInteger
 import org.hyperledger.iroha.sdk.address.AccountIdCodec
 import org.hyperledger.iroha.sdk.address.decodeCompactPublicKeyPayload
@@ -204,7 +205,13 @@ object ValidatorStakingNoritoV1 {
         val validator: Bytes = raw(1)
         val x25519PublicKey: Bytes = fixed(2, 32)
         val mlkem768PublicKey: Bytes = decodeByteVector(fields[3])
-        val signature: Bytes = raw(4)
+        val signature: Bytes = decodeSignature(fields[4], expectedBytes = 96)
+
+        init {
+            require(PeerId.decode(fields[1]).algorithm == SigningAlgorithm.BLS_NORMAL) {
+                "DKG recipient requires a BLS-normal validator"
+            }
+        }
 
         companion object {
             fun decode(payload: ByteArray): DkgRecipientKey = DkgRecipientKey(payload)
@@ -221,7 +228,7 @@ object ValidatorStakingNoritoV1 {
         val ephemeralX25519PublicKey: Bytes = fixed(5, 32)
         val mlkem768Ciphertext: Bytes = decodeByteVector(fields[6])
         val encryptedShare: Bytes = decodeByteVector(fields[7])
-        val signature: Bytes = raw(8)
+        val signature: Bytes = decodeSignature(fields[8], expectedBytes = 96)
 
         companion object {
             fun decode(payload: ByteArray): DkgEncryptedShare = DkgEncryptedShare(payload)
@@ -235,7 +242,7 @@ object ValidatorStakingNoritoV1 {
         val dealerCommitmentHash: Bytes = fixed(2, 32)
         val encryptedShareHash: Bytes = fixed(3, 32)
         val acceptedHeight: Long = u64(4)
-        val signature: Bytes = raw(5)
+        val signature: Bytes = decodeSignature(fields[5], expectedBytes = 96)
 
         companion object {
             fun decode(payload: ByteArray): DkgShareAcceptance = DkgShareAcceptance(payload)
@@ -250,7 +257,7 @@ object ValidatorStakingNoritoV1 {
         }
         val coefficientCommitments: List<Bytes> get() = coefficientValues.toList()
         val constantTermProof: DkgConstantProof = DkgConstantProof.decode(fields[2])
-        val signature: Bytes = raw(3)
+        val signature: Bytes = decodeSignature(fields[3], expectedBytes = 96)
 
         companion object {
             fun decode(payload: ByteArray): DkgDealerCommitment = DkgDealerCommitment(payload)
@@ -494,6 +501,13 @@ object ValidatorStakingNoritoV1 {
         }
     }
 
+    private fun requireCanonicalAccount(payload: ByteArray) {
+        val accountId = AccountIdCodec.decodePayload(payload, FLAGS)
+        require(AccountIdCodec.encodePayload(accountId, FLAGS).contentEquals(payload)) {
+            "staking account is not canonical"
+        }
+    }
+
     /** Exact asset balance bucket, including its data space scope. */
     class AssetId private constructor(payload: ByteArray) : Record(payload, 3) {
         val account: Bytes = raw(0)
@@ -501,10 +515,7 @@ object ValidatorStakingNoritoV1 {
         val scopeDataspace: Long?
 
         init {
-            val accountId = AccountIdCodec.decodePayload(fields[0], FLAGS)
-            require(AccountIdCodec.encodePayload(accountId, FLAGS).contentEquals(fields[0])) {
-                "asset account is not canonical"
-            }
+            requireCanonicalAccount(fields[0])
             val scope = variant(2)
             scopeDataspace = when (scope.first) {
                 0L -> {
@@ -705,8 +716,16 @@ object ValidatorStakingNoritoV1 {
                 1L -> NetworkId.fromBytes(scope.second)
                 else -> throw IllegalArgumentException("unknown staking monetary scope")
             }
-            require(validUntilHeight != 0L && amount.mantissa.signum() > 0 && amount.scale <= XOR_SCALE) {
+            require(validUntilHeight != 0L && precondition.activationHeight != 0L &&
+                amount.mantissa.signum() > 0 && amount.scale <= XOR_SCALE) {
                 "invalid staking monetary plan"
+            }
+            if (precondition is MonetaryPrecondition.Slash) {
+                val exposure = precondition.slash.slashableExposure
+                require(BigDecimal(exposure.mantissa, exposure.scale.toInt()) >=
+                    BigDecimal(amount.mantissa, amount.scale.toInt())) {
+                    "slash exceeds retained exposure"
+                }
             }
             require(sourceAsset.definition == destinationAsset.definition &&
                 sourceAsset.scopeDataspace == null && destinationAsset.scopeDataspace == null) {
@@ -732,8 +751,9 @@ object ValidatorStakingNoritoV1 {
         val expectedClaimSequence: Long = u64(6)
 
         init {
+            requireCanonicalAccount(fields[1])
             require(lifecycleSeal.bytes().any { it.toInt() != 0 } &&
-                beneficiaryId.bytes().isNotEmpty() && amount.mantissa.signum() > 0 && amount.scale <= XOR_SCALE &&
+                amount.mantissa.signum() > 0 && amount.scale <= XOR_SCALE &&
                 sourceAsset.scopeDataspace == null && destinationAsset.scopeDataspace == null &&
                 sourceAsset.definition == destinationAsset.definition) {
                 "invalid fee reward claim custody or amount"
@@ -779,10 +799,11 @@ object ValidatorStakingNoritoV1 {
         val laneId: Long = decodeUInt(decodeFields(fields[0], 1)[0], 32)
         val validator: Bytes = raw(1)
         val peerId: Bytes = raw(2)
-        val peerSignature: Bytes = raw(3)
+        val peerSignature: Bytes = decodeSignature(fields[3])
 
         init {
-            require(peerSignature.bytes().isNotEmpty()) { "replacement peer consent is required" }
+            requireCanonicalAccount(fields[1])
+            PeerId.decode(fields[2])
         }
 
         companion object {
@@ -834,6 +855,22 @@ object ValidatorStakingNoritoV1 {
         val value = decoder.readUInt(bits)
         require(decoder.remaining() == 0) { "integer field contains trailing bytes" }
         return value
+    }
+
+    // Signature and SignatureOf both carry a ConstVec<u8>. Retain the signed field verbatim.
+    private fun decodeSignature(payload: ByteArray, expectedBytes: Int? = null): Bytes {
+        val decoder = NoritoDecoder(payload, FLAGS)
+        val count = decoder.readCount()
+        require(count > 0 && count * 2 == decoder.remaining().toLong() &&
+            (expectedBytes == null || count == expectedBytes.toLong())) { "invalid staking signature length" }
+        var payloadBits = 0
+        repeat(count.toInt()) {
+            require(decoder.readLength(true) == 1L) { "non-canonical signature byte" }
+            payloadBits = payloadBits or decoder.readByte()
+        }
+        require(payloadBits != 0) { "staking signature payload is all zero" }
+        require(decoder.remaining() == 0) { "staking signature contains trailing bytes" }
+        return Bytes(payload)
     }
 
     private fun decodeByteVector(payload: ByteArray): Bytes {

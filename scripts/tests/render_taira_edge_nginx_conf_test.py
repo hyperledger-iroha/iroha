@@ -376,7 +376,7 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
         "https://mibank.soramitsu.io",
         "https://explorer-bpng.soramitsu.io",
         "https://bokolo-explorer.soramitsu.io",
-        "https://bafyr6ihjtvfsyx5nieck2hieoofa677c62drdrmhsoskvphpvpzstnjlf4.sorafs.taira.sora.org",
+        "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org",
     }
     assert len(cors["allowed_origins"]) == len(set(cors["allowed_origins"]))
     assert set(cors["allowed_methods"]) == {"GET", "POST", "DELETE", "OPTIONS"}
@@ -411,6 +411,10 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
         "https://explorer-bpng.soramitsu.io.attacker.example",
         "http://mibank.soramitsu.io",
         "http://explorer-bpng.soramitsu.io",
+        # A retained content route must not confer access to Torii.
+        f"https://{TEST_SITE_CID}.sorafs.taira.sora.org",
+        "https://*.sorafs.taira.sora.org",
+        "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org.attacker.example",
         "null",
         "*",
     ):

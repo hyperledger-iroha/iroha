@@ -1001,7 +1001,44 @@ impl World {
 
     /// A (re)start: contiguity restarts at the store tip, O-LIVE window restarts.
     pub fn oracle_on_start(&mut self, r: usize) {
-        let tip = u64::try_from(self.replicas[r].store.len()).unwrap_or(0);
+        // Inspect the result of restore before any queued input or later restart
+        // can mask a missed halt or a commit of the rejected parent.
+        let replica = &self.replicas[r];
+        if let Some((machine, instance, expected)) = self.checks.required_halt
+            && (replica.machine, replica.inst) == (machine, instance)
+            && self.machines[machine].crashes > 0
+            && !cfg!(sumeragi_mutation = "MS32g")
+        {
+            let retained = replica.applied.0;
+            let actual = replica.host.core().map(|core| {
+                let status = core.status();
+                (status.halted, status.committed_height)
+            });
+            if actual != Some((Some(expected), retained)) {
+                return self.fail(format!(
+                    "O-HALT: expected {expected:?} at tip {retained} on restart of machine {machine} instance {instance}, got {actual:?}"
+                ));
+            }
+        }
+        // An intact record can finish anchored without ever probing. Check R2
+        // before the first reply can reach this instance.
+        let target = (replica.machine, replica.inst);
+        if self.checks.required_reanchor.contains(&target)
+            && self.machines[replica.machine].crashes == 1
+            && !cfg!(sumeragi_mutation = "MS31g")
+        {
+            let actual = replica.host.core().map(|core| {
+                let status = core.status();
+                (status.halted, status.unanchored)
+            });
+            if actual != Some((None, true)) {
+                return self.fail(format!(
+                    "F24: expected an unanchored restart for machine {} instance {}, got {actual:?}",
+                    replica.machine, replica.inst
+                ));
+            }
+        }
+        let tip = u64::try_from(replica.store.len()).unwrap_or(0);
         let obs = &mut self.oracle.reps[r];
         obs.emitted = tip;
         obs.committed = obs.committed.min(tip).max(tip);
@@ -1510,9 +1547,39 @@ impl World {
         })
     }
 
-    /// End-of-run checks: progress, P1 p99, P2/P4 frequencies, P5, O-TXP, O-CQ, O-MEM of the
-    /// body stores.
+    /// End-of-run checks: O-HALT, progress, P1 p99, P2/P4 frequencies, P5, O-TXP, O-CQ
+    /// and O-MEM of the body stores.
     pub fn finish(&mut self) {
+        // Check the targeted replica independently of the live group. A missed
+        // injection or restart must not pass just because the other members commit.
+        if let Some((machine, instance, expected)) = self.checks.required_halt {
+            let actual = self
+                .replica_of(machine, instance)
+                .filter(|_| self.machines[machine].crashes > 0)
+                .and_then(|r| self.replicas[r].host.core())
+                .and_then(|core| core.status().halted);
+            if actual != Some(expected) {
+                return self.fail(format!(
+                    "O-HALT: expected {expected:?} on machine {machine} instance {instance}, got {actual:?}"
+                ));
+            }
+        }
+        // Progress checks skip stopped replicas. A surviving quorum alone
+        // cannot demonstrate recovery of any of the lost records.
+        if !cfg!(sumeragi_mutation = "MS31h") {
+            for &(machine, instance) in &self.checks.required_reanchor {
+                let recovered = self
+                    .replica_of(machine, instance)
+                    .filter(|&r| self.machines[machine].crashes > 0 && self.honest_running(r))
+                    .and_then(|r| self.replicas[r].host.core())
+                    .is_some_and(|core| !core.status().unanchored);
+                if !recovered {
+                    return self.fail(format!(
+                        "F24: expected a live anchored replica on machine {machine} instance {instance}"
+                    ));
+                }
+            }
+        }
         self.amx_finish();
         let honest = self.honest();
         for &r in &honest {

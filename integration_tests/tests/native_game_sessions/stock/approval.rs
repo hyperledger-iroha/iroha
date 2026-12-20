@@ -82,11 +82,14 @@ pub(super) async fn sign_from_policy(
     ensure!(
         payload.fee_payment.has_same_payer_and_gas_bound(&intent)
             && charge.kind == FeeChargeKind::Nexus
-            && charge.asset_definition_id == source.asset_definition
-            && !charge.max_amount.is_zero()
-            && charge.max_amount <= Quantity::from(1_000_000_u32),
+            && charge.asset_definition_id == source.asset_definition,
         "unexpected Stock fee payer, asset or limit"
     );
+    let pricing = match &evidence {
+        Evidence::Live(finality, _) => finality.balances.pricing,
+        Evidence::Commissioned(_) => Pricing::Standard,
+    };
+    pricing.check(&charge.max_amount)?;
     let max_fee = charge.max_amount.clone();
     payload.fee_payment = intent;
     let requested = TransactionBuilder::from_payload(payload)?;
@@ -136,7 +139,7 @@ pub(super) async fn sign_from_policy(
                                 && review.session == source
                                 && review.outcome == outcome
                                 && review.awards
-                                    == [Quantity::from(custody::PRIZE), Quantity::zero()]
+                                    == [Quantity::from(pricing.prize()), Quantity::zero()]
                                 && review.payload_hash == requested.payload_hash(),
                             "Stock wallet review differs from the requested funded action"
                         );

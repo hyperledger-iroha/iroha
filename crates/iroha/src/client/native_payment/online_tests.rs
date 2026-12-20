@@ -116,6 +116,45 @@ async fn native_payment_online_proof_uses_owned_async_transport_inside_runtime()
 }
 
 #[tokio::test]
+async fn native_payment_http_successor_exports_only_its_authenticated_checkpoint() {
+    let chain = "native-payment-async-proof";
+    let fixture = NativeFinalityFixture::start(chain);
+    let tip = fixture.genesis_proof();
+    let selected =
+        SumeragiFinalityVerifier::new(fixture.genesis(), chain, tip.committee.clone()).unwrap();
+    let mut invalid = tip.clone();
+    invalid.block_wire.clear();
+    let (source, transport) = source([
+        response(tip),
+        response(tip),
+        response(tip),
+        response(&invalid),
+    ]);
+    let read = || source.proof(NonZeroU64::MIN);
+    let (cursor, checkpoint, block) = read().await.unwrap().advance(1, selected.clone()).unwrap();
+    assert_eq!(cursor.authenticated_height(), Some(1));
+    assert_eq!(selected.authenticated_height(), None);
+    assert_eq!(block.block().encode_wire().unwrap(), tip.block_wire);
+    assert_eq!(
+        checkpoint.encode_canonical().unwrap(),
+        fixture.checkpoint().encode_canonical().unwrap()
+    );
+    // Re-reading a retained height must still validate this response as a witness.
+    let (_, retained, verified) = read().await.unwrap().advance(1, cursor).unwrap();
+    assert_eq!(retained, checkpoint);
+    assert_eq!(verified.context_id(), block.context_id());
+    assert!(matches!(
+        read().await.unwrap().advance(2, selected.clone()),
+        Err(NativePaymentObservationError::CandidateMismatch)
+    ));
+    assert!(matches!(
+        read().await.unwrap().advance(1, selected),
+        Err(NativePaymentObservationError::Transport(_))
+    ));
+    assert_eq!(transport.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
 async fn native_payment_online_proof_rejects_wrong_height_media_and_noncanonical_frame_without_retry()
  {
     let expected = proof();

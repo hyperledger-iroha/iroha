@@ -317,6 +317,8 @@ def test_queue_signed_proposal_gas_admission_prefix_preserves_literal_spaces() -
      "signed proposal gas admission prefix changed"),
     ("Self::refused(Error::RuntimeRejected(rejection), checked)", "Self::refused(Error::Full, checked)",
      "signed proposal gas admission prefix changed"),
+    ("state_access.check_private_settlement_carrier(transaction)", "Ok::<(), Error>(())",
+     "signed proposal gas admission prefix changed"),
     ("Err(original) => return Err(Self::refused(original, checked)),", "Err(_original) => {},",
      "signed proposal gas admission prefix changed"),
     ("Err(original) => return Err(Self::refused(Error::Deferred(original), checked)),",
@@ -1422,7 +1424,15 @@ def test_strip_rust_comments_keeps_literals_and_agrees_with_the_shared_lexer() -
         assert dropped not in stripped
 
 
-FEE_BOUNDARY_PATHS = ('crates/iroha_core/src/validation_fee.rs', 'crates/iroha_core/src/deferred_authority.rs', 'crates/iroha_core/src/retail_fee.rs', 'crates/iroha_core/src/smartcontracts/isi/asset.rs', 'crates/iroha_core/src/tx.rs', 'crates/iroha_core/src/lib.rs')
+FEE_BOUNDARY_PATHS = (
+    "crates/iroha_core/src/validation_fee.rs",
+    "crates/iroha_core/src/deferred_authority.rs",
+    "crates/iroha_core/src/retail_fee.rs",
+    "crates/iroha_core/src/smartcontracts/isi/asset.rs",
+    "crates/iroha_core/src/tx.rs",
+    "crates/iroha_core/src/lib.rs",
+    "crates/iroha_core/src/tx/authority_admission.rs",
+)
 
 
 def _fee_boundary_sources() -> dict[str, str]:
@@ -3711,11 +3721,14 @@ def test_native_fee_boundary_rejects_changed_live_authority_or_assessment(
     sources = _fee_boundary_sources()
     _check_fee_boundary(sources)
     body = guard.rust_item(sources[path], declaration, path)
-    assert body.count(original) == 1
-    sources[path] = sources[path].replace(body, body.replace(original, replacement, 1), 1)
-    sources[path] += "\n/* " + original + " */\n"
-    with pytest.raises(RuntimeError):
-        _check_fee_boundary(sources)
+    # Typed and opaque proposals each need their own live traversal.
+    sites = list(re.finditer(re.escape(original), body))
+    assert len(sites) == (2 if original == "proposal.instructions.iter()," else 1)
+    for site in sites:
+        mutated = body[:site.start()] + replacement + body[site.end():]
+        changed = sources[path].replace(body, mutated, 1) + "\n/* " + original + " */\n"
+        with pytest.raises(RuntimeError):
+            _check_fee_boundary({**sources, path: changed})
 
 
 @pytest.mark.parametrize("method", ("fn apply(", "fn apply_after_batch_preflight("))
@@ -3750,6 +3763,33 @@ def test_native_fee_boundary_requires_unconditional_registered_owners(module: st
     assert sources[path].count(CORE_MODULE_LINT + declaration) == 1
     sources[path] = sources[path].replace(CORE_MODULE_LINT + declaration, attributes + declaration, 1)
     with pytest.raises(RuntimeError, match="must be unconditional"):
+        _check_fee_boundary(sources)
+
+
+@pytest.mark.parametrize("path,declaration", (
+    (FEE_BOUNDARY_PATHS[4], "mod authority_admission;"),
+    (FEE_BOUNDARY_PATHS[4], "pub(crate) use authority_admission::{"),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt("),
+))
+def test_native_fee_boundary_requires_live_multisig_observer(path: str, declaration: str) -> None:
+    """A test-only decoder or re-export cannot protect the live recursive scan."""
+    sources = _fee_boundary_sources()
+    _check_fee_boundary(sources)
+    assert sources[path].count(declaration) == 1
+    sources[path] = sources[path].replace(declaration, "#[cfg(test)]\n" + declaration, 1)
+    with pytest.raises(RuntimeError, match="must be unconditional"):
+        _check_fee_boundary(sources)
+
+
+def test_native_fee_boundary_requires_the_decoding_helper_to_be_exported() -> None:
+    """The transaction module must expose the observed decoder used at the call site."""
+    sources = _fee_boundary_sources()
+    _check_fee_boundary(sources)
+    path = FEE_BOUNDARY_PATHS[4]
+    export = guard.rust_item(sources[path], "pub(crate) use authority_admission::{", path)
+    assert export.count("multisig_instruction_attempt,") == 1
+    sources[path] = sources[path].replace(export, export.replace("multisig_instruction_attempt,", ""))
+    with pytest.raises(RuntimeError, match=re.escape(path)):
         _check_fee_boundary(sources)
 
 
@@ -3856,8 +3896,18 @@ def test_block_start_due_execution_keeps_original_local_deferral(replacement: st
     (FEE_BOUNDARY_PATHS[1], "pub fn reject_opaque_instruction_authority<'a>(",
      "error.map_rejection(|error|", "Attempt::Rejected(|error|"),
     (FEE_BOUNDARY_PATHS[1], "fn reject_opaque_committee_operations_with<'a, F>(",
-     "Attempt::Deferred(reason) => return Err(Attempt::Deferred(reason))",
-     "Attempt::Deferred(_) => None"),
+     "Err(Attempt::Deferred(reason)) => return Err(Attempt::Deferred(reason))",
+     "Err(Attempt::Deferred(_)) => None"),
+    (FEE_BOUNDARY_PATHS[1], "fn reject_opaque_committee_operations_with<'a, F>(",
+     "Err(Attempt::Rejected(_)) => None", "Err(Attempt::Rejected(_)) => return Ok(())"),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt(",
+     "norito::core::classify_decode_attempt", "unobserved_decode"),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt(",
+     "multisig_instruction_decode_attempt(", "ordinary_instruction_decode_attempt("),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt(",
+     "std::convert::identity", "|_| ()"),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt(",
+     "canonical_decode_attempt_error(", "discard_attempt_error("),
     (FEE_BOUNDARY_PATHS[1], "fn reject_opaque_committee_operations_with<'a, F>(",
      "error.map_rejection(|error|", "Attempt::Rejected(|error|"),
     (FEE_BOUNDARY_PATHS[1], "fn reject_opaque_committee_operations_with<'a, F>(",
@@ -6473,34 +6523,25 @@ def test_n14_guard_accepts_comment_and_layout_changes(
 """, "",
     ),
     (
-        """allows_unregistered_authority_with_selection(
-                    transaction.instructions(),
-                    authority,
-                    state_access.runtime_selection(),
-                )""",
-        "allows_unregistered_authority(transaction.instructions(), authority)",
+        "Self::absent_authority_refusal(transaction, state_access.runtime_selection())",
+        "None",
     ),
     (
         """instructions_allow_multisig_envelope_authority_with_selection(
-                        instructions,
-                        state_access.runtime_selection(),
-                    )""",
+                            instructions,
+                            state_access.runtime_selection(),
+                        )""",
         "instructions_allow_multisig_envelope_authority(instructions)",
     ),
     (
-        """Self::enforce_manifest_quorum(
-                    &alias,
-                    authority_rules,
-                    &checked,
-                    state_access.runtime_selection(),
-                )""",
         "Self::enforce_manifest_quorum(&alias, authority_rules, &checked)",
+        "Ok(())",
     ),
 ))
 def test_queue_signed_proposal_gas_pins_merged_runtime_admission(
     original: str, replacement: str,
 ) -> None:
-    """Each merged payload/selection admission check remains mandatory before gas quoting."""
+    """Payload, authority and quorum checks remain mandatory before gas quoting."""
     sources = [guard.read(path) for path in QUEUE_GAS_PATHS]
     guard.require_queue_signed_proposal_gas(*sources)
     item = guard.rust_item(sources[1], GAS_ADMISSION, QUEUE_GAS_PATHS[1])
@@ -6510,12 +6551,16 @@ def test_queue_signed_proposal_gas_pins_merged_runtime_admission(
         guard.require_queue_signed_proposal_gas(*sources)
 
 
-@pytest.mark.parametrize("expression", (
-    "proposal.instructions.iter()", "instructions.iter()", "nested.iter()",
-    "proved.overlay.iter()", "std::slice::from_ref(instruction)",
+@pytest.mark.parametrize("expression,index", (
+    ("proposal.instructions.iter()", 0),  # typed current-binding proposal
+    ("proposal.instructions.iter()", 1),  # opaque multisig proposal
+    ("instructions.iter()", 0), ("nested.iter()", 0),
+    ("proved.overlay.iter()", 0), ("std::slice::from_ref(instruction)", 0),
 ))
-def test_native_fee_boundary_requires_original_selection_in_every_recursive_call(expression: str) -> None:
-    """All five deferred instruction forms retain their original committed selection."""
+def test_native_fee_boundary_requires_original_selection_in_every_recursive_call(
+    expression: str, index: int,
+) -> None:
+    """Both proposal forms and all other traversals retain the committed selection."""
     sources = _fee_boundary_sources()
     _check_fee_boundary(sources)
     path = FEE_BOUNDARY_PATHS[1]
@@ -6524,26 +6569,28 @@ def test_native_fee_boundary_requires_original_selection_in_every_recursive_call
     pattern = (r"reject_opaque_committee_operations_with\(\s*" + re.escape(expression)
                + r",\s*visited,\s*depth \+ 1,\s*resolve,\s*selection,\s*\)\?;")
     matches = list(re.finditer(pattern, body))
-    assert len(matches) == 1
-    original = matches[0].group(0)
-    mutated = original.replace("selection,", "foreign_selection,")
-    sources[path] = sources[path].replace(body, body.replace(original, mutated, 1), 1)
+    assert len(matches) == (2 if expression == "proposal.instructions.iter()" else 1)
+    match = matches[index]
+    mutated = match.group().replace("selection,", "foreign_selection,")
+    sources[path] = sources[path].replace(body, body[:match.start()] + mutated + body[match.end():], 1)
     with pytest.raises(RuntimeError, match=re.escape(path)):
         _check_fee_boundary(sources)
 
 
-@pytest.mark.parametrize("declaration,original", (
-    ("pub fn reject_opaque_instruction_authority<'a>(", "state_transaction.world.runtime_selection.get(),"),
-    ("fn reject_opaque_committee_operations_with<'a, F>(",
+@pytest.mark.parametrize("path,declaration,original", (
+    (FEE_BOUNDARY_PATHS[1], "pub fn reject_opaque_instruction_authority<'a>(",
+     "state_transaction.world.runtime_selection.get(),"),
+    (FEE_BOUNDARY_PATHS[1], "fn reject_opaque_committee_operations_with<'a, F>(",
+     "crate::tx::multisig_instruction_attempt(instruction, selection)"),
+    (FEE_BOUNDARY_PATHS[6], "pub(crate) fn multisig_instruction_attempt(",
      "crate::runtime::ironwood::admission::multisig_instruction(instruction, selection)"),
 ))
 def test_native_fee_boundary_requires_committed_selection_at_entry_and_decode(
-    declaration: str, original: str,
+    path: str, declaration: str, original: str,
 ) -> None:
     """The recursive owner receives State selection and uses it during multisig admission."""
     sources = _fee_boundary_sources()
     _check_fee_boundary(sources)
-    path = FEE_BOUNDARY_PATHS[1]
     body = guard.rust_item(sources[path], declaration, path)
     assert body.count(original) == 1
     sources[path] = sources[path].replace(body, body.replace(original, "foreign_selection,", 1), 1)

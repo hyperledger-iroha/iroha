@@ -54,6 +54,6 @@ pub mod syntax;
 pub mod testing;
 pub mod verify;
 pub use ivm_abi::{
-    IvmEngine, IvmProfileId, Perm, SyscallPolicy, VMError, axt, dev_env, encoding, instruction,
-    metadata, pointer_abi, syscalls,
+    IvmProfileId, Perm, SyscallPolicy, VMError, axt, dev_env, encoding, instruction, metadata,
+    pointer_abi, syscalls,
 };

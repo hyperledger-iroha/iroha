@@ -10,6 +10,7 @@
     clippy::too_many_lines,
     clippy::unnecessary_wraps
 )]
+pub mod anonymous_ballot_wallet;
 mod authenticated_block_proofs;
 mod privacy_x509_transaction;
 mod transaction_attachment_context;
@@ -146,7 +147,7 @@ use std::{
     collections::HashSet,
     convert::{TryFrom, TryInto},
     fmt, fs,
-    num::{NonZeroU32, NonZeroU64},
+    num::NonZeroU32,
     path::PathBuf,
     ptr,
     str::FromStr,
@@ -1426,24 +1427,13 @@ pub fn norito_decode_instruction_box_archive(
     iroha_js_codec::decode_instruction_archive_with_layout(bytes.as_ref(), prefix, selected_layout)
         .map_err(codec_to_napi)
 }
-/// The exact first-release subscription program: one 8-bit `SCALL` and `HALT` under the frozen
-/// baseline header of the interface profile, declaring `max_cycles` (Torii's program).
-fn subscription_syscall_program_bytes(syscall: u32, max_cycles: NonZeroU64) -> Vec<u8> {
-    use ivm_abi::baseline::{encoding::wide, instruction::wide::system};
-    let opcode = u8::try_from(syscall).expect("subscription syscall opcode fits in u8");
-    let mut artifact = ProgramMetadata {
-        max_cycles: max_cycles.get(),
-        ..ProgramMetadata::default()
-    }
-    .encode_for_profile(subscription_program_profile(), 0);
-    artifact.extend_from_slice(&wide::encode_sys(system::SCALL, opcode).to_le_bytes());
-    artifact.extend_from_slice(&wide::encode_halt().to_le_bytes());
-    artifact
-}
-/// Subscription triggers are registered through the interface, whose profile runs the frozen
-/// baseline engine.
-fn subscription_program_profile() -> ivm_abi::IvmProfileId {
-    ivm_abi::IvmProfileId::of_policy(ivm_abi::SyscallPolicy::AbiV1)
+/// The canonical subscription program contains one SCALL followed by HALT.
+fn subscription_syscall_program_bytes(syscall: u32) -> Vec<u8> {
+    use ivm_abi::encoding::wide;
+    let mut bytes = ProgramMetadata::default().encode();
+    bytes.extend_from_slice(&wide::encode_scall(syscall).to_le_bytes());
+    bytes.extend_from_slice(&wide::encode_halt().to_le_bytes());
+    bytes
 }
 /// Inspect and fail closed on one subscription trigger action returned inside
 /// a Torii unsigned mutation draft.
@@ -1452,6 +1442,8 @@ fn subscription_program_profile() -> ivm_abi::IvmProfileId {
 /// contains only the exact first-release billing or usage syscall program, repetition policy, event
 /// filter, retry policy, and metadata shape. JavaScript then binds the trusted summary to the
 /// reviewed account, subscription, trigger, and charge time before signing.
+/// Billing reports `charge_at_ms: null` for a one-shot `PreCommit` action. Only an
+/// immediate charge with no requested timestamp may use that filter.
 #[napi]
 #[allow(clippy::needless_pass_by_value)]
 pub fn inspect_subscription_trigger_action(
@@ -1472,24 +1464,12 @@ pub fn inspect_subscription_trigger_action(
             "subscription trigger executable must be exact IVM bytecode",
         ));
     };
-    let parsed =
-        ProgramMetadata::parse_for_profile(bytecode.as_ref(), subscription_program_profile())
-            .map_err(norito_to_napi)?;
-    let max_cycles = NonZeroU64::new(parsed.metadata.max_cycles).ok_or_else(|| {
-        napi::Error::new(
-            napi::Status::InvalidArg,
-            "subscription trigger max_cycles must be non-zero",
-        )
-    })?;
     let program_kind = if bytecode.as_ref()
-        == subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_BILL, max_cycles)
+        == subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_BILL)
     {
         "billing"
     } else if bytecode.as_ref()
-        == subscription_syscall_program_bytes(
-            syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-            max_cycles,
-        )
+        == subscription_syscall_program_bytes(syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE)
     {
         "usage"
     } else {
@@ -1517,10 +1497,6 @@ pub fn inspect_subscription_trigger_action(
         "authority".to_owned(),
         json::Value::String(account_id_to_canonical_i105(action.authority())?),
     );
-    summary.insert(
-        "max_cycles".to_owned(),
-        json::Value::String(max_cycles.get().to_string()),
-    );
     match program_kind {
         "billing" => {
             if action.repeats() != Repeats::Exactly(1) {
@@ -1529,26 +1505,22 @@ pub fn inspect_subscription_trigger_action(
                     "billing subscription trigger must repeat exactly once",
                 ));
             }
-            let EventFilterBox::Time(TimeEventFilter(ExecutionTime::Schedule(schedule))) =
-                action.filter()
-            else {
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "billing subscription trigger must use an exact one-shot time schedule",
-                ));
+            let charge_at_ms = match action.filter() {
+                EventFilterBox::Time(TimeEventFilter(ExecutionTime::PreCommit)) => {
+                    json::Value::Null
+                }
+                EventFilterBox::Time(TimeEventFilter(ExecutionTime::Schedule(schedule)))
+                    if schedule.period_ms.is_none() =>
+                {
+                    json::Value::Number(json::Number::from(schedule.start_ms))
+                }
+                _ => {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        "billing subscription trigger must use PreCommit or a one-shot schedule",
+                    ));
+                }
             };
-            if schedule.period_ms.is_some() {
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "billing subscription trigger schedule period must be null",
-                ));
-            }
-            if action.metadata().iter().len() != 1 {
-                return Err(napi::Error::new(
-                    napi::Status::InvalidArg,
-                    "billing subscription trigger metadata must contain only subscription_ref",
-                ));
-            }
             let reference = action
                 .metadata()
                 .get(SUBSCRIPTION_TRIGGER_REF_METADATA_KEY)
@@ -1560,10 +1532,18 @@ pub fn inspect_subscription_trigger_action(
                 })?;
             let reference: SubscriptionTriggerRef =
                 reference.try_into_any_norito().map_err(norito_to_napi)?;
-            summary.insert(
-                "charge_at_ms".to_owned(),
-                json::Value::Number(json::Number::from(schedule.start_ms)),
+            let binding = iroha_torii_shared::subscriptions::subscription_billing_binding_key(
+                &reference.subscription_nft_id,
             );
+            if action.metadata().iter().len() != 2
+                || action.metadata().get(&binding) != Some(&Json::new(true))
+            {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "billing trigger metadata must contain only subscription_ref and its matching true binding",
+                ));
+            }
+            summary.insert("charge_at_ms".to_owned(), charge_at_ms);
             summary.insert(
                 "subscription_id".to_owned(),
                 json::Value::String(reference.subscription_nft_id.to_string()),
@@ -8023,6 +8003,8 @@ pub fn build_precommit_trigger_action(
 }
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     fn test_network_id(label: &[u8]) -> NetworkId {
         NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
             label,
@@ -8852,6 +8834,7 @@ mod tests {
             events::execute_trigger::ExecuteTriggerEventFilter,
             subscription::{SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionTriggerRef},
         };
+        use iroha_torii_shared::subscriptions::subscription_billing_binding_key;
         let authority = AccountId::new(
             KeyPair::random_with_algorithm(Algorithm::Ed25519)
                 .public_key()
@@ -8860,7 +8843,6 @@ mod tests {
         let subscription_id: NftId = "sub_demo$subscriptions.universal"
             .parse()
             .expect("subscription NFT id");
-        let max_cycles = NonZeroU64::new(17).expect("positive cycle limit");
         let mut metadata = Metadata::default();
         metadata.insert(
             SUBSCRIPTION_TRIGGER_REF_METADATA_KEY
@@ -8870,30 +8852,66 @@ mod tests {
                 subscription_nft_id: subscription_id.clone(),
             }),
         );
-        let billing_action = Action::new(
-            Executable::Ivm(IvmBytecode::from_compiled(
-                subscription_syscall_program_bytes(
-                    kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_BILL,
-                    max_cycles,
-                ),
-            )),
-            Repeats::Exactly(1),
-            authority.clone(),
-            TimeEventFilter(ExecutionTime::Schedule(TimeSchedule {
-                start_ms: 42_000,
-                period_ms: None,
-            })),
-        )
-        .expect("trigger action fixture satisfies validation invariants")
-        .with_metadata(metadata);
-        let encoded_billing = json::to_value(&billing_action)
-            .expect("billing action JSON")
-            .as_str()
-            .expect("encoded billing action")
-            .to_owned();
+        let inspect_at = |time, repeats: Repeats, metadata| {
+            let action = Action::new(
+                Executable::Ivm(IvmBytecode::from_compiled(
+                    subscription_syscall_program_bytes(
+                        kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_BILL,
+                    ),
+                )),
+                repeats,
+                authority.clone(),
+                TimeEventFilter(time),
+            )
+            .expect("trigger action fixture satisfies validation invariants")
+            .with_metadata(metadata);
+            let encoded = json::to_value(&action)
+                .expect("billing action JSON")
+                .as_str()
+                .expect("encoded billing action")
+                .to_owned();
+            inspect_subscription_trigger_action(encoded, 369.0)
+        };
+        let inspect_billing = |metadata| {
+            inspect_at(
+                ExecutionTime::Schedule(TimeSchedule {
+                    start_ms: 42_000,
+                    period_ms: None,
+                }),
+                Repeats::Exactly(1),
+                metadata,
+            )
+        };
+        let binding = subscription_billing_binding_key(&subscription_id);
+        let mut missing_reference = Metadata::default();
+        missing_reference.insert(binding.clone(), Json::new(true));
+        let error = inspect_billing(missing_reference).expect_err("missing subscription reference");
+        assert_eq!(error.status, napi::Status::InvalidArg);
+        assert!(error.reason.contains("missing subscription_ref"));
+        let other_id: NftId = "sub_other$subscriptions.universal"
+            .parse()
+            .expect("different subscription NFT id");
+        let other_binding = subscription_billing_binding_key(&other_id);
+        for marker in [
+            None,
+            Some((other_binding.clone(), Json::new(true))),
+            Some((binding.clone(), Json::new(false))),
+            Some((binding.clone(), Json::new("true"))),
+        ] {
+            let mut invalid = metadata.clone();
+            if let Some((key, value)) = marker {
+                invalid.insert(key, value);
+            }
+            let error = inspect_billing(invalid).expect_err("invalid billing binding");
+            assert_eq!(error.status, napi::Status::InvalidArg);
+            assert!(error.reason.contains("matching true binding"));
+        }
+        metadata.insert(binding, Json::new(true));
+        let mut extra = metadata.clone();
+        extra.insert(other_binding, Json::new(true));
+        inspect_billing(extra).expect_err("a second billing binding must be rejected");
         let billing_summary: json::Value = json::from_json(
-            &inspect_subscription_trigger_action(encoded_billing, 369.0)
-                .expect("inspect billing subscription trigger"),
+            &inspect_billing(metadata.clone()).expect("inspect billing subscription trigger"),
         )
         .expect("billing summary JSON");
         assert_eq!(
@@ -8910,12 +8928,40 @@ mod tests {
             billing_summary["authority"].as_str(),
             Some(authority.to_i105_for_discriminant(369).unwrap().as_str())
         );
+        let precommit: json::Value = json::from_json(
+            &inspect_at(
+                ExecutionTime::PreCommit,
+                Repeats::Exactly(1),
+                metadata.clone(),
+            )
+            .expect("inspect one-shot immediate billing"),
+        )
+        .expect("immediate billing summary JSON");
+        assert_eq!(precommit.get("charge_at_ms"), Some(&json::Value::Null));
+        assert_eq!(precommit["kind"], billing_summary["kind"]);
+        assert_eq!(precommit["authority"], billing_summary["authority"]);
+        assert_eq!(
+            precommit["subscription_id"],
+            billing_summary["subscription_id"]
+        );
+        for repeats in [Repeats::Exactly(2), Repeats::Indefinitely] {
+            inspect_at(ExecutionTime::PreCommit, repeats, metadata.clone())
+                .expect_err("immediate billing must run exactly once");
+        }
+        inspect_at(
+            ExecutionTime::Schedule(TimeSchedule {
+                start_ms: 42_000,
+                period_ms: Some(60_000),
+            }),
+            Repeats::Exactly(1),
+            metadata,
+        )
+        .expect_err("periodic billing filters are forbidden");
         let usage_trigger_id: TriggerId = "sub_usage_demo".parse().expect("usage trigger id");
         let usage_action = Action::new(
             Executable::Ivm(IvmBytecode::from_compiled(
                 subscription_syscall_program_bytes(
                     kotodama_lang::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-                    max_cycles,
                 ),
             )),
             Repeats::Indefinitely,

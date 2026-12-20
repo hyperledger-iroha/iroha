@@ -787,6 +787,8 @@ fn committed_input(chain: &CertifiedTestChain, signed: &SignedTransaction) -> (u
 
 #[test]
 fn the_executor_runs_a_registration_only_as_the_sole_instruction_of_its_input() {
+    use iroha_data_model::governance::anonymous_ballot::FrozenBindingAttemptPolicyV1;
+
     let driver = drawn_small_jury();
     let (election, invited) = jury_invitations(&driver);
     let (assignment, member) = invited[0].clone();
@@ -801,13 +803,37 @@ fn the_executor_runs_a_registration_only_as_the_sole_instruction_of_its_input() 
         .insert(driver.id(), driver.state.clone());
     crate::state::parliament_anonymous_tables::seed_due_index(&mut block);
     block.commit();
+    // The draw reserves a slot under the default ballot policy. Use the same
+    // cadence in the signed genesis handshake that validates its reservation.
+    let binding = driver
+        .state
+        .policy()
+        .binding
+        .as_ref()
+        .expect("binding jury");
     let mut config = TestChainConfig::new(world, 1_000);
+    config.genesis_block_cadence_ms =
+        NonZeroU64::new(binding.capacity_commitment.block_cadence_ms).expect("jury cadence");
     config.genesis_parameters.push(Parameter::Custom(
         ParliamentCandidateTestingPolicyV1::CANDIDATE_V1
             .to_custom_parameter()
             .expect("candidate policy"),
     ));
     let mut chain = CertifiedTestChain::start(config).expect("the chain starts");
+    {
+        let view = chain.state().view();
+        let parameters = view.world().parameters();
+        let committed = super::world_pass::committed_ballot_parameters(parameters)
+            .expect("committed ballot policy");
+        assert_eq!(
+            &FrozenBindingAttemptPolicyV1::freeze_v1(
+                &committed,
+                parameters.sumeragi().block_cadence_ms.get(),
+            )
+            .expect("committed casting capacity"),
+            binding
+        );
+    }
 
     // A genuine registration of the first seat, bound to this chain's network.
     let context = driver

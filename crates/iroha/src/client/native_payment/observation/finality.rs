@@ -5,7 +5,6 @@ use super::super::finality_custody::{
     PendingFinalityPrefix,
 };
 use super::*;
-use crate::client::verify_and_checkpoint;
 use iroha_data_model::sumeragi_finality::SumeragiFinalityCheckpoint;
 
 type Error = NativePaymentObservationError;
@@ -531,24 +530,21 @@ impl NativePaymentLedger {
                 .map_err(|_| Error::Capacity)?;
             let (advanced, returned) =
                 super::super::super::run_native_worker(permit, custody, move || {
-                    let proof = response.decode_checked()?;
-                    if proof.height() != next {
-                        return Err(Error::CandidateMismatch);
-                    }
-                    let mut candidate = walk.cursor.clone();
-                    let (block, checkpoint) = verify_and_checkpoint(&mut candidate, proof)?;
+                    // This walk is private to the worker. Any refusal drops it,
+                    // including its cursor, without changing the shared session.
+                    let (mut candidate, checkpoint, block) = response.advance(next, walk.cursor)?;
                     candidate.retain_recent_decisions(session.owner.retained_decisions);
+                    walk.cursor = candidate;
                     let answer =
                         (next == target).then(|| walk.pin(&request, &lookup, &checkpoint, &block));
                     walk.saved.record.prefix = Some(PendingFinalityPrefix { lookup, checkpoint });
                     let digest = finality
                         .compare_and_publish(walk.saved.digest.as_ref(), &walk.saved.record)?;
-                    // Refused or uncertain publication cannot advance the warm cache or cursor.
+                    // Only a successful durable publication may advance the warm cache.
                     let mut warm = session.verifier()?;
-                    if candidate.authenticated_height() > warm.authenticated_height() {
-                        *warm = candidate.clone();
+                    if walk.cursor.authenticated_height() > warm.authenticated_height() {
+                        *warm = walk.cursor.clone();
                     }
-                    walk.cursor = candidate;
                     walk.saved.digest = Some(digest);
                     Ok::<_, Error>((walk, answer))
                 })

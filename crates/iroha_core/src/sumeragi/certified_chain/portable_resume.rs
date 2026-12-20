@@ -271,6 +271,7 @@ impl QueryCertifiedChain<'_> {
         let proof_source = self
             .proof_source_genesis
             .map(|_| portable_proof_source(&sealed));
+        schedule_custody::check_prefix(&parent.schedule)?;
         Ok(Some(query_reader::QueryPrefix {
             tip: parent.tip,
             wire: None,

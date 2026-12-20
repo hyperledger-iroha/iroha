@@ -974,29 +974,37 @@ def test_native_owner_reconciliation_preserves_unfinished_relations() -> None:
     registration = entry(CENSUS, "sccp.qualification")
     assert registration["status"] == "out_of_plan"
     assert registration["symbol"] == "fn register_route("
-    assert "It still refuses missing Parliament and reconciliation launch authority" in registration["note"]
-    assert "a valid pin or deployment shape is not permission to register" in registration["note"]
-    assert ("parliament_binding_ballot_available and sccp_reconciliation_available remain false; "
-            "no launch qualification is claimed") in registration["note"]
-    # Available native checks do not authorize the remaining launch relations: the
-    # entry holds only readiness and qualification projections, never a register path.
-    assert registration["sites"]
+    assert "The release supplies neither authority" in registration["note"]
+    assert "A valid pin or deployment shape cannot authorize registration" in registration["note"]
+    assert "test-network operator fixed in authenticated Global genesis" in registration["note"]
+    # RegisterRoute now consumes the two owners' actual checks. Public readiness
+    # projections do not supply either release record.
     assert all(site[1] == "qualification" and site[2] in ("readiness", "qualification")
                for site in registration["sites"])
-    assert all(site[0] != registration["path"] for site in registration["sites"])
+    iface = "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs"
+    assert {registration["path"], iface,
+            "crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs"} <= {
+        path for path, _, token, _ in registration["sites"] if token == "qualification"
+    }
     governance = (ROOT / registration["path"]).read_text(encoding="utf-8")
     assert "registration::validate_available(state_transaction, register)?;" in governance
-    assert ("super::parliament_iface::parliament_binding_ballot_available(),\n"
-            "        sccp_reconciliation_available(),") in governance
-    assert "gates.0 && gates.1" in governance
+    assert ("super::parliament_iface::parliament_binding_ballot_available(world).map_err(refusal)?, "
+            "sccp_reconciliation_available(world).map_err(refusal)?, "
+            "super::parliament_iface::parliament_sccp_attempt_latency_ms(") in " ".join(governance.split())
+    assert "|| enactor == Enactor::Operator || gates.0 && gates.1)" in " ".join(governance.split())
+    assert "require_attempt_hold(world, gates.2)?;" in governance
     assert 'Err(refuse(\n            "RegisterRoute launch/reconciliation authority is unavailable",' in governance
-    assert "pub const fn sccp_reconciliation_available() -> bool {\n    false\n}" in governance
+    assert "const RECONCILIATION_REVIEW: Option<(Digest512, &[u8])> = None;" in governance
+    assert "reviewed_reconciliation(PARLIAMENT_BALLOT_QUALIFICATION_V1, RECONCILIATION_REVIEW)" in governance
+    assert "super::risk::permits_reconciliation(world)" in governance
     registration_source = (ROOT / "crates/iroha_core/src/smartcontracts/isi/sccp/governance/registration.rs").read_text(encoding="utf-8")
     assert '"EVM address differs from the exact locked CREATE2 deployment"' in registration_source
     assert "stx.block_unix_timestamp_ms(),\n        params.committee_heartbeat_ms," in registration_source
     assert "pin.until_ms != pinned_deadline_ms" in registration_source
-    parliament = (ROOT / "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs").read_text(encoding="utf-8")
-    assert "pub const fn parliament_binding_ballot_available() -> bool {\n    false\n}" in parliament
+    parliament = (ROOT / iface).read_text(encoding="utf-8")
+    assert ("let Some(record) = qualification::qualified_record() else { return Ok(false); }; "
+            "if !shared_pass_active(world)? { return Ok(false); }") in " ".join(parliament.split())
+    assert "Ok(ballot) => Ok(record.parameter_bounds.contains(&ballot))" in parliament
     unavailable = entry(CENSUS, "sccp.unavailable")
     assert unavailable["status"] == "out_of_plan"
     assert "Missing or inconsistent original source/rotation custody remains unavailable, not authenticated absence" in unavailable["note"]
@@ -1045,6 +1053,13 @@ def test_current_sccp_incomplete_entries_reject_stale_anchors_and_false_completi
     absent = edited(lambda census: entry(census, "sccp.unavailable")["anchors"][0].update(
         path="crates/iroha_core/src/smartcontracts/isi/sccp/read/absent_control.rs"))
     assert_fails(tree_scan, absent, "absent_control.rs")
+
+    def move_review(census):
+        anchors = entry(census, "sccp.qualification")["anchors"]
+        review = next(a for a in anchors if a.get("function") == "sccp_reconciliation_available")
+        review["function"] = "register_route"
+
+    assert_fails(tree_scan, edited(move_review), "anchor 'reviewed_reconciliation(")
     for identifier in ("sccp.qualification", "sccp.unavailable"):
         done = edited(lambda census: entry(census, identifier).update(status="done"))
         assert_fails(tree_scan, done, f"entry {identifier}: a done entry names a test or a removed construct")
@@ -1107,8 +1122,9 @@ def test_staking_monetary_owner_migrates_without_hiding_remaining_nexus_readers(
     source = tree_scan.text(staking)
     slash = source.split("fn apply_slash_to_validator_inner(", 1)[1].split("\nfn ", 1)[0]
     assert "state_transaction.nexus.staking" not in slash
-    assert ".staking_monetary_policy()" in slash
-    assert "let allowed = slash_within_limit(amount, &slashable_exposure, max_slash_bps);" in slash
+    assert "let max_slash_bps = state_transaction .staking_monetary_policy()" in " ".join(slash.split())
+    assert "let slashable_exposure = funded_slash_exposure(slashable_exposure, &budget)?;" in slash
+    assert "let allowed = slash_within_limit(amount, slashable_exposure.get(), max_slash_bps);" in slash
     assert "if !allowed {" in slash
     assert "state_transaction.nexus.staking.max_validators.get()" in source
     assert entry(CENSUS, "cfg.root_fees.committed_policy")["status"] == "open"
@@ -1434,6 +1450,16 @@ def test_parliament_purpose_validation_keeps_production_qualification_open() -> 
     gate = entry(CENSUS, "voting.anonymous_ballot_qualification")
     assert (gate["status"], gate["owner"]) == ("open", "P.8")
     assert [purpose_path, "qualification", "qualification", 21] in gate["sites"]
+    assert {admission_path,
+            "crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs",
+            "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs"} <= {
+        row[0] for row in gate["sites"]
+    }
+    assert {anchor["contains"] for anchor in gate["anchors"]} >= {
+        "pub const PARLIAMENT_BALLOT_QUALIFICATION_V1: Option<Digest512> = None;",
+        "const OWNER: Option<[u8; 32]> = None;",
+        "const RELEASE: Option<Artifacts<'static>> = None;",
+    }
     unavailable = entry(CENSUS, "voting.anonymous_ballot_purpose_unavailable")
     assert (unavailable["kind"], unavailable["status"], unavailable["owner"]) == (
         "activation_lifecycle", "open", "P.8",
@@ -1441,7 +1467,8 @@ def test_parliament_purpose_validation_keeps_production_qualification_open() -> 
     assert [purpose_path, "unavailable", "unavailable", 2] in unavailable["sites"]
     lifecycle = entry(CENSUS, "voting.anonymous_ballot_lifecycle_policy")
     assert lifecycle["status"] == "not_a_gate"
-    for path in (purpose_path, admission_path, enactment_path):
+    for path in (purpose_path, admission_path, enactment_path,
+                 "crates/iroha_core/src/state/parliament_anonymous_tables.rs"):
         assert [path, "chain_condition", "production", 1] in lifecycle["sites"]
     assert [purpose_path, "unavailable", "unsupported", 2] in lifecycle["sites"]
     purpose = (ROOT / purpose_path).read_text()
@@ -1455,6 +1482,8 @@ def test_parliament_purpose_validation_keeps_production_qualification_open() -> 
     assert "_ => Err(ParliamentBallotPurposeErrorV1::Unavailable)" in purpose
     admission = " ".join((ROOT / admission_path).read_text().split())
     assert ("if purpose.is_production() { "
+            "if !supports_production_effect(&request.proposal) { "
+            'return Err(refused("no G3 owner for this proposal kind")); } '
             "crate::runtime::catalog::parliament_runtime_enactment::require_production_support( "
             "state.world.runtime_selection.get(),") in admission
     enactment = (ROOT / enactment_path).read_text()
@@ -1463,3 +1492,18 @@ def test_parliament_purpose_validation_keeps_production_qualification_open() -> 
     core = (ROOT / "crates/iroha_core/src/governance/parliament_anonymous.rs").read_text()
     assert "GovernanceAttemptStatusV1::Certified => !self.purpose.is_production()" in core
     assert "certificate.require_production()?;" in core
+
+
+def test_ballot_peer_retry_is_separate_from_release_and_execution_refusals() -> None:
+    """Transient public request errors carry no ballot verdict."""
+    peer = entry(CENSUS, "voting.anonymous_ballot_peer_refusal")
+    assert (peer["status"], peer["owner"]) == ("not_a_gate", None)
+    assert {row[0] for row in peer["sites"]} == {
+        "crates/iroha/src/client.rs", "crates/iroha/src/client/anonymous_ballot.rs",
+    }
+    source = (ROOT / peer["path"]).read_text()
+    assert "AnonymousBallotPeerUnavailable::Transport" in source
+    assert "StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE" in source
+    assert "AnonymousBallotPeerUnavailable::Deferred(response.status())" in source
+    assert entry(CENSUS, "voting.anonymous_ballot_local_refusal")["status"] == "local_resource"
+    assert entry(CENSUS, "voting.anonymous_ballot_qualification")["status"] == "open"

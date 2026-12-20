@@ -50,6 +50,25 @@ const TEST_NETWORK_ID_LITERAL: &str =
 fn sorafs_cli_cmd() -> AssertCommand {
     cargo_bin_cmd!("sorafs_cli")
 }
+
+#[test]
+fn release_help_writes_usage_to_stdout_and_rejects_invalid_arguments() {
+    for option in ["--help", "-h", "help"] {
+        let help = sorafs_cli_cmd().arg(option).assert().success();
+        assert!(help.get_output().stderr.is_empty());
+        assert!(
+            help.get_output()
+                .stdout
+                .starts_with(b"Usage:\n  sorafs_cli ")
+        );
+    }
+    sorafs_cli_cmd().assert().failure();
+    sorafs_cli_cmd()
+        .args(["--help", "--invalid"])
+        .assert()
+        .failure();
+}
+
 fn assert_insecure_gateway_rejected(assert: assert_cmd::assert::Assert, output_paths: &[&Path]) {
     let assert = assert.failure();
     let stderr = String::from_utf8_lossy(&assert.get_output().stderr);
@@ -4876,9 +4895,9 @@ fn proof_stream_rejects_retired_root_and_verification_budget_flags()
         );
         assert!(!stderr.contains("argv-secret"));
     }
-    let help = sorafs_cli_cmd().arg("--help").assert().failure();
-    let stderr = String::from_utf8(help.get_output().stderr.clone())?;
-    let proof_stream_help = stderr
+    let help = sorafs_cli_cmd().arg("--help").assert().success();
+    let stdout = std::str::from_utf8(&help.get_output().stdout)?;
+    let proof_stream_help = stdout
         .lines()
         .find(|line| line.contains("sorafs_cli proof stream"))
         .expect("global usage must include the proof-stream command");

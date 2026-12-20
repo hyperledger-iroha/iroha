@@ -424,6 +424,9 @@ fn canonical_memory_node_backing_is_prepaid_and_never_reallocated_by_commit_or_r
     let code = vec![0x42; ivm::Memory::HEAP_START as usize];
     let heap = vec![0x5a; ivm::Memory::HEAP_SIZE as usize];
     vm.memory.load_code(&code).unwrap();
+    // Access logs are opt-in. The dense write funds the row storage reused
+    // by the one-byte write after the template is captured.
+    vm.attach_access_logs();
     vm.memory
         .store_bytes(ivm::Memory::HEAP_START, &heap)
         .unwrap();
@@ -464,15 +467,19 @@ fn canonical_memory_node_backing_is_prepaid_and_never_reallocated_by_commit_or_r
     );
     let template_node_pointer = LAST_NODE_POINTER.load(SeqCst);
     assert_ne!(template_node_pointer, 0);
+    let before_write = budget.reserved_bytes();
     budget.set_limit_bytes(0);
     assert!(matches!(
         vm.memory.store_u8(ivm::Memory::HEAP_START, 0xa5),
         Err(ivm::VMError::Deferred(VmDeferral::AllocationDeferred(_)))
     ));
+    assert_eq!(budget.reserved_bytes(), before_write);
+    assert_eq!(vm.memory.root().unwrap(), template_root);
     // Only the one-byte write payload needs new credit; the existing log row,
     // bitmaps, leaves and canonical nodes already own their backing.
-    budget.set_limit_bytes(budget.reserved_bytes() + 1);
+    budget.set_limit_bytes(before_write + 1);
     vm.memory.store_u8(ivm::Memory::HEAP_START, 0xa5).unwrap();
+    assert_eq!(budget.reserved_bytes(), before_write + 1);
     budget.set_limit_bytes(0);
     vm.memory.commit();
     assert_ne!(vm.memory.root().unwrap(), template_root);

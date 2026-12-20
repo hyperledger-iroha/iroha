@@ -502,7 +502,7 @@ impl ExecutionOutputProducer<'_, '_, '_> {
             // Genesis callbacks belong to the authenticated complete genesis result.
             // Every later invocation must be coherent before publishing its overlay.
             execution = execution.and_then(|()| {
-                crate::resource_coherence::validate_final_policy(&tx.world, height).map_err(
+                crate::resource_coherence::validate_invocation_policy(&tx.world, height).map_err(
                     |error| {
                         let rejection = match error {
                             ExecutionAttemptError::Rejected(error) => {

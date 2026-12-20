@@ -792,9 +792,9 @@ fn registration_parser_frames(algorithm: iroha_crypto::Algorithm) -> (Vec<u8>, V
     use iroha_data_model::{
         account::{Account, AccountController},
         isi::{Register, RegisterBox},
-        transaction::{TransactionBuilder, TransactionEntrypoint},
+        transaction::{FeePaymentIntent, TransactionBuilder, TransactionEntrypoint},
     };
-    use iroha_test_samples::{ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
     use norito::{codec::Encode as _, core as ncore};
 
     // The authority is a commitment and its witness carries unparsed bytes.
@@ -804,13 +804,15 @@ fn registration_parser_frames(algorithm: iroha_crypto::Algorithm) -> (Vec<u8>, V
         Account::new((*BOB_ID).clone())
             .with_controller(Some(AccountController::single(key.clone()))),
     ));
-    let registered = norito::to_bytes(&register).unwrap();
+    let registered = norito::encode_canonical(&register).unwrap();
     let inner = ncore::from_bytes_view(&registered).unwrap();
-    let (base, _) = crate::gossiper::tests::build_transaction("gossip registration");
-    let signed = TransactionBuilder::from_payload(base.payload().clone())
-        .unwrap()
-        .with_instructions([register])
-        .sign(ALICE_KEYPAIR.private_key());
+    let signed = TransactionBuilder::new(
+        crate::gossiper::tests::test_network_id(),
+        (*ALICE_ID).clone(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([register])
+    .sign(ALICE_KEYPAIR.private_key());
     let item = GossipTransaction::from(signed);
     let original_frame = item.payload();
     norito::decode_canonical::<TransactionEntrypoint>(&original_frame).unwrap();

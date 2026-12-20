@@ -1403,7 +1403,7 @@ mod tests {
         ])
         .expect("retail dataspace catalog");
         tx.nexus.dataspace_catalog = catalog.clone();
-        tx.world.dataspace_catalog = catalog;
+        *tx.world.dataspace_catalog = catalog;
         (paynet, cbuae)
     }
     fn install_dataspace_catalog_with_lane(
@@ -1423,7 +1423,7 @@ mod tests {
         ])
         .expect("dataspace catalog");
         tx.nexus.dataspace_catalog = catalog.clone();
-        tx.world.dataspace_catalog = catalog;
+        *tx.world.dataspace_catalog = catalog;
         tx.nexus.lane_catalog = LaneCatalog::new(
             nonzero!(2_u32),
             vec![
@@ -5921,7 +5921,7 @@ mod tests {
         ])
         .expect("catalog");
         tx.nexus.dataspace_catalog = catalog.clone();
-        tx.world.dataspace_catalog = catalog;
+        *tx.world.dataspace_catalog = catalog;
         seed_dataspace_alias_lease(&mut tx, &authority, "paynet");
         tx.current_dataspace_id = Some(dataspace);
         tx.world.current_dataspace_id = Some(dataspace);
@@ -6044,7 +6044,7 @@ mod tests {
         ])
         .expect("catalog");
         tx.nexus.dataspace_catalog = catalog.clone();
-        tx.world.dataspace_catalog = catalog;
+        *tx.world.dataspace_catalog = catalog;
         seed_dataspace_alias_lease(&mut tx, &authority, "paynet");
         tx.current_dataspace_id = Some(dataspace);
         tx.world.current_dataspace_id = Some(dataspace);
@@ -6172,7 +6172,7 @@ mod tests {
         ])
         .expect("dataspace catalog");
         tx.nexus.dataspace_catalog = dataspace_catalog.clone();
-        tx.world.dataspace_catalog = dataspace_catalog;
+        *tx.world.dataspace_catalog = dataspace_catalog;
         tx.nexus.lane_catalog = LaneCatalog::new(
             nonzero!(2_u32),
             vec![

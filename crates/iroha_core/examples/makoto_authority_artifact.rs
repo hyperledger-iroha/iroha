@@ -11,7 +11,7 @@ use ivm::{
     IvmProfileId,
     pointer_abi::{PointerType, encode_tlv},
 };
-use ivm_abi::baseline::{
+use ivm_abi::{
     encoding::wide,
     instruction::wide::{arithmetic, control, memory},
 };
@@ -26,15 +26,15 @@ fn image(template: &[u8], account: &AccountId) -> Result<Vec<u8>> {
     // Both dynamically allocated pointers must equal the actual expected AccountId literal.
     // Retain both handles so the stock witness and Makoto can inspect every returned byte.
     for op in [
-        wide::encode_syscallx(ivm::syscalls::SYSCALL_GET_AUTHORITY),
+        wide::encode_scall(ivm::syscalls::SYSCALL_GET_AUTHORITY),
         wide::encode_ri(arithmetic::ADDI, 5, 10, 0),
         wide::encode_literal(memory::LDLIT, 11, 0),
-        wide::encode_syscallx(ivm::syscalls::SYSCALL_TLV_EQ),
+        wide::encode_scall(ivm::syscalls::SYSCALL_TLV_EQ),
         wide::encode_rr(arithmetic::SEQ, 7, 10, 0),
-        wide::encode_syscallx(ivm::syscalls::SYSCALL_SYSVAR_AUTHORITY),
+        wide::encode_scall(ivm::syscalls::SYSCALL_SYSVAR_AUTHORITY),
         wide::encode_ri(arithmetic::ADDI, 6, 10, 0),
         wide::encode_literal(memory::LDLIT, 11, 0),
-        wide::encode_syscallx(ivm::syscalls::SYSCALL_TLV_EQ),
+        wide::encode_scall(ivm::syscalls::SYSCALL_TLV_EQ),
         wide::encode_rr(arithmetic::SEQ, 8, 10, 0),
         wide::encode_rr(arithmetic::OR, 7, 7, 8),
         wide::encode_store(memory::STORE64, 12, 7, 0),
@@ -44,13 +44,13 @@ fn image(template: &[u8], account: &AccountId) -> Result<Vec<u8>> {
     ] {
         out.extend(op.to_le_bytes());
     }
-    ivm::verify_contract_artifact_for_profile(&out, IvmProfileId::BASELINE_ABI_V1)?;
+    ivm::verify_contract_artifact_for_profile(&out, IvmProfileId::C10_ABI_V1)?;
     Ok(out)
 }
 
 fn execute(bytes: &[u8], account: &AccountId, gas: u64) -> Result<u64> {
     let mut vm = ivm::IVM::new(1_000);
-    vm.load_program_for_profile(bytes, IvmProfileId::BASELINE_ABI_V1)?;
+    vm.load_program_for_profile(bytes, IvmProfileId::C10_ABI_V1)?;
     vm.select_entrypoint("run")?;
     vm.set_gas_limit(gas);
     let mut host = CoreHost::new(account.clone());
@@ -160,7 +160,7 @@ mod tests {
             .compile_source_with_manifest(
                 "seiyaku Caller { kotoage fn run() authorize(anyone) {} }",
             )
-            .expect("baseline Unit contract");
+            .expect("ABI V1 Unit contract");
         let account = AccountId::new(
             iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
                 .public_key()

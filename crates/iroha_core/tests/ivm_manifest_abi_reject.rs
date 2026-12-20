@@ -17,11 +17,9 @@ use iroha_model_base::metadata::Metadata;
 use iroha_model_base::topology::DataSpaceId;
 use iroha_primitives::nonzero;
 use ivm::ProgramMetadata;
-// Contract registration and raw IVM dispatch are live ABI V1 paths, which admit only baseline
-// artifacts: the 49-byte baseline header with a positive cycle bound and the baseline encodings.
-use ivm_abi::baseline::{
+use ivm_abi::{
     encoding::wide,
-    instruction::wide::{arithmetic, control, memory, system},
+    instruction::wide::{arithmetic, control, memory},
 };
 use std::{borrow::Cow, num::NonZeroU64, sync::Arc};
 const TEST_GAS_LIMIT: u64 = 1_000_000;
@@ -74,20 +72,9 @@ fn minimal_contract_interface() -> ivm::EmbeddedContractInterfaceV1 {
         states: Vec::new(),
     }
 }
-/// The baseline fixed header of the fixture contracts, with a positive cycle bound.
-fn baseline_header(abi_version: u8) -> Vec<u8> {
-    ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        max_cycles: 1_000,
-        abi_version,
-    }
-    .encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0)
-}
-/// A complete baseline Unit return through the caller-owned result table and the protected
+/// A complete Unit return through the caller-owned result table and the protected
 /// return address (the register form of `JALR`).
-fn baseline_unit_return() -> [u32; 4] {
+fn unit_return() -> [u32; 4] {
     [
         wide::encode_store(memory::STORE64, 12, 0, 0),
         wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
@@ -95,31 +82,24 @@ fn baseline_unit_return() -> [u32; 4] {
         wide::encode_rr(control::JALR, 0, 1, 0),
     ]
 }
-fn minimal_contract_artifact(abi_version: u8) -> (Vec<u8>, manifest::ContractManifest) {
-    let mut artifact = baseline_header(abi_version);
+fn minimal_contract_artifact() -> (Vec<u8>, manifest::ContractManifest) {
+    let mut artifact = ProgramMetadata::default().encode();
     artifact.extend_from_slice(&minimal_contract_interface().encode_section());
-    for instruction in baseline_unit_return() {
+    for instruction in unit_return() {
         artifact.extend_from_slice(&instruction.to_le_bytes());
     }
-    let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
-        .expect("canonical manifest test contract");
+    let verified =
+        ivm::verify_contract_artifact(&artifact).expect("canonical manifest test contract");
     (artifact, verified.manifest)
 }
-/// [`minimal_contract_artifact`] whose body first invokes `syscall` through the baseline 8-bit
-/// `SCALL`.
-fn minimal_contract_artifact_with_syscall(abi_version: u8, syscall: u32) -> Vec<u8> {
+/// [`minimal_contract_artifact`] whose body first invokes `syscall`.
+fn minimal_contract_artifact_with_syscall(syscall: u32) -> Vec<u8> {
     let mut code = Vec::new();
-    code.extend_from_slice(
-        &wide::encode_sys(
-            system::SCALL,
-            u8::try_from(syscall).expect("the 8-bit SCALL carries numbers up to 0xFF"),
-        )
-        .to_le_bytes(),
-    );
-    for instruction in baseline_unit_return() {
+    code.extend_from_slice(&wide::encode_scall(syscall).to_le_bytes());
+    for instruction in unit_return() {
         code.extend_from_slice(&instruction.to_le_bytes());
     }
-    let mut out = baseline_header(abi_version);
+    let mut out = ProgramMetadata::default().encode();
     out.extend_from_slice(&minimal_contract_interface().encode_section());
     out.extend_from_slice(&code);
     out
@@ -217,7 +197,20 @@ fn ivm_manifest_with_pre_commitment_abi_hash_rejected_at_admission() {
     );
     assert_manifest_abi_hash_rejected_at_admission(former);
 }
-/// Register a manifest that carries `wrong_abi` for a baseline artifact, then submit the
+#[test]
+fn ivm_manifest_with_retired_register_layout_is_rejected_at_admission() {
+    // This descriptor bound the retired 49-byte header and 256-register layout.
+    // A valid signature on it cannot authorize a current program.
+    let mut retired = [0; 32];
+    hex::decode_to_slice(
+        "9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623",
+        &mut retired,
+    )
+    .unwrap();
+    assert!(ivm::IvmProfileId::of_abi_hash(&retired).is_none());
+    assert_manifest_abi_hash_rejected_at_admission(retired);
+}
+/// Register a manifest that carries `wrong_abi` for an ABI V1 artifact, then submit the
 /// artifact: admission refuses it with the structured mismatch before execution.
 fn assert_manifest_abi_hash_rejected_at_admission(wrong_abi: [u8; 32]) {
     use iroha_core::{kura::Kura, query::store::LiveQueryStore};
@@ -241,7 +234,7 @@ fn assert_manifest_abi_hash_rejected_at_admission(wrong_abi: [u8; 32]) {
     install_current_lane_manifest_registry(&state);
     let network_id = *state.network_id_ref();
     // Prepare a minimal IVM program and its hashes
-    let (prog, mut manifest) = minimal_contract_artifact(1);
+    let (prog, mut manifest) = minimal_contract_artifact();
     let code_hash = manifest
         .code_hash
         .expect("verified contract manifest must bind its artifact hash");
@@ -274,7 +267,9 @@ fn assert_manifest_abi_hash_rejected_at_admission(wrong_abi: [u8; 32]) {
         manifest,
     );
     stx1.apply();
-    let _ = block1.commit_world_overlay_for_testing();
+    block1
+        .commit_world_overlay_for_testing()
+        .expect("commit fixture overlay");
     // Block 2: submit the IVM program; admission should reject due to abi_hash mismatch
     let header2 = iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, 0, 0);
     let mut block2 = state.block(header2);
@@ -329,7 +324,7 @@ fn ivm_manifest_matching_abi_hash_accepted_at_admission() {
     let state = crate::native_genesis::certified_state(world);
     let network_id = *state.network_id_ref();
     // Prepare a minimal IVM program and its hashes
-    let (prog, manifest) = minimal_contract_artifact(1);
+    let (prog, manifest) = minimal_contract_artifact();
     let code_hash = manifest
         .code_hash
         .expect("verified contract manifest must bind its artifact hash");
@@ -377,23 +372,14 @@ fn ivm_manifest_matching_abi_hash_accepted_at_admission() {
             &kp,
         )
         .expect("sign bounded fixture manifest");
-    {
-        let scoped_manifest = manifest;
-        iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode {
-            artifact_id: iroha_data_model::smart_contract::ContractArtifactId::new(
-                iroha_model_base::topology::DataSpaceId::UNIVERSAL,
-                scoped_manifest
-                    .code_hash
-                    .unwrap_or_else(|| iroha_crypto::Hash::new(b"missing test manifest hash")),
-            ),
-            manifest: scoped_manifest,
-        }
+    iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode {
+        artifact_id: ContractArtifactId::new(DataSpaceId::UNIVERSAL, code_hash),
+        manifest,
     }
     .execute(&account_id, &mut stx1)
     .expect("register exact contract manifest");
-    Register::account(Account::new(contract_address.subject_id()))
-        .execute(&account_id, &mut stx1)
-        .expect("register non-signable contract-subject account");
+    // The lifecycle binding creates the protocol subject. Ordinary account registration
+    // cannot create a contract subject under authenticated genesis.
     stx1.world
         .bind_inactive_contract_subject_for_testing(contract_address.clone(), account_id.clone());
     iroha_data_model::isi::smart_contract_code::ActivateContractInstance {
@@ -404,7 +390,9 @@ fn ivm_manifest_matching_abi_hash_accepted_at_admission() {
     .execute(&account_id, &mut stx1)
     .expect("activate manifest admission contract");
     stx1.apply();
-    let _ = block1.commit_world_overlay_for_testing();
+    block1
+        .commit_world_overlay_for_testing()
+        .expect("commit fixture overlay");
     // Block 2: submit the IVM program; admission should accept due to matching abi_hash
     // The overlay above published no block: the schedule admits height two next.
     let header2 = iroha_data_model::block::BlockHeader::new(
@@ -463,7 +451,7 @@ fn ivm_manifest_without_abi_hash_is_rejected_at_admission() {
     install_current_lane_manifest_registry(&state);
     let network_id = *state.network_id_ref();
     // Prepare a minimal IVM program (v1) and its hashes
-    let (prog, mut manifest) = minimal_contract_artifact(1);
+    let (prog, mut manifest) = minimal_contract_artifact();
     let code_hash = manifest
         .code_hash
         .expect("verified contract manifest must bind its artifact hash");
@@ -494,7 +482,9 @@ fn ivm_manifest_without_abi_hash_is_rejected_at_admission() {
         manifest,
     );
     stx1.apply();
-    let _ = block1.commit_world_overlay_for_testing();
+    block1
+        .commit_world_overlay_for_testing()
+        .expect("commit fixture overlay");
     // Block 2: a present V1 manifest is incomplete without its ABI binding.
     let header2 = iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, 0, 0);
     let mut block2 = state.block(header2);
@@ -529,130 +519,6 @@ fn ivm_manifest_without_abi_hash_is_rejected_at_admission() {
     );
 }
 #[test]
-fn ivm_manifest_matching_abi_hash_v1_accepted_at_admission() {
-    use iroha_data_model::{
-        permission,
-        transaction::{Executable, TransactionBuilder},
-    };
-    let manifest_signing = crate::manifest_signing_test_support::ManifestSigningFixture::new();
-    let kp = checked_random_ivm_manifest_keypair();
-    let (pubkey, _) = kp.clone().into_parts();
-    let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-    let account_id = AccountId::of(pubkey);
-    let domain = Domain::new(domain_id.clone()).build(&account_id);
-    let account = Account::new(account_id.clone()).build(&account_id);
-    let world = World::with([domain], [account], std::iter::empty::<AssetDefinition>());
-    // The authenticated signed genesis commits the Global root scope and crypto policy.
-    let state = crate::native_genesis::certified_state(world);
-    let network_id = *state.network_id_ref();
-    let (prog, manifest) = minimal_contract_artifact(1);
-    let code_hash = manifest
-        .code_hash
-        .expect("verified contract manifest must bind its artifact hash");
-    let contract_address =
-        ContractAddress::derive(&network_id, &account_id, 2, DataSpaceId::UNIVERSAL)
-            .expect("derive manifest admission contract address");
-    let abi_current = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
-    // Block 1: grant permission and register manifest with v1 abi_hash
-    let header1 = iroha_data_model::block::BlockHeader::new(
-        nonzero!(2_u64),
-        state.view().latest_block_hash(),
-        None,
-        0,
-        0,
-    );
-    let mut block1 = state.block(header1);
-    let mut stx1 = block1.transaction();
-    let token = iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode;
-    let perm: permission::Permission = token.into();
-    Grant::account_permission(perm, account_id.clone())
-        .execute(&account_id, &mut stx1)
-        .expect("grant permission");
-    iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes {
-        artifact_id: iroha_data_model::smart_contract::ContractArtifactId::new(
-            iroha_model_base::topology::DataSpaceId::UNIVERSAL,
-            code_hash,
-        ),
-        code: prog.clone(),
-    }
-    .execute(&account_id, &mut stx1)
-    .expect("register exact V1 contract artifact");
-    assert_eq!(
-        manifest.abi_hash,
-        Some(iroha_crypto::Hash::prehashed(abi_current)),
-        "verified V1 contract manifest must bind the canonical ABI"
-    );
-    let manifest = manifest
-        .try_signed(
-            manifest_signing.context(),
-            manifest_signing.max_frame_bytes(),
-            &kp,
-        )
-        .expect("sign bounded fixture manifest");
-    {
-        let scoped_manifest = manifest;
-        iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode {
-            artifact_id: iroha_data_model::smart_contract::ContractArtifactId::new(
-                iroha_model_base::topology::DataSpaceId::UNIVERSAL,
-                scoped_manifest
-                    .code_hash
-                    .unwrap_or_else(|| iroha_crypto::Hash::new(b"missing test manifest hash")),
-            ),
-            manifest: scoped_manifest,
-        }
-    }
-    .execute(&account_id, &mut stx1)
-    .expect("register exact V1 contract manifest");
-    Register::account(Account::new(contract_address.subject_id()))
-        .execute(&account_id, &mut stx1)
-        .expect("register non-signable V1 contract-subject account");
-    stx1.world
-        .bind_inactive_contract_subject_for_testing(contract_address.clone(), account_id.clone());
-    iroha_data_model::isi::smart_contract_code::ActivateContractInstance {
-        contract_address: contract_address.clone(),
-        expected_revision: 1,
-        code_hash,
-    }
-    .execute(&account_id, &mut stx1)
-    .expect("activate V1 manifest admission contract");
-    stx1.apply();
-    let _ = block1.commit_world_overlay_for_testing();
-    // Block 2: submit program; admission should accept
-    // The overlay above published no block: the schedule admits height two next.
-    let header2 = iroha_data_model::block::BlockHeader::new(
-        nonzero!(2_u64),
-        state.view().latest_block_hash(),
-        None,
-        0,
-        0,
-    );
-    let mut block2 = state.block(header2);
-    assert_eq!(
-        iroha_core::sumeragi::lanes::routing::committed_root_scope(block2.world()),
-        Some(iroha_data_model::block::consensus::SumeragiRootScope::Global)
-    );
-    let tx = TransactionBuilder::new(
-        network_id,
-        account_id.clone(),
-        fee_payment_with_gas_limit(TEST_GAS_LIMIT),
-    )
-    .with_metadata(contract_dispatch_metadata("main", &contract_address))
-    .with_executable(Executable::Ivm(IvmBytecode::from_compiled(prog)))
-    .sign(kp.private_key());
-    let mut ivm_cache = IvmCache::new();
-    let accepted = iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(tx));
-    let result = iroha_core::tx::execute_component_transaction_for_testing(
-        &mut block2,
-        accepted,
-        &mut ivm_cache,
-        None,
-    );
-    assert!(
-        result.is_ok(),
-        "v1 abi_hash should allow admission, got {result:?}"
-    );
-}
-#[test]
 fn ivm_manifest_unknown_syscall_rejected_before_execution() {
     use iroha_core::{kura::Kura, query::store::LiveQueryStore};
     use iroha_data_model::{
@@ -674,8 +540,8 @@ fn ivm_manifest_unknown_syscall_rejected_before_execution() {
     install_current_lane_manifest_registry(&state);
     let network_id = *state.network_id_ref();
     let unknown_syscall = unlisted_syscall_number();
-    let (valid_artifact, mut manifest) = minimal_contract_artifact(1);
-    let prog = minimal_contract_artifact_with_syscall(1, unknown_syscall);
+    let (valid_artifact, mut manifest) = minimal_contract_artifact();
+    let prog = minimal_contract_artifact_with_syscall(unknown_syscall);
     let code_hash = ivm::contract_code_hash(&prog);
     let abi_hash = ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1);
     assert_ne!(
@@ -709,7 +575,9 @@ fn ivm_manifest_unknown_syscall_rejected_before_execution() {
         manifest,
     );
     stx1.apply();
-    let _ = block1.commit_world_overlay_for_testing();
+    block1
+        .commit_world_overlay_for_testing()
+        .expect("commit fixture overlay");
     // Block 2: submit the program with an unknown syscall; admission should reject before execution.
     let header2 = iroha_data_model::block::BlockHeader::new(nonzero!(2_u64), None, None, 0, 0);
     let mut block2 = state.block(header2);

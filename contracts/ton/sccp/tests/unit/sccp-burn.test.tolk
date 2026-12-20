@@ -438,9 +438,7 @@ get fun `test malformed recipients are refused before the wallet debits or forwa
                 },
             }),
         );
-        expect(forged).toHaveFailedTx<BurnNotificationForMinter>({ to: env
-                .minter
-                .address, exitCode: code });
+        expectRefusedWithoutBounce<BurnNotificationForMinter>(forged, env.minter.address, code);
         i += 1;
     }
     val state = env.minter.getSccpState();
@@ -515,9 +513,7 @@ get fun `test burn wrappers must be exact ordinary cells at both boundaries`() {
                 },
             }),
         );
-        expect(forged).toHaveFailedTx<BurnNotificationForMinter>({ to: env
-                .minter
-                .address, exitCode: code });
+        expectRefusedWithoutBounce<BurnNotificationForMinter>(forged, env.minter.address, code);
         expect(
             forged.findExternalOutMessage<SccpTransferToTairaEvent>({ from: env.minter.address }) ==
                 null,

@@ -80,7 +80,7 @@ mod profile_files;
 use profile_files::{owner_only_dir, private_file, workspace};
 #[path = "support/profile_peers.rs"]
 mod profile_peers;
-use profile_peers::{Peers, configure_lifecycle};
+use profile_peers::{Peers, configure_lifecycle, profile_daemon};
 
 #[cfg(windows)]
 #[path = "support/windows_unprivileged.rs"]
@@ -1255,13 +1255,8 @@ async fn four_peer_sora_nexus_qual_predealt_beacon_installs_without_restart() ->
         )?;
         let mut compatibility = Vec::with_capacity(PEERS);
         for (index, node_file) in node_files.iter().enumerate() {
-            let mut check = daemon.command()?;
-            check
-                .env_clear()
-                .current_dir(&root)
-                .arg("--config")
-                .arg(node_file)
-                .args(["--check-config", "--json"]);
+            let mut check = profile_daemon(&daemon, &root, node_file)?;
+            check.args(["--check-config", "--json"]);
             let report = run(check, &root.join(format!("check-config-{index}"))).await?;
             let report: Value = json::from_slice(&report)?;
             ensure!(
@@ -1444,13 +1439,8 @@ async fn four_peer_sora_nexus_qual_predealt_beacon_installs_without_restart() ->
         // The World commitment on this root cannot authenticate a complete State snapshot.
         // Replay every stopped store from its original signed genesis through the certified tip.
         for (index, node_file) in node_files.iter().enumerate() {
-            let mut check = daemon.command()?;
-            check
-                .env_clear()
-                .current_dir(&root)
-                .arg("--config")
-                .arg(node_file)
-                .arg("--check-storage");
+            let mut check = profile_daemon(&daemon, &root, node_file)?;
+            check.arg("--check-storage");
             let report = run(check, &root.join(format!("check-storage-{index}"))).await?;
             let report: Value = json::from_slice(&report)?;
             let tip = report.get("tip_height").and_then(Value::as_u64);
@@ -1459,13 +1449,8 @@ async fn four_peer_sora_nexus_qual_predealt_beacon_installs_without_restart() ->
                 "validator {index} failed the storage check: {report:?}"
             );
             eprintln!("check-storage validator {index}: {}", json::to_string(&report)?);
-            let mut replay = daemon.command()?;
-            replay
-                .env_clear()
-                .current_dir(&root)
-                .arg("--config")
-                .arg(node_file)
-                .arg("--check-replay");
+            let mut replay = profile_daemon(&daemon, &root, node_file)?;
+            replay.arg("--check-replay");
             // Replay checks every committed height, including the native threshold pulse, from
             // signed genesis. Give the stopped daemon the same horizon budget as live execution.
             let replayed = run_with_budget(replay, &root.join(format!("check-replay-{index}")), PHASE * 4).await?;

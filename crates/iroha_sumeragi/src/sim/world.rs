@@ -2845,6 +2845,13 @@ impl World {
                     for durable in self.replicas[r].records.values_mut() {
                         if let Some(qc) = durable.record.parent_commit_qc.as_mut() {
                             qc.block_hash = Hash32([0x66; 32]);
+                            // Model the durable proposal reservation before successful
+                            // signing. A completed signature binds the original parent,
+                            // so keeping it here would exercise R1 corruption before R5.
+                            #[cfg(not(sumeragi_mutation = "MS32f"))]
+                            {
+                                durable.record.proposal_signature = None;
+                            }
                             if let Ok(bytes) = durable.record.encode(&hasher) {
                                 durable.bytes = bytes;
                             }

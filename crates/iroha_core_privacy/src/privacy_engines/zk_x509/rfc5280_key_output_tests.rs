@@ -529,7 +529,7 @@ fn key_output_complete_source_multiplicity_and_auxiliary_replay_closes() {
     }
     let mut table = [F::ZERO; 2];
     let mut queries = [F::ZERO; 2];
-    let mut added_node_queries = [F::ZERO; 2];
+    let mut added_node_queries = [F::ZERO; 3];
     let mut key_rows = 0;
     for family in 0..FAMILY_COUNT_V1 {
         for ordinal in 0..material.family_rows[family].len() {
@@ -547,8 +547,15 @@ fn key_output_complete_source_multiplicity_and_auxiliary_replay_closes() {
             queries[0] = queries[0].add(row[BASE_SERIAL_BYTE_QUERY_ACTIVE]);
             let basic_constraints_query = path_len::node_query_gate(&row, &fixed);
             let complete_copy_query = copy_census::node_query_gate(&row, &fixed);
+            let signature_query = signature_scalars::node_query_gate(&row, &fixed);
+            assert_eq!(
+                signature_query,
+                active_family_gate_v1(&row, &fixed, ZkX509Rfc5280StarkFamilyV1::SignatureScalar)
+                    .mul(fixed[FIX_LOCAL_FIRST])
+            );
             added_node_queries[0] = added_node_queries[0].add(basic_constraints_query);
             added_node_queries[1] = added_node_queries[1].add(complete_copy_query);
+            added_node_queries[2] = added_node_queries[2].add(signature_query);
             queries[1] = queries[1]
                 .add(active_family_gate_v1(
                     &row,
@@ -557,7 +564,8 @@ fn key_output_complete_source_multiplicity_and_auxiliary_replay_closes() {
                 ))
                 .add(output_source_node_query_gate_v1(&row, &fixed))
                 .add(basic_constraints_query)
-                .add(complete_copy_query);
+                .add(complete_copy_query)
+                .add(signature_query);
             if fixed[ZkX509Rfc5280StarkFamilyV1::OutputProducer as usize] == F::ONE {
                 assert_eq!(
                     output_source_residues_v1(&row, &fixed),
@@ -584,6 +592,8 @@ fn key_output_complete_source_multiplicity_and_auxiliary_replay_closes() {
         [
             F(u64::try_from(depth).unwrap()),
             F(u64::try_from(equality_endpoints + embedded_endpoints).unwrap()),
+            // One signatureValue node per certificate and one for the CRL.
+            F(u64::try_from(depth + 1).unwrap()),
         ]
     );
     assert_eq!(table, queries);

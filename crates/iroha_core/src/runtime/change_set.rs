@@ -793,6 +793,17 @@ pub fn activate_due(
                             return false;
                         }
                     }
+                    match crate::governance::parliament_anonymous::ballot_capacity::installation_lapse(&*wtx, &current, &applied.selection, height) {
+                        Ok(None) => {},
+                        Ok(Some(reason)) => {
+                            iroha_logger::warn!(change_set = %id, %reason, "change set lapses");
+                            return false;
+                        },
+                        Err(original) => {
+                            support_refusal = Some(original);
+                            return false;
+                        }
+                    }
                     // SCCP resolves the accounting owner and Parliament tables through
                     // this release's catalog. Only a supporting release can judge them.
                     if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(&*wtx, &applied.selection) {
@@ -986,7 +997,7 @@ pub fn activate_due(
     // it never rewrites a governed activation into a different ledger result.
     let block = wtx.parameters.get().block();
     super::lifecycle_support::selected_output_support(
-        wtx.runtime_selection.get(),
+        &*wtx,
         block.execution_output(),
         block.fastpq_source(),
     )
@@ -1069,6 +1080,17 @@ pub fn lapse_reason(
         // Unsupported selection and interrupted support checks stop the node. The actual
         // activation reports that stop without converting it into a ledger lapse.
         Ok(super::attestation::ReleaseSupport::Missing(_)) | Err(_) => return None,
+    }
+    if let Some(reason) =
+        crate::governance::parliament_anonymous::ballot_capacity::installation_lapse(
+            wtx,
+            &current,
+            &applied.selection,
+            height,
+        )
+        .ok()?
+    {
+        return Some(reason.into());
     }
     if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(wtx, &applied.selection) {
         return Some("change set would strand SCCP accounting".into());

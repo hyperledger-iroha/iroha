@@ -124,12 +124,53 @@ and accepts notifications only from the owner's canonical wallet. A rejected
 burn restores the wallet balance. Frozen-range voids consume their bounded range
 atomically without minting.
 
+A wallet forwards the whole value of a burn or transfer, and no wallet step
+releases TON the wallet holds. When the minter refuses a burn or a peer wallet
+refuses a transfer, the bounce therefore carries the owner's unspent TON back,
+and the wallet's bounce handler sends it on to the owner: 256 bounced bits
+cannot carry the request's response address, and the owner is the only sender
+a wallet accepts either request from. The handler commits the restored tokens
+before it builds the return, and the return ignores send errors, so custody
+never depends on it. It first reserves the greater of the wallet's balance
+before the bounce and its five-year storage minimum, so a bounce pays out only
+value it carried. Validators clear the bounced flag of every outgoing message,
+so a bounce reaches a wallet only for a message that wallet sent; the reserve
+holds even without that. A bounced ACK is still kept (see above).
+
 ## Value and validation
 
 The fee model computes verification, callback, forwarding and storage allowances
 from the current TON price configuration before starting work. Minter entry
 operations fund the step and any floor deficit; burns and bucket replies retain
-the prior balance without charging that deficit. `raw_reserve` mode 2 retains
+the prior balance without charging that deficit. `burn_required_value` has a
+line for the wallet's 6,000-gas bounce step, so a burn the minter refuses can
+always restore its tokens: a refusal costs the minter at most its 48,000-gas
+step and sends neither the event nor the excess, whose forward fees cover the
+bounce and the return (one lump price each). That holds at any price
+configuration that does not change in flight; an accepted burn returns the
+line with the excess. Prices can change between the steps of a burn, and each
+step is paid from its message's value. The minter therefore refuses a burn
+notification that does not carry its own lines of the quote at the prices of
+the moment before it does anything else (about 1,400 gas), and the wallet's
+bounce step raises its gas limit to its line first and pays what the bounce
+no longer buys from the wallet's balance. A burn of the minimal value then
+keeps its tokens through a gas price rise of 25 times, or a rise of gas and
+forwarding prices of 20 times, between the wallet's step and the minter's
+(twice, before), and through a 50-fold gas rise before the bounce; with the
+web app's 0.05 TON margin, through a 200-fold rise of both. Larger rises lose
+the tokens, as does a transfer at a 30-fold rise: no contract rule removes
+that bound (specs/sccp.md §5.3.5 "Prices in flight").
+
+The sender's wallet sets a message's bounce flag, whatever a dApp asked for.
+A minter or wallet step that refuses a message that cannot bounce restores
+the data it found, drops its actions, returns the value above its prior
+balance (the wallet: above a bounce return's reserve) to the sender as
+non-bounceable excesses with the message's query id, commits that and ends
+with the refusal's exit code, so it keeps no value. A refused excesses message
+is kept, so two contracts never pass a return back and forth. Out-of-gas and
+action-phase failures return nothing (§5.3.5 "Bounce flags").
+
+`raw_reserve` mode 2 retains
 the minter's funded `MINTER_FLOOR` and prior balance within the admitted step budget;
 buckets reserve the greater of `BUCKET_FLOOR` and their prior balance. Quotes
 include seven days of storage grace. Maximum custody is prepaid for 100 years
@@ -147,7 +188,8 @@ The emulator suite covers native BLS verification and rotation, checkpoint
 retention/latching, controls, deadline/cap boundaries (including duplicates in
 flight at the cap and a consume the cap undoes), canonical cells, replay,
 stranger dispatch/confirmation/deletion at both destinations, bounces, value
-returned by racing retries and bounces, retry accounting, burns and required
+returned by racing retries and bounces, the value of a refused burn or
+transfer returned to the wallet's owner, retry accounting, burns and required
 value. The Rust pure verification and wallet suites exercise the same
 certificate/proof relations and exact contract encodings.
 

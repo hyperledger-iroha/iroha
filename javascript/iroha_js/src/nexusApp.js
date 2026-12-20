@@ -31,7 +31,9 @@ import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import {
   PIPELINE_STATUS_MISS_MAX_BYTES,
   assertPipelineTransactionStatusMiss,
+  createStatusObserver,
   followAbortSignal,
+  pipelineWaitFailure,
   pollPipelineTransactionStatus,
 } from "./pipelineTransactionStatus.js";
 import {
@@ -1661,26 +1663,29 @@ function awaitStatusWithGuards(value, statusOptions, startedAt) {
     // Observe the underlying promise before any synchronous abort path can
     // settle this guard. A late rejection must never become unhandled merely
     // because cancellation won the race.
-    Promise.resolve(value).then(
-      (result) => {
-        if (settled) {
-          discard?.(result);
-          return;
+    const receive = (result) => {
+      if (settled) {
+        discard?.(result);
+        return;
+      }
+      // Snapshot in the first reaction, before a transport can recycle the
+      // record. Keep validation errors distinct from transport failures.
+      if (deadline !== null && performance.now() >= deadline) expire();
+      else if (!snapshot) finish(resolve, result);
+      else {
+        try {
+          finish(resolve, { original: result, value: snapshot(result) });
+        } catch (error) {
+          finish(resolve, { original: result, error });
         }
-        // Snapshot in the first reaction, before a transport can recycle the
-        // record. Keep validation errors distinct from transport failures.
-        if (deadline !== null && performance.now() >= deadline) expire();
-        else if (!snapshot) finish(resolve, result);
-        else {
-          try {
-            finish(resolve, { original: result, value: snapshot(result) });
-          } catch (error) {
-            finish(resolve, { original: result, error });
-          }
-        }
-      },
-      (error) => finish(reject, error),
-    );
+      }
+    };
+    if (snapshot && typeof value?.then !== "function") {
+      // A synchronous submitter can recycle its record in the next microtask.
+      receive(value);
+      return;
+    }
+    Promise.resolve(value).then(receive, (error) => finish(reject, error));
     if (signal !== null) {
       try {
         // An already returned acknowledgement still counts if the submitter
@@ -1877,6 +1882,7 @@ class BrowserToriiPipelineClient {
           responseHeader(response, "content-type"),
           hash,
           scope,
+          responseHeader(response, "x-iroha-reject-code"),
         );
         return null;
       }
@@ -1921,7 +1927,7 @@ class BrowserToriiPipelineClient {
         addAbortSignalListener(signal, onAbort);
         return () => removeAbortSignalListener(signal, onAbort);
       },
-      read: (signal) => this.getTransactionStatus(hashHex, { scope: "global", signal }),
+      client: this, hash: hashHex,
       classify: (payload) => classifyPipelineStatus(payload, hashHex, "transaction status response"),
       statusError: (kind, payload) => new BrowserTransactionRejectedError(kind, payload),
       timeoutError: (attempts, payload, attemptsExhausted) => {
@@ -2863,15 +2869,18 @@ export class NexusAppClient {
       };
       const startedAt = performance.now();
       const { timeoutMs } = statusOptions;
+      const deadlineController = timeoutMs === null ? null : new AbortController();
       // The waiter can run synchronously. Snapshotting and validating its
       // result also count against the original budget.
       const checkWait = () => {
         throwIfStatusWaitAborted(statusOptions, true, waitContext);
         if (timeoutMs !== null && performance.now() - startedAt >= timeoutMs) {
+          const timeout = BrowserTransactionStatusTimeoutError.elapsed(timeoutMs);
+          deadlineController.abort(timeout);
           throw new NexusAppError(
             "status_wait_timeout",
             "transaction status wait timed out",
-            BrowserTransactionStatusTimeoutError.elapsed(timeoutMs),
+            timeout,
             waitContext,
           );
         }
@@ -2879,11 +2888,15 @@ export class NexusAppClient {
       checkWait();
       // Keep the guard's signal private. A delegated waiter can stop event
       // propagation, and a local deadline should also stop its pending read.
-      const deadlineController = timeoutMs === null ? null : new AbortController();
       const signals = [statusOptions.signal, deadlineController?.signal].filter(Boolean);
+      const signal = signals.length ? AbortSignal.any(signals) : null;
+      const observer = createStatusObserver(statusOptions.onStatus, () =>
+        (signal === null || !abortSignalState(signal).aborted) &&
+        (timeoutMs === null || performance.now() - startedAt < timeoutMs));
       const waiterOptions = Object.freeze({
         ...statusOptions,
-        signal: signals.length ? AbortSignal.any(signals) : null,
+        signal,
+        onStatus: observer.notify,
       });
       let observation;
       try {
@@ -2902,15 +2915,16 @@ export class NexusAppClient {
         let message = "failed while waiting for Torii pipeline status";
         let observedStatus;
         try {
-          if (error instanceof BrowserTransactionRejectedError) {
+          const failure = pipelineWaitFailure(error, finalized.hashHex);
+          if (failure?.status) {
             code = "transaction_rejected";
             message = "transaction reached a fixed failure status";
-            observedStatus = error.status;
-          } else if (error instanceof BrowserTransactionStatusTimeoutError) {
+            observedStatus = failure.status;
+          } else if (failure || error instanceof BrowserTransactionStatusTimeoutError) {
             deadlineController?.abort(error);
             code = "status_wait_timeout";
             message = "transaction status wait timed out";
-            observedStatus = error.payload;
+            observedStatus = failure ? failure.payload : error.payload;
           }
         } catch {
           // Hostile rejection values remain opaque causes.
@@ -2928,6 +2942,8 @@ export class NexusAppClient {
               : { status: observedStatus }),
           },
         );
+      } finally {
+        observer.close();
       }
       checkWait();
       try {

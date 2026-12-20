@@ -23,10 +23,10 @@ use iroha_test_samples::{
     ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID, CARPENTER_KEYPAIR, gen_account_in,
 };
 use iroha_torii::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
     MultisigAccountSelectorDto, MultisigCancelRequestDto, MultisigProposalsQueryRequestDto,
     MultisigProposalsResolveRequestDto, Uri, canonical_network_request_signature_message,
-    signature_header_value,
+    canonical_public_key_header_value, signature_header_value,
 };
 use norito::json::Value as JsonValue;
 use reqwest::header::CONTENT_TYPE;
@@ -370,6 +370,10 @@ fn post_torii_app_json<T: norito::json::JsonSerialize + ?Sized>(
             .post(endpoint)
             .header(CONTENT_TYPE, "application/json")
             .header(HEADER_ACCOUNT, account_header)
+            .header(
+                HEADER_PUBLIC_KEY,
+                canonical_public_key_header_value(key_pair.public_key())?,
+            )
             .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
             .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
             .header(HEADER_NONCE, nonce)

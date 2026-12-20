@@ -1555,7 +1555,7 @@ mod tests {
                         .unwrap()
                 );
                 assert!(
-                    !Kura::evidence_bytes_match(&mut &bytes[..len + 1], expected, &mut readback)
+                    !Kura::evidence_bytes_match(&mut &bytes[..=len], expected, &mut readback)
                         .unwrap()
                 );
             }

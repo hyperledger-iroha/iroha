@@ -8,7 +8,7 @@
 
 use super::{
     ExecutionOutputAttemptError, ExecutionOutputPlanState, ExecutionSource, OwnedExecutionSource,
-    OwnedExecutionSources, StateBlock, StateTransaction,
+    OwnedExecutionSources, ProposalRef, StateBlock, StateTransaction,
 };
 use crate::execution_attempt::ExecutionAttemptError;
 use crate::state::StateReadOnly;
@@ -118,12 +118,12 @@ impl StateBlock<'_> {
         source: &SignedBlock,
         genesis: Option<&crate::block::AuthenticatedGenesisOutputSource>,
     ) -> Result<(), ExecutionOutputAttemptError> {
-        self.execute_ordinary_output_plan_with_amx(source, genesis, None)
+        self.execute_ordinary_output_plan_with_amx(ProposalRef::Detached(source), genesis, None)
     }
 
-    pub(crate) fn execute_ordinary_output_plan_with_amx(
+    fn execute_ordinary_output_plan_with_amx(
         &mut self,
-        source: &SignedBlock,
+        source: ProposalRef<'_>,
         genesis: Option<&crate::block::AuthenticatedGenesisOutputSource>,
         amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
     ) -> Result<(), ExecutionOutputAttemptError> {
@@ -203,12 +203,16 @@ impl StateBlock<'_> {
             &mut ExecutionOutputProducer<'_, '_, '_>,
         ) -> Result<(), ExecutionOutputAttemptError>,
     ) -> Result<(), ExecutionOutputAttemptError> {
-        self.produce_ordinary_execution_outputs_with_amx(source, None, execute)
+        self.produce_ordinary_execution_outputs_with_amx(
+            ProposalRef::Detached(source),
+            None,
+            execute,
+        )
     }
 
     fn produce_ordinary_execution_outputs_with_amx(
         &mut self,
-        source: &SignedBlock,
+        source: ProposalRef<'_>,
         amx_legs: Option<&mut crate::sumeragi::amx::NativeAmxLegPreparations>,
         execute: impl FnOnce(
             &mut ExecutionOutputProducer<'_, '_, '_>,
@@ -225,14 +229,14 @@ impl StateBlock<'_> {
 impl<'owner, 'state, 'source> ExecutionOutputProducer<'owner, 'state, 'source> {
     fn new(
         state: &'owner mut StateBlock<'state>,
-        source: &'source SignedBlock,
+        source: ProposalRef<'source>,
         amx_legs: Option<&'owner mut crate::sumeragi::amx::NativeAmxLegPreparations>,
     ) -> Result<Self, ExecutionAttemptError<String>> {
         let Some(ExecutionOutputPlanState::Reserved(plan)) = state.execution_output_plan.as_ref()
         else {
             return Err("execution output plan is not available for its producer".into());
         };
-        let source = ExecutionSource::checked(source)?;
+        let source = source.validate()?;
         if source.header() != state._curr_block
             || plan.proposal != source.hash()
             || plan.input_root != source.input_root()
@@ -342,17 +346,26 @@ struct OutputTransaction<'block, 'state> {
 }
 
 impl<'block, 'state> OutputTransaction<'block, 'state> {
+    // Keep the large State child in its final stack slot across witness
+    // acquisition and execution. Only the error branch carries an owned string.
+    #[expect(
+        clippy::inline_always,
+        reason = "avoid a second large State transaction stack frame in unoptimized builds"
+    )]
+    #[inline(always)]
     fn new(state: &'block mut StateBlock<'state>) -> Result<Self, String> {
-        #[cfg(feature = "zk-preverify")]
-        let zk_checkpoint = Some(state.zk_dedup.clone());
-        let transaction = state.try_transaction().map_err(|error| error.to_string())?;
-        let witness = Some(crate::exec_witness::begin_exec_witness_overlay());
-        Ok(Self {
-            transaction: Some(transaction),
-            witness,
+        let mut owner = Self {
+            transaction: None,
+            witness: None,
             #[cfg(feature = "zk-preverify")]
-            zk_checkpoint,
-        })
+            zk_checkpoint: Some(state.zk_dedup.clone()),
+        };
+        state.assert_execution_mutable();
+        state
+            .initialize_transaction(true, |child| owner.transaction = Some(child))
+            .map_err(|error| error.to_string())?;
+        owner.witness = Some(crate::exec_witness::begin_exec_witness_overlay());
+        Ok(owner)
     }
 
     fn apply(mut self) -> Result<(), String> {

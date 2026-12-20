@@ -7,7 +7,7 @@ Response (first release; single policy V1)
 ```json
 {
   "policy": "V1",
-  "abi_hash_hex": "9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623"
+  "abi_hash_hex": "53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5"
 }
 ```
 

@@ -14,7 +14,7 @@ const REVIEW: u64 = WINDOW.first();
 const SETTLED: u64 = REVIEW + 1;
 const _: () = assert!(OPEN + 4 == CHECKPOINT);
 
-pub(super) async fn run() -> Result<()> {
+pub(super) async fn run(pricing: Pricing) -> Result<()> {
     init_instruction_registry();
     ensure!(
         std::env::var_os("STOCK_TEST_BROWSER_POST").as_deref() == Some(std::ffi::OsStr::new("1"))
@@ -27,13 +27,16 @@ pub(super) async fn run() -> Result<()> {
     let accounts = [wallet.account(), account(&other), account(&payer)];
     ensure!(accounts[0] != accounts[1] && accounts[0] != accounts[2]);
     let (recipe, schema) = keyed::founding_plan(Schedule::PqNpos, ACTIVATIONS)?;
-    let (builder, _profile) = wallet_profile(true, || game_network_builder(&accounts))?;
+    let (builder, _profile) =
+        wallet_profile(true, || pricing.configure(game_network_builder(&accounts)?))?;
     let builder = keyed::configure(entry::browser_transport(builder)?, recipe)?;
     let (network, admission) = build(builder, WINDOW)?;
     let homes = Homes::commission(&network, WINDOW, schema, OPEN, false)?;
     let result = timeout(
         Duration::from_mins(45),
-        Box::pin(exercise(&network, &homes, &admission, wallet, other, payer)),
+        Box::pin(exercise(
+            &network, &homes, &admission, wallet, other, payer, pricing,
+        )),
     )
     .await;
     network.shutdown().await;
@@ -71,6 +74,7 @@ async fn exercise(
     wallet: RelayWallet,
     other: KeyPair,
     payer: KeyPair,
+    pricing: Pricing,
 ) -> Result<()> {
     let RelayWallet::Desktop { key, exchange } = wallet else {
         return Err(eyre!("desktop controller missing"));
@@ -127,7 +131,7 @@ async fn exercise(
         gameplay,
         &exchange,
         &other,
-        entry::Evidence::Keyed(&homes.deployment),
+        entry::Evidence::Keyed(&homes.deployment, pricing),
         true,
     ))
     .await?;
@@ -146,7 +150,10 @@ async fn exercise(
         CHECKPOINT,
     )?;
     let checkpoint = checkpoint_position(&homes.deployment, &source)?;
-    let balances = Box::pin(keyed::payout::Audit::at_checkpoint(network, &source)).await?;
+    let balances = Box::pin(keyed::payout::Audit::at_checkpoint(
+        network, &source, pricing,
+    ))
+    .await?;
     let successor = homes.successor(network)?;
     eprintln!("Verified browser checkpoint and full committee change at H{CHECKPOINT}");
     restart_at_handoff(network, CHECKPOINT).await?;
@@ -195,12 +202,9 @@ async fn exercise(
                 .all(|p| p.account != account(&payer))
     );
     let relay = client(&network.committee_validators()[0], &payer)?;
-    let tx = prepare_instruction(
-        &relay,
-        SettleGameSessionV1::new(session, proof, outcome),
-        fees(),
-    )
-    .await?;
+    let tx = pricing
+        .prepare(&relay, SettleGameSessionV1::new(session, proof, outcome))
+        .await?;
     ensure!(
         relay
             .account_client()
@@ -214,7 +218,7 @@ async fn exercise(
             && settled.liability.is_zero()
             && settled.payout_claims.len() == 1
             && settled.payout_claims[0].slot == 0
-            && settled.payout_claims[0].amount == Quantity::from(custody::PRIZE)
+            && settled.payout_claims[0].amount == Quantity::from(pricing.prize())
             && settled.payout_claims[0].remaining.is_zero(),
         "unpaid or incorrect award"
     );

@@ -144,6 +144,51 @@ pub fn row_digest(crypto: &dyn Crypto, row: &[u8]) -> Hash32 {
     crypto.hash_chunks(&[b"sumeragi/availability/row", row])
 }
 
+// Parallel work receives only row coordinates and an immutable view of this same verifier.
+// A worker cannot report a bulk success or supply an output. Every slot is produced here,
+// and an omitted slot is computed on the caller before it can be consumed. Signatures,
+// original backing, refusal state and the order of observable errors stay on the caller.
+fn ordered_rows<T: Send + Sync, E>(
+    crypto: &dyn Crypto,
+    count: usize,
+    parallel: bool,
+    compute: impl Fn(usize, &dyn Crypto) -> T + Sync,
+    mut consume: impl FnMut(T) -> Result<(), E>,
+) -> Result<(), E> {
+    use std::sync::OnceLock;
+
+    // Fixed stack scratch, independent of the signed maximum. One window is enough
+    // for a full-width stripe or several stripes of the recommended geometry.
+    const WINDOW: usize = 32;
+    if parallel
+        && count >= 6
+        && let Some(workers) = crypto.availability_workers()
+        && std::ptr::addr_eq(crypto, workers)
+    {
+        for base in (0..count).step_by(WINDOW) {
+            let len = WINDOW.min(count - base);
+            let mut slots = [const { OnceLock::<T>::new() }; WINDOW];
+            let rows = &mut slots[..len];
+            workers.for_each_row(len, &|offset| {
+                if let Some(slot) = rows.get(offset) {
+                    slot.get_or_init(|| compute(base + offset, workers));
+                }
+            });
+            for (offset, slot) in rows.iter_mut().enumerate() {
+                consume(
+                    slot.take()
+                        .unwrap_or_else(|| compute(base + offset, crypto)),
+                )?;
+            }
+        }
+    } else {
+        for index in 0..count {
+            consume(compute(index, crypto))?;
+        }
+    }
+    Ok(())
+}
+
 // All fields have fixed widths; no heap allocation or codec-dependent signature preimage.
 fn statement(
     header: &BlockHeader,
@@ -248,25 +293,34 @@ pub fn verify_availability<'a>(
     if !crypto.verify(author, &bytes[..used], &signature) {
         return Err(AvailabilityError::Signature);
     }
-    for index in 0..shape.chunk_count() {
-        let hash = value.row_commitment(index).expect("bounded index");
-        let at = content.len() + signature_len * (index + 1);
-        let signature = Signature::from_bytes(&value.bytes[at..at + signature_len])
-            .ok_or(AvailabilityError::Frame)?;
-        let length = shape.chunk_range(index).expect("bounded index").len();
-        let (bytes, used) = statement(
-            header,
-            block_hash,
-            Some((
-                u32::try_from(index).expect("protocol-bounded row index"),
-                u32::try_from(length).expect("protocol-bounded row length"),
-                hash,
-            )),
-        );
-        if !crypto.verify(author, &bytes[..used], &signature) {
-            return Err(AvailabilityError::Signature);
-        }
-    }
+    // The manifest signature gates all row work. Verify every fixed-width statement
+    // individually. ML-DSA decoding owns a temporary allocation and remains serial.
+    ordered_rows(
+        crypto,
+        shape.chunk_count(),
+        signature_len == SIGNATURE_LEN,
+        |index, crypto| {
+            let hash = value.row_commitment(index).expect("bounded index");
+            let at = content.len() + signature_len * (index + 1);
+            let signature = Signature::from_bytes(&value.bytes[at..at + signature_len])
+                .ok_or(AvailabilityError::Frame)?;
+            let length = shape.chunk_range(index).expect("bounded index").len();
+            let (bytes, used) = statement(
+                header,
+                block_hash,
+                Some((
+                    u32::try_from(index).expect("protocol-bounded row index"),
+                    u32::try_from(length).expect("protocol-bounded row length"),
+                    hash,
+                )),
+            );
+            if !crypto.verify(author, &bytes[..used], &signature) {
+                return Err(AvailabilityError::Signature);
+            }
+            Ok(())
+        },
+        std::convert::identity,
+    )?;
     Ok(value)
 }
 
@@ -334,15 +388,21 @@ impl VerifiedAvailability<'_> {
         if codeword.len() != self.shape.encoded_bytes() {
             return Err(AvailabilityError::Shape);
         }
-        for index in 0..self.shape.chunk_count() {
-            let range = self.shape.chunk_range(index).expect("bounded index");
-            if !cfg!(sumeragi_mutation = "MS20e")
-                && !self.accepts_row(index, &codeword[range], crypto)
-            {
-                return Err(AvailabilityError::Digest);
-            }
-        }
-        Ok(())
+        ordered_rows(
+            crypto,
+            self.shape.chunk_count(),
+            codeword.len() >= super::MAX_DA_CHUNK_SIZE_BYTES as usize,
+            |index, crypto| {
+                let range = self.shape.chunk_range(index).expect("bounded index");
+                if !cfg!(sumeragi_mutation = "MS20e")
+                    && !self.accepts_row(index, &codeword[range], crypto)
+                {
+                    return Err(AvailabilityError::Digest);
+                }
+                Ok(())
+            },
+            std::convert::identity,
+        )
     }
     /// Exact block identity bound by every original signature.
     pub fn block_hash(&self) -> Hash32 {
@@ -1133,15 +1193,21 @@ mod tests {
         let payload = original_payload(&f);
         let pointer = payload.as_slice().as_ptr();
         let request = PayloadAuthoring::new(f.header.clone(), payload);
-        let (request, error) =
-            match request.complete(INSTANCE, &f.config, &f.budget, &f.keys.crypto, &signer) {
-                Ok(_) => panic!("a refused signature cannot publish a completed body"),
-                Err(retained) => retained,
-            };
-        assert!(
-            matches!(error, AuthoringError::SigningFailed { kind: actual, height, view, error: crate::crypto::SigningError::Refused }
-            if actual == kind && height == f.header.height && view == f.header.origin_view)
-        );
+        let Err((
+            request,
+            AuthoringError::SigningFailed {
+                kind: actual,
+                height,
+                view,
+                error: crate::crypto::SigningError::Refused,
+            },
+        )) = request.complete(INSTANCE, &f.config, &f.budget, &f.keys.crypto, &signer)
+        else {
+            panic!("RS16 must retain the original signing refusal")
+        };
+        assert_eq!(actual, kind);
+        assert_eq!(height, f.header.height);
+        assert_eq!(view, f.header.origin_view);
         assert_eq!(signer.attempts.lock().unwrap().len(), refuse_at + 1);
         let output = request
             .complete(INSTANCE, &f.config, &f.budget, &f.keys.crypto, &signer)

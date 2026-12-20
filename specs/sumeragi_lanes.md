@@ -408,6 +408,20 @@ The leader reserves slots for lane blocks first, lanes taking turns (rotating by
 none starves, and fills the rest with lane-0 transactions. A block with merges and no
 transactions of its own is work: lanes never wait for lane-0 traffic.
 
+A fresh builder samples the number of verified ballot carriers in its local
+admission index, capped at `b0 = min(B_work, floor(B_bytes / 425,984))` under the
+parent's input policy. A global proposal request samples once and keeps the
+result on storage retries. Without a local offer the full capacity applies.
+For a positive count `d`, fresh lane frames and the optional global merge prefix
+target `max(0, capacity − d − 1)` slots under the same cost formula. The last
+slot gives direct work an opportunity where the hard limits permit it.
+The first positive-cost certified frame still has the full capacity. This can
+temporarily reduce direct capacity. Zero-cost frames retain their original
+treatment. A lane input that no longer fits stays queued under the existing
+expiry and rescue rules (§5.1). No attempt, due index or pulse request enters
+the calculation. Queue contents cannot trigger early rescue or change
+lane validity.
+
 Each certified frame requires authentication even when stale. In view zero the
 local builder uses the full per-lane limit. In a later view `v`, a fresh build
 additionally limits the total selected frames across lanes to
@@ -785,6 +799,28 @@ its partition from committed routing at selection time. A worker checks its exac
 before selecting work. A replacement at the same lane ID cannot borrow the original worker's
 lease. Admission, gossip limits, charges and expiry remain per node.
 
+For a fresh global fill the same FIFO has two indexes, one for verified Parliament
+ballots and one for other residents. Each admission occupies exactly one of them.
+When ballots are resident, their page takes at most 256 positions and at most half
+the bounded scan rounded up. The remaining positions sample ordinary work. Each
+partition visits entries in admission order. When a partition exceeds its page,
+the oldest half of the page stays first on retries. The other half advances
+past ineligible rows using an independent cursor that survives removals.
+Ineligible candidates still count against the scan. Every retained handle must
+match the original admission.
+
+The proposer offers eligible ballots first, up to `b0` at the committed parent.
+Each selected ballot takes one global input and reserves 263,168 bytes in the
+transaction payload allowance, including its framing. It also consumes its full
+proof reservation and actual verifier input bytes. Unused offers leave room for
+ordinary work. A packed ballot consuming the last slot of the local execution
+sizing hint preserves a single ordinary probe within the hard limits. An empty
+offer, skipped ballot or ordinary input cannot enlarge the hint. Available
+global wire, transaction, FASTPQ, execution and scan limits continue to bind.
+These local rules do not guarantee inclusion during a certified backlog, under
+unavailable leaders or when hard limits cannot fit both classes. The validation
+of received and locked blocks is independent of these queue and packing choices.
+
 Gossip keeps one FIFO position per scheduled admission. Duplicate notifications
 keep the first position, so work deferred by a frame limit stays ahead of resends
 from the same batch. Removing an admission releases its position
@@ -794,8 +830,13 @@ gossip message of admission identities before resolving any routes. A
 concurrent retry cannot fill a different admission's retired position.
 Temporarily unroutable admissions move to the tail, so the next poll can
 reach the remaining work without retaining the lifecycle view across polls.
-Each send still checks the resident identity, committed route and destination
-authority.
+Before each directed send or public broadcast, the sender checks every
+sampled admission and its expiry under the Queue mutation fence. The same
+stable State publication must span route, visibility and recipient selection
+through this check. The fence is released before transport. A stale batch
+receives no new send credit. Delayed retries store the original Queue
+incarnations and resolve routes again when sampled. Removing an admission
+and adding the same hash cannot transfer its retry to the new admission.
 
 Each pass covers only admissions present when it starts. An entirely ineligible window with
 more entries schedules the same worker's bounded retry, without advancing another builder's
@@ -963,7 +1004,24 @@ records, and requires the tip to remain applied and committed during the read.
 Before a planned stop, the timed soak excludes that peer from new requests
 and waits up to one check window for its original calls to return. This wait
 remains in the steady interval. Other peers continue taking submissions.
-When another restart no longer fits, load continues to the deadline.
+Concurrent submitters prefer the eligible peer with the fewest active calls,
+breaking ties in their original rotating order. A restart window ends at
+server startup. Replay counts toward the steady progress checks on all four
+validators. The returning peer takes new requests only when its applied height
+reaches both the highest live height observed on its return and the current
+minimum of the other three peers. No further restart begins before that point.
+Every restart must leave a complete progress window under load. If replay
+is still in progress at the load deadline, the peer stays closed to ingress.
+After the original calls finish, all four peers must reach one applied and
+committed height within the existing 120-second agreement window. This
+height must cover the highest live tip observed during recovery and every
+commit observed while waiting for agreement. A failed call, a missing peer
+or divergent history fails the soak before the lifecycle checks can begin.
+Before the first stop the schedule reserves the planned downtime and one
+progress window. For subsequent stops it reserves the longest observed
+stop-to-start duration and both post-restart progress windows. It checks
+the remaining time again after draining that ingress. When another restart
+no longer fits, load continues to the deadline.
 Every complete remaining window is checked for progress.
 A client never resubmits an input. A volatile admission lost with its sole
 ingress before dissemination is outside this managed restart guarantee.
@@ -998,13 +1056,20 @@ the fixed committee. Reanalysis follows the receipted collector journal from
 preflight through the last scheduled drain sample and finish. Each sample must
 meet the collector's timing bounds and retain the same four distinct process
 identities and pinned executable across both sides of the observation.
+The gate binds P2P and Torii to the probed loopback ports while retaining the
+generated handshake parameters. Only an HTTP success establishes readiness
+within the original startup deadline. The collector keeps its account and
+observer SDK contexts and requests HTTP/1 connection closure after each
+exchange. This avoids reusing an idle socket at Torii's next-header deadline
+without repeating an observation or a signed submission.
 The collector awaits the account-bound SDK's signed parameter and baseline
 queries before starting its clock. When a signed request is due and both
-submission and observation capacity are available, the collector dispatches
-it before processing unrelated status results or preparing later requests.
-At capacity it processes ready completions first. Dispatch checks the actual
-time against the original slot and lag bound. After drain it reads each signer's account
-again, one at a time, and compares the complete canonical account with the
+submission and outstanding request capacity are available, the collector
+checks the clock on wake and polls that submission before handling unrelated
+acknowledgments, status results or later preparations. At capacity it processes
+ready completions first. Dispatch checks the actual time against the original
+slot and lag bound. After drain it reads each signer's account again, one at
+a time, and compares the complete canonical account with the
 expected effects. A failed read leaves the run unqualified.
 The probe requests JSON from `/status` and `text/plain` from `/metrics`.
 The exposition version parameter is optional on the renderer's response.
@@ -1021,3 +1086,10 @@ hash within the submitter's transaction finality budget. Signed custody can
 precede execution by several views. The separate public response checks begin
 after the observer has applied the carrier. They require the exact proof record
 or a complete absence response from all three routes.
+
+The wrong-ingress fixture checks the proxy receipt signature and both request
+hashes. For unauthorized manifest publication it requires the original signed
+hash to reach a committed permission rejection within the submitter's finality
+budget. Every validator and both ingress observers must apply that height before
+the authorized reader checks for absence. The rejection details, applied-height
+checks and routed read share a 45-second window capped by the original deadline.

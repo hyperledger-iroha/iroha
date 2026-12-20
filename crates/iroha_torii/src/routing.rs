@@ -248,7 +248,8 @@ use iroha_torii_shared::subscriptions::{
     SubscriptionActionRequest, SubscriptionActionResponse, SubscriptionCancelMode,
     SubscriptionCreateRequest, SubscriptionCreateResponse, SubscriptionGetResponse,
     SubscriptionInstructionDraft, SubscriptionPlanCreateRequest, SubscriptionPlanCreateResponse,
-    SubscriptionUsageRequest, SubscriptionUsageResponse,
+    SubscriptionRevision, SubscriptionUsageRequest, SubscriptionUsageResponse,
+    subscription_billing_binding_key,
 };
 use iroha_torii_shared::sumeragi_evidence_api::{
     SUMERAGI_EVIDENCE_COUNT_RESPONSE_MAX_BYTES, SUMERAGI_EVIDENCE_LIST_DEFAULT_LIMIT,
@@ -796,7 +797,6 @@ pub struct PipelinePreflightPipeline {
     pub signature_batch_max_bls: u64,
     pub overlay_max_instructions: u64,
     pub ivm_max_cycles_upper_bound: u64,
-    pub ivm_admission_cycle_limit: u64,
     pub ivm_max_decoded_instructions: u64,
 }
 ( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
@@ -6745,7 +6745,6 @@ pub fn build_pipeline_preflight_response(
             signature_batch_max_bls: usize_to_u64(pipeline.signature_batch_max_bls),
             overlay_max_instructions: usize_to_u64(pipeline.overlay_max_instructions),
             ivm_max_cycles_upper_bound: pipeline.ivm_max_cycles_upper_bound.get(),
-            ivm_admission_cycle_limit: state.ivm_admission_cycle_limit().get(),
             ivm_max_decoded_instructions: pipeline.ivm_max_decoded_instructions,
         },
         queue: PipelinePreflightQueue {
@@ -16084,10 +16083,11 @@ pub struct PreparedContractCallRequest {
     pub(crate) transaction: Option<iroha_data_model::transaction::SignedTransaction>,
 }
 /// Resolve, quote and verify one contract call without admitting it locally.
-pub fn prepare_contract_call_request(
+pub(crate) fn prepare_contract_call_request(
     endpoint: &crate::EndpointExecution,
     queue: &Arc<Queue>,
     state: &Arc<CoreState>,
+    verified: &crate::app_auth::VerifiedCanonicalRequest,
     req: ContractCallDto,
 ) -> Result<PreparedContractCallRequest> {
     use iroha_data_model::prelude as dm;
@@ -16219,13 +16219,17 @@ pub fn prepare_contract_call_request(
         dm::TransactionBuilder::from_payload(payload)
             .map_err(|error| app_api_transaction_signing_error("/v1/contracts/call", error))?
     } else {
-        // Detached calls above always include their prepared payload.
-        quote_app_api_draft_of_recorded_authority(
-            builder,
-            queue.as_ref(),
-            state.as_ref(),
-            "/v1/contracts/call",
-        )?
+        // A first-time caller may have no controller record yet. Only a directly
+        // authenticated single-key authority can supply its own fee witness.
+        // Relayers, off-chain keys and multisig members need the recorded controller.
+        let presented = if !verified.offchain_signing_key && verified.account == authority {
+            authority.bind_signer_key(&verified.signer).ok()
+        } else {
+            None
+        };
+        let context = "/v1/contracts/call";
+        let witness = app_api_authority_witness(state, &authority, presented, context)?;
+        quote_app_api_transaction_builder(builder, &witness, queue, state, context)?
     };
     validate_current_prepared_transaction_payload(
         builder.payload(), queue.as_ref(), state.as_ref(),
@@ -21683,7 +21687,7 @@ seiyaku PublicCallPayloadNormalizeTest { permission CanEnactGovernance;
                 .to_string();
         let settlement_asset =
             test_asset_definition_literal_from_hex("550e8400e29b41d4a7164466554400aa");
-        let parsed = ivm::ProgramMetadata::parse_for_profile(&code, ivm::IvmProfileId::declared(&code).unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1))).expect("compiled contract metadata");
+        let parsed = ivm::ProgramMetadata::parse(&code).expect("compiled contract metadata");
         let interface = parsed
             .contract_interface
             .expect("compiled contract interface");
@@ -23054,6 +23058,15 @@ None,
         let message = expect_app_conflict(err, "multisig_account_not_authority");
         assert!(message.contains("resolved account is not a multisig authority"));
     }
+    fn contract_caller(key: &KeyPair) -> crate::app_auth::VerifiedCanonicalRequest {
+        crate::app_auth::VerifiedCanonicalRequest {
+            account: dm::AccountId::new(key.public_key().clone()),
+            signer: key.public_key().clone(),
+            verified_signers: vec![key.public_key().clone()],
+            offchain_signing_key: false,
+        }
+    }
+
     routing_test! { async contract_call_accepts_contract_address_target
         let authority_keypair = checked_multisig_selector_keypair(
             0x69,
@@ -23073,6 +23086,7 @@ None,
             &crate::EndpointExecution::for_test(),
             &(build_queue()),
             &(state),
+            &contract_caller(&authority_keypair),
             ContractCallDto {
                 transaction_payload_b64: None,
                 authority: authority.clone(),
@@ -23115,10 +23129,22 @@ None,
 
     }
     fn public_contract_call_fixture() -> (Arc<State>, Arc<Queue>, KeyPair, ContractCallDto) {
+        public_contract_call_fixture_with_controller(false)
+    }
+
+    fn public_contract_call_fixture_with_controller(
+        record_controller: bool,
+    ) -> (Arc<State>, Arc<Queue>, KeyPair, ContractCallDto) {
         let key = checked_multisig_selector_keypair(0x6c, "derive public contract-call key");
         let authority = dm::AccountId::new(key.public_key().clone());
         let account = Account::new(authority.clone()).build(&authority);
-        let state = build_state(World::with([], [account], []));
+        let mut world = World::with([], [account], []);
+        if record_controller {
+            world.record_account_controllers_for_tests([
+                iroha_data_model::account::AccountController::single(key.public_key().clone()),
+            ]);
+        }
+        let state = build_state(world);
         let address = derived_universal_contract_address(&authority, 2);
         install_contract_instance(state.as_ref(), &authority, &key, &address);
         let request = ContractCallDto {
@@ -23203,7 +23229,7 @@ None,
         key: &KeyPair,
         request: &ContractCallDto,
     ) -> (ContractCallDto, dm::TransactionBuilder) {
-        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), queue, state, request.clone())
+        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), queue, state, &contract_caller(key), request.clone())
             .expect("prepare exact public contract call");
         let encoded = prepared
             .response
@@ -23337,6 +23363,7 @@ None,
             let raw = identity_probe::Watch::new(&request.authority);
             let result = crate::handler_post_contract_call(
                 axum::extract::State(Arc::clone(&app)),
+                axum::Extension(contract_caller(&control)),
                 axum::http::HeaderMap::new(),
                 axum::extract::ConnectInfo("127.0.0.1:3030".parse().unwrap()),
                 NoritoJson(request),
@@ -23397,10 +23424,49 @@ None,
             assert_eq!(app.queue.active_len(), 0);
         }
     }
+    routing_test! { sync contract_call_first_draft_requires_a_direct_request_key_bound_to_the_authority
+        let (state, queue, key, request) = public_contract_call_fixture();
+        let other = checked_multisig_selector_keypair(0x6d, "different request signer");
+        let endpoint = crate::EndpointExecution::for_test();
+        let draft = |caller: &crate::app_auth::VerifiedCanonicalRequest| {
+            prepare_contract_call_request(&endpoint, &queue, &state, caller, request.clone())
+        };
+        let own = contract_caller(&key);
+        let prepared = draft(&own).expect("quote the first call before a controller is recorded");
+        assert!(prepared.transaction.is_none());
+        assert!(prepared.response.transaction_payload_b64.is_some());
+        let mut delegated = own.clone();
+        delegated.offchain_signing_key = true;
+        let mut unrelated = contract_caller(&other);
+        unrelated.account = request.authority.clone();
+        for caller in [contract_caller(&other), delegated, unrelated] {
+            let error = draft(&caller).expect_err("the request key cannot stand in for the authority");
+            assert!(expect_conversion(error).contains("no controller record"));
+        }
+        assert_eq!(queue.active_len(), 0);
+    }
+
+    routing_test! { sync contract_call_relayer_quotes_with_the_recorded_authority_controller
+        let (state, queue, key, request) = public_contract_call_fixture_with_controller(true);
+        let relay = checked_multisig_selector_keypair(0x6d, "contract call relayer");
+        let endpoint = crate::EndpointExecution::for_test();
+        let quote = |signer: &KeyPair| {
+            prepare_contract_call_request(&endpoint, &queue, &state, &contract_caller(signer), request.clone())
+                .expect("quote the authority's draft")
+                .response
+        };
+        let direct = quote(&key);
+        let relayed = quote(&relay);
+        assert!(direct.transaction_payload_b64.is_some());
+        assert_eq!(relayed.transaction_payload_b64, direct.transaction_payload_b64);
+        assert_eq!(relayed.signing_message_b64, direct.signing_message_b64);
+        assert_eq!(queue.active_len(), 0);
+    }
+
     routing_test! { sync contract_call_detached_submission_retains_exact_current_payload
         let (state, queue, key, request) = public_contract_call_fixture();
         let (request, builder) = detached_public_contract_call(&state, &queue, &key, &request);
-        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), request)
+        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &queue, &state, &contract_caller(&key), request)
             .expect("verify exact retained submission");
         let transaction = prepared.transaction.expect("detached transaction");
         transaction.verify_signature().expect("retained signature verifies");
@@ -23429,7 +23495,7 @@ None,
         request.fee_payment = retained_fee.clone();
         request.transaction_payload_b64 = Some(base64::engine::general_purpose::STANDARD.encode(builder.encode_payload()));
         request.signature_b64 = Some(base64::engine::general_purpose::STANDARD.encode(signature.payload()));
-        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), request).expect("signed fees are validated unchanged");
+        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &queue, &state, &contract_caller(&key), request).expect("signed fees are validated unchanged");
         assert_eq!(prepared.transaction.expect("exact transaction"), builder.try_sign(key.private_key()).expect("expected signed payload"));
         assert_eq!(prepared.response.operation_receipt.fee_payment, Some(retained_fee));
         assert_eq!(queue.active_len(), 0, "live fee admissibility remains the public ingress owner's work");
@@ -23442,17 +23508,17 @@ None,
         let mut changed = exact.clone();
         changed.transaction_payload_b64 = Some(base64::engine::general_purpose::STANDARD.encode(changed_builder.encode_payload()));
         changed.signature_b64 = Some(base64::engine::general_purpose::STANDARD.encode(signature.payload()));
-        let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), changed)
+        let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &queue, &state, &contract_caller(&key), changed)
             .expect_err("a valid signature over another invocation must fail exact payload binding");
         assert!(expect_conversion(error).contains("exact requested invocation"));
         let mut bytes = builder.encode_payload();
         bytes.push(0);
         let mut noncanonical = exact.clone();
         noncanonical.transaction_payload_b64 = Some(base64::engine::general_purpose::STANDARD.encode(bytes));
-        assert!(prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), noncanonical).is_err(), "trailing payload bytes must fail");
+        assert!(prepare_contract_call_request(&crate::EndpointExecution::for_test(), &queue, &state, &contract_caller(&key), noncanonical).is_err(), "trailing payload bytes must fail");
         let mut replaced_signature = exact;
         replaced_signature.signature_b64 = Some(base64::engine::general_purpose::STANDARD.encode(signature.payload()));
-        let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), replaced_signature)
+        let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &queue, &state, &contract_caller(&key), replaced_signature)
             .expect_err("a signature over another intent cannot authenticate retained current bytes");
         assert!(expect_conversion(error).contains("detached signature verification failed"));
         assert_eq!(queue.active_len(), 0);
@@ -23467,6 +23533,7 @@ None,
         inner.queue = queue.clone();
         let response = crate::handler_post_contract_call(
             axum::extract::State(app),
+            axum::Extension(contract_caller(&key)),
             axum::http::HeaderMap::new(),
             axum::extract::ConnectInfo("127.0.0.1:3030".parse().expect("remote")),
             NoritoJson(detached),
@@ -23494,6 +23561,7 @@ None,
         assert!(!crate::is_local_authoritative_for_route(app.as_ref(), route));
         let response = crate::handler_post_contract_call(
             axum::extract::State(app),
+            axum::Extension(contract_caller(&key)),
             axum::http::HeaderMap::new(),
             axum::extract::ConnectInfo("127.0.0.1:3030".parse().expect("remote")),
             NoritoJson(request),
@@ -23510,21 +23578,21 @@ None,
             if present & 1 == 0 { incomplete.public_key_hex = None; }
             if present & 2 == 0 { incomplete.signature_b64 = None; }
             if present & 4 == 0 { incomplete.transaction_payload_b64 = None; }
-            let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), incomplete)
+            let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &queue, &state, &contract_caller(&key), incomplete)
                 .expect_err("every partial detached envelope fails before preparation");
             assert!(expect_conversion(error).contains("together"));
         }
         let mut missing_time = exact;
         missing_time.creation_time_ms = None;
-        let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &(queue), &(state), missing_time)
+        let error = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &queue, &state, &contract_caller(&key), missing_time)
             .expect_err("detached submit cannot invent a signing timestamp");
         assert!(expect_conversion(error).contains("prepared creation_time_ms"));
         assert_eq!(queue.active_len(), 0);
     }
     routing_test! { async contract_call_prepare_serializes_complete_canonical_response
-        let (state, queue, _, mut request) = public_contract_call_fixture();
+        let (state, queue, key, mut request) = public_contract_call_fixture();
         request.transaction_ttl_ms = None;
-        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &queue, &state, request.clone()).expect("prepare");
+        let prepared = prepare_contract_call_request(&crate::EndpointExecution::for_test(), &queue, &state, &contract_caller(&key), request.clone()).expect("prepare");
         let encoded = prepared.response.transaction_payload_b64.as_ref().expect("exact payload");
         let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).expect("base64");
         let builder = dm::TransactionBuilder::decode_payload(&bytes).expect("canonical payload");
@@ -23552,6 +23620,7 @@ None,
         inner.queue = queue.clone();
         let response = crate::handler_post_contract_call(
             axum::extract::State(app),
+            axum::Extension(contract_caller(&key)),
             axum::http::HeaderMap::new(),
             axum::extract::ConnectInfo("127.0.0.1:3030".parse().expect("remote")),
             NoritoJson(request),
@@ -23593,7 +23662,7 @@ None,
         let before_ms = network_time_ms().expect("network time before preparation");
         let prepared = prepare_contract_call_request(
             &crate::EndpointExecution::for_test(),
-            &(queue), &(state), request,
+            &(queue), &(state), &contract_caller(&keypair), request,
         ).expect("prepare with the admission clock");
         assert!(prepared.transaction.is_none(), "unsigned request returns a draft");
         let response = prepared.response;
@@ -23649,12 +23718,13 @@ None,
         assert_eq!(queue.active_len(), 0, "envelope validation is not certified admission");
     }
     routing_test! { async contract_call_rejects_missing_target
-        let authority =
-            checked_multisig_selector_account_id(0x6a, "derive missing-target authority key");
+        let key = checked_multisig_selector_keypair(0x6a, "derive missing-target authority key");
+        let authority = dm::AccountId::new(key.public_key().clone());
         let result = prepare_contract_call_request(
             &crate::EndpointExecution::for_test(),
             &(build_queue()),
             &(build_state(World::default())),
+            &contract_caller(&key),
             ContractCallDto {
                 transaction_payload_b64: None,
                 authority,
@@ -23681,14 +23751,13 @@ None,
         assert!(message.contains("provide exactly one contract target"));
     }
     routing_test! { async contract_call_returns_specific_not_found_for_missing_alias
-        let authority = checked_multisig_selector_account_id(
-            0x6b,
-            "derive missing-contract-alias authority key",
-        );
+        let key = checked_multisig_selector_keypair(0x6b, "derive missing-contract-alias authority key");
+        let authority = dm::AccountId::new(key.public_key().clone());
         let result = prepare_contract_call_request(
             &crate::EndpointExecution::for_test(),
             &(build_queue()),
             &(build_state(World::default())),
+            &contract_caller(&key),
             ContractCallDto {
                 transaction_payload_b64: None,
                 authority,
@@ -45674,24 +45743,6 @@ pub mod validation_fee_torii_ingress_tests {
         ContractAddress::derive(state.network_id_ref(), user, 1, DataSpaceId::UNIVERSAL)
             .expect("derive original network pool address")
     }
-    /// Unit return in the frozen baseline encoding: genesis admits these ABI V1 fixture
-    /// contracts on the baseline engine.
-    fn unit_return_code() -> Vec<u8> {
-        use ivm_abi::baseline::{
-            encoding::wide,
-            instruction::wide::{arithmetic, control, memory},
-        };
-        [
-            wide::encode_store(memory::STORE64, 12, 0, 0),
-            wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
-            wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
-            // The baseline protected return is the register form of `JALR`.
-            wide::encode_rr(control::JALR, 0, 1, 0),
-        ]
-        .into_iter()
-        .flat_map(u32::to_le_bytes)
-        .collect()
-    }
     fn reward_and_reference_accounts() -> Vec<AccountId> {
         [7, 10, 11, 12, 13, 14]
             .into_iter()
@@ -45708,13 +45759,11 @@ pub mod validation_fee_torii_ingress_tests {
         Vec<u8>,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     ) {
-        // Genesis admits ABI V1 contracts on the frozen baseline engine, whose header declares a
-        // positive cycle limit.
         let metadata = ivm::ProgramMetadata {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            max_cycles: 10_000,
+            max_cycles: 0,
             abi_version: 1,
         };
         let entrypoint = iroha_data_model::smart_contract::manifest::EntrypointDescriptor {
@@ -45780,9 +45829,9 @@ pub mod validation_fee_torii_ingress_tests {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let mut artifact = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+        let mut artifact = metadata.encode();
         artifact.extend_from_slice(&interface.encode_section());
-        artifact.extend_from_slice(&unit_return_code());
+        artifact.extend_from_slice(&crate::test_utils::unit_return_code());
         let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
             .expect("valid payout contract artifact");
         (artifact, verified.manifest)
@@ -45791,13 +45840,11 @@ pub mod validation_fee_torii_ingress_tests {
         Vec<u8>,
         iroha_data_model::smart_contract::manifest::ContractManifest,
     ) {
-        // Genesis admits ABI V1 contracts on the frozen baseline engine, whose header declares a
-        // positive cycle limit.
         let metadata = ivm::ProgramMetadata {
             version_major: 1,
             version_minor: 1,
             mode: 0,
-            max_cycles: 10_000,
+            max_cycles: 0,
             abi_version: 1,
         };
         let entrypoint = iroha_data_model::smart_contract::manifest::EntrypointDescriptor {
@@ -45851,9 +45898,9 @@ pub mod validation_fee_torii_ingress_tests {
             error_types: Vec::new(),
             states: Vec::new(),
         };
-        let mut artifact = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+        let mut artifact = metadata.encode();
         artifact.extend_from_slice(&interface.encode_section());
-        artifact.extend_from_slice(&unit_return_code());
+        artifact.extend_from_slice(&crate::test_utils::unit_return_code());
         let verified = ivm::verify_contract_artifact_with_declared_profile(&artifact)
             .expect("valid pool contract artifact");
         (artifact, verified.manifest)
@@ -60985,6 +61032,9 @@ fn initial_period_for_charge(
                 direction,
             )
             .map_err(|err| conversion_error(format!("invalid cadence anchor: {err}")))?;
+            // Even an arrears payment needs a representable next anchor.
+            calendar::monthly_anchor_after(charge_at_ms, cadence.anchor_day, cadence.anchor_time_ms)
+                .map_err(|err| conversion_error(format!("invalid next cadence anchor: {err}")))?;
             Ok((period.start_ms, period.end_ms))
         }
         SubscriptionCadence::FixedPeriod(cadence) => {
@@ -60993,6 +61043,9 @@ fn initial_period_for_charge(
                     "billing period must be positive".to_string(),
                 ));
             }
+            let next_charge_ms = charge_at_ms
+                .checked_add(cadence.period_ms)
+                .ok_or_else(|| conversion_error("billing period overflow".to_string()))?;
             match billing.bill_for {
                 SubscriptionBillFor::PreviousPeriod => {
                     let start = charge_at_ms
@@ -61000,10 +61053,7 @@ fn initial_period_for_charge(
                         .ok_or_else(|| conversion_error("billing period overflow".to_string()))?;
                     Ok((start, charge_at_ms))
                 }
-                SubscriptionBillFor::NextPeriod => charge_at_ms
-                    .checked_add(cadence.period_ms)
-                    .map(|end| (charge_at_ms, end))
-                    .ok_or_else(|| conversion_error("billing period overflow".to_string())),
+                SubscriptionBillFor::NextPeriod => Ok((charge_at_ms, next_charge_ms)),
             }
         }
     }
@@ -61052,16 +61102,83 @@ fn subscription_billing_trigger_operation(existed: bool, included: bool) -> &'st
         (true, true) => "replace",
     }
 }
+// A signed owner action may execute after another action has changed the
+// row. A single-use NFT key makes stale drafts fail in the same transaction.
+fn subscription_revision(
+    row: &SubscriptionState,
+    metadata: &Metadata,
+) -> Result<SubscriptionRevision> {
+    let invalid = || conversion_error("missing or inconsistent subscription revision".into());
+    let mut revisions = metadata
+        .iter()
+        .filter(|(key, _)| SubscriptionRevision::reserved(key));
+    let (key, value) = revisions.next().ok_or_else(invalid)?;
+    let revision = SubscriptionRevision::parse(key).ok_or_else(invalid)?;
+    if revisions.next().is_some()
+        || value != &IrohaJson::new(true)
+        || revision.paused != (row.status == SubscriptionStatus::Paused)
+    {
+        return Err(invalid());
+    }
+    Ok(revision)
+}
+
 fn subscription_action_draft_response(
-authority: AccountId,
-action: &'static str,
-subscription_id: NftId,
-resulting_subscription: SubscriptionState,
-(billing_trigger_existed, billing_trigger_included): (bool, bool),
-(effective_charge_ms, cancel_mode): (Option<u64>, Option<SubscriptionCancelMode>),
-instructions: Vec<InstructionBox>,
+    authority: AccountId,
+    action: &'static str,
+    subscription_id: NftId,
+    (resulting_subscription, revision): (SubscriptionState, SubscriptionRevision),
+    (billing_trigger_existed, billing_trigger_included): (bool, bool),
+    (effective_charge_ms, cancel_mode): (Option<u64>, Option<SubscriptionCancelMode>),
+    trigger_instructions: Vec<InstructionBox>,
 ) -> Result<JsonBody<SubscriptionActionResponse>> {
+    if resulting_subscription.subscriber != authority {
+        return Err(conversion_error("subscription owner must be the recorded subscriber".into()));
+    }
     let billing_trigger_id = resulting_subscription.billing_trigger_id.clone();
+    // All owner actions write the row and consume the exact key in one
+    // transaction. A missing key rolls back the row, including its status.
+    let mut instructions = vec![
+        InstructionBox::from(SetKeyValue::nft(
+            subscription_id.clone(),
+            (*SUBSCRIPTION_KEY).clone(),
+            IrohaJson::new(resulting_subscription.clone()),
+        )),
+        InstructionBox::from(iroha_data_model::isi::RemoveKeyValue::nft(
+            subscription_id.clone(),
+            revision.key(),
+        )),
+    ];
+    // Immediate cancellation remains possible at the last revision.
+    if cancel_mode != Some(SubscriptionCancelMode::Immediate) {
+        let next = revision
+            .next(resulting_subscription.status == SubscriptionStatus::Paused)
+            .ok_or_else(|| conversion_error("subscription action revision exhausted".into()))?;
+        instructions.push(InstructionBox::from(SetKeyValue::nft(
+            subscription_id.clone(),
+            next.key(),
+            IrohaJson::new(true),
+        )));
+    }
+    // Registration identifiers are reusable. Spend a key specific to this NFT
+    // before unregistering, even if a callback has since retired the trigger.
+    // Keep and period-end cancellation must leave the same schedule in place.
+    let keep_trigger = action == "keep" || cancel_mode == Some(SubscriptionCancelMode::PeriodEnd);
+    if billing_trigger_existed || keep_trigger {
+        let binding = subscription_billing_binding_key(&subscription_id);
+        instructions.push(InstructionBox::from(iroha_data_model::isi::RemoveKeyValue::trigger(
+            billing_trigger_id.clone(),
+            binding.clone(),
+        )));
+        if keep_trigger {
+            instructions.push(InstructionBox::from(SetKeyValue::trigger(
+                billing_trigger_id.clone(),
+                binding,
+                IrohaJson::new(true),
+            )));
+        }
+    }
+    instructions.extend(trigger_instructions);
     let tx_instructions = subscription_instruction_drafts(instructions)?;
     Ok(JsonBody(SubscriptionActionResponse {
         version: SUBSCRIPTION_MUTATION_DRAFT_VERSION_V1,
@@ -61082,17 +61199,10 @@ instructions: Vec<InstructionBox>,
         tx_instructions,
     }))
 }
-/// One `SCALL` and `HALT` for a trigger registered through the interface: the frozen baseline
-/// header and encoding, declaring the root's admission cycle limit (the anchor's program).
-fn ivm_syscall_program(syscall: u32, max_cycles: NonZeroU64) -> IvmBytecode {
-    use ivm_abi::baseline::{encoding::wide, instruction::wide::system};
-    let opcode = u8::try_from(syscall).expect("syscall opcode fits in u8");
-    let mut blob = ivm::ProgramMetadata {
-        max_cycles: max_cycles.get(),
-        ..ivm::ProgramMetadata::default()
-    }
-    .encode_for_profile(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1), 0);
-    blob.extend_from_slice(&wide::encode_sys(system::SCALL, opcode).to_le_bytes());
+fn ivm_syscall_program(syscall: u32) -> IvmBytecode {
+    use ivm_abi::encoding::wide;
+    let mut blob = ivm::ProgramMetadata::default().encode();
+    blob.extend_from_slice(&wide::encode_scall(syscall).to_le_bytes());
     blob.extend_from_slice(&wide::encode_halt().to_le_bytes());
     IvmBytecode::from_compiled(blob)
 }
@@ -61100,15 +61210,16 @@ fn build_billing_trigger(
     trigger_id: TriggerId,
     authority: AccountId,
     subscription_id: NftId,
-    charge_at_ms: u64,
-    max_cycles: NonZeroU64,
+    scheduled_at_ms: Option<u64>,
 ) -> Trigger {
     use iroha_data_model::events::time::{ExecutionTime, Schedule, TimeEventFilter};
-    let schedule = Schedule {
-        start_ms: charge_at_ms,
-        period_ms: None,
-    };
+    // A charge-now request without a timestamp must remain eligible after
+    // the signing delay. A scheduled one-shot cannot match a past interval.
+    let execution_time = scheduled_at_ms.map_or(ExecutionTime::PreCommit, |start_ms| {
+        ExecutionTime::Schedule(Schedule { start_ms, period_ms: None })
+    });
     let mut metadata = Metadata::default();
+    metadata.insert(subscription_billing_binding_key(&subscription_id), IrohaJson::new(true));
     metadata.insert(
         (*SUBSCRIPTION_TRIGGER_REF_KEY).clone(),
         IrohaJson::new(SubscriptionTriggerRef {
@@ -61118,11 +61229,10 @@ fn build_billing_trigger(
     let action = Action::new(
         Executable::Ivm(ivm_syscall_program(
             ivm::syscalls::SYSCALL_SUBSCRIPTION_BILL,
-            max_cycles,
         )),
         Repeats::Exactly(1),
         authority,
-        TimeEventFilter(ExecutionTime::Schedule(schedule)),
+        TimeEventFilter(execution_time),
     )
     .expect("trigger action fixture satisfies validation invariants")
     .with_metadata(metadata);
@@ -61131,13 +61241,11 @@ fn build_billing_trigger(
 fn build_usage_trigger(
     trigger_id: TriggerId,
     authority: AccountId,
-    max_cycles: NonZeroU64,
 ) -> Trigger {
     use iroha_data_model::events::execute_trigger::ExecuteTriggerEventFilter;
     let action = Action::new(
         Executable::Ivm(ivm_syscall_program(
             ivm::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
-            max_cycles,
         )),
         Repeats::Indefinitely,
         authority.clone(),
@@ -61202,6 +61310,35 @@ async fn handle_v1_subscription_plans(
         &collection_sources::CollectionTarget::SubscriptionPlans, query,
         &MaybeTelemetry::disabled(), &DataspaceReadVisibility::all()).await
 }
+fn subscription_draft_plan(
+    world: &impl WorldReadOnly,
+    plan_id: &AssetDefinitionId,
+) -> Result<SubscriptionPlan> {
+    let definition = world.asset_definitions().get(plan_id).ok_or_else(|| {
+        conversion_error(format!("plan asset definition `{plan_id}` not found"))
+    })?;
+    let plan = subscription_plan_from_metadata(definition.metadata())?
+        .ok_or_else(|| conversion_error("plan metadata missing".to_string()))?;
+    if definition.owned_by != plan.provider {
+        return Err(conversion_error("subscription plan owner does not match provider".into()));
+    }
+    Ok(plan)
+}
+
+// A failed attempt can still be inside the grace period and appear Active.
+// Do not replace its retry or discard its period when changing the schedule.
+fn ensure_no_pending_invoice(row: &SubscriptionState, metadata: &Metadata) -> Result<()> {
+    if row.failure_count != 0
+        || row.status == SubscriptionStatus::PastDue
+        || subscription_invoice_from_metadata(metadata)?.is_some_and(|invoice| {
+            invoice.status == iroha_data_model::subscription::SubscriptionInvoiceStatus::Failed
+        })
+    {
+        return Err(conversion_error("resolve the outstanding invoice before rescheduling".into()));
+    }
+    Ok(())
+}
+
 #[iroha_futures::telemetry_future]
 pub async fn handle_post_v1_subscription_create(
     state: Arc<CoreState>,
@@ -61220,11 +61357,7 @@ pub async fn handle_post_v1_subscription_create(
     let authority: AccountId = authority;
     let (plan, charge_at_ms, period_start, period_end, billing_trigger_id, usage_trigger_id) = {
         let world = state.world_view();
-        let plan_def = world.asset_definitions().get(&plan_id).ok_or_else(|| {
-            conversion_error(format!("plan asset definition `{plan_id}` not found"))
-        })?;
-        let plan = subscription_plan_from_metadata(plan_def.metadata())?
-            .ok_or_else(|| conversion_error("plan metadata missing".to_string()))?;
+        let plan = subscription_draft_plan(&world, &plan_id)?;
         let charge_at_ms = resolve_charge_ms(plan.billing, first_charge_ms)?;
         let (period_start, period_end) = initial_period_for_charge(plan.billing, charge_at_ms)?;
         let billing_trigger_id =
@@ -61244,6 +61377,15 @@ pub async fn handle_post_v1_subscription_create(
                 None
             }
         };
+        if usage_trigger_id.as_ref() == Some(&billing_trigger_id) {
+            return Err(conversion_error("billing and usage require distinct trigger IDs".into()));
+        }
+        let triggers = world.triggers();
+        if triggers.ids().get(&billing_trigger_id).is_some()
+            || usage_trigger_id.as_ref().is_some_and(|id| triggers.ids().get(id).is_some())
+        {
+            return Err(conversion_error("subscription trigger ID already registered".into()));
+        }
         (
             plan,
             charge_at_ms,
@@ -61268,6 +61410,7 @@ pub async fn handle_post_v1_subscription_create(
         billing_trigger_id: billing_trigger_id.clone(),
     };
     let mut metadata = Metadata::default();
+    metadata.insert(SubscriptionRevision::INITIAL.key(), IrohaJson::new(true));
     metadata.insert(
         (*SUBSCRIPTION_KEY).clone(),
         IrohaJson::new(subscription_state.clone()),
@@ -61282,8 +61425,7 @@ pub async fn handle_post_v1_subscription_create(
             billing_trigger_id.clone(),
             authority.clone(),
             subscription_id.clone(),
-            charge_at_ms,
-            state.ivm_admission_cycle_limit(),
+            Some(charge_at_ms),
         ),
     )));
     if let Some(ref usage_trigger_id) = usage_trigger_id {
@@ -61291,7 +61433,6 @@ pub async fn handle_post_v1_subscription_create(
             build_usage_trigger(
                 usage_trigger_id.clone(),
                 authority.clone(),
-                state.ivm_admission_cycle_limit(),
             ),
         )));
     }
@@ -61360,6 +61501,62 @@ pub async fn handle_v1_subscription_get(
     };
     Ok(infallible_pretty_json_response(&payload, "{}"))
 }
+// A paused or closed subscription no longer reserves its old trigger ID.
+// A different subscription may have registered there in the meantime.
+fn subscription_billing_trigger_exists(
+    world: &impl WorldReadOnly,
+    id: &NftId,
+    row: &SubscriptionState,
+    owner: &AccountId,
+    immediate_cancel: bool,
+) -> Result<bool> {
+    let triggers = world.triggers();
+    let Some(stored) = triggers.time_triggers().get(&row.billing_trigger_id).cloned() else {
+        if !immediate_cancel && triggers.ids().get(&row.billing_trigger_id).is_some() {
+            return Err(conversion_error("billing ID belongs to another trigger".into()));
+        }
+        return Ok(false);
+    };
+    let invalid = || conversion_error("billing trigger does not belong to this subscription".into());
+    let action = triggers.get_original_action(stored).ok_or_else(invalid)?;
+    let reference = IrohaJson::new(SubscriptionTriggerRef {
+        subscription_nft_id: id.clone(),
+    });
+    if action.metadata().get(&*SUBSCRIPTION_TRIGGER_REF_KEY) != Some(&reference) {
+        if immediate_cancel && matches!(
+            row.status,
+            SubscriptionStatus::Paused | SubscriptionStatus::Suspended | SubscriptionStatus::Canceled
+        ) {
+            return Ok(false);
+        }
+        return Err(invalid());
+    }
+    if action.authority() != owner
+        || action.metadata().get(&subscription_billing_binding_key(id)) != Some(&IrohaJson::new(true))
+        || action.executable() != &Executable::Ivm(ivm_syscall_program(ivm::syscalls::SYSCALL_SUBSCRIPTION_BILL))
+    {
+        return Err(invalid());
+    }
+    if !immediate_cancel {
+        use iroha_data_model::events::{EventFilterBox, time::{ExecutionTime, TimeEventFilter}};
+        let valid_time = match action.filter() {
+            EventFilterBox::Time(TimeEventFilter(ExecutionTime::Schedule(schedule))) => {
+                schedule.start_ms == row.next_charge_ms && schedule.period_ms.is_none()
+            }
+            EventFilterBox::Time(TimeEventFilter(ExecutionTime::PreCommit)) => true,
+            _ => false,
+        };
+        if !valid_time
+            || action.repeats() != Repeats::Exactly(1)
+            || action.retry_policy().is_some()
+            || triggers.active_time_trigger_ids().get(&row.billing_trigger_id).is_none()
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(true)
+}
+
 #[iroha_futures::telemetry_future]
 pub async fn handle_post_v1_subscription_pause(
     state: Arc<CoreState>,
@@ -61377,7 +61574,7 @@ pub async fn handle_post_v1_subscription_pause(
         ));
     }
     let authority: AccountId = authority;
-    let (mut subscription_state, owner, billing_trigger_exists) = {
+    let (mut subscription_state, revision, owner, billing_trigger_exists) = {
         let world = state.world_view();
         let nft = world
             .nfts()
@@ -61386,12 +61583,12 @@ pub async fn handle_post_v1_subscription_pause(
         let subscription_state = subscription_state_from_metadata(&nft.content)?
             .ok_or_else(|| conversion_error("subscription metadata missing".to_string()))?;
         let owner = nft.owned_by.clone();
-        let billing_trigger_exists = world
-            .triggers()
-            .time_triggers()
-            .get(&subscription_state.billing_trigger_id)
-            .is_some();
-        (subscription_state, owner, billing_trigger_exists)
+        let revision = subscription_revision(&subscription_state, &nft.content)?;
+        ensure_no_pending_invoice(&subscription_state, &nft.content)?;
+        let billing_trigger_exists = subscription_billing_trigger_exists(
+            &world, &subscription_id, &subscription_state, &owner, false,
+        )?;
+        (subscription_state, revision, owner, billing_trigger_exists)
     };
     if owner != authority {
         return Err(conversion_error(
@@ -61400,7 +61597,7 @@ pub async fn handle_post_v1_subscription_pause(
     }
     if matches!(
         subscription_state.status,
-        SubscriptionStatus::Canceled | SubscriptionStatus::Suspended
+        SubscriptionStatus::Paused | SubscriptionStatus::Canceled | SubscriptionStatus::Suspended
     ) {
         return Err(conversion_error(
             "subscription cannot be paused from current status".to_string(),
@@ -61409,25 +61606,20 @@ pub async fn handle_post_v1_subscription_pause(
     subscription_state.status = SubscriptionStatus::Paused;
     let billing_trigger_id = subscription_state.billing_trigger_id.clone();
     let mut instructions = Vec::new();
-    instructions.push(InstructionBox::from(SetKeyValue::nft(
-        subscription_id.clone(),
-        (*SUBSCRIPTION_KEY).clone(),
-        IrohaJson::new(subscription_state.clone()),
-    )));
     if billing_trigger_exists {
         instructions.push(InstructionBox::from(Unregister::trigger(
             billing_trigger_id,
         )));
     }
     subscription_action_draft_response(
-authority,
-"pause",
-subscription_id,
-subscription_state,
-(billing_trigger_exists, false),
-(None, None),
-instructions,
-)
+        authority,
+        "pause",
+        subscription_id,
+        (subscription_state, revision),
+        (billing_trigger_exists, false),
+        (None, None),
+        instructions,
+    )
 }
 #[iroha_futures::telemetry_future]
 pub async fn handle_post_v1_subscription_resume(
@@ -61446,7 +61638,7 @@ pub async fn handle_post_v1_subscription_resume(
         ));
     }
     let authority: AccountId = authority;
-    let (mut subscription_state, owner, plan, billing_trigger_exists) = {
+    let (mut subscription_state, revision, owner, plan, billing_trigger_exists) = {
         let world = state.world_view();
         let nft = world
             .nfts()
@@ -61455,18 +61647,16 @@ pub async fn handle_post_v1_subscription_resume(
         let subscription_state = subscription_state_from_metadata(&nft.content)?
             .ok_or_else(|| conversion_error("subscription metadata missing".to_string()))?;
         let owner = nft.owned_by.clone();
-        let plan_def = world
-            .asset_definitions()
-            .get(&subscription_state.plan_id)
-            .ok_or_else(|| conversion_error("plan asset definition not found".to_string()))?;
-        let plan = subscription_plan_from_metadata(plan_def.metadata())?
-            .ok_or_else(|| conversion_error("plan metadata missing".to_string()))?;
-        let billing_trigger_exists = world
-            .triggers()
-            .time_triggers()
-            .get(&subscription_state.billing_trigger_id)
-            .is_some();
-        (subscription_state, owner, plan, billing_trigger_exists)
+        let revision = subscription_revision(&subscription_state, &nft.content)?;
+        ensure_no_pending_invoice(&subscription_state, &nft.content)?;
+        let plan = subscription_draft_plan(&world, &subscription_state.plan_id)?;
+        if plan.provider != subscription_state.provider {
+            return Err(conversion_error("subscription provider must match the plan".into()));
+        }
+        let billing_trigger_exists = subscription_billing_trigger_exists(
+            &world, &subscription_id, &subscription_state, &owner, false,
+        )?;
+        (subscription_state, revision, owner, plan, billing_trigger_exists)
     };
     if owner != authority {
         return Err(conversion_error(
@@ -61484,11 +61674,6 @@ pub async fn handle_post_v1_subscription_resume(
     subscription_state.failure_count = 0;
     subscription_state.next_charge_ms = next_charge_ms;
     let mut instructions = Vec::new();
-    instructions.push(InstructionBox::from(SetKeyValue::nft(
-        subscription_id.clone(),
-        (*SUBSCRIPTION_KEY).clone(),
-        IrohaJson::new(subscription_state.clone()),
-    )));
     if billing_trigger_exists {
         instructions.push(InstructionBox::from(Unregister::trigger(
             subscription_state.billing_trigger_id.clone(),
@@ -61499,19 +61684,18 @@ pub async fn handle_post_v1_subscription_resume(
             subscription_state.billing_trigger_id.clone(),
             authority.clone(),
             subscription_id.clone(),
-            next_charge_ms,
-            state.ivm_admission_cycle_limit(),
+            Some(next_charge_ms),
         ),
     )));
     subscription_action_draft_response(
-authority,
-"resume",
-subscription_id,
-subscription_state,
-(billing_trigger_exists, true),
-(Some(next_charge_ms), None),
-instructions,
-)
+        authority,
+        "resume",
+        subscription_id,
+        (subscription_state, revision),
+        (billing_trigger_exists, true),
+        (Some(next_charge_ms), None),
+        instructions,
+    )
 }
 #[iroha_futures::telemetry_future]
 pub async fn handle_post_v1_subscription_cancel(
@@ -61530,7 +61714,7 @@ pub async fn handle_post_v1_subscription_cancel(
         ));
     }
     let authority: AccountId = authority;
-    let (mut subscription_state, owner, billing_trigger_exists) = {
+    let (mut subscription_state, revision, owner, billing_trigger_exists) = {
         let world = state.world_view();
         let nft = world
             .nfts()
@@ -61539,12 +61723,15 @@ pub async fn handle_post_v1_subscription_cancel(
         let subscription_state = subscription_state_from_metadata(&nft.content)?
             .ok_or_else(|| conversion_error("subscription metadata missing".to_string()))?;
         let owner = nft.owned_by.clone();
-        let billing_trigger_exists = world
-            .triggers()
-            .time_triggers()
-            .get(&subscription_state.billing_trigger_id)
-            .is_some();
-        (subscription_state, owner, billing_trigger_exists)
+        let revision = subscription_revision(&subscription_state, &nft.content)?;
+        let immediate = cancel_mode == Some(SubscriptionCancelMode::Immediate);
+        let billing_trigger_exists = subscription_billing_trigger_exists(
+            &world, &subscription_id, &subscription_state, &owner, immediate,
+        )?;
+        if cancel_mode == Some(SubscriptionCancelMode::PeriodEnd) && !billing_trigger_exists {
+            return Err(conversion_error("subscription requires its live billing trigger".into()));
+        }
+        (subscription_state, revision, owner, billing_trigger_exists)
     };
     if owner != authority {
         return Err(conversion_error(
@@ -61559,11 +61746,6 @@ pub async fn handle_post_v1_subscription_cancel(
             subscription_state.status = SubscriptionStatus::Canceled;
             subscription_state.cancel_at_period_end = false;
             subscription_state.cancel_at_ms = None;
-            instructions.push(InstructionBox::from(SetKeyValue::nft(
-                subscription_id.clone(),
-                (*SUBSCRIPTION_KEY).clone(),
-                IrohaJson::new(subscription_state.clone()),
-            )));
             if billing_trigger_exists {
                 instructions.push(InstructionBox::from(Unregister::trigger(
                     subscription_state.billing_trigger_id.clone(),
@@ -61581,24 +61763,19 @@ pub async fn handle_post_v1_subscription_cancel(
             }
             subscription_state.cancel_at_period_end = true;
             subscription_state.cancel_at_ms = Some(subscription_state.current_period_end_ms);
-            instructions.push(InstructionBox::from(SetKeyValue::nft(
-                subscription_id.clone(),
-                (*SUBSCRIPTION_KEY).clone(),
-                IrohaJson::new(subscription_state.clone()),
-            )));
         }
     }
     let unregisters_billing_trigger =
         cancel_mode == SubscriptionCancelMode::Immediate && billing_trigger_exists;
     subscription_action_draft_response(
-authority,
-"cancel",
-subscription_id,
-subscription_state,
-(unregisters_billing_trigger, false),
-(None, Some(cancel_mode)),
-instructions,
-)
+        authority,
+        "cancel",
+        subscription_id,
+        (subscription_state, revision),
+        (unregisters_billing_trigger, false),
+        (None, Some(cancel_mode)),
+        instructions,
+    )
 }
 #[iroha_futures::telemetry_future]
 pub async fn handle_post_v1_subscription_keep(
@@ -61617,7 +61794,7 @@ pub async fn handle_post_v1_subscription_keep(
         ));
     }
     let authority: AccountId = authority;
-    let (mut subscription_state, owner) = {
+    let (mut subscription_state, revision, owner) = {
         let world = state.world_view();
         let nft = world
             .nfts()
@@ -61626,7 +61803,13 @@ pub async fn handle_post_v1_subscription_keep(
         let subscription_state = subscription_state_from_metadata(&nft.content)?
             .ok_or_else(|| conversion_error("subscription metadata missing".to_string()))?;
         let owner = nft.owned_by.clone();
-        (subscription_state, owner)
+        let revision = subscription_revision(&subscription_state, &nft.content)?;
+        if !subscription_billing_trigger_exists(
+            &world, &subscription_id, &subscription_state, &owner, false,
+        )? {
+            return Err(conversion_error("subscription requires its live billing trigger".into()));
+        }
+        (subscription_state, revision, owner)
     };
     if owner != authority {
         return Err(conversion_error(
@@ -61638,9 +61821,9 @@ pub async fn handle_post_v1_subscription_keep(
             "subscription is not scheduled to cancel at period end".to_string(),
         ));
     }
-    if matches!(
+    if !matches!(
         subscription_state.status,
-        SubscriptionStatus::Canceled | SubscriptionStatus::Suspended
+        SubscriptionStatus::Active | SubscriptionStatus::PastDue
     ) {
         return Err(conversion_error(
             "subscription cannot be kept from current status".to_string(),
@@ -61648,20 +61831,15 @@ pub async fn handle_post_v1_subscription_keep(
     }
     subscription_state.cancel_at_period_end = false;
     subscription_state.cancel_at_ms = None;
-    let instructions = vec![InstructionBox::from(SetKeyValue::nft(
-        subscription_id.clone(),
-        (*SUBSCRIPTION_KEY).clone(),
-        IrohaJson::new(subscription_state.clone()),
-    ))];
     subscription_action_draft_response(
-authority,
-"keep",
-subscription_id,
-subscription_state,
-(false, false),
-(None, None),
-instructions,
-)
+        authority,
+        "keep",
+        subscription_id,
+        (subscription_state, revision),
+        (false, false),
+        (None, None),
+        Vec::new(),
+    )
 }
 #[iroha_futures::telemetry_future]
 pub async fn handle_post_v1_subscription_charge_now(
@@ -61680,7 +61858,7 @@ pub async fn handle_post_v1_subscription_charge_now(
         ));
     }
     let authority: AccountId = authority;
-    let (mut subscription_state, owner, billing_trigger_exists) = {
+    let (mut subscription_state, revision, owner, billing, billing_trigger_exists) = {
         let world = state.world_view();
         let nft = world
             .nfts()
@@ -61689,12 +61867,16 @@ pub async fn handle_post_v1_subscription_charge_now(
         let subscription_state = subscription_state_from_metadata(&nft.content)?
             .ok_or_else(|| conversion_error("subscription metadata missing".to_string()))?;
         let owner = nft.owned_by.clone();
-        let billing_trigger_exists = world
-            .triggers()
-            .time_triggers()
-            .get(&subscription_state.billing_trigger_id)
-            .is_some();
-        (subscription_state, owner, billing_trigger_exists)
+        let revision = subscription_revision(&subscription_state, &nft.content)?;
+        ensure_no_pending_invoice(&subscription_state, &nft.content)?;
+        let plan = subscription_draft_plan(&world, &subscription_state.plan_id)?;
+        if plan.provider != subscription_state.provider {
+            return Err(conversion_error("subscription provider must match the plan".into()));
+        }
+        let billing_trigger_exists = subscription_billing_trigger_exists(
+            &world, &subscription_id, &subscription_state, &owner, false,
+        )?;
+        (subscription_state, revision, owner, plan.billing, billing_trigger_exists)
     };
     if owner != authority {
         return Err(conversion_error(
@@ -61709,14 +61891,14 @@ pub async fn handle_post_v1_subscription_charge_now(
             "subscription cannot be charged from current status".to_string(),
         ));
     }
-    let charge_at_ms = charge_at_ms.unwrap_or(network_time_ms()?);
+    let scheduled_at_ms = charge_at_ms;
+    let charge_at_ms = match scheduled_at_ms {
+        Some(time) => time,
+        None => network_time_ms()?,
+    };
+    initial_period_for_charge(billing, charge_at_ms)?;
     subscription_state.next_charge_ms = charge_at_ms;
     let mut instructions = Vec::new();
-    instructions.push(InstructionBox::from(SetKeyValue::nft(
-        subscription_id.clone(),
-        (*SUBSCRIPTION_KEY).clone(),
-        IrohaJson::new(subscription_state.clone()),
-    )));
     if billing_trigger_exists {
         instructions.push(InstructionBox::from(Unregister::trigger(
             subscription_state.billing_trigger_id.clone(),
@@ -61727,19 +61909,18 @@ pub async fn handle_post_v1_subscription_charge_now(
             subscription_state.billing_trigger_id.clone(),
             authority.clone(),
             subscription_id.clone(),
-            charge_at_ms,
-            state.ivm_admission_cycle_limit(),
+            scheduled_at_ms,
         ),
     )));
     subscription_action_draft_response(
-authority,
-"charge_now",
-subscription_id,
-subscription_state,
-(billing_trigger_exists, true),
-(Some(charge_at_ms), None),
-instructions,
-)
+        authority,
+        "charge_now",
+        subscription_id,
+        (subscription_state, revision),
+        (billing_trigger_exists, true),
+        (Some(charge_at_ms), None),
+        instructions,
+    )
 }
 #[iroha_futures::telemetry_future]
 pub async fn handle_post_v1_subscription_usage(

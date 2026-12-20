@@ -89,12 +89,15 @@ enum DriveStep {
     /// Create the first attempt of an admissible proposal.
     CreateAttempt(Box<ProposalKind>),
     /// A permissionless initial draw or retry. Other actions require individual seats.
-    Sortition(Box<(GovernanceAttemptId, Intent)>),
+    Sortition(Box<SubmitAnonymousParliamentTransitionV1>),
 }
 
 impl DriveStep {
-    fn sortition(id: GovernanceAttemptId, intent: Intent) -> Self {
-        Self::Sortition(Box::new((id, intent)))
+    fn sortition(governance_attempt_id: GovernanceAttemptId, transition: Intent) -> Self {
+        Self::Sortition(Box::new(SubmitAnonymousParliamentTransitionV1 {
+            governance_attempt_id,
+            transition,
+        }))
     }
 
     /// Candidate height used to expire this submission's retry suppression.
@@ -108,7 +111,9 @@ impl DriveStep {
             Self::CreateAttempt(kind) => {
                 format!("create:{}", hex::encode(kind.fingerprint()))
             }
-            Self::Sortition(draw) => format!("sortition:{}", draw.0.to_hex()),
+            Self::Sortition(request) => {
+                format!("sortition:{}", request.governance_attempt_id.to_hex())
+            }
         }
     }
 }
@@ -188,22 +193,18 @@ fn step_instructions(step: &DriveStep) -> Result<Vec<InstructionBox>> {
             }
             .into(),
         ]),
-        DriveStep::Sortition(draw) => {
-            let (attempt, intent) = draw.as_ref();
-            eyre::ensure!(
-                matches!(
-                    intent,
-                    Intent::RegisterInitialSortition | Intent::RegisterSortitionRetry
-                ),
-                "SCCP driver cannot submit a discretionary transition"
-            );
-            let request = SubmitAnonymousParliamentTransitionV1 {
-                governance_attempt_id: *attempt,
-                transition: intent.clone(),
-            };
+        DriveStep::Sortition(request)
+            if matches!(
+                request.transition,
+                Intent::RegisterInitialSortition | Intent::RegisterSortitionRetry
+            ) =>
+        {
             request.validate_static().map_err(|reason| eyre!(reason))?;
-            Ok(vec![request.into()])
+            Ok(vec![request.as_ref().clone().into()])
         }
+        DriveStep::Sortition(..) => Err(eyre!(
+            "SCCP driver cannot submit a discretionary transition"
+        )),
     }
 }
 
@@ -556,12 +557,15 @@ mod tests {
             Intent::RegisterSortitionRetry,
         ] {
             let step = DriveStep::sortition(id, intent.clone());
+            let key = format!("sortition:{}", id.to_hex());
+            assert_eq!(step.key(), key);
             let expected: InstructionBox = SubmitAnonymousParliamentTransitionV1 {
                 governance_attempt_id: id,
                 transition: intent,
             }
             .into();
             assert_eq!(step_instructions(&step).unwrap(), vec![expected]);
+            assert_eq!(step.key(), key);
         }
         assert!(
             step_instructions(&DriveStep::sortition(id, Intent::CloseQualificationEarly)).is_err()

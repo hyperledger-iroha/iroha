@@ -17,6 +17,8 @@
 //! record carries only the static phase labels below and the aggregate
 //! commitment operation labels; it never returns a value to the prover. The
 //! 75 flat phase counters and their indices remain unchanged.
+//! During composition the cache and each replay and residue pass report
+//! one coordinator interval for their original public relation family.
 //! Whole joined transform batches also open closed relation-family children.
 //! Their original backend work counters follow the opening coordinator scope;
 //! finished diagnostic coverage validates the canonical call/column partition.

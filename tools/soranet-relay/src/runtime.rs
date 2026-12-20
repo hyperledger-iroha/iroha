@@ -38,19 +38,20 @@ use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _}
 use std::{
     collections::{HashMap, HashSet},
     fmt::{self, Write as _},
-    fs,
-    io::{self, Write as _},
+    fs, io,
     net::SocketAddr,
     path::{Path, PathBuf},
     pin::Pin,
     str::FromStr,
     sync::{
         Arc, LazyLock, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+#[cfg(not(windows))]
+use std::{io::Write as _, sync::atomic::AtomicU64};
 use strict_lane::StrictLane;
 iroha_crypto::define_soranet_record_io_adapters!(soranet_record_io);
 #[cfg(test)]
@@ -126,9 +127,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sha2::{Digest as _, Sha256};
 use soranet_record_io::{RecordReader, RecordWriter};
 use thiserror::Error;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
-    net::{TcpListener, UnixStream},
+    net::TcpListener,
     sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
     time::{Instant as TokioInstant, MissedTickBehavior, interval, sleep, timeout},
@@ -341,8 +344,14 @@ pub const VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1: usize = 8_192;
 const VPN_SETTLEMENT_SPOOL_MAX_RECOVERY_ENTRIES_V1: usize = VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1 + 1;
 const VPN_SETTLEMENT_WAL_PREFIX_V1: &str = ".vpn-settlement-live-";
 const VPN_SETTLEMENT_WAL_SUFFIX_V1: &str = ".wal";
+#[cfg(not(windows))]
 const VPN_SETTLEMENT_TEMP_PREFIX_V1: &str = ".vpn-settlement-tmp-";
+// Keep the native writer's staging inventory separate from replay and receipt files.
+// Its directory occupies the same single stable spool entry as the Unix owner lock.
+#[cfg(windows)]
+const VPN_SETTLEMENT_STAGING_DIR_V1: &str = ".vpn-settlement-staging";
 const VPN_SETTLEMENT_OWNER_LOCK_V1: &str = ".vpn-settlement-owner.lock";
+#[cfg(not(windows))]
 static VPN_SETTLEMENT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 const VPN_HELPER_TICKET_REPLAY_NAMESPACE: &[u8] =
     b"iroha.soranet.vpn.helper-ticket.consumptions.v1";
@@ -1258,6 +1267,7 @@ impl From<VpnBillingError> for VpnBackendBridgeError {
         Self::UsageVoucher(error.to_string())
     }
 }
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VpnBackendSocketIdentity {
     device: u64,
@@ -1817,6 +1827,10 @@ impl VpnSettlementWalPhase {
 struct VpnSettlementStore {
     spool_dir: PathBuf,
     _owner_lock: fs::File,
+    #[cfg(windows)]
+    staging: iroha_fs::PrivateDirectory,
+    #[cfg(windows)]
+    directory: iroha_fs::PrivateDirectory,
     operation: StdMutex<VpnSettlementOperationState>,
     poisoned: AtomicBool,
 }
@@ -1963,7 +1977,7 @@ fn create_private_vpn_spool_file(path: &Path) -> io::Result<fs::File> {
     }
     Ok(file)
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn create_private_vpn_spool_file(_path: &Path) -> io::Result<fs::File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -2014,13 +2028,14 @@ fn open_private_vpn_spool_lock(path: &Path) -> io::Result<fs::File> {
     }
     Ok(file)
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn open_private_vpn_spool_lock(_path: &Path) -> io::Result<fs::File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "secure VPN settlement spool ownership requires Unix file locks",
     ))
 }
+#[cfg(not(windows))]
 fn sync_vpn_spool_directory(spool_dir: &Path) -> Result<(), String> {
     fs::File::open(spool_dir)
         .and_then(|directory| directory.sync_all())
@@ -2076,7 +2091,17 @@ fn private_vpn_spool_file_exists(path: &Path) -> Result<bool, String> {
                     ));
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                let _ = metadata;
+                iroha_fs::RetainedFile::open_private(path).map_err(|error| {
+                    format!(
+                        "vpn settlement path `{}` is not an owner-owned, private single-link regular file: {error}",
+                        path.display()
+                    )
+                })?;
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = metadata;
                 return Err(
@@ -2105,6 +2130,7 @@ fn vpn_settlement_json_bytes<T: norito::json::JsonSerialize>(value: &T) -> Resul
     }
     Ok(bytes)
 }
+#[cfg(not(windows))]
 fn write_private_vpn_spool_file_atomically(
     spool_dir: &Path,
     destination: &Path,
@@ -2296,17 +2322,25 @@ fn validate_vpn_settlement_wal(
     Ok((signed_receipt, voucher))
 }
 impl VpnSettlementStore {
-    fn open(spool_dir: &Path, replay_ledger: &VpnHelperTicketReplayState) -> Result<Self, String> {
-        let spool_dir = config::trusted_private_directory_path(
-            spool_dir,
-            "VPN settlement receipt spool directory",
-        )
-        .map_err(|error| {
+    fn acquire_owner(spool_dir: &Path) -> Result<Self, String> {
+        let artifact = "VPN settlement receipt spool directory";
+        let insecure = |error| {
             format!(
                 "vpn receipt spool directory `{}` is not secure: {error}",
                 spool_dir.display()
             )
-        })?;
+        };
+        #[cfg(windows)]
+        let directory =
+            config::open_trusted_private_directory(spool_dir, artifact).map_err(insecure)?;
+        #[cfg(windows)]
+        let spool_dir = directory.path().to_owned();
+        #[cfg(not(windows))]
+        let spool_dir =
+            config::trusted_private_directory_path(spool_dir, artifact).map_err(insecure)?;
+        #[cfg(windows)]
+        let owner_lock_path = spool_dir.join(VPN_SETTLEMENT_STAGING_DIR_V1);
+        #[cfg(not(windows))]
         let owner_lock_path = spool_dir.join(VPN_SETTLEMENT_OWNER_LOCK_V1);
         let owner_lock_exists = match fs::symlink_metadata(&owner_lock_path) {
             Ok(_) => true,
@@ -2327,6 +2361,38 @@ impl VpnSettlementStore {
                 "vpn settlement spool has no capacity for its owner lock; drain submitted final artifacts below {VPN_SETTLEMENT_SPOOL_MAX_ENTRIES_V1} entries"
             ));
         }
+        #[cfg(windows)]
+        let staging = directory
+            .ensure_child(VPN_SETTLEMENT_STAGING_DIR_V1)
+            .map_err(|error| {
+                format!("failed to retain vpn settlement staging directory: {error}")
+            })?;
+        #[cfg(windows)]
+        let owner_lock = {
+            let lock = staging
+                .open_ownership_lock(VPN_SETTLEMENT_OWNER_LOCK_V1)
+                .map_err(|error| {
+                    format!("failed to open exclusive VPN settlement lock: {error}")
+                })?;
+            lock.try_lock().map_err(|error| {
+                format!("failed to acquire exclusive VPN settlement lock: {error}")
+            })?;
+            staging
+                .require_same_lock(VPN_SETTLEMENT_OWNER_LOCK_V1, &lock)
+                .map_err(|error| format!("invalid vpn settlement owner lock: {error}"))?;
+            // The single writer can leave at most one unpublished private file. Never
+            // consider files from other subsystems in the shared spool for removal.
+            staging
+                .reconcile_atomic_staging(
+                    &[VPN_SETTLEMENT_OWNER_LOCK_V1],
+                    1,
+                    1,
+                    VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1,
+                )
+                .map_err(|error| format!("invalid vpn settlement staging inventory: {error}"))?;
+            lock
+        };
+        #[cfg(not(windows))]
         let owner_lock = open_private_vpn_spool_lock(&owner_lock_path).map_err(|error| {
             format!(
                 "failed to open vpn settlement owner lock `{}`: {error}",
@@ -2343,13 +2409,25 @@ impl VpnSettlementStore {
                 owner_lock_path.display()
             )
         })?;
+        #[cfg(windows)]
+        directory
+            .sync()
+            .map_err(|error| format!("failed to sync vpn settlement directory: {error}"))?;
+        #[cfg(not(windows))]
         sync_vpn_spool_directory(&spool_dir)?;
-        let store = Self {
+        Ok(Self {
             spool_dir,
             _owner_lock: owner_lock,
+            #[cfg(windows)]
+            staging,
+            #[cfg(windows)]
+            directory,
             operation: StdMutex::new(VpnSettlementOperationState::default()),
             poisoned: AtomicBool::new(false),
-        };
+        })
+    }
+    fn open(spool_dir: &Path, replay_ledger: &VpnHelperTicketReplayState) -> Result<Self, String> {
+        let store = Self::acquire_owner(spool_dir)?;
         store.recover(replay_ledger)?;
         let stable_entries = vpn_settlement_spool_entry_count(&store.spool_dir)?;
         store
@@ -2361,9 +2439,77 @@ impl VpnSettlementStore {
     }
     fn ensure_healthy(&self) -> Result<(), String> {
         if self.poisoned.load(Ordering::Acquire) {
-            Err("vpn settlement persistence is poisoned; refusing further service".to_owned())
-        } else {
+            return Err(
+                "vpn settlement persistence is poisoned; refusing further service".to_owned(),
+            );
+        }
+        #[cfg(windows)]
+        if let Err(error) = self
+            .staging
+            .require_same_lock(VPN_SETTLEMENT_OWNER_LOCK_V1, &self._owner_lock)
+        {
+            return self.poison(format!("vpn settlement owner custody changed: {error}"));
+        }
+        Ok(())
+    }
+    fn publish(&self, path: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.ensure_healthy()?;
+            let mode = if replace {
+                iroha_fs::PublishMode::Replace
+            } else {
+                iroha_fs::PublishMode::CreateNew
+            };
+            let name = path
+                .file_name()
+                .filter(|_| path.parent() == Some(self.spool_dir.as_path()))
+                .ok_or_else(|| "invalid vpn settlement destination".to_owned())?;
+            self.directory
+                .write_atomic_from_staging(&self.staging, name, bytes, mode)
+                .map_err(|error| {
+                    format!(
+                        "failed to publish vpn settlement file `{}`: {error}",
+                        path.display()
+                    )
+                })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = replace;
+            write_private_vpn_spool_file_atomically(&self.spool_dir, path, bytes)
+        }
+    }
+    fn remove_wal(&self, path: &Path) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.ensure_healthy()?;
+            let name = path
+                .file_name()
+                .filter(|_| path.parent() == Some(self.spool_dir.as_path()))
+                .ok_or_else(|| "invalid vpn settlement WAL path".to_owned())?;
+            if !self.directory.remove_private(name).map_err(|error| {
+                format!(
+                    "failed to remove vpn settlement WAL `{}`: {error}",
+                    path.display()
+                )
+            })? {
+                return Err(format!(
+                    "vpn settlement WAL `{}` disappeared",
+                    path.display()
+                ));
+            }
             Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            fs::remove_file(path).map_err(|error| {
+                format!(
+                    "failed to remove vpn settlement WAL `{}`: {error}",
+                    path.display()
+                )
+            })?;
+            sync_vpn_spool_directory(&self.spool_dir)
         }
     }
     fn poison<T>(&self, error: String) -> Result<T, String> {
@@ -2397,8 +2543,7 @@ impl VpnSettlementStore {
         guard.reconcile(stable_entries)?;
         let reservation = guard.reserve_new_entry()?;
         let bytes = vpn_settlement_json_bytes(&wal)?;
-        if let Err(error) = write_private_vpn_spool_file_atomically(&self.spool_dir, &path, &bytes)
-        {
+        if let Err(error) = self.publish(&path, &bytes, false) {
             drop(reservation);
             drop(guard);
             return self.poison(error);
@@ -2427,9 +2572,7 @@ impl VpnSettlementStore {
             Err(error) => return self.poison(error),
         }
         let wal_bytes = vpn_settlement_json_bytes(&wal)?;
-        if let Err(error) =
-            write_private_vpn_spool_file_atomically(&self.spool_dir, &wal_path, &wal_bytes)
-        {
+        if let Err(error) = self.publish(&wal_path, &wal_bytes, true) {
             return self.poison(error);
         }
         let final_path = vpn_settlement_final_path(
@@ -2443,9 +2586,7 @@ impl VpnSettlementStore {
         };
         if !final_existed {
             let final_bytes = vpn_settlement_json_bytes(&wal.reserved_settlement)?;
-            if let Err(error) =
-                write_private_vpn_spool_file_atomically(&self.spool_dir, &final_path, &final_bytes)
-            {
+            if let Err(error) = self.publish(&final_path, &final_bytes, false) {
                 return self.poison(error);
             }
         } else {
@@ -2466,13 +2607,7 @@ impl VpnSettlementStore {
                 ));
             }
         }
-        if let Err(error) = fs::remove_file(&wal_path) {
-            return self.poison(format!(
-                "failed to remove finalized vpn settlement WAL `{}`: {error}",
-                wal_path.display()
-            ));
-        }
-        if let Err(error) = sync_vpn_spool_directory(&self.spool_dir) {
+        if let Err(error) = self.remove_wal(&wal_path) {
             return self.poison(error);
         }
         if final_existed {
@@ -2486,6 +2621,7 @@ impl VpnSettlementStore {
             VPN_SETTLEMENT_SPOOL_MAX_RECOVERY_ENTRIES_V1,
         )?;
         let mut wal_paths = Vec::new();
+        #[cfg(not(windows))]
         let mut temp_paths = Vec::new();
         let mut scanned_entries = 0usize;
         for entry in fs::read_dir(&self.spool_dir).map_err(|error| {
@@ -2516,7 +2652,9 @@ impl VpnSettlementStore {
                     "failed to reserve bounded VPN settlement WAL recovery paths".to_owned()
                 })?;
                 wal_paths.push(entry.path());
-            } else if name.starts_with(VPN_SETTLEMENT_TEMP_PREFIX_V1) && name.ends_with(".tmp") {
+            }
+            #[cfg(not(windows))]
+            if name.starts_with(VPN_SETTLEMENT_TEMP_PREFIX_V1) && name.ends_with(".tmp") {
                 temp_paths.try_reserve(1).map_err(|_| {
                     "failed to reserve bounded VPN settlement temporary recovery paths".to_owned()
                 })?;
@@ -2524,7 +2662,9 @@ impl VpnSettlementStore {
             }
         }
         wal_paths.sort();
+        #[cfg(not(windows))]
         temp_paths.sort();
+        #[cfg(not(windows))]
         for path in temp_paths {
             private_vpn_spool_file_exists(&path)?;
             fs::remove_file(&path).map_err(|error| {
@@ -2577,11 +2717,7 @@ impl VpnSettlementStore {
             match private_vpn_spool_file_exists(&final_path) {
                 Ok(false) => {
                     let final_bytes = vpn_settlement_json_bytes(&wal.reserved_settlement)?;
-                    write_private_vpn_spool_file_atomically(
-                        &self.spool_dir,
-                        &final_path,
-                        &final_bytes,
-                    )?;
+                    self.publish(&final_path, &final_bytes, false)?;
                 }
                 Ok(true) => {
                     let existing = read_bounded_private_regular_file(
@@ -2605,13 +2741,7 @@ impl VpnSettlementStore {
                 }
                 Err(error) => return Err(error),
             }
-            fs::remove_file(&wal_path).map_err(|error| {
-                format!(
-                    "failed to remove recovered vpn settlement WAL `{}`: {error}",
-                    wal_path.display()
-                )
-            })?;
-            sync_vpn_spool_directory(&self.spool_dir)?;
+            self.remove_wal(&wal_path)?;
         }
         Ok(())
     }
@@ -2803,6 +2933,19 @@ async fn connect_authenticated_vpn_backend(
         ));
     }
     Ok(backend)
+}
+#[cfg(not(unix))]
+async fn connect_authenticated_vpn_backend(
+    _path: &Path,
+    _expected_uid: u32,
+    _expected_gid: u32,
+) -> io::Result<DuplexStream> {
+    // The shared admission path needs a stream type even on unsupported hosts.
+    // Never create a stream or reserve settlement without Unix peer credentials.
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "VPN backend authentication requires Unix socket peer UID and GID",
+    ))
 }
 async fn read_vpn_backend_status<R: AsyncRead + Unpin>(
     reader: &mut R,

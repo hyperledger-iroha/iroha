@@ -3468,7 +3468,6 @@ _PIPELINE_PREFLIGHT_SECTION_FIELDS: Dict[str, Tuple[str, ...]] = {
         "signature_batch_max_bls",
         "overlay_max_instructions",
         "ivm_max_cycles_upper_bound",
-        "ivm_admission_cycle_limit",
         "ivm_max_decoded_instructions",
     ),
     "queue": ("size", "queued", "inflight"),
@@ -3521,7 +3520,6 @@ class PipelinePreflightPipeline:
     signature_batch_max_bls: int
     overlay_max_instructions: int
     ivm_max_cycles_upper_bound: int
-    ivm_admission_cycle_limit: int
     ivm_max_decoded_instructions: int
 
 
@@ -3774,23 +3772,27 @@ class ToriiClient(
         return peers
 
     def get_health_status(self) -> str:
-        """Return the plain-text payload exposed by ``GET /v1/health``."""
+        """Return the plain-text liveness response from ``GET /health``."""
 
-        response = self._request("GET", "/v1/health")
+        response = self._request("GET", "/health", headers={"Accept": "text/plain"})
         self._expect_status(response, {200})
         text = response.text.strip()
         if not text:
-            raise RuntimeError("/v1/health response was empty")
+            raise RuntimeError("/health response was empty")
         return text
 
     def get_node_version(self) -> str:
-        """Return the node version string exposed by ``GET /v1/version``."""
+        """Return the signed block wire version from ``GET /v1/api/version``."""
 
-        response = self._request("GET", "/v1/version")
+        # The version handler returns text, while the public API also negotiates
+        # JSON for error responses. A text-only request is rejected with 406.
+        response = self._request(
+            "GET", "/v1/api/version", headers={"Accept": "text/plain, application/json"}
+        )
         self._expect_status(response, {200})
         text = response.text.strip()
         if not text:
-            raise RuntimeError("/v1/version response was empty")
+            raise RuntimeError("/v1/api/version response was empty")
         return text
 
     # ------------------------------------------------------------------
@@ -8916,6 +8918,8 @@ class ToriiClient(
             if value < minimum:
                 qualifier = "positive" if positive else "non-negative"
                 raise RuntimeError(f"{prefix}.{field} must be {qualifier}")
+            if value > (1 << 64) - 1:
+                raise RuntimeError(f"{prefix}.{field} must be an unsigned 64-bit integer")
             return value
 
         def _preflight_string(field: str) -> str:
@@ -9041,12 +9045,6 @@ class ToriiClient(
                 ivm_max_cycles_upper_bound=_preflight_unsigned(
                     pipeline,
                     "ivm_max_cycles_upper_bound",
-                    f"{context}.pipeline",
-                    positive=True,
-                ),
-                ivm_admission_cycle_limit=_preflight_unsigned(
-                    pipeline,
-                    "ivm_admission_cycle_limit",
                     f"{context}.pipeline",
                     positive=True,
                 ),

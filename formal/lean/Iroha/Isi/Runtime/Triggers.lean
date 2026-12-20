@@ -66,7 +66,6 @@ structure State where
   /-- A trigger callback is executing. -/
   callback : Bool
   cadence : Nat
-  fuel : Nat
   cycles : Nat
   metadataBound : Nat
   /-- Valid committed execution-output policy with its two capacities. -/
@@ -89,19 +88,25 @@ structure State where
   consents : Nat → Option Consent
   /-- The C10 execution marker of the transaction. -/
   c10Mark : Bool
-  c10Profile : Nat
 
 structure Env where
   /-- `service_enabled` of deferred consent for a services profile; none is a catalog error. -/
   consentService : Nat → Option Bool
   ironwood : Selection → Action → Bool
   outbound : Selection → Action → Bool
-  programOk : Bool → Action → Nat → Nat → Bool
+  /-- Both trigger families use the ordinary IVM interface and committed trace ceiling. -/
+  programOk : Action → Nat → Bool
   metadataOk : Action → Nat → Bool
   /-- Consent identity of the executable reference; none for proof-backed or unencodable bodies. -/
   identity : Action → Option Nat
   /-- `ExpectationV1::capture` from the canonical selection, then `check_at` under both selections. -/
   capture : Selection → Selection → (Nat → Option Def) → Nat → Action → Option Nat
+  /-- Services profiles enabling the exact C10 execution service in the release catalog. -/
+  c10ServicesProfiles : List Nat
+  /-- The wire identifier of `RegisterTriggerC10V1`. -/
+  triggerWire : Nat
+  /-- Implementations the release catalog maps to the native IVM_C10 module. -/
+  c10Implementations : List Nat
 
 def registerPerm (owner : AccountId) : Perm := ⟨"CanRegisterTrigger", [owner.id]⟩
 def globalPerm (owner : AccountId) : Perm := ⟨"CanRegisterGlobalDataTrigger", [owner.id]⟩
@@ -163,12 +168,12 @@ def timeGuards (e : Env) (s : State) (r : Action) : Guards :=
    (e.metadataOk r s.metadataBound, .policy), (r.mintable || r.repeats == some 1, .arithmetic)]
 
 /-- `registration_metadata`, in order. -/
-def metadataGuards (e : Env) (ids : List Nat) (c10 current : Bool) (a : AccountId) (r : Action) (w : World State) :
+def metadataGuards (e : Env) (ids : List Nat) (current : Bool) (a : AccountId) (r : Action) (w : World State) :
     Guards :=
   let s := w.fam
   (if current then requireEnabled e s else []) ++ [(e.ironwood s.executing r, .policy)] ++ outputGuards s ids r ++
   [(r.repeats != some 0, .policy), (!e.outbound s.executing r, .policy),
-   (e.programOk c10 r s.fuel s.cycles, .policy)] ++ scopeGuards w ids a r ++
+   (e.programOk r s.cycles, .policy)] ++ scopeGuards w ids a r ++
   [(mayRegister w a r, .unauthorized)] ++ timeGuards e s r
 
 def newRow (a : AccountId) (r : Action) (s : State) : Row :=

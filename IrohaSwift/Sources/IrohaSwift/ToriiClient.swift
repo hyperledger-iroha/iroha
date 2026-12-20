@@ -16668,13 +16668,13 @@ public struct ToriiStatusSnapshot: Sendable, Equatable {
     public let metrics: ToriiStatusMetrics
 }
 
-/// Decode one served `u64` preflight field as a non-negative (with `positive`, nonzero) `Int`.
-fileprivate func decodePipelinePreflightUnsigned<Key: CodingKey>(
+/// Decode directly into the field's integer type, preserving the full range of IVM limits.
+fileprivate func decodePipelinePreflightUnsigned<Key: CodingKey, Value: FixedWidthInteger & Decodable>(
     _ container: KeyedDecodingContainer<Key>,
     _ key: Key,
     positive: Bool = false
-) throws -> Int {
-    let value = try container.decode(Int.self, forKey: key)
+) throws -> Value {
+    let value = try container.decode(Value.self, forKey: key)
     guard value >= (positive ? 1 : 0) else {
         throw DecodingError.dataCorruptedError(
             forKey: key,
@@ -16791,9 +16791,10 @@ public struct ToriiPipelinePreflightPipeline: Decodable, Sendable, Equatable {
     public let signatureBatchMaxPqc: Int
     public let signatureBatchMaxBls: Int
     public let overlayMaxInstructions: Int
-    public let ivmMaxCyclesUpperBound: Int
-    public let ivmAdmissionCycleLimit: Int
-    public let ivmMaxDecodedInstructions: Int
+    /// Nonzero upper bound on an artifact's ZK trace length.
+    public let ivmMaxCyclesUpperBound: UInt64
+    /// Maximum decoded instructions, with zero disabling the cap.
+    public let ivmMaxDecodedInstructions: UInt64
 
     private enum CodingKeys: String, CodingKey {
         case signatureBatchMaxEd25519 = "signature_batch_max_ed25519"
@@ -16802,7 +16803,6 @@ public struct ToriiPipelinePreflightPipeline: Decodable, Sendable, Equatable {
         case signatureBatchMaxBls = "signature_batch_max_bls"
         case overlayMaxInstructions = "overlay_max_instructions"
         case ivmMaxCyclesUpperBound = "ivm_max_cycles_upper_bound"
-        case ivmAdmissionCycleLimit = "ivm_admission_cycle_limit"
         case ivmMaxDecodedInstructions = "ivm_max_decoded_instructions"
     }
 
@@ -16816,7 +16816,6 @@ public struct ToriiPipelinePreflightPipeline: Decodable, Sendable, Equatable {
                 "signature_batch_max_bls",
                 "overlay_max_instructions",
                 "ivm_max_cycles_upper_bound",
-                "ivm_admission_cycle_limit",
                 "ivm_max_decoded_instructions",
             ],
             debugName: "pipeline preflight pipeline"
@@ -16839,11 +16838,6 @@ public struct ToriiPipelinePreflightPipeline: Decodable, Sendable, Equatable {
         ivmMaxCyclesUpperBound = try decodePipelinePreflightUnsigned(
             container,
             .ivmMaxCyclesUpperBound,
-            positive: true
-        )
-        ivmAdmissionCycleLimit = try decodePipelinePreflightUnsigned(
-            container,
-            .ivmAdmissionCycleLimit,
             positive: true
         )
         ivmMaxDecodedInstructions = try decodePipelinePreflightUnsigned(

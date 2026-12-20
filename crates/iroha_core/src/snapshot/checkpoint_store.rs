@@ -44,8 +44,8 @@ pub(crate) const CHECKPOINT_POLL: Duration = Duration::from_millis(500);
 pub(crate) const CHECKPOINTS_DIR_NAME: &str = "checkpoints";
 
 /// The five canonical artifacts of a generation, which a checkpoint keeps.
-#[cfg(test)]
-const ARTIFACTS: [&str; 5] = [
+#[cfg(any(test, windows))]
+pub(super) const ARTIFACTS: [&str; 5] = [
     SNAPSHOT_FILE_NAME,
     SNAPSHOT_DIGEST_FILE_NAME,
     SNAPSHOT_SIGNATURE_FILE_NAME,
@@ -313,6 +313,9 @@ pub(crate) fn entries(store_dir: &Path) -> std::io::Result<Vec<(u64, u64, PathBu
 }
 
 fn sync_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    return iroha_fs::OwnerDirectory::open(path)?.sync();
+    #[cfg(not(windows))]
     std::fs::File::open(path)?.sync_all()
 }
 
@@ -435,12 +438,10 @@ pub(super) fn copy_to_container(
             ));
         }
         for (_, source) in &sources {
-            source.handle.sync_all()?;
+            source.sync_all()?;
         }
         for (artifact, source) in &sources {
-            bind_copy_source(&destination.join(artifact), source.max_bytes)?
-                .handle
-                .sync_all()?;
+            bind_copy_source(&destination.join(artifact), source.max_bytes)?.sync_all()?;
         }
         sync_directory(&destination)?;
         sync_directory(&directory)?;
@@ -456,8 +457,14 @@ pub(super) fn copy_to_container(
     builder.recursive(false);
     builder.create(&staging)?;
     let staging_identity = super::direct_snapshot_directory_identity(&staging).map_err(invalid)?;
+    #[cfg(windows)]
+    let mut staged = Vec::with_capacity(ARTIFACTS.len());
     for (artifact, source) in &sources {
-        copy_artifact(source, &staging.join(artifact))?;
+        let retained = copy_artifact(source, &staging.join(artifact))?;
+        #[cfg(windows)]
+        staged.push(retained);
+        #[cfg(not(windows))]
+        drop(retained);
     }
     if super::direct_snapshot_directory_identity(store_dir).map_err(invalid)? != store_identity
         || super::direct_snapshot_directory_identity(generation_dir).map_err(invalid)?
@@ -472,6 +479,15 @@ pub(super) fn copy_to_container(
         ));
     }
     sync_directory(&staging)?;
+    #[cfg(windows)]
+    super::move_snapshot_directory_noreplace(
+        &staging,
+        staging_identity,
+        &destination,
+        directory_identity,
+        staged,
+    )?;
+    #[cfg(not(windows))]
     std::fs::rename(&staging, &destination)?;
     sync_directory(&directory)
 }
@@ -486,7 +502,10 @@ fn bind_copy_source(path: &Path, maximum: u64) -> std::io::Result<super::BoundSn
 }
 
 /// Copy one pre-bound artifact with fixed scratch, exact length/digest, and private custody.
-fn copy_artifact(source: &super::BoundSnapshotFile, destination: &Path) -> std::io::Result<()> {
+fn copy_artifact(
+    source: &super::BoundSnapshotFile,
+    destination: &Path,
+) -> std::io::Result<super::BoundSnapshotFile> {
     use sha2::{Digest as _, Sha256};
 
     let mut options = std::fs::OpenOptions::new();
@@ -533,7 +552,7 @@ fn copy_artifact(source: &super::BoundSnapshotFile, destination: &Path) -> std::
             "checkpoint copy differs from its source",
         ));
     }
-    Ok(())
+    Ok(retained)
 }
 
 /// Remove the checkpoints of the store at `store_dir` that `schedule` no longer retains, and
@@ -633,6 +652,28 @@ mod tests {
         ] {
             assert_eq!(parse_entry_name(foreign), None, "{foreign}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_sync_refuses_replaced_directory_and_equal_byte_file() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("checkpoint");
+        std::fs::create_dir(&directory).unwrap();
+        let identity = super::super::direct_snapshot_directory_identity(&directory).unwrap();
+        let path = directory.join("payload");
+        std::fs::write(&path, b"original").unwrap();
+        let source = bind_copy_source(&path, 8).unwrap();
+        source.sync_all().unwrap();
+        sync_directory(&directory).unwrap();
+        super::super::sync_snapshot_directory(&directory, identity).unwrap();
+        std::fs::rename(&path, directory.join("retained")).unwrap();
+        std::fs::write(&path, b"original").unwrap();
+        assert!(source.sync_all().is_err());
+        drop(source);
+        std::fs::rename(&directory, root.path().join("previous")).unwrap();
+        std::fs::create_dir(&directory).unwrap();
+        assert!(super::super::sync_snapshot_directory(&directory, identity).is_err());
     }
 
     #[test]

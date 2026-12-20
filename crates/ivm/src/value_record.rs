@@ -1728,7 +1728,7 @@ mod tests {
         let source = format!(
             "seiyaku ReturnTable {{ view fn main() authorize(anyone) -> {value} {{ {value} }} }}"
         );
-        kotodama_lang::compiler::Compiler::new_c10()
+        kotodama_lang::compiler::Compiler::new()
             .compile_source(&source)
             .expect("compile authenticated Unit result table")
     }

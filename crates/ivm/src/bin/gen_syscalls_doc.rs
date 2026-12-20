@@ -15,7 +15,6 @@ const ABI_SYSCALL_GOLDEN_BEGIN: &str = "    // BEGIN GENERATED ABI V1 SYSCALL LI
 const ABI_SYSCALL_GOLDEN_END: &str = "    // END GENERATED ABI V1 SYSCALL LIST";
 fn guess_defaults(n: u32) -> (String, String, String) {
     let name = ivm::syscalls::syscall_name(n).unwrap_or("");
-    // Baseline defaults
     let mut args = String::from("-");
     let mut ret = String::from("-");
     let mut gas = String::from("-");

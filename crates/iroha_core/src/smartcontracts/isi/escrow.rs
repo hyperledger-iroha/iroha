@@ -1217,22 +1217,24 @@ pub(crate) fn is_native_escrow_custody_asset(
             .get(resolved_id.account())
             .and_then(|id| state_transaction.world.game_sessions.get(id))
             .is_some_and(|session| session.asset_definition == *resolved_id.definition())
-        || state_transaction
-            .world
-            .asset_escrows
-            .iter()
-            .any(|(_, record)| {
-                record.asset_definition == *resolved_id.definition()
-                    && record.custody == *resolved_id.account()
-            })
-        || state_transaction
-            .world
-            .vpn_leases
-            .iter()
-            .any(|(_, record)| {
-                record.asset_definition == *resolved_id.definition()
-                    && record.custody_account_id == *resolved_id.account()
-            }))
+        || (!state_transaction.world.asset_escrows.is_empty()
+            && state_transaction
+                .world
+                .asset_escrows
+                .iter()
+                .any(|(_, record)| {
+                    record.asset_definition == *resolved_id.definition()
+                        && record.custody == *resolved_id.account()
+                }))
+        || (!state_transaction.world.vpn_leases.is_empty()
+            && state_transaction
+                .world
+                .vpn_leases
+                .iter()
+                .any(|(_, record)| {
+                    record.asset_definition == *resolved_id.definition()
+                        && record.custody_account_id == *resolved_id.account()
+                })))
 }
 /// Reject retiring asset definitions while native escrow custody still depends on them.
 ///
@@ -3114,6 +3116,8 @@ mod tests {
         );
         let mut block = state.block(block_header(&state, 1_000));
         let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0xD4; Hash::LENGTH]));
+        let ordinary = AssetId::new(asset_definition.clone(), seller.clone());
+        assert!(!is_native_escrow_custody_asset(&tx, &ordinary).unwrap());
         OpenConditionalEscrow::new(
             escrow_id,
             asset_definition.clone(),
@@ -3125,6 +3129,9 @@ mod tests {
         .execute(&seller, &mut tx)
         .expect("open conditional escrow");
         let custody = escrow_record(&tx, &escrow_id).custody;
+        let reserved = AssetId::new(asset_definition.clone(), custody.clone());
+        assert!(is_native_escrow_custody_asset(&tx, &reserved).unwrap());
+        assert!(!is_native_escrow_custody_asset(&tx, &ordinary).unwrap());
         let assert_retained = |error: Error, tx: &StateTransaction<'_, '_>| {
             assert!(
                 error.to_string().contains("retained by native escrow"),
@@ -3159,6 +3166,7 @@ mod tests {
             Quantity::from(40_u32)
         );
         assert_eq!(balance(&tx, &custody, &asset_definition), Quantity::zero());
+        assert!(is_native_escrow_custody_asset(&tx, &reserved).unwrap());
         ensure_asset_definitions_not_retained_by_native_escrows(
             &tx,
             &BTreeSet::from([asset_definition.clone()]),
@@ -4395,7 +4403,7 @@ mod tests {
         block.nexus.dataspace_catalog = catalog.clone();
         let mut tx = block.transaction_for_fastpq_testing(Hash::prehashed([0xC9; Hash::LENGTH]));
         tx.nexus.dataspace_catalog = catalog.clone();
-        tx.world.dataspace_catalog = catalog;
+        *tx.world.dataspace_catalog = catalog;
         tx.current_dataspace_id = Some(iroha_model_base::topology::DataSpaceId::UNIVERSAL);
         tx.world.current_dataspace_id = Some(iroha_model_base::topology::DataSpaceId::UNIVERSAL);
         OpenAssetLock::new(

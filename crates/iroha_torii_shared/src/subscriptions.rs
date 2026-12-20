@@ -1,10 +1,99 @@
 //! Canonical subscription HTTP records shared by Torii and client SDKs.
 //! Preparation responses carry unsigned drafts; they never establish submission or finality.
 
+use iroha_model_base::name::Name;
 use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize};
 
 /// First-release subscription mutation draft layout version.
 pub const SUBSCRIPTION_MUTATION_DRAFT_VERSION_V1: u16 = 1;
+
+// Pin the complete first-release programs for clients without an IVM dependency.
+// Torii checks both against its ABI encoder in subscription_trigger_programs_match_sdk.
+/// Canonical IVM header, billing syscall and halt instruction.
+pub const SUBSCRIPTION_BILLING_PROGRAM: &[u8; 56] = &[
+    0x49, 0x56, 0x4d, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x53, 0x70, 0x4f, 0x53, 0xd8, 0xca, 0x5e, 0xef, 0x21, 0x07, 0x7f, 0x3f, 0x67, 0x8b, 0x89, 0xdc,
+    0xd3, 0xd2, 0x48, 0xa7, 0xad, 0x25, 0xeb, 0x5e, 0x33, 0x51, 0x47, 0x43, 0xdc, 0xd7, 0x2c, 0xa5,
+    0xa5, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x49,
+];
+
+/// Canonical IVM header, usage reporting syscall and halt instruction.
+pub const SUBSCRIPTION_USAGE_PROGRAM: &[u8; 56] = &[
+    0x49, 0x56, 0x4d, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x53, 0x70, 0x4f, 0x53, 0xd8, 0xca, 0x5e, 0xef, 0x21, 0x07, 0x7f, 0x3f, 0x67, 0x8b, 0x89, 0xdc,
+    0xd3, 0xd2, 0x48, 0xa7, 0xad, 0x25, 0xeb, 0x5e, 0x33, 0x51, 0x47, 0x43, 0xdc, 0xd7, 0x2c, 0xa5,
+    0xa6, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00, 0x49,
+];
+
+/// The billing trigger carries this key with value `true` for its subscription.
+/// Its removal fails if another NFT has since claimed the same trigger ID.
+#[must_use]
+pub fn subscription_billing_binding_key(id: &iroha_data_model::nft::NftId) -> Name {
+    let digest = iroha_crypto::Hash::new(id.to_string().as_bytes());
+    format!("subscription_binding_{digest}")
+        .parse()
+        .expect("the fixed prefix and hexadecimal NFT digest form a valid name")
+}
+
+/// A subscription owner action consumes one NFT key and advances the revision.
+/// The paused and live keys differ so a resume can only spend an actual pause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubscriptionRevision {
+    /// Number of owner changes since creation. Automatic billing does not change it.
+    pub number: u64,
+    /// Whether the owner has paused the mandate.
+    pub paused: bool,
+}
+
+impl SubscriptionRevision {
+    /// Each new subscription begins with a live revision.
+    pub const INITIAL: Self = Self {
+        number: 0,
+        paused: false,
+    };
+    const LIVE: &'static str = "subscription_live_";
+    const PAUSE: &'static str = "subscription_pause_";
+
+    /// Exact NFT key for a signed owner action.
+    #[must_use]
+    pub fn key(self) -> Name {
+        let prefix = if self.paused { Self::PAUSE } else { Self::LIVE };
+        format!("{prefix}{}", self.number)
+            .parse()
+            .expect("the fixed prefix and decimal revision form a valid name")
+    }
+
+    /// Return whether this key belongs to the reserved revision namespace.
+    #[must_use]
+    pub fn reserved(key: &Name) -> bool {
+        let text: &str = key.as_ref();
+        text.starts_with(Self::LIVE) || text.starts_with(Self::PAUSE)
+    }
+
+    /// Decode only canonical decimal revisions in the two reserved key families.
+    #[must_use]
+    pub fn parse(key: &Name) -> Option<Self> {
+        let text: &str = key.as_ref();
+        let (digits, paused) = match text.strip_prefix(Self::LIVE) {
+            Some(digits) => (digits, false),
+            None => (text.strip_prefix(Self::PAUSE)?, true),
+        };
+        let revision = Self {
+            number: digits.parse().ok()?,
+            paused,
+        };
+        (revision.key() == *key).then_some(revision)
+    }
+
+    /// Produce the next revision without ever reissuing a consumed key.
+    #[must_use]
+    pub fn next(self, paused: bool) -> Option<Self> {
+        Some(Self {
+            number: self.number.checked_add(1)?,
+            paused,
+        })
+    }
+}
 
 #[derive(Clone, Debug, JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize)]
 #[norito(deny_unknown_fields)]
@@ -305,6 +394,49 @@ mod tests {
             "iroha_torii::routing::SubscriptionActionResponseDto",
         );
         identity::<SubscriptionUsageResponse>("iroha_torii::routing::SubscriptionUsageResponseDto");
+    }
+
+    #[test]
+    fn subscription_billing_binding_identifies_the_entire_nft() {
+        let key = |id: &str| subscription_billing_binding_key(&id.parse().unwrap());
+        let binding = key("sub$subscriptions.universal");
+        assert_eq!(binding, key("sub$subscriptions.universal"));
+        assert_ne!(binding, key("sub$other.universal"));
+        assert_ne!(binding, key("another$subscriptions.universal"));
+        assert!(!SubscriptionRevision::reserved(&binding));
+    }
+
+    #[test]
+    fn subscription_revision_keys_are_single_use_and_canonical() {
+        let live = SubscriptionRevision::INITIAL;
+        let paused = live.next(true).unwrap();
+        let resumed = paused.next(false).unwrap();
+        assert_eq!(live.key().as_ref(), "subscription_live_0");
+        assert_eq!(paused.key().as_ref(), "subscription_pause_1");
+        assert_eq!(resumed.key().as_ref(), "subscription_live_2");
+        assert_ne!(live.key(), resumed.key());
+        let last = SubscriptionRevision {
+            number: u64::MAX,
+            paused: false,
+        };
+        assert_eq!(last.next(false), None);
+        for revision in [live, paused, resumed, last] {
+            assert!(SubscriptionRevision::reserved(&revision.key()));
+            assert_eq!(SubscriptionRevision::parse(&revision.key()), Some(revision));
+        }
+        for invalid in [
+            "subscription",
+            "subscription_pause_",
+            "subscription_live_01",
+            "subscription_pause_18446744073709551616",
+        ] {
+            let key = invalid.parse().unwrap();
+            assert_eq!(
+                SubscriptionRevision::reserved(&key),
+                invalid != "subscription"
+            );
+            assert_eq!(SubscriptionRevision::parse(&key), None);
+        }
     }
 
     #[test]

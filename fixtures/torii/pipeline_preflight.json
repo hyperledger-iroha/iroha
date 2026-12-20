@@ -21,7 +21,6 @@
     "signature_batch_max_bls": 24,
     "overlay_max_instructions": 2048,
     "ivm_max_cycles_upper_bound": 2000000,
-    "ivm_admission_cycle_limit": 1000000,
     "ivm_max_decoded_instructions": 131072
   },
   "queue": {

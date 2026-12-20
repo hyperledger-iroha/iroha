@@ -1111,6 +1111,15 @@ fn stock_external_evidence_requires_exact_position_policy_and_both_quorums() {
 
 #[test]
 fn stock_wallet_authenticates_its_own_relay_and_full_payout_at_successive_heights() {
+    relay_and_payout_vector(1_u32.into());
+}
+
+#[test]
+fn stock_wallet_authenticates_fee_capped_relay_and_full_payout() {
+    relay_and_payout_vector("0.0125".parse().unwrap());
+}
+
+fn relay_and_payout_vector(max_fee: Quantity) {
     // This vector also exercises the desktop wallet's real freshness policy.
     // Author the genesis before signing so the height-two cut uses the same
     // clock as the settlement, claim and receipt.
@@ -1140,7 +1149,8 @@ fn stock_wallet_authenticates_its_own_relay_and_full_payout_at_successive_height
             })
         };
     let approve = |cut: &CertifiedRow, action| {
-        let order = cut.order(&relayer, action);
+        let mut order = cut.order(&relayer, action);
+        order.max_fee = max_fee.clone();
         let (builder, _, _) = builder_for(&order, &cut.read().unwrap()).unwrap();
         store
             .approve_stock(

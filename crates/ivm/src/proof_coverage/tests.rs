@@ -159,19 +159,12 @@ fn vm_error_samples() -> Vec<VMError> {
         VMError::Trap(VmTrap::UnsupportedProgramAbiVersion { version: 9 }),
         VMError::Trap(VmTrap::MissingMaxCycles),
         VMError::Trap(VmTrap::MaxCyclesWithoutZk { max_cycles: 1 }),
-        VMError::Trap(VmTrap::ProgramVectorLengthTooLarge {
-            vector_length: 65,
-            max_allowed: 64,
-        }),
         VMError::Trap(VmTrap::ArtifactAbiHashMismatch {
             expected: [0; 32],
             actual: [1; 32],
         }),
         VMError::Trap(VmTrap::GenericSyscallNotAllowed { syscall: 0 }),
-        VMError::Trap(VmTrap::InvalidVectorLength { vector_length: 0 }),
         VMError::Trap(VmTrap::MissingHalt),
-        VMError::Trap(VmTrap::VectorExtensionDisabled),
-        VMError::Trap(VmTrap::ZkExtensionDisabled),
         VMError::Trap(VmTrap::NullifierAlreadyUsed),
         VMError::Trap(VmTrap::PermissionDenied),
         VMError::Trap(VmTrap::ReentrantCall),
@@ -1267,24 +1260,17 @@ fn every_vm_error_projects_only_completed_deterministic_faults() {
         "UnsupportedProgramAbiVersion",
         "MissingMaxCycles",
         "MaxCyclesWithoutZk",
-        "ProgramVectorLengthTooLarge",
         "ArtifactAbiHashMismatch",
         "GenericSyscallNotAllowed",
     ];
-    // Faults only the C10 engine raises: the unkeyed accessor applies the projection of the
-    // interface profile, the baseline, whose wire enum has no tag for them; C10 has no wire
-    // family of its own yet (phase 5), so its projection has none either.
     let c10_only = ["ControlFlowViolation", "RegisterIntegerOverflow"];
     let samples = vm_error_samples();
     assert_eq!(samples.len(), VM_ERROR_COUNT);
     for error in samples {
         let name = vm_error_variant_name(&error);
         if c10_only.contains(&name) {
+            assert!(ivm_abi::profile::c10_wire_fault_kind(&error).is_some());
             assert!(error.fault_kind().is_none(), "{name}");
-            assert!(
-                ivm_abi::IvmEngine::C10.fault_kind(&error).is_none(),
-                "{name}"
-            );
             continue;
         }
         assert_eq!(
@@ -1409,10 +1395,14 @@ fn carrier_origins_keep_post_run_verdicts_and_local_refusals_out_of_execution_tr
         ),
         vec![TrapOrigin::OutsideInvocation],
     );
-    assert_eq!(
-        origins("crates/ivm/src/ivm/program_load.rs", "UnknownSyscall"),
-        vec![TrapOrigin::PrepareRejection],
-    );
+    // Both the shared admission validator and syscall dispatch enforce the host policy.
+    for variant in ["UnknownSyscall", "GenericSyscallNotAllowed"] {
+        assert!(origins("crates/ivm/src/ivm/program_load.rs", variant).is_empty());
+        assert_eq!(
+            origins(INTERPRETER, variant),
+            vec![TrapOrigin::PrepareRejection, TrapOrigin::SyscallTrap],
+        );
+    }
     assert_eq!(
         origins("crates/ivm_abi/src/pointer_abi.rs", "AllocatorDeferred"),
         vec![TrapOrigin::LocalDeferral],
@@ -1618,7 +1608,6 @@ fn trap_origins_distinguish_rejections_traps_invariants_and_deferrals() {
         VmTrapKind::UnsupportedProgramAbiVersion,
         VmTrapKind::MissingMaxCycles,
         VmTrapKind::MaxCyclesWithoutZk,
-        VmTrapKind::ProgramVectorLengthTooLarge,
         VmTrapKind::ArtifactAbiHashMismatch,
     ] {
         assert_eq!(kind(prepare_only).origins(), [PrepareRejection]);
@@ -1699,12 +1688,9 @@ fn trap_origins_distinguish_rejections_traps_invariants_and_deferrals() {
             );
         }
     }
-    // A C10 run reaches its trace bound only in ZK mode, inside the loop; a baseline run also
-    // refuses at entry when an earlier run exhausted its shared cycle allowance. The executor
-    // relabels a failed migration run outside any invocation.
     assert_eq!(
         kind(VmTrapKind::ExceededMaxCycles).origins(),
-        [InitializationTrap, InterpreterTrap, OutsideInvocation]
+        [InterpreterTrap, OutsideInvocation]
     );
     assert_eq!(
         kind(VmTrapKind::AssertionFailed).origins(),
@@ -2306,6 +2292,7 @@ fn component_claims_are_admitted_bounded_and_unregistered() {
     let mut expected = observed;
     expected.extend([
         wide::memory::LDI64,
+        wide::memory::LDLIT,
         wide::memory::LOAD64,
         wide::memory::STORE64,
         wide::control::JALR,
@@ -2349,6 +2336,12 @@ fn component_claims_are_admitted_bounded_and_unregistered() {
         restricted("public_scalar_segment", wide::control::JAL),
         Some("rd = r0 only; linked calls are excluded")
     );
+    for component in ["private_dispatch", "native_invocation"] {
+        assert_eq!(
+            restricted(component, wide::memory::LDLIT),
+            Some("exact address of an admitted pointer literal")
+        );
+    }
     assert!(restricted("private_dispatch", wide::control::JALR).is_some());
 }
 
@@ -2462,14 +2455,18 @@ fn open_semantics_are_unique_and_still_evidenced() {
     let default_host = scan::read_non_test("crates/ivm/src/host.rs");
     assert!(!default_host.contains("Sm2PublicKey::default_distid()"));
     assert!(default_host.contains("Sm2PublicKey::DEFAULT_DISTID"));
-    // Node-local limits that change an outcome are open, not silently bound.
+    // The statement must bind both committed output limits and the effective trace bound.
     for (id, needle) in [
         (
-            "host_output_limits_node_local",
+            "host_output_limits_statement_binding",
+            "apply_policy(parameters.pipeline_policy(), &mut effective)",
+        ),
+        (
+            "host_output_limits_statement_binding",
             "pipeline.overlay_max_instructions",
         ),
         (
-            "host_output_limits_node_local",
+            "host_output_limits_statement_binding",
             "pipeline.overlay_max_bytes",
         ),
         ("host_cycle_limit_override", "set_max_cycles("),
@@ -2505,8 +2502,8 @@ fn open_semantics_are_unique_and_still_evidenced() {
 fn coverage_is_derived_from_components_and_never_complete() {
     let counts = summary();
     assert_eq!(counts.opcodes_uncovered + counts.opcodes_component_only, 58);
-    assert_eq!(counts.opcodes_component_only, 55);
-    assert_eq!(counts.opcodes_uncovered, 3);
+    assert_eq!(counts.opcodes_component_only, 56);
+    assert_eq!(counts.opcodes_uncovered, 2);
     assert_eq!(counts.components, COMPONENTS.len());
     for entry in OPCODES.iter() {
         let covered = components_for_opcode(entry.opcode).next().is_some();
@@ -2530,7 +2527,7 @@ fn coverage_is_derived_from_components_and_never_complete() {
         .collect();
     assert_eq!(
         uncovered,
-        BTreeSet::from(["HALT", "LDLIT", "SCALL"]),
+        BTreeSet::from(["HALT", "SCALL"]),
         "opcodes without any proof component"
     );
     for entry in OPCODES.iter() {

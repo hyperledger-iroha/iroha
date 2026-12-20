@@ -121,7 +121,7 @@ mod tests {
 
     #[test]
     fn owned_host_retains_prepared_arguments_and_requires_exact_prepayment() {
-        let (program, _) = kotodama_lang::compiler::Compiler::new_c10()
+        let (program, _) = kotodama_lang::compiler::Compiler::new()
             .compile_source_with_manifest(
                 "seiyaku Prepared { view fn echo(bool ready) authorize(anyone) -> bool { return ready; } }",
             )
@@ -203,7 +203,7 @@ mod tests {
         )
         .replace("__CONTRACT_NAME__", "CanonicalSoracloud")
         .replace("__APP_NAME__", "canonical-app");
-        let (program, _) = kotodama_lang::compiler::Compiler::new_c10()
+        let (program, _) = kotodama_lang::compiler::Compiler::new()
             .compile_source_with_manifest(&source)
             .expect("compile actual CLI Soracloud template");
         let contract =

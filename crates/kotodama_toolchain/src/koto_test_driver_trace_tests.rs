@@ -15,8 +15,7 @@ fn traced_vm(budget: &AllocationBudget, mode: TraceMode, value: u64) -> IVM {
     code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
     vm.load_program_for_profile(
         &code,
-        ivm::IvmProfileId::declared(&code)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        ivm::IvmProfileId::declared(&code).expect("declared C10 host profile"),
     )
     .unwrap();
     vm.set_max_cycles(0);

@@ -293,7 +293,7 @@ export function splitNativeStockEvidenceV1(evidenceBytes: Uint8Array, maxDecisio
 export function inspectStockEntryPayloadV1(
   signable: import("./transaction-codec.js").ValidatedBrowserTransactionSignable,
   assetDefinitionId: string, maxAmount: string,
-  operation: "OpenGameSessionV1" | "JoinGameSessionV1" | "StartGameSessionV1" | "CommitGameCheckpointV1",
+  operation: "OpenGameSessionV1" | "JoinGameSessionV1" | "StartGameSessionV1" | "CommitGameCheckpointV1" | StockRecoveryOperationV1,
 ): { body: unknown; creationTimeMs: bigint; ttlMs: bigint | null };
 
 /** Validate and project a paid public lobby or initial playing state. Does not establish finality. */
@@ -314,3 +314,18 @@ export function inspectNativeStockLobbyV1(sessionRecordBytes: Uint8Array, networ
 export function verifyNativeStockCheckpointV1(
   sessionRecordBytes: Uint8Array, checkpointBytes: Uint8Array, networkPrefix: number,
 ): { readonly terminalTick: number; readonly winnerSlots: readonly number[] };
+
+
+export type StockRecoveryOperationV1 = "ChallengeGameSessionV1" | "ExpireGameSessionV1"
+  | "CommitGameInputsV1" | "RevealGameInputsV1" | "AdvanceGameDeadlineV1";
+
+/** Verify an exact recovery instruction against the authenticated source and height. */
+export function inspectNativeStockRecoveryV1(
+  sessionRecordBytes: Uint8Array, operation: StockRecoveryOperationV1, instructionBytes: Uint8Array,
+  height: string, networkPrefix: number,
+): Omit<ReturnType<typeof inspectNativeStockLobbyV1>, "phase"> & {
+  readonly phase: "lobby" | "playing" | "selecting_checkpoint" | "forced_commit" | "forced_reveal";
+  readonly epoch: string;
+  readonly nextTick: number;
+  readonly missingSlots: readonly number[];
+};

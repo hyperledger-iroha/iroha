@@ -20,7 +20,7 @@ the cutover.
 | Voting | Execute before vote. Prepare and Commit votes sign `(instance, height, view, block, result)`; a CommitQC finalizes order and result. |
 | Topology | B-Chain overlay per round: leader, set A (first `n − f`), proxy tail (last of set A), set B (standby `f`). Only set A works in the normal case. |
 | Collector | Proxy tail aggregates; graded fallback (retransmit, set B via the proxy tail, then broadcast voting) when it or a set-A member fails. |
-| Finality | One core instance per chain. Dataspaces and lanes keep DS-local finality; cross-dataspace AMX uses two-phase commit through the global chain (spec §11). |
+| Finality | An independently signed data space root owns its State and local finality (spec §11). A catalog entry alone grants no independent root. Public lanes certify batches for execution on the global chain, which also coordinates AMX between data spaces through two-phase commit. |
 | Provenance | In-house protocol and code; no external consensus library. |
 | Compatibility | None. Fresh wire, storage and genesis; Taira is reset. |
 | Scale | The global production committee is exactly `3f + 1` with `1 <= f <= 10` (4 through 31), and every certificate contains exactly `2f + 1` equal validator votes. Candidate and observer pools do not contribute voting seats. The generic simulator exercises additional sizes; those runs do not qualify global production committees. |
@@ -242,10 +242,13 @@ and the list of successes. Each §13.3 scenario
 (`exact-quorum` is F37) and additional sweep (`F9r`, `F21+O3`, `F32s`) must
 report 10,000 successful seeds in its own captured output. Fixed regressions
 do not contribute to that count. The 100,000-interval F22 control and the
-complete discovered set of durable signer tests run separately. Discovery must
-include refusal of Proposal, Prepare, Commit and Timeout signatures, the
-first-signature clock check after a cached execution waits for its stage and
-the actual Prepare request after restart from an unsigned reservation. The idle run
+complete discovered set of signer tests run separately. Discovery must include
+refusal of Proposal, Prepare, Commit, Timeout, Echo, manifest and row signatures.
+Check the first signature after a cached execution waits for its stage, the
+actual request after restart from a durable unsigned reservation, authenticated
+signatures on restart and the certified re-proposal exemption. The simulator
+receipt also requires all five final-payment regressions, including recovery
+of due work after an idle restart. The idle run
 must contain the named test's successful terminal and its captured observation
 of zero committed idle heights and bounded live state.
 

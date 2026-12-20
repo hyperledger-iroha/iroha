@@ -42,8 +42,11 @@ def sources() -> dict[str, str]:
     items = {"status": _source_code(rust_type(TYPES, "pub enum GovernanceAttemptStatusV1 {"))}
     for key, owner, start in [
         ("validate", "RuntimeEnactmentReceiptV1", "pub fn validate("),
+        ("check_next", "RuntimeEnactmentResultsV1", "fn check_next("),
+        ("validate_ordered", "RuntimeEnactmentResultsV1", "pub fn validate_ordered("),
         ("admit", "RuntimeEnactmentResultsV1", "pub fn admit("),
         ("fits", "RuntimeEnactmentResultsV1", "#[must_use] pub fn fits("),
+        ("count_fits", "RuntimeEnactmentResultsV1", "fn count_fits("),
         ("new", "RuntimeEnactmentResultsV1", "#[must_use] pub const fn new("),
         ("finish", "RuntimeEnactmentResultsV1", "#[must_use] pub fn finish("),
     ]:

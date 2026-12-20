@@ -93,12 +93,14 @@ fn response(
 }
 
 struct TestClock {
+    advance_on_wake: Option<i64>,
     now: AtomicI64,
     waiters: Mutex<Vec<(i64, Waker)>>,
 }
 impl TestClock {
     fn new(now: i64) -> Arc<Self> {
         Arc::new(Self {
+            advance_on_wake: None,
             now: AtomicI64::new(now),
             waiters: Mutex::new(Vec::new()),
         })
@@ -140,6 +142,11 @@ impl Clock for TestClock {
             // recompute the next waiter on repoll. An expired timer is ready now.
             if next > self.now() && !yielded {
                 yielded = true;
+                if self.advance_on_wake == Some(next) {
+                    // Like a live clock, the slot can already be due when the
+                    // task wakes and polls the first biased select arm.
+                    self.timer_reached(next);
+                }
                 context.waker().wake_by_ref();
                 Poll::Pending
             } else {
@@ -196,6 +203,7 @@ struct FakeBackend {
     local_missing: bool,
     local_cached_until: Option<i64>,
     local_error: bool,
+    submission_start_advances_to: Option<i64>,
     observation_start_advances_to: Option<i64>,
     observation_dispatches: Mutex<Vec<(ObservationScope, i64)>>,
     source: &'static str,
@@ -219,6 +227,7 @@ impl FakeBackend {
             local_missing: false,
             local_cached_until: None,
             local_error: false,
+            submission_start_advances_to: None,
             observation_start_advances_to: None,
             observation_dispatches: Mutex::new(Vec::new()),
             source: "state",
@@ -275,6 +284,9 @@ impl Backend for FakeBackend {
                     .is_none(),
                 "a submitted identity must never replay"
             );
+            if let Some(offset) = self.submission_start_advances_to {
+                self.clock.timer_reached(offset);
+            }
             self.clock
                 .clone()
                 .wait(offer + self.acknowledgment_delay)
@@ -548,37 +560,45 @@ fn submission_ambiguity_never_replays_or_becomes_an_accepted_trace() {
     let args = arguments(dir.path());
     let schedule = Schedule::from_args(&args).expect("schedule");
     let bounds = Bounds::from_args(&args).expect("bounds");
-    let clock = TestClock::new(-NS);
-    let mut backend = FakeBackend::new(clock.clone());
-    backend.submission_error = true;
-    let backend = Arc::new(backend);
-    let mut rows = schedule.plan(&args.seed, 1).expect("rows");
-    let len = rows.len();
-    let error = runtime()
-        .block_on(collect_phase(
-            backend.clone(),
-            clock,
-            Arc::new(MemoryRecorder::default()),
-            PhaseRun {
-                schedule: &schedule,
-                bounds: &bounds,
-                records: &mut rows,
-                range: 0..len,
-                cohort: Cohort::Measurement,
-            },
-            &mut BTreeSet::new(),
-        ))
-        .expect_err("ambiguous submission");
-    assert!(error.to_string().contains("no replay"));
-    assert_eq!(backend.offers.lock().expect("offers").len(), 1);
-    assert!(rows[0].hash.is_some());
-    assert!(rows[0].offer_ns.is_some());
-    assert!(
-        rows[0].applied.is_some(),
-        "state observation is retained despite admission ambiguity"
-    );
-    assert!(rows[0].acknowledgment_ns.is_none());
-    assert!(rows[0].trace_value().is_err());
+    // Exercise both a pending transport and a synchronous refusal that
+    // consumes the whole slot while the next signed request is ready.
+    for advance in [None, Some(NS / 2)] {
+        let clock = TestClock::new(-NS);
+        let mut backend = FakeBackend::new(clock.clone());
+        backend.submission_error = true;
+        backend.submission_start_advances_to = advance;
+        let backend = Arc::new(backend);
+        let mut rows = schedule.plan(&args.seed, 1).expect("rows");
+        let len = rows.len();
+        let error = runtime()
+            .block_on(collect_phase(
+                backend.clone(),
+                clock,
+                Arc::new(MemoryRecorder::default()),
+                PhaseRun {
+                    schedule: &schedule,
+                    bounds: &bounds,
+                    records: &mut rows,
+                    range: 0..len,
+                    cohort: Cohort::Measurement,
+                },
+                &mut BTreeSet::new(),
+            ))
+            .expect_err("ambiguous submission");
+        assert!(error.to_string().contains("no replay"));
+        assert_eq!(backend.offers.lock().expect("offers").len(), 1);
+        assert!(rows[0].hash.is_some());
+        assert!(rows[0].offer_ns.is_some());
+        assert!(
+            rows[0].applied.is_some(),
+            "state observation is retained despite admission ambiguity"
+        );
+        assert!(rows[0].local_applied.is_some());
+        assert!(rows[0].acknowledgment_ns.is_none());
+        assert!(rows[1].hash.is_some());
+        assert!(rows[1].offer_ns.is_none());
+        assert!(rows[0].trace_value().is_err());
+    }
 }
 
 #[test]
@@ -947,13 +967,76 @@ fn root_command_routes_load_through_the_existing_transaction_surface() {
 }
 
 #[test]
-fn prepared_offer_precedes_unrelated_status_work_at_its_exact_slot() {
-    struct BusyStatus(Arc<TestClock>);
-    impl Recorder for BusyStatus {
+fn late_or_refused_offer_journal_never_starts_transport() {
+    struct OfferJournal(Arc<TestClock>, bool);
+    impl Recorder for OfferJournal {
         fn record(&self, event: Value) -> Result<()> {
-            // A previous request's read completes exactly at the next offer.
+            if event.get("event").and_then(Value::as_str) == Some("offer") {
+                if self.1 {
+                    bail!("offer journal full");
+                }
+                self.0.timer_reached(self.0.now() + 1);
+            }
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = arguments(dir.path());
+    args.max_submission_lag_ms = "0".to_owned();
+    let schedule = Schedule::from_args(&args).unwrap();
+    let bounds = Bounds::from_args(&args).unwrap();
+    for (refuse, reason) in [
+        (false, "submission-lag bound"),
+        (true, "offer journal full"),
+    ] {
+        let clock = TestClock::new(-NS);
+        let backend = Arc::new(FakeBackend::new(clock.clone()));
+        let mut rows = schedule.plan(&args.seed, 1).unwrap();
+        let error = runtime()
+            .block_on(collect_phase(
+                backend.clone(),
+                clock.clone(),
+                Arc::new(OfferJournal(clock, refuse)),
+                PhaseRun {
+                    schedule: &schedule,
+                    bounds: &bounds,
+                    range: 0..rows.len(),
+                    records: &mut rows,
+                    cohort: Cohort::Measurement,
+                },
+                &mut BTreeSet::new(),
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains(reason));
+        assert!(backend.offers.lock().unwrap().is_empty());
+        assert!(rows[0].hash.is_some());
+        assert!(rows[0].failure.is_some());
+        assert!(rows.iter().all(|row| row.offer_ns.is_none()));
+        assert!(backend.observation_dispatches.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn prepared_offer_precedes_unrelated_status_work_at_its_exact_slot() {
+    check_prepared_offer_before_completion("status", 2_000_000, NS / 2);
+}
+
+#[test]
+fn prepared_offer_precedes_unrelated_acknowledgment_at_its_exact_slot() {
+    check_prepared_offer_before_completion("accepted", NS / 2, 2_000_000);
+}
+
+fn check_prepared_offer_before_completion(
+    event_name: &'static str,
+    ack_delay: i64,
+    state_delay: i64,
+) {
+    struct BusyJournal(Arc<TestClock>, &'static str);
+    impl Recorder for BusyJournal {
+        fn record(&self, event: Value) -> Result<()> {
+            // A previous request completes exactly at the next offer.
             // Processing it consumes time even though no capacity is needed.
-            if event.get("event").and_then(Value::as_str) == Some("status") {
+            if event.get("event").and_then(Value::as_str) == Some(self.1) {
                 self.0.timer_reached(self.0.now() + 25_000_000);
             }
             Ok(())
@@ -964,32 +1047,36 @@ fn prepared_offer_precedes_unrelated_status_work_at_its_exact_slot() {
     args.max_submission_lag_ms = "0".to_owned();
     let schedule = Schedule::from_args(&args).unwrap();
     let bounds = Bounds::from_args(&args).unwrap();
-    let clock = TestClock::new(-NS);
-    let mut backend = FakeBackend::new(clock.clone());
-    backend.state_delay = NS / 2;
-    let backend = Arc::new(backend);
-    let mut rows = schedule.plan(&args.seed, 1).unwrap();
-    runtime()
-        .block_on(collect_phase(
-            backend.clone(),
-            clock.clone(),
-            Arc::new(BusyStatus(clock)),
-            PhaseRun {
-                schedule: &schedule,
-                bounds: &bounds,
-                range: 0..rows.len(),
-                records: &mut rows,
-                cohort: Cohort::Measurement,
-            },
-            &mut BTreeSet::new(),
-        ))
-        .expect("ready submissions must not wait for unrelated status work");
-    let offers = backend.offers.lock().unwrap();
-    assert_eq!(offers.len(), rows.len());
-    for row in &rows {
-        assert_eq!(row.offer_ns, Some(row.plan.scheduled_offset_ns));
-        assert_eq!(offers[&row.hash.unwrap()], row.plan.scheduled_offset_ns);
-        assert!(row.trace_value().is_ok());
+    for advance_on_wake in [None, Some(NS / 2)] {
+        let mut clock = TestClock::new(-NS);
+        Arc::get_mut(&mut clock).unwrap().advance_on_wake = advance_on_wake;
+        let mut backend = FakeBackend::new(clock.clone());
+        backend.acknowledgment_delay = ack_delay;
+        backend.state_delay = state_delay;
+        let backend = Arc::new(backend);
+        let mut rows = schedule.plan(&args.seed, 1).unwrap();
+        runtime()
+            .block_on(collect_phase(
+                backend.clone(),
+                clock.clone(),
+                Arc::new(BusyJournal(clock, event_name)),
+                PhaseRun {
+                    schedule: &schedule,
+                    bounds: &bounds,
+                    range: 0..rows.len(),
+                    records: &mut rows,
+                    cohort: Cohort::Measurement,
+                },
+                &mut BTreeSet::new(),
+            ))
+            .expect("ready submissions must not wait for unrelated journal work");
+        let offers = backend.offers.lock().unwrap();
+        assert_eq!(offers.len(), rows.len());
+        for row in &rows {
+            assert_eq!(row.offer_ns, Some(row.plan.scheduled_offset_ns));
+            assert_eq!(offers[&row.hash.unwrap()], row.plan.scheduled_offset_ns);
+            assert!(row.trace_value().is_ok());
+        }
     }
 }
 
@@ -1004,9 +1091,12 @@ fn full_engine_releases_completed_capacity_at_the_next_exact_offer_boundary() {
     let bounds = Bounds::from_args(&args).expect("bounds");
     // Either terminal owner, or both, can finish on the next original offer
     // boundary. Ready completions must release capacity before its admission.
-    for (acknowledgment_delay, state_delay) in
-        [(NS / 2, 1_000_000), (1_000_000, NS / 2), (NS / 2, NS / 2)]
-    {
+    for (acknowledgment_delay, state_delay) in [
+        (0, NS / 2),
+        (NS / 2, 1_000_000),
+        (1_000_000, NS / 2),
+        (NS / 2, NS / 2),
+    ] {
         let clock = TestClock::new(-NS);
         let mut backend = FakeBackend::new(clock.clone());
         backend.acknowledgment_delay = acknowledgment_delay;
@@ -1297,6 +1387,31 @@ fn local_response(hash: TransactionHash) -> PipelineTransactionStatusResponse {
     let mut local = response(hash, "Applied", "state");
     local.scope = "local".to_owned();
     local
+}
+
+#[test]
+fn scheduled_reads_close_idle_connections_without_changing_client_identity() {
+    let source = crate::fallback_config();
+    let mut observer = source.clone();
+    observer.torii_api_url = "http://127.0.0.1:18083/".parse().unwrap();
+    let client = load_client(source.clone()).unwrap();
+    let local = local_observer_client(observer.clone(), &source).unwrap();
+    for (context, original) in [(&client, &source), (&local, &observer)] {
+        assert_eq!(context.endpoint(), &original.torii_api_url);
+        assert_eq!(context.chain(), &original.chain);
+        assert_eq!(context.network_id(), &original.network_id);
+        assert_eq!(
+            context.account_client().unwrap().authority(),
+            &original.account
+        );
+        // ClientBuilder stores validated HTTP names in canonical lowercase.
+        assert_eq!(
+            context.headers().get("connection").map(String::as_str),
+            Some("close")
+        );
+    }
+    let ordinary = Client::builder(source).build().unwrap();
+    assert!(!ordinary.headers().contains_key("connection"));
 }
 
 #[test]
@@ -2012,8 +2127,23 @@ fn completed_journal_must_match_actual_writer_bytes_and_preserve_original_inode(
         terminal_receipt::DigestWriter::new(BufWriter::new(original.writer_file().unwrap()));
     writer.write_all(b"original").unwrap();
     let (writer, identity) = writer.finish().unwrap();
-    drop(writer);
-    std::fs::write(&path, b"mutated!").unwrap();
+    #[cfg(windows)]
+    {
+        // NTFS denies a second writer. Corrupt the same original through the
+        // retained writer after the digest is final to exercise seal readback.
+        use std::io::Seek as _;
+        let error = std::fs::write(&path, b"mutated!").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(32));
+        let mut writer = writer;
+        writer.rewind().unwrap();
+        writer.write_all(b"mutated!").unwrap();
+        writer.flush().unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        drop(writer);
+        std::fs::write(&path, b"mutated!").unwrap();
+    }
     assert!(original.seal(identity).is_err());
 }
 

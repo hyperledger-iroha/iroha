@@ -6,12 +6,15 @@ use iroha::{
     crypto::HashOf,
     data_model::{
         block::consensus::NexusFeeSettlementV1,
-        isi::staking::{FinalizePublicLaneUnbond, SchedulePublicLaneUnbond},
+        isi::staking::{
+            ClaimPublicLaneRewards, FinalizePublicLaneUnbond, SchedulePublicLaneUnbond,
+        },
         nexus::{
-            FeeDebitSource, PublicLanePreparationBalanceV1, PublicLanePreparationOperationV1,
+            FeeDebitSource, PublicLaneFeeRewardClaimV1, PublicLanePendingReward,
+            PublicLanePreparationBalanceV1, PublicLanePreparationOperationV1,
             PublicLanePreparationRequestV1, PublicLanePreparationV1, PublicLanePrepareBondV1,
             PublicLanePrepareClaimV1, PublicLanePrepareUnbondV1, PublicLanePreparedPlanV1,
-            PublicLaneUnbonding, public_lane_unbonding_commitment,
+            PublicLaneRewardClaimPlanV1, PublicLaneUnbonding, public_lane_unbonding_commitment,
         },
     },
 };
@@ -19,6 +22,9 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(unix)]
+const CAPACITY_REFUSAL: &str = "delegation exceeds validator's signed capacity";
 
 /// Both the validator and the distinct nominator sign these exact terms.
 pub(super) fn nomination_terms() -> Result<Metadata> {
@@ -262,8 +268,8 @@ pub struct WithdrawalLifecycle {
     escrow: AssetId,
     destination: AssetId,
     reward_treasury: AssetId,
-    // An actual retained return-committee survivor stays registered after the
-    // departing owner has withdrawn. This is a read, never a new delegation.
+    // This returning operator opted into delegation and retains independent
+    // capacity while the actual nominee's one-XOR limit is full.
     reserve_validator: AccountId,
     pending: PublicLaneUnbonding,
     // Whole principal the owner bonded; the signed slash fraction applies to this exposure.
@@ -272,6 +278,61 @@ pub struct WithdrawalLifecycle {
     network_id: NetworkId,
     retained_stake: Quantity,
     history: Arc<committee_staking_history::RetainedHistory>,
+}
+
+/// Keep the original bond preview and the release time authenticated by the
+/// pending request hash. The self exit can mature before this second request.
+#[cfg(unix)]
+pub(super) struct NominationExit {
+    bond: PublicLanePreparationRequestV1,
+    bond_plan: PublicLaneMonetaryPlanV1,
+    withdrawal: FinalizePublicLaneUnbond,
+    release_at_ms: u64,
+}
+
+#[cfg(unix)]
+impl NominationExit {
+    fn request(&self) -> PublicLanePreparationRequestV1 {
+        PublicLanePreparationRequestV1 {
+            lane_id: self.withdrawal.lane_id,
+            valid_for_blocks: EPOCH,
+            operation: PublicLanePreparationOperationV1::FinalizeUnbond(
+                PublicLanePrepareUnbondV1 {
+                    validator: self.withdrawal.validator.clone(),
+                    staker: self.withdrawal.staker.clone(),
+                    request_id: self.withdrawal.request_id,
+                },
+            ),
+        }
+    }
+
+    /// Only expiry may change. Preserve the operator and activation on a bond,
+    /// and the retained lot commitment on a withdrawal.
+    fn refreshed_plan(
+        prepared: &PublicLanePreparationV1,
+        request: &PublicLanePreparationRequestV1,
+        original: &PublicLaneMonetaryPlanV1,
+    ) -> Result<PublicLaneMonetaryPlanV1> {
+        let mut fresh = original.clone();
+        fresh.valid_until_height = prepared
+            .observed_height
+            .checked_add(request.valid_for_blocks)
+            .ok_or_else(|| eyre!("nomination expiry overflow"))?;
+        ensure!(
+            prepared.request == *request
+                && matches!(&prepared.plan, PublicLanePreparedPlanV1::Monetary(plan)
+                    if plan == &fresh),
+            "nomination request or monetary plan changed beyond the new expiry"
+        );
+        Ok(fresh)
+    }
+
+    fn refresh(&self, prepared: &PublicLanePreparationV1) -> Result<FinalizePublicLaneUnbond> {
+        let mut fresh = self.withdrawal.clone();
+        fresh.monetary_plan =
+            Self::refreshed_plan(prepared, &self.request(), &self.withdrawal.monetary_plan)?;
+        Ok(fresh)
+    }
 }
 
 /// Retain the original signed inputs, terminal marker and observed transfer
@@ -453,17 +514,40 @@ impl WithdrawalLifecycle {
         })
     }
 
+    /// An unavailable bond must have a specific, timely refusal from the node.
+    async fn assert_bond_refused_until(
+        &self,
+        operation: &PublicLanePreparationOperationV1,
+        reason: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        let bounded = self.owner.client.client().with_request_deadline(deadline);
+        let request = PublicLanePreparationRequestV1 {
+            lane_id: LaneId::SINGLE,
+            valid_for_blocks: EPOCH,
+            operation: operation.clone(),
+        };
+        let result = committee_read_until(deadline, async || {
+            bounded.nexus().prepare_public_lane_plan(&request).await
+        })
+        .await?;
+        verify_staking_refusal(result, reason)
+    }
+
     /// Nominate a separate operator and retain the request across the slash.
     #[cfg(unix)]
     pub(super) async fn schedule_nomination_exit(
         &mut self,
         nominee: &Operator,
-    ) -> Result<FinalizePublicLaneUnbond> {
+    ) -> Result<NominationExit> {
         use iroha::data_model::isi::staking::BondPublicLaneStake;
         let amount = Quantity::from(1_u64);
         let validator = nominee.account.clone();
         let staker = self.owner.account.clone();
-        ensure!(validator != staker, "nomination must use a distinct staker");
+        ensure!(
+            validator != staker && validator != self.reserve_validator,
+            "nomination requires a distinct staker and independent treasury capacity"
+        );
         let bond = PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
             validator: validator.clone(),
             staker: staker.clone(),
@@ -496,7 +580,12 @@ impl WithdrawalLifecycle {
             true,
         )
         .await?;
-        let bonded = self.observe(bond).await?;
+        // The deposit filled the nominee's entire signed limit. The owner's
+        // pending self withdrawal still exposes both exact custody balances.
+        let bonded = self.observe(self.unbond_intent()).await?;
+        self.withdrawal(&bonded)?;
+        self.assert_bond_refused_until(&bond, CAPACITY_REFUSAL, Instant::now() + WAIT)
+            .await?;
         let fee = actual_fee(
             &before,
             &bonded,
@@ -581,28 +670,43 @@ impl WithdrawalLifecycle {
                 && observed.asset(&self.escrow)?.stake_reserved == self.retained_stake,
             "delegated exit missed the original tenure or released principal early"
         );
-        self.withdrawal_for(&observed, &validator, &pending)
+        self.assert_bond_refused_until(&bond, CAPACITY_REFUSAL, Instant::now() + WAIT)
+            .await?;
+        Ok(NominationExit {
+            bond: before.prepared.request.clone(),
+            bond_plan: plan.clone(),
+            withdrawal: self.withdrawal_for(&observed, &validator, &pending)?,
+            release_at_ms: pending.release_at_ms,
+        })
+    }
+
+    /// Reopened capacity must belong to the exact operator originally nominated.
+    #[cfg(unix)]
+    async fn observe_reopened(&self, nomination: &NominationExit) -> Result<Observation> {
+        let observation = self.observe(nomination.bond.operation.clone()).await?;
+        NominationExit::refreshed_plan(
+            &observation.prepared,
+            &nomination.bond,
+            &nomination.bond_plan,
+        )?;
+        Ok(observation)
     }
 
     /// Expiry must reject the old plan without consuming the underlying request.
     #[cfg(unix)]
     async fn withdraw_nomination(
         &self,
-        stale: FinalizePublicLaneUnbond,
+        nomination: &NominationExit,
         before: Observation,
     ) -> Result<Observation> {
-        let intent = PublicLanePreparationOperationV1::FinalizeUnbond(PublicLanePrepareUnbondV1 {
-            validator: stale.validator.clone(),
-            staker: stale.staker.clone(),
-            request_id: stale.request_id,
-        });
+        let stale = &nomination.withdrawal;
         ensure!(
             before.prepared.observed_height > stale.monetary_plan.valid_until_height
                 && before.asset(&self.escrow)?.stake_reserved == self.retained_stake,
             "original nomination should still be held after plan expiry"
         );
         let rejected = submit_signed(&self.owner.client, stale.clone().into(), false).await?;
-        let held = self.observe(intent).await?;
+        let held = self.observe(nomination.request().operation).await?;
         let fee = actual_fee(
             &before,
             &held,
@@ -624,25 +728,18 @@ impl WithdrawalLifecycle {
             &self.owner.account,
             &fee,
         )?;
-        let PublicLanePreparedPlanV1::Monetary(plan) = &held.prepared.plan else {
-            return Err(eyre!("nomination exit returned a reward plan"));
-        };
-        let mut fresh = stale;
-        fresh.monetary_plan.valid_until_height = plan.valid_until_height;
-        ensure!(
-            &fresh.monetary_plan == plan,
-            "restart or slash changed unrelated nominated principal"
-        );
+        let fresh = nomination.refresh(&held.prepared)?;
         let paid = submit_signed(&self.owner.client, fresh.clone().into(), true).await?;
-        let after = self.observe(self.unbond_intent()).await?;
+        // The full one-XOR capacity must be available at the payment tip.
+        let after = self.observe_reopened(nomination).await?;
         let fee = actual_fee(&held, &after, &paid, true, None, self.escrow.definition())?;
         assert_effects(
             &held,
             &after,
             &self.escrow,
             &self.destination,
-            &plan.amount,
-            &plan.amount,
+            &fresh.monetary_plan.amount,
+            &fresh.monetary_plan.amount,
             &Quantity::zero(),
             &self.owner.account,
             &fee,
@@ -806,6 +903,7 @@ impl WithdrawalLifecycle {
         &self,
         network: &Network,
         offence: &UnbondingOffence,
+        nomination: &NominationExit,
     ) -> Result<()> {
         let deadline = Instant::now() + WAIT;
         let observation = self.observe_until(self.unbond_intent(), deadline).await?;
@@ -822,6 +920,12 @@ impl WithdrawalLifecycle {
                     .any(|seat| seat.validator == self.owner.peer)),
             "restart lost the pending principal or released a still-voting validator"
         );
+        // Bracket the capacity refusal with both withdrawal views at one certified tip.
+        self.assert_bond_refused_until(&nomination.bond.operation, CAPACITY_REFUSAL, deadline)
+            .await?;
+        let restored = self.prepare_until(&nomination.request(), deadline).await?;
+        validate_joined_custody(&observation.prepared, &restored)?;
+        nomination.refresh(&restored)?;
         // The record is still required at this cut. After the liability horizon
         // it can be pruned, so the later restart uses certified history instead.
         offence.applied.authenticate(&observation.chain)?;
@@ -913,7 +1017,7 @@ impl WithdrawalLifecycle {
         admin: &Client,
         voters: &[PeerId],
         expected: &BTreeSet<PeerId>,
-        nomination: FinalizePublicLaneUnbond,
+        nomination: NominationExit,
         offence: &UnbondingOffence,
     ) -> Result<()> {
         let after_replacement = self.observe(self.unbond_intent()).await?;
@@ -946,6 +1050,7 @@ impl WithdrawalLifecycle {
             .await
         })
         .await?;
+        let release_at_ms = self.pending.release_at_ms.max(nomination.release_at_ms);
         let deadline = Instant::now() + WAIT;
         let before = loop {
             let observation = committee_observation_until(
@@ -953,7 +1058,7 @@ impl WithdrawalLifecycle {
                 self.observe_until(self.unbond_intent(), deadline),
             )
             .await??;
-            if observation.prepared.observed_ledger_time_ms >= self.pending.release_at_ms {
+            if observation.prepared.observed_ledger_time_ms >= release_at_ms {
                 break observation;
             }
             ensure!(
@@ -970,25 +1075,27 @@ impl WithdrawalLifecycle {
                 .ok_or_else(|| eyre!("unbond release height overflow"))?;
             advance_progress_window(network, voters, target, target, 0, None, deadline).await?;
         };
-        let before = self.withdraw_nomination(nomination, before).await?;
+        // Retain the original returning operator through the restart. Recheck
+        // the same bond before payment, at payment and after the self exit.
+        ensure!(
+            network
+                .committee_validators()
+                .iter()
+                .any(|peer| peer.is_running()
+                    && peer.account_id() == nomination.withdrawal.validator
+                    && voters.contains(&peer.id())),
+            "nominee is not a returning voter with a running process"
+        );
+        self.assert_bond_refused_until(
+            &nomination.bond.operation,
+            CAPACITY_REFUSAL,
+            Instant::now() + WAIT,
+        )
+        .await?;
+        let before = self.withdraw_nomination(&nomination, before).await?;
         let transaction =
             submit_signed(&self.owner.client, self.withdrawal(&before)?.into(), true).await?;
-        // Preparing a possible future delegation is a read: it observes both exact assets
-        // after the withdrawn validator and its zero stake position have been pruned.
-        let survivor = voters.first().ok_or_else(|| eyre!("no remaining voter"))?;
-        let survivor_account = network
-            .validators()
-            .iter()
-            .chain(network.committee_validators())
-            .find(|peer| peer.id() == *survivor)
-            .ok_or_else(|| eyre!("remaining voter has no process"))?
-            .account_id();
-        let observation_intent = PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
-            validator: survivor_account,
-            staker: self.owner.account.clone(),
-            amount: 1_u64.into(),
-        });
-        let after = self.observe(observation_intent.clone()).await?;
+        let after = self.observe_reopened(&nomination).await?;
         let fee = actual_fee(
             &before,
             &after,
@@ -1014,7 +1121,7 @@ impl WithdrawalLifecycle {
             replay.hash() != transaction.hash(),
             "withdrawal replay must be a new signed transaction carrying the exact consumed plan"
         );
-        let after_replay = self.observe(observation_intent.clone()).await?;
+        let after_replay = self.observe_reopened(&nomination).await?;
         let replay_fee = actual_fee(
             &after,
             &after_replay,
@@ -1042,7 +1149,7 @@ impl WithdrawalLifecycle {
         network
             .ensure_blocks(after_replay.prepared.observed_height)
             .await?;
-        let restored = self.observe(observation_intent.clone()).await?;
+        let restored = self.observe_reopened(&nomination).await?;
         ensure!(
             same_observed_tip(&after_replay.prepared, &restored.prepared),
             "all-seat restart changed the original withdrawal tip without paid traffic"
@@ -1066,7 +1173,7 @@ impl WithdrawalLifecycle {
                 && restarted_replay.hash() != transaction.hash(),
             "post-restart rejection must execute a fresh signed transaction carrying the consumed withdrawal plan"
         );
-        let after_restarted_replay = self.observe(observation_intent.clone()).await?;
+        let after_restarted_replay = self.observe_reopened(&nomination).await?;
         let fee = actual_fee(
             &restored,
             &after_restarted_replay,
@@ -1096,7 +1203,7 @@ impl WithdrawalLifecycle {
             true,
         )
         .await?;
-        let after_successor = self.observe(observation_intent).await?;
+        let after_successor = self.observe_reopened(&nomination).await?;
         let fee = actual_fee(
             &after_restarted_replay,
             &after_successor,
@@ -1333,6 +1440,77 @@ fn actual_fee(
     ))
 }
 
+/// Bind one signed payment to the original preparation and pending entitlement.
+/// A replay must match that same entitlement, including the original beneficiary
+/// after recovery. Finality, outcome and fee are checked separately by `actual_fee`.
+fn signed_reward_claim<'a>(
+    original: &PublicLanePreparationV1,
+    pending: &PublicLanePendingReward,
+    transaction: &'a SignedTransaction,
+) -> Result<&'a PublicLaneFeeRewardClaimV1> {
+    transaction.verify_signature()?;
+    let Executable::Instructions(instructions) = transaction.instructions() else {
+        return Err(eyre!("expected a direct signed reward claim"));
+    };
+    let [instruction] = instructions.as_ref() else {
+        return Err(eyre!(
+            "claim transaction must contain exactly one instruction"
+        ));
+    };
+    let claim = instruction
+        .as_any()
+        .downcast_ref::<ClaimPublicLaneRewards>()
+        .ok_or_else(|| eyre!("expected a signed reward claim instruction"))?;
+    let PublicLanePreparedPlanV1::Claim(plan) = &original.plan else {
+        return Err(eyre!("expected a prepared reward claim"));
+    };
+    ensure!(
+        transaction.network_id() == Some(&original.network_id)
+            && transaction.authority() == &pending.account
+            && claim.account == pending.account
+            && claim.lane_id == pending.lane_id
+            && claim.claim_plan == *plan
+            && original.request.lane_id == pending.lane_id
+            && matches!(&original.request.operation,
+                PublicLanePreparationOperationV1::ClaimRewards(intent) if intent.recipient == pending.account)
+            && plan.network_scope == PublicLaneMonetaryScopeV1::Network(original.network_id)
+            && original.observed_height.checked_add(1) == Some(original.assumed_execution_height)
+            && original.request.valid_for_blocks > 0
+            && original
+                .observed_height
+                .checked_add(original.request.valid_for_blocks)
+                == Some(plan.valid_until_height)
+            && plan.has_canonical_shape(&pending.account),
+        "signed reward claim differs from the prepared network, expiry or recipient"
+    );
+    let payment = &claim.claim_plan.fee_claim;
+    ensure!(
+        pending.claimable
+            && payment.source_asset == pending.asset
+            && payment.source_asset.definition() == &original.xor_asset_definition_id
+            && payment.amount == pending.amount
+            && payment.lifecycle_seal == pending.lifecycle_seal
+            && payment.beneficiary_id == pending.beneficiary_id
+            && payment.beneficiary_revision == pending.beneficiary_revision
+            && payment.expected_claim_sequence == pending.expected_claim_sequence,
+        "signed reward payment differs from the funded pending entitlement"
+    );
+    let source = original
+        .balances
+        .iter()
+        .find(|row| row.asset == payment.source_asset)
+        .ok_or_else(|| eyre!("prepared reward omitted its exact funding asset"))?;
+    ensure!(
+        source.rewards_reserved >= payment.amount
+            && source.balance
+                >= source
+                    .stake_reserved
+                    .checked_add(&source.rewards_reserved)?,
+        "prepared reward is not covered by additive stake and reward reserves"
+    );
+    Ok(payment)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assert_effects(
     before: &Observation,
@@ -1411,6 +1589,7 @@ pub async fn schedule_retained_withdrawal(
     admin: &Client,
     owner: &Operator,
     genesis_validator: bool,
+    reserve_validator: &Operator,
     return_preparation: &ValidatorCommitteePreparationV1,
     signed_genesis_hash: HashOf<iroha::data_model::block::BlockHeader>,
 ) -> Result<WithdrawalLifecycle> {
@@ -1440,7 +1619,14 @@ pub async fn schedule_retained_withdrawal(
     );
     let reward_treasury =
         reward_treasury_from_signed_genesis(&network.genesis(), &xor, &fee_sink, &escrow)?;
-    let reserve_validator = ingress.account_id();
+    ensure!(
+        reserve_validator.account != owner.account
+            && return_preparation
+                .committee
+                .iter()
+                .any(|seat| seat.validator == reserve_validator.peer),
+        "the treasury probe requires a distinct retained validator"
+    );
     let parameters = read_on_dedicated_thread({
         let admin = admin.clone();
         move || Ok(admin.client().query_single(FindParameters)?)
@@ -1492,7 +1678,7 @@ pub async fn schedule_retained_withdrawal(
         ingress: ingress.id(),
         escrow,
         reward_treasury,
-        reserve_validator,
+        reserve_validator: reserve_validator.account.clone(),
         pending,
         bonded,
         nominal_epoch_ms: EPOCH
@@ -1502,10 +1688,21 @@ pub async fn schedule_retained_withdrawal(
         retained_stake: Quantity::zero(),
         history,
     };
+    lifecycle
+        .assert_bond_refused_until(
+            &PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
+                validator: lifecycle.owner.account.clone(),
+                staker: lifecycle.owner.account.clone(),
+                amount: 1_u64.into(),
+            }),
+            "validator status does not accept new stake",
+            Instant::now() + WAIT,
+        )
+        .await?;
     let before_schedule = lifecycle
         .observe(PublicLanePreparationOperationV1::Bond(
             PublicLanePrepareBondV1 {
-                validator: lifecycle.owner.account.clone(),
+                validator: lifecycle.reserve_validator.clone(),
                 staker: lifecycle.owner.account.clone(),
                 amount: 1_u64.into(),
             },
@@ -1639,9 +1836,13 @@ mod tests {
         let request = PublicLanePreparationRequestV1 {
             lane_id: LaneId::SINGLE,
             valid_for_blocks: EPOCH,
-            operation: PublicLanePreparationOperationV1::ClaimRewards(PublicLanePrepareClaimV1 {
-                recipient: BOB_ID.clone(),
-            }),
+            operation: PublicLanePreparationOperationV1::FinalizeUnbond(
+                PublicLanePrepareUnbondV1 {
+                    validator: ALICE_ID.clone(),
+                    staker: BOB_ID.clone(),
+                    request_id: Hash::new(b"retained nomination"),
+                },
+            ),
         };
         let hash = Hash::new(b"accounting helper observation; not network qualification");
         let network_id = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(hash));
@@ -1698,6 +1899,118 @@ mod tests {
         let mut replaced = observed.clone();
         replaced.observed_block_hash = Hash::new(b"different finalized tip");
         assert!(!same_observed_tip(&observed, &replaced));
+    }
+
+    #[cfg(unix)]
+    fn nomination_peer(seed: u8) -> PeerId {
+        PeerId::new(
+            KeyPair::from_seed(vec![seed; 32], iroha::crypto::Algorithm::BlsNormal)
+                .public_key()
+                .clone(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn nomination_exit(original: &PublicLaneMonetaryPlanV1) -> NominationExit {
+        NominationExit {
+            bond: PublicLanePreparationRequestV1 {
+                lane_id: LaneId::SINGLE,
+                valid_for_blocks: EPOCH,
+                operation: PublicLanePreparationOperationV1::Bond(PublicLanePrepareBondV1 {
+                    validator: ALICE_ID.clone(),
+                    staker: BOB_ID.clone(),
+                    amount: original.amount.clone(),
+                }),
+            },
+            bond_plan: PublicLaneMonetaryPlanV1 {
+                source_asset: original.destination_asset.clone(),
+                destination_asset: original.source_asset.clone(),
+                precondition: PublicLaneMonetaryPreconditionV1::Bond(
+                    iroha::data_model::nexus::PublicLaneMonetaryBondV1 {
+                        activation_height: TARGET_FIRST,
+                        peer_id: nomination_peer(1),
+                    },
+                ),
+                ..original.clone()
+            },
+            withdrawal: FinalizePublicLaneUnbond {
+                lane_id: LaneId::SINGLE,
+                validator: ALICE_ID.clone(),
+                staker: BOB_ID.clone(),
+                request_id: Hash::new(b"retained nomination"),
+                monetary_plan: original.clone(),
+            },
+            release_at_ms: 1,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopened_nomination_preserves_original_peer_activation_and_custody() -> Result<()> {
+        let mut reopened = observation(1_000, 100, 800, 25, 1_100).prepared;
+        let PublicLanePreparedPlanV1::Monetary(original) = &reopened.plan else {
+            unreachable!()
+        };
+        let exit = nomination_exit(original);
+        reopened.request = exit.bond.clone();
+        reopened.observed_height = TARGET_LAST + EPOCH;
+        reopened.assumed_execution_height = reopened.observed_height + 1;
+        let check = |prepared: &PublicLanePreparationV1| {
+            NominationExit::refreshed_plan(prepared, &exit.bond, &exit.bond_plan)
+        };
+        let mut fresh = exit.bond_plan.clone();
+        reopened.plan = PublicLanePreparedPlanV1::Monetary(fresh.clone());
+        assert!(check(&reopened).is_err(), "stale bond expiry");
+        fresh.valid_until_height = reopened.observed_height + EPOCH;
+        reopened.plan = PublicLanePreparedPlanV1::Monetary(fresh.clone());
+        assert_eq!(check(&reopened)?, fresh);
+        for change in 0..4 {
+            let mut changed = fresh.clone();
+            let PublicLaneMonetaryPreconditionV1::Bond(binding) = &mut changed.precondition else {
+                unreachable!()
+            };
+            match change {
+                0 => binding.peer_id = nomination_peer(2),
+                1 => binding.activation_height += 1,
+                2 => changed.amount = 2_u64.into(),
+                _ => changed.destination_asset = changed.source_asset.clone(),
+            }
+            reopened.plan = PublicLanePreparedPlanV1::Monetary(changed);
+            assert!(check(&reopened).is_err(), "changed bond field {change}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_preserves_the_nomination_request_and_refreshes_only_expiry() -> Result<()> {
+        let mut restored = observation(1_000, 100, 800, 25, 1_100).prepared;
+        let PublicLanePreparedPlanV1::Monetary(original) = restored.plan.clone() else {
+            unreachable!()
+        };
+        let exit = nomination_exit(&original);
+        restored.request = exit.request();
+        assert!(exit.refresh(&restored).is_err(), "stale expiry");
+        let mut updated = original;
+        updated.valid_until_height = restored.observed_height + EPOCH;
+        restored.plan = PublicLanePreparedPlanV1::Monetary(updated.clone());
+        assert_eq!(exit.refresh(&restored)?.monetary_plan, updated);
+
+        let mut changed = restored.clone();
+        let PublicLanePreparationOperationV1::FinalizeUnbond(request) =
+            &mut changed.request.operation
+        else {
+            unreachable!()
+        };
+        request.request_id = Hash::new(b"another request");
+        assert!(exit.refresh(&changed).is_err());
+        let PublicLaneMonetaryPreconditionV1::Unbond(binding) = &mut updated.precondition else {
+            unreachable!()
+        };
+        binding.request_hash = Hash::new(b"different lot commitment");
+        restored.plan = PublicLanePreparedPlanV1::Monetary(updated);
+        assert!(exit.refresh(&restored).is_err());
+        Ok(())
     }
 
     #[test]
@@ -2011,42 +2324,141 @@ mod tests {
         Ok(())
     }
 
+    // Component observations only. Neither signatures nor balance arithmetic
+    // establish that an earning month closed or a network executed a payment.
+    fn prepared_reward() -> (Observation, PublicLanePendingReward, ClaimPublicLaneRewards) {
+        let mut before = distinct_custody_observation(998, 900, 100, 800, 28, 1_998);
+        let prepared = &mut before.prepared;
+        let mut auxiliary = prepared.clone();
+        auxiliary.balances.remove(1);
+        before.auxiliary = Some(auxiliary);
+        prepared.balances.truncate(2);
+        let pending = PublicLanePendingReward {
+            lane_id: LaneId::SINGLE,
+            account: BOB_ID.clone(),
+            asset: prepared.balances[0].asset.clone(),
+            amount: 25_u64.into(),
+            beneficiary_id: iroha_test_samples::CARPENTER_ID.clone(),
+            beneficiary_revision: 2,
+            expected_claim_sequence: 7,
+            lifecycle_seal: [0xA5; 32],
+            claimable: true,
+        };
+        prepared.request.operation =
+            PublicLanePreparationOperationV1::ClaimRewards(PublicLanePrepareClaimV1 {
+                recipient: BOB_ID.clone(),
+            });
+        let claim = ClaimPublicLaneRewards {
+            lane_id: LaneId::SINGLE,
+            account: BOB_ID.clone(),
+            claim_plan: PublicLaneRewardClaimPlanV1 {
+                network_scope: PublicLaneMonetaryScopeV1::Network(prepared.network_id),
+                valid_until_height: prepared.observed_height + EPOCH,
+                fee_claim: PublicLaneFeeRewardClaimV1 {
+                    lifecycle_seal: pending.lifecycle_seal,
+                    beneficiary_id: pending.beneficiary_id.clone(),
+                    beneficiary_revision: pending.beneficiary_revision,
+                    source_asset: pending.asset.clone(),
+                    destination_asset: prepared.balances[1].asset.clone(),
+                    amount: pending.amount.clone(),
+                    expected_claim_sequence: pending.expected_claim_sequence,
+                },
+            },
+        };
+        prepared.plan = PublicLanePreparedPlanV1::Claim(claim.claim_plan.clone());
+        prepared.balances.sort_by(|a, b| a.asset.cmp(&b.asset));
+        (before, pending, claim)
+    }
+
+    fn sign_claim(
+        network: NetworkId,
+        claim: ClaimPublicLaneRewards,
+        nonce: u32,
+    ) -> Result<SignedTransaction> {
+        use iroha::data_model::transaction::{FeeChargeKind, FeeChargeLimit, TransactionBuilder};
+        init_instruction_registry();
+        let limit = FeeChargeLimit::new(FeeChargeKind::Nexus, TAIRA_XOR.parse()?, 2_u64.into());
+        let mut builder = TransactionBuilder::new(
+            network,
+            BOB_ID.clone(),
+            FeePaymentIntent::authority(vec![limit], None),
+        );
+        builder.set_nonce(nonce.try_into()?);
+        Ok(builder
+            .with_instructions([claim])
+            .try_sign(iroha_test_samples::BOB_KEYPAIR.private_key())?)
+    }
+
     #[test]
-    fn reward_claim_pays_treasury_and_burns_recipient_fee_without_using_stake() -> Result<()> {
-        let before = distinct_custody_observation(998, 900, 100, 800, 25, 1_998);
-        let after = distinct_custody_observation(973, 900, 123, 800, 0, 1_996);
-        let treasury = &before.prepared.balances[0].asset;
-        let recipient = &before.prepared.balances[1].asset;
-        assert_effects(
-            &before,
-            &after,
-            treasury,
-            recipient,
-            &25_u64.into(),
-            &Quantity::zero(),
-            &25_u64.into(),
-            &BOB_ID,
-            &2_u64.into(),
-        )?;
-        for invalid in [
-            distinct_custody_observation(998, 875, 123, 800, 0, 1_996), // reward paid from stake
-            distinct_custody_observation(973, 898, 125, 800, 0, 1_996), // fee charged to stake
-            distinct_custody_observation(973, 900, 123, 775, 0, 1_996), // stake reserve released
-        ] {
+    fn signed_reward_must_match_the_prepared_plan_and_claimable_entitlement() -> Result<()> {
+        let (before, pending, mut claim) = prepared_reward();
+        let original = &before.prepared;
+        let signed = sign_claim(original.network_id, claim.clone(), 1)?;
+        assert_eq!(
+            signed_reward_claim(original, &pending, &signed)?,
+            &claim.claim_plan.fee_claim
+        );
+        for change in 0..9 {
+            let mut changed = pending.clone();
+            match change {
+                0 => changed.claimable = false,
+                1 => changed.amount = 26_u64.into(),
+                2 => changed.asset = claim.claim_plan.fee_claim.destination_asset.clone(),
+                3 => changed.beneficiary_id = BOB_ID.clone(),
+                4 => changed.beneficiary_revision += 1,
+                5 => changed.expected_claim_sequence += 1,
+                6 => changed.lifecycle_seal[0] ^= 1,
+                7 => changed.lane_id = LaneId::new(1),
+                _ => changed.account = ALICE_ID.clone(),
+            }
             assert!(
-                assert_effects(
-                    &before,
-                    &invalid,
-                    treasury,
-                    recipient,
-                    &25_u64.into(),
-                    &Quantity::zero(),
-                    &25_u64.into(),
-                    &BOB_ID,
-                    &2_u64.into()
-                )
-                .is_err()
+                signed_reward_claim(original, &changed, &signed).is_err(),
+                "changed pending field {change}"
             );
+        }
+        let mut wrong = original.clone();
+        wrong.request.valid_for_blocks -= 1;
+        assert!(signed_reward_claim(&wrong, &pending, &signed).is_err());
+        let mut wrong = original.clone();
+        wrong
+            .balances
+            .iter_mut()
+            .find(|row| row.asset == pending.asset)
+            .unwrap()
+            .rewards_reserved = 24_u64.into();
+        assert!(signed_reward_claim(&wrong, &pending, &signed).is_err());
+        claim.claim_plan.fee_claim.expected_claim_sequence += 1;
+        let changed = sign_claim(original.network_id, claim, 2)?;
+        assert!(signed_reward_claim(original, &pending, &changed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reward_claim_pays_from_treasury_and_burns_recipient_fee_without_using_stake() -> Result<()> {
+        let (before, pending, claim) = prepared_reward();
+        let signed = sign_claim(before.prepared.network_id, claim, 1)?;
+        let payment = signed_reward_claim(&before.prepared, &pending, &signed)?;
+        let check = |after: Observation| {
+            assert_effects(
+                &before,
+                &after,
+                &payment.source_asset,
+                &payment.destination_asset,
+                &payment.amount,
+                &Quantity::zero(),
+                &payment.amount,
+                signed.authority(),
+                &2_u64.into(),
+            )
+        };
+        check(distinct_custody_observation(973, 900, 123, 800, 3, 1_996))?;
+        for invalid in [
+            distinct_custody_observation(998, 875, 123, 800, 3, 1_996), // reward paid from stake
+            distinct_custody_observation(973, 898, 125, 800, 3, 1_996), // fee charged to stake
+            distinct_custody_observation(973, 900, 123, 775, 3, 1_996), // stake reserve released
+            distinct_custody_observation(973, 900, 123, 800, 0, 1_996), // other credit released
+        ] {
+            assert!(check(invalid).is_err());
         }
         Ok(())
     }
@@ -2054,36 +2466,32 @@ mod tests {
     #[test]
     fn rejected_reward_replay_preserves_both_custodies_and_burns_only_recipient_fee() -> Result<()>
     {
-        let before = distinct_custody_observation(973, 900, 123, 800, 0, 1_996);
-        let after = distinct_custody_observation(973, 900, 121, 800, 0, 1_994);
-        let treasury = &before.prepared.balances[0].asset;
-        let recipient = &before.prepared.balances[1].asset;
-        assert_effects(
-            &before,
-            &after,
-            treasury,
-            recipient,
-            &Quantity::zero(),
-            &Quantity::zero(),
-            &Quantity::zero(),
-            &BOB_ID,
-            &2_u64.into(),
-        )?;
-        let invalid = distinct_custody_observation(973, 898, 123, 800, 0, 1_994);
-        assert!(
+        let (original, pending, claim) = prepared_reward();
+        let signed = sign_claim(original.prepared.network_id, claim.clone(), 1)?;
+        let replay = sign_claim(original.prepared.network_id, claim, 2)?;
+        assert_ne!(signed.hash(), replay.hash());
+        let payment = signed_reward_claim(&original.prepared, &pending, &signed)?;
+        assert_eq!(
+            signed_reward_claim(&original.prepared, &pending, &replay)?,
+            payment
+        );
+        let before = distinct_custody_observation(973, 900, 123, 800, 3, 1_996);
+        let check = |after: Observation| {
             assert_effects(
                 &before,
-                &invalid,
-                treasury,
-                recipient,
+                &after,
+                &payment.source_asset,
+                &payment.destination_asset,
                 &Quantity::zero(),
                 &Quantity::zero(),
                 &Quantity::zero(),
-                &BOB_ID,
-                &2_u64.into()
+                replay.authority(),
+                &2_u64.into(),
             )
-            .is_err()
-        );
+        };
+        check(distinct_custody_observation(973, 900, 121, 800, 3, 1_994))?;
+        assert!(check(distinct_custody_observation(973, 898, 123, 800, 3, 1_994)).is_err());
+        assert!(check(distinct_custody_observation(948, 900, 146, 800, 3, 1_994)).is_err());
         Ok(())
     }
 

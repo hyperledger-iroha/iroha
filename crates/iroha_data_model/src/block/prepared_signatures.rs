@@ -42,6 +42,9 @@ use norito::{
     },
 };
 
+pub(crate) mod parent_result;
+use parent_result::ResultOverlap;
+
 /// Original prepared scope, complete-frame, source or signature-custody failure.
 #[derive(Debug, thiserror::Error)]
 pub enum PreparedSignatureBlockError {
@@ -521,11 +524,38 @@ impl PreparedSignedBlockSignaturesDecode {
         span: SequenceSpan,
         limits: norito::DecodeLimits,
     ) -> Result<SignedBlock, PreparedSignatureBlockError> {
+        self.decode_with_parent_result(input, span, limits, ResultOverlap::Serial)
+    }
+
+    /// Overlap an independently checked result with the payload only on
+    /// the first attempt. Funding and the complete canonical comparison
+    /// stay on the original prepared record walk.
+    pub(crate) fn decode_with_parent_result(
+        &mut self,
+        input: &ChargedBuffer<u8>,
+        span: SequenceSpan,
+        limits: norito::DecodeLimits,
+        overlap_result: ResultOverlap<'_>,
+    ) -> Result<SignedBlock, PreparedSignatureBlockError> {
         if !input.belongs_to(&self.budget) {
             return Err(PreparedSignatureBlockError::Source);
         }
-        crate::block::prepared_source::with_borrow(input.as_slice(), || {
-            self.decode_borrowed(input, span, limits)
+        let overlap = if self.source.is_none()
+            && !matches!(overlap_result, ResultOverlap::Compare(body) if !body.belongs_to(&self.budget))
+            && !matches!(overlap_result, ResultOverlap::Checked(bytes, _) if !std::ptr::eq(bytes, input.as_slice()))
+            && norito::core::unmetered_encode_root()
+            && norito::core::effective_decode_flags().is_none()
+        {
+            overlap_result
+        } else {
+            ResultOverlap::Serial
+        };
+        let digest = match overlap {
+            ResultOverlap::Checked(_, digest) => digest,
+            _ => None,
+        };
+        crate::block::prepared_source::with_source_digest(input.as_slice(), digest, || {
+            self.decode_borrowed(input, span, limits, overlap)
         })
     }
 
@@ -543,6 +573,7 @@ impl PreparedSignedBlockSignaturesDecode {
         input: &ChargedBuffer<u8>,
         span: SequenceSpan,
         limits: norito::DecodeLimits,
+        overlap_result: ResultOverlap<'_>,
     ) -> Result<SignedBlock, PreparedSignatureBlockError> {
         if let Some(source) = &self.source {
             if !source.matches(input.as_slice(), span) {
@@ -576,6 +607,8 @@ impl PreparedSignedBlockSignaturesDecode {
             self.parent_completed = None;
         }
         let mut destination = Fields {
+            overlap_result,
+            early_result: None,
             parent_absent: &mut self.parent_absent,
             parent_pending: &mut self.parent_pending,
             parent_completed: &mut self.parent_completed,
@@ -630,6 +663,8 @@ impl PreparedSignedBlockSignaturesDecode {
     }
 }
 struct Fields<'a> {
+    overlap_result: ResultOverlap<'a>,
+    early_result: Option<parent_result::Candidate<'a>>,
     parent_absent: &'a mut bool,
     parent_pending: &'a mut Option<PreparedParentServiceCommitQc>,
     parent_completed: &'a mut Option<NposParentServiceCommitQc>,
@@ -711,26 +746,32 @@ impl DecodeField<0, BlockSignatures> for Fields<'_> {
         })
     }
 }
-macro_rules! owned_field {
-    ($index:literal,$ty:ty,$field:ident) => {
-        impl DecodeField<$index, $ty> for Fields<'_> {
-            type Value = ();
-            fn decode_field(
-                &mut self,
-                field: CanonicalField<'_, $ty>,
-            ) -> Result<(), DecodeIntoError<Self::Error>> {
-                self.$field = DecodedField::Decoded(field.decode_owned()?);
-                Ok(())
-            }
-        }
-    };
-}
 impl DecodeField<1, BlockPayload> for Fields<'_> {
     type Value = ();
     fn decode_field(
         &mut self,
         field: CanonicalField<'_, BlockPayload>,
     ) -> Result<(), DecodeIntoError<Self::Error>> {
+        if !matches!(self.overlap_result, ResultOverlap::Serial)
+            && let Some(tail) = parent_result::after_payload(self.input.as_slice(), field.bytes())
+        {
+            let (payload, result) =
+                parent_result::alongside_payload(tail, self.overlap_result, || {
+                    self.decode_payload(field)
+                });
+            payload?;
+            self.early_result = result;
+            return Ok(());
+        }
+        self.decode_payload(field)
+    }
+}
+
+impl Fields<'_> {
+    fn decode_payload(
+        &mut self,
+        field: CanonicalField<'_, BlockPayload>,
+    ) -> Result<(), DecodeIntoError<FieldFailure>> {
         field.with_payload(|bytes| {
             let mut payload = PayloadFields {
                 parent_absent: self.parent_absent,
@@ -1269,7 +1310,24 @@ impl PayloadFields<'_> {
         })
     }
 }
-owned_field!(2, Option<BlockResult>, result);
+impl DecodeField<2, Option<BlockResult>> for Fields<'_> {
+    type Value = ();
+    fn decode_field(
+        &mut self,
+        field: CanonicalField<'_, Option<BlockResult>>,
+    ) -> Result<(), DecodeIntoError<Self::Error>> {
+        let value = match self
+            .early_result
+            .take()
+            .and_then(|early| early.admit(field.bytes()))
+        {
+            Some(result) => Some(result),
+            None => field.decode_owned()?,
+        };
+        self.result = DecodedField::Decoded(value);
+        Ok(())
+    }
+}
 #[derive(Debug, thiserror::Error)]
 enum FieldFailure {
     #[error(transparent)]
@@ -1422,6 +1480,7 @@ impl SerializePayload for Fields<'_> {
 impl PreparedRecordDestination<SignedBlock> for Fields<'_> {
     fn reset(&mut self) {
         self.signature_ready = false;
+        self.early_result = None;
         self.payload = DecodedField::Missing;
         self.result = DecodedField::Missing;
         self.certificate = DecodedField::Missing;

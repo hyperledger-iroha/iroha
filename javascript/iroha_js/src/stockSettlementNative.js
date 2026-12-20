@@ -132,13 +132,45 @@ export function createStockNativeBridgeV1(runtime) {
     const serialized = native.inspectStockLobbyV1(source, networkPrefix);
     requireStock(typeof serialized === "string" && serialized.length <= 256 * 1024, "invalid lobby size");
     const lobby = JSON.parse(serialized);
+    return inspectTerms(lobby, ["lobby", "playing"]);
+  }
+
+  /** Review the exact recovery instruction against a separately authenticated row. */
+  function inspectNativeStockRecoveryV1(sessionRecordBytes, operation, instructionBytes, height, networkPrefix) {
+    checkPrefix(networkPrefix);
+    const source = copyBytes(sessionRecordBytes, MAX_SESSION_BYTES, "dispute");
+    const body = copyBytes(instructionBytes, 8192, "recovery instruction");
+    const phases = {
+      ChallengeGameSessionV1: ["playing"], ExpireGameSessionV1: ["lobby"],
+      CommitGameInputsV1: ["forced_commit"], RevealGameInputsV1: ["forced_reveal"],
+      AdvanceGameDeadlineV1: ["playing", "selecting_checkpoint", "forced_commit", "forced_reveal"],
+    };
+    requireStock(validHeight(height) && typeof operation === "string" && Object.hasOwn(phases, operation),
+      "invalid recovery tip or action");
+    const native = resolveNativeRuntimeBinding(runtime);
+    requireStock(typeof native.inspectStockRecoveryV1 === "function", "native recovery inspection is unavailable");
+    const serialized = native.inspectStockRecoveryV1(source, operation, body, height, networkPrefix);
+    requireStock(typeof serialized === "string" && serialized.length <= 256 * 1024, "invalid recovery size");
+    const result = JSON.parse(serialized);
+    exactRecord(result, ["lobby", "epoch", "next_tick", "missing_slots"]);
+    const terms = inspectTerms(result.lobby, phases[operation]);
+    const { epoch, next_tick: nextTick, missing_slots: missingSlots } = result;
+    requireStock(typeof epoch === "string" && /^(?:0|[1-9][0-9]{0,3})$/u.test(epoch)
+      && Number.isInteger(nextTick) && nextTick >= Number(epoch) * 6 && nextTick <= 8100 && nextTick % 6 === 0
+      && Array.isArray(missingSlots) && missingSlots.every((s, i) => Number.isInteger(s)
+        && s >= 0 && s < terms.entrants.length && (i === 0 || s > missingSlots[i - 1])),
+    "invalid recovery terms");
+    return Object.freeze({ ...terms, epoch, nextTick, missingSlots: Object.freeze(missingSlots) });
+  }
+
+  function inspectTerms(lobby, phases) {
     exactRecord(lobby, ["network_id", "session_id", "manifest_hash", "manifest_hex", "asset_definition_id",
       "stake", "revision", "deadline_height", "phase", "entrants"]);
     const { manifest_hex: manifestHex, entrants, stake, revision, phase } = lobby;
     const row = { networkId: lobby.network_id, sessionId: lobby.session_id, manifestHash: lobby.manifest_hash,
       assetDefinitionId: lobby.asset_definition_id, deadlineHeight: lobby.deadline_height, stake, revision, phase };
     requireStock(typeof manifestHex === "string" && /^(?:[a-f0-9]{2})+$/u.test(manifestHex)
-      && ["lobby", "playing"].includes(row.phase)
+      && phases.includes(row.phase)
       && Array.isArray(entrants) && entrants.length <= 8, "invalid native lobby");
     const manifest = decodeGameValueV1("GameManifestV1", Buffer.from(manifestHex, "hex"));
     requireStock(manifest.profile_id === PROFILE && manifest.access.kind === "public"
@@ -336,8 +368,8 @@ export function createStockNativeBridgeV1(runtime) {
     requireStock(receipt.verified === true && receipt.slot === slot, "did not pass native claim verification");
     return receipt;
   }
-  return Object.freeze({ createNativeStockHistoryV1, splitNativeStockEvidenceV1, deriveStockSettlementV1, inspectNativeStockLobbyV1, verifyNativeStockCheckpointV1, verifyNativeStockOpenReceiptV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockSettlementV1, verifyNativeStockClaimV1 });
+  return Object.freeze({ createNativeStockHistoryV1, splitNativeStockEvidenceV1, deriveStockSettlementV1, inspectNativeStockLobbyV1, inspectNativeStockRecoveryV1, verifyNativeStockCheckpointV1, verifyNativeStockOpenReceiptV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockSettlementV1, verifyNativeStockClaimV1 });
 }
 
-export const { createNativeStockHistoryV1, splitNativeStockEvidenceV1, deriveStockSettlementV1, inspectNativeStockLobbyV1, verifyNativeStockCheckpointV1, verifyNativeStockOpenReceiptV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockSettlementV1, verifyNativeStockClaimV1 } =
+export const { createNativeStockHistoryV1, splitNativeStockEvidenceV1, deriveStockSettlementV1, inspectNativeStockLobbyV1, inspectNativeStockRecoveryV1, verifyNativeStockCheckpointV1, verifyNativeStockOpenReceiptV1, verifyNativeStockFinalityV1, verifyNativeStockReceiptV1, verifyNativeStockSettlementV1, verifyNativeStockClaimV1 } =
   /* @__PURE__ */ createStockNativeBridgeV1(defaultNativeRuntime);

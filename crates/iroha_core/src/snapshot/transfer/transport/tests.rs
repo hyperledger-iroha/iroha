@@ -329,6 +329,8 @@ enum Fault {
     WrongIndex,
     Truncated,
     Finish,
+    ReplaceSealedArtifact,
+    Expired,
     #[cfg(unix)]
     ReplaceLocalLock,
 }
@@ -343,39 +345,71 @@ struct ChangedDestination<'a> {
     destination: PathBuf,
     first_length: u64,
     append: bool,
+    #[cfg(windows)]
+    writer_excluded: bool,
     mutated: bool,
 }
 
+impl ChangedDestination<'_> {
+    fn open_writer(&self) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.destination)
+    }
+
+    // Only alter the destination. The transport's original digest must still match.
+    fn mutate(&mut self) -> Attempt<()> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut file = self.open_writer().map_err(io)?;
+        if self.append {
+            file.seek(SeekFrom::Start(self.first_length)).map_err(io)?;
+            file.write_all(b"unexpected appended bytes").map_err(io)?;
+        } else {
+            let mut byte = [0];
+            file.read_exact(&mut byte).map_err(io)?;
+            byte[0] ^= 1;
+            file.seek(SeekFrom::Start(0)).map_err(io)?;
+            file.write_all(&byte).map_err(io)?;
+        }
+        file.sync_all().map_err(io)?;
+        self.mutated = true;
+        Ok(())
+    }
+}
+
 impl CheckpointTransport for ChangedDestination<'_> {
+    fn deadline(&self) -> Option<Instant> {
+        self.source.deadline()
+    }
     fn descriptor(&mut self) -> Attempt<PackageDescriptorV1> {
         self.source.descriptor()
     }
     fn artifact(&mut self, index: u64) -> Attempt<ArtifactV1> {
+        #[cfg(windows)]
+        if index == 1 {
+            // The first file is now sealed and closed. Exercise real modification
+            // at the first possible point, before verification of the package.
+            assert!(self.writer_excluded);
+            self.mutate()?;
+        }
         self.source.artifact(index)
     }
     fn read_range(&mut self, index: u64, offset: u64, output: &mut [u8]) -> Attempt<()> {
-        use std::io::{Read as _, Seek as _, SeekFrom};
         self.source.read_range(index, offset, output)?;
         if index == 0 && offset > 0 && offset + output.len() as u64 == self.first_length {
             // The receiver has written earlier chunks but has not sealed this file yet.
-            // Do not alter transport bytes: their hash must still match the original artifact.
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.destination)
-                .map_err(io)?;
-            if self.append {
-                file.seek(SeekFrom::Start(self.first_length)).map_err(io)?;
-                file.write_all(b"unexpected appended bytes").map_err(io)?;
-            } else {
-                let mut byte = [0];
-                file.read_exact(&mut byte).map_err(io)?;
-                byte[0] ^= 1;
-                file.seek(SeekFrom::Start(0)).map_err(io)?;
-                file.write_all(&byte).map_err(io)?;
+            #[cfg(windows)]
+            {
+                let error = self
+                    .open_writer()
+                    .expect_err("partial artifact excludes writers");
+                assert_eq!(error.raw_os_error(), Some(32), "expected sharing violation");
+                assert_eq!(std::fs::metadata(&self.destination).unwrap().len(), offset);
+                self.writer_excluded = true;
             }
-            file.sync_all().map_err(io)?;
-            self.mutated = true;
+            #[cfg(not(windows))]
+            self.mutate()?;
         }
         Ok(())
     }
@@ -405,6 +439,8 @@ fn portable_transfer_transport_rejects_destination_changes_before_first_sealed_s
                 destination: output.join(relative(&descriptor, 0).unwrap()),
                 first_length,
                 append,
+                #[cfg(windows)]
+                writer_excluded: false,
                 mutated: false,
             };
             let result = receive_checkpoint(
@@ -418,7 +454,7 @@ fn portable_transfer_transport_rejects_destination_changes_before_first_sealed_s
             );
             assert!(
                 changed.mutated,
-                "fixture must alter a partially received file"
+                "fixture must alter the destination before package verification"
             );
             assert!(matches!(
                 result,
@@ -429,6 +465,10 @@ fn portable_transfer_transport_rejects_destination_changes_before_first_sealed_s
     });
 }
 impl CheckpointTransport for Changed<'_> {
+    fn deadline(&self) -> Option<Instant> {
+        // The mock can still report success from finish even after the local budget expires.
+        matches!(self.fault, Fault::Expired).then(Instant::now)
+    }
     fn descriptor(&mut self) -> Attempt<PackageDescriptorV1> {
         self.source.descriptor()
     }
@@ -460,6 +500,13 @@ impl CheckpointTransport for Changed<'_> {
             crate::kura::Kura::acquire_store_root_lock(&root, false).is_err(),
             "a concurrent Kura open must not succeed during delivery"
         );
+        if matches!(self.fault, Fault::ReplaceSealedArtifact) {
+            // Keep the bytes identical. The original signed artifact must still be present.
+            let path = self.destination.join(relative(expected, 2)?);
+            let original = self.destination.join("original-signature");
+            std::fs::rename(&path, &original).unwrap();
+            std::fs::copy(&original, &path).unwrap();
+        }
         #[cfg(unix)]
         if matches!(self.fault, Fault::ReplaceLocalLock) {
             let path = root.join(crate::kura::STORE_ROOT_LOCK_FILE_NAME);
@@ -493,6 +540,8 @@ fn portable_transfer_transport_rejects_partial_corrupt_foreign_and_changed_sourc
             Fault::WrongIndex,
             Fault::Truncated,
             Fault::Finish,
+            Fault::ReplaceSealedArtifact,
+            Fault::Expired,
             #[cfg(unix)]
             Fault::ReplaceLocalLock,
         ]
@@ -514,6 +563,22 @@ fn portable_transfer_transport_rejects_partial_corrupt_foreign_and_changed_sourc
                 &output,
             );
             assert!(result.is_err());
+            if matches!(fault, Fault::ReplaceSealedArtifact) {
+                assert!(output.join("original-signature").exists());
+                assert!(matches!(
+                    result,
+                    Err(ExecutionAttemptError::Rejected(Error::Invalid(
+                        "original package artifact changed"
+                    )))
+                ));
+            }
+            if matches!(fault, Fault::Expired) {
+                assert!(matches!(
+                    result,
+                    Err(ExecutionAttemptError::Rejected(Error::Io(ref original)))
+                        if original.kind() == ErrorKind::TimedOut
+                ));
+            }
             #[cfg(unix)]
             if matches!(fault, Fault::ReplaceLocalLock) {
                 assert!(output.join("kura/original-lock").exists());

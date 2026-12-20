@@ -73,6 +73,40 @@ fn assert_route_deferred(result: &Result<RoutingDecision, RoutingResolveError>) 
 }
 
 #[test]
+fn direct_transfer_routing_defers_either_account_read_before_global_placement() {
+    let (mut world, owner, alias, _, _) = original_account_world();
+    let (other, _) = gen_account_in("routing_other_account");
+    let (id, account) = Account::new(other.clone()).build(&other).into_key_value();
+    world.accounts.insert(id, account);
+    let definition = AssetDefinitionId::derive_from_components(
+        DomainId::try_new("cash", "universal").unwrap(),
+        "coin".parse().unwrap(),
+    );
+    world.asset_definitions.insert(
+        definition.clone(),
+        AssetDefinition::numeric(definition.clone(), "coin", AssetBalancePolicy::Global, None)
+            .build(&owner),
+    );
+    let view = world.view();
+    assert_original_sns_refusal(&view, &alias);
+    for (from, to) in [(&owner, &other), (&other, &owner)] {
+        let source = AssetId::of(definition.clone(), from.clone());
+        let resolve = || {
+            transfer_targets_with_world(&source, to, Some(view.dataspace_catalog()), &view, Some(0))
+        };
+        let expected = (BTreeSet::from([DataSpaceId::UNIVERSAL]), true);
+        assert_eq!(resolve().unwrap(), expected);
+        let refused = without_decode_allocation(resolve);
+        assert!(
+            matches!(&refused, Err(RoutingResolveError::Deferred(reason))
+                if reason.reason() == ivm::error::ExecutionDeferral::ActiveMemoryCapacity),
+            "{refused:?}"
+        );
+        assert_eq!(resolve().unwrap(), expected);
+    }
+}
+
+#[test]
 fn original_account_target_refusal_never_selects_the_default_route() {
     // This is the supported original-World fallback, before its derived directory exists.
     let (world, owner, alias, original, _) = original_account_world();

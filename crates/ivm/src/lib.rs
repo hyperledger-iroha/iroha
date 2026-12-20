@@ -194,14 +194,11 @@ pub use crate::{
         VmErrorRef, VmExecutionContext, VmExecutionDiagnostic, VmSourceLocation, VmTrap,
         VmTrapKind,
     },
-    execution_summary::{BaselineExecutionSummary, EXECUTION_SUMMARY_VERSION_V1, ExecutionSummary},
+    execution_summary::{EXECUTION_SUMMARY_VERSION_V1, ExecutionSummary},
     field_dispatch::{Avx2Field, Avx512Field, FieldArithmetic, NeonField, ScalarField, Sse2Field},
     host::IVMHost,
     iso20022::*,
-    ivm::{
-        BaselineConstraint, IVM, RuntimeTemplate, RuntimeTemplateResetError, TraceMode,
-        VmCycleBudget, set_banner_enabled,
-    },
+    ivm::{IVM, RuntimeTemplate, RuntimeTemplateResetError, TraceMode, set_banner_enabled},
     ivm_cache::{
         CacheStats, DecodedOp, IvmCache, global_cache, global_counters, global_get, global_stats,
     },
@@ -220,7 +217,7 @@ pub use crate::{
 };
 pub use crate::{
     mock_wsv::{AccountId, AssetDefinitionId, MockWorldStateView, PermissionToken, WsvHost},
-    registers::{BASELINE_REGISTER_COUNT, REGISTER_MERKLE_PATH_DEPTH, Registers},
+    registers::{REGISTER_MERKLE_PATH_DEPTH, Registers},
     signature::{SignatureScheme, verify_signature},
     state_overlay::{DurableStateOverlay, DurableStateSnapshot},
     vector::{
@@ -238,9 +235,6 @@ pub use iroha_crypto::{MerkleProof, MerkleTree};
 pub use ivm_abi::SyscallPolicy;
 /// Canonical Kotodama V1 dynamic state-access hint validation.
 pub use ivm_abi::access_hints;
-/// Frozen header, instruction and encoding definitions of the baseline engine that ABI V1
-/// artifacts run on.
-pub use ivm_abi::baseline;
 /// Canonical V1 function call-table descriptors and limits.
 pub use ivm_abi::call;
 /// Canonical Norito framing helpers shared by ABI producers and consumers.
@@ -257,8 +251,8 @@ pub use ivm_abi::error_types;
 pub use ivm_abi::state_cursor;
 /// Canonical schemas and records used for durable Kotodama V1 state values.
 pub use ivm_abi::state_value;
-/// Engine and compiled profile identities behind the one [`IVM`] facade.
-pub use ivm_abi::{HeaderLayout, IvmEngine, IvmProfileId};
+/// Host profile identifiers and their shared ABI V1 header layout.
+pub use ivm_abi::{HEADER_LAYOUT, HeaderLayout, IvmProfileId};
 /// Public Norito-typed request envelopes for VRF syscalls.
 pub mod vrf;
 /// Optional acceleration policy applied at runtime by hosts.

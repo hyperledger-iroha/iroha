@@ -10,9 +10,11 @@
 use super::{StateBlock, StateTransaction};
 use crate::smartcontracts::isi::triggers::set::SetReadOnly;
 use iroha_crypto::{Hash, HashOf};
+#[cfg(test)]
+use iroha_data_model::block::SignedBlock;
 use iroha_data_model::{
     block::{
-        BlockHeader, SignedBlock,
+        BlockHeader,
         output_budget::{ExecutionOutputBudget, ExecutionOutputTerminalCeilings},
     },
     events::TriggeringEventType,
@@ -149,7 +151,7 @@ pub use producer::{
     TairaKeyedStateCaptureReport, TairaKeyedStateCellDigest, TairaKeyedStatePoolReport,
     TairaKeyedStateRehearsalReport, TairaKeyedStateStepReport,
 };
-use source::ExecutionSource;
+use source::{ExecutionSource, ProposalRef};
 
 impl StateBlock<'_> {
     /// Capture once; an invalid restored policy is retained as an explicit refusal.
@@ -185,17 +187,14 @@ impl StateBlock<'_> {
             let lifecycle =
                 crate::runtime::trigger_lifecycle_enabled(self.world.runtime_selection.get())
                     .map_err(|error| error.to_string())?;
+            let c10_outputs = crate::runtime::lifecycle_support::c10_outputs_required(&self.world);
             Ok(FrozenExecutionOutputCapacity {
                 policy,
                 time_invocations,
                 pipeline_candidates,
                 terminals: ExecutionOutputTerminalCeilings::derive_for_profiles(
                     lifecycle,
-                    crate::smartcontracts::ivm::profile::resolve_selected(
-                        &self.world,
-                        ivm::IvmProfileId::C10_ABI_V1,
-                    )
-                    .is_some(),
+                    c10_outputs,
                 )?,
                 lifecycle,
                 lifecycle_selection: if lifecycle {
@@ -253,15 +252,20 @@ impl StateBlock<'_> {
     /// Reserve all terminal rows from this actual ordinary source before execution.
     /// # Errors
     /// Rejects foreign/mixed proposals, repeated ownership or infeasible capacity.
+    #[cfg(test)]
     pub(crate) fn reserve_ordinary_execution_outputs(
         &mut self,
         block: &SignedBlock,
     ) -> Result<(), String> {
+        self.reserve_proposal_outputs(ProposalRef::Detached(block))
+    }
+
+    fn reserve_proposal_outputs(&mut self, block: ProposalRef<'_>) -> Result<(), String> {
         if block.header() != self._curr_block {
             return Err("ordinary output plan differs from its applying source".into());
         }
-        let source = ExecutionSource::checked(block)?;
-        let count = u32::try_from(block.network_entrypoint_count())
+        let source = block.validate()?;
+        let count = u32::try_from(source.network_entrypoint_count())
             .map_err(|_| "Network input count exceeds u32")?;
         self.reserve_execution_outputs(count, source.input_root())
     }

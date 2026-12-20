@@ -112,13 +112,15 @@ impl ActivationWitness {
             .next()
             .is_some_and(|service| service.reference_closure == closure)
             && lifecycle.next().is_none();
+        // Pin every wire, interface and owner, including auxiliary groups that share
+        // a services profile. Hash the fixed Norito payload directly into the writer.
+        let bindings = iroha_crypto::HashOf::try_new(&self.selection.bindings).map_err(refusal)?;
         let supported_owners = lifecycle_binding_owners(&self.selection).is_some_and(|owners| {
             owners.lifecycle == implementation_id
                 && SUPPORTED_LIFECYCLE_PAIRS.contains(&(
                     services_id.0,
                     owners.lifecycle.0,
-                    owners.parliament.map(|id| id.0),
-                    owners.spartan.map(|id| id.0),
+                    *bindings.as_ref(),
                 ))
         });
         if self.selection.services_profile != services_id
@@ -429,8 +431,9 @@ mod tests {
             (
                 selection.services_profile.0,
                 owners.lifecycle.0,
-                owners.parliament.map(|id| id.0),
-                owners.spartan.map(|id| id.0),
+                *iroha_crypto::HashOf::try_new(&selection.bindings)
+                    .unwrap()
+                    .as_ref(),
             )
         };
         let post_lifecycle = activate_for_testing(
@@ -444,7 +447,7 @@ mod tests {
         let spartan_lifecycle = activate_for_testing("iroha.kagemusha.spartan.v1", &post_lifecycle);
         let spartan_combined = activate_for_testing("iroha.kagemusha.spartan.v1", &post_combined);
         assert_eq!(time_then_ironwood, ironwood_then_time);
-        let selections = [
+        let mut selections = vec![
             catalog.lifecycle.clone(),
             time_then_ironwood,
             post_lifecycle,
@@ -452,9 +455,31 @@ mod tests {
             spartan_lifecycle,
             spartan_combined,
         ];
+        for index in 0..4 {
+            let root = &selections[index];
+            let c10 = "iroha.runtime.ivm_c10.v1";
+            let kernel = "iroha.runtime.lifecycle.v1";
+            let bridge = "iroha.runtime.contract_lifecycle.v1";
+            let registration = activate_for_testing(c10, root);
+            let lifecycle = activate_for_testing(kernel, root);
+            let contract = activate_for_testing(bridge, &lifecycle);
+            let both = activate_for_testing(c10, &lifecycle);
+            let all = activate_for_testing(c10, &contract);
+            let mut crossed = witness_for_selection(all.clone());
+            crossed
+                .selection
+                .bindings
+                .iter_mut()
+                .find(|binding| binding.wire_id == iroha_data_model::runtime::C10_WIRE_IDS[0])
+                .unwrap()
+                .interface = root.bindings[0].interface;
+            assert!(lifecycle_binding_owners(&crossed.selection).is_some());
+            assert!(crossed.selected_identity().is_err());
+            selections.extend([registration, lifecycle, contract, both, all]);
+        }
         assert_eq!(
             SUPPORTED_LIFECYCLE_PAIRS,
-            selections.each_ref().map(pair).as_slice()
+            selections.iter().map(pair).collect::<Vec<_>>()
         );
         for (index, profile) in SUPPORTED_LIFECYCLE_PAIRS.iter().enumerate() {
             assert!(!SUPPORTED_LIFECYCLE_PAIRS[..index].contains(profile));

@@ -11,6 +11,9 @@ use iroha_data_model::{
 };
 use iroha_executor_data_model::permission::asset::CanSetAssetTransferAvailability;
 
+#[path = "custody/rollout.rs"]
+mod rollout;
+
 /// Both drivers commit the same nonzero XOR amount in the signed join terms.
 pub(super) const STAKE: u32 = 3;
 /// The canonical race has two entrants and exactly one winner at slot zero.
@@ -76,6 +79,7 @@ pub(super) fn enable(session: &GameSessionRecordV1) -> SetAssetTransferAvailabil
 /// returned fee or an unspent limit. All funded accounts receive identical
 /// balances from `game_network_builder` and no further minting.
 pub(super) struct Balances {
+    pub(super) pricing: Pricing,
     accounts: [AccountId; 3],
     operator: Option<AccountId>,
     bystander: Option<AccountId>,
@@ -88,8 +92,10 @@ impl Balances {
         accounts: [AccountId; 3],
         operator: Option<AccountId>,
         bystander: Option<AccountId>,
+        pricing: Pricing,
     ) -> Self {
         Self {
+            pricing,
             accounts,
             operator,
             bystander,
@@ -127,6 +133,13 @@ impl Balances {
                 .ok_or_else(|| eyre!("missing Stock fee at height {height}"))?;
             fee.validate_for_network_input(entry, height)
                 .map_err(|error| eyre!(error))?;
+            self.pricing.check(&fee.fee_amount)?;
+            if self.pricing == Pricing::OneXor {
+                eprintln!(
+                    "Stock fee height={height} slot={payer} charged={}",
+                    fee.fee_amount
+                );
+            }
             self.after_fees[payer] = self.after_fees[payer].checked_sub(&fee.fee_amount)?;
             self.charges[payer] += 1;
         }
@@ -145,8 +158,8 @@ impl Balances {
         // Slot zero pays to open, join, start and checkpoint. Slot one only
         // joins. The relayer pays for settlement and any subsequent claim.
         // Restoring delivery alone must leave the award in custody.
-        // Only the desktop restart case includes one separately paid,
-        // unrelated block after the terminal checkpoint and before review.
+        // A restart can include one separately paid, unrelated block
+        // after the terminal checkpoint and before review.
         let activity = usize::from(self.bystander.is_some());
         let race_height = proof
             .height()
@@ -177,7 +190,7 @@ impl Balances {
                 } else {
                     2
                 }
-                && session.stake == Quantity::from(STAKE)
+                && session.stake == Quantity::from(self.pricing.stake())
                 && session
                     .participants
                     .iter()
@@ -194,7 +207,7 @@ impl Balances {
             };
             ensure!(
                 claim.slot == 0
-                    && claim.amount == Quantity::from(PRIZE)
+                    && claim.amount == Quantity::from(self.pricing.prize())
                     && claim.remaining == session.liability,
                 "Stock award changed or disagrees with custody"
             );
@@ -211,10 +224,10 @@ impl Balances {
         for (slot, owner) in self.payers() {
             let mut amount = self.after_fees[slot].clone();
             if slot < session.participants.len() {
-                amount = amount.checked_sub(&Quantity::from(STAKE))?;
+                amount = amount.checked_sub(&Quantity::from(self.pricing.stake()))?;
             }
             if paid && slot == 0 {
-                amount = amount.checked_add(&Quantity::from(PRIZE))?;
+                amount = amount.checked_add(&Quantity::from(self.pricing.prize()))?;
             }
             world
                 .verify_table_value("world.assets", &asset(owner), &AssetValue::new(amount.clone()))
@@ -224,6 +237,21 @@ impl Balances {
                         proof.height()
                     )
                 })?;
+            if self.pricing == Pricing::OneXor {
+                if paid && slot == 0 {
+                    ensure!(
+                        amount >= "1000000.95".parse()?,
+                        "winner net gain below 0.95 XOR"
+                    );
+                }
+                eprintln!(
+                    "Stock balance network={} session={} height={} slot={slot} balance={amount} paid={paid} liability={}",
+                    session.network_id,
+                    session.session_id,
+                    proof.height(),
+                    session.liability
+                );
+            }
         }
         let reserve = asset(&session.custody);
         if paid || session.participants.is_empty() {
@@ -235,7 +263,9 @@ impl Balances {
         } else {
             ensure!(
                 session.liability
-                    == Quantity::from(STAKE * u32::try_from(session.participants.len())?),
+                    == Quantity::from(
+                        self.pricing.stake() * u32::try_from(session.participants.len())?
+                    ),
                 "wrong outstanding liability"
             );
             world.verify_table_value(

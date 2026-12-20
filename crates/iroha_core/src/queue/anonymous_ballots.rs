@@ -31,7 +31,7 @@
 //! and the next cleanup retires it. A ballot that a block recorded as outside its window
 //! before the window opened stays resident and is offered again.
 //!
-//! The proposer is offered ballots through the queue's bounded FIFO window
+//! The global proposer is offered ballots through their bounded FIFO prefix
 //! ([`BallotOfferV1`]): only ballots whose window committed State has opened and the local
 //! clock has not closed, at most the per-block budget `B_work`/`B_bytes` the view commits.
 //! Block validation counts with the same budget against the same parent, and execution
@@ -47,10 +47,12 @@
 //! admission checks never see one. The bounds refuse or delay a submission (`Error::Full`);
 //! they never decide whether a ballot is valid.
 //!
-//! TODO(design §3.6 "Resource bounds", §3.10): priority by stamp work when the partition is
-//! full and the bounded exact-payload verification cache are not implemented; the working
-//! defaults are unqualified, and their qualification belongs to the saturation obligations
-//! of design §13.
+//! Admission reuses exact proof outcomes only after the seven prechecks. A saturated
+//! verifier prefers a retry with a stronger stamp. These local decisions never affect
+//! proposer order, block verification or the budget charged in a block.
+
+mod verifier;
+pub(super) use verifier::BallotVerifiers;
 
 use std::collections::BTreeMap;
 
@@ -213,15 +215,6 @@ impl PendingBallotIndexV1 {
     }
 }
 
-/// One slot of the partition's verifier bound, returned when dropped.
-struct VerifierPermit<'queue>(&'queue std::sync::atomic::AtomicUsize);
-
-impl Drop for VerifierPermit<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
 /// The ballot budget of a block built on the offer's view.
 #[derive(Debug)]
 enum OfferBudgetV1 {
@@ -278,6 +271,22 @@ fn unavailable() -> Error {
 }
 
 impl Queue {
+    /// Advisory direct slots for a new local build. Take the published count under the
+    /// same lock as the FIFO, then release it before decoding the committed input limits.
+    /// An unreadable policy admits no local offer. Neither the attempt tables nor the
+    /// pulse schedule supply demand and a local refusal cannot prevent ordinary work.
+    pub(crate) fn reserved_ballot_slots(
+        &self,
+        parameters: &iroha_data_model::parameter::Parameters,
+    ) -> usize {
+        let residents = self.pending_order.lock().ballot_len();
+        if residents == 0 {
+            return 0;
+        }
+        BallotBlockBudgetV1::of(parameters)
+            .map_or(0, |budget| residents.min(budget.proposal_slots()))
+    }
+
     /// The partition index's residents and their retained bytes, its own admission budget.
     #[cfg(test)]
     pub(super) fn ballot_residents(&self) -> (usize, u64) {
@@ -295,41 +304,6 @@ impl Queue {
         pending.len() < bounds.pending_limit.get()
             && pending.retained_bytes().saturating_add(retained_cost)
                 <= bounds.max_retained_bytes.get()
-    }
-
-    /// Start one proof verification at the local time `now_ms`, or `false` while the
-    /// partition's verification rate is spent.
-    fn anonymous_ballot_verification_admitted(&self, now_ms: u64) -> bool {
-        let bounds = &self.ballot_bounds;
-        self.ballot_verification_rate
-            .lock()
-            .get_or_insert_with(|| VerificationRateV1::full(bounds.verification_burst, now_ms))
-            .take(
-                bounds.verification_rate_per_sec,
-                bounds.verification_burst,
-                now_ms,
-            )
-    }
-
-    /// Take one verifier slot, or `None` while `queue.anonymous_ballots.verifier_concurrency`
-    /// proofs are being verified.
-    fn anonymous_ballot_verifier(&self) -> Option<VerifierPermit<'_>> {
-        use std::sync::atomic::Ordering;
-        let mut busy = self.ballot_verifications.load(Ordering::Acquire);
-        loop {
-            if busy >= self.ballot_bounds.verifier_concurrency.get() {
-                return None;
-            }
-            match self.ballot_verifications.compare_exchange_weak(
-                busy,
-                busy + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(VerifierPermit(&self.ballot_verifications)),
-                Err(actual) => busy = actual,
-            }
-        }
     }
 
     /// Admit the signerless ballot `tx` against the committed `view`, on the physical
@@ -453,16 +427,13 @@ impl Queue {
             Err(AdmissionErrorV1::Unavailable(_)) => return Err(refuse(unavailable(), tx)),
         };
 
-        // 4. The proof, under the verifier bounds: a verifier slot, then the verification
-        // rate. Nothing is reserved for the ballot yet.
-        let Some(permit) = self.anonymous_ballot_verifier() else {
+        // 4. Share proof work only. Never retain the precheck or its State view.
+        let Some(verified) =
+            self.ballot_verifiers
+                .verify(admitted, envelope, &self.ballot_bounds, now_ms)
+        else {
             return Err(refuse(Error::Full, tx));
         };
-        if !self.anonymous_ballot_verification_admitted(now_ms) {
-            return Err(refuse(Error::Full, tx));
-        }
-        let verified = admitted.verify_proof();
-        drop(permit);
         let verified = match verified {
             Ok(verified) => verified,
             Err(
@@ -484,7 +455,7 @@ impl Queue {
             let mut pending = self.pending_ballots.lock();
             let rechecked = verified.recheck(&BoardsAtAdmissionV1::new(
                 network_id,
-                now_ms,
+                Self::duration_to_millis(self.time_source.get_unix_time()),
                 &store,
                 |scope, nullifier| pending.holds(scope, nullifier),
             ));
@@ -612,6 +583,7 @@ impl Queue {
         }
         if matches!(offer.budget, OfferBudgetV1::Unread) {
             offer.budget = BallotBlockBudgetV1::of(world.parameters())
+                .map(BallotBlockBudgetV1::for_proposal)
                 .map_or(OfferBudgetV1::Refused, OfferBudgetV1::Remaining);
         }
         let OfferBudgetV1::Remaining(budget) = &mut offer.budget else {
@@ -675,9 +647,12 @@ mod tests {
         let state = fixture.state();
         let queue = queue_at(closing_ms - 10);
         let push = |envelope| queue.push(ballot(envelope), state.view());
+        let reserved = || queue.reserved_ballot_slots(state.view().world().parameters());
+        assert_eq!(reserved(), 0);
 
         // A verified ballot becomes resident and holds its identity; it costs no ordinary gas.
         push(envelope(AYE_0)).expect("a valid ballot inside its window");
+        assert_eq!(reserved(), 1);
         assert_eq!(queue.active_len(), 1);
         assert_eq!(queue.pending_ballots.lock().len(), 1);
         let first = ballot(envelope(AYE_0)).hash_as_entrypoint();
@@ -717,8 +692,10 @@ mod tests {
         assert_eq!(queue.active_len(), 1);
         assert_eq!(queue.pending_ballots.lock().len(), 1);
         // The forged ballot of seat 1 did not block the seat's honest ballot.
+        assert_eq!(reserved(), 1);
         push(envelope(AYE_1)).expect("the honest holder of the nullifier");
         push(envelope(AYE_2)).expect("a third ballot");
+        assert_eq!(reserved(), 2, "the per-block limit bounds local demand");
         assert_eq!(queue.pending_ballots.lock().len(), 3);
 
         // The proposer is offered at most `B_work` ballots, in admission order.
@@ -821,6 +798,50 @@ mod tests {
         assert_eq!(index.identity(&carrier(1)), None);
         assert_eq!(index.retained_bytes(), 5);
         assert!(index.claim((scope, first), carrier(3), 1));
+    }
+
+    #[test]
+    fn exact_proof_reuse_never_reuses_an_admission_or_blacklists_a_nullifier() {
+        let mut fixture = CastingFixtureV1::open();
+        let closing = fixture.closing_ms();
+        let state = fixture.state();
+        let (clock, time_source) = TimeSource::new_mock(Duration::from_millis(closing - 5_000));
+        let mut config = iroha_config::parameters::actual::Queue::default();
+        config.anonymous_ballots.verification_rate_per_sec = std::num::NonZeroU32::MIN;
+        config.anonymous_ballots.verification_burst = std::num::NonZeroU32::MIN;
+        let queue = Arc::new(Queue::test(config, &time_source));
+        let push = |index| queue.push(ballot(envelope(index)), state.view());
+        for _ in 0..2 {
+            assert_eq!(
+                refused_code(&push(FORGED_1).expect_err("invalid proof")),
+                "anonymous_ballot_proof_rejected"
+            );
+        }
+        assert_eq!(queue.ballot_residents(), (0, 0));
+        assert!(matches!(push(AYE_1).unwrap_err().err, Error::Full));
+        clock.advance(Duration::from_secs(1));
+        let carrier = ballot(envelope(AYE_1)).hash_as_entrypoint();
+        for _ in 0..2 {
+            push(AYE_1).expect("verified verdict can be reused after removal");
+            assert!(matches!(push(AYE_1).unwrap_err().err, Error::IsInQueue));
+            assert_eq!(queue.remove_committed_hashes([carrier], None), 1);
+        }
+        assert_eq!(queue.ballot_residents(), (0, 0));
+        assert!(matches!(push(AYE_0).unwrap_err().err, Error::Full));
+        fixture.accept(closing - 3_000, &envelope(AYE_1));
+        let committed = fixture.state();
+        assert!(matches!(
+            queue
+                .push(ballot(envelope(AYE_1)), committed.view())
+                .unwrap_err()
+                .err,
+            Error::InBlockchain
+        ));
+        clock.advance(Duration::from_secs(4));
+        assert_eq!(
+            refused_code(&push(AYE_1).unwrap_err()),
+            "anonymous_ballot_casting_closed"
+        );
     }
 
     #[test]

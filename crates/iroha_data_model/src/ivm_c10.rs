@@ -1,14 +1,11 @@
 //! Public result families of the C10 IVM profile (`iroha.runtime.ivm_c10.v1`).
 //!
-//! The installed baseline selection executes ABI V1 contracts on the frozen pre-C10 engine and
-//! reports through the original wire types (`IvmAdmissionError`, `IvmFaultKindV1`,
-//! `NumericFaultV1` and every type that encloses them). Those definitions never change meaning
-//! (`specs/runtime/ivm_baseline_and_c10_profiles.md`). The consolidated engine ("C10") changed
-//! the admission, fault and numeric contracts, so it reports through the new definitions here,
-//! each under its own nominal schema identity, and the frozen types stay byte-identical.
+//! The governed execution service has its own registration, event and certified
+//! result schemas. It shares the first-release instruction set and host ABI with
+//! ordinary execution. See `specs/runtime/ivm_host_profiles.md`.
 //!
 //! The families reproduce the C10 contract exactly: the tags of [`IvmFaultKindC10V1`](crate::ivm_c10::IvmFaultKindC10V1) and
-//! [`NumericFaultC10V1`](crate::ivm_c10::NumericFaultC10V1) are those C10's ABI descriptor binds (`compute_c10_abi_hash`), and
+//! [`NumericFaultC10V1`](crate::ivm_c10::NumericFaultC10V1) are those C10's ABI descriptor binds (`compute_abi_hash`), and
 //! [`IvmAdmissionErrorC10V1`](crate::ivm_c10::IvmAdmissionErrorC10V1) carries C10's header rules (a `max_cycles` trace bound only for
 //! ZK artifacts). Unchanged leaves (`PointerAbiFaultV1`, the fault site, the admission detail
 //! records, the instruction, query and contract rejections) are shared with the baseline.
@@ -63,8 +60,7 @@ use crate::{
 
 /// Stable failure codes of the C10 profile's checked numeric operations.
 ///
-/// The baseline codes 1–13 plus [`Self::RegisterIntegerOverflow`], which C10's register
-/// arithmetic raises where the baseline engine raised `AssertionFailed`.
+/// Register arithmetic reports [`Self::RegisterIntegerOverflow`] on checked overflow.
 #[derive(
     Clone,
     Copy,
@@ -694,7 +690,7 @@ mod tests {
 
     #[test]
     fn c10_fault_tags_are_the_ones_the_c10_descriptor_binds() {
-        // The kind tags of `fault_layout` in C10's ABI descriptor (`compute_c10_abi_hash`).
+        // The kind tags of `fault_layout` in C10's ABI descriptor (`compute_abi_hash`).
         let source = include_str!("ivm_c10.rs");
         let body = source
             .split_once("pub enum IvmFaultKindC10V1 {")

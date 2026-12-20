@@ -399,6 +399,7 @@ fn successor_context_adopts_the_parent_service_body_without_a_second_read() {
     let mut donor = crate::sumeragi::certified_chain::ParentServicePreparation::default();
     donor.prepare(&view, 3).unwrap();
     let donated = donor.completed_parent().unwrap().1.clone();
+    let signed = donor.completed_genesis().unwrap().1.block().clone();
     let proposal = donated
         .proposal_identity()
         .expect("measured parent proposal");
@@ -424,6 +425,19 @@ fn successor_context_adopts_the_parent_service_body_without_a_second_read() {
         parent.carrier.acquisition.bytes_for_test().is_none(),
         "an adopted parent frame is not read again"
     );
+    let genesis = adopting.genesis.as_ref().unwrap();
+    assert!(genesis.acquisition.bytes_for_test().is_none());
+    assert!(SharedSignedBlock::ptr_eq(
+        genesis.body.as_ref().unwrap().block(),
+        &signed
+    ));
+    assert!(
+        SharedSignedBlock::ptr_eq(
+            adopting.genesis_authentication.as_ref().unwrap().genesis(),
+            &signed
+        ),
+        "the successor must admit its own policy read on the same signed body"
+    );
     adopting.recheck(&view, &header, &expected).unwrap();
     adopting.authenticate(&view, &header, &expected).unwrap();
     adopting.adopt_parent(&donor);
@@ -435,6 +449,10 @@ fn successor_context_adopts_the_parent_service_body_without_a_second_read() {
     // Adopting and reading preparations reach the same verdicts.
     let mut reading = SuccessorContextPreparation::default();
     reading.authenticate(&view, &header, &expected).unwrap();
+    assert!(!SharedSignedBlock::ptr_eq(
+        reading.genesis_authentication.as_ref().unwrap().genesis(),
+        &signed
+    ));
     let carrier = &reading.parent.as_ref().unwrap().carrier;
     assert!(carrier.acquisition.bytes_for_test().is_some());
     let measured = carrier.body.as_ref().unwrap();
@@ -483,6 +501,115 @@ fn successor_context_reads_its_own_parent_when_the_donor_owns_another_chain() {
     assert!(
         parent.carrier.acquisition.bytes_for_test().is_some(),
         "a foreign carrier is discarded and the own parent frame is read"
+    );
+    assert!(
+        owner
+            .genesis
+            .as_ref()
+            .unwrap()
+            .acquisition
+            .bytes_for_test()
+            .is_some()
+    );
+    assert!(!SharedSignedBlock::ptr_eq(
+        owner.genesis_authentication.as_ref().unwrap().genesis(),
+        donor.completed_genesis().unwrap().1.block()
+    ));
+}
+
+#[test]
+fn successor_context_rechecks_adopted_genesis_slot_before_use_and_on_lend() {
+    let _retirement = crossbeam_epoch::pin();
+    let chain = chain_at_height_three();
+    let (header, expected) = context(&chain, 4_000);
+    let view = chain.state().view();
+    let pool = view.execution_budget();
+    let baseline = pool.reserved_bytes();
+    let mut donor = ParentServicePreparation::default();
+    donor.prepare(&view, 3).unwrap();
+    let signed = donor.completed_genesis().unwrap().1.block().clone();
+    let mut owner = SuccessorContextPreparation::default();
+    owner.adopt_parent(&donor);
+    drop(donor);
+
+    let mut store = crate::kura::BlockStore::new(crate::kura::Kura::canonical_storage_path(
+        &chain.kura().store_root(),
+    ));
+    let slot = store.read_block_index(0).unwrap();
+    store
+        .write_block_index(0, slot.start + 1, slot.length)
+        .unwrap();
+    assert!(owner.authenticate(&view, &header, &expected).is_err());
+    assert!(owner.genesis_authentication.is_none());
+    store.write_block_index(0, slot.start, slot.length).unwrap();
+    owner.authenticate(&view, &header, &expected).unwrap();
+    assert!(SharedSignedBlock::ptr_eq(
+        owner.genesis_authentication.as_ref().unwrap().genesis(),
+        &signed
+    ));
+    store
+        .write_block_index(0, slot.start + 1, slot.length)
+        .unwrap();
+    assert!(owner.recheck(&view, &header, &expected).is_err());
+    store.write_block_index(0, slot.start, slot.length).unwrap();
+    owner.recheck(&view, &header, &expected).unwrap();
+    drop(signed);
+    drop(owner);
+    assert_eq!(pool.reserved_bytes(), baseline);
+}
+
+#[test]
+fn successor_context_metered_retry_acquires_genesis_after_parent_receipt_refusal() {
+    let _retirement = crossbeam_epoch::pin();
+    let chain = chain_at_height_three();
+    let (header, expected) = context(&chain, 4_000);
+    let view = chain.state().view();
+    let pool = view.execution_budget();
+    let mut donor = ParentServicePreparation::default();
+    donor.prepare(&view, 3).unwrap();
+    let mut owner = SuccessorContextPreparation::default();
+    owner.adopt_parent(&donor);
+    let held = pool
+        .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())
+        .unwrap();
+    assert!(matches!(
+        owner.authenticate(&view, &header, &expected),
+        Err(ExecutionAttemptError::Deferred(_))
+    ));
+    assert!(!owner.parent.as_ref().unwrap().complete);
+    assert!(owner.offered_genesis_len.is_some());
+    assert!(owner.genesis_authentication.is_none());
+    drop(held);
+
+    // The budget began after the offer. The successor must now use the normal codec.
+    norito::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 128),
+        || owner.authenticate(&view, &header, &expected),
+    )
+    .unwrap();
+    assert!(
+        owner
+            .genesis
+            .as_ref()
+            .unwrap()
+            .acquisition
+            .bytes_for_test()
+            .is_some()
+    );
+    assert!(!SharedSignedBlock::ptr_eq(
+        owner.genesis_authentication.as_ref().unwrap().genesis(),
+        donor.completed_genesis().unwrap().1.block()
+    ));
+    owner.adopt_parent(&donor);
+    owner.authenticate(&view, &header, &expected).unwrap();
+    assert!(
+        owner
+            .genesis
+            .as_ref()
+            .unwrap()
+            .acquisition
+            .bytes_for_test()
+            .is_some()
     );
 }
 

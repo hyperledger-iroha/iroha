@@ -28,6 +28,12 @@ impl<K: mv::Key, V: mv::Value> ChildWrites for mv::storage::DeferredTransaction<
     }
 }
 
+impl<K: mv::Key, V: mv::Value> ChildWrites for mv::storage::ValueTransaction<'_, '_, K, V> {
+    fn touched_rows(&self) -> usize {
+        self.touched_entries().count()
+    }
+}
+
 impl<K, V, P> ChildWrites for StorageTransaction<'_, K, V, Prepaid<P>>
 where
     K: mv::Key,
@@ -45,7 +51,7 @@ impl<V: mv::CellValue, C: Send + Sync + 'static> ChildWrites for CellTransaction
     }
 }
 
-impl ChildWrites for TriggerSetTransaction<'_> {
+impl ChildWrites for TriggerSetTransaction<'_, '_> {
     fn touched_rows(&self) -> usize {
         self.family_write_touch_count_for_testing()
     }

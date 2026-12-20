@@ -2311,10 +2311,10 @@ test("getSorafsPinManifestTyped rejects and cancels unread 404 bodies", async ()
 });
 
 test("registerSorafsPinManifest posts only an exact canonical V1 transaction", async () => {
-  const signedTransaction = Buffer.from([0x01, 0xde, 0xad, 0xbe, 0xef]);
+  const signedTransaction = Buffer.from(submissionVector.signed_transaction_versioned_hex, "hex");
   const admission = {
     status: "submitted",
-    tx_hash_hex: "d".repeat(64),
+    tx_hash_hex: submissionVector.signed_transaction_hash_hex,
     manifest_digest_hex: "b".repeat(64),
   };
   let captured = null;

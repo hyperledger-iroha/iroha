@@ -3369,8 +3369,8 @@
       "symbol": "Self::ScExecuteSubmitBallot | Self::RegisterRuntimeObligation | Self::CompleteRuntimeObligation | Self::PresentX509 => &[s::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION]"
      },
      {
-      "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-      "symbol": "if operation_tag == ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509 {"
+      "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
+      "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
      }
     ]
    },
@@ -5062,7 +5062,10 @@
       "path": "crates/kotodama_surface/src/builtins.rs",
       "symbol": "Self::ScExecuteSubmitBallot | Self::RegisterRuntimeObligation | Self::CompleteRuntimeObligation | Self::PresentX509 => &[s::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION]"
      },
-     {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT => {"}
+     {
+      "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
+      "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
+     }
     ]
    },
    "routes": ["zk.vote.tally"],
@@ -5395,8 +5398,7 @@
    "routes": ["governance.parliament.attempt.draft", "governance.parliament.attempt.read"],
    "sdk": {
     "rust": [
-     {"path": "crates/iroha/src/client.rs", "via": ["type_name"]},
-     {"path": "crates/iroha_cli/src/sccp/governance.rs", "via": ["type_name"]}
+     {"path": "crates/iroha/src/client.rs", "via": ["type_name"]}
     ],
     "kotlin_java_android": [
      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/ParliamentApiV1.java", "via": ["wire_id"]},
@@ -5482,8 +5484,7 @@
     "rust": [
      {"path": "crates/iroha/src/client.rs", "via": ["type_name"]},
      {"path": "crates/iroha_cli/src/gov/parliament/member.rs", "via": ["type_name"]},
-     {"path": "crates/iroha_cli/src/gov/parliament/test_context.rs", "via": ["type_name"]},
-     {"path": "crates/iroha_cli/src/sccp/governance.rs", "via": ["type_name"]}
+     {"path": "crates/iroha_cli/src/gov/parliament/test_context.rs", "via": ["type_name"]}
     ],
     "kotlin_java_android": [
      {"path": "java/iroha_android/src/main/java/org/hyperledger/iroha/android/client/ParliamentApiV1.java", "via": ["wire_id"]},
@@ -8300,7 +8301,10 @@
      "instruction": "zk::SubmitBallot",
      "host": "accepted",
      "evidence": [
-      {"path": "crates/iroha_core/src/smartcontracts/ivm/host.rs", "symbol": "ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT => {"}
+      {
+       "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
+       "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT, ) => Some(Self::SubmitBallot),"
+      }
      ]
     },
     {
@@ -8310,8 +8314,8 @@
      "host": "accepted",
      "evidence": [
       {
-       "path": "crates/iroha_core/src/smartcontracts/ivm/host.rs",
-       "symbol": "if operation_tag == ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509 {"
+       "path": "crates/iroha_core/src/smartcontracts/ivm/host/instruction_bridge.rs",
+       "symbol": "( AbiV1 | AbiV1RuntimeLifecycle, syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509, ) => Some(Self::PresentX509),"
       }
      ]
     }
@@ -12051,6 +12055,13 @@
     },
     {"token": "parliament_registration", "path": "crates/iroha_parliament_ballot/src/registration.rs", "count": 1, "route": "definition"},
     {
+     "token": "parliament_registration",
+     "path": "crates/iroha_parliament_ballot/src/wallet/local.rs",
+     "count": 1,
+     "route": "not_admission",
+     "note": "The local wallet verifies a newly prepared or recovered credential registration before returning the instruction. The registration ledger independently checks freshness and verifies the proof on admission."
+    },
+    {
      "token": "pgc_bootstrap",
      "path": "crates/iroha_core/src/executor/attachment_custody/pgc_bootstrap.rs",
      "count": 1,
@@ -13023,7 +13034,7 @@
    {
     "product": "voting",
     "owner_paths": ["crates/iroha_core/src/governance"],
-    "census": {"blake2b": 8, "iroha_hash": 9},
+    "census": {"blake2b": 9, "iroha_hash": 9},
     "native": [
      {
       "role": "governance hash scheme",
@@ -14508,6 +14519,12 @@
    },
    {
     "family": "kotlin_java_android",
+    "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/AnonymousBallotWalletV1.kt",
+    "product": "voting",
+    "symbols": ["startBallot"]
+   },
+   {
+    "family": "kotlin_java_android",
     "path": "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/ClientConfig.kt",
     "product": "confidential_assets",
     "symbols": ["toConfidentialAssetToriiClient"]
@@ -14762,6 +14779,7 @@
     "product": "voting",
     "symbols": ["getAnonymousBallotBoard", "getAnonymousParliamentAttempt", "submitAnonymousBallot"]
    },
+   {"family": "swift", "path": "IrohaSwift/Sources/IrohaSwift/AnonymousBallotWalletV1.swift", "product": "voting", "symbols": ["startBallot"]},
    {
     "family": "swift",
     "path": "IrohaSwift/Sources/IrohaSwift/ConfidentialNote.swift",
@@ -15179,7 +15197,8 @@
      "normalizeParliamentAttemptDraftResponseV1",
      "normalizeParliamentAttemptReadResponseV1",
      "normalizeParliamentTransitionDraftResponseV1",
-     "parliamentAttemptReadPathV1"
+     "parliamentAttemptReadPathV1",
+     "prepareBallot"
     ]
    },
    {
@@ -15212,6 +15231,7 @@
     "product": "voting",
     "symbols": ["getAnonymousBallotBoard", "getAnonymousParliamentAttempt", "submitAnonymousBallot"]
    },
+   {"family": "javascript", "path": "javascript/iroha_js/src/anonymousBallotWallet.js", "product": "voting", "symbols": ["prepareBallot"]},
    {
     "family": "javascript",
     "path": "javascript/iroha_js/src/axt.js",
@@ -16220,6 +16240,7 @@
     "product": "voting",
     "symbols": ["get_anonymous_ballot_board", "get_anonymous_parliament_attempt", "submit_anonymous_ballot"]
    },
+   {"family": "python", "path": "python/iroha_torii_client/anonymous_ballot_wallet.py", "product": "voting", "symbols": ["start_ballot"]},
    {
     "family": "python",
     "path": "python/iroha_torii_client/client.py",

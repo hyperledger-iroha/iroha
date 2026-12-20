@@ -2837,6 +2837,44 @@ fn float_roundtrip() {
     let decoded: f64 = decode_from_bytes(&bytes).unwrap();
     assert_eq!(f64_val, decoded);
 }
+
+#[test]
+fn exact_vec_uses_precharged_storage_and_reports_capacity_overflow() {
+    let bytes = size_of::<[u32; 3]>();
+    let (_, usage) = with_decode_limits_measured(DecodeLimits::new(0, 0, 0, bytes, 1), || {
+        reserve_decode_allocation(bytes).unwrap();
+        let values = try_exact_vec::<u32>(3).unwrap();
+        assert!(values.is_empty());
+        assert_eq!(values.capacity(), 3);
+        assert_eq!(try_exact_vec::<u32>(0).unwrap().capacity(), 0);
+        assert_eq!(try_exact_vec::<()>(3).unwrap().capacity(), usize::MAX);
+        assert!(matches!(
+            try_exact_vec::<u8>(usize::MAX),
+            Err(Error::AllocationFailed { bytes }) if bytes == limit_to_u64(usize::MAX)
+        ));
+    });
+    assert_eq!(usage.total_allocated_bytes(), bytes);
+}
+
+#[test]
+fn owned_string_charges_only_the_validated_payload_and_keeps_exact_capacity() {
+    for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+        let _layout = WireLayoutGuard::enter(layout);
+        for text in ["", "a", "東京🦀"] {
+            let mut bytes = Vec::new();
+            serialize_to_buffer(&text, &mut bytes).unwrap();
+            let limits = DecodeLimits::new(0, text.len(), 0, text.len(), 1);
+            let (result, usage) =
+                with_decode_limits_measured(limits, || String::decode_from_slice(&bytes));
+            let (owned, used) = result.unwrap();
+            assert_eq!(used, bytes.len());
+            assert_eq!(owned, text);
+            assert_eq!(owned.capacity(), text.len());
+            assert_eq!(usage.total_allocated_bytes(), text.len());
+        }
+    }
+}
+
 #[test]
 fn string_roundtrip() {
     let value = String::from("norito");

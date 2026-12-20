@@ -7,7 +7,7 @@ mod archive_tests;
 #[path = "exposure_budget_tests.rs"]
 mod budget_tests;
 #[path = "exposure_ranges.rs"]
-mod ranges;
+pub(super) mod ranges;
 #[cfg(test)]
 #[path = "exposure_restart_tests.rs"]
 mod restart_tests;

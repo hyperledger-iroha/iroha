@@ -169,7 +169,7 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
-        self.assertEqual(len(names), 691)
+        self.assertEqual(len(names), 694)
 
     def test_authenticated_epoch_schedule_stays_in_exact_boundary_census(self):
         owner, = (row for row in inventory.NATIVE_CORE_TEST_OWNERS
@@ -347,6 +347,7 @@ class NativeInventoryTests(unittest.TestCase):
             'native publication custody': (
                 ('sumeragi/executor.rs', 'sumeragi/executor_publication_tests.rs', 'publication_tests', 'sumeragi::executor::publication_tests'),
                 (
+                    'kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope',
                     'published_execution_result_binds_the_original_header_and_body_digest',
                     'original_worker_world_cut_physical_allocator_refusal_retains_tail_and_publication',
                     'replay_completion_retirement_keeps_exact_source_and_original_pool_retry',
@@ -427,6 +428,7 @@ class NativeInventoryTests(unittest.TestCase):
                 ('sumeragi/epoch_beacon/producer/tests.rs', 'sumeragi/epoch_beacon/producer/execution_tests.rs', 'execution_tests', 'sumeragi::epoch_beacon::producer::tests::execution_tests'),
                 (
                     'sccp_panel_draw_reads_the_original_pulse_at_its_actual_carrying_height',
+                    'sccp_native_g0_seats_the_parent_electorate_only_at_term_without_due_work',
                     'pending_parliament_slots_create_no_native_control_demand_and_never_block_unrelated_work',
                     'npos_boundary_pulse_stays_mandatory_with_or_without_pending_parliament_slots',
                 )),
@@ -745,6 +747,7 @@ class NativeInventoryTests(unittest.TestCase):
                 'an_anchor_the_node_has_not_applied_is_never_a_verdict',
             )),
             ('native lane original execution and first Prepare custody', 'sumeragi/lanes/executor.rs', 'sumeragi/lanes/executor/native_decode_tests.rs', 'native_decode_tests', 'sumeragi::lanes::executor::native_decode_tests', (
+                'live_and_recovered_lane_admission_agree_at_committed_closing_anchor',
                 'signed_four_validator_lane_execution_refusal_never_caches_invalid_or_publishes',
                 'anchor_read_refusal_retains_original_lane_body_until_capacity_returns',
                 'signed_four_validator_lane_recovery_keeps_available_phase_and_exact_original_owners',

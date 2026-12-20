@@ -2687,7 +2687,8 @@ export function _inspectStockWalletPayloadV1(signable, assetDefinitionId, maxAmo
     if (destination.algorithm !== "ml-dsa") {
       fail(UNSUPPORTED_ALGORITHM, "Stock payout owner must use ML-DSA-65");
     }
-  } else if (!["SettleGameSessionV1", "OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitGameCheckpointV1"].includes(operation)) {
+  } else if (!["SettleGameSessionV1", "OpenGameSessionV1", "JoinGameSessionV1", "StartGameSessionV1", "CommitGameCheckpointV1",
+    "AdvanceGameDeadlineV1", "ExpireGameSessionV1", "ChallengeGameSessionV1", "CommitGameInputsV1", "RevealGameInputsV1"].includes(operation)) {
     fail(UNSUPPORTED_INSTRUCTION, "Unsupported Stock wallet operation");
   }
   const instruction = decodeGameInstructionArchiveV1(archive, destination);

@@ -45,10 +45,9 @@
 //! its outcome. The proposer's selection and block validation count with the same budget,
 //! so a block its proposer built always fits.
 //!
-//! TODO(design §3.6 "Capacity rule", `iroha_data_model::parameter::parliament_ballot`): the
-//! reserved ballot slots and wire bytes are not yet subtracted from the block's ordinary
-//! input-count and wire limits. Publication and restore check outstanding capacity
-//! commitments in [`super::ballot_capacity`].
+//! The global proposer offers the reserved ballot prefix before ordinary work. Each
+//! selected ballot occupies one Network slot and the complete entrypoint wire reservation.
+//! Received blocks remain subject to the actual proof budget regardless of their order.
 
 use std::cell::OnceCell;
 
@@ -67,7 +66,7 @@ use iroha_parliament_ballot::{
 };
 use mv::storage::StorageReadOnly;
 
-use super::world_pass::committed_ballot_parameters;
+use super::world_pass::{AnonymousPassWorldErrorV1 as PassError, committed_ballot_parameters};
 use crate::state::{StateTransaction, parliament_anonymous_tables::store_board};
 
 /// What block execution recorded for one valid anonymous-ballot input.
@@ -248,7 +247,7 @@ pub(crate) enum BallotBudgetErrorV1 {
         /// `B_bytes`.
         limit: u64,
     },
-    /// The node could not decode an envelope or encode a context with its own resources.
+    /// The node could not read the parent policy, decode an envelope or encode a context.
     #[error("the node cannot size an anonymous-ballot input: {0}")]
     Unavailable(AnonymousBallotCodecErrorV1),
 }
@@ -298,15 +297,43 @@ pub(crate) struct BallotBlockBudgetV1 {
 }
 
 impl BallotBlockBudgetV1 {
+    /// The guaranteed offer of the honest proposer. No shorter-than-maximum proof
+    /// may consume an additional slot ahead of unrelated work. Block validation
+    /// independently accounts for the actual bytes of every included input.
+    pub(crate) fn for_proposal(mut self) -> Self {
+        self.reservations =
+            iroha_data_model::governance::anonymous_ballot::reserved_ballot_slots_v1(
+                self.reservations,
+                self.bytes,
+            );
+        self
+    }
+
+    /// Maximum number of current offers, capped using the worst-case per-call input.
+    pub(crate) fn proposal_slots(self) -> usize {
+        usize::try_from(self.for_proposal().reservations)
+            .expect("at most eight ballot reservations")
+    }
+
     /// The budget of a block whose parent commits `parameters`: their `gov.parliament_ballot`
     /// value, or the default while none is committed.
     ///
     /// # Errors
     /// [`BallotBudgetErrorV1::Policy`] for a committed value that does not decode or is out
-    /// of range.
+    /// of range. An unfinished policy read is local unavailability.
     pub(crate) fn of(parameters: &Parameters) -> Result<Self, BallotBudgetErrorV1> {
-        let ballot = committed_ballot_parameters(parameters).map_err(|_| {
-            BallotBudgetErrorV1::Policy("gov.parliament_ballot does not decode or is out of range")
+        let ballot = committed_ballot_parameters(parameters).map_err(|error| match &error {
+            PassError::Policy(_) => BallotBudgetErrorV1::Policy(
+                "gov.parliament_ballot does not decode or is out of range",
+            ),
+            PassError::Execution(original) if let Some(refusal) = original.decode_refusal() => {
+                BallotBudgetErrorV1::Unavailable(AnonymousBallotCodecErrorV1::DecodeUnavailable(
+                    refusal.clone(),
+                ))
+            }
+            other => BallotBudgetErrorV1::Unavailable(AnonymousBallotCodecErrorV1::Codec(
+                other.to_string(),
+            )),
         })?;
         Ok(Self {
             reservations: ballot.max_verification_reservations_per_block,

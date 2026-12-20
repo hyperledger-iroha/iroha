@@ -198,7 +198,11 @@ async fn exercise(mode: Mode) -> Result<()> {
         } = &mode
         {
             let funded = [account(&drivers[0]), account(&drivers[1]), wallet.account()];
-            return custody::builder(&funded, Some(&account(key)), Some(&account(&payer)));
+            return Pricing::DeferredDesktop.configure(custody::builder(
+                &funded,
+                Some(&account(key)),
+                Some(&account(&payer)),
+            )?);
         }
         game_network_builder(&accounts)
     })?;
@@ -237,7 +241,7 @@ async fn exercise(mode: Mode) -> Result<()> {
                 gameplay,
                 exchange,
                 &drivers[1],
-                entry::Evidence::Keyed(&deployment),
+                entry::Evidence::Keyed(&deployment, Pricing::Standard),
                 true,
             ))
             .await?
@@ -256,7 +260,12 @@ async fn exercise(mode: Mode) -> Result<()> {
         if schedule == Schedule::PqNpos {
             pq_beacon::verify(&deployment, CHECKPOINT)?;
         }
-        let audit = Box::pin(payout::Audit::at_checkpoint(&network, &source)).await?;
+        let audit = Box::pin(payout::Audit::at_checkpoint(
+            &network,
+            &source,
+            Pricing::Standard,
+        ))
+        .await?;
 
         let layers: Vec<_> = network
             .config_layers()

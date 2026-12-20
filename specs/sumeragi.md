@@ -128,6 +128,7 @@ and wire definitions below describe that candidate, not a claim of release or li
    |---|---|---|
    | Sumeragi kinds `0x01`–`0x05`; RS16 statements | `DST_SIG` | `SHA-256(P)`, allowlist only |
    | Consensus-key proof of possession | w3f transcript | `H("iroha:bls:pop:v1" ‖ pk)` |
+   | Parliament candidate testing consent ([§12.3](parliament_private_ballot_design.md#123-shipping-under-the-live-upgrade-foundation)) | w3f transcript | `PARLIAMENT_CANDIDATE_ACTIVATION_SIGNATURE_DOMAIN_V1` followed by the canonical Norito plan. Verify four individual signatures in roster order. |
    | P2P handshake and relay digests; Torii finality attestation; block-header signatures; `SignatureOf`; genesis signature; consensus-key lifecycle certificates; private settlement; jurisdiction; BLS account controllers; SoraFS | w3f transcript (unchanged) | unchanged bytes |
 
    Only the consensus API hashes under `DST_SIG`, so no signature obtained in another context (a
@@ -2108,7 +2109,9 @@ releasing it needs a durable lock at a higher view, and no honest member holds o
 
 When a durable record permits release of one unapplied body, the file store marks
 unfinished physical reads matching the height, block hash and removed file identity
-under the same operation lock as removal. New reads of that name wait for the
+under the same operation lock as removal, before syncing the directory. A failed
+sync leaves that notification in force. The retry must sync even if the name is
+now absent. New reads of that name wait for the
 released descriptors to close. The interrupted reads discard their partial bytes
 and check committed storage with their original authority. If neither store has
 the body, Serve stays silent and Fetch can request it from peers. A missing file
@@ -4008,6 +4011,19 @@ row commitment must match. Only that exact verified reconstruction can become im
 `AvailableBody`. A portable proof reader may use `verify_availability` and `verify_payload`
 with caller-owned scratch; those borrowed checks cannot manufacture native custody.
 
+**Native row scheduling.** The node's availability worker can share the State pipeline
+pool for independent row digests and individual BLS signature checks. It verifies the
+manifest signature before scheduling row signatures. For tables of at least six rows,
+the worker joins up to 32 indices at a time in fixed stack storage. Authoring and
+restoration use the same schedule for hashes when the codeword spans at least 256 KiB.
+Missing results are computed locally. The caller consumes results and reports the
+first error in signed index order. Signing and its retry prefix stay sequential.
+The Core event loop, owners without a pool, nested worker calls and ML-DSA signature
+checks run serially. Native and caller-funded verifiers can borrow a parsed BLS point
+from their own proof-of-possession credentials only for a byte-identical public key.
+Every signature still undergoes individual verification. Scheduling leaves the signed
+layout, frame, original allocation owner, row quorum and custody checks unchanged.
+
 **Worker and persistence contract.**
 
 1. `AuthorPayload` retains the original funded nonempty builder payload and exact header/config.
@@ -4237,10 +4253,23 @@ nondeterministic executor at one honest node (only that node may halt) · F22 id
 retry intervals (zero committed idle heights, bounded live memory) · F23 `n ∉ {3f+1}` (5, 6, 8) with `f` Byzantine and
 partitions · F24 rotates each corruption, deletion and forged-parent slot through
 4, 7, 5 and 22 members over four eight-seed cycles. It exercises injected
-safety-record corruption (that node halts, others continue); record
-deletion (that key is unanchored until its probe succeeds), including two simultaneous
-deletions at `n = 7` during a 10× delay spike with exactly five other members available
-to answer probes (MS31c, MS31d, seed 1); record deletion together with Kura
+safety-record corruption and forged parents. On the first restart after the crash,
+O-HALT requires the targeted Core to report `SafetyRecordCorrupt` or
+`SafetyRecordInconsistent`, respectively, with the retained tip unchanged. A
+later halt cannot satisfy this check. The other members must continue to make
+progress. For R5, truncate the crashed replica's block
+store to the height immediately below its durable parent certificate. The record
+must then be two heights above the retained tip. A one-block cut can instead
+exercise R4 or leave an older record outside the restart path. The simulator
+models a proposal reservation without a successful signature for this fault.
+An existing proposal signature authenticates the original parent. Seed 10
+checks that retaining it after the parent changes fails the earlier R1 check.
+For each lost record, the targeted machine and instance must restart unanchored
+before any probe reply and finish running with the key anchored. Seed 25 checks
+both conditions independently of the remaining quorum's progress. Seed 1 deletes
+two records simultaneously at `n = 7` during a 10× delay spike with exactly five
+other members available to answer probes (MS31c, MS31d).
+Other cases include record deletion together with Kura
 tail loss of up to 40 heights (whole-volume restore that excludes records) under the F8 / MS10a
 adversary; key reinstallation (all instances `Absent`); a dataspace instance created after key
 installation, whose record is later deleted; the key store (with its installation log) restored
@@ -4386,9 +4415,16 @@ changed custody and incomplete native accounting are gate errors, never kills.
 | MS31c | `on_status` — answers probes while a configured key is unanchored or abstaining | `det_s31c_abstaining_node_does_not_answer`: Y has an `Absent` record (unanchored); X's probe → Y sends no `Status` with `echo`; after Y is anchored and past `abstain_below` → it answers | F24 with two simultaneous deletions | O-SIGN, O-AGR |
 | MS31d | `on_status` — counts every `Status` from a member of `C_{t'+2}` as a probe reply for its sender (`echo` not required) | `det_s31d_stale_status_is_not_a_reply`: X's record deleted; a `Status` Y sent before X's crash (height ≤ t'+1) arrives late, Y's fresh reply reports t'+2 → X stays unanchored | F24 + F10 | O-SIGN, O-AGR |
 | MS31e | `on_status` step 1 — the echo signature is not verified (a reply counts for the key its `Echo` names) | `det_s31e_echo_signature`: n=4 (W, X, Y honest; Z harness-Byzantine, leader of (t+3, 0)); X Prepared B at (t+3, 0), then lost its record and its Kura above t; W and Y are in round t+3; X restarts at tip t; Z sends X, with X's nonce, echoes that name W and Y, report height t+1 and carry Z's signature, plus its own valid echo → X stays unanchored; X syncs to t+2; Y's valid echo (height t+3) reaches X only relayed by Z, W's directly → X anchors at t' = t+2 (a relayed signed echo counts) and never Prepares Z's twin B′ at (t+3, 0) | F24 with forged, replayed and relayed echoes | O-SIGN, O-AGR |
+| MS31f | F24 allows but does not require the corrupt record to halt the targeted replica | `det_s31f_f24_requires_the_corrupted_record_to_halt_on_restart`: seed 0 omits only the corrupt record. O-HALT must detect the missing `SafetyRecordCorrupt` outcome even if the other members progress | deterministic | O-HALT |
+| MS31g | F24 skips the unanchored state at restart | `det_s31g_f24_requires_unanchored_restart_after_record_deletion`: seed 25 omits only the deletion. An intact record must fail the restart check. | deterministic | O-SIGN |
+| MS31h | F24 skips recovery of the targeted replica | `det_s31h_f24_requires_the_deleted_replica_to_recover`: seed 25 omits only the restart. Three validators still make progress while the fourth remains offline. | deterministic | O-LIVE |
 | MS32a | `restore` step 2 — R5 commits `parent_commit_qc` without verifying it | `det_s32a_r5_forged_parent_qc`: record at t+2 (valid checksum) whose `parent_commit_qc` does not verify under `C_{t+1}` → `Halt(SafetyRecordInconsistent)`, no commit | F24 forged record parent + F26 Byzantine responders at R5 | expects `Halt` |
 | MS32b | `restore` step 3 — R6 classified as R3 | `det_s32b_store_behind_record`: record at t+5 with a Commit (lock) at (t+5, v); Kura at t; restart → X signs nothing below t+5 and resumes at t+5 with the lock | F27 Kura tail loss | O-SIGN, O-AGR |
 | MS32c | `on_body` (§6.9 rule 6) — the parent-link check of the `pending_apply` flush deleted | `det_s32c_r5_block_not_extending_tip`: R5 with a harness-valid CommitQC(t+1) whose block's parent is not the local tip (simulated block-store corruption) → `Halt(SafetyRecordInconsistent)` when the body arrives, no `CommitBlock` | — | expects `Halt` |
+| MS32d | F24 allows but does not require the forged record parent to halt the targeted replica | `det_s32d_f24_requires_the_forged_parent_to_halt_on_restart`: seed 2 omits only the forged record parent. O-HALT must detect the missing `SafetyRecordInconsistent` outcome even if the other members progress | deterministic | O-HALT |
+| MS32e | F24 always drops one block before forging the parent | `det_s32e_f24_restarts_from_the_forged_parent_at_r5` checks the retained tip, parent height, forged hash and durable encoding before restart. Seed 2 leaves height 13 at R4 after a one-block cut. | deterministic | R5 |
+| MS32f | F24 keeps a successful proposal signature bound to the old parent | `det_s32f_f24_distinguishes_proposal_corruption_from_parent_recommit` checks both R1 outcomes at seed 10. The reservation retains all voting constraints and reaches the parent check. | deterministic | R1, R5 |
+| MS32g | F24 checks the halt only at the end of the run | `det_s32g_f24_rejects_a_halt_only_on_a_later_restart` delays the seed 2 forgery until a second restart. The first restart with the genuine parent must fail the scenario even if the second one halts. | deterministic | O-HALT |
 | MS33a | fake driver record store — one file per instance for all keys | `det_s33_key_rotation_restart` (a): rotation K1 → K2 at h_new, restarts at h_new − 1 and h_new → each key keeps its own record, no halt, no double signature | F28 | O-SIGN, O-HALT |
 | MS33b | `enter_height` — `signer` = the first configured key, regardless of membership in `C_h` | `det_s33_key_rotation_restart` (a): X signs at h_new with K2, never with K1 | F28 | O-SIGN, O-LIVE |
 | MS33c | `restore` — keys classified against the pre-R5 tip rather than the advanced tip | `det_s33_key_rotation_restart` (b): one authenticated committee, K1 retired after its real height-t+1 round, active K2 with a real record at t+2; truncate the store to t and retain both original records → start in round t+2 from K2's record, exactly one `CommitBlock` for t+1, the tip never moves back | F28 with R4/R5 splits | O-AGR, O-SIGN |
@@ -4413,7 +4449,7 @@ changed custody and incomplete native accounting are gate errors, never kills.
 | MS56 | Safety envelope accepts another consensus suite or certified-result contract identity | `det_s56_safety_record_refuses_other_protocol_identity`: a checksummed foreign envelope is refused without reinterpretation | — | O-SIGN |
 | MS57 | Restart skips verification of retained or nested QCs and TCs | `det_s57_restart_verifies_every_retained_certificate`, `det_s57_recommit_refuses_unverified_retained_lock_before_advancing_tip`: every corrupted retained/nested certificate refuses startup before installing a lock or advancing the tip | — | O-CERT, O-SIGN |
 | MS58 | Skip aggregation retry from retained verified input votes | `det_aggregation_refusal_retains_verified_votes_without_certificates`: recovery of the local backend permits an exact-quorum QC or TC on the bounded retry cadence | — | O-LIVE, O-CERT |
-| MS59 | RS16 authoring substitutes a signature after local refusal | `det_signing_refusal_manifest_retains_original_request`, `det_signing_refusal_row_retains_completed_signatures`: no completed body appears and the identical original request resumes | — | O-SIGN |
+| MS59 | RS16 authoring substitutes a signature after local refusal | Both `det_signing_refusal_manifest_retains_original_request` and `det_signing_refusal_row_retains_completed_signatures` must detect loss of the original refusal. The baseline resumes the identical request and preserves completed signatures. | — | O-SIGN |
 | MS60 | Skip reserved local signature retry on the rebroadcast cadence | `det_signing_refusal_proposal_preserves_reservation_without_publication`, `det_signing_refusal_timeout_preserves_original_high_qc_on_retry`: backend recovery resumes only the identical reserved preimage on a due tick | — | O-LIVE, O-SIGN |
 | MS61 | General Status admission suppresses a probe retry after refused Echo signing | `det_signing_refusal_echo_does_not_consume_rate_limit`: refusal consumes no successful-Echo allowance, identical retry succeeds and subsequent successful sends remain rate-limited | — | O-LIVE |
 | MS62 | A retained earlier-view Timeout suppresses current-view signing retry | `det_signing_refusal_current_timeout_retries_with_prior_timeout_retained`: the current reserved Timeout retries despite an earlier successful Timeout | — | O-LIVE, O-SIGN |
@@ -4879,6 +4915,9 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC274 | Kura publication releases notify before enclosing original State owners retire | `original_kura_partial_refusal_callbacks_follow_all_state_siblings`, `original_kura_success_callbacks_follow_all_state_siblings`, `original_kura_unwind_callbacks_follow_all_state_siblings` | Partial acquisition, completion and unwind release actual Kura fences into four original fixed batches. Callbacks run only after the actual State fences and effect writers are free; exact original waits, empty-batch behavior, finite-pool refund and borrowed Kura identity remain checked. |
 | HC345 | Queue acquires SCCP committed history for ordinary nonexempt inputs | `ordinary_sccp_admission_needs_no_history_but_exempt_shapes_bind_original_time` | Ordinary fee-paying work and absent SCCP grant no exemption and need no SCCP history. An actual exempt shape with SCCP present still rejects missing original committed time before eligibility or custody. |
 | HC348 | Lane registry retirement or recovery releases original-pool callbacks under the registry lock | `original_runtime_opening_explicit_retirement_refunds_after_registry_unlock`, `original_runtime_opening_applied_retirement_refunds_after_registry_unlock`, `original_runtime_opening_recovery_refunds_after_registry_unlock`, `original_runtime_retirement_refunds_after_registry_and_runner_unlock` | Genuine signed openings retain their original bytes and refusal owners. Explicit retirement, applied-set retirement and successful recovery notify only after every registry/store guard retires; exact original State-pool refunds can reenter the registry and enclosing runner safely. |
+| HC863 | Restore a positive height without a signed staking policy | `staking_successor_requires_the_original_policy_even_without_positions` | Penalty processing requires the committed policy before the first deposit. |
+| HC864 | Skip the retained stake check when publishing lower staking limits | `staking_successor_share_cap_rejects_overbooked_positions` | A deposit and limit reduction in either order must leave the next penalty snapshot representable. |
+| HC865 | Ignore a limit reduced by an earlier invocation in the block | `staking_successor_pending_cap_rejects_excess_withdrawals` | A second withdrawal rolls back when the first fills the new limit. |
 | HC399 | Post-H1 root fee currency or sponsor custody replacement is permitted | `paid_root_fee_identity_updates_are_rejected_without_replacing_committed_custody` | Paid native SetParameter rejects registered replacement identities, retains the original policy and rejected-execution fee, and certified final-tip replay reproduces the exact output and balances. |
 | HC836 | Accept an execution-policy mismatch when the Nexus context matches | `keyed_genesis_refuses_local_tle_policy_drift_before_publication` | A different TLE lifetime or public provider revision must refuse the original signed genesis before publishing H1 or appending to Kura. |
 | HC837 | Commit local lane annotations in the manifest State cell | `keyed_genesis_ignores_local_lane_presentation` | Identical signed genesis must produce the same keyed H1 root and result with local descriptions, operator metadata and an explicit default shard. |
@@ -5106,6 +5145,8 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC895 | Discard a historical read on a concurrent Global append | `concurrent_append_retries_the_original_carrier_but_stable_absence_fails` | A cache miss during growth retains the exact reader. Stable absence fails and a retry must authenticate the original tip. |
 | HC896 | Leave a stale gossip position after retirement | `queue::pending_order::tests::gossip_fifo_retains_one_position_per_live_admission` | Each resident owns at most one position in the gossip FIFO. Removal releases it immediately, even before the first send. |
 | HC997 | Reuse a retired position for a concurrent resend | `gossip_retry_cannot_replace_another_position_in_the_same_poll` | One poll consumes only its sampled admission identities. A retry remains available for a subsequent poll. |
+| HC1006 | Dispatch against a superseded State publication | `gossip_dispatch_rechecks_original_publication_before_each_target` | Each transport handoff requires the original stable publication covering route, visibility and target selection. |
+| HC1007 | Transfer a prepared frame to a later admission of the same hash | `gossip_dispatch_and_delayed_retry_cannot_adopt_same_hash_readmission` | Dispatch checks the original Queue incarnation. Delayed retries schedule only that admission. |
 | HC259 | Global and routing-lane selection includes future signed inputs | `proposer_clock_selection_retains_future_signed_inputs_until_the_exact_time`; `lane_proposer_clock_selection_preserves_future_inputs_and_resumes_after_advance` | A valid queued input one millisecond ahead of the injected proposer clock remains resident and unselected; advancing to its exact time selects its unchanged identity, and rewinding withholds it again. |
 | HC260 | Publish an original canonical payload before its proposer clock boundary | `proposer_clock_retains_final_input_and_canonical_output_until_due`; `proposer_clock_retains_certified_lane_floor_and_completed_original` | Genuine signed Queue inputs and certified lane ranges wait through canonical assembly and completed output reuse. Advancing the injected clock releases the same original backing; rewinding withholds it again. `clock_ahead_payload_retries_without_another_queue_notification` separately checks the actual scheduler's timed retry with no new input. |
 | HC264 | Routing lane builder collapses a clock wait into an empty answer | `sumeragi::lanes::executor::tests::future_only_lane_work_retries_without_an_empty_answer_or_new_traffic` | Future-only work yields a local retry and no empty callback. Advancing the injected clock lets the unchanged queue source produce the same signed transaction without another admission event. |
@@ -5395,6 +5436,7 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC808 | Anonymous tables restore accepts a due index the attempts and boards do not give | `governance::parliament_anonymous::world_tests::restore_accepts_exactly_the_tables_the_reducer_produces` | The due index lists exactly the nonterminal attempts with their boards; any other index refuses the cut, so listing reads at most `K` attempts |
 | HC809 | Keepalive exemption at execution ignores the block's own governance pass | `smartcontracts::isi::sccp::fees::tests::a_keepalive_is_exempt_exactly_when_parliament_or_sccp_makes_it_due` | A keepalive that the block's applied Parliament work alone makes due is fee-exempt (K3), as admission predicted |
 | HC810 | Parliament's next-governance-progress time omits the height-progress ticket | `governance::parliament_anonymous::world_pass::tests::the_next_due_time_is_the_earliest_time_parliament_work_falls_due` | While a generation awaits a slot ahead, the keeper wakes at the parent's time plus the committed cadence |
+| HC1008 | Spend the global ballot scan on a saturated ordinary prefix | `queue::pending_order::tests::global_partitions_advance_independently_through_a_saturated_prefix` | The fresh global proposer samples both partitions inside one bounded window. Ordinary churn cannot hide verified ballots or reset their scan. |
 | HC812 | Anonymous ballot budget charges no verification reservation for a ballot input | `governance::parliament_anonymous::ballot_input::tests::a_charge_that_does_not_fit_takes_nothing` | A block carries at most `B_work` ballot inputs of the `gov.parliament_ballot` value its parent commits, whatever their bytes; block validation and the proposer's offer count with this one charge |
 | HC813 | Anonymous ballot queue lets a second ballot claim a pending `(scope, nullifier)` | `queue::anonymous_ballots::tests::an_identity_has_one_verified_pending_holder_until_its_carrier_leaves` | A verified pending ballot is the one resident holder of its identity until its carrier leaves the queue, so rerandomized copies are dropped before verification and only one is offered to a proposer |
 | HC814 | Anonymous ballot route gives a ballot a lane on a global root whose selection does not install the family | `sumeragi::lanes::routing::tests::an_anonymous_ballot_routes_to_lane_zero_only_where_the_global_root_installs_the_family` | A ballot routes to lane zero only on a global root whose committed selection installs the anonymous family; every other root, and every native lane, gives it no route |
@@ -5428,6 +5470,7 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC826 | Lock-superseded release is queued with its record instead of after it is durable | `sumeragi::driver::tests::kernel::release_follows_its_lock_record` | A release is queued only when the record carrying its lock is durable; a record superseded before it was written decides nothing, so a crash never leaves this node a signer above its durable lock without the body |
 | HC827 | Autoscale opens elastic lanes beyond the global execution ceiling | `sumeragi::lanes::step::tests::scale_out_stops_at_the_global_execution_ceiling` | Scale-out never makes lane 0 and the open elastic lanes target more transactions per second than the global chain's input slots per block cadence (`specs/sumeragi_lanes.md` §6.2); the ceiling never blocks scale-in. |
 | HC828 | Skip notification to readers of a released body file | `sumeragi::bodies::tests::release_cancels_only_readers_of_the_original_file_after_republication`, `sumeragi::driver::payload_worker_tests::lock_superseded_release_preserves_pending_serve_and_fetch` | Only the interrupted read of the removed file reports absence, even after republication. Sibling and fresh reads remain valid. Serve and Fetch check committed storage before responding or requesting the body from peers. |
+| HC829 | Delay notification until directory sync succeeds | `sumeragi::bodies::tests::removal_sync_refusal_releases_only_the_unlinked_original_before_retry` | A refusal after the first unlink cancels only the original read. The next body remains readable until retry, and republication remains readable afterwards. |
 | HC838 | SR46 omits the durable refusal before publishing the halt | `sumeragi::driver::tests::kernel::contradiction_refuses_restart_until_quarantine` | A verified uncovered vote closes the shared gate and bars startup with the same key until quarantine or key replacement, even when persistence holds the halt report. |
 | HC839 | Treat a global installation as freshness for an already active lane missing from the log | `sumeragi::lanes::registry::startup_isolation_tests::missing_installation_for_an_active_lane_is_record_loss` | With a matching global record, generated key and store id, a missing installation and file for an already active incarnation still yield R2. |
 | HC985 | Native execution omits the deterministic parent/input time-floor check before CT1/CT5 | `deterministic_time_floor_rejects_before_local_clock_refusal`: a genuinely authored proposal below its parent cadence floor returns `Invalid` under a clock that would otherwise defer it; retry and certified execution preserve that verdict without State effects | Original native rejection before local clock refusal |

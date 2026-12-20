@@ -13,6 +13,7 @@ use super::fastpq_quantity_archive::{
 };
 use super::fastpq_quantity_write_plan::{QuantityWriteKey, QuantityWritePlan};
 mod commitment_journal;
+pub(super) mod ordered;
 pub use commitment_journal::{AdmittedQuantityArchive, CapturedExecWitness, CapturedQuantityEntry};
 mod source_census;
 use super::*;
@@ -236,6 +237,8 @@ impl QuantityArchivedEntry {
 /// Whole candidate facts, never an authenticated source manifest.
 #[derive(Default)]
 pub struct QuantityCandidateArchive {
+    /// Disposable lookahead for the network stage only. Never merged or sealed.
+    window: Option<ordered::Window>,
     entries: QuantityArchiveMap<QuantityArchivedEntry>,
     /// Mandatory fixed source commitments, independent of optional archive capacity.
     commitments: QuantityCommitmentJournal,
@@ -649,14 +652,18 @@ impl WorldTransaction<'_, '_> {
     /// Assign after all paired inputs passed their original checks under this same
     /// exclusive World transaction; no fallible business step follows the first write.
     pub(crate) fn assign_prechecked_quantity_balance(&mut self, id: &AssetId, value: Quantity) {
-        if self.assets.get(id).is_none() {
-            self.emit_asset_event(AssetEvent::Created(Asset::new(
-                id.clone(),
-                Quantity::zero(),
-            )));
-            self.track_asset_holder(id);
-        }
-        let value = AssetValue::new(value);
+        let Err(value) = self.assets.replace_present_balance(
+            id,
+            AssetValue::new(value),
+            self.quantity_mutation_observation.plan.as_mut(),
+        ) else {
+            return;
+        };
+        self.emit_asset_event(AssetEvent::Created(Asset::new(
+            id.clone(),
+            Quantity::zero(),
+        )));
+        self.track_asset_holder(id);
         if let Some(plan) = self.quantity_mutation_observation.plan.as_mut() {
             self.assets.write_balance(id.clone(), Some(value), plan);
         } else {
@@ -779,7 +786,9 @@ impl StateTransaction<'_, '_> {
                         .is_some_and(|definition| definition.total_quantity().is_zero())
                     && self.quantity_retirement_indexes_empty(id)
             }
-            QuantityKindInput::Transfer(value) => live(value.source) && live(value.destination),
+            // Arithmetic validation above also binds the two definition IDs
+            // and incarnations. Both legs name the same immutable lookup.
+            QuantityKindInput::Transfer(value) => live(value.source),
             QuantityKindInput::Mint(value) | QuantityKindInput::Burn(value) => live(value.balance),
         }
     }
@@ -890,10 +899,12 @@ impl StateTransaction<'_, '_> {
         &self,
         plan: &QuantityWritePlan<QuantityWriteKey, Quantity>,
     ) -> bool {
-        if !plan.lifecycles().iter().all(|(id, incarnation)| {
-            let retired = plan.ordered_projections().any(|(key, _, _)|
-                matches!(key, QuantityWriteKey::Retire(asset) if &asset.definition == id && &asset.incarnation == incarnation));
-            if retired {
+        // Both ports of a movement normally name one immutable lifecycle.
+        // Keep their individual write checks below, sharing only identical
+        // post-state lookups within this borrow.
+        if !plan.lifecycles().chunk_by(|a, b| a == b).all(|group| {
+            let (id, incarnation) = &group[0];
+            if plan.retires(id, *incarnation) {
                 self.world.asset_definitions.get(id).is_none()
                     && self.world.axt_asset_incarnations.get(id).is_none()
                     && self.quantity_retirement_indexes_empty(id)
@@ -1429,9 +1440,17 @@ impl StateTransaction<'_, '_> {
                 {
                     return Err(QuantityCaptureIssue::InvalidFacts);
                 }
+                // Resolve the shared definition once in this exclusive view.
+                // Account and balance scope are independent for each leg.
+                let source = self.quantity_balance_input(source)?;
                 let kind = QuantityKindInput::Transfer(QuantityTransferInput {
-                    source: self.quantity_balance_input(source)?,
-                    destination: self.quantity_balance_input(destination)?,
+                    source,
+                    destination: QuantityBalanceInput {
+                        definition: destination.definition(),
+                        incarnation: source.incarnation,
+                        account: destination.account(),
+                        scope: *destination.scope(),
+                    },
                     amount: &delta.amount,
                     source_before: &delta.from_balance_before,
                     source_after: &delta.from_balance_after,

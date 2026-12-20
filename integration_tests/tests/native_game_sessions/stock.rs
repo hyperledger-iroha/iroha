@@ -18,6 +18,9 @@ mod custody;
 mod entry;
 #[path = "stock/operator.rs"]
 mod operator;
+#[path = "stock/pricing.rs"]
+mod pricing;
+use pricing::Pricing;
 #[path = "stock/quote.rs"]
 mod quote;
 #[path = "../../examples/stock_pq_validator/genesis.rs"]
@@ -79,6 +82,33 @@ fn stock_gate_future_is_send() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires the isolated stock_pq_validator daemon and four peers"]
+fn ml_dsa_stock_one_xor_four_validators() -> Result<()> {
+    run_game_gate(|| async {
+        run_priced(
+            RelayWallet::Native(test_key(83)?),
+            None,
+            stringify!(ml_dsa_stock_one_xor_four_validators),
+            Pricing::OneXor,
+        )
+        .await
+    })
+}
+
+#[test]
+#[ignore = "requires a one-XOR desktop exchange and stock_pq_validator"]
+fn desktop_wallet_enters_one_xor_four_validators() -> Result<()> {
+    run_game_gate(|| async {
+        entry::run(
+            desktop_wallet()?,
+            stringify!(desktop_wallet_enters_one_xor_four_validators),
+            Pricing::OneXor,
+        )
+        .await
+    })
+}
+
+#[test]
 #[ignore = "explicit Stock gate: requires the stock_pq_validator example as TEST_NETWORK_BIN_IROHAD"]
 fn ml_dsa_stock_relayer_settles_after_restart_four_validators() -> Result<()> {
     run_game_gate(|| async {
@@ -121,10 +151,11 @@ fn desktop_wallet_settles_after_restart_four_validators() -> Result<()> {
 #[ignore = "requires the desktop wallet's private test exchange and stock_pq_validator"]
 fn desktop_wallet_claims_deferred_award_four_validators() -> Result<()> {
     run_game_gate(|| async {
-        run(
+        run_priced(
             desktop_wallet()?,
             Some(test_key(85)?),
             stringify!(desktop_wallet_claims_deferred_award_four_validators),
+            Pricing::DeferredDesktop,
         )
         .await
     })
@@ -137,6 +168,7 @@ fn desktop_wallet_enters_four_validators() -> Result<()> {
         entry::run(
             desktop_wallet()?,
             stringify!(desktop_wallet_enters_four_validators),
+            Pricing::Standard,
         )
         .await
     })
@@ -406,6 +438,7 @@ impl TestFinality {
         accounts: [AccountId; 3],
         operator: Option<AccountId>,
         bystander: Option<AccountId>,
+        pricing: Pricing,
     ) -> Result<Self> {
         let genesis = network.genesis().0;
         let (epoch, _) = authenticated_genesis(&genesis)?.into_parts();
@@ -486,7 +519,7 @@ impl TestFinality {
         };
         Ok(Self {
             verifier,
-            balances: custody::Balances::new(accounts, operator, bystander),
+            balances: custody::Balances::new(accounts, operator, bystander, pricing),
             policy,
             voters,
             exchange,
@@ -896,6 +929,15 @@ impl TestFinality {
 }
 
 async fn run(wallet: RelayWallet, operator: Option<KeyPair>, gate: &'static str) -> Result<()> {
+    run_priced(wallet, operator, gate, Pricing::Standard).await
+}
+
+async fn run_priced(
+    wallet: RelayWallet,
+    operator: Option<KeyPair>,
+    gate: &'static str,
+    pricing: Pricing,
+) -> Result<()> {
     init_instruction_registry();
     let profile = compiled_execution_profile_v1(&stock_replay_profile_id_v1())
         .ok_or_else(|| eyre!("Stock replay profile is missing from this build"))?;
@@ -908,13 +950,23 @@ async fn run(wallet: RelayWallet, operator: Option<KeyPair>, gate: &'static str)
     let accounts = [account(&drivers[0]), account(&drivers[1]), wallet.account()];
     let observer = account(&test_key(84)?);
     let control = operator.as_ref().map(account);
-    let activity = wallet
-        .exchange()
-        .map(|_| KeyPair::try_random_with_algorithm(Algorithm::MlDsa))
-        .transpose()?;
+    // A cold restart can outlast the wallet's 60-second freshness limit.
+    // As in desktop mode, charge a nonparticipant for the intervening block.
+    let activity = if pricing == Pricing::OneXor {
+        Some(test_key(87)?)
+    } else {
+        wallet
+            .exchange()
+            .map(|_| KeyPair::try_random_with_algorithm(Algorithm::MlDsa))
+            .transpose()?
+    };
     let bystander = activity.as_ref().map(account);
     let (builder, _profile) = wallet_profile(wallet.exchange().is_some(), || {
-        custody::builder(&accounts, control.as_ref(), bystander.as_ref())
+        pricing.configure(custody::builder(
+            &accounts,
+            control.as_ref(),
+            bystander.as_ref(),
+        )?)
     })?;
     let builder = builder
         .with_ml_dsa_validators()
@@ -932,8 +984,10 @@ async fn run(wallet: RelayWallet, operator: Option<KeyPair>, gate: &'static str)
             network.peers().len() == 4,
             "expected exactly four validators"
         );
-        let mut finality =
-            Box::pin(TestFinality::new(&network, accounts, control, bystander)).await?;
+        let mut finality = Box::pin(TestFinality::new(
+            &network, accounts, control, bystander, pricing,
+        ))
+        .await?;
         let trust = StockTrustV1::from_pinned_roster(
             finality.policy.network,
             finality.policy.chain.clone(),
@@ -941,7 +995,8 @@ async fn run(wallet: RelayWallet, operator: Option<KeyPair>, gate: &'static str)
             finality.policy.first..=finality.policy.last,
             finality.policy.witnesses.clone(),
         )?;
-        let (source, checkpoint) = Box::pin(publish_terminal(&network, drivers)).await?;
+        let (source, checkpoint) =
+            Box::pin(publish_terminal_priced(&network, drivers, pricing)).await?;
         // Both checks authenticate the published checkpoint independently.
         // Finish them before restart without serializing the two block reads.
         let through = height(&network.peers()[0].client()).await?;
@@ -1046,6 +1101,14 @@ async fn publish_terminal(
     network: &Network,
     drivers: [KeyPair; 2],
 ) -> Result<(GameSessionRecordV1, SignedTransaction)> {
+    publish_terminal_priced(network, drivers, Pricing::Standard).await
+}
+
+async fn publish_terminal_priced(
+    network: &Network,
+    drivers: [KeyPair; 2],
+    pricing: Pricing,
+) -> Result<(GameSessionRecordV1, SignedTransaction)> {
     let clients = [
         client(&network.peers()[0], &drivers[0])?,
         client(&network.peers()[0], &drivers[1])?,
@@ -1057,18 +1120,18 @@ async fn publish_terminal(
     // Stake and Nexus charges use the test network's actual global XOR asset.
     let asset_definition: AssetDefinitionId =
         iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
-    submit_instruction(
-        host,
-        OpenGameSessionV1 {
-            session_id,
-            manifest: rules.clone(),
-            asset_definition: asset_definition.clone(),
-            stake: Quantity::from(custody::STAKE),
-            join_deadline_height: height(host).await? + 100,
-        },
-        fees(),
-    )
-    .await?;
+    pricing
+        .submit(
+            host,
+            OpenGameSessionV1 {
+                session_id,
+                manifest: rules.clone(),
+                asset_definition: asset_definition.clone(),
+                stake: Quantity::from(pricing.stake()),
+                join_deadline_height: height(host).await? + 100,
+            },
+        )
+        .await?;
     let opened = record(host, session_id).await?;
     ensure!(
         opened.network_id == network.network_id()
@@ -1077,35 +1140,37 @@ async fn publish_terminal(
             && opened.manifest_hash
                 == game_message_hash_v1(&opened.network_id, "session-manifest", &rules)
             && opened.asset_definition == asset_definition
-            && opened.stake == Quantity::from(custody::STAKE)
+            && opened.stake == Quantity::from(pricing.stake())
             && opened.liability.is_zero()
             && opened.payout_claims.is_empty(),
         "Stock entry terms changed"
     );
     let gameplay = [test_key(91)?, test_key(92)?];
     for (slot, driver) in clients.iter().enumerate() {
-        submit_instruction(
-            driver,
-            JoinGameSessionV1 {
-                session_id,
-                input_key: gameplay[slot].public_key().clone(),
-                application_data: vec![u8::try_from(slot)?],
-                resources: Vec::new(),
-                invitation: None,
-                expected_manifest_hash: opened.manifest_hash,
-                expected_asset_definition: asset_definition.clone(),
-                expected_stake: Quantity::from(custody::STAKE),
-            },
-            fees(),
-        )
-        .await?;
+        pricing
+            .submit(
+                driver,
+                JoinGameSessionV1 {
+                    session_id,
+                    input_key: gameplay[slot].public_key().clone(),
+                    application_data: vec![u8::try_from(slot)?],
+                    resources: Vec::new(),
+                    invitation: None,
+                    expected_manifest_hash: opened.manifest_hash,
+                    expected_asset_definition: asset_definition.clone(),
+                    expected_stake: Quantity::from(pricing.stake()),
+                },
+            )
+            .await?;
     }
-    submit_instruction(host, StartGameSessionV1 { session_id }, fees()).await?;
+    pricing
+        .submit(host, StartGameSessionV1 { session_id })
+        .await?;
     let started = record(host, session_id).await?;
     ensure!(
         started.phase == GamePhaseV1::Playing
             && started.participants.len() == 2
-            && started.liability == Quantity::from(custody::PRIZE)
+            && started.liability == Quantity::from(pricing.prize())
             && started.payout_claims.is_empty(),
         "unexpected Stock admission state"
     );
@@ -1137,16 +1202,16 @@ async fn publish_terminal(
             signature: Signature::new(key.private_key(), &message),
         });
     }
-    let approved = prepare_instruction(
-        host,
-        CommitGameCheckpointV1 {
-            session_id,
-            checkpoint: signed.clone(),
-            frontier: None,
-        },
-        fees(),
-    )
-    .await?;
+    let approved = pricing
+        .prepare(
+            host,
+            CommitGameCheckpointV1 {
+                session_id,
+                checkpoint: signed.clone(),
+                frontier: None,
+            },
+        )
+        .await?;
     ensure!(
         host.account_client()
             .submit_transaction_and_wait(&approved)
@@ -1162,7 +1227,7 @@ async fn publish_terminal(
             && source.participants == started.participants
             && source.verification_id.is_none()
             && source.result.is_none()
-            && source.liability == Quantity::from(custody::PRIZE)
+            && source.liability == Quantity::from(pricing.prize())
             && source.payout_claims.is_empty(),
         "consensus did not retain the signed terminal Stock checkpoint"
     );
@@ -1256,7 +1321,7 @@ async fn settle(
     }
     expected.payout_claims = vec![GamePayoutClaimV1 {
         slot: 0,
-        amount: Quantity::from(custody::PRIZE),
+        amount: Quantity::from(finality.balances.pricing.prize()),
         remaining: expected.liability.clone(),
     }];
     ensure!(

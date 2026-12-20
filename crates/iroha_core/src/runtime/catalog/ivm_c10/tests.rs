@@ -36,131 +36,20 @@ fn draft(chain: &CertifiedTestChain) -> ChangeSetV1 {
 }
 
 #[test]
-fn dormant_host_is_carried_only_without_any_part_of_the_execution_family() {
-    let catalog = release_catalog().unwrap();
-    let host = ResolvedIvmProfile::of_id(ivm::IvmProfileId::C10_ABI_V1).definition_id();
-    let baseline_host = ResolvedIvmProfile::interface_default().definition_id();
-    let dormant = |mut root: RootSelectionV1| {
-        let index = root.active.binary_search(&baseline_host).unwrap();
-        root.active[index] = host;
-        root.active.sort_unstable();
-        root.check_closure(&catalog.definitions).unwrap();
-        root
-    };
-    let before = dormant(catalog.baseline.clone());
-    let after = dormant(catalog.lifecycle.clone());
-    assert_ne!(before, after);
-    assert!(!selected(&after));
-    validate_transition(&before, &after).unwrap();
-    assert!(validate_transition(&catalog.baseline, &after).is_err());
-    let addition = catalog
-        .additions
-        .iter()
-        .find(|a| a.module == additions::IVM_C10.module)
-        .unwrap();
-    assert_eq!(inherited_host(&before, catalog, addition), Some(host));
-    let reject = |partial: RootSelectionV1| {
-        assert!(validate_transition(&before, &partial).is_err());
-        assert!(validate_transition(&partial, &after).is_err());
-        assert_eq!(inherited_host(&partial, catalog, addition), None);
-    };
-    for id in addition.storage.values() {
-        let mut partial = after.clone();
-        partial.installed_storage.push(*id);
-        partial.installed_storage.sort_unstable();
-        reject(partial);
-    }
-    let event = catalog
-        .definitions
-        .iter()
-        .find_map(|(id, descriptor)| {
-            matches!(descriptor, DefinitionDescriptorV1::Event(event) if event.name == EVENT)
-                .then_some(*id)
-        })
-        .unwrap();
-    for id in
-        addition
-            .interfaces
-            .values()
-            .copied()
-            .chain([event, addition.implementation, baseline_host])
-    {
-        let mut partial = after.clone();
-        partial.active.push(id);
-        partial.active.sort_unstable();
-        if id == baseline_host {
-            assert!(validate_transition(&before, &partial).is_err());
-        } else {
-            reject(partial);
-        }
-    }
-    // A different owner of a C10 wire must not count as absence of the wire.
-    let mut partial = after.clone();
-    partial.bindings[0].wire_id = RegisterSmartContractCodeC10V1::WIRE_ID.into();
-    reject(partial);
-    let mut unknown = after.clone();
-    unknown.services_profile = host;
-    reject(unknown);
-    let mut restricted = after;
-    restricted.restrictions.push(RestrictionEntryV1 {
-        definition: host,
-        restriction: RestrictionKindV1::AdmissionClosed.at(7),
-    });
-    assert!(validate_transition(&before, &restricted).is_err());
-}
-
-#[test]
-fn complete_opening_from_dormant_host_activates_the_host_only_once() {
-    let chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1000)).unwrap();
-    let catalog = release_catalog().unwrap();
-    let host = ResolvedIvmProfile::of_id(ivm::IvmProfileId::C10_ABI_V1).definition_id();
-    let mut predecessor = catalog.baseline.clone();
-    predecessor.active.push(host);
-    predecessor.active.sort_unstable();
-    predecessor.check_closure(&catalog.definitions).unwrap();
-    let published = catalog
-        .baseline_definitions
-        .iter()
-        .copied()
-        .chain([host])
-        .map(|id| (id, catalog.definitions[&id].clone()))
-        .collect::<BTreeMap<_, _>>();
-    let change = catalog
-        .activation(
-            additions::IVM_C10.module,
-            &predecessor,
-            &published,
-            chain.network_id(),
-            chain.height() + 2,
-            [0x10; 32],
-        )
-        .unwrap();
-    assert!(
-        !change
-            .transitions
-            .contains(&SelectionTransitionV1::Activate(host))
-    );
-    let successor = change.apply(&predecessor, &published).unwrap().selection;
-    assert!(selected(&successor));
-    assert_eq!(successor.id().unwrap(), draft(&chain).successor);
-    validate_transition(&predecessor, &successor).unwrap();
-    let mut partial = successor;
-    partial
-        .bindings
-        .retain(|binding| binding.wire_id != RegisterSmartContractCodeC10V1::WIRE_ID);
-    assert!(validate_transition(&predecessor, &partial).is_err());
-}
-
-#[test]
 fn governed_c10_draft_activates_only_at_its_certified_boundary() {
     let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 1000)).unwrap();
     let catalog = release_catalog().unwrap();
     let host = ResolvedIvmProfile::of_id(ivm::IvmProfileId::C10_ABI_V1);
-    assert_eq!(
-        hex::encode(catalog.baseline_id.0),
-        "618f1b7dcad1fbf48eee407dc45b958bb1735f25df7cfe63571d51ce74bda7cf"
-    );
+    assert_eq!(host, ResolvedIvmProfile::interface_default());
+    assert!(catalog.baseline.active.contains(&host.definition_id()));
+    assert!(!selected(&catalog.baseline));
+    validate_transition(&catalog.baseline, &catalog.baseline).unwrap();
     let change = draft(&chain);
+    assert!(
+        !change
+            .transitions
+            .contains(&SelectionTransitionV1::Activate(host.definition_id()))
+    );
     let published = catalog
         .baseline_definitions
         .iter()
@@ -172,6 +61,24 @@ fn governed_c10_draft_activates_only_at_its_certified_boundary() {
         .selection;
     assert_eq!(successor.id().unwrap(), change.successor);
     validate_transition(&catalog.baseline, &successor).unwrap();
+    let addition = catalog
+        .additions
+        .iter()
+        .find(|a| a.module == additions::IVM_C10.module)
+        .unwrap();
+    for storage in addition.storage.values() {
+        let mut partial = successor.clone();
+        partial.installed_storage.retain(|id| id != storage);
+        assert!(validate_transition(&catalog.baseline, &partial).is_err());
+    }
+    let mut partial = successor.clone();
+    partial.active.retain(|id| {
+        !matches!(&catalog.definitions[id], DefinitionDescriptorV1::Event(event) if event.name == EVENT)
+    });
+    assert!(validate_transition(&catalog.baseline, &partial).is_err());
+    let mut partial = successor.clone();
+    partial.services_profile = catalog.baseline.services_profile;
+    assert!(validate_transition(&catalog.baseline, &partial).is_err());
     let mut partial = successor.clone();
     partial.active.retain(|id| *id != host.definition_id());
     assert!(validate_transition(&catalog.baseline, &partial).is_err());
@@ -183,15 +90,14 @@ fn governed_c10_draft_activates_only_at_its_certified_boundary() {
     let at = chain.committed(chain.height()).block_time_ms() + 1000;
     crate::runtime::ironwood::test_activation::schedule_change(&chain, at, change.clone());
     chain.commit_at(at, vec![]);
-    assert!(!is_selected(chain.state().view().world(), host));
+    assert!(is_selected(chain.state().view().world(), host));
+    assert!(!selected(chain.state().view().world().runtime_selection()));
     chain.commit_at(at + 1000, vec![]);
     let view = chain.state().view();
     assert_eq!(*view.world().runtime_selection(), successor);
     assert!(is_selected(view.world(), host));
-    assert!(is_selected(
-        view.world(),
-        ResolvedIvmProfile::interface_default()
-    ));
+    assert!(selected(view.world().runtime_selection()));
+    validate_transition(&successor, &catalog.baseline).unwrap();
 }
 
 #[test]
@@ -219,19 +125,11 @@ fn verify_certified_c10_registration(keyed: bool) {
         // A World-only fixture overlay has no authority to edit an already keyed State.
         crate::runtime::keyed_state::activate_for_test(&mut chain);
     }
-    let (code, manifest) = kotodama_lang::compiler::Compiler::new_c10()
+    let (code, manifest) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(
             "seiyaku Counter { kotoage fn answer() authorize(anyone) { } }",
         )
         .unwrap();
-    assert_eq!(
-        crate::smartcontracts::ivm::profile::resolve_raw_artifact(
-            chain.state().view().world(),
-            &code
-        )
-        .id(),
-        ivm::IvmProfileId::BASELINE_ABI_V1
-    );
     assert_eq!(
         crate::smartcontracts::ivm::artifact_profile(chain.state().view().world(), &code),
         ivm::IvmProfileId::C10_ABI_V1
@@ -243,7 +141,7 @@ fn verify_certified_c10_registration(keyed: bool) {
         .try_signed(signing.context(), signing.max_frame_bytes(), &owner)
         .unwrap();
     let mut invalid = code.clone();
-    let layout = ivm::IvmProfileId::C10_ABI_V1.engine().header_layout();
+    let layout = ivm::HEADER_LAYOUT;
     invalid[layout.budget_offset..layout.abi_version_offset].copy_from_slice(&17u64.to_le_bytes());
     let upload = RegisterSmartContractBytes {
         artifact_id: key,
@@ -368,13 +266,13 @@ fn verify_certified_c10_registration(keyed: bool) {
             .is_none()
     );
 
-    let (baseline, baseline_manifest) = kotodama_lang::compiler::Compiler::new()
+    let (ordinary, ordinary_manifest) = kotodama_lang::compiler::Compiler::new()
         .compile_source_with_manifest(
-            "seiyaku Old { view fn answer() authorize(anyone) -> int { return 1; } }",
+            "seiyaku Ordinary { view fn answer() authorize(anyone) -> int { return 1; } }",
         )
         .unwrap();
-    let key = ContractArtifactId::new(DataSpaceId::UNIVERSAL, baseline_manifest.code_hash.unwrap());
-    let baseline_manifest = baseline_manifest
+    let key = ContractArtifactId::new(DataSpaceId::UNIVERSAL, ordinary_manifest.code_hash.unwrap());
+    let ordinary_manifest = ordinary_manifest
         .try_signed(signing.context(), signing.max_frame_bytes(), &owner)
         .unwrap();
     let tx = chain.sign(
@@ -382,12 +280,12 @@ fn verify_certified_c10_registration(keyed: bool) {
         [
             RegisterSmartContractBytes {
                 artifact_id: key,
-                code: baseline,
+                code: ordinary,
             }
             .into(),
             iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode {
                 artifact_id: key,
-                manifest: baseline_manifest,
+                manifest: ordinary_manifest,
             }
             .into(),
         ],
@@ -437,6 +335,8 @@ fn verify_certified_c10_registration(keyed: bool) {
         );
         assert!(world.contract_manifests().get(&c10_key).is_none());
         assert!(world.contract_manifests().get(&key).is_some());
+        assert!(world.c10_contract_manifests().get(&key).is_none());
+        assert!(world.c10_contract_profiles().get(&key).is_none());
         for id in ["c10_direct_callback", "c10_prepared_callback"] {
             let id: iroha_data_model::trigger::TriggerId = id.parse().unwrap();
             assert_eq!(

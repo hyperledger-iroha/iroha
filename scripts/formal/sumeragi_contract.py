@@ -59,11 +59,19 @@ MODELS = {
         "crates/iroha_core/src/sumeragi/driver/payload_worker.rs": ("fn accept(", "fn receive("),
     },
     "Sumeragi.AvailabilitySafety": {
+        "crypto": ("pub trait AvailabilityWorkers: Crypto + Sync {", "fn availability_workers("),
+        "crates/iroha_core/src/sumeragi/crypto.rs": (
+            "fn with_availability_pool(", "impl AvailabilityWorkers for BlsCrypto {",
+            "fn availability_workers(", "fn verify_individual(", "fn verify(&self, pk:",
+        ),
+        "crates/iroha_core/src/sumeragi/crypto/funded.rs": (
+            "fn lookup(&self, key:", "fn verify(&self, pk:",
+        ),
         "types": ("pub fn signature_len(",),
         "availability": ("fn validate(", "fn shape(", "fn codec_shape("),
         "availability/artifact": (
             "fn content_end(", "fn unsigned_content(", "fn content_digest(", "fn row_digest(",
-            "fn statement(", "fn verify_availability<", "fn verify_manifest<",
+            "fn ordered_rows<", "fn statement(", "fn verify_availability<", "fn verify_manifest<",
             "impl VerifiedAvailability<'_> {", "impl VerifiedManifest<'_> {",
         ),
         "availability/artifact/acquisition": ("fn prepare(", "fn push(", "fn reconstruct(", "fn complete("),
@@ -368,11 +376,12 @@ MODELS = {
         "topology": ("fn skipped_leader_keys(", "fn skipped_leaders("),
         "availability/artifact/author": ("fn prepare(", "fn complete("),
         "availability/artifact/custody": ("fn check_header(", "fn prepare(", "fn complete("),
-        "availability/artifact": ("fn verify_manifest<", "fn check_payload(", "fn check_codeword("),
+        "availability/artifact": ("fn ordered_rows<", "fn verify_manifest<", "fn check_payload(", "fn check_codeword("),
         "crates/iroha_primitives/src/erasure/rs16/compact/funded.rs": ("fn encode_funded(",),
         "crates/iroha_core/src/sumeragi/availability_schedule.rs": ("fn resolve_source(",),
     },
     "Sumeragi.AvailabilityLiveness": {
+        "availability/artifact": ("fn ordered_rows<",),
         "availability/artifact/acquisition": (
             "fn is_local_refusal(", "fn push(", "fn complete(", "fn reconstruct(",
         ),
@@ -456,7 +465,7 @@ MODELS = {
         ),
         "machine/sync": ("fn wanted_body_hash(", "fn on_body("),
         "machine/votes": ("fn record_vote(",),
-        "availability/artifact": ("fn verify_manifest<", "fn verify_availability<", "fn check_payload("),
+        "availability/artifact": ("fn ordered_rows<", "fn verify_manifest<", "fn verify_availability<", "fn check_payload("),
         "availability/artifact/custody": ("fn reconstruct(", "fn check_header("),
         "availability/artifact/author": ("fn prepare(",),
         "machine/round": ("fn commit_height(", "fn install_commit(", "fn applied_config_updates("),
@@ -544,7 +553,8 @@ MODELS = {
             "fn new(instance:", "fn threshold(", "fn quorum(", "fn key(",
             "fn dealer_domain(", "fn deal_message(", "fn verify_signature(",
             "fn check_row(", "fn receipt_message(", "fn receipt_challenge(",
-            "fn validate_freeze(", "fn freeze(", "fn check_custody(", "fn verify_opening(",
+            "fn verify_deal(", "fn validate_freeze(", "fn freeze(",
+            "fn check_custody(", "fn verify_opening(",
         ),
         "crates/iroha_data_model/src/sumeragi_finality/pq_beacon/sharing.rs": (
             "fn width(", "fn triangle(", "fn index(", "fn mul(", "fn inverse(",

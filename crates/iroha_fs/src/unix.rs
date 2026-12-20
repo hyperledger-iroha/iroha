@@ -1190,7 +1190,7 @@ impl Directory {
 
     // The public removal bracket owns full entry and every-result exit custody.
     pub(super) fn remove_private_native(&self, name: &OsStr) -> io::Result<bool> {
-        self.remove_file_native(name, true, None, LinkPolicy::Single)
+        self.remove_file_native(name, true, None, LinkPolicy::Single, |_| Ok(()))
             .map(|removed| removed.is_some())
     }
 
@@ -1199,16 +1199,20 @@ impl Directory {
         name: &OsStr,
         expected: &FileSnapshot,
     ) -> io::Result<bool> {
-        self.remove_file_native(name, true, Some(expected), LinkPolicy::Single)
+        self.remove_file_native(name, true, Some(expected), LinkPolicy::Single, |_| Ok(()))
             .map(|removed| removed.is_some())
     }
 
-    pub(super) fn remove_regular_native(&self, name: &OsStr) -> io::Result<Option<FileIdentity>> {
-        self.remove_file_native(name, false, None, LinkPolicy::Single)
+    pub(super) fn remove_regular_native(
+        &self,
+        name: &OsStr,
+        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
+    ) -> io::Result<Option<FileIdentity>> {
+        self.remove_file_native(name, false, None, LinkPolicy::Single, removed)
     }
 
     pub(super) fn remove_build_output_native(&self, name: &OsStr) -> io::Result<bool> {
-        self.remove_file_native(name, false, None, LinkPolicy::Counted)
+        self.remove_file_native(name, false, None, LinkPolicy::Counted, |_| Ok(()))
             .map(|removed| removed.is_some())
     }
 
@@ -1218,6 +1222,7 @@ impl Directory {
         private: bool,
         expected: Option<&FileSnapshot>,
         links: LinkPolicy,
+        removed: impl FnOnce(FileIdentity) -> io::Result<()>,
     ) -> io::Result<Option<FileIdentity>> {
         let snapshot = |file: &File| {
             if private {
@@ -1259,6 +1264,7 @@ impl Directory {
                 return Err(changed());
             }
         }
+        removed(before.identity)?;
         self.current().sync()?;
         Ok(Some(before.identity))
     }
@@ -1558,7 +1564,7 @@ impl Directory {
                 pass.admit_file(snapshot.identity, snapshot.links)?;
                 if !pass.inspecting()
                     && self
-                        .remove_file_native(name, false, Some(&snapshot), policy)?
+                        .remove_file_native(name, false, Some(&snapshot), policy, |_| Ok(()))?
                         .is_none()
                 {
                     return Err(changed());

@@ -96,379 +96,379 @@
       "path": "crates/iroha/tests/fixtures/contract_code_readback/code_readback.manifest.json",
       "mode": "0644",
       "size": 2258,
-      "sha256": "3a4a5ab340bebf283ffa604f2bc4c17f5061e43c7138498e156dba9f614bf32d"
+      "sha256": "21a6adb708e2301006db5bf400997e85b995ed8bd581324d936258debabbcd9b"
     },
     {
       "path": "crates/iroha/tests/fixtures/contract_code_readback/code_readback.to",
       "mode": "0644",
-      "size": 949,
-      "sha256": "f7ecb5e299631a0ac07d229ac0dce9eee550362abdc32692feb05555d85f5b73"
+      "size": 948,
+      "sha256": "6f7b35520a99deedc084b3e59ed0cf8ce9efddf191d735638e7809114d1c0105"
     },
     {
       "path": "crates/ivm/docs/examples/01_hajimari.to",
       "mode": "0644",
-      "size": 933,
-      "sha256": "04e32f6fabc234ef19471166bb237017d6ccf700b61a37475c53bde75306520d"
+      "size": 932,
+      "sha256": "491cc6b7f75cc21a4057b8f2df3411cd31bed4bc1663c11e422a1312bae99698"
     },
     {
       "path": "crates/ivm/docs/examples/02_view_public_fn.to",
       "mode": "0644",
-      "size": 1013,
-      "sha256": "f8424b3e365f57e78265352b0f7cea531d4286ca77d9bb3f211ebf6558d2f1d2"
+      "size": 1012,
+      "sha256": "eefc118c540f74d2fa85816d0fce24d0c95ac3686a814a8805bb9b7e49e83c36"
     },
     {
       "path": "crates/ivm/docs/examples/03_kaizen_permission.to",
       "mode": "0644",
-      "size": 985,
-      "sha256": "769ef792e32b949da12e0205baf1ac554644c03eb6c2b64a5b801fb61668616f"
+      "size": 984,
+      "sha256": "afeaa2a360575c8525b08e7f84c9c42ee83f0b9c929039b2e860a428c374b46f"
     },
     {
       "path": "crates/ivm/docs/examples/04_foreach_map.to",
       "mode": "0644",
-      "size": 3657,
-      "sha256": "3e381db7c02a67c42932b41fcf317bdaa985071318928d204be4d02d3ca25a39"
+      "size": 3640,
+      "sha256": "cd5e309b3e342368d94ede377cf1529f1690c15a3062d49240d8223fec94d89a"
     },
     {
       "path": "crates/ivm/docs/examples/05_range_for.to",
       "mode": "0644",
-      "size": 1317,
-      "sha256": "c604b0f6c85a361d543320a4982f739775a94c5408f50837873dc10b863583c5"
+      "size": 1308,
+      "sha256": "f37d69f73e6c8d12dc2c1092f295e2589207212228e387d17fa36c048634e0dd"
     },
     {
       "path": "crates/ivm/docs/examples/06_map_ops.to",
       "mode": "0644",
-      "size": 3329,
-      "sha256": "07314d752dd25b4b6a0b6d5bb46b98489e6f2d408f5bfeecb21b8d801a8fc5a5"
+      "size": 3320,
+      "sha256": "1c4822dfbdb0380c60f8ff4771f10d357f0e6445689b58747005a5d1e5f93294"
     },
     {
       "path": "crates/ivm/docs/examples/07_set_detail_authority.to",
       "mode": "0644",
-      "size": 1385,
-      "sha256": "d6380e6ed9b64c666e2e057c163c470e2bef4b2d5058fc434f3a71f0af6f0320"
+      "size": 1384,
+      "sha256": "c2324267a2a9ab11d7c213ae8cd7ebd2ac46a4a861cce3eb6c12dfb6e4d454a6"
     },
     {
       "path": "crates/ivm/docs/examples/08_call_transfer_asset.to",
       "mode": "0644",
-      "size": 3385,
-      "sha256": "516cc3ead784e8198b2412738211ba94c706496990b0d4f1f76c9f8181a3587d"
+      "size": 3384,
+      "sha256": "11aa59796f7896176a082ca3e477d15119448465d036fe4761635c7ae23c6390"
     },
     {
       "path": "crates/ivm/docs/examples/09_struct_and_state.to",
       "mode": "0644",
-      "size": 1877,
-      "sha256": "7493e46cf1755b792037e9ff44f16b041a39cf2ed321271b5196fc6703ce04dd"
+      "size": 1876,
+      "sha256": "807e8fe9e124460102068708b1cacf8211ba7c73e3e3c3b508eee5affb6f1450"
     },
     {
       "path": "crates/ivm/docs/examples/10_meta_header.to",
       "mode": "0644",
-      "size": 917,
-      "sha256": "8b4af2a92fd15a423bb77f8fe94af989b5a16b7ed4585fcc57c445ac68d6c189"
+      "size": 916,
+      "sha256": "38637b06467fce2e108880b2f4bcc22bd025ef1c92346a0de8e006e34be3b8ee"
     },
     {
       "path": "crates/ivm/docs/examples/11_detail_and_transfer.to",
       "mode": "0644",
-      "size": 3825,
-      "sha256": "c528994e132551e6f4639a95406b09681df3f26baeb2f777e829c422954389ac"
+      "size": 3824,
+      "sha256": "5338acf29d9db8381ab5656a34baafad03efe4a8cafd5fb45626f03b9fd5294d"
     },
     {
       "path": "crates/ivm/docs/examples/12_nft_flow.to",
       "mode": "0644",
-      "size": 2509,
-      "sha256": "fcfaf89ec78b91753e2e33a4b101c3faabe2b8beb5736113263c81bed3d5e462"
+      "size": 2508,
+      "sha256": "b94ff871917f92ebd34f9231df561584af57d9be1bc1e1769c5faa91298ee514"
     },
     {
       "path": "crates/ivm/docs/examples/13_register_and_mint.to",
       "mode": "0644",
-      "size": 2773,
-      "sha256": "98f5710856b50b89387623c701a3bbe3916c53258ba7381ff909b847e455496e"
+      "size": 2772,
+      "sha256": "cfea6dafa3680aeaf106b889b265a6f631b94966a51c6656d439f40e160989d2"
     },
     {
       "path": "crates/ivm/docs/examples/14_map_sum_take2.to",
       "mode": "0644",
-      "size": 1917,
-      "sha256": "a451e583a8e7af5486ca657aa9d15b0e2185bc0d81ad29cb2eb484f918f297c2"
+      "size": 1904,
+      "sha256": "e18ef21bee5d321ac9d3923e045f2d5da59e995e609943a4a99e71fb907deca8"
     },
     {
       "path": "crates/ivm/docs/examples/15_modulo.to",
       "mode": "0644",
-      "size": 961,
-      "sha256": "8ed15508a8edda64061dd95f2a0f5676587a064172204f58442e776296343835"
+      "size": 960,
+      "sha256": "4f0d09bcba677787ac6a06f57f436c489710596394a25632fb76c6286d86f3fc"
     },
     {
       "path": "crates/ivm/docs/examples/16_register_domain.to",
       "mode": "0644",
-      "size": 1133,
-      "sha256": "5667ae621b1d67631f960bbaee767e61c782eb110e3f461803f74c1aeccdd3a9"
+      "size": 1132,
+      "sha256": "476afb4013dd2bdbb549109f11377539e9fefae089b9b6b5062e0fd333d494f3"
     },
     {
       "path": "crates/ivm/docs/examples/18_ternary.to",
       "mode": "0644",
-      "size": 989,
-      "sha256": "3faf77de45b17cb69b9d6b3d64b4e5b8888320cc3cda0d85b6fb9f1b353c201d"
+      "size": 984,
+      "sha256": "737baf18b533395553b2b9c2d20b3bebdbb11c503b09aa60420acfd183d7605a"
     },
     {
       "path": "crates/ivm/docs/examples/19_contract_flow_test.to",
       "mode": "0644",
-      "size": 2777,
-      "sha256": "53479a7162422c7f0d731e633ce7588b59851b756d3b4556aea9068a65338009"
+      "size": 2776,
+      "sha256": "0e987374749d55880212d5afa74c7c9b7752640e849e2c969fb8203804779205"
     },
     {
       "path": "crates/ivm/docs/examples/20_commit_reveal.to",
       "mode": "0644",
-      "size": 5941,
-      "sha256": "3655e60e0a15276fe0bfb7aba7f88df28187c8f4f2d1660631d278f7aa5aacea"
+      "size": 5908,
+      "sha256": "6a047e4b506e4782b6f174516c17f519ebd53ec9252c36180ef7f48d1749fbb6"
     },
     {
       "path": "crates/ivm/tests/data/add.to",
       "mode": "0644",
-      "size": 973,
-      "sha256": "298b2539b1c0e95eb6b4256044a70d517f2c270c096fe5a60b4604471fdf2d5b"
+      "size": 972,
+      "sha256": "01a20fd807f98ac4e66a107b3c1e904f379bd1f02bba13984a62f6d808b73ee6"
     },
     {
       "path": "crates/ivm/tests/data/amm.to",
       "mode": "0644",
-      "size": 1121,
-      "sha256": "6fb55a336cb29e202919250b6e92c2b507b68e71fd95beb747273cfd2ac6e483"
+      "size": 1120,
+      "sha256": "daad1cf748d1beb61094912f629fd83b8825477407306c8994240924616e47ae"
     },
     {
       "path": "crates/ivm/tests/data/complex.to",
       "mode": "0644",
-      "size": 1057,
-      "sha256": "ca5eb655526561d04fe5dc1d978fc12cda958e2eb0e97257a90d4d5b1cda6e44"
+      "size": 1056,
+      "sha256": "577a58768c0c71a374d480e18ae1f3c8504db1d49194ddf5ba63f61ec194afe9"
     },
     {
       "path": "crates/ivm/tests/data/control.to",
       "mode": "0644",
-      "size": 1441,
-      "sha256": "a8ffe00648d5e8bc7641be025690809aef499b7f62304da139237f532dc599ca"
+      "size": 1428,
+      "sha256": "e2728c7bc56268a9fa9b954def6c5f381d79b0f8d33020060d50308ab639df4c"
     },
     {
       "path": "crates/ivm/tests/data/mfc.to",
       "mode": "0644",
-      "size": 2813,
-      "sha256": "eec537c6c5d8fb605902cc9bcfcd0d607a99f52a45ee258e85beb2189e2e10e6"
+      "size": 2808,
+      "sha256": "ba502a8960d0d91840d2edc16072976760e051700afce5a281f5b5cb53a60917"
     },
     {
       "path": "crates/kotodama_lang/src/samples/asset_ops.to",
       "mode": "0644",
-      "size": 2025,
-      "sha256": "fb6a8779c546af80572d288ea2f01440f8b1413d16f5cfffe7b2ced176e593ee"
+      "size": 2024,
+      "sha256": "9f1440879795b18319591692348e87009a5f7aee5625252de112b29473fc18e8"
     },
     {
       "path": "crates/kotodama_lang/src/samples/create_nft_for_every_user_trigger.to",
       "mode": "0644",
-      "size": 969,
-      "sha256": "1d489deffc8d74d743233e5a6641ea24f9e76da05915d37163aa4ef8afb7d6ff"
+      "size": 968,
+      "sha256": "f55afcacc3d43bcc131733a2a1a9f6cecb2cb85775499bb7a0142284876101df"
     },
     {
       "path": "crates/kotodama_lang/src/samples/dex_contract.to",
       "mode": "0644",
-      "size": 2553,
-      "sha256": "6a301dc28c5bd23a89102dd8e840d67c300c70a294e3813228e3c2ea647123f9"
+      "size": 2548,
+      "sha256": "111629ad98fb4e09e036bda69150ff0f00654e17b8aeaebc513eab046fe90dc3"
     },
     {
       "path": "crates/kotodama_lang/src/samples/dex_simple.to",
       "mode": "0644",
-      "size": 2565,
-      "sha256": "b55e885bd18f1d5f45204a2df575f156ed982e520e262c447f6a3034ce107957"
+      "size": 2560,
+      "sha256": "19558d5c9c8a22aeff3f09052ff3d20caa3f3319051f9c6add93c03200fc8be3"
     },
     {
       "path": "crates/kotodama_lang/src/samples/domain_ops.to",
       "mode": "0644",
-      "size": 1233,
-      "sha256": "ca7db705f78ed9d90d90c1c92e9fdb4d1165303b5d0d559280000297a8fd7946"
+      "size": 1232,
+      "sha256": "0d4ffe79dd063535344ba20234eeaebaf3437328cf014fa6f8bb837f09fe8e57"
     },
     {
       "path": "crates/kotodama_lang/src/samples/irohaswap.to",
       "mode": "0644",
-      "size": 15181,
-      "sha256": "86abd684d10d530c9ada71dc4a8b13c4170d24596bf637f64fcba67d81963b0a"
+      "size": 13884,
+      "sha256": "cb284c017e645cdca1b0c66c43c381716bdc7b3b4ced289aaa11f360d73bab39"
     },
     {
       "path": "crates/kotodama_lang/src/samples/kotodama_swap.to",
       "mode": "0644",
-      "size": 2241,
-      "sha256": "d56bb487d37045f6b13c98d8de31eb6f4ee0eb9151e86774694a285732831efa"
+      "size": 2240,
+      "sha256": "acd32a54f70f409c6db5518d404ee67645d6e1662b7b55d258382815a229d4d7"
     },
     {
       "path": "crates/kotodama_lang/src/samples/lending_simple.to",
       "mode": "0644",
-      "size": 2957,
-      "sha256": "efb339f2f08bf96f098291a6981cbb03e1c22f530614131545bf1da541644c2b"
+      "size": 2952,
+      "sha256": "45b6cc1bd7ece46c898b4624abc39c5aecd6edf08a486a0b971d33caa5487779"
     },
     {
       "path": "crates/kotodama_lang/src/samples/mint_rose_trigger.to",
       "mode": "0644",
-      "size": 1645,
-      "sha256": "f0cf96d8805f3246a5aec6b456d1144e2c6b4ec5d58df4bba87fa52b87c39256"
+      "size": 1644,
+      "sha256": "76082f8c076807e303bb155b26dde6b9da863f551c7783c62523221f77be6787"
     },
     {
       "path": "crates/kotodama_lang/src/samples/native_escrow.to",
       "mode": "0644",
-      "size": 3781,
-      "sha256": "261c601f6608103d79e52e50a3a9b7941703c71025a2da7cede304c0e5710f6d"
+      "size": 3780,
+      "sha256": "c42a5ba13bf73526bdce752afcf2f0c9ad1fe0bbe994b91e64cfaac2b93b7bad"
     },
     {
       "path": "crates/kotodama_lang/src/samples/perp_funding.to",
       "mode": "0644",
-      "size": 2793,
-      "sha256": "062100834ecbe1c2e03a89bdb3105edf4ec5708ed3c03432daa4775401a0ee06"
+      "size": 2760,
+      "sha256": "8eff2039e3b385d0d09ca22cdb688b33b2bf8c2f9670791425b27b5e88bb96b2"
     },
     {
       "path": "crates/kotodama_lang/src/samples/query_assets_and_save_cursor.to",
       "mode": "0644",
-      "size": 1385,
-      "sha256": "9cb42239408636d28983369a981dc1f08641fff4d816c67aa4e09c33d690fc97"
+      "size": 1384,
+      "sha256": "80ce4c40fe283d4c8f408080cf72d53abf1e59656faa3abf74588d165d54cbc3"
     },
     {
       "path": "crates/kotodama_lang/src/samples/smart_contract_can_filter_queries.to",
       "mode": "0644",
-      "size": 1341,
-      "sha256": "5bc2f65ef20e1656e91dca57da4b3b4b1f99fd78fde82a07fcffcfe920d1aecb"
+      "size": 1340,
+      "sha256": "1403f037b84f1d5b2b25a78e0d1ac607a9aaa071b969645a40cd38d716097892"
     },
     {
       "path": "crates/kotodama_lang/src/samples/stablecoin_simple.to",
       "mode": "0644",
-      "size": 2681,
-      "sha256": "061049970569d462d29253ffff3cc37bd4cac684af951fe256744df836b0ec3c"
+      "size": 2680,
+      "sha256": "028c4096237d75fc5ef378996d1a7aa991529f7ff02340435dc759c215e31e82"
     },
     {
       "path": "crates/kotodama_lang/src/samples/subscription_billing_trigger.to",
       "mode": "0644",
-      "size": 1049,
-      "sha256": "b9cdc42238f09e2f69d790f1f5ff841390e2d6e90469c3dac3bc1128826d5ca0"
+      "size": 1048,
+      "sha256": "a34ccedd8f509c82516c134202c14a4d5dd133a6233537fbf56f0dbc52d84edd"
     },
     {
       "path": "crates/kotodama_lang/src/samples/subscription_usage_recorder.to",
       "mode": "0644",
-      "size": 1061,
-      "sha256": "0889c877d22f8c2b769c6d0c422eccd71d0cf6fe27ce9be58d5667f0752d29b1"
+      "size": 1060,
+      "sha256": "0c23a78adc605e8eb96246d2b6b67853962bf53bead3aef1b5add5c4c317ef17"
     },
     {
       "path": "crates/kotodama_lang/src/samples/threshold_escrow.to",
       "mode": "0644",
-      "size": 11453,
-      "sha256": "e73f4770f81d7095efa2b926b5f1bb9968cbce36e310a17dfe595affb915bbfb"
+      "size": 11448,
+      "sha256": "e8969d66851c6998e7421514918ff66f5133ee2daaa15ebe9d7867923ef3bb4f"
     },
     {
       "path": "crates/kotodama_lang/src/samples/tuple_return_demo.to",
       "mode": "0644",
-      "size": 1233,
-      "sha256": "4e32e5dbedc1e40302a895bac1b9961d0c3fe10964e8735b485a6fe99606bd13"
+      "size": 1232,
+      "sha256": "a7bfc49be3e8f84225cb64734cacb02bf2651159c22c971ad956ce60641c2770"
     },
     {
       "path": "crates/kotodama_lang/src/samples/zk_vote_ballot.to",
       "mode": "0644",
-      "size": 2709,
-      "sha256": "31e69aadf3188aad78cc57f24ad376c333bbaa1fc6d519cda54e8de994f85066"
+      "size": 2708,
+      "sha256": "d43e59e4a9ab7fc4c72c81b8f731dd50ff66102d742851dc5d5637cdbcc0962a"
     },
     {
       "path": "demo/authority_probe.manifest.json",
       "mode": "0644",
       "size": 2684,
-      "sha256": "386ed01e6f5132acce65fec697e0cfd50f9b0aed89d87a8e26a7c4edd1b987de"
+      "sha256": "e6af906ae46ab55d89086c4b252a9048c021ed2568805e6d54f46124ad3daaa2"
     },
     {
       "path": "demo/authority_probe.to",
       "mode": "0644",
-      "size": 1777,
-      "sha256": "68931d16d56b4bb2edeaa4f023c84973aeef5ae6ea8e2874e24cfa6af5d1e62c"
+      "size": 1768,
+      "sha256": "c41d0ff7221db6bde58ea70ec3e96c75e2f0d3e726f8dec41f2efc12dcabbc86"
     },
     {
       "path": "demo/irohaswap.manifest.json",
       "mode": "0644",
       "size": 14064,
-      "sha256": "0265cef83c85b83f71aac4f29ede896e1e476be3323961bc3466b02316d2dabb"
+      "sha256": "6fa945b2a6c35345d54e947f9b0a853c4e2aa52b72e5c7d86e223b8d4f7776fd"
     },
     {
       "path": "demo/irohaswap.to",
       "mode": "0644",
-      "size": 15181,
-      "sha256": "86abd684d10d530c9ada71dc4a8b13c4170d24596bf637f64fcba67d81963b0a"
+      "size": 13884,
+      "sha256": "cb284c017e645cdca1b0c66c43c381716bdc7b3b4ced289aaa11f360d73bab39"
     },
     {
       "path": "demo/ivm_smoke.manifest.json",
       "mode": "0644",
       "size": 4407,
-      "sha256": "7c02e506f59dd5adee38569e871d314a6ec4b2225e82a8b328e10b0eb6b09746"
+      "sha256": "31eedd5fdc5c76bf96f9bd78b4eaed7cf6b1e219f1aa23e983b158bf163a148f"
     },
     {
       "path": "demo/ivm_smoke.to",
       "mode": "0644",
-      "size": 3361,
-      "sha256": "447f65272a63288c9854ed8baabe1ec1baa6481312b1656561f215e3182a95d0"
+      "size": 3360,
+      "sha256": "5d0efbecba8cd4452db84a2c8a13a6ba3ab7461bb8952b8c66950bbd7c59cbe4"
     },
     {
       "path": "demo/prediction_market.manifest.json",
       "mode": "0644",
       "size": 6867,
-      "sha256": "880c013f30ad45726c6f1c57b53dbc8cdcdb748f89a178ce97a7308339a8aa5e"
+      "sha256": "a59cf3c321b2b205140be0f29ab5c869e9103de37889884e22f3ef0a77cea312"
     },
     {
       "path": "demo/prediction_market.to",
       "mode": "0644",
-      "size": 7257,
-      "sha256": "09e9b52466365958db6f6165e0a45a062414fe39462495db10f7071e4febc7b3"
+      "size": 7196,
+      "sha256": "4747f3be52387ed924bc0d390c98e13203ac108dcd308284d46c1e882c520a64"
     },
     {
       "path": "demo/transfer.to",
       "mode": "0644",
-      "size": 3393,
-      "sha256": "343314988afa9df3b4529d32140446869d5c391781dfd986c2f12c9390d39673"
+      "size": 3392,
+      "sha256": "759a7fc209fde6cc8ea4094444bbbb2b686d4834249607fd4f8b1f0beba50ad6"
     },
     {
       "path": "examples/hello/hello.to",
       "mode": "0644",
-      "size": 2009,
-      "sha256": "e952fcf8784649be473574fa6aeda26507af90a048d2495ff0fdf3fda3aef29b"
+      "size": 2008,
+      "sha256": "af22f6e0a18de3a11ca5e04c0cf389beaf23ce77ff5a3866c245d136f8d52cda"
     },
     {
       "path": "examples/map/map.to",
       "mode": "0644",
-      "size": 1941,
-      "sha256": "7faae9a7a73e5a752808c693c41d0083640590059b879e4cac189dc71cebf7ef"
+      "size": 1928,
+      "sha256": "604a3cbe9b3b9acbdeefbc4c6d58d2b85d01f99d24a54a08de8ab9e38c60f432"
     },
     {
       "path": "examples/nft/nft.to",
       "mode": "0644",
-      "size": 2793,
-      "sha256": "2aaba6cd099344ca6a94df7666b7e849873b3fc51eeefaa5fd5a9cc323ca5e2b"
+      "size": 2792,
+      "sha256": "d754647f951eb737f36be7375969dc8557c6e8c63c1cad54003e6f755ed4513f"
     },
     {
       "path": "examples/transfer/transfer.to",
       "mode": "0644",
-      "size": 3393,
-      "sha256": "343314988afa9df3b4529d32140446869d5c391781dfd986c2f12c9390d39673"
+      "size": 3392,
+      "sha256": "759a7fc209fde6cc8ea4094444bbbb2b686d4834249607fd4f8b1f0beba50ad6"
     },
     {
       "path": "integration_tests/fixtures/ivm/create_nft_for_every_user_trigger.to",
       "mode": "0644",
-      "size": 969,
-      "sha256": "1d489deffc8d74d743233e5a6641ea24f9e76da05915d37163aa4ef8afb7d6ff"
+      "size": 968,
+      "sha256": "f55afcacc3d43bcc131733a2a1a9f6cecb2cb85775499bb7a0142284876101df"
     },
     {
       "path": "integration_tests/fixtures/ivm/mint_rose_trigger.to",
       "mode": "0644",
-      "size": 1645,
-      "sha256": "f0cf96d8805f3246a5aec6b456d1144e2c6b4ec5d58df4bba87fa52b87c39256"
+      "size": 1644,
+      "sha256": "76082f8c076807e303bb155b26dde6b9da863f551c7783c62523221f77be6787"
     },
     {
       "path": "integration_tests/fixtures/ivm/query_assets_and_save_cursor.to",
       "mode": "0644",
-      "size": 1385,
-      "sha256": "9cb42239408636d28983369a981dc1f08641fff4d816c67aa4e09c33d690fc97"
+      "size": 1384,
+      "sha256": "80ce4c40fe283d4c8f408080cf72d53abf1e59656faa3abf74588d165d54cbc3"
     },
     {
       "path": "integration_tests/fixtures/ivm/smart_contract_can_filter_queries.to",
       "mode": "0644",
-      "size": 1341,
-      "sha256": "5bc2f65ef20e1656e91dca57da4b3b4b1f99fd78fde82a07fcffcfe920d1aecb"
+      "size": 1340,
+      "sha256": "1403f037b84f1d5b2b25a78e0d1ac607a9aaa071b969645a40cd38d716097892"
     },
     {
       "path": "integration_tests/fixtures/ivm/threshold_escrow.to",
       "mode": "0644",
-      "size": 11453,
-      "sha256": "e73f4770f81d7095efa2b926b5f1bb9968cbce36e310a17dfe595affb915bbfb"
+      "size": 11448,
+      "sha256": "e8969d66851c6998e7421514918ff66f5133ee2daaa15ebe9d7867923ef3bb4f"
     }
   ]
 }

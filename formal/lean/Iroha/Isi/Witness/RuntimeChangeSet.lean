@@ -128,7 +128,7 @@ def candidateChecks : Candidate.Checks :=
 
 def candidateWorld : World Candidate.Tables :=
   ⟨emptyLedger, emptyAuthz,
-   { host := { baseState with identity := none, taira := false, globalScope := true, selection := 3 }
+   { host := { baseState with identity := none, admin := none, taira := false, globalScope := true, selection := 3 }
      index := []
      covers := by simp [baseState]
      original := ⟨3, true, some ⟨1, true, true, true, true⟩⟩

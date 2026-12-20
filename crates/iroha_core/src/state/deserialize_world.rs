@@ -11066,7 +11066,9 @@ pub(crate) fn validate_parliament_anonymous_tables(
     height: u64,
     budget: &iroha_allocation::AllocationBudget,
 ) -> Result<(), MergeLedgerCommitError> {
-    use super::parliament_anonymous_tables::{AnonymousTablesRestoreError, validate_cut};
+    use super::parliament_anonymous_tables::{
+        AnonymousTablesRestoreError, validate_cut, validate_runtime_enactment_blocks,
+    };
     let refused = |cut: &'static str| {
         move |error| match error {
             AnonymousTablesRestoreError::Invalid(reason) => {
@@ -11089,11 +11091,17 @@ pub(crate) fn validate_parliament_anonymous_tables(
             }
         }
     };
-    validate_cut(&world.view(), chain, network, height).map_err(refused("current"))?;
+    {
+        let current = world.view();
+        validate_runtime_enactment_blocks(&current, budget)
+            .and_then(|()| validate_cut(&current, chain, network, height))
+            .map_err(refused("current"))?;
+    }
     let previous = world
         .try_block_and_revert(budget)
         .map_err(StateStorageAdmissionError::World)?;
-    validate_cut(&previous, chain, network, height.saturating_sub(1))
+    validate_runtime_enactment_blocks(&previous, budget)
+        .and_then(|()| validate_cut(&previous, chain, network, height.saturating_sub(1)))
         .map_err(refused("predecessor"))
 }
 
@@ -11599,9 +11607,8 @@ mod parliament_anonymous_restore_tests {
 
     // ---- N14: committed G3 runtime enactment receipts -------------------------------------
     //
-    // Fixture roots only: `activate_additions_for_testing` installs the family here, as no
-    // production World is founded on it. With no qualification record (P1) no attempt can
-    // record an execution, so these controls cover the receipt rules that need none.
+    // Fixture roots only. These controls exercise restore without granting a binding ballot
+    // or executing the receipts. The G3 bootstrap tests restore a signed runtime enactment.
 
     fn family_world() -> World {
         let world = World::default();
@@ -11727,6 +11734,216 @@ mod parliament_anonymous_restore_tests {
             .block()
             .commit();
         validate_parliament_anonymous_tables(&world, &chain(), &network, 4, &budget).unwrap();
+    }
+
+    #[test]
+    fn restore_requires_a_selected_transition_handler_for_pending_production() {
+        use crate::governance::parliament_anonymous::{
+            AnonymousAttemptOriginV1, AnonymousParliamentAttemptStateV1,
+        };
+        use iroha_data_model::{
+            governance::{
+                anonymous_ballot::{
+                    AnonymousGovernanceAttemptV1, FrozenParliamentAttemptPolicyV1,
+                    ParliamentBallotParametersV1, ParliamentBallotPurposeV1,
+                    ParliamentLifecycleParametersV1, ParliamentNetworkBootstrapV1,
+                    SubmitAnonymousParliamentTransitionV1,
+                },
+                types::{
+                    GovernanceExpectedHeadAbsentV1, GovernanceExpectedHeadV1, ProposalContentId,
+                    ProposalKind, RuntimeUpgradeProposal,
+                },
+            },
+            runtime::{
+                definition::{RestrictionEntryV1, RestrictionV1},
+                lifecycle::{ChangeSetId, RuntimeNoticeV1, RuntimeUpgradeActionV1},
+            },
+        };
+        let world = family_world();
+        let mut block = world.block();
+        let proposal = ProposalKind::RuntimeUpgrade(RuntimeUpgradeProposal {
+            proposal_operator: iroha_test_samples::ALICE_ID.clone(),
+            action: RuntimeUpgradeActionV1::Cancel(ChangeSetId([0x69; 32])),
+            notice: RuntimeNoticeV1 {
+                blocks: 2,
+                ms: 30_000,
+                approval_cushion_ms: 0,
+            },
+            proposed_ms: 1_000_000,
+        });
+        let (risk, pipeline) =
+            crate::smartcontracts::isi::parliament_anonymous::anonymous_pipeline_v1(&proposal);
+        let snapshot =
+            AnonymousGovernanceAttemptV1::new_v1(ProposalContentId::derive_v1(&proposal), 0, risk);
+        let id = snapshot.id;
+        let attempt = AnonymousParliamentAttemptStateV1::try_new(
+            ParliamentBallotPurposeV1::NetworkBootstrap(ParliamentNetworkBootstrapV1::taira_v1(
+                [0x54; 32],
+            )),
+            snapshot,
+            FrozenParliamentAttemptPolicyV1::freeze_v1(
+                &pipeline,
+                &ParliamentLifecycleParametersV1::default(),
+                Some(&ParliamentBallotParametersV1::default()),
+                1_000,
+                20,
+            )
+            .unwrap(),
+            proposal.clone(),
+            GovernanceExpectedHeadV1::Absent(GovernanceExpectedHeadAbsentV1 {
+                subject_id: proposal.governed_subject_id_v1().unwrap(),
+            }),
+            AnonymousAttemptOriginV1 {
+                created_at_ms: 1_000_000,
+                randomness_redraws_before_attempt: 0,
+            },
+        )
+        .unwrap();
+        block.parliament_anonymous_attempts.insert(id, attempt);
+        block.parliament_anonymous_due.insert(id, Vec::new());
+        // A selected table and a matching index do not prove the required handler is live.
+        let selection = block.runtime_selection.get_mut();
+        crate::runtime::catalog::parliament_runtime_enactment::require_production_support(
+            selection,
+        )
+        .unwrap();
+        let wire = SubmitAnonymousParliamentTransitionV1::WIRE_ID;
+        let handler = selection
+            .bindings
+            .iter()
+            .find(|b| b.wire_id == wire)
+            .unwrap()
+            .interface;
+        selection.restrictions.push(RestrictionEntryV1 {
+            definition: handler,
+            restriction: RestrictionV1::AdmissionClosed(2),
+        });
+        selection.restrictions.sort_by_key(|entry| entry.definition);
+        block.commit();
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x41; 32])),
+        );
+        let budget = world.sccp_committee_generations.allocation_budget();
+        let check = |height, cut: &str| {
+            let error =
+                validate_parliament_anonymous_tables(&world, &chain(), &network, height, budget)
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                error.contains(cut) && error.contains(&format!("unrestricted {wire} handler")),
+                "{error}"
+            );
+        };
+        check(2, "current");
+        let mut block = world.block();
+        block.parliament_anonymous_attempts.remove(id);
+        block.parliament_anonymous_due.remove(id);
+        block.commit();
+        check(3, "predecessor");
+    }
+
+    #[test]
+    fn restore_receipt_ordering_defers_on_the_original_pool_then_refunds_it() {
+        use iroha_allocation::{AllocationBudget, AllocationRefusal};
+        let world = family_world();
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x41; 32])),
+        );
+        let receipt = runtime_receipt(1, 2);
+        let mut rows = world.parliament_anonymous_runtime_enactments.block();
+        rows.insert(receipt.governance_attempt_id, receipt);
+        rows.commit();
+        let bytes = std::mem::size_of_val(&&receipt);
+        let budget = AllocationBudget::new(bytes);
+        let held = budget.try_reserve_bytes(bytes).unwrap();
+        let Err(MergeLedgerCommitError::ExecutionDeferred(owner)) =
+            validate_parliament_anonymous_tables(&world, &chain(), &network, 2, &budget)
+        else {
+            panic!("receipt ordering must defer on the original restore pool");
+        };
+        let Some(AllocationRefusal::Capacity {
+            requested_bytes,
+            release,
+            ..
+        }) = owner.allocation_refusal()
+        else {
+            panic!("expected the original allocation refusal");
+        };
+        assert_eq!(*requested_bytes, bytes);
+        assert!(budget.is_source_of(release));
+        assert_eq!(budget.reserved_bytes(), bytes);
+        drop(held);
+        // The exact reference backing now fits. The original orphan is still invalid.
+        let error = validate_parliament_anonymous_tables(&world, &chain(), &network, 2, &budget)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("names no stored anonymous Parliament attempt"),
+            "{error}"
+        );
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn restore_replays_one_g3_result_custody_per_height_on_both_cuts() {
+        use iroha_data_model::governance::anonymous_ballot::RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1;
+        let network = iroha_data_model::NetworkId::from_genesis_hash(
+            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0x41; 32])),
+        );
+        let cap = u8::try_from(RUNTIME_ENACTMENT_RESULTS_PER_BLOCK_V1).unwrap();
+        for (height, position, timestamp, reason) in [
+            (2, 0, 300_000, "strictly increasing pass positions"),
+            (2, u32::from(cap), 300_001, "names another block"),
+            (2, u32::from(cap), 300_000, "exceed their per-block bound"),
+            // A full block in reverse attempt-id order and a second block with
+            // position zero fit their respective custodies. The source join still fails.
+            (
+                3,
+                0,
+                300_001,
+                "names no stored anonymous Parliament attempt",
+            ),
+        ] {
+            let world = family_world();
+            let budget = world.sccp_committee_generations.allocation_budget();
+            let mut block = world.block();
+            for i in 0..cap {
+                let mut row = runtime_receipt(cap - i, 2);
+                row.anchor.position = u32::from(i);
+                block
+                    .parliament_anonymous_runtime_enactments
+                    .insert(row.governance_attempt_id, row);
+            }
+            let mut extra = runtime_receipt(cap + 1, height);
+            extra.anchor.position = position;
+            extra.anchor.timestamp_ms = timestamp;
+            block
+                .parliament_anonymous_runtime_enactments
+                .insert(extra.governance_attempt_id, extra);
+            block.commit();
+            let check = |height, cut: &str| {
+                let error = validate_parliament_anonymous_tables(
+                    &world,
+                    &chain(),
+                    &network,
+                    height,
+                    budget,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains(cut) && error.contains(reason), "{error}");
+            };
+            check(3, "current");
+            let mut block = world.block();
+            for i in 1..=cap + 1 {
+                block
+                    .parliament_anonymous_runtime_enactments
+                    .remove(runtime_receipt(i, 2).governance_attempt_id);
+            }
+            block.commit();
+            check(4, "predecessor");
+        }
     }
 
     #[test]

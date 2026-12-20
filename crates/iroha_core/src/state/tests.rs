@@ -99,7 +99,7 @@ use iroha_test_samples::{
     ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in,
 };
 use ivm::{IVM, pointer_abi::PointerType};
-use ivm_abi::baseline::encoding;
+use ivm_abi::encoding;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -1530,20 +1530,6 @@ state_test! { sync trigger_batch_gas_budget_is_shared_across_items
     assert_eq!(remaining_trigger_batch_gas(125, 125), 0);
     assert_eq!(remaining_trigger_batch_gas(125, 200), 0);
 }
-state_test! { sync trigger_gas_limit_bounds_baseline_programs_by_their_cycle_budget
-    // C10: the block's remaining gas, or the default limit when unbounded.
-    assert_eq!(trigger_gas_limit(None, 125), 125);
-    assert_eq!(trigger_gas_limit(None, u64::MAX), DEFAULT_TRIGGER_GAS_LIMIT);
-    // Baseline: the anchor's `gas_limit_for_cycles(cycles).min(remaining)`.
-    let cycles = NonZeroU64::new(2).unwrap();
-    let per_cycle = ivm::gas::baseline::max_instruction_cost();
-    assert_eq!(trigger_gas_limit(Some(cycles), u64::MAX), 2 * per_cycle);
-    assert_eq!(trigger_gas_limit(Some(cycles), 125), 125);
-    assert_eq!(
-        trigger_gas_limit(Some(NonZeroU64::MAX), u64::MAX),
-        DEFAULT_TRIGGER_GAS_LIMIT
-    );
-}
 state_test! { sync trigger_batch_contract_calls_advance_nft_sequence
     let manifest_signing =
         crate::manifest_signing_test_support::ManifestSigningFixture::new();
@@ -1580,8 +1566,6 @@ ledger::nft::create_for_all_users();
         iroha_genesis::GENESIS_DOMAIN_ID.clone(),
         Domain::new(iroha_genesis::GENESIS_DOMAIN_ID.clone()).build(&contract_authority),
     );
-    Register::account(Account::new(contract_authority.clone()))
-        .execute(&authority, &mut state_transaction).expect("register exact native-network contract subject");
     let_row! { entrypoint_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanUseContractPermission {
         contract: contract_address.clone(), permission: "CanInvokeContractEntrypoint".parse().expect("valid contract permission name"),
     }.into() };
@@ -5113,20 +5097,19 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
             stake_account: validator.clone(),
             total_stake: iroha_primitives::numeric::Quantity::from(1_300_u32),
             self_stake: iroha_primitives::numeric::Quantity::from(400_u32),
-            metadata: Metadata::default(),
+            metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
             status: PublicLaneValidatorStatus::Active,
             activation_height: 1,
             election_exit_height: None,
             deactivation_height: None,
         }
     );
-    assert_eq!(
-        view.public_lane_stake_shares()
-            .get(&(LaneId::SINGLE, validator.clone(), staker.clone()))
-            .expect("stake share")
-            .bonded,
-        Quantity::from(900_u32)
-    );
+    let nomination = view.public_lane_stake_shares()
+        .get(&(LaneId::SINGLE, validator.clone(), staker.clone()))
+        .expect("stake share");
+    assert_eq!(nomination.bonded, Quantity::from(900_u32));
+    assert_eq!(nomination.metadata, crate::smartcontracts::isi::staking::tests::delegation_fixture_terms());
+    assert_eq!(nomination.pending_unbonds[&request_id].amount, Quantity::from(100_u32));
 
 }
 use crate::{
@@ -5384,7 +5367,7 @@ state_test! { sync account_scope_hierarchy_tracks_dataspaces_and_domains
     let retail_dataspace = DataSpaceId::new(17);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata { id: DataSpaceId::UNIVERSAL, alias: "universal".to_string(), description: None, fault_tolerance: 1, }, iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     Register::account(Account::new(authority.clone()))
@@ -5451,7 +5434,7 @@ state_test! { sync account_scope_directory_tracks_alias_bind_and_unbind
     let retail_dataspace = DataSpaceId::new(17);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     Register::account(Account::new(authority.clone()))
@@ -5847,7 +5830,7 @@ state_test! { sync account_scope_directory_uses_primary_label_materialization_fo
     let retail_dataspace = DataSpaceId::new(17);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let private_domain = DomainId::try_new("treasury", "retail").expect("domain");
@@ -5900,7 +5883,7 @@ state_test! { sync account_scope_directory_tracks_manifest_driven_uaid_binding_c
     let treasury_dataspace = DataSpaceId::new(18);
     let_row! { dataspace_catalog = iroha_data_model::nexus::DataSpaceCatalog::new(vec![ iroha_data_model::nexus::DataSpaceMetadata::default(), iroha_data_model::nexus::DataSpaceMetadata { id: retail_dataspace, alias: "retail".to_string(), description: None, fault_tolerance: 1, }, iroha_data_model::nexus::DataSpaceMetadata { id: treasury_dataspace, alias: "treasury".to_string(), description: None, fault_tolerance: 1, }, ]) .expect("dataspace catalog") };
     stx.nexus.dataspace_catalog = dataspace_catalog.clone();
-    stx.world.dataspace_catalog = dataspace_catalog;
+    *stx.world.dataspace_catalog = dataspace_catalog;
     let authority = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let account_id = AccountId::new(crate::state::checked_keypair().public_key().clone());
     let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::account-scope-refresh"));
@@ -27934,9 +27917,7 @@ state_test! { sync authenticated_generic_ivm_trigger_executes_without_contract_i
     };
     let state = authenticate_trigger_fixture(blank_state());
     let trigger_id: TriggerId = "generic_ivm_callback".parse().expect("trigger id");
-    let program = crate::ivm_test_support::baseline_program(
-        100,
-        &[ivm_abi::baseline::encoding::wide::encode_halt()],
+    let program = crate::ivm_test_support::program(&[ivm_abi::encoding::wide::encode_halt()],
     );
     let generic_code_hash = ivm::contract_code_hash(&program);
     let_row! { block1 = ValidBlock::new_unverified_for_tests(state.view().latest_block().expect("completed original State read").expect("original trigger parent").as_ref().clone()) };
@@ -28095,13 +28076,6 @@ state_test! { sync raw_ivm_trigger_enforces_entrypoint_authorization_before_argu
         Register::account(new_sample_account(&ALICE_ID))
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
-        Register::account(Account::new(contract_subject.clone()))
-            .execute(&ALICE_ID, &mut stx)
-            .expect("register raw trigger contract subject");
-        stx.world.bind_inactive_contract_subject_for_testing(
-            contract_address.clone(),
-            ALICE_ID.clone(),
-        );
         let_row! { deployment_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode .into() };
         Grant::account_permission(deployment_permission, ALICE_ID.clone())
             .execute(&ALICE_ID, &mut stx)
@@ -28588,13 +28562,6 @@ state_test! { sync contract_call_trigger_enforces_entrypoint_and_hold_before_arg
         Register::account(new_sample_account(&ALICE_ID))
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
-        Register::account(Account::new(contract_subject.clone()))
-            .execute(&ALICE_ID, &mut stx)
-            .expect("register ContractCall trigger contract subject");
-        stx.world.bind_inactive_contract_subject_for_testing(
-            contract_address.clone(),
-            ALICE_ID.clone(),
-        );
         let_row! { deployment_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode .into() };
         Grant::account_permission(deployment_permission, ALICE_ID.clone())
             .execute(&ALICE_ID, &mut stx)
@@ -28905,13 +28872,6 @@ state_test! { sync execute_data_trigger_supports_alias_resolve_and_json_amount_t
         Register::account(new_sample_account(&BOB_ID))
             .execute(&ALICE_ID, &mut stx)
             .unwrap();
-        Register::account(Account::new(contract_subject.clone()))
-            .execute(&ALICE_ID, &mut stx)
-            .expect("register alias-transfer callback contract subject");
-        stx.world.bind_inactive_contract_subject_for_testing(
-            contract_address.clone(),
-            ALICE_ID.clone(),
-        );
         let_row! { deployment_permission: Permission = iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode .into() };
         Grant::account_permission(deployment_permission, ALICE_ID.clone())
             .execute(&ALICE_ID, &mut stx)

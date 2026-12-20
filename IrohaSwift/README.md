@@ -2480,8 +2480,9 @@ let recovery = try await operatorTorii.getPipelineRecovery(height: 42)
 let clock = try await operatorTorii.getTimeStatus()
 ```
 
-`ToriiPipelinePreflightPipeline` exposes the current
-`ivmMaxCyclesUpperBound` and `ivmAdmissionCycleLimit` values. Preflight fee
+`ToriiPipelinePreflightPipeline` exposes the ZK trace ceiling
+`ivmMaxCyclesUpperBound` and decoded instruction limit
+`ivmMaxDecodedInstructions` as `UInt64` values. Preflight fee
 accounts must be exact canonical I105 ids; alias-shaped `name@domain` values
 fail decoding.
 
@@ -3281,9 +3282,11 @@ authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with
 one mandatory exact funded XOR payment, and peer rebinding. Its Rust-authored fixture is
 `fixtures/validator_staking/norito_v1.tsv`; the consumer tests also reject
-truncated records, malformed peer bindings, invalid withdrawal hash widths or markers,
-retired reward-plan layouts, invalid fee custody and
-noncanonical quantity decimals. This structural codec
+truncated records, malformed peer bindings, empty or all-zero signatures,
+invalid withdrawal hash widths or markers,
+retired reward-plan layouts, malformed beneficiary account IDs, invalid fee custody
+and noncanonical quantity decimals. Monetary plans require a positive activation
+height and a slash amount no greater than the declared exposure. This structural codec
 does not verify signatures, custody, or committee activation.
 
 The enrollment handle's explicit `abandon` action permanently closes an unused enrollment

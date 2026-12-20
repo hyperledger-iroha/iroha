@@ -130,7 +130,6 @@ def test_get_pipeline_preflight_parses_every_served_field_of_the_rust_sample() -
         "signature_batch_max_bls": 24,
         "overlay_max_instructions": 2_048,
         "ivm_max_cycles_upper_bound": 2_000_000,
-        "ivm_admission_cycle_limit": 1_000_000,
         "ivm_max_decoded_instructions": 131_072,
     }
     assert vars(preflight.queue) == {"size": 3, "queued": 2, "inflight": 1}
@@ -221,10 +220,11 @@ def test_get_pipeline_preflight_rejects_retired_signature_batch_alias() -> None:
     ("field", "value", "message"),
     [
         ("ivm_max_cycles_upper_bound", None, r"pipeline\.ivm_max_cycles_upper_bound must be an integer"),
-        ("ivm_admission_cycle_limit", 0, r"pipeline\.ivm_admission_cycle_limit must be positive"),
+        ("ivm_max_cycles_upper_bound", 0, r"pipeline\.ivm_max_cycles_upper_bound must be positive"),
+        ("ivm_admission_cycle_limit", 1_000_000, r"unsupported fields: ivm_admission_cycle_limit"),
     ],
 )
-def test_pipeline_preflight_requires_positive_current_cycle_limits(
+def test_pipeline_preflight_checks_trace_ceiling_and_rejects_retired_cycle_limit(
     field: str, value: Any, message: str
 ) -> None:
     payload = _served()
@@ -233,6 +233,25 @@ def test_pipeline_preflight_requires_positive_current_cycle_limits(
     else:
         payload["pipeline"][field] = value
     with pytest.raises(RuntimeError, match=message):
+        _parse(payload)
+
+
+def test_pipeline_preflight_preserves_exact_u64_chain_height() -> None:
+    payload = _served()
+    payload["chain_height"] = (1 << 64) - 1
+    assert _parse(payload).chain_height == (1 << 64) - 1
+    payload["chain_height"] = 1 << 64
+    with pytest.raises(RuntimeError, match=r"chain_height .*64-bit"):
+        _parse(payload)
+
+
+@pytest.mark.parametrize("field", ["ivm_max_cycles_upper_bound", "ivm_max_decoded_instructions"])
+def test_pipeline_preflight_preserves_exact_ivm_u64_limits(field: str) -> None:
+    payload = _served()
+    payload["pipeline"][field] = (1 << 64) - 1
+    assert getattr(_parse(payload).pipeline, field) == (1 << 64) - 1
+    payload["pipeline"][field] = 1 << 64
+    with pytest.raises(RuntimeError, match=rf"pipeline\.{field} .*64-bit"):
         _parse(payload)
 
 

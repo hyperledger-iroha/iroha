@@ -723,6 +723,13 @@ pub fn await_activation(
 /// # Errors
 /// Any step fails. The fixture baseline stops at Parliament approval
 /// ([`ParliamentApprovalUnavailable`]).
+#[cfg_attr(
+    test,
+    expect(
+        dead_code,
+        reason = "only the makoto_keyed_governance example drives a full activation"
+    )
+)]
 pub fn activate_addition(
     network: &Network,
     addition: &str,

@@ -22,7 +22,6 @@ pub(crate) struct PreparedContractParts {
     pub(crate) artifact: crate::cache_memory::SharedAllocation<u8>,
     pub(crate) metadata: ProgramMetadata,
     pub(crate) profile: crate::IvmProfileId,
-    pub(crate) vector_length: u8,
     pub(crate) manifest: ContractManifest,
     pub(crate) header_len: usize,
     pub(crate) code_offset: usize,
@@ -36,7 +35,6 @@ struct PreparedContractInner {
     artifact: crate::cache_memory::SharedAllocation<u8>,
     metadata: ProgramMetadata,
     profile: crate::IvmProfileId,
-    vector_length: u8,
     manifest: SharedValue<ContractManifest>,
     header_len: usize,
     code_offset: usize,
@@ -164,14 +162,12 @@ impl PreparedContract {
             &parts.control_flow,
             instruction_entry_pc,
             budget,
-            parts.profile.engine(),
         )?;
         Ok(Self {
             inner: shell.initialize(PreparedContractInner {
                 artifact: parts.artifact,
                 metadata: parts.metadata,
                 profile: parts.profile,
-                vector_length: parts.vector_length,
                 manifest: {
                     let exclusively_owned =
                         parts.manifest.entrypoints.as_ref().is_none_or(|entries| {
@@ -197,11 +193,21 @@ impl PreparedContract {
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         PreparedOwner::ptr_eq(&this.inner, &other.inner)
     }
+    /// Whether both immutable metadata owners have complete allocation measurements.
+    ///
+    /// A cache cannot retain an unmeasured owner, even after evicting other entries.
+    /// Measured metadata still requires ordinary retention admission.
+    #[must_use]
+    pub fn has_measured_metadata(&self) -> bool {
+        self.inner.contract_interface.allocation_bytes().is_some()
+            && self.inner.manifest.allocation_bytes().is_some()
+    }
     /// Attempt nonblocking retention of the prepared program's shared allocations.
     ///
     /// A false result only disables caching; the program remains valid and executable.
     pub fn try_retain_allocations(&self) -> bool {
-        self.inner.contract_interface.try_retain()
+        self.has_measured_metadata()
+            && self.inner.contract_interface.try_retain()
             && self.inner.manifest.try_retain()
             && self.inner.reservation.try_retain()
             && self.inner.entrypoints.try_retain()
@@ -247,11 +253,6 @@ impl PreparedContract {
     #[must_use]
     pub fn profile_id(&self) -> crate::IvmProfileId {
         self.inner.profile
-    }
-    /// Logical vector length a baseline header declared; zero for a C10 contract.
-    #[must_use]
-    pub fn vector_length(&self) -> u8 {
-        self.inner.vector_length
     }
     /// Return the manifest derived from the validated artifact.
     ///
@@ -392,10 +393,32 @@ mod allocation_tests {
     }
 
     #[test]
+    fn prepared_metadata_eligibility_is_independent_of_cache_pressure() {
+        let _limits = crate::ivm_cache::CacheLimitsGuard::new(crate::ivm_cache::CacheLimits {
+            capacity: 4,
+            max_bytes: usize::MAX,
+            max_decoded_ops: 0,
+        });
+        let compiler = kotodama_lang::compiler::Compiler::new();
+        for (source, measured) in [
+            (
+                "seiyaku Simple { view fn answer() authorize(anyone) -> bool { true } }",
+                true,
+            ),
+            (include_str!("../fixtures/koto_v1/kotodama/049.ko"), false),
+        ] {
+            let bytes = compiler.compile_source(source).unwrap();
+            let contract = crate::prepare_contract(std::sync::Arc::from(bytes)).unwrap();
+            assert_eq!(contract.has_measured_metadata(), measured);
+            assert_eq!(contract.try_retain_allocations(), measured);
+        }
+    }
+
+    #[test]
     fn cold_metadata_counts_direct_capacity_until_the_last_borrower() {
         use crate::cache_memory::{GuardBudgetScope, memory_stats};
 
-        let artifact = kotodama_lang::compiler::Compiler::new_c10()
+        let artifact = kotodama_lang::compiler::Compiler::new()
             .compile_source(
                 "seiyaku ColdOwners { permission Run; kotoage fn alpha() authorize(Run) {} }",
             )

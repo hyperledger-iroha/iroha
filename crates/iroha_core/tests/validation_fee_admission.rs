@@ -98,13 +98,7 @@ fn payout_contract_artifact() -> (
     Vec<u8>,
     iroha_data_model::smart_contract::manifest::ContractManifest,
 ) {
-    let metadata = ivm::ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        max_cycles: 1_000_000,
-        abi_version: 1,
-    };
+    let metadata = ivm::ProgramMetadata::default();
     let entrypoint = iroha_data_model::smart_contract::manifest::EntrypointDescriptor {
         name: "autonomous_validation_fee_tick".to_owned(),
         kind: iroha_data_model::smart_contract::manifest::EntryPointKind::Kotoage,
@@ -181,35 +175,18 @@ fn payout_contract_artifact() -> (
         error_types: Vec::new(),
         states: Vec::new(),
     };
-    // The interface profile's baseline header and encodings.
-    let mut artifact =
-        metadata.encode_for_profile(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1), 0);
+    let mut artifact = metadata.encode();
     artifact.extend_from_slice(&interface.encode_section());
     for instruction in [
-        ivm_abi::baseline::encoding::wide::encode_store(
-            ivm_abi::baseline::instruction::wide::memory::STORE64,
+        ivm_abi::encoding::wide::encode_store(
+            ivm_abi::instruction::wide::memory::STORE64,
             12,
             0,
             0,
         ),
-        ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            10,
-            12,
-            0,
-        ),
-        ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            11,
-            0,
-            1,
-        ),
-        ivm_abi::baseline::encoding::wide::encode_rr(
-            ivm_abi::baseline::instruction::wide::control::JALR,
-            0,
-            1,
-            0,
-        ),
+        ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 10, 12, 0),
+        ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 11, 0, 1),
+        ivm_abi::encoding::wide::encode_rr(ivm_abi::instruction::wide::control::JALR, 0, 1, 0),
     ] {
         artifact.extend_from_slice(&instruction.to_le_bytes());
     }
@@ -221,13 +198,7 @@ fn pool_contract_artifact() -> (
     Vec<u8>,
     iroha_data_model::smart_contract::manifest::ContractManifest,
 ) {
-    let metadata = ivm::ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        max_cycles: 1_000_000,
-        abi_version: 1,
-    };
+    let metadata = ivm::ProgramMetadata::default();
     let entrypoint = iroha_data_model::smart_contract::manifest::EntrypointDescriptor {
         name: "swap_exact_in_quote_public".to_owned(),
         kind: iroha_data_model::smart_contract::manifest::EntryPointKind::Kotoage,
@@ -292,35 +263,18 @@ fn pool_contract_artifact() -> (
         error_types: Vec::new(),
         states: Vec::new(),
     };
-    // The interface profile's baseline header and encodings.
-    let mut artifact =
-        metadata.encode_for_profile(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1), 0);
+    let mut artifact = metadata.encode();
     artifact.extend_from_slice(&interface.encode_section());
     for instruction in [
-        ivm_abi::baseline::encoding::wide::encode_store(
-            ivm_abi::baseline::instruction::wide::memory::STORE64,
+        ivm_abi::encoding::wide::encode_store(
+            ivm_abi::instruction::wide::memory::STORE64,
             12,
             0,
             0,
         ),
-        ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            10,
-            12,
-            0,
-        ),
-        ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            11,
-            0,
-            1,
-        ),
-        ivm_abi::baseline::encoding::wide::encode_rr(
-            ivm_abi::baseline::instruction::wide::control::JALR,
-            0,
-            1,
-            0,
-        ),
+        ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 10, 12, 0),
+        ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 11, 0, 1),
+        ivm_abi::encoding::wide::encode_rr(ivm_abi::instruction::wide::control::JALR, 0, 1, 0),
     ] {
         artifact.extend_from_slice(&instruction.to_le_bytes());
     }

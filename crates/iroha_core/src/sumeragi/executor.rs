@@ -2496,7 +2496,7 @@ impl<'s> Worker<'s> {
         }));
         let validated = validation_result(validated)?;
         let mut events = Vec::new();
-        let (valid, overlay) = match validated.unpack(|event| events.push(event.into())) {
+        let (valid, overlay) = match validated.unpack_native(|event| events.push(event.into())) {
             Ok(executed) => executed,
             Err((returned, error)) => {
                 // Native validation attaches a rejection only after checking the original
@@ -2646,7 +2646,9 @@ impl<'s> Worker<'s> {
         reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
     )]
     fn prepare_original_result(&mut self) -> Result<(), PublicationError> {
-        use crate::state::world_projection::world_state_accumulator::world_state_cut::CutError;
+        use crate::state::world_projection::world_state_accumulator::world_state_cut::{
+            CutError, OriginalSealError,
+        };
         let original = self
             .finishing
             .as_ref()
@@ -2684,44 +2686,36 @@ impl<'s> Worker<'s> {
                 return Err(failure);
             }
         };
-        // The complete World state before and after this execution and its emitted events
-        // (§4.1, Appendix E, E51), read from the same sealed original overlay.
+        // Bind the complete World transition, emitted events (§4.1, Appendix E,
+        // E51) and pre-tail journal to the same original overlay. A local refusal
+        // leaves that completed overlay and the one-shot inputs live.
         let transition = match self
             .finishing
             .as_mut()
             .expect("original completed execution")
             .overlay
-            .seal_state_transition()
+            .seal_original_execution()
         {
             Ok(transition) => transition,
-            Err(CutError::Deferred(reason)) => {
+            Err(
+                OriginalSealError::Commitment(CutError::Deferred(reason))
+                | OriginalSealError::Journal(CutError::Deferred(reason)),
+            ) => {
                 return Err(PublicationError::Deferred(reason.into()));
             }
             Err(error) => {
-                let reason = format!("original State commitment requires recovery: {error}");
+                let reason = match error {
+                    OriginalSealError::Commitment(error) => {
+                        format!("original State commitment requires recovery: {error}")
+                    }
+                    OriginalSealError::Journal(error) => {
+                        format!("original World cut requires recovery: {error}")
+                    }
+                };
                 self.recovery = Some(reason.clone());
                 return Err(PublicationError::RecoveryRequired(reason));
             }
         };
-        // Retain only original journal-touched native hashes at precisely this R.
-        // Local refusal leaves the same completed overlay and one-shot inputs live.
-        if let Err(error) = self
-            .finishing
-            .as_mut()
-            .unwrap()
-            .overlay
-            .capture_original_world_cut(transition.world_state_root)
-        {
-            let failure = match error {
-                CutError::Deferred(original) => PublicationError::Deferred(original.into()),
-                CutError::Invalid(reason) => {
-                    let reason = format!("original World cut requires recovery: {reason}");
-                    self.recovery = Some(reason.clone());
-                    PublicationError::RecoveryRequired(reason)
-                }
-            };
-            return Err(failure);
-        }
         let original = self.finishing.as_mut().unwrap();
         let verified = original
             .overlay
@@ -4021,37 +4015,40 @@ impl<'s> Worker<'s> {
             }
             classified
         })?;
-        // Certified lane blocks come first: they reserve their share of the block's capacity
-        // (`specs/sumeragi_lanes.md` §4.2).
-        let merges = match lanes::merge::propose(
-            &current_view,
-            &*self.context.lane_blocks,
-            height,
-            &mut self
-                .proposal_reads
-                .as_mut()
-                .expect("original build request")
-                .1,
-        ) {
-            Ok(merges) => merges,
-            Err(error) => {
-                let error = match error {
-                    crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
-                        return Err(preparation::producer_deferral(original.into()));
+        // Freeze local direct demand for this exact request. A retry cannot
+        // resize a retained merge prefix after a queue admission or withdrawal.
+        let reads = &mut self
+            .proposal_reads
+            .as_mut()
+            .expect("original build request")
+            .1;
+        reads.reserve_direct_inputs(|| {
+            self.queue.as_ref().map_or(0, |queue| {
+                queue.reserved_ballot_slots(current_view.world().parameters())
+            })
+        });
+        // The first certified frame keeps its full charge (§4.2).
+        let merges =
+            match lanes::merge::propose(&current_view, &*self.context.lane_blocks, height, reads) {
+                Ok(merges) => merges,
+                Err(error) => {
+                    let error = match error {
+                        crate::execution_attempt::ExecutionAttemptError::Deferred(original) => {
+                            return Err(preparation::producer_deferral(original.into()));
+                        }
+                        other => other,
+                    };
+                    let reason = format!("lane storage during payload selection: {error}");
+                    if matches!(
+                        error.io_kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) {
+                        return Err(PublicationError::Retryable(reason));
                     }
-                    other => other,
-                };
-                let reason = format!("lane storage during payload selection: {error}");
-                if matches!(
-                    error.io_kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) {
-                    return Err(PublicationError::Retryable(reason));
+                    self.recovery = Some(reason.clone());
+                    return Err(PublicationError::RecoveryRequired(reason));
                 }
-                self.recovery = Some(reason.clone());
-                return Err(PublicationError::RecoveryRequired(reason));
-            }
-        };
+            };
         let parent_scope = OriginalPayloadScope::capture(
             &current_view,
             original_generation,

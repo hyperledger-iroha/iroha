@@ -153,6 +153,10 @@ fn configured_builder(
             }),
         ))
         .with_config_layer(move |layer| {
+            // The four local validators exercise the production keepalive duty.
+            // No external chain is part of this fixture, so avoid public RPC polls.
+            layer.write(["sccp", "keeper", "watch"], false);
+            layer.write(["sccp", "light_client_keeper", "enabled"], false);
             layer.write(
                 ["nexus", "storage", "local_budget_bytes"],
                 1_073_741_824_i64,

@@ -45,7 +45,7 @@ fn world_transaction_apply_discard_and_unwind_on_bounded_stack() {
                         block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
                     transaction.tx_sequences.insert(ALICE_ID.clone(), 8);
                     *transaction.soradns_last_publish_ms.get_mut() = Some(12);
-                    transaction.dataspace_catalog = changed_catalog.clone();
+                    *transaction.dataspace_catalog = changed_catalog.clone();
                     transaction.external_event_buf.push(event.clone());
                     assert!(!unwind, "discard the original journal during unwinding")
                 }));
@@ -60,7 +60,7 @@ fn world_transaction_apply_discard_and_unwind_on_bounded_stack() {
                 block.transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
             transaction.tx_sequences.insert(ALICE_ID.clone(), 9);
             *transaction.soradns_last_publish_ms.get_mut() = Some(13);
-            transaction.dataspace_catalog = changed_catalog.clone();
+            *transaction.dataspace_catalog = changed_catalog.clone();
             transaction.external_event_buf.push(event.clone());
             transaction.apply();
             assert_eq!(block.tx_sequences.get(&ALICE_ID), Some(&9));
@@ -113,7 +113,7 @@ fn state_child_uses_effective_catalog_without_publishing_on_discard() {
     block.nexus.dataspace_catalog = effective.clone();
     assert_ne!(original, effective);
     let discarded = block.transaction();
-    assert_eq!(discarded.world.dataspace_catalog, effective);
+    assert_eq!(*discarded.world.dataspace_catalog, effective);
     assert_eq!(discarded.nexus.dataspace_catalog, effective);
     drop(discarded);
     assert_eq!(block.world.dataspace_catalog, original);
@@ -122,10 +122,30 @@ fn state_child_uses_effective_catalog_without_publishing_on_discard() {
     let direct = block
         .world
         .transaction_without_telemetry(RuntimeLaneConfig::default(), 0);
-    assert_eq!(direct.dataspace_catalog, original);
+    assert_eq!(*direct.dataspace_catalog, original);
     drop(direct);
     block.transaction().apply();
     assert_eq!(block.world.dataspace_catalog, effective);
+}
+
+#[test]
+fn single_lane_projection_matches_active_map_and_survives_repeated_refresh() {
+    let mut nexus = iroha_config::parameters::actual::Nexus::default();
+    let expected = axt_active_lane_map_at_height(&nexus, 1);
+    assert_eq!(expected.len(), 1);
+    let mut projection = TransactionLaneMap::active(&nexus, 1);
+    assert!(matches!(projection, TransactionLaneMap::Single(..)));
+    assert_eq!(*projection.materialize(), expected);
+    assert_eq!(*projection.materialize(), expected);
+
+    // The original projection stays frozen if the next child sees a new catalog.
+    nexus.dataspace_catalog = DataSpaceCatalog::new(Vec::new()).expect("empty catalog");
+    let mut replaced = TransactionLaneMap::active(&nexus, 1);
+    assert_eq!(
+        *replaced.materialize(),
+        axt_active_lane_map_at_height(&nexus, 1)
+    );
+    assert_eq!(*projection.materialize(), expected);
 }
 
 #[test]
@@ -167,7 +187,10 @@ fn directory_refresh_and_expiry_use_the_original_lane_projection() {
     assert_eq!(policy.current_slot, 5);
     assert_eq!(child.expire_due_space_directory_manifests(8, 9), 1);
     assert_eq!(child.axt_current_slot, 9);
-    assert_eq!(child.axt_lane_map.get(&dataspace), Some(&lane));
+    assert_eq!(
+        child.axt_lane_map.materialize().get(&dataspace),
+        Some(&lane)
+    );
     assert!(child.axt_policies.get(&dataspace).is_none());
     drop(child);
     assert!(
@@ -185,6 +208,9 @@ fn directory_refresh_and_expiry_use_the_original_lane_projection() {
 fn transaction_configuration_borrows_until_write_and_respects_publication_rules() {
     let state = blank_test_state();
     let mut block = state.block(BlockHeader::new(nonzero!(1_u64), None, None, 0, 0));
+    let settlement = std::ptr::from_ref(&block.settlement_engine);
+    let fraud = std::ptr::from_ref(&block.fraud_monitoring);
+    let compliance = block.lane_compliance.as_deref().map(std::ptr::from_ref);
     let pipeline = std::ptr::from_ref(&block.pipeline);
     let nexus = std::ptr::from_ref(&block.nexus);
     let zk = std::ptr::from_ref(&block.zk);
@@ -198,6 +224,9 @@ fn transaction_configuration_borrows_until_write_and_respects_publication_rules(
 
     for commit in [false, true] {
         let mut tx = block.transaction();
+        assert!(std::ptr::eq(settlement, tx.settlement_engine()));
+        assert!(std::ptr::eq(fraud, tx.fraud_monitoring));
+        assert_eq!(compliance, tx.lane_compliance.map(std::ptr::from_ref));
         assert!(std::ptr::eq(pipeline, &*tx.pipeline));
         assert!(std::ptr::eq(nexus, &*tx.nexus));
         assert!(std::ptr::eq(zk, &*tx.zk));

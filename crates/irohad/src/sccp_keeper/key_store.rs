@@ -1,21 +1,24 @@
 //! Owner-only keeper-key directory of the SCCP keeper (`specs/sccp.md` §4.13.4).
 //!
-//! The directory is created `0700` and holds the node's keeper key as one regular `0600` file
-//! [`KEY_FILE_NAME`]: the canonical multihash text of an Ed25519 private key and one line feed.
+//! The directory and its regular [`KEY_FILE_NAME`] are owner-only (Unix `0700`/`0600` or
+//! protected Windows DACLs). The file holds the canonical Ed25519 private-key multihash and one LF.
 //! The key is generated on first start and never registered or funded. A symlinked directory
 //! or file, another mode, another key algorithm and non-canonical text are refused, and a
 //! refused file is never replaced. The write is atomic: a temporary file is written and
 //! fsynced, renamed into place, and the directory is fsynced, so a crash leaves either no key
 //! or the whole key.
 
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read as _, Write as _},
     os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
-    path::{Path, PathBuf},
 };
 
 use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair, PrivateKey};
+#[cfg(windows)]
+use iroha_fs::{PrivateDirectory, PublishMode};
 use zeroize::Zeroizing;
 
 /// File name of the keeper key inside the key directory.
@@ -36,6 +39,7 @@ pub(super) enum KeyStoreError {
         source: std::io::Error,
     },
     /// The path is not an owner-only directory or regular file.
+    #[cfg(unix)]
     #[error("keeper-key path {path} is refused: {reason}")]
     Refused {
         /// Offending path.
@@ -64,23 +68,37 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> KeyStoreError + '_ {
 }
 
 /// `open(2)` flag that refuses a symlink as the last path component.
+#[cfg(unix)]
 fn no_follow() -> i32 {
     i32::from_ne_bytes(rustix::fs::OFlags::NOFOLLOW.bits().to_ne_bytes())
 }
 
 /// The keeper's key directory.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+#[cfg_attr(unix, derive(Clone))]
 pub(super) struct KeyStore {
+    #[cfg(unix)]
     dir: PathBuf,
+    #[cfg(windows)]
+    dir: PrivateDirectory,
 }
 
 impl KeyStore {
+    /// Retain the private directory and every ancestor through load and publication.
+    #[cfg(windows)]
+    pub(super) fn open(dir: &Path) -> Result<Self, KeyStoreError> {
+        Ok(Self {
+            dir: PrivateDirectory::open_or_create(dir).map_err(io(dir))?,
+        })
+    }
+
     /// Open `dir`, creating it `0700` when absent.
     ///
     /// # Errors
     ///
     /// Fails when the directory cannot be created, is a symlink or not a directory, or grants
     /// any access to group or others.
+    #[cfg(unix)]
     pub(super) fn open(dir: &Path) -> Result<Self, KeyStoreError> {
         if fs::symlink_metadata(dir).is_err() {
             DirBuilder::new()
@@ -109,10 +127,15 @@ impl KeyStore {
 
     /// Path of the key file.
     pub(super) fn key_path(&self) -> PathBuf {
-        self.dir.join(KEY_FILE_NAME)
+        #[cfg(unix)]
+        let directory = self.dir.as_path();
+        #[cfg(windows)]
+        let directory = self.dir.path();
+        directory.join(KEY_FILE_NAME)
     }
 
     /// Path of the temporary file a write goes through. It is hidden and never read as a key.
+    #[cfg(unix)]
     fn temporary_path(&self) -> PathBuf {
         self.dir.join(format!(".{KEY_FILE_NAME}.tmp"))
     }
@@ -127,12 +150,24 @@ impl KeyStore {
         self.load()?.map_or_else(|| self.generate(), Ok)
     }
 
+    /// Only initial native absence permits generation. A changed or unsafe key is refused.
+    #[cfg(windows)]
+    pub(super) fn load(&self) -> Result<Option<KeyPair>, KeyStoreError> {
+        let path = self.key_path();
+        self.dir
+            .read_optional(KEY_FILE_NAME, MAX_KEY_FILE_BYTES as usize)
+            .map_err(io(&path))?
+            .map(|bytes| parse_key(&path, &bytes))
+            .transpose()
+    }
+
     /// Load the keeper key, or `None` when the directory holds no key file yet.
     ///
     /// # Errors
     ///
     /// Fails when the key file is a symlink or not a regular file, has another mode than
     /// `0600`, or does not hold one canonical Ed25519 private key.
+    #[cfg(unix)]
     pub(super) fn load(&self) -> Result<Option<KeyPair>, KeyStoreError> {
         let path = self.key_path();
         let metadata = match fs::symlink_metadata(&path) {
@@ -156,13 +191,14 @@ impl KeyStore {
         parse_key(&path, &text).map(Some)
     }
 
-    /// Generate a keeper key and write it atomically as the `0600` key file.
+    /// Generate a keeper key and write it atomically as a private file.
     ///
     /// # Errors
     ///
     /// Fails when a key file already exists, or generation or the write fails.
     fn generate(&self) -> Result<KeyPair, KeyStoreError> {
         let path = self.key_path();
+        #[cfg(unix)]
         if fs::symlink_metadata(&path).is_ok() {
             return Err(KeyStoreError::Refused {
                 path,
@@ -182,6 +218,13 @@ impl KeyStore {
         Ok(key)
     }
 
+    /// Publish the complete key without replacing a competing first-start winner.
+    #[cfg(windows)]
+    fn write(&self, text: &str) -> std::io::Result<()> {
+        self.dir
+            .write_atomic(KEY_FILE_NAME, text.as_bytes(), PublishMode::CreateNew)
+    }
+
     /// Write `text` as the `0600` key file: into the temporary file, fsynced, renamed into
     /// place, and the directory fsynced.
     ///
@@ -189,6 +232,7 @@ impl KeyStore {
     ///
     /// Fails when any write, fsync or the rename fails; a failed write leaves no temporary
     /// file behind.
+    #[cfg(unix)]
     fn write(&self, text: &str) -> std::io::Result<()> {
         let temporary = self.temporary_path();
         // Only this node writes the directory, so a temporary file is the rest of a write that
@@ -216,6 +260,7 @@ impl KeyStore {
 }
 
 /// Refuse a key file that is not a regular `0600` file.
+#[cfg(unix)]
 fn check_key_file(path: &Path, metadata: &fs::Metadata) -> Result<(), KeyStoreError> {
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(KeyStoreError::Refused {
@@ -260,7 +305,10 @@ fn parse_key(path: &Path, bytes: &[u8]) -> Result<KeyPair, KeyStoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use std::fs;
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path)
             .expect("metadata")
@@ -289,11 +337,17 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path().join("sccp").join("keeper-key");
         let store = KeyStore::open(&dir).expect("created");
+        #[cfg(unix)]
         assert_eq!(mode(&dir), 0o700);
+        #[cfg(windows)]
+        PrivateDirectory::open_exact(&dir).expect("owner-only directory");
         assert!(store.load().expect("empty directory").is_none());
         let key = store.load_or_generate().expect("generated");
         assert_eq!(key.public_key().algorithm(), Algorithm::Ed25519);
+        #[cfg(unix)]
         assert_eq!(mode(&store.key_path()), 0o600);
+        #[cfg(windows)]
+        iroha_fs::RetainedFile::open_private(store.key_path()).expect("owner-only key");
         assert_eq!(names(&dir), [KEY_FILE_NAME]);
         // The file is the canonical key text and one line feed.
         let text = fs::read_to_string(store.key_path()).expect("key file");
@@ -312,6 +366,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_key_write_is_atomic() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -342,6 +397,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinks_are_refused() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -393,6 +449,7 @@ mod tests {
         assert_eq!(store.load().expect("untouched"), Some(key));
     }
 
+    #[cfg(unix)]
     #[test]
     fn other_modes_and_foreign_content_are_refused() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -422,7 +479,11 @@ mod tests {
         }
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
         store.load().expect("loads again").expect("key");
+        assert_foreign_content_refused(&store);
+    }
 
+    fn assert_foreign_content_refused(store: &KeyStore) {
+        let path = store.key_path();
         let text = fs::read_to_string(&path).expect("key file");
         let secp256k1 = ExposedPrivateKey(
             KeyPair::try_random_with_algorithm(Algorithm::Secp256k1)
@@ -440,6 +501,7 @@ mod tests {
             text.to_lowercase(),
             "not a key\n".to_owned(),
             format!("{secp256k1}\n"),
+            #[cfg(unix)]
             "x".repeat(4_096),
         ] {
             fs::write(&path, &foreign).expect("overwrite");
@@ -455,6 +517,93 @@ mod tests {
                 ),
                 "a malformed key file is never replaced"
             );
+            assert!(fs::read(&path).unwrap() == foreign.as_bytes());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_publication_does_not_replace_a_first_start_winner_or_repair_bad_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("keys");
+        let store = KeyStore::open(&dir).unwrap();
+        let contender = KeyStore::open(&dir).unwrap();
+        assert!(contender.load().unwrap().is_none());
+        let key = store.load_or_generate().unwrap();
+        assert!(contender.generate().is_err());
+        assert_eq!(contender.load_or_generate().unwrap(), key);
+        assert_eq!(names(&dir), [KEY_FILE_NAME]);
+        assert_foreign_content_refused(&store);
+
+        // The native byte bound must reject the file before parsing its text.
+        let oversized = vec![b'x'; MAX_KEY_FILE_BYTES as usize + 1];
+        fs::write(store.key_path(), &oversized).unwrap();
+        assert!(matches!(
+            store.load_or_generate(),
+            Err(KeyStoreError::Io { .. })
+        ));
+        assert_eq!(fs::read(store.key_path()).unwrap(), oversized);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_keeper_refuses_live_writers_shared_keys_and_junction_ancestry() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("keys");
+        let store = KeyStore::open(&dir).unwrap();
+        let writer = iroha_fs::RetainedFile::create_new_private(store.key_path()).unwrap();
+        assert!(matches!(
+            store.load_or_generate(),
+            Err(KeyStoreError::Io { .. })
+        ));
+        writer.revalidate().unwrap();
+        drop(writer);
+        fs::remove_file(store.key_path()).unwrap();
+        let key = store.load_or_generate().unwrap();
+        let alias = dir.join("shared");
+        fs::hard_link(store.key_path(), &alias).unwrap();
+        assert!(store.load_or_generate().is_err());
+        fs::remove_file(alias).unwrap();
+        let junction = std::process::Command::new("cmd.exe")
+            .current_dir(root.path())
+            .args(["/D", "/C", "mklink", "/J", "linked", "keys"])
+            .output()
+            .unwrap();
+        assert!(junction.status.success(), "create a real junction");
+        assert!(KeyStore::open(&root.path().join("linked")).is_err());
+        assert!(KeyStore::open(&root.path().join("linked/child")).is_err());
+        assert!(!dir.join("child").exists());
+        assert_eq!(store.load().unwrap(), Some(key));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_keeper_rejects_shared_read_dacls_without_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("keys");
+        let store = KeyStore::open(&dir).unwrap();
+        store.write("fixture\n").unwrap();
+        let grant = |path: &Path| {
+            let result = std::process::Command::new("icacls.exe")
+                .arg(path)
+                .args(["/grant", "*S-1-1-0:(R)"])
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "grant read access to a dummy fixture"
+            );
+        };
+        grant(&store.key_path());
+        assert!(matches!(
+            store.load_or_generate(),
+            Err(KeyStoreError::Io { .. })
+        ));
+        assert!(iroha_fs::RetainedFile::open_private(store.key_path()).is_err());
+        assert_eq!(fs::read(store.key_path()).unwrap(), b"fixture\n");
+        drop(store);
+        grant(&dir);
+        assert!(KeyStore::open(&dir).is_err());
+        assert!(PrivateDirectory::open_exact(&dir).is_err());
     }
 }

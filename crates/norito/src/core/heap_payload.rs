@@ -1,34 +1,73 @@
 //! Bounded canonical ordering for heap elements whose ordinary order has ties.
 
+use std::ops::Range;
+
 use super::{
     BinaryHeap, DecodeFlagsGuard, Encoder, Error, Layout, LengthPrefix, SerializePayload,
-    alloc_checked, collect_for_sort, dense_layout_active, effective_layout_flags,
-    encoded_payload_len, write_counted_payload, write_element_sequence, write_entry_count,
-    write_framed_payload, write_len_with_flags,
+    collect_for_sort, dense_layout_active, effective_layout_flags, encoded_payload_len,
+    reserve_decode_allocation, try_exact_vec, write_counted_payload, write_element_sequence,
+    write_entry_count, write_framed_payload, write_len_with_flags,
 };
 
 struct TiePayload {
-    index: usize,
-    start: usize,
-    length: usize,
+    group_start: usize,
+    bytes: Range<usize>,
+}
+
+/// Pair each arena range with its position in the sorted heap, both before
+/// and after sorting the ranges within each group.
+fn tied_slots(keys: &mut [TiePayload]) -> impl Iterator<Item = (usize, &mut Range<usize>)> {
+    let mut next = 0;
+    keys.iter_mut().map(move |key| {
+        // Tied items are consecutive within a group. Skip any singletons
+        // between this group and the previous one.
+        let index = next.max(key.group_start);
+        next = index + 1;
+        (index, &mut key.bytes)
+    })
 }
 
 fn exact_scratch<T>(capacity: usize) -> Result<Vec<T>, Error> {
     let layout = Layout::array::<T>(capacity).map_err(|_| Error::LengthMismatch)?;
-    if layout.size() == 0 {
-        return Ok(Vec::new());
+    if layout.size() != 0 {
+        reserve_decode_allocation(layout.size())?;
     }
-    // SAFETY: the nonzero array layout exactly matches the Vec's capacity and
-    // alignment. alloc_checked admits it through every original active context
-    // and rejects null before ownership; the Vec drops the same allocation.
-    let (allocation, _) = unsafe { alloc_checked(layout) }?;
-    // SAFETY: no elements are initialized yet; only admitted capacity is owned.
-    Ok(unsafe { Vec::from_raw_parts(allocation.cast::<T>(), 0, capacity) })
+    try_exact_vec(capacity)
 }
 
-fn tied<T: Ord>(items: &[&T], index: usize) -> bool {
-    (index > 0 && items[index - 1].cmp(items[index]).is_eq())
-        || (index + 1 < items.len() && items[index].cmp(items[index + 1]).is_eq())
+/// Record every tie before calling element serializers. A group's first
+/// position stays the same when its payloads are reordered.
+fn tie_keys<T: Ord>(items: &[&T]) -> Result<Vec<TiePayload>, Error> {
+    let groups = || items.chunk_by(|left, right| left.cmp(right).is_eq());
+    let tie_count = groups()
+        .filter(|group| group.len() > 1)
+        .map(<[_]>::len)
+        .sum();
+    if tie_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut keys = exact_scratch::<TiePayload>(tie_count)?;
+    let mut group_start = 0;
+    for group in groups() {
+        if group.len() > 1 {
+            // Even an inconsistent Ord must not grow the admitted allocation.
+            let end = keys.len() + group.len();
+            if end > tie_count {
+                return Err(Error::LengthMismatch);
+            }
+            keys.resize_with(end, || TiePayload {
+                group_start,
+                bytes: 0..0,
+            });
+        }
+        group_start += group.len();
+    }
+
+    if keys.len() != tie_count {
+        return Err(Error::LengthMismatch);
+    }
+    Ok(keys)
 }
 
 pub(super) fn serialize<T: SerializePayload + Ord>(
@@ -37,88 +76,63 @@ pub(super) fn serialize<T: SerializePayload + Ord>(
 ) -> Result<(), Error> {
     let mut items = collect_for_sort(heap.iter())?;
     items.sort_unstable();
-    // Equal bytes have identical payloads. Keep their dense raw layout even
-    // when the heap has ties, without constructing per-element sort keys.
-    if dense_layout_active() && T::__norito_byte_elements(&[]).is_some() {
+    let byte_elements = T::__norito_byte_elements(&[]).is_some();
+    if byte_elements && dense_layout_active() {
         return write_element_sequence::<T, _>(writer, items.iter().copied());
     }
-    let tie_count = (0..items.len())
-        .filter(|&index| tied(&items, index))
-        .count();
-    if tie_count == 0 {
+    let mut keys = tie_keys(&items)?;
+    if keys.is_empty() {
         return write_element_sequence::<T, _>(writer, items.iter().copied());
     }
 
-    // All keys use the same active element layout as the final sequence.
+    // Use the same layout for all measured keys and the final sequence.
     let _flags = DecodeFlagsGuard::enter(effective_layout_flags());
-    let mut keys = exact_scratch::<TiePayload>(tie_count)?;
     let mut arena_bytes = 0usize;
-    for (index, &item) in items.iter().enumerate() {
-        if tied(&items, index) {
-            let length = encoded_payload_len(item)?;
-            let start = arena_bytes;
-            arena_bytes = arena_bytes
-                .checked_add(length)
-                .ok_or_else(|| Error::LengthMismatch)?;
-            keys.push(TiePayload {
-                index,
-                start,
-                length,
-            });
-        }
+    for (index, bytes) in tied_slots(&mut keys) {
+        let start = arena_bytes;
+        arena_bytes = start
+            .checked_add(encoded_payload_len(items[index])?)
+            .ok_or(Error::LengthMismatch)?;
+        *bytes = start..arena_bytes;
     }
     let mut arena = exact_scratch::<u8>(arena_bytes)?;
-    arena.resize(arena_bytes, 0);
-    for key in &keys {
-        let payload = &mut arena[key.start..key.start + key.length];
-        let mut destination = std::io::Cursor::new(payload);
-        let mut encoder = Encoder::new(&mut destination);
-        // Actual byte destinations retain sticky length checks. Measurement
-        // never authorizes a key overrun, even if a serializer ignores errors.
-        write_counted_payload(items[key.index], &mut encoder, key.length)?;
+    // The measured ranges are contiguous. Append each key under its own
+    // exact bound and verify the destination before using its range.
+    for (index, bytes) in tied_slots(&mut keys) {
+        write_counted_payload(
+            items[index],
+            &mut Encoder::for_buffer(&mut arena),
+            bytes.len(),
+        )?;
+        if arena.len() != bytes.end {
+            return Err(Error::LengthMismatch);
+        }
+    }
+    // Framed bytes still use the admitted keys, but equal u8 values always
+    // have identical payloads and are already in canonical order.
+    if !byte_elements {
+        for group in keys.chunk_by_mut(|a, b| a.group_start == b.group_start) {
+            group.sort_unstable_by_key(|key| &arena[key.bytes.clone()]);
+        }
     }
 
-    // Sort each equal-Ord group by its already-admitted bytes. Comparison cannot
-    // allocate, serialize, fail, or depend on heap backing/insertion order.
-    let mut group = 0usize;
-    while group < keys.len() {
-        let first_index = keys[group].index;
-        let mut end = group + 1;
-        while end < keys.len() && items[first_index].cmp(items[keys[end].index]).is_eq() {
-            end += 1;
-        }
-        keys[group..end].sort_unstable_by(|left, right| {
-            arena[left.start..left.start + left.length]
-                .cmp(&arena[right.start..right.start + right.length])
-        });
-        for (offset, key) in keys[group..end].iter_mut().enumerate() {
-            key.index = first_index + offset;
-        }
-        group = end;
-    }
-
-    let mut next_key = 0usize;
     write_entry_count(writer, items.len())?;
     let flags = effective_layout_flags();
+    let mut slots = tied_slots(&mut keys).peekable();
     for (index, &item) in items.iter().enumerate() {
-        if let Some(key) = keys.get(next_key).filter(|key| key.index == index) {
-            let length = u64::try_from(key.length).map_err(|_| Error::LengthMismatch)?;
+        if let Some((_, bytes)) = slots.next_if(|(slot, _)| *slot == index) {
+            let payload = &arena[bytes.clone()];
+            let length = u64::try_from(payload.len()).map_err(|_| Error::LengthMismatch)?;
             write_len_with_flags(writer, length, flags)?;
-            // This same invocation measured and wrote these exact bytes.
-            // A counting destination incorporates them without repeating
-            // the measurement; every byte destination receives the arena.
-            if !writer.count_measured_bytes(key.length)? {
-                writer.with_exact_length(key.length, |writer| {
-                    writer.write_all(&arena[key.start..key.start + key.length])?;
+            if !writer.count_measured_bytes(payload.len())? {
+                writer.with_exact_length(payload.len(), |writer| {
+                    writer.write_all(payload)?;
                     Ok(())
                 })?;
             }
-            next_key += 1;
         } else {
             write_framed_payload(writer, item, LengthPrefix::Layout(flags))?;
         }
     }
-    (next_key == keys.len())
-        .then_some(())
-        .ok_or_else(|| Error::LengthMismatch)
+    Ok(())
 }

@@ -12,6 +12,10 @@ use super::{
     advance_unopened,
 };
 
+#[path = "value_transaction.rs"]
+mod value_transaction;
+pub use value_transaction::{ValueIter, ValueTransaction};
+
 /// An ordinary map child that materializes its journal on first mutable access.
 ///
 /// This slot is useful for a wide, single-threaded aggregate that touches only
@@ -165,8 +169,10 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
     /// Apply the child once to the original block. An unopened slot has
     /// no edits or rollback owners, but still counts as one applied child.
     #[inline(always)]
-    pub fn apply(self) {
-        if let Some(journal) = self.journal {
+    pub fn apply(mut self) {
+        // Empty the slot before handing off its box. In a wide caller,
+        // rustc can then share cleanup paths for the already applied fields.
+        if let Some(journal) = self.journal.take() {
             return Self::apply_initialized(journal);
         }
         let parent = self.parent.expect("original deferred map parent");
@@ -420,6 +426,42 @@ mod tests {
         assert_eq!(block.write_observation(), (false, 0));
         assert_eq!(block.get("payer"), Some(&10));
         assert!(block.revert_map().is_empty());
+    }
+
+    #[test]
+    fn partial_apply_unwinds_only_the_remaining_deferred_journals() {
+        for initialize_middle in [false, true] {
+            let seed = || Storage::from_iter([(1_u64, 10_u64)]);
+            let (a, b, c) = (seed(), seed(), seed());
+            let (mut first, mut middle, mut last) = (a.block(), b.block(), c.block());
+            middle.applied_transactions = u64::MAX;
+
+            // Match the World caller's partial moves out of a boxed aggregate.
+            let mut slots = Box::new((
+                first.deferred_transaction(),
+                middle.deferred_transaction(),
+                last.deferred_transaction(),
+            ));
+            slots.0.insert(1, 11);
+            if initialize_middle {
+                assert_eq!(slots.1.journal_mut().get(&1), Some(&10));
+            }
+            slots.2.insert(1, 12);
+            let result = catch_unwind(AssertUnwindSafe(move || {
+                slots.0.apply();
+                slots.1.apply();
+                slots.2.apply();
+            }));
+
+            assert!(result.is_err());
+            assert_eq!(first.write_observation(), (false, 1));
+            assert_eq!(first.get(&1), Some(&11));
+            assert!(middle.failed);
+            assert_eq!(middle.applied_transactions, u64::MAX);
+            assert_eq!(last.write_observation(), (false, 0));
+            assert_eq!(last.get(&1), Some(&10));
+            assert!(last.revert_map().is_empty());
+        }
     }
 
     #[test]

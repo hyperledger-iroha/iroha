@@ -1,4 +1,4 @@
-//! Exact-source SHA and arithmetic fixed-polynomial parity after bounded public replay.
+//! RFC, SHA and arithmetic fixed-polynomial parity after bounded public replay.
 use super::*;
 use crate::privacy_engines::zk_x509::{
     main_assembly::build_zk_x509_main_trace_assembly_v1,
@@ -244,6 +244,45 @@ fn maximum_arithmetic_fixed_sets_preserve_every_coefficient_and_registration() {
             )));
         }
         eprintln!("{receipt}");
+    });
+}
+
+#[test]
+#[ignore = "all 148 maximum RFC columns against scalar reconstruction and interpolation"]
+fn maximum_rfc_fixed_matrix_preserves_every_coefficient_and_registration() {
+    with_maximum_fixed_source_v1(|layout, source, policy| {
+        let prover = MainLog19ProverConstraintSourceV1::for_main_v1(layout, source).unwrap();
+        let registration = source.registrations[1];
+        assert_eq!(registration.segment.adapter, SegmentAdapterIdV1::Rfc5280);
+        let root = goldilocks_primitive_root_v1(registration.segment.trace_log2).unwrap();
+        let cache_plan = main_resources::MainProverBufferPlanV1::new_v1(layout)
+            .unwrap()
+            .quotient_cache_plan_v1(layout, registration)
+            .unwrap();
+        let start = std::time::Instant::now();
+        let mut actual =
+            main_log19_fixed_polynomial_set_v1(&prover, registration, policy, cache_plan).unwrap();
+        let batched = start.elapsed();
+        assert_eq!(actual.registration, registration);
+        let columns = actual.full_coefficients_for_test_v1().unwrap();
+        assert_eq!(columns.len(), ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1);
+        let start = std::time::Instant::now();
+        for (column, coefficients) in columns.iter().enumerate() {
+            let mut expected = source.native_fixed_column_v1(registration, column).unwrap();
+            goldilocks_ifft_v1(&mut expected, root).unwrap();
+            assert_eq!(coefficients.len(), ZK_X509_RFC5280_STARK_TRACE_SIZE_V1);
+            assert!(
+                coefficients.as_slice() == &*expected,
+                "fixed column {column}"
+            );
+        }
+        eprintln!(
+            "maximum RFC fixed interpolation batched={batched:?} scalar_with_comparison={:?}",
+            start.elapsed()
+        );
+        let mut invalid = registration;
+        invalid.segment.fixed_width -= 1;
+        assert!(main_log19_fixed_polynomial_set_v1(&prover, invalid, policy, cache_plan).is_err());
     });
 }
 

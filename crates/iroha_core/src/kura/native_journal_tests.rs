@@ -377,8 +377,8 @@ fn native_pending_capacity_counts_each_original_wire_with_its_index_and_hash() {
     let kura = Kura::blank_kura_for_testing();
     let first = chain.committed(1).block().clone();
     let second = chain.committed(2).block().clone();
-    let expected =
-        Kura::block_required_bytes(&first).unwrap() + Kura::block_required_bytes(&second).unwrap();
+    let expected = Kura::block_required_bytes(&first, None).unwrap()
+        + Kura::block_required_bytes(&second, None).unwrap();
     {
         let mut pending = kura.block_data.lock();
         pending.push((first.hash(), Some(first)));

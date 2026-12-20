@@ -413,7 +413,7 @@ fn readiness_preserves_unavailable_authority_and_original_pool_refusals() {
     ));
     drop(held);
     let ready = readiness(&stx, &stx.gov, &pool, control(&stop)).unwrap();
-    assert_eq!(ready.data().eligible_citizens, Some(0));
+    assert_eq!(ready.data().eligible_citizens, None);
     assert_eq!(ready.data().attempt_latency_ms, None);
     assert_eq!(ready.data().body_sizes.rules_committee, 19);
     assert_eq!(
@@ -448,7 +448,30 @@ fn readiness_preserves_unavailable_authority_and_original_pool_refusals() {
         );
     }
     let missing = readiness(&stx, &stx.gov, &pool, control(&stop)).unwrap();
-    assert_eq!(missing.data().eligible_citizens, Some(2));
+    // No qualified observation follows from the node's configured five-unit floor.
+    assert_eq!(missing.data().eligible_citizens, None);
+    assert_eq!(
+        diagnostics::initial_electorate(stx.world(), control(&stop)).unwrap(),
+        Some(0)
+    );
+    let mut lifecycle = iroha_data_model::parameter::ParliamentLifecycleParametersV1::default();
+    lifecycle.sortition.minimum_citizenship_bond = 6_u64.into();
+    stx.world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            lifecycle.to_custom_parameter().unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(
+        diagnostics::initial_electorate(stx.world(), control(&stop)).unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        readiness(&stx, &stx.gov, &pool, control(&stop))
+            .unwrap()
+            .data()
+            .eligible_citizens,
+        None
+    );
     assert_eq!(missing.data().active_beacon_session, Some([7; 32]));
     assert!(!missing.data().beacon_matches_current_roster);
     drop(missing);

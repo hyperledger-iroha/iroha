@@ -46,7 +46,7 @@ impl Kura {
         self.ensure_prune_recovery_not_required()?;
         let _canonical_chain_guard = self.canonical_chain_lock.lock();
         self.resolve_canonical_storage_before_mutation()?;
-        self.check_storage_budget(block)
+        self.check_storage_budget(block, None)
     }
 }
 #[cfg(any(test, feature = "iroha-core-tests"))]

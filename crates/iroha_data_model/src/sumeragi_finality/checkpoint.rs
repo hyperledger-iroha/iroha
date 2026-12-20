@@ -402,6 +402,54 @@ impl SumeragiFinalityVerifier {
         Ok((checkpoint, verified))
     }
 
+    /// Authenticate one prepared successor and export its exact checkpoint and verified tip.
+    ///
+    /// The prepared owner binds the decoded proposal to the original proof. The selected
+    /// prefix still checks the parent, committee, schedule and availability. Only the
+    /// resulting decision may authorize export. The caller gets the advanced verifier
+    /// back only after all export bounds pass.
+    ///
+    /// # Errors
+    /// Refuses a scope mismatch, a non-successor, invalid finality or failed checkpoint
+    /// export. An enclosing decode budget retains both independent verification passes.
+    pub fn advance_prepared_checkpoint(
+        mut self,
+        prepared: PreparedSumeragiProof,
+    ) -> Result<
+        (Self, SumeragiFinalityCheckpoint, VerifiedSumeragiBlock),
+        SumeragiCheckpointAdvanceError,
+    > {
+        use SumeragiCheckpointAdvanceError::{Export, Verify};
+        if norito::core::decode_limits_active() {
+            // Preparation could have happened on another thread, outside this owner's
+            // allowance. Charge the original verification and export here in full.
+            let tip = prepared.proof;
+            drop((prepared.decoded, prepared.proposal, prepared.crypto));
+            let block = self
+                .publish_successor(
+                    tip.height(),
+                    |selected| {
+                        need(
+                            prepared.scope == selected.root_scope(),
+                            "prepared proof scope differs from the verifier",
+                        )?;
+                        selected.check(&tip)
+                    },
+                    || Ok::<_, FinalityReadError>(()),
+                )
+                .map_err(Verify)?;
+            let checkpoint = self.export_checkpoint(&tip).map_err(Export)?;
+            return Ok((self, checkpoint, block));
+        }
+        let (tip, block) = prepared
+            .verify_before_publish(&mut self, || Ok::<_, FinalityReadError>(()))
+            .map_err(Verify)?;
+        let checkpoint = self
+            .capture_verified_checkpoint(&tip, &block)
+            .map_err(Export)?;
+        Ok((self, checkpoint, block))
+    }
+
     // Only the original native producer can enter here. A witness from another
     // verifier, another allocation or an active decoder takes the independent path.
     fn capture_verified_checkpoint(

@@ -18,6 +18,29 @@ pub(super) fn ensure_accepts_bonds(validator: &PublicLaneValidatorRecord) -> Res
     }
 }
 
+/// Only new positions consume a slot. Even after a complete self loss, the
+/// operator can earn commission and must have room to restore its self bond.
+pub(super) fn check_new_share_capacity(
+    world: &impl WorldReadOnly,
+    key: &PublicLaneStakeShareKey,
+    policy: &PublicLaneStakingPolicy,
+    occupied: usize,
+) -> Result<(), Error> {
+    let limit = usize::try_from(policy.max_stake_shares_per_validator.get())
+        .expect("u32 stake-share cap fits usize on supported targets")
+        .min(iroha_data_model::validation_fee_rewards::MAX_REWARD_RECIPIENTS);
+    let (lane, validator, staker) = key;
+    let reserve_operator = staker != validator
+        && world
+            .public_lane_stake_shares()
+            .get(&stake_key(*lane, validator, validator))
+            .is_none();
+    if occupied >= limit.saturating_sub(usize::from(reserve_operator)) {
+        return Err(invalid("validator reached maximum stake-share capacity"));
+    }
+    Ok(())
+}
+
 pub(super) fn registered_terms(
     validator: &PublicLaneValidatorRecord,
 ) -> Result<DelegationTerms, Error> {

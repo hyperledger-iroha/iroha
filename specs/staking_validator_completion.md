@@ -354,7 +354,11 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
 - The disposable scenarios in
   `integration_tests/tests/sumeragi_npos_committee_transition.rs` define pools of
   five, eight and eleven candidates, missing incumbent keys, missing target
-  custody, and real-XOR 4→7→4 transitions. They use the native finality journal
+  custody, and real-XOR 4→7→4 transitions. Run all six with
+  `python3 scripts/validator_staking_network.py` from the chosen checkout.
+  The runner builds the daemon, ceremony, broker and harness with the locked
+  dependencies and requires an exact passing result for every named case.
+  They use the native finality journal
   and restart all peers while provisioning pending credentials. Setup without
   an actual network fails the qualification. Every genesis signs one staking
   policy with a slash sink distinct from the stake escrow and a one-tenth slash
@@ -363,8 +367,19 @@ readers must retain actual release owners, with callbacks outside enclosing fenc
   remainder is withdrawn after replacement and retained liability expiry, with
   separately settled native fees. The same owner separately nominates one XOR
   to a returning validator under matching signed capacity and commission terms.
-  The nomination must survive the owner's own slash and restart intact. An
-  expired plan must fail before the fresh plan pays the same retained request.
+  This fills the nominee's signed limit. A second returning operator who
+  accepted delegations keeps treasury and escrow observations available.
+  The exiting operator must refuse a new self bond. The nominee must refuse
+  another deposit while the first is active and while it is pending withdrawal,
+  including after restart. Only a typed refusal for the expected reason counts.
+  At the seven-voter restart, the owner's withdrawal and the nomination
+  withdrawal must identify the same certified tip on both sides of the
+  capacity refusal. Only the nomination plan's expiry may change. An expired
+  plan must fail before the fresh plan pays the same retained request.
+  At that payment tip the original nominee must have room for one XOR again.
+  Every subsequent preview of that bond must match the original request,
+  peer, activation height, amounts and custody accounts. Only its expiry
+  may advance with the observed height.
   A newly signed replay of the consumed nomination cannot pay it again. The
   final post-restart history must contain exactly one offence and one penalty.
   Before pruning, the restarted ingress must return the identical applied
@@ -519,9 +534,14 @@ contract-generated monetary staking and resolves multisig approvals against the
 execution overlay. Retained multisig rows must reproduce the exact approved body
 hash and physical account/hash key in execution, queue admission, migration and
 restoration. Cancellation and expiry preserve unfinished local decoder reads
-before recording terminal state or pruning; these connected regressions remain
-under validation. Complete fee/custody conservation requires connected tests
-under the current policy, not a restored retired charging mode.
+before recording terminal state or pruning. The certified-chain regression in
+`validation_fee/runtime_staking_fee_tests.rs` combines an XOR nomination with
+an institutional payment in the enacted policy's distinct currency. It checks
+the signed Nexus cap, the signed retail assessment and the available balance
+of each asset. Paid business rejections must roll back both transfers while
+preserving the inclusion burn. A bond alone incurs no retail payment fee.
+The policy and contracts use component fixtures. Network qualification still
+requires actual enactment.
 
 ### Real-network reward gate
 
@@ -568,6 +588,18 @@ crash recovery. The registry and earning-month inputs are component fixtures.
 TODO: qualify a positive funded conversion and
 signed validator and nominator claims on an authentically aged network; this is
 the one staking gate a disposable run cannot close.
+
+For an existing native fee evidence window, run
+`validation_fee_rewards_evidence_verify` (Core feature `dev-tools`) with
+`--require-staking-claims` in addition to the proof, independent checkpoint
+anchor, both SHA-256 pins and network ID. This requires a conversion after
+the opening checkpoint and funded claims for a validator and two distinct
+original nominators of that validator from the same conversion. A recovered
+payee does not create another beneficiary. The authenticated window covers
+the accounting records. Check transaction signatures, the rejected replay
+and peer restart history separately. The signed-claim controls in
+`integration_tests/tests/support/committee_staking.rs` exercise the plan,
+pending entitlement and custody arithmetic with component observations.
 
 The canonical reward plan requires one positive `fee_claim` with exact lifecycle,
 beneficiary identity and revision, global XOR source and destination, amount

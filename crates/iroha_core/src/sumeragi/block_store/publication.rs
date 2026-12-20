@@ -2,6 +2,7 @@
 use super::*;
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
 use committed_read::certified_source;
+use iroha_data_model::sumeragi_finality::ComparedProposal;
 
 impl KuraBlockStore {
     pub(super) fn write(&self, body: &AvailableBody, qc: &Qc) -> Result<(), Attempt<io::Error>> {
@@ -53,11 +54,16 @@ impl KuraBlockStore {
         }
         let identity =
             super::execution::validate_for_append(executed, self.root_scope, prepared.as_ref())?;
-        if !matches_payload(executed, body.payload().as_slice())? {
+        let Some(proposal) = matches_payload(executed, body.payload().as_slice())? else {
             return Err(invalid("staged proposal differs from the original signed payload").into());
-        }
+        };
+        let witness = prepared.as_ref().map(|prepared| PreparedIndexWitness {
+            block: executed,
+            prepared,
+            proposal: Some(&proposal),
+        });
         self.kura
-            .store_block(executed.clone())
+            .store_block_with_index_witness(executed.clone(), witness)
             .map_err(io::Error::other)?;
         self.staging.record_append(&staged, identity);
         Ok(())
@@ -66,6 +72,9 @@ impl KuraBlockStore {
 fn codec(error: norito::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
-pub(super) fn matches_payload(block: &SignedBlock, payload: &[u8]) -> io::Result<bool> {
-    block.matches_original_proposal_wire(payload).map_err(codec)
+pub(super) fn matches_payload<'a>(
+    block: &'a SignedBlock,
+    payload: &'a [u8],
+) -> io::Result<Option<ComparedProposal<'a>>> {
+    ComparedProposal::compare(block, payload).map_err(codec)
 }

@@ -30,7 +30,7 @@ use iroha_model_base::domain::DomainId;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
 use ivm::{IVM, PointerType, ProgramMetadata, syscalls as ivm_sys};
-use ivm_abi::baseline::{encoding, instruction};
+use ivm_abi::{encoding, instruction};
 use mv::storage::StorageReadOnly;
 use norito::NoritoSerialize;
 const AMPLE_TEST_GAS_LIMIT: u64 = 1_000_000;
@@ -79,31 +79,10 @@ fn new_account_in_domain(account_id: &AccountId) -> NewAccount {
 fn built_account_in_domain(account_id: &AccountId) -> Account {
     new_account_in_domain(account_id).build(account_id)
 }
-/// The header of the interface profile: ABI V1 on the frozen baseline engine, which requires a
-/// positive cycle limit.
-fn make_header() -> Vec<u8> {
-    ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: 0,
-        max_cycles: 1_000,
-        abi_version: 1,
-    }
-    .encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0)
-}
-/// The baseline 8-bit `SCALL` of a syscall number up to `0xFF`.
-fn baseline_scall(syscall: u32) -> u32 {
-    encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        u8::try_from(syscall).expect("the 8-bit SCALL carries numbers up to 0xFF"),
-    )
-}
 fn scall_program(syscall: u32) -> Vec<u8> {
-    let mut code = Vec::new();
-    code.extend_from_slice(&baseline_scall(syscall).to_le_bytes());
-    code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
-    let mut program = make_header();
-    program.extend_from_slice(&code);
+    let mut program = ProgramMetadata::default().encode();
+    program.extend_from_slice(&encoding::wide::encode_scall(syscall).to_le_bytes());
+    program.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     program
 }
 fn load_input_blob(vm: &mut IVM, cursor: &mut u64, blob: &[u8]) -> u64 {
@@ -113,12 +92,7 @@ fn load_input_blob(vm: &mut IVM, cursor: &mut u64, blob: &[u8]) -> u64 {
 }
 fn run_syscall(vm: &mut IVM, syscall: u32, regs: &[(u8, u64)]) {
     let program = scall_program(syscall);
-    vm.load_program_for_profile(
-        &program,
-        ivm::IvmProfileId::declared(&program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("load program");
+    vm.load_program(&program).expect("load program");
     for &(reg, value) in regs {
         vm.set_register(usize::from(reg), value);
     }
@@ -127,7 +101,7 @@ fn run_syscall(vm: &mut IVM, syscall: u32, regs: &[(u8, u64)]) {
 }
 /// Generic program whose pointer arguments are its authenticated literal-table TLVs.
 fn literal_program(literals: &[Vec<u8>], code: &[u32]) -> Vec<u8> {
-    let mut program = make_header();
+    let mut program = ProgramMetadata::default().encode();
     let data_offset = 16 + literals.len() * 8;
     let data_len: usize = literals.iter().map(Vec::len).sum();
     let pad = (4 - (data_offset + data_len) % 4) % 4;
@@ -165,19 +139,14 @@ fn literal_call(syscall: u32, arguments: &[(u8, u16)]) -> Vec<u32> {
         .map(|&(register, literal)| {
             encoding::wide::encode_literal(instruction::wide::memory::LDLIT, register, literal)
         })
-        .chain([baseline_scall(syscall)])
+        .chain([encoding::wide::encode_scall(syscall)])
         .collect()
 }
 /// Effects the program's syscalls queue on a detached `CoreHost`.
 fn queued_effects(program: &[u8], authority: &AccountId) -> Vec<InstructionBox> {
     let mut vm = IVM::new(AMPLE_TEST_GAS_LIMIT);
     vm.set_host(CoreHost::new(authority.clone()));
-    vm.load_program_for_profile(
-        program,
-        ivm::IvmProfileId::declared(program)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
-    )
-    .expect("load literal program");
+    vm.load_program(program).expect("load literal program");
     vm.run()
         .unwrap_or_else(|err| panic!("run literal program: {err:?}"));
     with_core_host(&mut vm, |host| {

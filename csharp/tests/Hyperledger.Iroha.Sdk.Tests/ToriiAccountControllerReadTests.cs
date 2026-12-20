@@ -34,6 +34,8 @@ public sealed class ToriiAccountControllerReadTests
     [InlineData("{}")]
     [InlineData("{\"status\":\"recorded\"}")]
     [InlineData("{\"status\":\"recorded\",\"record\":null}")]
+    [InlineData("{\"status\":\"absent\",\"record\":null}")]
+    [InlineData("{\"status\":\"too_large\",\"record\":null}")]
     [InlineData("{\"status\":\"absent\",\"record\":{\"Single\":\"ed0120AB\"}}")]
     [InlineData("{\"status\":\"too_large\",\"record\":{\"Single\":\"ed0120AB\"}}")]
     [InlineData("{\"status\":\"unknown\"}")]

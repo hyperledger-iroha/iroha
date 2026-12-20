@@ -91,7 +91,9 @@ def compiler_profile(arguments: Sequence[str]) -> dict[str, Any]:
         "opt_level": opt_level, "debuginfo": debuginfo,
         "debug_assertions": debug_assertions,
         "overflow_checks": boolean("overflow-checks", debug_assertions),
-        "test": "--test" in arguments,
+        # Cargo sets profile.test even for harness = false targets, which
+        # enable cfg(test) without asking rustc to generate a test harness.
+        "test": "--test" in arguments or "test" in option_values(arguments, "--cfg"),
     }
 
 

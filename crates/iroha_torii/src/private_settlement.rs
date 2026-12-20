@@ -21,6 +21,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use iroha_core::execution_attempt::{ExecutionAttemptError, ExecutionDeferred};
 use iroha_core::private_settlement::sidecar_store::{
     admit_private_settlement_provisional_upload_v1,
     recheck_private_settlement_provisional_upload_v1,
@@ -34,8 +35,8 @@ use iroha_core::private_settlement::{
     PrivateSettlementSidecarStoreConfigV1, PrivateSettlementSidecarStoreErrorV1,
     PrivateSettlementSidecarStoreOutcomeV1, fetch_private_settlement_auditor_view_v1,
     fetch_private_settlement_retained_auditor_view_v1,
-    fetch_private_settlement_retained_committee_view_v1,
-    validate_private_settlement_committee_authority_v1,
+    fetch_private_settlement_retained_committee_view_v1, private_settlement_carrier_frame_bytes_v1,
+    read_private_settlement_policy_v1, validate_private_settlement_committee_authority_v1,
 };
 use iroha_core::state::{StateReadOnly as _, StorageReadOnly as _, WorldReadOnly as _};
 use iroha_crypto::{Hash, PublicKey};
@@ -53,6 +54,9 @@ use iroha_data_model::{
         PrivateSettlementAuditorViewDigestMaterialV1, PrivateSettlementPhaseV1,
     },
     parameter::system::resource_coherence::validate_private_settlement_continuation_context,
+    privacy::{
+        PrivacyProtocolPolicyKeyV1, PrivacyRuntimeProtocolIdV1, PrivateSettlementValidityLimitsV1,
+    },
     transaction::{Executable, SignedTransaction},
 };
 use iroha_futures::supervisor::ShutdownSignal;
@@ -124,19 +128,8 @@ const fn private_settlement_abort_height_is_admissible_v1(
 fn private_settlement_carrier_within_frame_bound_v1(
     transaction: &SignedTransaction,
     max_signed_transaction_bytes: u64,
-) -> Result<bool, norito::Error> {
-    let encoded = transaction.encode_wire_v1()?;
-    let canonical_bytes = SignedTransaction::canonical_frame_len_from_wire_len_v1(encoded.len())
-        .ok_or_else(|| {
-            norito::Error::Io(std::io::Error::other(
-                "private carrier frame length overflows",
-            ))
-        })?;
-    let signed_transaction_bytes = u64::try_from(canonical_bytes).map_err(|_| {
-        norito::Error::Io(std::io::Error::other(
-            "private-settlement carrier transaction is too large",
-        ))
-    })?;
+) -> Result<bool, ExecutionAttemptError<iroha_data_model::ValidationFail>> {
+    let signed_transaction_bytes = private_settlement_carrier_frame_bytes_v1(transaction)?;
     Ok(max_signed_transaction_bytes != 0
         && signed_transaction_bytes <= max_signed_transaction_bytes)
 }
@@ -1679,8 +1672,31 @@ fn map_prepare_vote_error(error: PrivateSettlementCommitteeErrorV1) -> Response 
     }
 }
 
+/// Preserve the original local refusal until the endpoint chooses its public response.
+#[derive(Debug)]
+enum ManifestPolicyError {
+    Unavailable,
+    PhaseRejected,
+    Deferred(ExecutionDeferred),
+}
+
+impl IntoResponse for ManifestPolicyError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Unavailable => private_settlement_unavailable(),
+            Self::PhaseRejected => {
+                error_response(StatusCode::BAD_REQUEST, "private_settlement_phase_rejected")
+            }
+            Self::Deferred(_) => error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_settlement_service_unavailable",
+            ),
+        }
+    }
+}
+
 /// Whether committed state admits new private-settlement work at `height`,
-/// and under which limits.
+/// and under which limits and exclusive deadline.
 ///
 /// This predicate gates only work that creates a new obligation: the
 /// availability share, promotion, Prepare and Commit votes, certificate
@@ -1694,6 +1710,49 @@ fn map_prepare_vote_error(error: PrivateSettlementCommitteeErrorV1) -> Response 
 /// reads serve a record through its signed retention, and Finalize, Abort,
 /// expiry, reconciliation and pruning continue after a closure. Their
 /// obligation ends when the record does (`obligations_v1` on the store).
+fn private_settlement_admission_window_at_view_v1(
+    height: u64,
+    state: &iroha_core::state::StateView<'_>,
+) -> Result<(PrivateSettlementValidityLimitsV1, Option<u64>), ManifestPolicyError> {
+    use ManifestPolicyError::Unavailable;
+
+    let committed_height = u64::try_from(state.height()).map_err(|_| Unavailable)?;
+    if committed_height != height {
+        return Err(Unavailable);
+    }
+    let id = PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1;
+    let admitted = state
+        .admitted_privacy_protocol_v1(id)
+        .map_err(|_| Unavailable)?;
+    iroha_core_privacy::privacy_engines::atomic_private_settlement::validate_atomic_private_settlement_profile_v1()
+        .map_err(|_| Unavailable)?;
+    let iroha_data_model::privacy::PrivacyRuntimeProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(
+        limits,
+    ) = admitted.protocol_limits()
+    else {
+        return Err(Unavailable);
+    };
+    if limits.max_input_count < iroha_data_model::privacy::IVM_PRIVATE_NOTE_MAX_INPUTS_V1
+        || limits.max_output_count < iroha_data_model::privacy::IVM_PRIVATE_NOTE_MAX_OUTPUTS_V1
+    {
+        return Err(Unavailable);
+    }
+    let world = state.world();
+    let protocol = world
+        .privacy_protocol_policies()
+        .get(&PrivacyProtocolPolicyKeyV1::new(id));
+    let policy = read_private_settlement_policy_v1(world.parameters(), protocol, height).map_err(
+        |error| match error {
+            ExecutionAttemptError::Deferred(original) => ManifestPolicyError::Deferred(original),
+            ExecutionAttemptError::Rejected(_) => Unavailable,
+        },
+    )?;
+    let deadline =
+        iroha_data_model::privacy::private_settlement_admission_deadline_v1(&policy, protocol);
+    Ok((policy.current_limits, deadline))
+}
+
+/// Check new-work admission for endpoints without a manifest deadline to compare.
 #[expect(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
@@ -1701,54 +1760,10 @@ fn map_prepare_vote_error(error: PrivateSettlementCommitteeErrorV1) -> Response 
 fn private_settlement_admission_open_at_view_v1(
     height: u64,
     state: &iroha_core::state::StateView<'_>,
-) -> Result<iroha_data_model::privacy::PrivateSettlementValidityLimitsV1, Response> {
-    let policy = iroha_data_model::privacy::PrivateSettlementPolicyV1::from_parameters(
-        state.world().parameters(),
-    )
-    .map_err(|_| private_settlement_unavailable())?;
-    let config = policy.current_limits;
-    let committed_height =
-        u64::try_from(state.height()).map_err(|_| private_settlement_unavailable())?;
-    if committed_height != height {
-        return Err(private_settlement_unavailable());
-    }
-    let admitted = state
-        .admitted_privacy_protocol_v1(
-            iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
-        )
-        .map_err(|_| private_settlement_unavailable())?;
-    iroha_core_privacy::privacy_engines::atomic_private_settlement::validate_atomic_private_settlement_profile_v1()
-        .map_err(|_| private_settlement_unavailable())?;
-    let iroha_data_model::privacy::PrivacyRuntimeProtocolLimitsV1::IrohaIvmPrivateNoteStarkV1(
-        limits,
-    ) = admitted.protocol_limits()
-    else {
-        return Err(private_settlement_unavailable());
-    };
-    if limits.max_input_count < iroha_data_model::privacy::IVM_PRIVATE_NOTE_MAX_INPUTS_V1
-        || limits.max_output_count < iroha_data_model::privacy::IVM_PRIVATE_NOTE_MAX_OUTPUTS_V1
-    {
-        return Err(private_settlement_unavailable());
-    }
-    policy
-        .validate_at_committed_height(height)
-        .map_err(|_| private_settlement_unavailable())?;
-    if state
-        .world()
-        .parameters()
-        .custom()
-        .get(iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id())
-        .is_some()
-    {
-        policy
-            .validate_protocol_policy(state.world().privacy_protocol_policies().get(
-                &iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(
-                    iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
-                ),
-            ))
-            .map_err(|_| private_settlement_unavailable())?;
-    }
-    Ok(config)
+) -> Result<PrivateSettlementValidityLimitsV1, Response> {
+    let (limits, _) = private_settlement_admission_window_at_view_v1(height, state)
+        .map_err(IntoResponse::into_response)?;
+    Ok(limits)
 }
 
 fn lifecycle_dto(
@@ -1912,7 +1927,8 @@ fn validate_upload_policy(
         &request.manifest,
         stored_at_height,
         PrivateSettlementManifestStageV1::Certified,
-    )?;
+    )
+    .map_err(IntoResponse::into_response)?;
     if request.manifest.network_id != app.state.network_id
         || request.manifest.legs.len() > usize::from(config.max_participants)
         || request
@@ -1977,7 +1993,8 @@ fn validate_availability_share_policy(
         &material.manifest,
         stored_at_height,
         PrivateSettlementManifestStageV1::Provisional,
-    )?;
+    )
+    .map_err(IntoResponse::into_response)?;
     if material.manifest.network_id != app.state.network_id
         || material.manifest.legs.len() > usize::from(config.max_participants)
         || material
@@ -2016,29 +2033,15 @@ fn validate_availability_share_policy(
 
 /// Common manifest policy: the structural form `stage` requires, the
 /// network, the governed admission window and the sponsor account.
-#[expect(
-    clippy::result_large_err,
-    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
-)]
 fn validate_phase_manifest_policy_at_view(
     app: &SharedAppState,
     view: &iroha_core::state::StateView<'_>,
     manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
     authoritative_height: u64,
     stage: PrivateSettlementManifestStageV1,
-) -> Result<iroha_data_model::privacy::PrivateSettlementValidityLimitsV1, Response> {
-    let config = private_settlement_admission_open_at_view_v1(authoritative_height, view)?;
-    let protocol = view.world().privacy_protocol_policies().get(
-        &iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1::new(
-            iroha_data_model::privacy::PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
-        ),
-    );
-    let policy = iroha_data_model::privacy::PrivateSettlementPolicyV1::from_parameters(
-        view.world().parameters(),
-    )
-    .map_err(|_| private_settlement_unavailable())?;
-    let deadline =
-        iroha_data_model::privacy::private_settlement_admission_deadline_v1(&policy, protocol);
+) -> Result<PrivateSettlementValidityLimitsV1, ManifestPolicyError> {
+    let (config, deadline) =
+        private_settlement_admission_window_at_view_v1(authoritative_height, view)?;
     if !manifest_shape_admissible_v1(manifest, stage)
         || manifest.network_id != app.state.network_id
         || config
@@ -2052,10 +2055,7 @@ fn validate_phase_manifest_policy_at_view(
             .is_err()
         || manifest.validate_sponsor().is_err()
     {
-        return Err(error_response(
-            StatusCode::BAD_REQUEST,
-            "private_settlement_phase_rejected",
-        ));
+        return Err(ManifestPolicyError::PhaseRejected);
     }
     Ok(config)
 }
@@ -2126,7 +2126,8 @@ fn phase_view_v1<'a>(
         manifest,
         height,
         PrivateSettlementManifestStageV1::Certified,
-    )?;
+    )
+    .map_err(IntoResponse::into_response)?;
     let prepare_deadline = stored_at(height)?
         .saturating_add(config.audit_timeout_blocks)
         .saturating_add(config.prepare_timeout_blocks);
@@ -3462,7 +3463,14 @@ pub async fn handler_bundle_submit(
                     height,
                     PrivateSettlementManifestStageV1::Certified,
                 )
-                .map_err(|_| invalid())?;
+                .map_err(|error| match error {
+                    ManifestPolicyError::Deferred(original) => {
+                        crate::Error::TransactionAdmissionDeferred(original)
+                    }
+                    ManifestPolicyError::Unavailable | ManifestPolicyError::PhaseRejected => {
+                        invalid()
+                    }
+                })?;
                 // Register creates a lock. Even the first lock must leave room
                 // for cleanup under the generic limits Core checks at commit.
                 let limits = view.world().parameters().transaction();
@@ -3472,12 +3480,16 @@ pub async fn handler_bundle_submit(
                     &config,
                 )
                 .map_err(|_| invalid())?;
-                let reserved =
+                let reserved = norito::core::classify_decode_attempt(|| {
                     iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
                         &transaction,
                         register,
                     )
-                    .map_err(|_| invalid())?;
+                })
+                .map_err(|error| match error.into_local_refusal() {
+                    Ok(original) => crate::Error::TransactionAdmissionDeferred(original.into()),
+                    Err(_) => invalid(),
+                })?;
                 if reserved > config.max_carrier_bytes {
                     return Err(invalid());
                 }
@@ -3493,8 +3505,14 @@ pub async fn handler_bundle_submit(
         (height, max_carrier_bytes, max_participants)
     };
     let carrier_within_bound =
-        private_settlement_carrier_within_frame_bound_v1(&transaction, max_carrier_bytes)
-            .map_err(|_| invalid())?;
+        private_settlement_carrier_within_frame_bound_v1(&transaction, max_carrier_bytes).map_err(
+            |error| match error {
+                ExecutionAttemptError::Deferred(original) => {
+                    crate::Error::TransactionAdmissionDeferred(original)
+                }
+                ExecutionAttemptError::Rejected(_) => invalid(),
+            },
+        )?;
     if &authenticated.account != manifest.sponsor()
         || transaction.authority() != manifest.sponsor()
         || transaction.fee_payment_intent() != &manifest.public_fee_intent
@@ -4096,10 +4114,12 @@ mod tests {
                 .into_parameter()
                 .unwrap(),
         );
-        let submit = |max_carrier_bytes| {
+        let set_carrier_limit = |max_carrier_bytes| {
             let mut policy = PrivateSettlementPolicyV1::protocol_default();
             policy.current_limits.max_carrier_bytes = max_carrier_bytes;
             install(Parameter::Custom(policy.to_custom_parameter().unwrap()));
+        };
+        let submit = || {
             handler_bundle_submit(
                 State(app.clone()),
                 Extension(VerifiedCanonicalRequest {
@@ -4134,19 +4154,125 @@ mod tests {
             (cleanup, slots, reserved - 1),
         ] {
             set_limits(bytes, signatures);
+            set_carrier_limit(carrier);
             assert!(matches!(
-                submit(carrier).await,
+                submit().await,
                 Err(crate::Error::AppQueryValidation {
                     code: "private_settlement_invalid_carrier",
                     ..
                 })
             ));
             assert_eq!(app.queue.active_len(), 0);
+            // Ordinary signed ingress does not run the dedicated route's checks.
+            // It must refuse the same bytes before taking queue custody.
+            let refused = crate::submit_signed_transaction_for_ingress(
+                app.clone(),
+                HeaderMap::new(),
+                None,
+                transaction.clone(),
+            )
+            .await
+            .expect("ordinary queue response");
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                refused.headers().get("x-iroha-reject-code").unwrap(),
+                "PRTRY:UNSUPPORTED_TRANSACTION_ADMISSION"
+            );
+            assert_eq!(app.queue.active_len(), 0);
         }
         set_limits(cleanup, slots);
-        let accepted = submit(reserved).await.expect("exact reservation");
+        // A malformed committed extension remains a completed failure. Never
+        // substitute native defaults or expose the extension on this route.
+        install(Parameter::Custom(
+            iroha_data_model::parameter::CustomParameter::new(
+                PrivateSettlementPolicyV1::parameter_id().clone(),
+                iroha_primitives::json::Json::from_str_norito("{}").unwrap(),
+            ),
+        ));
+        assert!(matches!(
+            submit().await,
+            Err(crate::Error::AppQueryValidation {
+                code: "private_settlement_invalid_carrier",
+                ..
+            })
+        ));
+        assert_eq!(app.queue.active_len(), 0);
+        set_carrier_limit(reserved);
+
+        // Fund the pre-signature checks, then the committed policy too. The
+        // first attempt must defer on the policy read, the second on sizing
+        // the continuation. Neither can take custody or reject the carrier.
+        let budget = |bytes| {
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX)
+        };
+        let (_, precheck) = norito::core::with_decode_limits_measured(budget(usize::MAX), || {
+            crate::routing::submission_pre_signature_checks(&app.state, &transaction).unwrap();
+        });
+        let (_, policy) = norito::core::with_decode_limits_measured(budget(usize::MAX), || {
+            let view = app.state.view();
+            validate_phase_manifest_policy_at_view(
+                &app,
+                &view,
+                &register.barrier.manifest,
+                view_height_v1(&view).unwrap(),
+                PrivateSettlementManifestStageV1::Certified,
+            )
+            .unwrap();
+        });
+        assert!(policy.total_allocated_bytes() > 0);
+        let before_policy = precheck.total_allocated_bytes();
+        for bytes in [
+            before_policy,
+            before_policy + policy.total_allocated_bytes(),
+        ] {
+            let request = submit();
+            let error = norito::with_decode_limits_scope(budget(bytes), || {
+                futures::FutureExt::now_or_never(request)
+                    .expect("defer before asynchronous submission")
+            })
+            .unwrap_err();
+            let crate::Error::TransactionAdmissionDeferred(original) = &error else {
+                panic!("expected a retryable admission error, got {error:?}");
+            };
+            assert!(matches!(
+                original.decode_refusal().unwrap().resource_error(),
+                norito::core::DecodeResourceError::TotalAllocationExceeded { limit, .. } if limit == bytes as u64
+            ));
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[axum::http::header::RETRY_AFTER], "1");
+            assert!(response.headers().get("x-iroha-reject-code").is_none());
+            assert_eq!(app.queue.active_len(), 0);
+        }
+        let accepted = submit()
+            .await
+            .expect("identical retry at the exact reservation");
         assert_eq!(accepted.status(), StatusCode::ACCEPTED);
         assert_eq!(app.queue.active_len(), 1);
+
+        // A tighter new-carrier limit must not displace the fixed cleanup frame.
+        let manifest = register.barrier.manifest;
+        let abort = TransactionBuilder::new(
+            manifest.network_id,
+            sponsor,
+            manifest.public_fee_intent.clone(),
+        )
+        .with_instructions([AbortAtomicPrivateSettlementV1::new(
+            manifest,
+            PrivateSettlementAbortReasonV1::ParticipantRejected,
+        )])
+        .sign(key.private_key());
+        set_carrier_limit(u64::try_from(abort.canonical_frame_len().unwrap()).unwrap() - 1);
+        let cleanup = crate::submit_signed_transaction_for_ingress(
+            app.clone(),
+            HeaderMap::new(),
+            None,
+            abort,
+        )
+        .await
+        .expect("ordinary cleanup response");
+        assert_eq!(cleanup.status(), StatusCode::ACCEPTED);
+        assert_eq!(app.queue.active_len(), 2);
     }
 
     #[test]
@@ -5636,7 +5762,7 @@ mod tests {
             )
             .expect_err("a manifest of the other stage is refused");
             assert_eq!(
-                phase_refusal_code(refusal).await,
+                phase_refusal_code(refusal.into_response()).await,
                 "private_settlement_phase_rejected",
                 "{stage:?}"
             );

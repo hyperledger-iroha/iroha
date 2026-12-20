@@ -30,7 +30,7 @@ fn record(value: bool) -> Result<Vec<u8>> {
     )?)
 }
 fn run(image: &[u8], account: &AccountId, original: &[u8], gas: u64) -> Result<(u64, u64)> {
-    let read = ivm::ProgramMetadata::parse_for_profile(image, ivm::IvmProfileId::BASELINE_ABI_V1)?;
+    let read = ivm::ProgramMetadata::parse_for_profile(image, ivm::IvmProfileId::C10_ABI_V1)?;
     let interface = read.contract_interface.ok_or("interface missing")?;
     let selector = interface
         .entrypoints
@@ -43,7 +43,7 @@ fn run(image: &[u8], account: &AccountId, original: &[u8], gas: u64) -> Result<(
         .ok_or("missing typed arguments")?;
     let prepared = ivm::prepare_argument_record_with_gas_limit(schema, Arc::from(original), gas)?;
     let mut vm = ivm::IVM::new(1000);
-    vm.load_program_for_profile(image, ivm::IvmProfileId::BASELINE_ABI_V1)?;
+    vm.load_program_for_profile(image, ivm::IvmProfileId::C10_ABI_V1)?;
     vm.select_entrypoint("run")?;
     vm.set_gas_limit(gas);
     prepared.precharge_vm(&mut vm)?;
@@ -189,14 +189,11 @@ mod tests {
     }
 }
 fn typed_artifact(schema: &EntrypointArgumentSchemaV1) -> Vec<u8> {
-    use ivm_abi::baseline::{
+    use ivm_abi::{
         encoding::wide,
         instruction::wide::{arithmetic, control, memory},
     };
-    let metadata = ivm::ProgramMetadata {
-        max_cycles: 1_000,
-        ..ivm::ProgramMetadata::default()
-    };
+    let metadata = ivm::ProgramMetadata::default();
     let interface = ivm::EmbeddedContractInterfaceV1 {
         events: Vec::new(),
         enum_types: Vec::new(),
@@ -234,15 +231,20 @@ fn typed_artifact(schema: &EntrypointArgumentSchemaV1) -> Vec<u8> {
         error_types: Vec::new(),
         states: Vec::new(),
     };
-    let mut artifact = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+    let mut artifact = metadata.encode();
     artifact.extend_from_slice(&interface.encode_section());
     for instruction in [
-        wide::encode_load(memory::LOAD64, 5, 10, ((schema.fields.len() - 1) * 8) as i8),
+        wide::encode_load(
+            memory::LOAD64,
+            5,
+            10,
+            i16::try_from((schema.fields.len() - 1) * 8)
+                .expect("fixture argument offset fits imm14"),
+        ),
         wide::encode_rr(arithmetic::SEQ, 7, 5, 0),
         wide::encode_store(memory::STORE64, 12, 7, 0),
         wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
         wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
-        // The baseline protected return is the register form of `JALR`.
         wide::encode_rr(control::JALR, 0, 1, 0),
     ] {
         artifact.extend_from_slice(&instruction.to_le_bytes());

@@ -2,14 +2,42 @@
 
 use iroha_crypto::{Hash, HashOf, MerkleTree};
 use iroha_data_model::{
-    block::{BlockHeader, SignedBlock, execution_output::ExecutionInputs},
+    block::{BlockHeader, OutputProposal, SignedBlock, execution_output::ExecutionInputs},
     transaction::signed::TransactionEntrypoint,
 };
+
+/// Production keeps an exclusive borrow until attachment. Isolated phase tests
+/// can deliberately replace the source and must validate that borrow afresh.
+#[derive(Clone, Copy)]
+pub(super) enum ProposalRef<'a> {
+    Exclusive(&'a OutputProposal<'a>),
+    #[cfg(test)]
+    Detached(&'a SignedBlock),
+}
+
+impl<'a> ProposalRef<'a> {
+    pub(super) fn header(self) -> BlockHeader {
+        match self {
+            Self::Exclusive(proposal) => proposal.header(),
+            #[cfg(test)]
+            Self::Detached(block) => block.header(),
+        }
+    }
+
+    pub(super) fn validate(self) -> Result<ExecutionSource<'a>, String> {
+        match self {
+            Self::Exclusive(proposal) => proposal.checked().map(ExecutionSource),
+            #[cfg(test)]
+            Self::Detached(block) => ExecutionSource::checked(block),
+        }
+    }
+}
 
 /// Only the immutable proposal borrow whose complete commitments were checked.
 pub(super) struct ExecutionSource<'source>(&'source SignedBlock);
 
 impl<'source> ExecutionSource<'source> {
+    #[cfg(test)]
     pub(super) fn checked(block: &'source SignedBlock) -> Result<Self, String> {
         block.validate_proposal_commitments()?;
         Ok(Self(block))

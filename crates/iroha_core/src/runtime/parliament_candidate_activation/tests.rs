@@ -191,6 +191,65 @@ fn candidate_policy_alone_mixed_envelopes_and_altered_plans_are_unbound() {
 }
 
 #[test]
+fn candidate_scope_and_policy_refusals_defer_and_retry_the_same_signed_plan() {
+    let (chain, _) = start(true);
+    let certificate = certify(plan(&chain)).certificate;
+    let expected = certificate.plan.id().unwrap();
+    let view = chain.state().view();
+    let check = || {
+        validate_context(
+            &certificate,
+            view.world(),
+            &view.chain_id,
+            chain.network_id(),
+            2,
+            1_001,
+            &certificate.plan.committee,
+        )
+    };
+    let limits = |bytes| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, 64);
+    // Charge the actual metadata reads. Cutting the last allocation used to
+    // expose the second root read through the operator's diagnostic wrapper.
+    let charged = norito::with_decode_limits_scope(limits(usize::MAX), || {
+        assert_eq!(check().unwrap(), expected);
+        usize::MAX
+            - norito::core::active_decode_limits_remaining()
+                .unwrap()
+                .max_total_allocated_bytes()
+    });
+    assert!(charged > 0);
+    for cap in [0, charged - 1] {
+        let result = norito::with_decode_limits_scope(limits(cap), check);
+        let Err(ExecutionAttemptError::Deferred(reason)) = result else {
+            panic!("a local allocation refusal must defer candidate scheduling")
+        };
+        // The routing reader captures the decoder's scope. The policy's JSON
+        // adapter reports the active limit directly. Both must be retryable.
+        assert_eq!(
+            reason.reason(),
+            ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+        );
+        if cap == 0 {
+            assert_eq!(
+                reason.decode_refusal().expect("root metadata").kind(),
+                norito::core::DecodeLocalRefusalKind::EnclosingLimit
+            );
+        }
+    }
+    assert_eq!(
+        norito::with_decode_limits_scope(limits(charged), check).unwrap(),
+        expected
+    );
+    assert!(view.world().runtime_change_sets().iter().next().is_none());
+    assert!(
+        view.world()
+            .smart_contract_state()
+            .get(&certificate_path())
+            .is_none()
+    );
+}
+
+#[test]
 fn mismatched_committed_notice_rolls_back_without_consuming_the_grant() {
     let (mut chain, key) = start(true);
     let good = plan(&chain);

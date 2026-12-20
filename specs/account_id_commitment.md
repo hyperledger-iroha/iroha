@@ -1824,117 +1824,35 @@ payload to the witness.
   handlers (`smartcontracts/isi/multisig.rs`, through `multisig_spec_strict`)
   take the current policy from the multisig account's controller record
   (section 7.3).
-- `compute_abi_hash` is built from names, IDs and signature strings and binds
-  no pointer payload layout. So the payload change alone would leave the hash
-  unchanged; it moves here only because the `ACCOUNT_RECOVERY_PROPOSE`
-  signature string changes. That move is what this cutover needs: every
-  artifact compiled before it fails manifest `abi_hash` admission, and the fresh
-  genesis carries no contracts. A later payload-only change would not move the
-  hash; that limitation belongs to the IVM owner, not to this record.
-- Goldens that move: the baseline ABI hash `7531b45d…` (to
-  `9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623`, computed
-  by re-encoding the baseline descriptor with the new argument string, a method
-  that reproduces `7531b45d…` from the unchanged descriptor, and confirmed by a
-  build of step 5 in box `s3`) and the C10 profile hashes, pinned in
-  `ivm_abi/src/syscalls.rs`,
-  `baseline.rs`, `profile.rs`, `ivm_abi/tests/fixtures/axt_golden.rs`,
-  `ivm/src/prebuilt_fixtures.rs`, `ivm/tests/baseline_v1_fixtures.rs`,
-  `ivm/tests/baseline_v1_differential.rs`, `ivm/tests/fixtures/baseline_v1/`
-  (README, `manifest.json`, `descriptors/frozen_values.json`,
-  `descriptors/abi_v1.descriptor.bin`, whose hash is the ABI hash,
-  `descriptors/host_profile_abi_v1.descriptor.bin`, the `.to.bin` artifacts
-  under `artifacts/` whose headers carry the hash, and `oracle/oracle.jsonl`;
-  `descriptors/gas_schedule_v1.descriptor.bin` does not move),
-  `iroha_data_model/tests/fixtures/abi_v1_hash.rs`,
-  `iroha_core/src/release_identity.rs`,
-  `iroha_core/src/snapshot/byte_accounting_tests.rs`,
-  `scripts/ivm_baseline_v1/capture.py`, `ivm/docs/syscalls.md` (ABI Evolution
-  section and table) and `ivm/docs/opcodes.md`, the specs that quote it
-  (`ivm_header.md`, `samples/runtime_abi_hash.md`,
-  `runtime/ivm_baseline_and_c10_profiles.md`, `ironwood_runtime_transition.md`,
-  `live_runtime_upgrades.md`, `first_release_history_cutover.{md,json}`), SDK
-  fixtures (`specs/sdk/android/generated/fixtures/smart_contract_code_executor_hashes.json`,
-  `javascript/iroha_js/test/fixtures/current_rust_contract_artifact.json`),
-  `fixtures/sumeragi/native-finality/c10-mixed/README.md` and `status.md`.
-  `ivm/tests/abi_hash_versions.rs` is re-run for stability and version
-  separation; `abi_syscall_list_golden.rs` is unchanged (no number changes).
-  `syscalls_doc_gen.rs` holds the signature string, not the hash, and moves
-  with `syscalls.toml`. The admission test that names the retired hash
-  `7531b45d…` as a literal stays: it proves no alias for a former hash
-  survives (section 11, decided during implementation).
-- C10 carriers. The C10 ABI V1 hash (`iroha.ivm.c10.v1`) and
-  `iroha.ivm.runtime_lifecycle.v1` are computed over the full ABI V1 syscall
-  list, and the generic carrier `iroha.ivm.generic_carrier.v1` embeds that
-  list's descriptor whole: `ivm_abi/src/syscalls/generic_carrier.rs`
-  `descriptor()` appends `build_abi_surface_descriptor(AbiV1)`, so it binds the
-  signature of 0x010210 although its own five syscalls exclude it. All three
-  move. A build of step 5 in box `s3` (base `17ab820444`) measured the C10 ABI
-  V1 hash `bdd5188f…` to
-  `53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5`,
-  `runtime_lifecycle` `76f057f2…` to
-  `cc25d2003769746ef7968ac4456a8953cc65473077be378b08daf45d97fd696d` and the
-  generic carrier `38889ce9…` to
-  `1f351d6530e7ae18c79f000a677539d081b365d9d733122b1283f89f657f8f47`. Their
-  carriers: `ivm_abi/tests/runtime_upgrade_abi_fixture.rs`
-  `C10_ABI_V1_HASH_GOLDEN`, `first_release_history_cutover.json`
-  `declared_profile_abi_hashes` and the same hash in
-  `first_release_history_cutover.md`, the five emission captures
-  `fixtures/kotodama/{compact_emission,frame_emission,local_emission,numeric_zero,private_single_use}/native_v1.tsv`,
-  the predecoder artifacts `ivm/tests/fixtures/predecoder/mixed/artifacts/*.to`,
-  and the `runtime_lifecycle` and `generic_carrier` rows of
-  `specs/ivm_header.md`, which `gen_abi_hash_doc --write` renders and which is
-  the only pin of the generic carrier hash. Two readers check moved bytes:
-  `ivm/tests/repository_ivm_artifacts.rs`, which compares every artifact header
-  in `scripts/ivm_artifacts.tsv` with the profile hash, and `iroha_core`
-  `runtime/sorafs_repair/tests.rs`, which reads the baseline catalog pin.
-- The hash also sits, by class, in:
-  - the generator input `crates/ivm/spec/syscalls.toml`, which
-    `gen_syscalls_doc` renders into `syscalls_doc_gen.rs` and
-    `ivm/docs/syscalls.md`;
-  - two byte-array pins: `iroha_core/src/runtime/catalog.rs`
-    `BASELINE_HOST_PROFILE_ABI_HASH`, which builds the baseline HostProfile,
-    and `iroha_core/src/state/trigger_lifecycle_tests.rs`, which also pins the
-    release wire identity `6dd75f60…` (its `wire_schema_hash` binds
-    `compute_abi_hash(AbiV1)`, so it moves at series step 5 and again with the
-    account schema at the flip), as `release_identity.rs` and
-    `snapshot/byte_accounting_tests.rs` do;
-  - five manifests that write it in uppercase hex
-    (`demo/{authority_probe,irohaswap,ivm_smoke,prediction_market}.manifest.json`,
-    `crates/iroha/tests/fixtures/contract_code_readback/code_readback.manifest.json`);
-  - 356 binaries that carry its 32 raw bytes: the 296 baseline_v1 artifacts,
-    the HostProfile descriptor, `defaults/executor.to` (the genesis executor,
-    generated by `ivm_fixture_export`) and the 58 Kotodama goldens listed in
-    `scripts/ivm_artifacts.tsv` (generated by
-    `scripts/regenerate_kotodama_goldens.py`, with the manifests above).
-
-  The HostProfile id `d50c38a8…` moves with the hash, and the baseline selection
-  `56c23286…` moves with the hash and the account layout. Both depend on the
-  whole tree, so they are re-derived when step 5 is integrated, not pinned from
-  a lane box (section 9.4). Core pins them in `runtime/catalog/tests.rs`,
-  `smartcontracts/ivm/profile.rs`, `runtime/catalog/ivm_c10/tests.rs` and
-  `runtime/catalog/parliament_runtime_enactment.rs`. The fixture readers
-  `kotodama_lang/tests/baseline_v1_corpus.rs` and `ivm_artifact_admission`
-  (`baseline_profile_tests`) read moved bytes.
-- `scripts/ivm_baseline_v1/capture.py` cannot regenerate the baseline_v1 set
-  at a later commit by changing `ANCHOR` and `EXPECTED`. It patches the
-  anchor's `ivm_abi/src/syscalls.rs` (`anchor_accessors.patch`), builds its
-  capture program (`capture/*.rs`) against the anchor's APIs, and extracts
-  `pub(crate) fn validate_header_policy(` from the anchor's Core, which this
-  tree no longer has. Regenerating at a later commit means porting the capture
-  program. What moves among the 499 oracle cases:
-  - 493 through the ABI hash. The 251 assembler cases that run change only in
-    the artifact hash, the code hash and the code hash quoted in fault frames
-    (and `asm/sys_scall_execution_summary` in its output, which returns its own
-    summary), because the header that holds the hash lies outside the loaded
-    code region `artifact[49..]`. The 26 assembler load refusals change in the artifact
-    hash, and 2 refusals quote the runtime hash. The 214 Kotodama cases change
-    also in their memory roots, because their contract-interface section,
-    which holds the hash, is loaded into memory, so they must be re-executed.
-  - 56 to 58 of those also through account bytes.
-  - 6 are untouched.
-
-  Preserve the original 499-case capture. Review replay differences by
-  case and field under the decision in section 11 item 25.
+- The IVM descriptor binds the signature of `ACCOUNT_RECOVERY_PROPOSE`
+  (0x010210). An account payload change alone does not capture this change
+  in the register contract. The signature now requires
+  `r11=&NoritoBytes(AccountController)`. Artifacts carrying a different
+  ABI hash fail admission and contracts must be recompiled and redeployed.
+  `iroha_core/tests/ivm_manifest_abi_reject.rs` also checks rejection of
+  the former `7531b45d…` hash.
+- Kotodama and the ordinary IVM interface use the same 48-byte header and
+  ABI V1 hash
+  `53704f53d8ca5eef21077f3f678b89dcd3d248a7ad25eb5e33514743dcd72ca5`.
+  The runtime lifecycle policy also binds the full ABI V1 syscall list.
+  The generic carrier embeds the ABI V1 descriptor and therefore binds
+  the changed signature even though its own syscall list excludes it.
+  The [generated header tables](ivm_header.md) pin all three policy
+  hashes. The separately governed registration, event and certified result
+  service uses the same ordinary ABI V1 host.
+- `ivm_abi/tests/runtime_upgrade_abi_fixture.rs` recomputes the ABI V1
+  hash and checks the shared `iroha_data_model/tests/fixtures/abi_v1_hash.rs`
+  fixture. Run `ivm/tests/abi_hash_versions.rs` and
+  `ivm/tests/abi_syscall_list_golden.rs` for ABI and numbering checks.
+  Regenerate the syscall documentation from `crates/ivm/spec/syscalls.toml`
+  and check the artifact inventory in `scripts/ivm_artifacts.tsv` with
+  `ivm/tests/repository_ivm_artifacts.rs`.
+- Regenerate the executor, Kotodama goldens and manifests, SDK contract
+  fixtures, first-release history and release wire identity with the same
+  sources. The Core catalog derives the initial host definition from the
+  ABI hash and metering schedule. The [catalog pin](runtime_baseline_catalog.json)
+  commits that definition and selection. The separate
+  [Ironwood pin](runtime_ironwood_catalog.json) records its successor.
 - Kotodama has no literal form built from a key: account literals are I105
   only, and compile to the 50-byte ID. The test driver's raw-key form
   (`kotodama_toolchain/src/koto_test_driver.rs` `parse_account_literal`) keeps
@@ -2940,12 +2858,10 @@ Kotodama goldens and fixtures, the ABI hash goldens and carriers of section 6.6
 (in series step 5), the SCCP
 vectors of section 6.8, FASTPQ transfer-statement and balance-key fixtures, the
 Core gas goldens (the `gas.rs` unit tests and `iroha_core/tests/isi_gas_fees.rs`;
-the IVM schedule hashes, `ivm::gas::schedule_hash_for` with
-`baseline_gas_schedule_descriptor` `af5a27f5…` and `c10_schedule_hash`, bind
-the opcode table, the formula parameters, the staged-phase names and tags and
-the per-syscall metering registry, but no argument string, and no metering
-record changes, so they do not move, nor do `BASELINE_HOST_PROFILE_METERING`,
-`gas_schedule_v1.descriptor.bin` and `gas_schedule_hash.rs`), the re-measured
+the IVM schedule `ivm::gas::schedule_hash()`, pinned as `46aa31d8…` in
+`ivm/tests/gas_schedule_hash.rs`, binds the opcode table, formula parameters,
+staged phases and per-syscall metering registry. The new recovery argument
+keeps the same metering record), the re-measured
 transaction constants, the account byte limits
 that change and are pinned in `specs/zk_resource_contract.json`
 (`ACCOUNT_FAUCET_POLICY_MAX_BYTES`, `MAX_TRANSACTION_SIGNER_BYTES` and
@@ -3006,29 +2922,20 @@ checker on its drafted step; a measured row names the box and base it ran on:
 | `iroha_data_model/tests/fixtures/instruction_box_generated_identity_frames.json`, its `RegisterBox` `Account` case (the `NewAccount` frame gains `controller`), and its SHA-256 in the fixture's `.md` | `isi/generated_box_identity_tests.rs` `register_box_preserves_captured_variants`, which decodes the captured root frame | series step 4, measured in box `s4` on `a85641095e` plus step 4: "decode captured instruction box: LengthMismatch" | none maintained: the `.md` records one-time captures, and the 2026-10-13 recapture used a temporary capture test, so the case is recaptured the same way |
 | `iroha_kagami/samples/codec/account.json` and `account.bin` (`NewAccount`) | `iroha_kagami` `src/codec.rs` `successful_json_conversion_replaces_output_after_conversion`, `json_norito_roundtrip` and `norito_to_rust_decodes_checked_in_framed_sample`; `tests/codec.rs` `account_roundtrip` | series step 4: the JSON lacks the required `controller` and the binary lacks the field. measured in box `s4` on `a85641095e` plus step 4, all four red: "missing field `controller`" in the two JSON tests, "length mismatch" in the framed sample, and `account_roundtrip` | `"controller": null` added to the JSON by hand, then the ignored `tests/codec.rs` `regenerate_codec_samples`, which writes the `.bin` |
 | The native World schema hash `BEFAAB6E…` and the empty-World root `487F1544…` | `iroha_core` `state/world_state_accumulator_tests.rs` `current_world_schema_and_empty_predecessor_match_the_canonical_inventory` | series step 4: `world.account_controllers` joins the selection schema. Measured in box `s4` on `abe64704d0` plus step 4 alone: the schema hash is red, built as `0B851280…`; the empty-World root is asserted after the hash, so it stays unmeasured until the hash is re-pinned from the integrated tree | none: re-pinned by hand from the test's failure output |
-| `specs/runtime_baseline_catalog.json`, including the `Storage` row for `world.account_controllers` | `iroha_core` `runtime/catalog/tests.rs` `the_baseline_matches_its_pinned_inventory` | Step 4 on `a85641095e` in box `s4` moved the selection from `56c23286…` to `edd6e546…`. The committed-account catalog now selects `618f1b7d…`. | `regenerate_runtime_baseline_catalog` updates the candidate catalog only. Keep the historical copy in `ivm/tests/fixtures/baseline_v1/descriptors/runtime_baseline_catalog.json` unchanged. |
+| `specs/runtime_baseline_catalog.json`, including the `Storage` row for `world.account_controllers` | `iroha_core` `runtime/catalog/tests.rs` `the_baseline_matches_its_pinned_inventory` | The account-controller schema and the IVM host definition both contribute to the initial selection. | `regenerate_runtime_baseline_catalog` updates the candidate catalog only. |
 | `iroha_data_model/tests/fixtures/instruction_record_generated_identity_frames.json`, its `Register<Account>` row (the `NewAccount` frame gains `controller`), and its SHA-256 in the fixture's `.md` | `iroha_data_model` `isi/generated_record_identity_tests.rs` `inventory::register_account` | series step 4, measured in box `s4` on `a85641095e` plus step 4: "decode captured Register<Account>: length mismatch" | none maintained for this row: it is recaptured with a temporary capture test, as the box frames' `Account` case is |
 | `specs/runtime_baseline_instruction_layouts.tsv`, rows `iroha.register` and `iroha.instruction.v1::smart_contract_code::RegisterSmartContractCode` | `iroha_data_model` `isi/registry.rs` `baseline_instruction_layouts_stay_frozen`, which hashes each payload's whole schema closure | series step 4, measured in box `s4` on `a85641095e` plus step 4: both rows changed. `iroha.register` reaches `NewAccount`. `RegisterSmartContractCode` reaches the appended error variants through its manifest's trigger filters: `ContractManifest` → `EntrypointDescriptor` → `TriggerDescriptor` → `EventFilterBox` → `PipelineEventFilterBox` → `TransactionEventFilter` → `TransactionStatus` → `TransactionRejectionReason` → `ValidationFail` → `InstructionExecutionError` → `AccountAdmissionError`, and `TransactionRejectionReason` → `FindError`. The appended variants change no existing encoding, but the pin hashes the closure, so both are expected red from step 4 (open item 41) | the ignored `print_baseline_instruction_layouts` in the same module. No separate owner acceptance is needed before step 4. Re-pin both rows in a phase 4 fixture-repair commit and include the two-row diff in the final report (ruling 21, coordinator default of 2026-12-12, which the owner may overturn) |
 | Selection IDs derived from the release catalog | Core tests of the repair, Time and Ironwood, keyed State, permission, Parliament, lifecycle witnesses and change sets, and the CLI Parliament and read-scope suites | The step 4 measurement in box `s4` on `a85641095e` recorded 10 CLI and 12 Core failures. The early compositions `4def57ab…`, `eb8182bf…` and `b63614fc…` differed from the historical selections `f4f73c12…`, `fa2c1273…` and `108d5cfd…`. | Pin the current synthetic selections separately (item 26). Keep `iroha_data_model::runtime::taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR}` bound to the original certificate. |
-| `ivm/tests/fixtures/baseline_v1/` (`abi_v1.descriptor.bin`, `host_profile_abi_v1.descriptor.bin`, `frozen_values.json`, `runtime_baseline_catalog.json`, `manifest.json`, README, the 296 artifacts, `oracle/oracle.jsonl`) | `ivm/tests/baseline_v1_fixtures.rs`, `baseline_v1_differential.rs`, `kotodama_lang/tests/baseline_v1_corpus.rs`, `ivm_artifact_admission` `baseline_profile_tests` | step 5 | preserve the anchor and review only replay differences (section 11 item 25) |
 | `fixtures/kagemusha/wallet_v1_vectors.json`, `wallet_enrollment_worker_configuration_v1.json` and `wallet_account_check_code_v1.json`, and the retained hundred-payer run (`output/merchant-hundred-payers-20261024`, outside the tree) | `iroha_data_model` `kagemusha_wallet_v1/vectors_tests.rs` `kagemusha_wallet_v1_vectors_file_matches_the_generated_vectors` and the vectors' other Rust, Swift and Kotlin readers; `iroha_core_zk` `issuer_worker_configuration_tests.rs` `private_configuration_shared_data_vectors_match_native_projection` and Python `test_native_wallet_worker_configuration.py`; Kotlin `KagemushaWalletAccountCheckCodeV1Test` and Swift `KagemushaWalletAccountCheckCodeV1Tests`; `iroha_core_zk` `tests/kagemusha_suffix_corpus.rs` | the flip; series step 3 leaves them unchanged (drafted, not yet measured). `ordinary_load_receipt_v1.json` and `ordinary_first_load_receipt_v1.json`, which step 3 also leaves unchanged, are red from step 1 (measured; their row above) | `IROHA_UPDATE_KAGEMUSHA_WALLET_VECTORS=1` for the wallet vectors (`vectors_tests.rs`); the ignored `regenerate_private_configuration_shared_data_vectors` for the configuration; none in the tree for the check codes, whose account frames come from `multisig_wire_v1.json`, or for the retained run |
 | `fixtures/connect/session_vectors.json` (`approval`: `approve_preimage_hex` and the signature over it) and `fixtures/connect/relay_frames_v1.json` | `iroha_torii_shared` `connect_sdk::approve_preimage_tests::canonical_approval_fixture_verifies_end_to_end` and `tests/connect_relay_frame_layout.rs`; the Swift, JS, Kotlin and Python Connect fixture tests | series step 6, when the Approve preimage gains the account key's canonical frame after `account_id` (section 6.4): the first test measured in box `s6` (its preimage assertion), the relay frames drafted by the sdk-jspy lane, not yet measured. Expected red from step 6 (the coordinator's ruling on the s6 lane's Q-S6-6, 2026-12-12) | unit `regen-connect-vector-producer` adds a Rust producer with `--check` for both files in its own regeneration commit after step 6. Neither file is recaptured by hand (Q-S6-6b, ruling 19, coordinator default of 2026-12-12, which the owner may overturn). At `0ebc906a0e`, `xtask nexus-connect-fixture` writes only `fixtures/sdk/nexus_connect_transfer_v1.json` |
 | `crates/iroha_torii/tests/fixtures/bounded_request_witness_frame_identity.v1.json`, a captured `BoundedCanonicalRequestWitnessV1` frame in the entry layout without `policy`, and its sha256 (`8c5690e6…`) in the test and in `scripts/panic_recovery_boundaries.inventory` | `iroha_torii` `app_auth` `bounded_witness_frame_identity_matches_original_observations` | series step 6, when the multisig canonical-request witness gains `policy` (section 6.3): `LengthMismatch`, measured in box `s6`. Expected red from step 6 (Q-S6-6, as above) | this frame remains a recaptured observation outside `regen-connect-vector-producer` (ruling 19 above). Update its SHA-256 in the test and inventory with the capture |
 
-Series step 5 regenerates every carrier of the ABI hash in its own commit, so
-none of them is on this list (section 9.4, step 5). A build of step 5 in box
-`s3` (base `17ab820444`) measured the moved profile hashes, which are the same
-on any tree that holds step 5: the ABI hash `9efc1799…` (as predicted), the C10
-ABI V1 hash `53704f53…`, `runtime_lifecycle` `cc25d200…` and the generic carrier
-`1f351d65…` (section 6.6). The values that depend on the whole tree are
-re-derived at integration rather than taken from a lane box: the release wire
-identity, the HostProfile id, the baseline selection,
-`specs/runtime_baseline_catalog.json` and the JavaScript contract artifact
-fixture's `source_provenance` closure hash. Among the carriers is the
-`ivm/tests/abi_hash_versions.rs` golden, which reads `ABI_V1_HASH_GOLDEN` from
-`iroha_data_model/tests/fixtures/abi_v1_hash.rs`. No gas golden moves at step 5:
-the IVM schedule hashes bind no argument string and no metering record changes
-(above). Step 4's compile phase runs the ignored
+Series step 5 regenerates ABI consumers (section 9.4). The current ABI V1,
+runtime lifecycle and generic carrier hashes are `53704f53…`, `cc25d200…` and
+`1f351d65…` (section 6.6). Integration re-derives the release wire identity,
+host profile ID, initial selection, catalog and JavaScript contract artifact
+fixture's `source_provenance` hash from the full candidate.
+Step 4's compile phase runs the ignored
 `regenerate_state_table_inventory` for `specs/state_table_inventory.json`, whose
 row and counts its draft writes by hand, so that file is not expected red; box
 `s4` measured it green on `a85641095e` plus step 4, where the hand row equals
@@ -3130,12 +3037,12 @@ reset and must not be used as a deployment checklist.
 | Item | Why it is affected | Decision needed |
 | --- | --- | --- |
 | `specs/runtime_baseline_storage_layouts.tsv` (generator `capture_runtime_baseline_storage_layouts`, which refuses to overwrite, so the file is removed first) and `specs/runtime_baseline_instruction_layouts.tsv` (`print_baseline_instruction_layouts`, which prints to stdout) | pinned by `baseline_storage_layouts_stay_frozen` and `baseline_instruction_layouts_stay_frozen`; layouts containing `AccountId` change at the flip, and the instruction layout of `MutateSorafsStreamTokenGateway` already at series step 3, when the gateway policy's account sets become maps to controllers (section 6.2; section 9.1 lists the row) | regenerate; the instruction layout rows under open item 41; the storage layout rows, red on main before the cutover and moved again at step 4 (`world.account_controllers`, the `NewAccount` controller) and the flip, under open item 44 |
-| `specs/runtime_ironwood_catalog.json` (`regenerate_ironwood_catalog_identity`) | The original predecessor was `56c23286…`. | The regenerated candidate names `618f1b7d…` and selects `7bff3970…`. |
+| `specs/runtime_ironwood_catalog.json` (`regenerate_ironwood_catalog_identity`) | The predecessor includes the ordinary IVM host. | Check its exact selection ID against `specs/runtime_baseline_catalog.json` and pin the successor independently. |
 | Code and tests for the current chain's one-time certified steps: `iroha_core` `runtime::taira_activation`, `taira_keyed_state`, `taira_parliament_bootstrap`, `sorafs_repair` and the data-model `runtime::taira_*` and `isi::taira_*` with their CLI, irohad rehearsal and campaign counterparts | they act only on the current chain | retire, or keep as history that no test executes (open item 26) |
 | Synthetic selection tests and the historical read-scope certificate | The catalog now defines different roots. Section 9.1 records the step 4 failures. | The tests check the candidate's own roots and reject a draft that would use them with the old certificate. Item 26 retains the separate decision on the deployment-specific code and records. |
 | Deployment checks in `runtime/sorafs_repair.rs` (`TAIRA_NETWORK`) and `taira_activation.rs` (`is_taira`) | The fresh genesis changes the `NetworkId`. The selection check `keyed_state.rs` `is_taira_time_ironwood` alone grants no deployment authority. | Keep the original gates while assessing the one-time steps under item 26. |
 | Continuity fixtures `iroha_core/tests/fixtures/taira_world_continuity/genesis.block.nrt` and `iroha_data_model/tests/fixtures/taira_20261022_nexus_amx_context_v1.bin` | The signed history contains retired account layouts. | Preserve both files as evidence. Item 34(c) resolves the genesis readers. Review the Nexus context readers separately. |
-| [IVM baseline and C10 profile checks](runtime/ivm_baseline_and_c10_profiles.md#account-commitment-candidate) | The phase 4 and step 6 gates reconstructed Taira's historical selection `56c23286…` and pinned host `d50c38a8…` and ABI `7531b45d…`. | The candidate checks selection `618f1b7d…`, host `2bbf19c2…` and ABI `9efc1799…`. The reviewed replay preserves the original 499-case capture (item 25). |
+| [IVM host profile](runtime/ivm_host_profiles.md) | The account recovery signature contributes to the ABI V1 hash. | Check the initial host against the sole ABI V1 hash `53704f53…` and gas schedule `46aa31d8…`. Governed wire services activate separately. |
 | `scripts/taira_constants.py`, `configs/soranexus/taira/explorer.runtime-config.json` and `taira-canary-client.example.toml` (checked by `scripts/tests/taira_public_identity_defaults_test.py`) | they already name an older genesis, `0466da18…`, not today's `4978d0bd…` | update to the new genesis |
 | Pins that hold only the chain id `fc56984b-2be7-431d-840e-21514d1883f0` (`sorafs_repair.rs` `TAIRA_CHAIN`, the BOI tenant registry) | survive only if the fresh genesis keeps the chain id | whether the chain id is kept (open item 25) |
 | Node-local durable stores that a genesis does not clear: Musubi release journals (`PublicationReleaseSubmissionIntentV1.envelope`, `musubi/src/publish.rs`, whose compact release envelope gains `authority_witness` at series step 3) and Musubi software custody directories (their persisted `SignerPurposeBindingV1::MusubiProviderAttestation` binding gains two controller fields at series step 3) | written before the change, they no longer decode: a release intent in flight is lost, and a custody directory fails to reopen | none (first-release rule: no decoder for the old forms is kept); operators discard in-flight release intents and re-provision Musubi software custody before running the cutover build |
@@ -4052,7 +3959,7 @@ The coordinator's provisional rulings:
   2. Step 5 carries the literal re-pins and the specs that quote the hash;
      the values only a build computes are re-pinned in its compile phase
      (section 9.4).
-  3. Keep the baseline capture immutable (item 25).
+  3. Use the archived capture only for historical comparisons (item 25).
   4. The admission test that names the retired hash `7531b45d…` stays
      (section 6.6).
   5. r11 accepts no `Blob` (section 6.6).
@@ -5164,13 +5071,9 @@ Decisions and open items in detail
     `authorization` to be zero today. `T`'s serialization and digest function
     are decided with it. Bind the scoped inventory, custody evidence and
     claim reconciliation to the same checkpoint (section 9.3.1).
-25. **Decided by the owner.** Preserve the original 499-case `baseline_v1`
-    capture at anchor `77600a4840`. Replay by case ID. Record only reviewed
-    differences and their provenance, including ABI-dependent hashes,
-    Kotodama memory roots and account-dependent changes. Require equality
-    everywhere else. Keep the capture program and the anchor evidence intact.
-    The Taira chain ID and the BOI lab network's effect on baseline retirement
-    remain separate operator decisions.
+25. The 499-case capture at anchor `77600a4840` remains historical evidence
+    in version control. It does not define the current IVM release. The Taira
+    chain ID and BOI lab network remain separate operator decisions.
 26. Retiring the code, tests and fixtures that exist only for the current Taira
     chain (section 9.2 inventory): retire them with the fresh genesis, or keep
     them as history that no test executes. The disposition of the remaining
@@ -5180,9 +5083,9 @@ Decisions and open items in detail
     compatibility definitions to keep the previous selection.
 
     The Core and CLI tests now exercise the release catalog on synthetic
-    networks. The repair (`978941e6…`), Time and Ironwood (`4af02819…`),
-    kernel adoption (`e3e30b21…`), keyed profile (`17e1b8a8…`) and scoped
-    permission (`bfc1fdc0…`) are test expectations. They convey no authority
+    networks. The repair (`345d8d96…`), Time and Ironwood (`b343b344…`),
+    kernel adoption (`b101862c…`), keyed profile (`1dc0a1e0…`) and scoped
+    permission (`1d92f941…`) are test expectations. They convey no authority
     to schedule a change on Taira or to select a new genesis.
 
     The read-scope certificate still requires `fdda49f6…` followed by

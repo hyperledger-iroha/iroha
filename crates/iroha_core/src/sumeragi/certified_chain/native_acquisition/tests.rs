@@ -576,6 +576,50 @@ fn parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_rea
     let expected = *view.block_hashes().get(1).unwrap();
     let kura = view.kura();
     let resident = kura.resident_parent(height).unwrap();
+
+    // A bounded caller disables optional cache reuse and result speculation.
+    // A cold parent read must cost the ordinary read plus exactly one check
+    // of the resident header, even when the prepared cache has no entry.
+    let metered_read = |parent: bool| {
+        use norito::core::{
+            EncodeWorkBudget, EncodeWorkLimits, with_bounded_encode_work,
+            with_cumulative_encode_work,
+        };
+
+        let mut read = NativeCarrierAcquisition::new_owned(
+            view.kura_handle(),
+            height,
+            expected,
+            budget.clone(),
+            usize::MAX,
+        );
+        let mut work = EncodeWorkBudget::new(usize::MAX, usize::MAX);
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: usize::MAX,
+            max_byte_visits: usize::MAX,
+            max_operations: usize::MAX,
+            max_depth: 1024,
+        };
+        with_cumulative_encode_work(&mut work, || {
+            with_bounded_encode_work(limits, || {
+                if !parent {
+                    assert_eq!(resident.hash(), expected);
+                }
+                let body = read
+                    .complete_measured_with_parent(parent.then_some(kura))
+                    .unwrap();
+                assert!(!SharedSignedBlock::ptr_eq(body.block(), &resident));
+                Ok(())
+            })
+        })
+        .unwrap()
+        .unwrap();
+        (work.remaining_byte_visits(), work.remaining_operations())
+    };
+    let reference = metered_read(false);
+    assert!(reference.0 < usize::MAX);
+    assert_eq!(metered_read(true), reference);
+
     let acquire = || {
         let mut read = NativeCarrierAcquisition::new_owned(
             view.kura_handle(),
@@ -628,4 +672,33 @@ fn parent_wire_paid_transfer_reuses_only_the_matching_resident_after_a_fresh_rea
     assert!(!SharedSignedBlock::ptr_eq(&ordinary(true), &resident));
     assert!(SharedSignedBlock::ptr_eq(&ordinary(true), &resident));
     assert!(!SharedSignedBlock::ptr_eq(&ordinary(false), &resident));
+
+    // With both hints warm, a retry must still consume its original
+    // prepaid control and retain the exact bytes it acquired before refusal.
+    let mut retained = NativeCarrierAcquisition::new_owned(
+        view.kura_handle(),
+        height,
+        expected,
+        budget.clone(),
+        usize::MAX,
+    );
+    retained.read_original().unwrap();
+    let raw = retained.original_bytes().unwrap().as_slice().as_ptr();
+    let (attempt, refused) = crate::test_allocations::refuse_one_layout_during(
+        SharedSignedBlock::allocation_layout(),
+        || retained.decode_original_body(),
+    );
+    assert!(refused);
+    assert!(matches!(attempt, Err(ExecutionAttemptError::Deferred(_))));
+    assert!(retained.shell_charge.as_ref().unwrap().belongs_to(&budget));
+    let recovered = retained.complete_measured_with_parent(Some(kura)).unwrap();
+    retained.recheck_original_source().unwrap();
+    assert!(retained.shell_charge.is_none());
+    assert_eq!(retained.original_bytes().unwrap().as_slice().as_ptr(), raw);
+    assert!(!SharedSignedBlock::ptr_eq(recovered.block(), &resident));
+    assert_eq!(recovered.proposal_identity(), first.proposal_identity());
+    assert_eq!(
+        recovered.executed_identity().unwrap(),
+        first.executed_identity().unwrap()
+    );
 }

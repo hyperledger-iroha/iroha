@@ -97,6 +97,26 @@ impl<T> MerkleTreeCommitment<T> {
     pub const fn leaf_count(&self) -> NonZeroU64 {
         self.leaf_count
     }
+
+    /// Join the left and right subtrees of one ordered V1 application tree.
+    ///
+    /// Both roots must already use application-domain leaf and node hashes.
+    /// The left subtree must be perfect and at least as large as the right.
+    /// Right-edge promotion leaves its hash unchanged, so only the new parent
+    /// is hashed. Returns `None` for incompatible counts or count overflow.
+    #[must_use]
+    pub fn join_application_subtrees(self, right: Self) -> Option<Self> {
+        let left_count = self.leaf_count.get();
+        if !left_count.is_power_of_two() || right.leaf_count > self.leaf_count {
+            return None;
+        }
+        let count = NonZeroU64::new(left_count.checked_add(right.leaf_count.get())?)?;
+        let root = MerkleTree::<T>::pair_hash(
+            Some(&self.root.transmute()),
+            Some(&right.root.transmute()),
+        )?;
+        Some(Self::new(root.transmute(), count))
+    }
 }
 /// Errors returned by Merkle tree helpers.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -910,6 +930,81 @@ impl<T> MerkleTree<T> {
             nodes: tree,
         }
     }
+    /// Build an application tree directly in its retained breadth-first allocation.
+    ///
+    /// `leaf` must be a pure indexed projection. The projection can decline on
+    /// any worker, in which case no partial tree is returned. When called in a
+    /// Rayon pool, disjoint positions at each level can run concurrently. No
+    /// global pool is started here. Each level joins before its parent reads it.
+    /// Geometry or allocation refusal also returns `None`.
+    pub fn try_from_indexed_leaves(
+        count: usize,
+        leaf: impl Fn(usize) -> Option<HashOf<T>> + Sync,
+    ) -> Option<Self>
+    where
+        T: Send + Sync,
+    {
+        if count == 0 {
+            return Some(Self::default());
+        }
+        let width = count.checked_next_power_of_two()?;
+        let capacity = width.checked_mul(2)?;
+        let offset = width - 1;
+        // Match the requested capacity of the iterator implementation. Storage
+        // admission and cloning can observe retained capacity, including padding.
+        let mut nodes = Vec::new();
+        nodes.try_reserve_exact(capacity).ok()?;
+        nodes.resize(capacity - 1, None);
+        #[cfg(feature = "rayon")]
+        let parallel = count >= 256
+            && rayon::current_thread_index().is_some()
+            && rayon::current_num_threads() > 1;
+        let write = |(index, slot): (usize, &mut Option<HashOf<T>>)| {
+            *slot = Some(Self::leaf_hash(&leaf(index)?));
+            Some(())
+        };
+        let slots = &mut nodes[offset..offset + count];
+        #[cfg(feature = "rayon")]
+        if parallel {
+            slots
+                .par_iter_mut()
+                .enumerate()
+                .with_min_len(64)
+                .try_for_each(write)?;
+        } else {
+            slots.iter_mut().enumerate().try_for_each(write)?;
+        }
+        #[cfg(not(feature = "rayon"))]
+        slots.iter_mut().enumerate().try_for_each(write)?;
+        let mut children = width;
+        while children > 1 {
+            let parents = children / 2;
+            let (upper, lower) = nodes.split_at_mut(children - 1);
+            let slots = &mut upper[parents - 1..];
+            let combine = |(index, slot): (usize, &mut Option<HashOf<T>>)| {
+                *slot = Self::pair_hash(lower[index * 2].as_ref(), lower[index * 2 + 1].as_ref());
+            };
+            #[cfg(feature = "rayon")]
+            if parallel && parents >= 256 {
+                slots
+                    .par_iter_mut()
+                    .enumerate()
+                    .with_min_len(64)
+                    .for_each(combine);
+            } else {
+                slots.iter_mut().enumerate().for_each(combine);
+            }
+            #[cfg(not(feature = "rayon"))]
+            slots.iter_mut().enumerate().for_each(combine);
+            children = parents;
+        }
+        nodes.truncate(offset + count);
+        Some(Self {
+            hash_scheme: MerkleHashScheme::ApplicationV1,
+            nodes,
+        })
+    }
+
     fn from_application_leaf_nodes<I>(leaves: I) -> Self
     where
         I: IntoIterator<Item = HashOf<T>>,
@@ -2165,6 +2260,37 @@ mod tests {
     use super::*;
     use crate::Hash;
     #[test]
+    fn ordered_application_subtrees_match_full_roots_and_reject_misalignment() {
+        let hashes: Vec<HashOf<u32>> = (0..65_u32).map(|n| HashOf::new(&n)).collect();
+        let root = |leaves: &[HashOf<u32>]| {
+            leaves
+                .iter()
+                .copied()
+                .collect::<MerkleTree<_>>()
+                .commitment()
+                .unwrap()
+        };
+        for n in 2..=hashes.len() {
+            let expected = root(&hashes[..n]);
+            let split = 1usize << (n - 1).ilog2();
+            let left = root(&hashes[..split]);
+            let right = root(&hashes[split..n]);
+            let joined = crate::test_allocations::without_allocations(|| {
+                left.join_application_subtrees(right)
+            });
+            assert_eq!(joined, Some(expected), "count {n}");
+        }
+        let leaf = root(&hashes[..1]);
+        assert!(
+            leaf.join_application_subtrees(root(&hashes[1..3]))
+                .is_none()
+        );
+        assert!(root(&hashes[..3]).join_application_subtrees(leaf).is_none());
+        let huge = MerkleTreeCommitment::new(*leaf.root(), NonZeroU64::new(1 << 63).unwrap());
+        assert!(huge.join_application_subtrees(huge).is_none());
+    }
+
+    #[test]
     fn empty_tree_builders_preserve_the_original_scheme_without_allocated_padding() {
         use crate::test_allocations::without_allocations;
         let application =
@@ -2599,6 +2725,38 @@ mod tests {
             assert!(err.to_string().contains("duplicate field"));
         }
     }
+    #[test]
+    fn indexed_tree_matches_every_cached_node_and_retained_capacity() {
+        let check = || {
+            let hashes = test_hashes(113);
+            for len in [0, 1, 2, 3, 7, 8, 9, 125, 255, 256, 257, 511, 512, 513, 1537] {
+                let leaf = |index: usize| hashes[index % hashes.len()];
+                let expected: MerkleTree<_> = (0..len).map(leaf).collect();
+                let actual = MerkleTree::try_from_indexed_leaves(len, |i| Some(leaf(i))).unwrap();
+                assert_eq!(actual.nodes, expected.nodes);
+                assert_eq!(actual.nodes.capacity(), expected.nodes.capacity());
+                assert_eq!(actual.root(), expected.root());
+            }
+            assert!(
+                MerkleTree::try_from_indexed_leaves(513, |i| (i != 256).then_some(hashes[0]))
+                    .is_none()
+            );
+            assert!(
+                MerkleTree::<()>::try_from_indexed_leaves(usize::MAX, |_| panic!(
+                    "impossible geometry"
+                ))
+                .is_none()
+            );
+        };
+        check();
+        #[cfg(feature = "rayon")]
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap()
+            .install(check);
+    }
+
     #[test]
     fn builds_tree_from_hashes() {
         let tree: MerkleTree<_> = test_hashes(5).into_iter().collect();

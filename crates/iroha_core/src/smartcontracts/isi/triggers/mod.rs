@@ -493,11 +493,9 @@ pub mod isi {
         Ok(())
     }
     fn enforce_ivm_trigger_program_policy(
-        profile: ResolvedIvmProfile,
         executable: &Executable,
         metadata: &Metadata,
         upper_bound: core::num::NonZeroU64,
-        fuel: core::num::NonZeroU64,
         prepared_contracts: crate::smartcontracts::ivm::cache::PreparedContractCache,
         record_admission: impl FnOnce(&::ivm::VMError),
     ) -> Result<(), crate::execution_attempt::ExecutionAttemptError<Error>> {
@@ -520,17 +518,14 @@ pub mod isi {
                 return Ok(());
             }
         };
-        // Trigger registration is a first-release interface: it names the interface profile,
-        // resolved before any header byte is read.
+        // Both registration families admit trigger bytecode under the same ABI V1 interface.
         let admitted = crate::smartcontracts::ivm::cache::IvmCache::with_prepared_contract_cache(
             0,
             prepared_contracts,
         )
-        .summarize_executable_for_profile(bytecode, profile.id())
+        .summarize_executable_for_profile(bytecode, ResolvedIvmProfile::interface_default().id())
         .map_err(|error| {
-            if profile.id() == ::ivm::IvmProfileId::C10_ABI_V1 {
-                record_admission(&error);
-            }
+            record_admission(&error);
             match crate::execution_attempt::ExecutionDeferred::try_from_vm_error(error) {
                 Ok(original) => crate::execution_attempt::ExecutionAttemptError::Deferred(original),
                 Err(error) => crate::execution_attempt::ExecutionAttemptError::Rejected(
@@ -550,17 +545,10 @@ pub mod isi {
                 },
             )?;
         }
-        // The interface engine's cycle rules: a baseline program declares a positive cycle limit
-        // within governance fuel and the committed ceiling (the anchor's rule).
-        crate::smartcontracts::ivm::execution_cycle_budget_for(
-            profile.engine(),
-            admitted.metadata(),
-            upper_bound,
-            fuel,
-        )
-        .map_err(|error| {
-            Error::InvalidParameter(InvalidParameterError::SmartContract(error.to_string()))
-        })?;
+        crate::smartcontracts::ivm::validate_zk_trace_bound(admitted.metadata(), upper_bound)
+            .map_err(|error| {
+                Error::InvalidParameter(InvalidParameterError::SmartContract(error.to_string()))
+            })?;
         Ok(())
     }
     fn is_permission_trigger_associated_with_any(
@@ -715,7 +703,7 @@ pub mod isi {
         time: Option<&'a TimeEventFilter>,
         deterministic: bool,
         mintable: bool,
-        profile: ResolvedIvmProfile,
+        record_c10_admission: bool,
     }
 
     impl<'a> RegistrationAction<'a> {
@@ -756,7 +744,7 @@ pub mod isi {
                 time,
                 deterministic,
                 mintable: action.filter().mintable(),
-                profile: ResolvedIvmProfile::interface_default(),
+                record_c10_admission: false,
             }
         }
 
@@ -802,7 +790,7 @@ pub mod isi {
                 time,
                 deterministic,
                 mintable: action.filter().mintable(),
-                profile: ResolvedIvmProfile::of_id(::ivm::IvmProfileId::C10_ABI_V1),
+                record_c10_admission: true,
             }
         }
     }
@@ -857,18 +845,15 @@ pub mod isi {
             ));
         }
         enforce_ivm_trigger_program_policy(
-            action.profile,
             action.executable,
             action.metadata,
             state_transaction.pipeline.ivm_max_cycles_upper_bound,
-            state_transaction
-                .world
-                .parameters
-                .get()
-                .smart_contract()
-                .fuel(),
             state_transaction.prepared_contract_cache(),
-            |error| state_transaction.record_c10_admission_error(error),
+            |error| {
+                if action.record_c10_admission {
+                    state_transaction.record_c10_admission_error(error);
+                }
+            },
         )
         .map_err(|error| state_transaction.attempt_error_to_instruction_error(error))?;
         let data_scope_authorization = enforce_data_trigger_scope_and_capacity(
@@ -1136,24 +1121,17 @@ pub mod isi {
             .emit_events(Some(TriggerEvent::Created(trigger_id)));
         Ok(())
     }
-    /// Install an action bound to the selected C10 host and its typed event family.
+    /// Install an action bound to the selected C10 registration and event service.
     pub(crate) fn register_c10_trigger_internal(
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
         mut trigger: TriggerC10V1,
         preauthorized_manifest_contract_subject: Option<&AccountId>,
     ) -> Result<(), Error> {
-        crate::smartcontracts::ivm::host_profile::ensure_at_height(
-            &state_transaction.world,
-            ::ivm::IvmProfileId::C10_ABI_V1,
-            state_transaction.block_height(),
-        )
-        .map_err(|error| match error {
-            ValidationFail::InstructionFailed(error) => error,
-            other => {
-                Error::InvalidParameter(InvalidParameterError::SmartContract(other.to_string()))
-            }
-        })?;
+        crate::smartcontracts::isi::world::isi::ensure_new_c10_registration(
+            state_transaction,
+            RegisterTriggerC10V1::WIRE_ID,
+        )?;
         state_transaction.mark_c10_execution();
         let action = RegistrationAction::c10(&trigger);
         let scan_kind = trigger.event_scan_kind();
@@ -1887,10 +1865,8 @@ pub mod isi {
             let bound = core::num::NonZeroU64::new(1).expect("nonzero bound");
             let check = |invocation| {
                 enforce_ivm_trigger_program_policy(
-                    ResolvedIvmProfile::interface_default(),
                     &Executable::ContractCall(invocation),
                     &Metadata::default(),
-                    bound,
                     bound,
                     PreparedContractCache::with_capacity(0),
                     |_| {},
@@ -1912,22 +1888,15 @@ pub mod isi {
             use crate::smartcontracts::ivm::cache::PreparedContractCache;
             use iroha_allocation::{AllocationBudget, AllocationRefusal};
 
-            // Trigger registration names the interface (baseline) profile.
-            let mut program = ivm::ProgramMetadata {
-                max_cycles: 10_000,
-                ..ivm::ProgramMetadata::default()
-            }
-            .encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
-            program.extend_from_slice(&ivm_abi::baseline::encoding::encode_halt().to_le_bytes());
+            let mut program = ivm::ProgramMetadata::default().encode();
+            program.extend_from_slice(&ivm_abi::encoding::encode_halt().to_le_bytes());
             let executable = Executable::Ivm(IvmBytecode::from_compiled(program));
             let bound = core::num::NonZeroU64::new(10_000).unwrap();
             let budget = AllocationBudget::new(0);
             let cache = PreparedContractCache::with_execution_budget(0, budget.clone());
             let result = enforce_ivm_trigger_program_policy(
-                ResolvedIvmProfile::interface_default(),
                 &executable,
                 &Metadata::default(),
-                bound,
                 bound,
                 cache.clone(),
                 |_| {},
@@ -1942,10 +1911,8 @@ pub mod isi {
             assert_eq!(budget.peak_reserved_bytes(), 0);
             budget.set_limit_bytes(64 * 1024 * 1024);
             enforce_ivm_trigger_program_policy(
-                ResolvedIvmProfile::interface_default(),
                 &executable,
                 &Metadata::default(),
-                bound,
                 bound,
                 cache,
                 |_| {},
@@ -1967,10 +1934,8 @@ pub mod isi {
             let bound = core::num::NonZeroU64::new(1).expect("nonzero bound");
             assert!(matches!(
                 enforce_ivm_trigger_program_policy(
-                    ResolvedIvmProfile::interface_default(),
                     &executable,
                     &Metadata::default(),
-                    bound,
                     bound,
                     crate::smartcontracts::ivm::cache::PreparedContractCache::with_capacity(0),
                     |_| {},
@@ -2226,8 +2191,12 @@ mod tests {
 
     #[test]
     fn c10_trigger_admission_requires_selection_and_preserves_shared_id_and_scope_rules() {
-        use iroha_data_model::ivm_c10::{
-            ActionC10V1, EventFilterBoxC10V1, RegisterTriggerC10V1, TriggerC10V1,
+        use iroha_data_model::{
+            ivm_c10::{ActionC10V1, EventFilterBoxC10V1, RegisterTriggerC10V1, TriggerC10V1},
+            runtime::{
+                definition::{RestrictionEntryV1, RestrictionV1},
+                lifecycle::RuntimeRejectionV1,
+            },
         };
         let world = component_trigger_world();
         let state = State::new_for_testing(
@@ -2260,7 +2229,15 @@ mod tests {
         {
             let mut block = state.block(header);
             let mut tx = block.transaction();
-            assert!(assemble(owned()).execute(&ALICE_ID, &mut tx).is_err());
+            assert_eq!(
+                assemble(owned()).execute(&ALICE_ID, &mut tx),
+                Err(InstructionExecutionError::Runtime(
+                    RuntimeRejectionV1::DefinitionInactive {
+                        wire_id: RegisterTriggerC10V1::WIRE_ID.to_owned(),
+                    }
+                ))
+            );
+            assert!(tx.take_c10_execution().is_none());
             assert!(tx.world.c10_triggers.get(&id).is_none());
         }
         for addition in [
@@ -2272,6 +2249,45 @@ mod tests {
         let consent_key =
             iroha_data_model::runtime::deferred::DeferredConsentKeyV1::Trigger(id.clone());
         let mut block = state.block(header);
+        {
+            let mut tx = block.transaction();
+            let binding = tx
+                .world
+                .runtime_selection
+                .get()
+                .bindings
+                .iter()
+                .find(|binding| binding.wire_id == RegisterTriggerC10V1::WIRE_ID)
+                .unwrap()
+                .clone();
+            for (definition, restriction) in [
+                (binding.interface, RestrictionV1::AdmissionClosed(1)),
+                (binding.implementation, RestrictionV1::CompletionOnly(1)),
+            ] {
+                tx.world.runtime_selection.get_mut().restrictions = vec![RestrictionEntryV1 {
+                    definition,
+                    restriction,
+                }];
+                assert_eq!(
+                    assemble(owned()).execute(&ALICE_ID, &mut tx),
+                    Err(InstructionExecutionError::Runtime(
+                        RuntimeRejectionV1::DefinitionRestricted {
+                            definition,
+                            restriction,
+                        }
+                    ))
+                );
+                assert!(tx.take_c10_execution().is_none());
+                assert!(tx.world.c10_triggers.get(&id).is_none());
+                assert!(tx.world.c10_trigger_candidates.get(&id).is_none());
+                assert!(
+                    tx.world
+                        .runtime_deferred_consents
+                        .get(&consent_key)
+                        .is_none()
+                );
+            }
+        }
         let mut tx = block.transaction();
         assert!(
             assemble(DataEventFilter::Any)
@@ -2347,6 +2363,75 @@ mod tests {
         assert!(!tx.can_execute_trigger_for(&BOB_ID, &id));
         assert!(assemble(owned()).execute(&ALICE_ID, &mut tx).is_err());
         assert!(tx.world.c10_triggers.get(&id).is_none());
+    }
+
+    #[test]
+    fn trigger_admission_fault_uses_the_registration_family_in_a_mixed_transaction() {
+        use iroha_data_model::{
+            ivm_c10::{
+                ActionC10V1, EventFilterBoxC10V1, IvmAdmissionErrorC10V1, RegisterTriggerC10V1,
+                TransactionRejectionReasonC10V1, TriggerC10V1, ValidationFailC10V1,
+            },
+            transaction::{Executable, IvmBytecode, TransactionResult},
+        };
+        let state = State::new_for_testing(
+            component_trigger_world(),
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        );
+        crate::runtime::activate_additions_for_testing(
+            &state.world,
+            crate::runtime::catalog::additions::IVM_C10.module,
+        )
+        .unwrap();
+        let mut block = state.block(BlockHeader::new(NonZeroU64::MIN, None, None, 1_000, 0));
+        let mut bytecode = ivm::ProgramMetadata {
+            mode: ivm::ivm_mode::ZK,
+            max_cycles: 0,
+            ..ivm::ProgramMetadata::default()
+        }
+        .encode();
+        bytecode.extend_from_slice(&ivm_abi::encoding::encode_halt().to_le_bytes());
+        for typed in [false, true] {
+            let mut tx = block.transaction();
+            // A preceding instruction has already selected the C10 transaction result.
+            tx.mark_c10_execution();
+            let executable = Executable::Ivm(IvmBytecode::from_compiled(bytecode.clone()));
+            let id: TriggerId = "mixed_admission".parse().unwrap();
+            let filter = ExecuteTriggerEventFilter::new().for_trigger(id.clone());
+            let error = if typed {
+                let action = ActionC10V1::new(
+                    executable,
+                    Repeats::Exactly(1),
+                    ALICE_ID.clone(),
+                    EventFilterBoxC10V1::ExecuteTrigger(filter),
+                )
+                .unwrap();
+                RegisterTriggerC10V1 {
+                    object: TriggerC10V1 { id, action },
+                }
+                .execute(&ALICE_ID, &mut tx)
+            } else {
+                let action =
+                    Action::new(executable, Repeats::Exactly(1), ALICE_ID.clone(), filter).unwrap();
+                Register::trigger(Trigger::new(id, action)).execute(&ALICE_ID, &mut tx)
+            }
+            .expect_err("both registration families reject an unbounded ZK program");
+            assert_smart_contract_error_contains(&error, "declares no trace bound");
+            let result = TransactionResult::from(Err(TransactionRejectionReason::Validation(
+                ValidationFail::InstructionFailed(error.clone()),
+            )));
+            let projected = tx.take_c10_execution().unwrap().result(result).unwrap();
+            let expected = if typed {
+                ValidationFailC10V1::IvmAdmission(IvmAdmissionErrorC10V1::MissingMaxCycles)
+            } else {
+                ValidationFailC10V1::InstructionFailed(error)
+            };
+            assert_eq!(
+                projected.0,
+                Err(TransactionRejectionReasonC10V1::Validation(expected))
+            );
+        }
     }
 
     #[test]
@@ -2985,10 +3070,8 @@ mod tests {
         Register::account(Account::new(ALICE_ID.clone()))
             .execute(&ALICE_ID, &mut stx)
             .expect("register account");
-        // Triggers run under the interface profile: the baseline header's cycle limit is
-        // required and bounded by the committed ceiling (the anchor's rules).
         for (id, max_cycles, expected) in [
-            ("zero_cycle_trigger", 0_u64, "omits a non-zero `max_cycles`"),
+            ("zero_cycle_trigger", 0_u64, "declares no trace bound"),
             (
                 "over_cycle_trigger",
                 2_u64,
@@ -2997,11 +3080,12 @@ mod tests {
         ] {
             let trigger_id: TriggerId = id.parse().expect("trigger id");
             let metadata = ivm::ProgramMetadata {
+                mode: ivm::ivm_mode::ZK,
                 max_cycles,
                 ..ivm::ProgramMetadata::default()
             };
-            let mut bytecode = crate::ivm_test_support::baseline_header(metadata);
-            bytecode.extend_from_slice(&ivm_abi::baseline::encoding::encode_halt().to_le_bytes());
+            let mut bytecode = metadata.encode();
+            bytecode.extend_from_slice(&ivm_abi::encoding::encode_halt().to_le_bytes());
             let action = Action::new(
                 Executable::Ivm(IvmBytecode::from_compiled(bytecode)),
                 Repeats::Exactly(1),

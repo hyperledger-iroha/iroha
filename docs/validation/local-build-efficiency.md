@@ -26,6 +26,14 @@ the `state::authorization_read::tests` and `state::view_acquisition::tests`
 groups in `cargo test -p iroha_core --lib`. Check actual test counts and
 compare the Core compiler unit separately from whole-command wall time.
 
+When checking the cost of `WorldTransaction::apply`, keep the sparse map
+handoff in [mv](../../crates/mv/src/storage/deferred_transaction.rs) in the
+comparison. Taking the journal before passing its box to the helper leaves
+an empty slot for cleanup in the caller. Run the mv deferred transaction
+tests and Core's `transaction_stack_tests` to check counter exhaustion,
+partial application, unwind and the ordinary 2 MiB stack. Compare the Core
+compiler CPU time separately from the size of the generated function.
+
 ## Accepted baseline
 
 The 24 October 2026 baseline used Rust 1.93.1 on macOS arm64, the existing

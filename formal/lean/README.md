@@ -32,6 +32,23 @@ with implementation refinement proofs, the sections below identify the source or
 compiler translation, observable behavior and trusted interfaces. Cryptographic
 and compiler correctness remain assumptions.
 
+## Validator admission and readiness
+
+The [voting order](Iroha/Isi/VotingUpgrade.lean) links parameter publication to
+Global staking. Governance publishes before the selecting epoch E. A candidate
+may register a target-suite key through E. An earlier order reserves its election
+and preparation through E+1. The proofs assume canonical decoding and an
+authenticated schedule. They check network identity, the BLS to ML-DSA transition,
+and room for activation at E+2.
+
+The [committee model](Iroha/Isi/Runtime/ParameterCommittee.lean) uses the signed
+beacon protocol to select the readiness evidence. A PQ seat needs its exact
+owner and must be recorded at least two heights before the boundary. During
+the opening block, staking preserves live peer bindings and eligibility at
+the original prepared self-bond floor. The [opening examples](Iroha/Isi/Witness/StakingOpening.lean)
+exercise both directions of that threshold, a submitted slash and renewal
+after a cancelled attempt. Signature and seat proof verification are inputs.
+
 ## Private settlement capsule padding
 
 The [padding model](Iroha/Isi/Privacy/SettlementPadding.lean) covers the two
@@ -148,6 +165,8 @@ and production qualification remain governed by their on-chain and release rules
 Block start reads the current header's height and creation time in milliseconds. A scheduled row inside its window requires the validated Ready slot from the same World transaction. Expired rows still lapse and final release checks still run on idle heights. `BlockStart.ready_uses_committee` rules out using the idle branch for a ready row. `AttestationRust.submission_at` requires signer membership at the transaction's own height. Both callers use the slot's ordered public keys for membership and signature checks. A support statement names its validator and no committee, so a continuing member's statement survives a committee change (`AttestationCoverage.retained_across_rotation`, `rotated_support`) and a departed member's counts for nothing (`absent_validator`). The Rust translation checks exact-height lookup, pending-slot refusal and key projection. The model takes schedule validation, authenticated election results, surrounding block phases and cryptographic operations as observations.
 
 `Worklist.keys` selects the scheduled World rows due by the block height and orders them by effective height, then change-set ID. An applicable row waiting for a current validator’s signature or elapsed notice can wait through its penultimate height. Waiting preserves the store and blocks later rows in the same pass. A blocked row that has reached its deadline lapses without clearing that barrier. Each lapse preserves the incoming store. `GovernedProgress.commits_of_authorized` proves that a ready target appears in the block-start transaction's event journal even when other upgrades share its effective height, provided no earlier row is still waiting. Its descriptors and all earlier descriptors survive later activations in that transaction. The final selection equals the target's successor if no later row activates. The proof assumes that installer callbacks on one row preserve other change-set rows, the catalog loads, and final support and storage checks succeed on the resulting store. Block finality is handled by Sumeragi.
+
+`ActivationRust.activation_checked_ballot_capacity` shows that an activated row passed the ballot installation guard. The model takes the native capacity calculation as an input. A release that supports the successor checks the effective policy on first installation, including the default when no explicit policy exists. The `ballot_capacity_lapse_or_refusal` fixture distinguishes an infeasible policy, which lapses the row, from a local refusal to measure capacity, which stops block start before the row is written.
 
 The positive fixture exercises a successful schedule and activation. Its controls cover allocation refusal, missing validator support and separate lapses for failed SCCP verifier or accounting checks. Verifier retention applies to every successor. Only a release that supports the successor can assess its SCCP accounting through the local catalog. `sccp_missing_release_stops` demonstrates the final block refusal when the staged selection remains unsupported.
 
@@ -1108,6 +1127,17 @@ bytes in slots, whichever is larger. Rust merges a fresh frame whose cost exceed
 without effect, so every readable frame meets the fit obligation; that correspondence is
 checked by tests, not proved. Rotation alone cannot force a winning proposal to
 include a lane. A stale frame moves the frontier even when it contributes no inputs.
+
+`LaneLiveness.packed` takes the local builder's ballot demand for one proposal
+request. The first positive-cost frame can use the full block. With a positive
+sample of `d` ballots, later positive costs must keep cumulative use within
+`max(0, capacity − d − 1)`. Zero-cost frames can still advance when the first
+frame exceeded the reduced target, as `LaneLiveness.firstThenStale` proves.
+`Liveness.Witness.ballotReservation` covers a two-ballot sample in an
+eleven-slot block. The model assumes the sampled demand and the readable
+frame list after the view's read limit. The progress bound holds for every
+sample and gives no ballot inclusion guarantee.
+
 The bound starts after handoff and is measured in committed heights. Storage and
 network timing, Rust refinement, transaction acceptance and consensus of independently
 signed data space roots lie outside these multilane theorems. [Multilane protocol](../../specs/sumeragi_lanes.md#44-why-this-is-safe)
@@ -1367,6 +1397,7 @@ cargo test --locked -p fastpq_prover --lib -- backend::compact_transfer_air::tes
 | `RelayExpiry.scan_sound`, `RelayExpiry.discovers_first_decision`, `RelayExpiry.bounded_serviced_scan` | The Global expiry relay recovers the first authenticated decision when captured views cover its height. A Ready result certifies absence from the Begin through its captured end. With recurring successful service of outstanding height reads the scan terminates. With service at every modeled poll it needs at most `deadline + 2 − Begin height` polls. |
 | `RelayDelivery.recover_terminal_iff`, `RelayDelivery.recovery_controls` | Given the reopened authenticated checkpoint for a selected carrier, a terminal result requires matching V1 identity words and the exact certified execution at its target. Either execution result survives a missing status locator. Incomplete progress and a target without this input still allow a corrected locator. |
 | `RelayDelivery.search_advances`, `RelayDelivery.pruned_locator_requires_walk`, `RelayDelivery.unavailable_locator_discovers_tip`, `RelayDelivery.interrupted_search_controls` | After a completed walk, a pending or failed locator still permits a search through a higher independently observed applied tip. A miss on that path cannot authorize a retry. Canonical absence requires inspecting any unexamined suffix through the applied tip before retransmitting the same bytes. Each proof read and the first matching input still require independent authentication. |
+| `RelayDelivery.extend_matches_verifier`, `RelayDelivery.rewind_clears_election` | A lower target restarts the proof walk under the original genesis trust. The restart clears the contiguous decisions and any older retained election evidence. |
 | `RelayDelivery.earlier_execution_survives`, `RelayRestart.propose_checkpoint`, `RelayRestart.early_checkpoint_reopens` | When the walk finds the carrier before the locator's hint, the checkpoint records the actual height. This effective target is an admissible advance of the same identity. The restart and publication histories use the effective target for each advance. Their fixed-target progress results require that target to stabilize. |
 | `RelayDelivery.custody_invariant`, `RelayDelivery.unique_application`, `RelayDelivery.prepare_requires_consent`, `RelayDelivery.fair_funded_replacement`, `RelayDelivery.exhausted_stays_unpaid` | For ordinary funded delivery, every superseded carrier has a certified rejection. Under consistent destination finality, at most one selected identity can have applied. A fresh Prepare requires consent. A durably selected replacement with certified execution is eventually recorded delivered when its locator stabilizes and reads and persistence succeed repeatedly. A certified rejection at the third ordinal leaves delivery unfulfilled permanently. |
 | `RelayRestart.restart_selects_named`, `RelayRestart.interrupted_retry`, `RelayRestart.fair_restart_recovery` | Reopening a previously durable Unix custody slot selects the authenticated original or its authorized replacement. Partial staging writes and stale comparisons cannot advance its cursor. After a rename and before directory sync, system recovery can retain either complete version. Once enough verified publications survive and the locator stays correct, the restarted relay reaches the original carrier's certified execution. |

@@ -336,6 +336,9 @@ mkdir -m 0755 "$stage_dir/include"
   --executable-relative "$packaged_binary_name" \
   -- app sorafs toolkit --help
 
+# Validation records the input names in the package. Keep the actual
+# CLI output independent of the checkout location and the caller's directory.
+cd "$workspace"
 "$package_python" "${workspace}/scripts/capture_release_command.py" \
   --output "${stage_dir}/smoke.advert.json" \
   --executable-root "$stage_dir" \
@@ -346,7 +349,7 @@ mkdir -m 0755 "$stage_dir/include"
   --required-telemetry-tag sorafs.reference.advert \
   --required-telemetry-tag sorafs.reference.code.SFS-OK-000 \
   -- app sorafs toolkit validate advert \
-    --input "${workspace}/fixtures/sorafs_manifest/provider_admission/advert_v1.to" \
+    --input fixtures/sorafs_manifest/provider_admission/advert_v1.to \
     --now 120 \
     --generated-at 123 \
     --format json
@@ -361,7 +364,7 @@ mkdir -m 0755 "$stage_dir/include"
   --required-telemetry-tag sorafs.reference.pdp \
   --required-telemetry-tag sorafs.reference.code.SFS-PDP-DIAG-000 \
   -- app sorafs toolkit validate bundle \
-    --bundle "${workspace}/fixtures/sorafs_manifest" \
+    --bundle fixtures/sorafs_manifest \
     --now 120 \
     --generated-at 123 \
     --format json

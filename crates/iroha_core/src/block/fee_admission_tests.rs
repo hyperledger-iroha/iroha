@@ -846,6 +846,18 @@ fn prepared_execute_trigger_retains_nested_gas_on_success_and_rejection() {
             &crate::gas::DEFAULT_ZK_GAS,
         )
         .expect("gas quote must complete for this fixture");
+        // The authority's first signed input also records its account controller, a
+        // separate block gas component (`specs/account_id_commitment.md` section 7.1).
+        assert!(
+            state
+                .view()
+                .world()
+                .account_controller(&authority)
+                .is_none()
+        );
+        let expected_record_gas = crate::gas::account_controller_record_gas(
+            &iroha_data_model::account::AccountController::single(keypair.public_key().clone()),
+        );
         let (max_clock_drift, tx_limits) = {
             let state_view = state.world.view();
             let params = state_view.parameters();
@@ -908,7 +920,9 @@ fn prepared_execute_trigger_retains_nested_gas_on_success_and_rejection() {
         );
         assert_eq!(
             state_block.gas_used_in_block,
-            expected_base_gas.saturating_add(expected_nested_gas),
+            expected_base_gas
+                .saturating_add(expected_nested_gas)
+                .saturating_add(expected_record_gas),
             "authored and nested trigger work must be block-accounted exactly once"
         );
         let marker_value = state_block

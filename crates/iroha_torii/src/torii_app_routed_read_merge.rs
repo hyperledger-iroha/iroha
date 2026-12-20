@@ -661,7 +661,7 @@ fn merged_space_directory_bindings_response(
                         .checked_add(accounts.len())
                         .ok_or_else(torii_routed_read_accounting_response)
                 })?;
-                Ok((rows_seen, accounts_seen))
+                Ok::<_, Response>((rows_seen, accounts_seen))
             })?;
     budget.admit_merge_btree::<u64, (Option<String>, BTreeSet<String>)>(1, row_count)?;
     budget.admit_merge_btree::<String, ()>(row_count, account_count)?;

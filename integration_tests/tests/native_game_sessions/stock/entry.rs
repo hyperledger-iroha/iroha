@@ -5,7 +5,7 @@
 //! transactions. The harness observes those exact transactions on the same peer.
 use super::*;
 
-pub(super) async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
+pub(super) async fn run(wallet: RelayWallet, gate: &'static str, pricing: Pricing) -> Result<()> {
     init_instruction_registry();
     let RelayWallet::Desktop { key, exchange } = wallet else {
         return Err(eyre!("desktop wallet required"));
@@ -22,7 +22,9 @@ pub(super) async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
     let observer = account(&test_key(84)?);
     let browser_post =
         std::env::var_os("STOCK_TEST_BROWSER_POST").as_deref() == Some(std::ffi::OsStr::new("1"));
-    let (builder, _profile) = wallet_profile(true, || custody::builder(&accounts, None, None))?;
+    let (builder, _profile) = wallet_profile(true, || {
+        pricing.configure(custody::builder(&accounts, None, None)?)
+    })?;
     let builder = builder
         .with_ml_dsa_validators()
         .with_genesis_keypair(stock_genesis::authority())
@@ -40,7 +42,8 @@ pub(super) async fn run(wallet: RelayWallet, gate: &'static str) -> Result<()> {
         .await?
         .ok_or_else(|| eyre!("paid entry requires four running validators"))?;
     let result = Box::pin(timeout(Duration::from_mins(20), async {
-        let mut finality = Box::pin(TestFinality::new(&network, accounts, None, None)).await?;
+        let mut finality =
+            Box::pin(TestFinality::new(&network, accounts, None, None, pricing)).await?;
         let trust = StockTrustV1::from_pinned_roster(
             finality.policy.network,
             finality.policy.chain.clone(),
@@ -97,7 +100,7 @@ pub(super) fn browser_transport(builder: NetworkBuilder) -> Result<NetworkBuilde
 
 pub(super) enum Evidence<'a> {
     Baseline(&'a mut TestFinality, &'a StockTrustV1),
-    Keyed(&'a operator::Deployment),
+    Keyed(&'a operator::Deployment, Pricing),
 }
 
 pub(super) async fn play(
@@ -114,7 +117,11 @@ pub(super) async fn play(
     rules.payout_policy = GamePayoutPolicyV1::EqualWinnersOrRefund;
     let asset: AssetDefinitionId =
         iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
-    let stake = Quantity::from(custody::STAKE);
+    let pricing = match &evidence {
+        Evidence::Baseline(finality, _) => finality.balances.pricing,
+        Evidence::Keyed(_, pricing) => *pricing,
+    };
+    let stake = Quantity::from(pricing.stake());
     let host = network.peers()[0].client();
     let mut gate = EntryGate {
         network,
@@ -124,6 +131,7 @@ pub(super) async fn play(
         session_id,
         asset: &asset,
         browser_post,
+        pricing,
     };
     let open = OpenGameSessionV1::new(session_id, rules, asset.clone(), stake.clone(), 200);
     let (opened, _) =
@@ -150,12 +158,9 @@ pub(super) async fn play(
     );
     let other_gameplay = test_key(92)?;
     let opponent = client(&network.peers()[0], other)?;
-    let approved = prepare_instruction(
-        &opponent,
-        join(other_gameplay.public_key().clone(), 1),
-        fees(),
-    )
-    .await?;
+    let approved = pricing
+        .prepare(&opponent, join(other_gameplay.public_key().clone(), 1))
+        .await?;
     ensure!(
         opponent
             .account_client()
@@ -233,13 +238,14 @@ struct EntryGate<'a> {
     session_id: Hash,
     asset: &'a AssetDefinitionId,
     browser_post: bool,
+    pricing: Pricing,
 }
 
 impl EntryGate<'_> {
     fn policy(&self) -> Result<Vec<u8>> {
         match &self.evidence {
             Evidence::Baseline(finality, _) => Ok(norito::encode_canonical(&finality.policy)?),
-            Evidence::Keyed(operator) => operator.entry_policy(),
+            Evidence::Keyed(operator, _) => operator.entry_policy(),
         }
     }
 
@@ -249,7 +255,9 @@ impl EntryGate<'_> {
                 Box::pin(finality.prove_through(self.network, through, tx)).await?;
                 Ok(())
             }
-            Evidence::Keyed(operator) => operator.entry_receipt(through, self.session_id, tx).await,
+            Evidence::Keyed(operator, _) => {
+                operator.entry_receipt(through, self.session_id, tx).await
+            }
         }
     }
 
@@ -273,7 +281,7 @@ impl EntryGate<'_> {
                 .await?;
                 Ok((position, frame))
             }
-            Evidence::Keyed(operator) => {
+            Evidence::Keyed(operator, _) => {
                 operator.entry_read(exchange, row, height(self.relay).await?, prior, executed)
             }
         }
@@ -308,11 +316,10 @@ impl EntryGate<'_> {
         ensure!(
             payload.fee_payment.has_same_payer_and_gas_bound(&intent)
                 && charge.kind == FeeChargeKind::Nexus
-                && charge.asset_definition_id == *self.asset
-                && !charge.max_amount.is_zero()
-                && charge.max_amount <= Quantity::from(1_000_000u32),
+                && charge.asset_definition_id == *self.asset,
             "invalid entry fee"
         );
+        self.pricing.check(&charge.max_amount)?;
         let max_fee = charge.max_amount.to_string();
         payload.fee_payment = intent;
         let requested = TransactionBuilder::from_payload(payload)?;

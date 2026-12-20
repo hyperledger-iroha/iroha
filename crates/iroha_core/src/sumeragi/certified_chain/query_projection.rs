@@ -115,7 +115,7 @@ mod tests {
         missing.control_witness = iroha_sumeragi::types::ControlWitness::empty();
         assert!(matches!(
             validate_frame_result(
-                &original.block().clone().into(),
+                FrameRef::Receipt(&original.block().clone().into()),
                 original.height(),
                 Some(&missing),
                 original.certified_result(),
@@ -514,7 +514,7 @@ impl CheckedFrameProjection {
         // The common successor/signature predicates need none of these full-body fields.
         // Their source-bound C1-C5 relations already ran before this private conversion.
         drop((block, execution, native_lanes));
-        query_reader::check_schedule_backing(&schedule)?;
+        schedule_custody::check_outcome(&schedule)?;
         let frame = Self {
             source_header,
             iroha_hash,

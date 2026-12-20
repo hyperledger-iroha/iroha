@@ -17,7 +17,9 @@ import { AccountAddress } from "./address.js";
 import { NetworkId } from "./networkId.js";
 import { normalizeAccountId } from "./normalizers.js";
 import { defaultNativeRuntime, resolveNativeRuntimeBinding } from "./nativeRuntime.js";
-import { ToriiClient } from "./toriiClient.js";
+import { parseStrictLosslessIntegerJson } from "./strictLosslessJson.js";
+import { JSON_RESPONSE_MAX_BYTES } from "./toriiBoundedResponse.js";
+import { ToriiClient, TransactionStatusError, TransactionTimeoutError } from "./toriiClient.js";
 import { ToriiHttpError } from "./toriiErrors.js";
 
 const POW_ALGORITHM = "scrypt-leading-zero-bits-v1";
@@ -27,6 +29,9 @@ const AUTHORITY_FEE_PAYMENT = Object.freeze({
   payer: "authority",
   value: Object.freeze({ charge_limits: Object.freeze([]), gas_limit: null }),
 });
+// Mirrors iroha_torii_shared::account_faucet_policy.
+const POLICY_MAX_BYTES = 24 * 1024;
+const PREPARED_MAX_BYTES = 1024 * 1024;
 const JSON_ACCEPT = Object.freeze({ Accept: "application/json" });
 const JSON_REQUEST = Object.freeze({
   "Content-Type": "application/json",
@@ -202,20 +207,29 @@ export function faucetPuzzleChallenge(puzzle, { accountId, networkId }) {
   };
 }
 
+// Both prepare and submit require a strictly future execution expiry.
+// This budget ends at dispatch. A submitted transaction still needs observation.
+function requireActiveFaucetClaim(signal, expiresAt) {
+  if (signal?.aborted) throw signal.reason ?? new Error("faucet claim aborted");
+  if (expiresAt !== undefined && Date.now() >= expiresAt) {
+    throw new Error("faucet execution window expired before submission");
+  }
+}
+
 /**
  * Find an 8-byte big-endian nonce whose scrypt digest meets the difficulty.
  * @returns {Promise<string>} lowercase nonce hex
  */
 export async function solveFaucetPuzzle(challenge, { difficultyBits, scrypt: params }, options = {}) {
-  const concurrency = options.concurrency ?? 4;
+  const concurrency = safeInteger(options.concurrency ?? 4, "faucet concurrency", { min: 1 });
   const maxAttempts = options.maxAttempts ?? Math.min(2 ** Math.min(difficultyBits + 8, 40), Number.MAX_SAFE_INTEGER);
-  const signal = options.signal;
+  const { signal, expiresAt } = options;
   const scryptOptions = { ...params, maxmem: scryptMaxMemory(params) };
   let next = 0n;
   let found = null;
   const worker = async () => {
     while (found === null) {
-      if (signal?.aborted) throw signal.reason ?? new Error("faucet proof-of-work aborted");
+      requireActiveFaucetClaim(signal, expiresAt);
       if (next >= BigInt(maxAttempts)) return;
       const nonce = Buffer.alloc(8);
       nonce.writeBigUInt64BE(next);
@@ -227,18 +241,77 @@ export async function solveFaucetPuzzle(challenge, { difficultyBits, scrypt: par
     }
   };
   await Promise.all(Array.from({ length: concurrency }, worker));
+  requireActiveFaucetClaim(signal, expiresAt);
   if (found === null) {
     throw new Error(`faucet proof-of-work exceeded ${maxAttempts} attempts`);
   }
   return found;
 }
 
-async function readJson(torii, response, context, signal) {
-  const body = await torii._maybeJson(response, { context, signal });
-  if (body === null || typeof body !== "object") {
+async function readJson(torii, response, context, signal, maxBytes = JSON_RESPONSE_MAX_BYTES) {
+  const body = await torii._readBoundedLosslessIntegerJson(response, maxBytes, context, { signal });
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
     throw new Error(`${context} returned no JSON object`);
   }
   return body;
+}
+
+/** A faucet failure after dispatch, with the original transaction identity. */
+export class FaucetClaimError extends Error {
+  constructor(hashHex, requestId, submissionState, cause) {
+    const message = submissionState === "rejected"
+      ? `faucet transaction ${hashHex} was rejected`
+      : submissionState === "submitted"
+        ? `Faucet transaction ${hashHex} was submitted but its final status is unknown.`
+        : `Faucet submission outcome is unknown. Reconcile transaction ${hashHex} before retrying.`;
+    super(message, { cause });
+    this.name = "FaucetClaimError";
+    Object.defineProperties(this, {
+      hashHex: { value: hashHex, enumerable: true },
+      requestId: { value: requestId, enumerable: true },
+      submissionState: { value: submissionState, enumerable: true },
+      retryable: { value: false, enumerable: true },
+    });
+  }
+}
+
+// Mirror the Rust client's parse_prepared_submit_response. A transaction
+// hash alone cannot identify the request, its operation or its expiry.
+function validateFaucetAcknowledgement(submitted, httpStatus, binding, hash) {
+  const echoed = submitted.binding;
+  const fields = Object.keys(binding);
+  if (Object.keys(submitted).length !== 5 ||
+      submitted.schema !== "iroha.prepared-transaction-submit.v1" ||
+      submitted.operation !== "faucet" || submitted.transaction_hash_hex !== hash ||
+      !echoed || typeof echoed !== "object" || Object.keys(echoed).length !== fields.length ||
+      fields.some((field) => echoed[field] !== binding[field])) {
+    throw new TypeError("faucet submit response differs from the prepared operation");
+  }
+  if (!["Applied", "Pending", "Rejected"].includes(submitted.outcome) ||
+      (httpStatus === 202 && submitted.outcome !== "Pending")) {
+    throw new TypeError("faucet submit response has an inconsistent outcome");
+  }
+}
+
+async function submitPreparedFaucet(torii, preparedJson, binding, hash, signal) {
+  let submitted;
+  try {
+    const response = await torii._request("POST", "/v1/accounts/faucet", {
+      headers: JSON_REQUEST, body: preparedJson, signal, disableRetries: true,
+      redirect: "error", enforceFetchSignal: true, paymentResponseLabel: "faucet submit",
+    });
+    const status = await torii._expectStatus(response, [200, 202], { signal });
+    submitted = await readJson(torii, response, "faucet submit", signal);
+    validateFaucetAcknowledgement(submitted, status, binding, hash);
+    for (const name of ["x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash"]) {
+      const header = torii._getHeader(response, name);
+      if (header !== null && header !== hash) throw new TypeError(`faucet submit ${name} differs`);
+    }
+  } catch (cause) {
+    if (cause instanceof ToriiHttpError && cause.status >= 400 && cause.status < 500) throw cause;
+    throw new FaucetClaimError(hash, binding.request_id, "unknown", cause);
+  }
+  if (submitted.outcome === "Rejected") throw new FaucetClaimError(hash, binding.request_id, "rejected");
 }
 
 /**
@@ -258,6 +331,11 @@ async function readJson(torii, response, context, signal) {
  * @returns {Promise<{ hash: string, blockHeight: number }>}
  */
 export async function claimFaucet(torii, request, options = {}) {
+  return _claimFaucetWithRuntime(defaultNativeRuntime, torii, request, options);
+}
+
+/** @internal Source-level test entry point. The public claim always uses the verified runtime. */
+export async function _claimFaucetWithRuntime(runtime, torii, request, options = {}) {
   if (!torii || typeof torii._request !== "function") {
     throw new TypeError("torii must be a ToriiClient");
   }
@@ -278,9 +356,8 @@ export async function claimFaucet(torii, request, options = {}) {
     assetDefinitionId: supplied.assetDefinitionId,
     amount: supplied.amount,
   };
-  const wait = ToriiClient._captureTransactionWaiter(torii);
   const requestId = options.requestId ?? randomBytes(32).toString("hex");
-  if (!/^[0-9a-f]{64}$/u.test(requestId)) {
+  if (typeof requestId !== "string" || !/^[0-9a-f]{64}$/u.test(requestId)) {
     throw new TypeError("claimFaucet options.requestId must be 64 lowercase hexadecimal characters");
   }
   const executionTtlMs = options.executionTtlMs ?? 10 * 60 * 1000;
@@ -288,12 +365,17 @@ export async function claimFaucet(torii, request, options = {}) {
   const maxPuzzleAttempts = options.maxPuzzleAttempts ?? 3;
   safeInteger(maxPuzzleAttempts, "claimFaucet options.maxPuzzleAttempts", { min: 1 });
 
+  safeInteger(concurrency ?? 4, "claimFaucet options.concurrency", { min: 1 });
+  // Reject an impossible TTL up front. Policy discovery is outside the execution window.
+  const expiry = () => safeInteger(Date.now() + executionTtlMs, "claimFaucet execution expiry", { min: 1 });
+  expiry();
+  const wait = ToriiClient._captureTransactionWaiter(torii);
+  const transport = { signal, enforceFetchSignal: true, redirect: "error" };
   const policyResponse = await torii._request("GET", "/v1/accounts/faucet/policy", {
-    headers: JSON_ACCEPT,
-    signal,
+    ...transport, headers: JSON_ACCEPT, paymentResponseLabel: "faucet policy",
   });
-  await torii._expectStatus(policyResponse, [200]);
-  const advertised = await readJson(torii, policyResponse, "faucet policy", signal);
+  await torii._expectStatus(policyResponse, [200], { signal });
+  const advertised = await readJson(torii, policyResponse, "faucet policy", signal, POLICY_MAX_BYTES);
   if (advertised.network_id !== networkId.toString()) {
     throw new Error("faucet policy network_id differs from the selected network");
   }
@@ -307,15 +389,18 @@ export async function claimFaucet(torii, request, options = {}) {
   if (typeof policy.authorityPublicKey !== "string" || policy.authorityPublicKey === "") {
     throw new TypeError("faucet policy authority public key is required");
   }
-  const native = resolveNativeRuntimeBinding(defaultNativeRuntime);
-  const expiresAt = Date.now() + executionTtlMs;
+  if (advertised.schema_version !== 1 || advertised.network_prefix !== AccountAddress.parseEncoded(accountId).chainDiscriminant) {
+    throw new TypeError("faucet policy must be V1 for the account network prefix");
+  }
+  const native = resolveNativeRuntimeBinding(runtime);
+  const expiresAt = expiry();
 
   for (let attempt = 1; ; attempt += 1) {
+    requireActiveFaucetClaim(signal, expiresAt);
     const puzzleResponse = await torii._request("GET", "/v1/accounts/faucet/puzzle", {
-      headers: JSON_ACCEPT,
-      signal,
+      ...transport, headers: JSON_ACCEPT, paymentResponseLabel: "faucet puzzle",
     });
-    await torii._expectStatus(puzzleResponse, [200]);
+    await torii._expectStatus(puzzleResponse, [200], { signal });
     const puzzle = faucetPuzzleChallenge(
       await readJson(torii, puzzleResponse, "faucet puzzle", signal),
       { accountId, networkId },
@@ -326,17 +411,18 @@ export async function claimFaucet(torii, request, options = {}) {
       pow_nonce_hex: await solveFaucetPuzzle(puzzle.challenge, puzzle, {
         concurrency,
         signal,
+        expiresAt,
       }),
     };
     const claimJson = JSON.stringify(claim);
     const bindingJson = native.accountFaucetBindingJson(claimJson, requestId, expiresAt);
+    requireActiveFaucetClaim(signal, expiresAt);
     const prepareResponse = await torii._request("POST", "/v1/accounts/faucet/prepare", {
-      headers: JSON_REQUEST,
+      ...transport, headers: JSON_REQUEST, disableRetries: true, paymentResponseLabel: "faucet prepare",
       body: `{"schema":${JSON.stringify(PREPARE_SCHEMA)},"binding":${bindingJson},"claim":${claimJson},"fee_payment":${JSON.stringify(AUTHORITY_FEE_PAYMENT)}}`,
-      signal,
     });
     try {
-      await torii._expectStatus(prepareResponse, [200]);
+      await torii._expectStatus(prepareResponse, [200], { signal });
     } catch (error) {
       if (
         error instanceof ToriiHttpError &&
@@ -347,13 +433,11 @@ export async function claimFaucet(torii, request, options = {}) {
       }
       throw error;
     }
-    const { bytes: preparedBytes } = await torii._readBoundedResponseBytes(
-      prepareResponse,
-      1024 * 1024,
-      "faucet prepared transaction",
-      { signal },
+    const { sourceBytes } = await torii._readBoundedLosslessIntegerJson(
+      prepareResponse, PREPARED_MAX_BYTES, "faucet prepared transaction",
+      { signal, includeSourceBytes: true },
     );
-    const preparedJson = Buffer.from(preparedBytes).toString("utf8");
+    const preparedJson = Buffer.from(sourceBytes).toString("utf8");
     const hash = native.verifyAccountFaucetPreparedTransactionJson({
       networkId: Buffer.from(networkId.toBytes()),
       preparedJson,
@@ -364,20 +448,17 @@ export async function claimFaucet(torii, request, options = {}) {
       policyAssetDefinitionId: policy.assetDefinitionId,
       policyAmount: policy.amount,
     });
-    const submitResponse = await torii._request("POST", "/v1/accounts/faucet", {
-      headers: JSON_REQUEST,
-      body: preparedJson,
-      signal,
-    });
-    await torii._expectStatus(submitResponse, [200, 202]);
-    const submitted = await readJson(torii, submitResponse, "faucet submit", signal);
-    if (submitted.transaction_hash_hex !== hash) {
-      throw new Error("faucet submit response names a different transaction");
+    const binding = parseStrictLosslessIntegerJson(bindingJson, "faucet binding");
+    requireActiveFaucetClaim(signal, expiresAt);
+    await submitPreparedFaucet(torii, preparedJson, binding, hash, signal);
+    try {
+      const status = await wait(hash, pollOptions);
+      return { hash, blockHeight: status.status.block_height };
+    } catch (cause) {
+      // Keep the poller's typed rejection and timeout diagnostics for this transaction.
+      if ((cause instanceof TransactionStatusError || cause instanceof TransactionTimeoutError) &&
+          cause.hashHex === hash) throw cause;
+      throw new FaucetClaimError(hash, requestId, "submitted", cause);
     }
-    if (submitted.outcome === "Rejected") {
-      throw new Error(`faucet transaction ${hash} was rejected`);
-    }
-    const status = await wait(hash, pollOptions);
-    return { hash, blockHeight: status.status.block_height };
   }
 }

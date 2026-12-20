@@ -19,6 +19,9 @@ pub struct ProposalReadScope {
     control: Option<ChargedShared<Control>>,
     /// Only fresh local selection uses this view. Incoming ranges are already fixed.
     pub(super) build_view: u64,
+    /// Local direct input demand when a fresh proposal first samples its queue.
+    /// Retries of the same storage request preserve that exact merge budget.
+    pub(super) direct_inputs: Option<usize>,
 }
 
 impl ProposalReadScope {
@@ -32,7 +35,12 @@ impl ProposalReadScope {
         Self {
             control: None,
             build_view: view,
+            direct_inputs: None,
         }
+    }
+
+    pub(in crate::sumeragi) fn reserve_direct_inputs(&mut self, sample: impl FnOnce() -> usize) {
+        self.direct_inputs.get_or_insert_with(sample);
     }
 
     pub(super) fn admit(&mut self, budget: &AllocationBudget) -> Result<(), Attempt<io::Error>> {

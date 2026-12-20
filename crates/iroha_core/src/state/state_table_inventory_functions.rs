@@ -305,6 +305,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         ),
     ),
     function(
+        "crates/iroha_core/src/runtime/parliament_candidate_activation.rs",
+        "validate_context",
+        1,
+        UseOwner::Other(Use::Record, RECORD_IDENTITY),
+    ),
+    function(
         "crates/iroha_core/src/runtime/retirement.rs",
         "receipt_proof",
         1,
@@ -336,12 +342,6 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/runtime/taira_keyed_state.rs",
-        "validate_context",
-        1,
-        UseOwner::Other(Use::Record, RECORD_IDENTITY),
-    ),
-    function(
-        "crates/iroha_core/src/runtime/parliament_candidate_activation.rs",
         "validate_context",
         1,
         UseOwner::Other(Use::Record, RECORD_IDENTITY),
@@ -1620,6 +1620,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
     ),
     function(
         "crates/iroha_core/src/state/world_state_accumulator.rs",
+        "lthash_transition",
+        1,
+        UseOwner::Roots(&["world_state_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/world_state_accumulator.rs",
         "run",
         1,
         UseOwner::Roots(&["world_state_root"]),
@@ -1647,6 +1653,12 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         "world_state_transition",
         1,
         UseOwner::Roots(&["world_state_root"]),
+    ),
+    function(
+        "crates/iroha_core/src/state/world_state_cut.rs",
+        "seal_original_execution",
+        1,
+        UseOwner::Roots(&["keyed_state_root", "world_state_root"]),
     ),
     function(
         "crates/iroha_core/src/state/world_state_snapshot.rs",

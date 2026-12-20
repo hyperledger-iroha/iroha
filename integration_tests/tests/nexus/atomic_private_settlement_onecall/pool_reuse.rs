@@ -723,6 +723,7 @@ struct Journey<'a> {
     concurrent: bool,
     funding: Vec<[PrivacyCommitmentV1; 2]>,
     history: Vec<PrivateSettlementReceiptV1>,
+    wallet_ms: Vec<f64>,
     pids: BTreeSet<u32>,
     deadline: Instant,
     deadline_ms: u64,
@@ -964,6 +965,7 @@ impl Journey<'_> {
         )?;
         let anchor = 1 + u64::try_from(self.history.len())?;
         let height = self.reconcile(store, payment, &applied.receipt, anchor)?;
+        self.wallet_ms.push(applied.end_to_end);
         println!(
             "APS_N16_FINALIZED_V1 height={height} validators={} proof_bytes={} exactly_once=true",
             after.validators.len(),
@@ -1000,23 +1002,51 @@ impl Journey<'_> {
     }
 }
 
-pub(in super::super) fn run(concurrent: bool) -> Result<()> {
-    let context = if concurrent {
-        "atomic_private_settlement_n3_disjoint_wallet_recovery"
-    } else {
-        "atomic_private_settlement_n3_wallet_pool_reuse"
+/// The two members of each pair share one dispatch origin. The observer
+/// releases the recipient only after the change wallet has settled.
+fn verify_disjoint_times(times: &[f64]) -> Result<()> {
+    let [_, first_change, restarted, _, second_change, restored] = times else {
+        return Err(eyre!("expected six SDK settlement times"));
+    };
+    ensure!(
+        times.iter().all(|&ms| ms.is_finite() && ms > 0.0)
+            && first_change < restarted
+            && second_change < restored,
+        "invalid or out-of-order SDK settlement times"
+    );
+    Ok(())
+}
+
+pub(in super::super) fn run(case: WalletRecovery) -> Result<()> {
+    let (context, concurrent, cadence) = match case {
+        WalletRecovery::Serial => (
+            "atomic_private_settlement_n3_wallet_pool_reuse",
+            false,
+            REAL_PROCESS_BLOCK_CADENCE,
+        ),
+        WalletRecovery::Disjoint => (
+            "atomic_private_settlement_n3_disjoint_wallet_recovery",
+            true,
+            REAL_PROCESS_BLOCK_CADENCE,
+        ),
+        WalletRecovery::TimedDisjoint => (
+            "atomic_private_settlement_n3_disjoint_wallet_times",
+            true,
+            REAL_PROCESS_BENCHMARK_BLOCK_CADENCE,
+        ),
     };
     let shape = TopologyShape::new(PARTICIPANT_COUNT);
     shape.validate()?;
-    let builder = n3_smoke_builder(shape).with_base_seed(format!(
+    let builder = n3_experiment_builder(shape, cadence, Vec::new()).with_base_seed(format!(
         "pool-reuse-{}",
         hex::encode(rand::random::<[u8; 16]>())
     ));
+    ensure!(builder.configured_block_cadence() == Some(cadence));
     let started = Instant::now();
     let startup = sandbox::start_network_blocking_or_skip(builder, context)?;
     let (network, runtime) = sandbox::enforce_network_start_requirement(startup, context)?
         .ok_or_else(|| eyre!("the sixteen-process wallet network was skipped"))?;
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<_> {
         verify_controller_readiness(
             &network,
             &runtime,
@@ -1072,6 +1102,7 @@ pub(in super::super) fn run(concurrent: bool) -> Result<()> {
             concurrent,
             funding,
             history: Vec::new(),
+            wallet_ms: Vec::new(),
             pids: BTreeSet::new(),
             deadline: started + COLD_CASE_LIMIT,
             deadline_ms: child::unix_ms()?
@@ -1116,11 +1147,52 @@ pub(in super::super) fn run(concurrent: bool) -> Result<()> {
         journey.invoke(&destination, Action::Receive, received, vec![])?;
         let (payments, processes) = if concurrent { (6, 18) } else { (5, 16) };
         ensure!(journey.history.len() == payments && journey.pids.len() == processes);
+        ensure!(journey.wallet_ms.len() == payments);
         ensure!(Instant::now() < journey.deadline);
-        Ok(())
+        let heights = journey
+            .history
+            .iter()
+            .map(|r| r.finalized_height)
+            .collect::<Vec<_>>();
+        Ok((heights, journey.wallet_ms))
     })();
     runtime.block_on(network.shutdown());
-    result
+    let (heights, wallet_ms) = result?;
+    if matches!(case, WalletRecovery::TimedDisjoint) {
+        for peer in network.all_peers() {
+            ensure!(
+                runtime.block_on(peer.process_id()).is_none(),
+                "validator still running"
+            );
+        }
+        verify_disjoint_times(&wallet_ms)?;
+        let genesis: Hash = network.genesis().0.hash().into();
+        let bytes: &[u8; Hash::LENGTH] = genesis.as_ref();
+        println!(
+            "APS_N16_TIMING_V1 genesis={} cadence_ms={} heights={heights:?} wallet_ms={wallet_ms:?}",
+            hex::encode(bytes),
+            cadence.as_millis(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn disjoint_clocks_compare_only_members_of_the_same_pair() {
+    let times = [10.0, 2.0, 3.0, 7.0, 1.0, 2.0];
+    verify_disjoint_times(&times).unwrap();
+    assert!(verify_disjoint_times(&times[..5]).is_err());
+    for (index, value) in [
+        (0, 0.0),
+        (2, 2.0),
+        (3, f64::NAN),
+        (4, 3.0),
+        (5, f64::INFINITY),
+    ] {
+        let mut invalid = times;
+        invalid[index] = value;
+        assert!(verify_disjoint_times(&invalid).is_err());
+    }
 }
 
 #[test]

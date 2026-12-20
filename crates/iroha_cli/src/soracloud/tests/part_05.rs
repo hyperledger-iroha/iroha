@@ -692,7 +692,7 @@ fn app_init_single_api_template_scaffolds_admissible_root_binding_service() {
         output
             .template_artifacts
             .iter()
-            .any(|path| path.ends_with("services/api/build.sh"))
+            .any(|path| Path::new(path).ends_with("services/api/build.sh"))
     );
     let manifest: SoracloudAppManifestV1 =
         load_json(&dir.join("app_manifest.json")).expect("app manifest");
@@ -705,8 +705,8 @@ fn app_init_single_api_template_scaffolds_admissible_root_binding_service() {
     );
     assert_eq!(manifest.services.len(), 1);
     assert_eq!(
-        manifest.services[0].bundle_file.as_deref(),
-        Some("services/api/build/api-service.to")
+        manifest.services[0].bundle_file.as_deref().map(Path::new),
+        Some(Path::new("services/api/build/api-service.to"))
     );
     let container: SoraContainerManifestV1 =
         load_json(&dir.join("services/api/container_manifest.json")).expect("container");
@@ -796,15 +796,15 @@ fn app_init_split_app_template_scaffolds_live_and_vault_services() {
         manifest
             .services
             .iter()
-            .any(|service| service.bundle_file.as_deref()
-                == Some("services/live/build/live-api.tgz"))
+            .any(|service| service.bundle_file.as_deref().map(Path::new)
+                == Some(Path::new("services/live/build/live-api.tgz")))
     );
     assert!(
         manifest
             .services
             .iter()
-            .any(|service| service.bundle_file.as_deref()
-                == Some("services/vault/build/vault-api.to"))
+            .any(|service| service.bundle_file.as_deref().map(Path::new)
+                == Some(Path::new("services/vault/build/vault-api.to")))
     );
     let live_container: UnpublishedContainerManifestV1 =
         load_json(&dir.join("services/live/container_manifest.json")).expect("live container");
@@ -1027,23 +1027,21 @@ fn app_local_plan_split_app_reports_mixed_routes_and_cid_gateway() {
     );
     assert!(output.services.iter().any(|service| {
         service.service_name == "travel-ops_live"
-            && service
-                .container_manifest_path
+            && Path::new(&service.container_manifest_path)
                 .ends_with("services/live/container_manifest.json")
-            && service
-                .service_manifest_path
+            && Path::new(&service.service_manifest_path)
                 .ends_with("services/live/service_manifest.json")
-            && service.workspace_dir.ends_with("services/live")
+            && Path::new(&service.workspace_dir).ends_with("services/live")
             && service
                 .workspace_scripts
                 .dev
                 .as_deref()
-                .is_some_and(|path| path.ends_with("services/live/dev.sh"))
+                .is_some_and(|path| Path::new(path).ends_with("services/live/dev.sh"))
             && service
                 .workspace_scripts
                 .build
                 .as_deref()
-                .is_some_and(|path| path.ends_with("services/live/build.sh"))
+                .is_some_and(|path| Path::new(path).ends_with("services/live/build.sh"))
             && service.workspace_scripts.verify_build.is_none()
             && service.execution_plane == "HttpService"
             && service.runtime == "Inrou"
@@ -1051,28 +1049,26 @@ fn app_local_plan_split_app_reports_mixed_routes_and_cid_gateway() {
     }));
     assert!(output.services.iter().any(|service| {
         service.service_name == "travel-ops_vault"
-            && service
-                .container_manifest_path
+            && Path::new(&service.container_manifest_path)
                 .ends_with("services/vault/container_manifest.json")
-            && service
-                .service_manifest_path
+            && Path::new(&service.service_manifest_path)
                 .ends_with("services/vault/service_manifest.json")
-            && service.workspace_dir.ends_with("services/vault")
+            && Path::new(&service.workspace_dir).ends_with("services/vault")
             && service
                 .workspace_scripts
                 .dev
                 .as_deref()
-                .is_some_and(|path| path.ends_with("services/vault/dev.sh"))
+                .is_some_and(|path| Path::new(path).ends_with("services/vault/dev.sh"))
             && service
                 .workspace_scripts
                 .build
                 .as_deref()
-                .is_some_and(|path| path.ends_with("services/vault/build.sh"))
+                .is_some_and(|path| Path::new(path).ends_with("services/vault/build.sh"))
             && service
                 .workspace_scripts
                 .verify_build
                 .as_deref()
-                .is_some_and(|path| path.ends_with("services/vault/verify-build.sh"))
+                .is_some_and(|path| Path::new(path).ends_with("services/vault/verify-build.sh"))
             && service.execution_plane == "DeterministicService"
             && service.runtime == "Ivm"
             && service.route_path_prefix.as_deref() == Some("/api")
@@ -1123,16 +1119,13 @@ fn app_local_plan_single_api_reports_child_service_workspace() {
     let service = &output.services[0];
     assert_eq!(service.service_name, "travel-ops_api");
     assert!(
-        service
-            .container_manifest_path
+        Path::new(&service.container_manifest_path)
             .ends_with("services/api/container_manifest.json")
     );
     assert!(
-        service
-            .service_manifest_path
-            .ends_with("services/api/service_manifest.json")
+        Path::new(&service.service_manifest_path).ends_with("services/api/service_manifest.json")
     );
-    assert!(service.workspace_dir.ends_with("services/api"));
+    assert!(Path::new(&service.workspace_dir).ends_with("services/api"));
     assert_optional_path_ends_with(
         service.workspace_scripts.dev.as_deref(),
         "services/api/dev.sh",
@@ -2623,25 +2616,23 @@ fn app_status_filters_control_plane_status_to_split_app_services() {
     assert_eq!(live.runtime, "Inrou");
     assert_eq!(live.route_path_prefix.as_deref(), Some("/api/v1"));
     assert!(
-        live.container_manifest_path
-            .ends_with("services/live/container_manifest.json")
+        Path::new(&live.container_manifest_path).ends_with("services/live/container_manifest.json")
     );
     assert!(
-        live.service_manifest_path
-            .ends_with("services/live/service_manifest.json")
+        Path::new(&live.service_manifest_path).ends_with("services/live/service_manifest.json")
     );
-    assert!(live.workspace_dir.ends_with("services/live"));
+    assert!(Path::new(&live.workspace_dir).ends_with("services/live"));
     assert!(
         live.workspace_scripts
             .dev
             .as_deref()
-            .is_some_and(|path| path.ends_with("services/live/dev.sh"))
+            .is_some_and(|path| Path::new(path).ends_with("services/live/dev.sh"))
     );
     assert!(
         live.workspace_scripts
             .build
             .as_deref()
-            .is_some_and(|path| path.ends_with("services/live/build.sh"))
+            .is_some_and(|path| Path::new(path).ends_with("services/live/build.sh"))
     );
     assert!(live.workspace_scripts.verify_build.is_none());
     assert_eq!(
@@ -2661,16 +2652,13 @@ fn app_status_filters_control_plane_status_to_split_app_services() {
     assert_eq!(vault.runtime, "Ivm");
     assert_eq!(vault.route_path_prefix.as_deref(), Some("/api"));
     assert!(
-        vault
-            .container_manifest_path
+        Path::new(&vault.container_manifest_path)
             .ends_with("services/vault/container_manifest.json")
     );
     assert!(
-        vault
-            .service_manifest_path
-            .ends_with("services/vault/service_manifest.json")
+        Path::new(&vault.service_manifest_path).ends_with("services/vault/service_manifest.json")
     );
-    assert!(vault.workspace_dir.ends_with("services/vault"));
+    assert!(Path::new(&vault.workspace_dir).ends_with("services/vault"));
     assert_optional_path_ends_with(
         vault.workspace_scripts.dev.as_deref(),
         "services/vault/dev.sh",
@@ -2906,7 +2894,7 @@ fn app_deploy_single_api_root_binding_injects_reserved_static_site_config() {
     assert_eq!(api_service.execution_plane, "DeterministicService");
     assert_eq!(api_service.runtime, "Ivm");
     assert_eq!(api_service.route_path_prefix.as_deref(), Some("/api"));
-    assert!(api_service.workspace_dir.ends_with("services/api"));
+    assert!(Path::new(&api_service.workspace_dir).ends_with("services/api"));
     assert_optional_path_ends_with(
         api_service.workspace_scripts.dev.as_deref(),
         "services/api/dev.sh",

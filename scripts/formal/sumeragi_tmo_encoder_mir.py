@@ -394,11 +394,10 @@ def call_rows(mir):
     current = None
     for lineno, line in enumerate(sites._lines(mir), 1):
         if line.startswith("fn "):
-            m = sites._HEADER.fullmatch(line)
-            require(m, f"function header at line {lineno}")
-            current = (sites.display(m[1]), lineno)
+            name, _, _ = reader.function_header(line)
+            current = (sites.display(name), lineno)
             if "tmo_preimage" in line:
-                require(m[1] == "tmo_preimage", f"unexpected definition mentioning tmo_preimage at line {lineno}")
+                require(name == "tmo_preimage", f"unexpected definition mentioning tmo_preimage at line {lineno}")
             continue
         if line == "}" or line.startswith(("const ", "static ", "alloc", "// ")):
             current = None

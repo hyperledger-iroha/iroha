@@ -4944,7 +4944,7 @@ mod tests {
             let quote = host
                 .prepare_syscall(syscall, vm.syscall_quote())
                 .expect("quote exact-number getter");
-            let instruction_gas = gas::cost_of(scall).expect("SYSTEM is scheduled");
+            let instruction_gas = gas::cost_of(scall).expect("SCALL is scheduled");
             vm.set_gas_limit(
                 quote
                     .checked_add(instruction_gas)

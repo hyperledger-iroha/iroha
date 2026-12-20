@@ -7704,6 +7704,27 @@ impl<'a> ZkX509Rfc5280StarkColumnProviderV1<'a> {
     ) -> Result<ZkX509Rfc5280StarkFixedRowV1, ZkX509Rfc5280StarkErrorV1> {
         self.material.fixed_row(row)
     }
+    /// Fill only the final public columns. Validate the full destination before
+    /// writing any cell, and reconstruct the schedule once per native row.
+    pub(crate) fn fill_fixed_matrix_v1(
+        &self,
+        columns: &mut [Vec<F>],
+    ) -> Result<(), ZkX509Rfc5280StarkErrorV1> {
+        if columns.len() != ZK_X509_RFC5280_STARK_FIXED_WIDTH_V1
+            || columns
+                .iter()
+                .any(|column| column.len() != ZK_X509_RFC5280_STARK_TRACE_SIZE_V1)
+        {
+            return Err(ZkX509Rfc5280StarkErrorV1::Shape);
+        }
+        for row in 0..ZK_X509_RFC5280_STARK_TRACE_SIZE_V1 {
+            let fixed = self.material.fixed_row(row)?;
+            for (column, &value) in columns.iter_mut().zip(&fixed) {
+                column[row] = value;
+            }
+        }
+        Ok(())
+    }
     /// Replay caller-owned base columns without changing the bound phase.
     pub(crate) fn fill_base_columns_v1(
         &self,
@@ -11607,6 +11628,93 @@ mod tests {
         )
         .expect("zero copy factor never invokes an inverse");
         assert!(residues.iter().all(|residue| *residue == F::ZERO));
+    }
+    #[test]
+    fn crl_number_bytes_are_forced_even_with_zero_lookup_multiplicity() {
+        // The first bus challenge can precede the choice of a retained
+        // revision. Each candidate base must already fix at most one number.
+        let cases: &[(u64, &[u8])] = &[
+            (0, &[2, 1, 0]),
+            (1, &[2, 1, 1]),
+            (127, &[2, 1, 127]),
+            (128, &[2, 2, 0, 128]),
+            (255, &[2, 2, 0, 255]),
+            (256, &[2, 2, 1, 0]),
+            (
+                (1 << 63) - 1,
+                &[2, 8, 127, 255, 255, 255, 255, 255, 255, 255],
+            ),
+            (1 << 63, &[2, 9, 0, 128, 0, 0, 0, 0, 0, 0, 0]),
+            (u64::MAX, &[2, 9, 0, 255, 255, 255, 255, 255, 255, 255, 255]),
+        ];
+        let family = ZkX509Rfc5280StarkFamilyV1::SemanticSource as usize;
+        let end = RFC5280_RESIDUE_SECTIONS_V1[..=10]
+            .iter()
+            .map(|section| section.1)
+            .sum::<usize>();
+        let aux = [F::ZERO; ZK_X509_RFC5280_STARK_AUX_WIDTH_V1];
+        let mut first = None;
+        for &(crl_number, der) in cases {
+            let schedule =
+                compile_zk_x509_rfc5280_stark_fixed_schedule_v1(ZkX509Rfc5280StarkShapeV1 {
+                    crl_number,
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut ordinals = schedule
+                .profile_byte_table
+                .iter()
+                .enumerate()
+                .filter_map(|(i, entry)| (entry.purpose == 13).then_some(i));
+            for (offset, &byte) in der.iter().enumerate() {
+                let index = schedule.starts[family] + ordinals.next().unwrap();
+                assert_eq!(index, *first.get_or_insert(index) + offset);
+                let fixed = schedule.fixed_row(index).unwrap();
+                assert_eq!(fixed[family], F::ONE);
+                let evaluate = |row: &ZkX509Rfc5280StarkBaseRowV1| {
+                    let residues = evaluate_zk_x509_rfc5280_local_residues_v1(
+                        row,
+                        row,
+                        &aux,
+                        &aux,
+                        &fixed,
+                        &der_challenges_v1(),
+                        &challenges_v1(),
+                    )
+                    .unwrap();
+                    residues[end - 8..end].to_vec()
+                };
+                let mut row = active_zero_row_v1();
+                for (j, column) in [
+                    BASE_ROLE,
+                    BASE_ENDPOINT_ROLE,
+                    BASE_PARENT,
+                    BASE_OFFSET,
+                    BASE_B,
+                    BASE_VALUE,
+                    BASE_ENDPOINT_INSTANCE,
+                    BASE_CHILD,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    row[column] = fixed[FIX_EXPECTED + j];
+                }
+                row[BASE_B] = F(der.len() as u64);
+                row[BASE_VALUE] = F(u64::from(byte));
+                assert_eq!(row[BASE_PROFILE_TABLE_MULTIPLICITY], F::ZERO);
+                assert_eq!(evaluate(&row), [F::ZERO; 8]);
+                for (column, position) in [(BASE_B, 4), (BASE_VALUE, 5)] {
+                    let mut changed = row;
+                    changed[column] = changed[column].add(F::ONE);
+                    assert_eq!(evaluate(&changed)[position], F::ONE);
+                }
+                assert_eq!(private_geometry_residues_v1(&row, &row, &fixed)[4], F::ZERO);
+                row[BASE_ACTIVE] = F::ZERO;
+                assert_ne!(private_geometry_residues_v1(&row, &row, &fixed)[4], F::ZERO);
+            }
+            assert_eq!(ordinals.next(), None);
+        }
     }
     #[test]
     fn semantic_source_table_is_unique_and_multiplicity_exact() {

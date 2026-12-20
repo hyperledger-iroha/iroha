@@ -24,7 +24,7 @@ def installChecks (w : World TriggerRegistration.State) (who subject : AccountId
   -- Every prepared manifest action is a ContractCall with no fixed arguments, contains no
   -- instruction wires, and cannot require Ironwood or embed an outbound SCCP instruction.
   TriggerRegistration.outputGuards s r ++ [(r.repeats != some 0,.policy)] ++
-    r.body.policy r.metadata.toList s.fuel s.cycleBound ++ TriggerRegistration.scopeGuards w who r ++
+    r.body.policy r.metadata.toList s.cycleBound ++ TriggerRegistration.scopeGuards w who r ++
     [(!authorized || w.ledger.account r.owner,.notFound),
      (authorized || TriggerRegistration.authority w who r.owner,.unauthorized)] ++
     TriggerRegistration.actionGuards s r ++
@@ -60,7 +60,6 @@ def installOne (e : Environment) (l : Ledger) (z : Authz) (who subject : Account
     (addr hash : Nat) (m : Admission) (s : Context) (d : Descriptor) : Check Context := do
   let r ← action e ⟨l,z,s⟩ addr hash m.bytes subject d
   let t : World TriggerRegistration.State := ⟨l,z,s.core.triggers⟩
-  if m.c10 then check s.core.artifacts.runtime.c10Open
   testAll (installChecks t who subject m.c10 r)
   let out := if m.c10 then insertC10 s.core z l who r else
     {s.core with triggers := TriggerRegistration.after t who r}
@@ -70,6 +69,9 @@ def install (env : Environment) (w : World Context) (who subject : AccountId) (a
     (m : Admission) : Check Context := do
   let list := w.fam.core.descriptors m.manifest.content
   if list.isEmpty then return w.fam
+  if m.c10 then
+    check (w.fam.core.artifacts.runtime.newC10Registration Code.triggerWire
+      w.fam.core.triggers.consentContext.height) .closed
   let actual ← Alias.need m.manifest.content.codeHash .malformed
   list.foldlM (installOne env w.ledger w.authz who subject addr actual m) w.fam
 

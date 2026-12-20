@@ -115,17 +115,20 @@ class ClientRuntimeSafetyTest {
             redirected: Boolean = false,
             changeScope: Boolean = false,
             rejectCode: String? = null,
+            includeLength: Boolean = false,
         ): Map<String, Any> {
+            val bytes = body.toByteArray()
             val executor = object : HttpTransportExecutor {
                 override fun execute(request: TransportRequest): CompletableFuture<TransportResponse> {
                     val uri = if (changeScope) URI(request.uri.toString().replace("scope=global", "scope=local"))
                         else request.uri
                     val response = TransportResponse.builder()
                         .setStatusCode(status)
-                        .setBody(body.toByteArray())
+                        .setBody(bytes)
                         .setHeaders(mapOf("content-type" to contentTypes))
                         .setNetworkProvenance(uri, redirected)
                         .apply { if (rejectCode != null) addHeader("X-Iroha-Reject-Code", rejectCode) }
+                        .apply { if (includeLength) addHeader("Content-Length", bytes.size.toString()) }
                         .build()
                     return CompletableFuture.completedFuture(response)
                 }
@@ -139,13 +142,14 @@ class ClientRuntimeSafetyTest {
         }
         assertEquals(1, assertIs<TransactionTimeoutException>(absent.cause).attempts)
         TransactionFinality.requireApplied(read(200, applied), hash)
+        TransactionFinality.requireApplied(read(200, "\r\n$applied\t ", includeLength = true), hash)
         TransactionFinality.requireApplied(read(200, applied, listOf("application/json; charset=utf-8")), hash)
         for (code in listOf("capacity", "")) {
             val conflict = assertFailsWith<CompletionException> { read(200, applied, rejectCode = code) }
             assertIs<IllegalStateException>(conflict.cause)
         }
         val taggedMiss = assertFailsWith<CompletionException> {
-            read(404, miss, rejectCode = "pipeline_transaction_status_not_found")
+            read(404, miss, rejectCode = "pipeline_transaction_status_not_found", includeLength = true)
         }
         assertEquals(1, assertIs<TransactionTimeoutException>(taggedMiss.cause).attempts)
         for (invalid in listOf(
@@ -174,6 +178,90 @@ class ClientRuntimeSafetyTest {
 
     private fun statusMiss(hash: String): String =
         """{"code":"pipeline_transaction_status_not_found","message":"No transaction status is available for the exact requested hash and scope.","details":{"pipeline_transaction_status_not_found":{"hash":"$hash","scope":"global"}}}"""
+
+    @Test
+    fun statusPollingRejectsConflictingAbsenceHeadersBeforeObservingAMiss() {
+        val hash = "ab".repeat(32)
+        for (codes in listOf(
+            listOf("route_unavailable"), listOf(""),
+            listOf("pipeline_transaction_status_not_found", "route_unavailable"),
+            List(2) { "pipeline_transaction_status_not_found" },
+        )) {
+            assertInvalidStatus<IllegalStateException>(hash, 404, statusMiss(hash), mapOf("X-Iroha-Reject-Code" to codes))
+        }
+    }
+
+    @Test
+    fun statusPollingRequiresCompleteJsonBeforeCountingAnObservation() {
+        val hash = "ab".repeat(32)
+        val applied = """{"hash":"$hash","status":{"kind":"Applied","block_height":7},"scope":"global","resolved_from":"state"}"""
+        for ((code, body) in listOf(404 to statusMiss(hash), 200 to applied)) {
+            val length = body.toByteArray().size
+            for (declared in listOf(listOf((length + 1).toString()), List(2) { length.toString() })) {
+                assertInvalidStatus<IllegalArgumentException>(hash, code, body, mapOf("Content-Length" to declared))
+            }
+        }
+    }
+
+    @Test
+    fun statusPollingRejectsNonJsonWhitespaceAroundApplied() {
+        val hash = "ab".repeat(32)
+        val applied = """{"hash":"$hash","status":{"kind":"Applied","block_height":7},"scope":"global","resolved_from":"state"}"""
+        for (whitespace in listOf("\u000b", "\u00a0", "\u2007")) {
+            assertInvalidStatus<IllegalStateException>(hash, 200, "$whitespace$applied$whitespace")
+        }
+    }
+
+    private inline fun <reified E : Throwable> assertInvalidStatus(
+        hash: String,
+        code: Int,
+        body: String,
+        headers: Map<String, List<String>> = emptyMap(),
+    ) {
+        var observations = 0
+        val options = PipelineStatusOptions(maxAttempts = 1, observer = { _, _, _ -> observations++ })
+        val response = TransportResponse.builder().setStatusCode(code)
+            .setHeaders(headers).addHeader("Content-Type", "application/json")
+            .setBody(body.toByteArray()).build()
+        val backend = object : HttpTransportExecutor {
+            override fun execute(request: TransportRequest) = CompletableFuture.completedFuture(response)
+        }
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val failure = assertFailsWith<CompletionException> { client.waitForTransactionStatus(hash, options).join() }
+            assertIs<E>(failure.cause)
+            assertEquals(0, observations)
+        }
+    }
+
+    @Test
+    fun cancellationDuringStatusTelemetryStopsTheStatusCallback() {
+        lateinit var wait: CompletableFuture<Map<String, Any>>
+        val sink = object : TelemetrySink {
+            override fun onRequest(record: TelemetryRecord) = Unit
+            override fun onResponse(record: TelemetryRecord, response: ClientResponse) = Unit
+            override fun onFailure(record: TelemetryRecord, error: Throwable) = Unit
+            override fun emitSignal(signalId: String, fields: Map<String, Any>) {
+                if (signalId == "android.torii.pipeline.status") wait.cancel(false)
+            }
+        }
+        val config = ClientConfig.builder().setTelemetryOptions(TelemetryOptions(true)).setTelemetrySink(sink).build()
+        val pending = CompletableFuture<TransportResponse>()
+        val executor = object : HttpTransportExecutor {
+            override fun execute(request: TransportRequest) = pending
+        }
+        val hash = "ab".repeat(32)
+        var observations = 0
+        val options = PipelineStatusOptions(timeoutMillis = null, observer = { _, _, _ -> observations++ })
+        HttpClientTransport(executor, config).use { client ->
+            wait = client.waitForTransactionStatus(hash, options)
+            pending.complete(TransportResponse.builder().setStatusCode(200)
+                .addHeader("Content-Type", "application/json")
+                .setBody("""{"hash":"$hash","status":{"kind":"Applied","block_height":7},"scope":"global","resolved_from":"state"}""".toByteArray())
+                .build())
+            assertTrue(wait.isCancelled)
+            assertEquals(0, observations)
+        }
+    }
 
     @Test
     fun sponsorProgramReadChecksBothSuccessAndNotFoundDestinations() {

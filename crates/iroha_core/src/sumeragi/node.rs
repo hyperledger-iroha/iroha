@@ -1180,7 +1180,9 @@ fn assemble_prepared(
     #[cfg(all(test, sumeragi_core_mutation = "HC21"))]
     let kura = Kura::blank_kura_for_testing();
     let chain_id = state.chain_id_ref().to_string();
-    let crypto = Arc::new(BlsCrypto::new());
+    let crypto = Arc::new(BlsCrypto::with_availability_pool(
+        state.pipeline_parallelism().pool(),
+    ));
     let shared: SharedCrypto = crypto.clone();
     let availability = Arc::new(
         super::runtime_availability::NativeGlobalAvailability::new(

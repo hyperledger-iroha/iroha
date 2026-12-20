@@ -480,6 +480,7 @@ inputs = [
   "Cargo.toml",
   "javascript/iroha_js/test/fixtures/current_rust_contract_artifact.ko",
   "javascript/iroha_js/src/accountId.js",
+  "javascript/iroha_js/src/accountIdCommitment.js",
   "javascript/iroha_js/src/address.js",
   "javascript/iroha_js/src/addressErrors.js",
   "javascript/iroha_js/src/addressPrimitives.js",

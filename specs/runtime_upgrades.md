@@ -60,13 +60,14 @@ The proof guide names the storage, native execution and cryptographic assumption
    as high. A tie is admissible and still requires a valid signature. Each admitted statement
    replaces the preceding one (`Attested`). A roster change retains the statement. The node
    (`iroha_core::runtime::attestation`) resolves the successor the change set produces from
-   committed State, refuses unless its release implements every definition that selection relies
-   on and its key is a committee member, and signs with its own validator key, which never leaves
-   it. The node signs `[H, H + W)`. Admission requires coverage of that whole window.
-   The attestation binds the release digest,
-   `H(RELEASE_DOMAIN ‖ build status ‖ every definition the release implements)`. Until checkpoints
-   exist, its tested checkpoint is the committed height whose State the node resolved the
-   successor against.
+   committed State and checks the compiled definitions and output capacity of that exact
+   composition. The support read and signature both account for C10 registrations retained
+   across closure. Only a committee member signs, using its own validator key. The node
+   signs `[H, H + W)`. Admission requires coverage of that whole window. The attestation
+   binds the release digest,
+   `H(RELEASE_DOMAIN ‖ build status ‖ every definition the release implements)`.
+   The node currently records the committed height it inspected in `tested_checkpoint`.
+   A copied-store qualification report still requires independent replay evidence.
 4. **Activate, wait or lapse.** At block start `h`, before transactions, visit scheduled
    changes with `H ≤ h` in `(H, id)` order. Within `[H, H + W)`, activation requires elapsed
    notice, support from every key on the ready committee for `h` and an applicable successor.
@@ -179,7 +180,10 @@ World fields after it (design §4, "Add an instruction", "Add storage"):
   replacements already compiled for their predecessor. A root that selects anonymous
   Parliament can draft the lifecycle addition, then its contract bridge, with C10 selected
   before or after those steps. The bridge still requires the obligation registry. A root
-  whose services profile no family uses gets no draft.
+  whose services profile no family uses gets no draft. Compact Time witnesses require
+  complete binding groups with distinct active owners. Core checks the selected
+  implementations and interfaces against the catalog. The Python verifier pins the
+  [ordered binding table](ironwood_activation_runbook.md) for each supported composition.
 - **Definitions.** Each addition publishes one native implementation, one interface per wire ID it
   adds and one storage definition per field; a cell's definition carries its initial bytes. Like
   the baseline bundle it declares a conservative superset of dependencies, every storage definition
@@ -597,11 +601,13 @@ are refused as before.
   activates only once the record is `Drained`. The World commitment drops a retired field only
   when it is empty and unchanged in that block (`world_state_accumulator`), the snapshot leaves
   it out, and the record stays as the retirement receipt.
-- **Structure.** Storage is retired only together with the deactivation of the migration whose
-  old storage it is, and a migration is otherwise deactivated only together with its
-  replacement. Two active migrations share no storage. The Ironwood identity cutover is the one
-  retirement outside a migration: it replaces storage definitions over the same fields and moves
-  no row.
+- **Structure.** Only the migration active in the predecessor can authorize retirement
+  of its source storage or hand its cursor to a replacement. Excluding an inactive
+  definition by identity grants neither authority. Deactivation must retire all drained
+  source storage or activate a replacement over the same storage and cursor. A migration
+  cannot start and stop in one change set. Two active migrations share no storage.
+  The Ironwood identity cutover alone can retire storage outside a migration. It replaces
+  storage definitions over the same fields and moves no row.
 - **Drafts.** `ReleaseCatalog::migration_step` (`runtime::migration::draft_step`) drafts the
   change set of each step from the committed selection; an operator has the node draft it with
   `POST /v1/runtime/migrations/draft` (`iroha ops runtime migration draft --migration <module>
@@ -737,8 +743,9 @@ reopened source; delivery uses a constant number of file descriptors. The receiv
 inventory and buffers before creating a fresh private directory. It creates and holds its own
 Kura store lock through publication so the stopped store can first open read-only for copied
 replay. The lock stays outside the transfer inventory. The receiver checks lengths and digests,
-rechecks the sealed destination bytes and local lock identity, and publishes the original
-transfer marker last.
+rechecks the sealed destination bytes, and waits for the source's final inventory check.
+Before publishing the original transfer marker it checks every sealed file identity again,
+the local lock and the receiver's original deadline.
 Substitution, truncation, an unavailable source or original resource refusal cannot complete it.
 
 `[torii.runtime_checkpoint]` selects an optional already-exported `package_dir`. Without it the
@@ -1130,7 +1137,7 @@ certified history from genesis through the registration block. Run the local qua
 | `POST /v1/runtime/upgrades/draft` | Body: `{ addition, effective_height, qualification_hex }`. Drafts, from the node's release catalog and the committed selection, the `ChangeSetV1` that activates that addition from `effective_height` (`iroha_core::runtime::draft_addition`), with its identity as `id_hex`; refused for a module the release does not add, naming those it adds, and for an activation that does not apply to the committed selection |
 | `POST /v1/runtime/upgrades/propose` | Body: `{ change_set, provenance }`, the `ChangeSetV1` and its `ChangeSetEndorsementV1`s (empty without a provenance policy). Drafts the `Schedule` proposal for local signing: the baseline proposal without endorsements, the endorsed proposal (a release addition) with them |
 | `POST /v1/runtime/upgrades/cancel/{id}` | Drafts the `Cancel` proposal for local signing |
-| `POST /v1/runtime/upgrades/attest/{id}` | The node signs with its validator key and drafts `AttestRuntimeSupportV1` only if its release executes the successor and its key is scheduled for the next block. Inclusion rechecks the actual carrier height. A statement first included at `h` can count from `h + 1` at the earliest because block start precedes transactions |
+| `POST /v1/runtime/upgrades/attest/{id}` | The node signs with its validator key and drafts `AttestRuntimeSupportV1` or `AttestChildRuntimeSupportV1` for the scheduled root only if its release executes the successor and its key is scheduled for the next block. Before relay the CLI checks the signature, network, requested change-set ID and instruction scope. Inclusion rechecks the actual carrier height. A statement first included at `h` can count from `h + 1` at the earliest because block start precedes transactions |
 | `GET /v1/runtime/release` | Build, release digest, and whether the release executes the committed selection and each scheduled successor, naming the first definition it lacks |
 | `GET /v1/runtime/containments` | Every containment record by authorization height |
 | `POST /v1/runtime/migrations/draft` | Body: `{ migration, step, effective_height, qualification_hex }`, `step` one of `start`, `cut_over`, `retire`. Drafts, from the node's release catalog and the committed selection, the change set of that step of a migration the release compiles, with its identity as `id_hex` |

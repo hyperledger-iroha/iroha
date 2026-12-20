@@ -225,6 +225,13 @@ fn minimal_config_snapshot() {
         defaults::runtime_provider_broker::ENDPOINT_PATH,
         "<platform-default broker endpoint>",
     );
+    // PathBuf::join inserts native separators at these three boundaries.
+    // Keep the rest of the debug view, including string escapes, exact.
+    #[cfg(windows)]
+    let rendered = rendered
+        .replace(r"tests/fixtures\\", "tests/fixtures/")
+        .replace(r".\\storage-sumeragi-", "./storage-sumeragi-")
+        .replace(r"./storage\\sccp/", "./storage/sccp/");
     expect_file!["fixtures/minimal_config_snapshot.txt"].assert_eq(&format!("{rendered}\n"));
 }
 /// A minimal node config inherits application-sized budgets without deployment overrides.

@@ -368,9 +368,9 @@ node(l, r) = keccak256(ASCII("SCCP/NODE/V1") ‖ l ‖ r)
 destination that applies the newest leaf therefore holds both pause states
 exactly, whatever was lost or reordered before it (§5.1.6).
 
-- Track 1 (Parliament): `certificate_id = GovernanceCertificateId::derive_v1`
-  of the enacted certificate, and `effect_hash` is that certificate's
-  `effect_preimage_hash`.
+- For track 1 (Parliament), the adapter derives `certificate_id` with
+  `checked_anonymous_governance_certificate_id_v1` from the enacted certificate.
+  Its `effect_preimage_hash` supplies `effect_hash`.
 - Track 2 (fast pause): `certificate_id =
   SccpFastPauseCertificateId::derive_v1` and `effect_hash` is that
   certificate's `effect_preimage_hash` (§4.14.7).
@@ -804,8 +804,8 @@ produces no empty blocks and block counts have no wall-clock bound.
   the complete table and leave the operator slot untouched.
 - **Parliament coupling.** `parliament_sccp_attempt_latency_ms()` is provided
   by the Parliament pipeline (§10.1; ballot spec §11): the latency of one
-  full-track SCCP attempt, including a single sortition-retry generation,
-  derived from the committed windows. The ballot has no ballot retries, so the
+  full-track SCCP attempt, including every permitted sortition retry and
+  redraw, under the signed service contract and committed windows. The ballot has no ballot retries, so the
   hold covers one attempt; a longer outage, such as a rejected attempt followed
   by a retry attempt, is covered by renewing the fast pause before it lapses,
   which has no cooldown (§4.14.7). The Parliament's own parameter path MUST
@@ -2928,10 +2928,10 @@ general) is carried in `params`, `bootstrap` and `checkpoint` as opaque bytes
    §4.7.2), Core recomputes the head. A changed head marks the proposal
    `Superseded`. Otherwise Core calls `sccp::governance::enact(certificate_id,
    effect_hash, s0, proposal)` in the isolated effect transaction of that
-   certificate: `certificate_id` is the 32-byte
-   `GovernanceCertificateId::derive_v1`, computed by the Parliament adapter
-   after certificate validation; `effect_hash` is that certificate's
-   `effect_preimage_hash`, and `s0: GovernanceAnchorV1 { height, position,
+   certificate. The Parliament adapter validates the certificate and derives
+   the 32-byte `certificate_id` with `checked_anonymous_governance_certificate_id_v1`.
+   The certificate's `effect_preimage_hash` supplies `effect_hash`.
+   The `s0: GovernanceAnchorV1 { height, position,
    timestamp_ms }` is the casting-open anchor of the approving Policy Jury
    ballot behind the certificate (the height, the opening transition's position
    in that block's pass, and the block's time). A Confirmation Jury ballot,
@@ -3390,15 +3390,17 @@ time. Enactment always verifies the bootstrap again. A bootstrap rule that
 accepts a set that was fresh when proposed and then catches up is not adopted,
 because it reopens a long-range window of up to the proposal's age.
 
-**Latency.** A full-track round takes the invitation window, the public-finding
-bodies one after another (each bounded by its window), the vote notice and
-casting window of the binding ballot, a Confirmation Jury ballot when the
-approval is narrow, and the enactment delay, plus a sortition retry after a
-`NoRoster`. `parliament_sccp_attempt_latency_ms()` reports the configured total
-of one such attempt and bounds `fast_pause_hold_ms` (§4.1). Wall-clock time no longer depends on
-traffic, because due transitions run at block start and the keepalive produces
-their blocks. This is the latency of every full-track decision, including a
-Parliament pause; the fast pause track (§4.14.7) covers emergencies.
+**Latency.** A full-track attempt covers all permitted draws and retries,
+invitations and qualification, ordered public findings, notice and casting
+for the Policy Jury and any Confirmation Jury, and delayed enactment.
+The bound includes the successor block that starts each casting clock,
+clock margins and delays through the shared block-start pass.
+`parliament_sccp_attempt_latency_ms()` returns a bound only when the
+signed service assumptions match the active schedule and committed
+parameters (§10.2 and ballot §11). They must cover pulse availability,
+inclusion under load and an honest keeper on an idle chain. The hold
+must cover this bound (§4.1). The fast pause track (§4.14.7) covers
+emergencies.
 
 #### 4.14.6 Destination control messages
 
@@ -3536,6 +3538,27 @@ SccpPausePanelV1 { panel_seq: u64, pulse_id: [u8; 32], seated_height: u64, seate
   budget. Seating freezes and retains no bond: a seat holder whose bond falls
   below the floor, or who is slashed or suspended, only stops counting at the
   next eligibility recheck.
+- **Parent and current observations.** G0 takes account existence, citizenship
+  and restrictions from the same pre-block World and evaluates expiry at the
+  authenticated parent timestamp. The citizenship owner must match the account.
+  A restriction is a native Parliament cell under
+  `sc/native/parliament_citizen_v1/{slashed_until_ms,suspended_until_ms}/`
+  followed by the lowercase hex of the complete account ID bytes. V1 specifies
+  one fixed-width Norito `u64` exclusive deadline in milliseconds. Absence
+  means unrestricted. A zero, truncated or trailing value excludes that member.
+  User contracts cannot update these cells. No issuer is authorized by this
+  reader. Validator penalties, referendum locks and the chain-wide fast-pause
+  suspension have separate effects.
+  The governance score is the first 32 bytes of
+  `Blake2b512("iroha:beacon-sortition:v1:sccp:pause-panel|" ‖ seed ‖ Encode(account))`.
+  Visit keys in canonical order, retain the largest `3k` scores and break ties
+  by ascending account. A local resource refusal discards the overlay for
+  retry of the identical block. It cannot produce an unavailable-panel event.
+  Admission and reads use the committed tip. Execution, G2 certification and
+  G3 enactment each observe their current World at the block time. Each uses
+  the current `k` and quorum. If a parameter change leaves the draw outside
+  `[2k, 3k]`, G2 and G3 conclude `PanelChanged`. A still-compatible draw
+  uses the new seat boundaries and rechecks the role of every endorser.
 - **Seats and acceptance.** `AcceptSccpPausePanelSeatV1 { panel_seq }` is an
   account-signed transaction from a drawn member, paying the ordinary fee; it
   records acceptance (`SccpPausePanelSeatAccepted`), and an endorsement by a
@@ -5253,6 +5276,21 @@ Any failure, including an event that cannot be sent, aborts the minter's
 transaction, and the standard bounce of `burn_notification` restores the wallet
 balance.
 
+The bounce also carries the unspent TON of the burn. The wallet sends it on to
+its owner as a non-bounceable `excesses` with the burn's `query_id`: the owner
+sent the burn, 256 bounced bits cannot carry `response_destination`, and no
+other wallet step releases TON the wallet holds. In order, the bounce handler
+restores the token balance and commits it (`COMMIT`), reserves (`raw_reserve`,
+mode 2) the greater of the wallet's balance before the bounce and its five-year
+storage minimum, and sends the rest with mode `128 + 2`. Custody therefore
+never depends on the return: a bounce that pays for the token update and not
+for the return still restores the tokens, and a return that cannot be sent is
+dropped. A bounce pays out only
+value it carried, never the wallet's own balance. A bounced `internal_transfer`
+is handled identically: the sender's tokens are restored, and the transfer's
+unspent TON, its `forward_ton_amount` included, returns to the sending wallet's
+owner. A bounced recovery ACK changes nothing and keeps its value (§5.3.5).
+
 **Checkpoint and apply control.** These follow §5.1.2–§5.1.3 and §5.1.6 with
 keys read from storage, after the entry value check of §5.3.5. A key-changing
 rotation hashes `next_keys` against `X.next_committee_root` and replaces the
@@ -5307,6 +5345,55 @@ value returns to `response`.
   `response`. The minter bounces a genuine ACK only when the ACK's value cannot
   pay the step it advances, as after a price increase. A funded retry then
   completes the operation.
+- **Refused burns and transfers.** A wallet forwards the whole value of a burn
+  or transfer. When the minter or the peer wallet refuses, the wallet returns
+  the bounce's value to its owner, above the greater of its prior balance and
+  its five-year storage minimum (§5.3.4 "Burn"). `burn_required_value()` is
+  the wallet step (15,000 gas), the maximal `burn_notification`, the minter
+  step (48,000 gas), the event, the excess return and the wallet's bounce step
+  (6,000 gas). The last line makes the refused path funded at any price
+  configuration that does not change in flight: the bounce can always run the
+  step that restores the tokens. A refusal costs the minter at most its step
+  and sends neither the event nor the excess, whose two forward fees cover the
+  bounce and the return, which cost one lump price each. An accepted burn
+  returns the line with the excess. The required value of a transfer has no
+  line for the bounce step: a refused transfer bounces with what the recipient
+  did not spend of that value, its storage among it, which pays the step at
+  ordinary price relations.
+- **Prices in flight.** Each step of a burn is paid from the value its message
+  carries, so a price rise between steps can leave a step without the gas or
+  the forward fee it needs. Two rules keep the tokens of a burn in that case.
+  The minter first checks that a `burn_notification` carries its own lines of
+  `burn_required_value()` (minter step, event, excess and bounce step) at the
+  prices of the moment and refuses with `NotEnoughValue` before anything
+  else, so the refusal costs about 1,400 gas and the bounce restores the
+  tokens. The wallet's bounce step raises its gas limit to its 6,000-gas line
+  before it does anything else and pays what the bounce no longer buys from
+  the wallet's balance. A burn of the minimal value and a 1,024-byte recipient
+  then survives a rise of the gas prices of 25 times, or of the gas and
+  forwarding prices of 20 times, between the wallet's step and the minter's,
+  and a rise of the gas prices of 50 times between the minter's refusal and
+  the bounce; with a client margin of 0.05 TON, a rise of both of 200 times.
+  Beyond that the tokens are lost: a bounce that cannot pay the wallet's code
+  prologue (about 1,100 gas) before its gas limit is raised, or a refusal the
+  minter cannot pay, sends nothing back. No contract rule removes that bound,
+  as every step is funded by its message. A transfer has the same kind of
+  bound, set by the recipient wallet's storage line: a rise of both of 30
+  times loses a transfer of the minimal value.
+- **Bounce flags.** The sender's wallet sets the bounce flag of the message it
+  sends, whatever a client asked for. A minter or wallet step that refuses a
+  message that cannot bounce keeps no value: it restores the data the step
+  found, drops the step's actions, returns the value above its prior balance
+  (the wallet: above the reserve of a bounce's return) to the sender as
+  non-bounceable `excesses` with the message's `query_id`, commits that, and
+  ends with the refusal's exit code. A refused `excesses` is kept, so two
+  contracts that refuse each other's returns do not pass value back and
+  forth, and so is a `burn_notification` below its value check, which carries
+  less than the minter's step. A refused message that can bounce throws and
+  bounces as before. Buckets act only on messages from the minter, which
+  sends them bounceable, and are unchanged: a stranger's refused message to a
+  bucket stays there. A step that runs out of gas or whose action phase fails
+  cannot return anything.
 - **Quotes.** The `*_required_value` get methods return `step + max(0,
   MINTER_FLOOR − balance) + grace`, where a get method's balance is exactly
   `stored`, so a quote does not go stale as time passes. `grace` is
@@ -5457,7 +5544,9 @@ rows/receipts. Every measurement is checked against the corresponding limit
 used by the current-price required-value calculation. Recovery transitions
 have an 80,000-gas bound, including the 63-fork dictionary path; deployment admission for 16 buckets has an 800,000-gas
 bound. Certificate-step bounds are 250,000/550,000/535,000/260,000 for
-checkpoint/finalize/void/control. These are compute bounds, not fixed TON fees.
+checkpoint/finalize/void/control. A burn is bounded by 15,000 gas at the wallet
+and 48,000 at the minter, and the wallet's bounce step of a refused burn or
+transfer by 6,000 (§5.3.5). These are compute bounds, not fixed TON fees.
 
 For committees of 4 / 7 / 31, a signed heartbeat costs
 98,965 / 106,069 / 163,045 gas and a signed key change costs
@@ -5617,7 +5706,7 @@ service refusal, never an empty list or a claim that source data was pruned.
 | `sccp.forgery_hold` | `GET /v1/sccp/forgery-hold?network=&revision=&after_network=&after_revision=&limit=` | `SccpForgeryHoldViewV1`: lexicographic `(network, revision)` pages, default/max 64 rows. `revision` requires `network`; both exclusive cursor fields are required together. The original admitted request funds row backing and encoding, retains the authenticated committed source and observes its deadline/cancellation. |
 | `sccp.fast_pause` | `GET /v1/sccp/fast-pause` | `SccpFastPauseViewV1` |
 | `sccp.light_clients` | `GET /v1/sccp/light-clients`, `/{network}`, `/{network}/sets`, `/{network}/checkpoints?covering=N` | the stored light clients; per network the record (params, head, freeze, `state_hash`), `usable` at the committed block time, weak-subjectivity deadline, `supported_until` of the active profile version (§4.13.2), the latest finalized source time (the L5 input, §4.8) and set/checkpoint summaries; the stored sets; for `covering=N` the nearest retained checkpoint ≥ N (the ancestry anchor) and the nearest permanent one, 404 while the head is below N and 410 when the head covers N but no checkpoint ≥ N is retained. Target: claim windows (§4.13.5) |
-| `sccp.governance` | `GET /v1/sccp/governance`, `/proposals?status&after`, `/proposals/{proposal_id}`, `/readiness` | Revisions per subject; open proposals oldest first with full body, subjects, base revisions, current preflight and newest attempt; detail in every phase with each retained attempt's original frozen expected head, stage/status and terminal outcome. `parameters_before` and the ordered proposal actions expose exact parameter comparisons. `activation_diff` lists requested activation changes against current committed state, resolving pause targets through preceding intents without predicting enactment success. Readiness exposes `[gov]` body sizes, the original active beacon session and exact ordered current-roster match, both launch legs (§10.2), qualified latency and every active/certified SCCP attempt. Until the Parliament owner supplies eligibility and next-due observations, `eligible_citizens` and due coordinates are null and `due_available` is false; unavailable never means zero or no work. |
+| `sccp.governance` | `GET /v1/sccp/governance`, `/proposals?status&after`, `/proposals/{proposal_id}`, `/readiness` | Revisions per subject; open proposals oldest first with full body, subjects, base revisions, current preflight and newest attempt; detail in every phase with each retained attempt's original frozen expected head, stage/status and terminal outcome. `parameters_before` and the ordered proposal actions expose exact parameter comparisons. `activation_diff` lists requested activation changes against current committed state, resolving pause targets through preceding intents without predicting enactment success. Readiness exposes `[gov]` body sizes, the original active beacon session and exact ordered current-roster match, both launch legs (§10.2), qualified latency and every active/certified SCCP attempt. When the binding ballot is available, `eligible_citizens` counts the initial anonymous electorate at the committed lifecycle bond floor. It remains null without that authority. This count grants no standing-panel eligibility. A pending pulse or unresolved board leaves the due coordinates null and `due_available` false. |
 
 Removed with the attestation transport: `/v1/sccp/rosters/*`,
 `/v1/sccp/attestations/*` and `/v1/sccp/bridge-keys`. `/v1/bridge/finality/*`
@@ -6602,8 +6691,8 @@ effect.
 The Parliament's ballot and certificates are owned by the Parliament workstream
 (`specs/parliament_private_ballot_design.md`). SCCP needs only:
 
-- the 32-byte `GovernanceCertificateId` (`derive_v1`) and the certificate's
-  32-byte `effect_preimage_hash`;
+- the 32-byte ID from `checked_anonymous_governance_certificate_id_v1` and
+  the certificate's 32-byte `effect_preimage_hash`;
 - `s0: GovernanceAnchorV1 { height, position, timestamp_ms }`, the casting-open
   anchor of the approving Policy Jury ballot behind the certificate (ballot
   spec §3.4, §11);
@@ -6619,7 +6708,8 @@ The Parliament's ballot and certificates are owned by the Parliament workstream
   pause panel;
 - a read-only iterator over due G1–G3 items for `governance_due`, whose
   predicate SCCP owns (§4.7.3);
-- `parliament_binding_ballot_available() -> bool` (§10.2).
+- the binding ballot decision from `parliament_binding_ballot_available`
+  on the executing World (§10.2). A local read failure defers execution.
 
 The Parliament adapter owns certificate validation and id derivation, retains
 all due-certificate, attempt, effect and expected-head checks, and supplies the
@@ -6673,6 +6763,15 @@ certificate and its original jury boards, and passes the Policy Jury
 opening to the isolated SCCP effect. The selected receipt owner commits
 the terminal outcome and proposal status together. A local refusal
 defers the occurrence. Timed-OVN certificates cannot enact SCCP.
+
+Production admission and restore require a G3 handler for the proposal
+kind. Only runtime upgrades and SCCP have one. Restore checks live service
+and handler selection for pending production attempts on the current
+and predecessor cuts. For each height it orders the retained receipts by
+pass position and reapplies the live timestamp, position, identity, size
+and count rules before joining the receipts to their attempts. The
+original restore pool funds this ordering. Local allocation refusal
+defers restoration.
 
 For Parliament governance, while `parliament_binding_ballot_available()` is false:
 
@@ -7047,8 +7146,9 @@ because only `iroha_crypto` produces that transcript.
    enactment and blockless lapse), per-revision hold and Parliament release,
    and original live finalize/control/void bundles cannot run end to end before
    the qualified post-quantum Parliament ballot supplies genuine authority and
-   routes. Its draw, eligibility, casting-open anchor and shared-pass positions
-   are external dependencies. The harness supplies no launch bypass.
+   routes. The parent draw, current eligibility, casting-open anchor and
+   shared-pass positions have component coverage. The harness supplies no
+   launch bypass.
 
 ### 11.5 Required tests
 
@@ -7172,7 +7272,10 @@ because only `iroha_crypto` produces that transcript.
   `sccp_consumed` or `sccp_already_consumed`, recorded retries, and a mint in
   flight across a latch; TON value safety (burns and controls below
   `MINTER_FLOOR`, quotes taken before time advances, an event that cannot be
-  sent); plain-burn rejection, the workchain rejection, and the
+  sent, and the value of a refused burn or transfer returned to the wallet's
+  owner at the minimal value under shifted gas and forwarding prices, with
+  forged, repeated and underfunded bounces); plain-burn rejection, the
+  workchain rejection, and the
   canonical-calldata rejections of `transferToTaira` and `voidFrozen`, driven
   by `calldata_conformance`; `applyControl` (both tracks, stale and equal
   nonces rejected, a nonce gap accepted, a checkpoint-based control, the
@@ -7292,13 +7395,13 @@ still missing is named separately from external authority and audit gates.
 | Self-contained penalty records, L3 release gate and daemon L1 refusal (§4.8–§4.9) | Implemented forgery evidence, immutable offence ownership, closed penalty records, liability release checks and configuration refusal. Unit tests and the four-peer earlier-generation forgery scenario cover delayed penalty/stake reduction. On the SCCP paths, the forgery event graph, penalty actions and slash amounts, evidence decode bounds, the certified-prefix authority, metadata and RS16 scratch, the BLS pairing scratch and the snapshot evidence index and comparison are charged to the captured original pool; exhaustion and allocator failure are typed local refusals that keep the original source (registered mutation controls in the reserved HC900–HC999 block). Dependency owned by the Sumeragi workstream (`specs/sumeragi_goals.md` S8/H3): original-pool custody of the block carrier for consensus effects, the live World evidence table, the generic staking and asset State tables, the vendored Concread trees and a shared admitted AccountId parser. External gate: liability audit. |
 | Committee generations, anchors, `X`, degradation/resync and pruning (§4.2, §4.5, §4.6, §4.11) | Implemented retained current/undo custody, genesis/key/heartbeat/resync transitions, destination clearance, original-parent anchors and sealed X publication. Tests cover bounded pruning, sparse generations and pending-penalty retention. Current-candidate combined qualification remains required. |
 | Shared Keepalive, `governance_due`, positions and millisecond clock (§4.7) | Implemented SCCP due predicates, quotas, certified-time handling and positioned rank-3 pause/reconciliation consumers, with boundary tests. Rank three and the pause enactments are items of the one positioned pass that Parliament's owner begins (`sccp::governance_clock::SccpPassOwnerV1`): they share its budget and positions with ranks 0–2, and `governance_due` reads Parliament's terms from that owner. A root whose selection does not install the anonymous family has no Parliament term; an observation that cannot be made is never an empty due set. The due index is bounded by `K`. Qualify keeper progress under full admitted load. |
-| Control leaf and fast-pause track (§3.4, §4.14.6–§4.14.7) | Implemented pause-only consumers for funded panels, acceptance/replacement, endorsements, certification, suspension, capacity/nonce checks, enactment, expiry and selective lift. Tests and shared fixtures bind certificate id/effect/s0 and the original pulse. External gates: qualified Parliament eligibility/draw, casting-open authority and shared-pass positions for the complete lifecycle. |
+| Control leaf and fast-pause track (§3.4, §4.14.6–§4.14.7) | G0 seats the independent panel from the original boundary pulse and parent electorate. Current checks cover reserve replacement, endorsement, certification and enactment. Expiry, suspension, capacity/nonce checks and selective lift remain pause-only. End-to-end lifecycle qualification requires an authorized route. |
 | Liability clock, L5, evidence and L1 checks (§4.8–§4.9) | Implemented parent-time clamping, generation parameter bounds, keeper L5 progress, forgery floors and release guards, with shared liability fixtures and component tests. External gates: liability audit and ballot-authorized monetary deployment/value qualification. |
 | Per-revision holds, quarantine and reconciliation (§4.10) | Implemented permanent causes, monotone floors, proof-window accounting and bounded due settlement, with forged-mint, reservation and refused-credit tests. External gates: qualified Parliament enactment/shared-pass authority and reconciliation audit. |
 | Launch gates (§10.2) | The root and release checks both return `false` without approved evidence. The separately checked latency is absent. Tests refuse proposal/registration without authority. Production genesis omits the §4.14.8 operator, and genesis creates no routes. Opening the Parliament gates requires the external qualified post-quantum ballot and authenticated shared pass. |
 | SCCP-owned governance specification | Implemented contract in this specification and `specs/governance_pipeline.md`: SCCP consumes certificate id, effect hash and source-bound casting-open s0, with no Parliament key or certificate cryptography in SCCP. The shared pass and G3 adapter require independent qualification. |
 | First-release retirement | Implemented removal of TRON, EIP-712 attestations, attestor rosters, bridge-key files/signature sets and obsolete readers. Live OpenAPI, inventory and test descriptions name native finality. Remaining rejection/removal references, native validator schedules and ordinary EVM signing/recovery serve distinct current purposes. |
-| Parliament post-quantum ballot | External launch dependency. Proof components do not supply the qualified binding ballot, authoritative eligibility/draw/due positions, casting-open anchor or finite attempt-latency contract. Both SCCP launch gates stay false until those authorities are integrated and qualified. |
+| Parliament post-quantum ballot | The shared pass supplies positions and the Policy Jury opening anchor. Both launch gates remain closed pending binding ballot qualification and a signed finite attempt-latency contract. Standing-panel eligibility confers no binding authority. |
 
 **Allocation boundary.** Original-pool custody is implemented for the penalty,
 forgery, certified-prefix, BLS and snapshot paths listed above. Settlement
@@ -7402,9 +7505,9 @@ version, since no backward compatibility is required).
    An epoch-length term remains a supported Parliament parameter change.
 2. **Parliament authority integration.** SCCP consumes the certificate id,
    effect hash and original casting-open `s0` through the implemented narrow
-   interface. The Parliament owner must still supply the qualified ballot,
-   standing-panel eligibility and draw, and service evidence for the attempt
-   bound. Qualify G1–G3 ordering, remaining capacity and original positions
+   interface. The Parliament owner must still supply the qualified ballot
+   and service evidence for the attempt bound. Qualify the independent
+   panel, G1–G3 ordering, remaining capacity and original positions
    together. The adapter refuses an unavailable casting-open anchor.
 3. **Reconciliation (launch blocker).** R1–R6 (§4.10) are normative: the
    quarantine's hold on settlement ends when enrollment closes. Registered

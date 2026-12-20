@@ -48,6 +48,7 @@ mod controlled_asset_locks;
 mod controlled_waterfall;
 mod decode_refusal;
 mod fi_link_revision;
+mod instruction_bridge;
 mod linked_fi;
 mod native_events;
 #[cfg(test)]
@@ -1620,6 +1621,25 @@ impl<'tx, 'state> QueryStateRef<'_, 'tx, 'state>
 where
     'state: 'tx,
 {
+    /// Cached code retains its authenticated metadata. The invoking State supplies
+    /// the live host restrictions, ZK availability and committed trace ceiling.
+    fn ensure_nested_contract_policy(
+        &self,
+        contract: &ivm::PreparedContract,
+    ) -> Result<(), ivm::VMError> {
+        use crate::executor::validate_prepared_ivm_execution_policy;
+
+        self.ensure_host_profile(contract.profile_id())?;
+        let metadata = contract.metadata();
+        match *self {
+            Self::View(view) => validate_prepared_ivm_execution_policy(view, metadata),
+            Self::QueryView(view) => validate_prepared_ivm_execution_policy(view, metadata),
+            Self::Block(block) => validate_prepared_ivm_execution_policy(block, metadata),
+            Self::Transaction(tx) => validate_prepared_ivm_execution_policy(tx, metadata),
+        }
+        .map_err(|_| ivm::VMError::Trap(VmTrap::PermissionDenied))
+    }
+
     fn execute_query(
         self,
         authority: &AccountId,
@@ -1879,7 +1899,10 @@ pub trait QueryStateRefOps {
         }
     }
     /// Resolve a warm prepared contract under this query source's original execution root.
-    /// State-free readers retain the baseline-only contract.
+    /// State-free readers are limited to the ordinary host policy.
+    ///
+    /// # Errors
+    /// State-backed readers reject a cached contract disallowed by the current execution policy.
     fn prepare_contract_cache_hit(
         &self,
         cache: &PreparedContractCache,
@@ -1891,7 +1914,8 @@ pub trait QueryStateRefOps {
     ///
     /// # Errors
     /// Returns a VM error if the deployed artifact is absent or cannot be read,
-    /// authenticated or prepared within the cache owner's resources.
+    /// authenticated or prepared within the cache owner's resources, or if the invoking
+    /// State's execution policy disallows it.
     fn prepare_contract_cache_miss(
         &self,
         cache: &PreparedContractCache,
@@ -2799,7 +2823,7 @@ impl QueryStateRefOps for QueryStateRef<'_, '_, '_> {
             QueryStateRef::Transaction(tx) => cache.get_in_world(tx.world(), code_hash),
         };
         if let Some(contract) = prepared.as_ref() {
-            self.ensure_host_profile(contract.profile_id())?;
+            self.ensure_nested_contract_policy(contract)?;
         }
         Ok(prepared)
     }
@@ -2833,7 +2857,7 @@ impl QueryStateRefOps for QueryStateRef<'_, '_, '_> {
         let contract = prepared
             .map_err(|error| error.into_vm_error(|_| ivm::VMError::Trap(VmTrap::PermissionDenied)))?
             .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))??;
-        self.ensure_host_profile(contract.profile_id())?;
+        self.ensure_nested_contract_policy(&contract)?;
         Ok(contract)
     }
     fn subscription_context_for_trigger(
@@ -4360,6 +4384,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             contract.profile_id(),
             state.height() as u64,
         )?;
+        crate::executor::validate_prepared_ivm_execution_policy(state, contract.metadata())?;
         let identity =
             crate::smartcontracts::code::fetch_bound_contract_identity(state, contract_address)?
                 .ok_or_else(|| {
@@ -4398,8 +4423,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     /// under a stale authorization snapshot.
     ///
     /// # Errors
-    /// Returns an error if the live identity, alias, subject, or code binding is absent or changed;
-    /// if the selector is not a transaction-capable entrypoint; if its lifecycle is unavailable;
+    /// Returns an error if the active execution policy disallows the contract, if the live
+    /// identity, alias, subject, or code binding is absent or changed,
+    /// if the selector is not a transaction-capable entrypoint, if its lifecycle is unavailable,
     /// or if the host authority lacks its state-derived permission. Resource refusal
     /// remains a local deferred attempt and never authorizes a partial binding.
     pub fn bind_authorized_deployed_contract_runtime_context(
@@ -4443,8 +4469,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     /// Rejection clears any previously bound runtime provenance.
     ///
     /// # Errors
-    /// Returns an error if the live identity, alias, subject, or code binding is absent or changed;
-    /// if the selector is not a read-only view; if the lifecycle blocks views; or if the host
+    /// Returns an error if the active execution policy disallows the contract, if the live
+    /// identity, alias, subject, or code binding is absent or changed,
+    /// if the selector is not a read-only view, if the lifecycle blocks views, or if the host
     /// authority lacks its state-derived permission. Resource refusal remains a local
     /// deferred attempt and never authorizes a partial binding.
     pub fn bind_authorized_deployed_contract_view_runtime_context(
@@ -9514,63 +9541,6 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         )
         .map_err(|_| ivm::VMError::Trap(VmTrap::PermissionDenied))
     }
-    /// Queue the exact kernel operation under the original authenticated contract frame.
-    /// Effect application retains its ordinary gas/output ownership and immutable authorization.
-    fn queue_runtime_obligation(
-        &mut self,
-        vm: &mut dyn ivm::host::SyscallContext,
-        operation_tag: u64,
-    ) -> Result<u64, ivm::VMError> {
-        use iroha_data_model::isi::runtime_obligation::{
-            CompleteRuntimeObligationV1, RegisterContractRuntimeObligationV1,
-        };
-        let instruction = self.decode_opaque_instruction(vm)?;
-        let context = self
-            .current_contract_runtime_context
-            .as_ref()
-            .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
-        if self.current_entrypoint_authorization.is_none() {
-            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
-        }
-        let permitted = match operation_tag {
-            ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION => instruction
-                .as_any()
-                .is::<RegisterContractRuntimeObligationV1>(),
-            ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_COMPLETE_RUNTIME_OBLIGATION => instruction
-                .as_any()
-                .downcast_ref::<CompleteRuntimeObligationV1>()
-                .is_some_and(|complete| complete.owner == context.contract_subject),
-            _ => false,
-        };
-        if !permitted {
-            return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
-        }
-        let gas = self.queue_instruction_after_preflight(vm, instruction)?;
-        // Output admission may retain an original local refusal without enqueueing the effect.
-        // Publish the queue-success return only after that same admission has succeeded.
-        self.ensure_output_budget()?;
-        vm.write_register(10, 0)?;
-        Ok(gas)
-    }
-    fn decode_opaque_instruction(
-        &self,
-        vm: &dyn ivm::host::SyscallContext,
-    ) -> Result<InstructionBox, ivm::VMError> {
-        let pointer = vm.public_register(10)?;
-        let tlv = Self::decode_pointer_tlv(vm, pointer, PointerType::NoritoBytes)?;
-        let value = decode_canonical_norito(tlv.payload)
-            .map_err(trap_unless_deferred(VmTrap::NoritoInvalid))?;
-        if crate::runtime::ironwood::admission::instruction_requires_ironwood(&value) {
-            let query_state = self.query_state.get();
-            let state = query_state
-                .as_ref()
-                .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
-            if !crate::runtime::ironwood::enabled(state.runtime_selection()) {
-                return Err(ivm::VMError::Trap(VmTrap::NoritoInvalid));
-            }
-        }
-        Ok(value)
-    }
     /// Return the authority recorded on ledger effects emitted by the active frame.
     ///
     /// A contract or proved-contract frame must always retain
@@ -11592,65 +11562,8 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     self.enqueue_priced_instruction(instr);
                     Ok(gas)
                 }
-                // Accept one of the operation-tagged instruction bridges used by Kotodama.
                 ivm::syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_INSTRUCTION => {
-                    let operation_tag = vm.public_register(11)?;
-                    // Only this explicit named profile gives the new tags any meaning. The
-                    // frozen baseline keeps its original decode and rejection precedence.
-                    if vm.quote().syscall_policy() == ivm::SyscallPolicy::AbiV1RuntimeLifecycle
-                        && matches!(operation_tag,
-                            ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION
-                            | ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_COMPLETE_RUNTIME_OBLIGATION)
-                    {
-                        return self.queue_runtime_obligation(vm, operation_tag);
-                    }
-                    if operation_tag == ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_PRESENT_X509 {
-                        return self.queue_x509_attachment(vm);
-                    }
-                    let ib = self.decode_opaque_instruction(vm)?;
-                    self.ensure_instruction_queue_allowed(&ib)?;
-                    let any_ref = ib.as_any();
-                    match operation_tag {
-                        ivm::syscalls::SMARTCONTRACT_INSTRUCTION_TAG_SUBMIT_BALLOT => {
-                            let sb = any_ref
-                                .downcast_ref::<DMZk::SubmitBallot>()
-                                .ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
-                            let mut proof = sb.ballot_proof.clone();
-                            let pending_hash = if proof.envelope_hash.is_none() {
-                                self.zk_last_env_hash_ballot.front().copied()
-                            } else {
-                                None
-                            };
-                            if let Some(hash) = pending_hash {
-                                proof.envelope_hash = Some(hash);
-                            }
-                            let instruction = InstructionBox::from(DMZk::SubmitBallot {
-                                election_id: sb.election_id.clone(),
-                                ciphertext: sb.ciphertext.clone(),
-                                ballot_proof: proof,
-                                nullifier: sb.nullifier,
-                            });
-                            let gas =
-                                crate::gas::meter_instruction(&instruction, &self.confidential_gas)
-                                    .map_err(|cause| {
-                                        ivm::VMError::Deferred(VmDeferral::VerificationDeferred(
-                                            cause,
-                                        ))
-                                    })?;
-                            ivm::host::preflight_reserved_syscall_gas(vm, gas)?;
-                            if pending_hash.is_some() {
-                                let consumed_hash =
-                                    Arc::make_mut(&mut self.zk_last_env_hash_ballot).pop_front();
-                                debug_assert_eq!(consumed_hash, pending_hash);
-                            }
-                            self.enqueue_priced_instruction(instruction);
-                            Ok(gas)
-                        }
-                        // ABI v1 also handles `2=PresentX509` above. Contracts record no SCCP
-                        // messages (specs/sccp.md §4.4): an encoded `RecordSccpMessage` fails
-                        // under every tag, like every other instruction type.
-                        _ => Err(ivm::VMError::Trap(VmTrap::PermissionDenied)),
-                    }
+                    self.queue_tagged_instruction(vm)
                 }
                 ivm::syscalls::SYSCALL_SMARTCONTRACT_EXECUTE_QUERY
                 | ivm::syscalls::SYSCALL_QUERY_EXECUTE_NORITO => {

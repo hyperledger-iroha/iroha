@@ -515,7 +515,7 @@ impl LifecycleJournal {
     }
 }
 
-impl SetTransaction<'_> {
+impl SetTransaction<'_, '_> {
     /// The output producer captures its source before opening the business overlay.
     pub(crate) fn lifecycle_source_snapshot(
         &mut self,
@@ -1164,7 +1164,7 @@ fn capture_c10_snapshot(
 }
 
 fn capture_snapshot(
-    store: &SetTransaction<'_>,
+    store: &SetTransaction<'_, '_>,
     id: &TriggerId,
     pool: &AllocationBudget,
     limits: norito::core::EncodeWorkLimits,

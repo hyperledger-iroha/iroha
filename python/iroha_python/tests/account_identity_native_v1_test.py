@@ -19,7 +19,9 @@ from iroha_python.address import CurveId, MultisigMember
 from iroha_python.crypto import AccountId
 
 ROOT = Path(__file__).resolve().parents[3]
-FIXTURE = json.loads((ROOT / "fixtures/account/multisig_wire_v1.json").read_text())
+FIXTURE = json.loads(
+    (ROOT / "fixtures/account/multisig_wire_v1.json").read_text(encoding="utf-8")
+)
 
 
 @pytest.mark.parametrize("algorithm", ["ml-dsa", "ml-dsa-87", "ed25519", "sm2", "gost3410-2012-256-paramset-a"])

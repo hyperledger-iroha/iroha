@@ -38,7 +38,7 @@ use crate::{
 
 /// Synthetic repair successor of the committed-account baseline. The deployed
 /// H12509 selection is recorded separately in the Taira activation evidence.
-const CANDIDATE_REPAIRED: &str = "978941e62d4a63f2ad31a7694379547b4c9e02622227490c6f6b10acbc76ddf9";
+const CANDIDATE_REPAIRED: &str = "345d8d96cd7c00b83e71f3fcce4a5dd85fadffd6360378677d42e09ff536b337";
 
 fn network() -> NetworkId {
     NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::prehashed([0x25; 32])))

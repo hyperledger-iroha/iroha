@@ -34,6 +34,7 @@ fn read(client: &Client, asset: AssetId) -> Result<Option<Quantity>> {
 pub(in super::super) struct Audit {
     accounts: [AssetId; 3],
     before: Balances,
+    prize: Quantity,
 }
 
 async fn balances(peer: &NetworkPeer, accounts: &[AssetId; 3]) -> Result<Balances> {
@@ -53,6 +54,7 @@ impl Audit {
     pub(in super::super) async fn at_checkpoint(
         network: &Network,
         row: &GameSessionRecordV1,
+        pricing: Pricing,
     ) -> Result<Self> {
         let [winner, other] = row.participants.as_slice() else {
             return Err(eyre!("expected two funded drivers"));
@@ -64,12 +66,34 @@ impl Audit {
             asset(&row.custody),
         ];
         let before = balances(&network.peers()[0], &accounts).await?;
+        let prize = Quantity::from(pricing.prize());
         ensure!(
-            before.reserve == Some(Quantity::from(custody::PRIZE))
-                && row.liability == Quantity::from(custody::PRIZE),
+            before.reserve.as_ref() == Some(&prize)
+                && row.liability == prize
+                && row.stake == Quantity::from(pricing.stake()),
             "wrong funded reserve at checkpoint"
         );
-        let audit = Self { accounts, before };
+        if pricing == Pricing::OneXor {
+            // The unrelated payer funds commissioning and settlement. The
+            // drivers started with exactly 1,000,000 XOR each in this fixture.
+            let staked = Quantity::from(999_999_u32);
+            let host_fee = staked.checked_sub(&before.winner)?;
+            let guest_fee = staked.checked_sub(&before.other)?;
+            pricing.check(&guest_fee)?;
+            ensure!(
+                !host_fee.is_zero() && host_fee <= "0.05".parse()?,
+                "wrong host fees"
+            );
+            ensure!(
+                before.winner.checked_add(&prize)? >= "1000000.95".parse()?,
+                "winner net gain below 0.95 XOR"
+            );
+        }
+        let audit = Self {
+            accounts,
+            before,
+            prize,
+        };
         audit.verify(network, false).await?;
         Ok(audit)
     }
@@ -77,10 +101,7 @@ impl Audit {
     pub(in super::super) async fn verify(&self, network: &Network, paid: bool) -> Result<()> {
         let expected = if paid {
             Balances {
-                winner: self
-                    .before
-                    .winner
-                    .checked_add(&Quantity::from(custody::PRIZE))?,
+                winner: self.before.winner.checked_add(&self.prize)?,
                 other: self.before.other.clone(),
                 reserve: None,
             }

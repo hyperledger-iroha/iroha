@@ -67,10 +67,8 @@ not define a function-call value window; see [`syscalls.md`](syscalls.md).
   `r27`–`r29` serve spill shuttling and wide frame addresses.
 - **`r0`:** reads as zero and is never allocated.
 
-The allocator uses 32 registers: the first 32 of the baseline engine's 256
-(ABI V1, Kotodama's default target), or all 32 of the C10 profile, whose
-five-bit register fields address exactly those. The register count does not
-limit the size of an argument or result table.
+Five-bit register fields address all 32 IVM registers. Argument and result
+tables can contain more entries than the register file.
 
 ## Stack frame layout
 

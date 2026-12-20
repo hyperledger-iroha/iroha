@@ -63,7 +63,7 @@ def guards (w : World State) (a : AccountId) (r : Action) : Guards :=
   let iw := ironwood s.ironwoodGroups s.consentContext.executing.installed
   [(!r.body.items.needsIronwood || iw,.policy)] ++ outputGuards s r ++
     [(r.repeats != some 0,.policy), (!r.body.items.signedDebit iw 65,.policy)] ++
-    r.body.policy r.metadata.toList s.fuel s.cycleBound ++ scopeGuards w a r ++
+    r.body.policy r.metadata.toList s.cycleBound ++ scopeGuards w a r ++
     [(authority w a r.owner,.unauthorized)] ++ actionGuards s r ++
     [((s.c10 r.id).isNone,.alreadyExists), ((prepare s r).isSome,.policy)] ++ storeGuards s a r
 
@@ -210,6 +210,8 @@ isi "iroha.register" / "Trigger" where
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn account_owns_data_trigger_scope(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_data_trigger_scope_and_capacity(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_ivm_trigger_program_policy(",
+    "crates/ivm_abi/src/metadata/program_header.rs::pub(super) fn parse(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_zk_trace_bound(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::fn enforce_trigger_metadata_limits(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::pub fn add_data_trigger(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/set.rs::pub fn add_time_trigger(",

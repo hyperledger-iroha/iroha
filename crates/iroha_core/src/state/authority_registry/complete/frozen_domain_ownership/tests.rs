@@ -19,7 +19,7 @@ use crate::{
     },
 };
 use iroha_data_model::{block::BlockHeader, prelude::Registrable};
-use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
+use iroha_test_samples::{ALICE_ID, BOB_ID};
 use mv::{
     BlockRetirement as _,
     storage::{Storage, StorageReadOnly},
@@ -295,11 +295,19 @@ fn exact_storage_key_owner_relation_has_no_account_or_embedded_id_predicate() {
     let mut block = state.block(header());
     freeze(&mut block);
     let original = Original::retain(&block).unwrap();
+    assert_eq!(
+        without_allocations(|| validate_original_domain_ownership(
+            &original.rows,
+            &original.index,
+            511
+        )),
+        Err(DomainOwnershipError::WorkLimit)
+    );
     without_allocations(|| {
-        validate_original_domain_ownership(&original.rows, &original.index, 384)
+        validate_original_domain_ownership(&original.rows, &original.index, 512)
     })
     .unwrap();
-    let snapshot = capture(&block, limits(), 384).unwrap().unwrap();
+    let snapshot = capture(&block, limits(), 512).unwrap().unwrap();
     assert_equal(
         &snapshot,
         &capture_domains_table_once(&state, limits())
@@ -309,14 +317,14 @@ fn exact_storage_key_owner_relation_has_no_account_or_embedded_id_predicate() {
 }
 
 #[test]
-fn malformed_typed_owner_equality_is_allocation_free_in_both_original_images() {
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    let owner = AccountId::new(key);
+fn protocol_owner_equality_is_allocation_free_in_both_original_images() {
+    let owner = AccountId::protocol(
+        iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
+        &[b"frozen domain ownership"],
+    );
     for previous in [false, true] {
         let mut state = state(one_domain());
-        // Build malformed fixture storage outside the measured relation; the
-        // relation itself never orders, reparses or clones either retained key.
+        // Place the extra membership in exactly one original image.
         if previous {
             state.world.domains =
                 Storage::from_iter([(id("live"), Domain::new(id("live")).build(&owner))]);
@@ -332,7 +340,6 @@ fn malformed_typed_owner_equality_is_allocation_free_in_both_original_images() {
                 .domains_by_owner
                 .remove((owner.clone(), id("ghost")));
         } else {
-            // Use the same retained malformed owner for both tables, never parse it.
             block
                 .world
                 .domains

@@ -42,10 +42,11 @@ _INSTRUCTION = re.compile(r"        \S.*;")
 def _functions(mir):
     """Every MIR function as (name, params, ret, body). All headers must parse."""
     out = []
-    for m in re.finditer(r"^fn (.+?)\(((?:_\d+: .*?)?)\) -> (.+) \{$", mir, re.M):
+    for m in re.finditer(r"^fn .*$", mir, re.M):
+        name, params, result = reader.function_header(m[0])
         end = mir.find("\n}", m.end())
-        _require(end >= 0, f"unterminated {m[1]}")
-        out.append((m[1], m[2], m[3], mir[m.end():end]))
+        _require(end >= 0, f"unterminated {name}")
+        out.append((name, params, result, mir[m.end():end]))
     _require(out and len(out) == len(re.findall(r"^fn ", mir, re.M)), "unrecognized function header")
     return tuple(out)
 

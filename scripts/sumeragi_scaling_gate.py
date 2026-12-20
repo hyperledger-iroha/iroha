@@ -1231,6 +1231,18 @@ def account_network_context(text: str) -> str:
 class GateNetwork(soak.Localnet):
     """A soak localnet (fresh four-validator ``kagami localnet``) with gate helpers."""
 
+    def patch_configs(self, proxy_ports: Optional[dict[int, int]], storage_budget_bytes: int) -> None:
+        """Limit listeners to the loopback endpoints checked before launching the gate."""
+        super().patch_configs(proxy_ports, storage_budget_bytes)
+        # Bind after generation so Kagami keeps the normal handshake puzzle parameters.
+        for index in range(self.validators):
+            path = self.config(index)
+            text = path.read_text()
+            for section, port in (("network", self.p2p_port(index)), ("torii", self.api_port(index))):
+                address = soak.toml_string(soak.addr_literal("127.0.0.1", port))
+                text = soak.set_toml_keys(text, section, {"address": address})
+            path.write_text(text)
+
     def cli(self, config: Path, arguments: list[str], timeout: float = 120.0, stdin: Optional[str] = None) -> str:
         """Run ``iroha --config <config> <arguments>``; its stdout, or a GateError."""
         result = subprocess.run(

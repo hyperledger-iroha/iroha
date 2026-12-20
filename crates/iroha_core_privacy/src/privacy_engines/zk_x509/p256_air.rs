@@ -815,7 +815,26 @@ pub fn evaluate_p256_arithmetic_stark_residues_over_field_v1<A: PolynomialAirFie
 }
 
 /// Evaluate the native constraints and return the same range-selected limbs for the copy bus.
+#[cfg(test)]
 pub(super) fn arithmetic_residues_and_operands_v1<A: PolynomialAirFieldV1>(
+    current: &[A; P256_ARITHMETIC_BASE_WIDTH_V1],
+    next: &[A; P256_ARITHMETIC_BASE_WIDTH_V1],
+    current_aux: &[A; P256_ARITHMETIC_STARK_AUX_WIDTH_V1],
+    next_aux: &[A; P256_ARITHMETIC_STARK_AUX_WIDTH_V1],
+    fixed: &[A; P256_ARITHMETIC_STARK_FIXED_WIDTH_V1],
+) -> Result<(Vec<A>, [A; 3]), ZkX509P256AirErrorV1> {
+    arithmetic_residue_prefix_v1::<A, P256_ARITHMETIC_STARK_CONSTRAINT_COUNT_V1>(
+        current,
+        next,
+        current_aux,
+        next_aux,
+        fixed,
+    )
+}
+
+/// Reserve the complete caller-selected row width after validation. Only the native
+/// prefix is emitted here, with its own unchanged count check.
+pub(super) fn arithmetic_residue_prefix_v1<A: PolynomialAirFieldV1, const CAPACITY: usize>(
     current: &[A; P256_ARITHMETIC_BASE_WIDTH_V1],
     next: &[A; P256_ARITHMETIC_BASE_WIDTH_V1],
     current_aux: &[A; P256_ARITHMETIC_STARK_AUX_WIDTH_V1],
@@ -832,7 +851,10 @@ pub(super) fn arithmetic_residues_and_operands_v1<A: PolynomialAirFieldV1>(
     {
         return Err(ZkX509P256AirErrorV1::Constraint);
     }
-    let mut residues = Vec::with_capacity(P256_ARITHMETIC_STARK_CONSTRAINT_COUNT_V1);
+    const {
+        assert!(CAPACITY >= P256_ARITHMETIC_STARK_CONSTRAINT_COUNT_V1);
+    }
+    let mut residues = Vec::with_capacity(CAPACITY);
     let operands = p256_arithmetic_opened_operand_limbs_v1(current, fixed);
     let quotient = stark_selected_limb_v1(current, Q_START, fixed, STARK_RANGE_SLOT_START);
     for (selected, bits_start) in [

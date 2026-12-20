@@ -1027,7 +1027,9 @@ impl OrdinaryQueryServerPolicy {
         ingress: QueryIngressMemoryEnvelope,
         fanout: QueryFanoutMemoryEnvelope,
     ) -> Option<Self> {
-        use iroha_core::smartcontracts::isi::query::ORDINARY_NAME_ID_SOURCE_BYTES;
+        use iroha_core::smartcontracts::isi::query::{
+            ORDINARY_NAME_ID_SOURCE_BYTES, ORDINARY_TRIGGER_SOURCE_BYTES,
+        };
         let generation = next_ordinary_query_policy_generation();
         let limits = Self::iterable_limits(
             generation,
@@ -1062,7 +1064,7 @@ impl OrdinaryQueryServerPolicy {
             app_limits
                 .max_fetch_size
                 .min(iroha_data_model::query::parameters::DEFAULT_FETCH_SIZE.get()),
-            4 * 1024,
+            ORDINARY_TRIGGER_SOURCE_BYTES,
             ingress,
             fanout,
         )

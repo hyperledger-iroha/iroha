@@ -12,7 +12,7 @@ use iroha_crypto::{
 };
 use iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1;
 use iroha_sumeragi::{
-    crypto::{AggregationError, Crypto, Signer, SigningError, mldsa},
+    crypto::{AggregationError, AvailabilityWorkers, Crypto, Signer, SigningError, mldsa},
     types::{AggregateSignature, Hash32, PublicKey, Signature},
 };
 use parking_lot::{Mutex, RwLock};
@@ -224,12 +224,22 @@ impl AdmittedKey {
 pub struct BlsCrypto {
     admitted: RwLock<BTreeMap<PublicKey, Arc<AdmittedKey>>>,
     aggregate_scratch: Option<Mutex<ConsensusAggregateScratch>>,
+    availability_pool: Option<Arc<rayon::ThreadPool>>,
 }
 
 impl BlsCrypto {
     /// A crypto with no admitted key.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Use the node's existing State pool for independent RS16 row checks. The pool
+    /// owns no crypto or State handle and no separate threads are created here.
+    pub(crate) fn with_availability_pool(pool: Option<Arc<rayon::ThreadPool>>) -> Self {
+        Self {
+            availability_pool: pool,
+            ..Self::default()
+        }
     }
 
     /// Construct a request-owned committee after admitting its exact backing.
@@ -326,6 +336,7 @@ impl BlsCrypto {
         Ok(Self {
             admitted: RwLock::new(admitted),
             aggregate_scratch: scratch,
+            availability_pool: None,
         })
     }
 
@@ -446,7 +457,12 @@ impl BlsCrypto {
 
 // Both native crypto owners use the same allocation-free individual relation and
 // existing signature-formation kernel. The funded read path never forms signatures.
-fn verify_individual(pk: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
+fn verify_individual(
+    pk: &PublicKey,
+    msg: &[u8],
+    sig: &Signature,
+    admitted: Option<&BlsNormalPopVerifiedKey>,
+) -> bool {
     if pk.is_mldsa() {
         return mldsa::verify(pk, msg, sig);
     }
@@ -459,8 +475,14 @@ fn verify_individual(pk: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
     let Ok(key) = <&[u8; 48]>::try_from(pk.as_bytes()) else {
         return false;
     };
-    // Single-key verification keeps its original allocation-free relation.
-    consensus::verify_public_key(key, &digest, signature)
+    // Borrow only a point validated for these exact bytes. Both paths run the
+    // same individual signature relation. Unlike aggregates, a single signature
+    // may belong to an unadmitted key and still requires ordinary key validation.
+    if let Some(verified) = admitted.filter(|verified| verified.payload() == key) {
+        consensus::verify(verified, &digest, signature)
+    } else {
+        consensus::verify_public_key(key, &digest, signature)
+    }
 }
 
 // The physical allocator cause stays original; neither refusal becomes a key verdict.
@@ -493,7 +515,28 @@ fn aggregate_signatures(sigs: &[Signature]) -> Result<AggregateSignature, Aggreg
     .map_err(|_| AggregationError::Refused)
 }
 
+impl AvailabilityWorkers for BlsCrypto {
+    fn for_each_row(&self, count: usize, visit: &(dyn Fn(usize) + Sync)) {
+        use rayon::prelude::*;
+
+        if let Some(pool) = &self.availability_pool {
+            pool.install(|| (0..count).into_par_iter().for_each(visit));
+        } else {
+            (0..count).for_each(visit);
+        }
+    }
+}
+
 impl Crypto for BlsCrypto {
+    fn availability_workers(&self) -> Option<&dyn AvailabilityWorkers> {
+        // Avoid yielding a caller's existing Rayon job while it may hold resources.
+        if self.availability_pool.is_some() && rayon::current_thread_index().is_none() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
         Hash32(Hash::new_from_chunks(chunks).into())
     }
@@ -503,13 +546,7 @@ impl Crypto for BlsCrypto {
         // subgroup); reuse it instead of decompressing and re-checking the same
         // 48 bytes for every vote. Unadmitted keys keep the parsing relation.
         let admitted = self.admitted.read().get(pk).map(Arc::clone);
-        if let Some(key) = admitted.as_deref().and_then(AdmittedKey::bls) {
-            return sig.bls().is_some_and(|bytes| {
-                ConsensusDigest::from_preimage(msg)
-                    .is_some_and(|digest| consensus::verify(key, &digest, bytes))
-            });
-        }
-        verify_individual(pk, msg, sig)
+        verify_individual(pk, msg, sig, admitted.as_deref().and_then(AdmittedKey::bls))
     }
 
     fn aggregate(&self, sigs: &[Signature]) -> Result<AggregateSignature, AggregationError> {

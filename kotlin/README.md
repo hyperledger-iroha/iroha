@@ -62,9 +62,11 @@ authorizations, signed all-edge beacon DKG records, committee transitions,
 typed registration, bond, withdrawal and slash plans, bounded reward claims with
 one mandatory exact funded XOR payment, and peer rebinding. Its Rust-authored fixture is
 `fixtures/validator_staking/norito_v1.tsv`; the consumer tests also reject
-truncated records, malformed peer bindings, invalid withdrawal hash widths or markers,
-retired reward-plan layouts, invalid fee custody and
-noncanonical quantity decimals. Decoding preserves exact
+truncated records, malformed peer bindings, empty or all-zero signatures,
+invalid withdrawal hash widths or markers,
+retired reward-plan layouts, malformed beneficiary account IDs, invalid fee custody
+and noncanonical quantity decimals. Monetary plans require a positive activation
+height and a slash amount no greater than the declared exposure. Decoding preserves exact
 Norito bytes but does not verify signatures, custody, or committee activation.
 Unsigned 64-bit fields retain their complete wire bits in `Long`, including
 staking-plan expiry heights; compare them as unsigned values. Collection and
@@ -601,6 +603,13 @@ an admission or status wait, interruption stops the local wait and preserves
 the thread's interrupt flag. A submission may already have reached Torii.
 Reconcile the local hash before deciding whether to submit again.
 
+Cancelling a transaction submission future asks the transport to cancel its
+active capabilities check or POST. Cancellation observed before dispatch,
+including in a request observer, prevents the POST. After dispatch, cancellation
+leaves the outcome uncertain. Retain the local hash for reconciliation.
+The capabilities check and all four submission forms reject redirects,
+conflicting response URLs and success responses carrying a rejection header.
+
 If `submitTransaction` cannot obtain an authoritative admission result, it fails with
 `AmbiguousTransactionSubmissionException`. Use its `hashHex` or `reconcileWith(client)` to query
 pipeline status. An external binary submission requires HTTP `202` and exactly one each of
@@ -646,7 +655,10 @@ and rejects observations carrying `x-iroha-reject-code` on that status.
 An HTTP `404` counts as a pending observation
 only for an `application/json` error envelope of at most 4,096 bytes with code
 `pipeline_transaction_status_not_found` and matching `hash` and `global` scope in
-`details.pipeline_transaction_status_not_found`. Other responses fail the wait.
+`details.pipeline_transaction_status_not_found`. If present, the rejection header
+must name that same code exactly once. For both `200` and `404`, a supplied
+`Content-Length` must match the response bytes and only JSON whitespace
+may surround the document. Other responses fail the wait.
 Only state-resolved `Applied`, `Rejected` and `Expired` end polling. Queue and cache
 observations remain progress.
 
@@ -655,6 +667,7 @@ polling intervals. Zero expires before dispatch and `null` disables the deadline
 cancellation stops the current read and any scheduled retry. A zero polling interval schedules
 each retry immediately so even a synchronously completing transport returns a cancellable wait.
 The deadline runs separately so it can expire while a retry or its observer is blocked.
+If a wait expires or is cancelled during telemetry, the SDK skips the status callback.
 Negative intervals and timeouts are rejected. Detailed transaction reads require an involved
 account or operator to send a one-shot canonical signed `FindTransactions` query bound to the
 exact genesis-derived `NetworkId`. Kotlin intentionally exposes no details helper until its

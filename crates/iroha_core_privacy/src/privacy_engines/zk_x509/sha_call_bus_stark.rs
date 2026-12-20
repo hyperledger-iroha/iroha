@@ -3313,12 +3313,7 @@ pub fn sha_rfc_consumer_channels_v1(
     Ok(consumer)
 }
 fn pack_sha_rfc_bits_v1<A: PolynomialAirFieldV1>(bits: &[A]) -> A {
-    bits.iter()
-        .copied()
-        .enumerate()
-        .fold(A::ZERO, |packed, (bit, value)| {
-            packed.add(value.mul(A::from_base(F(1_u64 << bit))))
-        })
+    A::pack_bits_v1(bits)
 }
 fn sha_rfc_message_byte_v1<A: PolynomialAirFieldV1>(
     base: &[A; ZK_X509_SHA_BATCH_BASE_WIDTH_V1],
@@ -3464,8 +3459,8 @@ fn sha_rfc_zero_length_event_selector_v1<A: PolynomialAirFieldV1>(
         .sub(fixed[start + ZK_X509_SHA_FIXED_RFC_LENGTH_HIGH_VALUE_V1])
         .sub(fixed[start + ZK_X509_SHA_FIXED_RFC_LENGTH_LOW_VALUE_V1]))
 }
-/// Native-row witness helper. Opened-row verification must use
-/// [`sha_rfc_opened_event_delta_v1`] and may not branch on these selectors.
+/// Native-row witness helper. Opened rows use the polynomial in
+/// [`sha_rfc_opened_event_delta_v1`] without branching on selectors.
 fn sha_rfc_consumer_row_factor_v1(
     base: &[F; ZK_X509_SHA_BATCH_BASE_WIDTH_V1],
     fixed: &[F; ZK_X509_SHA_BATCH_FIXED_WIDTH_V1],
@@ -4201,16 +4196,49 @@ fn evaluate_sha_batch_relation_with_context_v1<A: PolynomialAirFieldV1>(
         }
     }
     for stream in 0..ZK_X509_SHA_RFC_PRODUCT_STREAMS_V1 {
+        // For one stream the four output tuples differ only in the value.
+        // With F(v) affine in v, sum s_i (F(v_i) - 1) equals
+        // S (F(0) - 1) + F(V) - F(0), S = sum s_i, V = sum s_i v_i.
+        // Selectors can overlap off the native domain. The zero-length
+        // event contributes to S even though its value contributes zero.
+        let start =
+            ZK_X509_SHA_FIXED_RFC_STREAMS_V1 + stream * ZK_X509_SHA_FIXED_RFC_STREAM_STRIDE_V1;
+        let message = current.fixed[start + ZK_X509_SHA_FIXED_RFC_MESSAGE_EVENT_V1];
+        let high = current.fixed[start + ZK_X509_SHA_FIXED_RFC_LENGTH_HIGH_VALUE_V1];
+        let low = current.fixed[start + ZK_X509_SHA_FIXED_RFC_LENGTH_LOW_VALUE_V1];
+        let selector_sum = message
+            .add(sha_rfc_zero_length_event_selector_v1(
+                &current.fixed,
+                stream,
+            )?)
+            .add(high)
+            .add(low);
+        let weighted_value = message
+            .mul(sha_rfc_message_byte_v1(&current.base, stream)?)
+            .add(high.mul(raw_high))
+            .add(low.mul(raw_low));
         for lane in 0..ZK_X509_SHA_BUS_LANES_V1 {
             let before = current.aux
                 [ZK_X509_SHA_RFC_CONSUMER_PRODUCTS_V1 + stream * ZK_X509_SHA_BUS_LANES_V1 + lane];
-            let after = before.mul(A::ONE.add(sha_rfc_opened_event_delta_v1(
-                &current.base,
-                &current.fixed,
-                stream,
-                lane,
-                rfc_challenges,
-            )?));
+            let factor = |value| {
+                zk_x509_rfc5280_opened_output_factor_fields_after_challenge_validation_v1(
+                    current.fixed[start + ZK_X509_SHA_FIXED_RFC_ROLE_V1],
+                    current.fixed[start + ZK_X509_SHA_FIXED_RFC_CHANNEL_V1],
+                    A::from_base(F(2)),
+                    A::ZERO,
+                    current.fixed[start + ZK_X509_SHA_FIXED_RFC_OFFSET_V1],
+                    value,
+                    A::ZERO,
+                    lane,
+                    rfc_challenges,
+                )
+                .map_err(|_| ZkX509ShaCallBusStarkErrorV1::Challenge)
+            };
+            let zero = factor(A::ZERO)?;
+            let delta = selector_sum
+                .mul(zero.sub(A::ONE))
+                .add(factor(weighted_value)?.sub(zero));
+            let after = before.mul(A::ONE.add(delta));
             residues.push(
                 continue_products.mul(
                     next.aux[ZK_X509_SHA_RFC_CONSUMER_PRODUCTS_V1

@@ -9327,7 +9327,7 @@ fn load_verified_transparency_publication(
         .and_then(Value::as_str)
         .map(|path| {
             validate_governance_dag_relative_path(path, "json_path")?;
-            Ok(path.to_owned())
+            Ok::<_, Response>(path.to_owned())
         })
         .transpose()?;
     let encoded_blake3 =

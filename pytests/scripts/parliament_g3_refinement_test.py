@@ -34,6 +34,10 @@ def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatc
     changes = g3.lower({**source, "world": missing})
     assert "let world := { world with terminal := tx.terminal }" not in changes
 
+    missing_catalog = source["world"].replace("self.dataspace_catalog.apply();", "")
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, "world": missing_catalog})
+
     extra = source["physical"].replace(apply, f"unchecked_publish(); {apply}")
     with pytest.raises(ValueError, match="outside the checked lowering grammar"):
         g3.lower({**source, "physical": extra})

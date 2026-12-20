@@ -223,11 +223,12 @@ capacity shortfall stops the unsupported node with `UnsupportedRuntime`; it neve
 rewrites a governed activation into a different ledger result or changes admission
 before activation. Operators must check capacity before signing support.
 
-The Python SDK pins six rows in `scheduled_lifecycle_supported_pairs.rs`.
-Each row binds the services profile and lifecycle implementation to the
-applicable Parliament and Spartan owners. The generator replays the compiled
-catalog through the keyed and scoped transitions and checks the owners against
-the combined root. The separate Taira reconstruction tests must still match
+The Python SDK pins the services profile, lifecycle implementation and Norito
+hash of the full ordered binding table in `scheduled_lifecycle_supported_pairs.rs`.
+The table covers Time and combined roots, their Parliament and Spartan cuts,
+and the C10, kernel lifecycle and contract bridge steps before and after Parliament.
+The generator checks both C10 activation orders and the keyed and scoped
+transitions against the compiled catalog. The separate Taira reconstruction tests must still match
 both certified selection IDs before a deployment can use that history.
 The verifier recomputes the IDs from certified witness descriptors and checks pair membership, exact
 service closure, uniform active bindings, selected profile equality and certified

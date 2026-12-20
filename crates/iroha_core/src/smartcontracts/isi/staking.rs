@@ -2388,29 +2388,15 @@ impl Execute for BondPublicLaneStake {
                         || (share.lane_id == self.lane_id && share.validator == self.validator)
                 })
                 .count();
-            let max_shares = usize::try_from(
-                state_transaction
-                    .staking_monetary_policy()
-                    .map_err(|error| Error::InvariantViolation(error.to_string().into_boxed_str()))?
-                    .max_stake_shares_per_validator
-                    .get(),
-            )
-            .expect("u32 stake-share cap fits usize on supported targets");
-            // Even after a complete self loss, the operator can be a paid
-            // beneficiary. Reserve one slot for that identity and future self-bond.
-            let missing_operator = self.staker != self.validator
-                && state_transaction
-                    .world
-                    .public_lane_stake_shares
-                    .get(&stake_key(self.lane_id, &self.validator, &self.validator))
-                    .is_none();
-            if share_count + usize::from(missing_operator)
-                >= max_shares.min(iroha_data_model::validation_fee_rewards::MAX_REWARD_RECIPIENTS)
-            {
-                return Err(Error::InvariantViolation(
-                    "validator reached maximum stake-share capacity".into(),
-                ));
-            }
+            let policy = state_transaction
+                .staking_monetary_policy()
+                .map_err(|error| Error::InvariantViolation(error.to_string().into_boxed_str()))?;
+            delegation::check_new_share_capacity(
+                &state_transaction.world,
+                &share_key,
+                policy,
+                share_count,
+            )?;
             PublicLaneStakeShare {
                 lane_id: self.lane_id,
                 validator: self.validator.clone(),

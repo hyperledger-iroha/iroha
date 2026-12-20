@@ -12,7 +12,10 @@ canonical Norito frame: 40 header bytes, native archived-payload alignment paddi
 and the signed bare payload. The SDK HTTP and workflow identity owner instead retains
 the canonical V1 wire: one version byte plus that same bare payload. The test measures
 both and asserts `frame = wire - 1 + 40 + padding`; it never silently treats the two
-lengths as equal. The fixed resultless block payload cap is 16,777,216 bytes, with
+lengths as equal. The network fixture counts the canonical serializer and
+materializes the V1 wire. The exact and first-over unit test also compares the
+count with both fully encoded Norito frames.
+The fixed resultless block payload cap is 16,777,216 bytes, with
 65,536 bytes reserved by global selection, leaving 16,711,680 bytes for selection.
 
 The fixture creates a genuine single-movement `SettleAtomic` with ordered signed
@@ -67,6 +70,18 @@ requires one exact input per block, the exact signed-frame size, bounded actual
 resultless payload, equal certified decision contexts, and existing local RS16 logs
 showing original signed row custody/reconstruction before application. These logs are
 source-bound process observations, not remote Byzantine transport proofs.
+
+Read-only checks run on at most two validators at a time. Each starts with
+an empty decision history derived from the authenticated genesis and verifies
+H1 through H3 in order. Live row evidence must belong to the same process run
+before and after reading its bounded log prefix. Each stopped store receives
+another independent proof walk. After restart, each validator must answer a
+fresh challenge before SDK recovery begins. Recovery pairs the success on one
+validator with the rejection on the next, wrapping from the last to the first.
+Every validator checks both carriers. Each journal, finality store and bank
+inbox has only one user at a time. The test reports cumulative elapsed
+milliseconds by phase, including State readiness and challenge verification,
+all measured against the original deadline.
 
 The native verifier prepays the deep storage that can survive a decoding stage.
 It covers signed genesis, two result schedules, two three-slot prefixes and

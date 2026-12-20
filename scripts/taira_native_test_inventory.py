@@ -223,6 +223,7 @@ NATIVE_CORE_TEST_OWNERS = (
     ('native publication custody', 'sumeragi/executor.rs', 'sumeragi/executor_publication_tests.rs', 'publication_tests', 'sumeragi::executor::publication_tests', (
         'published_state_releases_only_its_certified_fees_before_archive_completion',
         'publication_refuses_durable_substitution_with_identical_header_and_certificate',
+        'kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope',
         'prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_durable_append',
         'restaging_cannot_create_or_resurrect_an_append_measurement',
         'published_execution_result_binds_the_original_header_and_body_digest',
@@ -547,6 +548,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'pending_parliament_slots_create_no_native_control_demand_and_never_block_unrelated_work',
         'npos_boundary_pulse_stays_mandatory_with_or_without_pending_parliament_slots',
         'sccp_panel_draw_reads_the_original_pulse_at_its_actual_carrying_height',
+        'sccp_native_g0_seats_the_parent_electorate_only_at_term_without_due_work',
     )),
     ('native frozen epoch schedule', 'sumeragi/schedule.rs', 'sumeragi/schedule/tests.rs', 'tests', 'sumeragi::schedule::tests', (
         'chain_params_record_round_trips_the_core_and_on_chain_forms',
@@ -732,6 +734,7 @@ NATIVE_CORE_TEST_OWNERS = (
         'an_anchor_the_node_has_not_applied_is_never_a_verdict',
     )),
     ('native lane original execution and first Prepare custody', 'sumeragi/lanes/executor.rs', 'sumeragi/lanes/executor/native_decode_tests.rs', 'native_decode_tests', 'sumeragi::lanes::executor::native_decode_tests', (
+        'live_and_recovered_lane_admission_agree_at_committed_closing_anchor',
         'signed_four_validator_lane_execution_refusal_never_caches_invalid_or_publishes',
         'anchor_read_refusal_retains_original_lane_body_until_capacity_returns',
         'signed_four_validator_lane_recovery_keeps_available_phase_and_exact_original_owners',

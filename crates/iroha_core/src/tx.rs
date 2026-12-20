@@ -5078,7 +5078,7 @@ impl StateBlock<'_> {
         }
         if genesis.is_none() {
             match enforce_fraud_policy(
-                &state_transaction.fraud_monitoring,
+                state_transaction.fraud_monitoring,
                 tx.metadata(),
                 telemetry_handle,
                 &lane_assignment,
@@ -5321,7 +5321,7 @@ impl StateBlock<'_> {
         if genesis.is_none() {
             // All instructions and callbacks have completed in this disposable overlay.
             // Authenticated genesis is checked once after its complete signed batch.
-            crate::resource_coherence::validate_final_policy(
+            crate::resource_coherence::validate_invocation_policy(
                 &state_transaction.world,
                 state_transaction.block_height(),
             )
@@ -5437,14 +5437,8 @@ impl StateBlock<'_> {
     ) -> Result<(), ExecutionAttemptError<TransactionRejectionReason>> {
         // Parse and cache metadata + derived hashes.
         let bytes = contract.as_ref();
-        let profile = if deploy_target.is_some() {
-            crate::smartcontracts::ivm::profile::resolve_artifact(&state_transaction.world, bytes)
-        } else {
-            crate::smartcontracts::ivm::profile::resolve_raw_artifact(
-                &state_transaction.world,
-                bytes,
-            )
-        };
+        let profile =
+            crate::smartcontracts::ivm::profile::resolve_artifact(&state_transaction.world, bytes);
         let summary = ivm_cache
             .summarize_executable_for_profile(bytes, profile.id())
             .map_err(|error| {
@@ -5458,13 +5452,8 @@ impl StateBlock<'_> {
                             "unknown syscall number 0x{number:02x} for abi_version 1"
                         ))
                     }
-                    // The summary was prepared under the profile resolved for these bytes in
-                    // this root; that profile's engine owns the projection.
                     error => ValidationFail::IvmAdmission(
-                        crate::smartcontracts::ivm::projection::admission_error(
-                            profile.engine(),
-                            error,
-                        ),
+                        crate::smartcontracts::ivm::projection::admission_error(error),
                     ),
                 };
                 ExecutionAttemptError::Rejected(TransactionRejectionReason::Validation(failure))
@@ -5507,8 +5496,7 @@ impl StateBlock<'_> {
             crate::executor::root_scope::captured_artifact_id(state_transaction, code_hash)
                 .map_err(TransactionRejectionReason::Validation)?;
         let abi_hash = summary.abi_hash();
-        let engine = summary.profile().engine();
-        crate::pipeline::overlay::validate_header_policy_for(engine, &meta).map_err(|error| {
+        crate::pipeline::overlay::validate_header_policy(&meta).map_err(|error| {
             TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(error))
         })?;
         // A contract executes only under a host profile its root selected
@@ -5534,101 +5522,47 @@ impl StateBlock<'_> {
                 );
             }
         }
-        // A baseline artifact's cycle limit (`max_cycles`) must be explicit and bounded by both
-        // governance fuel and the committed ceiling (the anchor's rule); a C10 artifact checks
-        // only its ZK trace bound, gas being its only budget.
-        crate::smartcontracts::ivm::execution_cycle_budget_for(
-            engine,
+        crate::smartcontracts::ivm::validate_zk_trace_bound(
             &meta,
             state_transaction.pipeline.ivm_max_cycles_upper_bound,
-            state_transaction
-                .world
-                .parameters
-                .get()
-                .smart_contract()
-                .fuel(),
         )
         .map_err(|error| {
             TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(error))
         })?;
-        let code = &bytes[offset..];
-        let decoded = if code.is_empty() {
-            None
-        } else {
-            Some(
-                ivm::ivm_cache::IvmCache::decode_stream_with_memory_budget(
-                    code,
-                    &state_transaction.execution_budget(),
-                )
-                .map_err(|err| {
-                    let err = match ExecutionDeferred::try_from_vm_error(err) {
-                        Ok(owner) => return ExecutionAttemptError::Deferred(owner),
-                        Err(error) => error,
-                    };
-                    ExecutionAttemptError::Rejected(TransactionRejectionReason::Validation(
-                        ValidationFail::IvmAdmission(
-                            iroha_data_model::executor::IvmAdmissionError::BytecodeDecodingFailed(
-                                err.to_string(),
-                            ),
-                        ),
-                    ))
-                })?,
-            )
-        };
+        // Both summary paths already validated every word and syscall against
+        // the resolved profile. Count only the executable suffix. A cache hit
+        // must not allocate another decoded stream to recheck the current caps.
+        let decoded_bytes = u64::try_from(bytes[offset..].len()).unwrap_or(u64::MAX);
         let inst_cap = state_transaction.pipeline.ivm_max_decoded_instructions;
         let bytes_cap = state_transaction.pipeline.ivm_max_decoded_bytes;
-        if let Some(decoded) = decoded.as_ref() {
-            if inst_cap != 0 {
-                let decoded_instr = u64::try_from(decoded.len()).unwrap_or(u64::MAX);
-                if decoded_instr > inst_cap {
-                    return Err(TransactionRejectionReason::Validation(
-                        ValidationFail::IvmAdmission(
-                            iroha_data_model::executor::IvmAdmissionError::DecodedInstructionCountExceeded(
-                                iroha_data_model::executor::DecodedInstructionLimitInfo {
-                                    decoded_instructions: decoded_instr,
-                                    limit: inst_cap,
-                                },
-                            ),
+        if inst_cap != 0 {
+            let decoded_instr = decoded_bytes / 4; // One 32-bit word per instruction.
+            if decoded_instr > inst_cap {
+                return Err(TransactionRejectionReason::Validation(
+                    ValidationFail::IvmAdmission(
+                        iroha_data_model::executor::IvmAdmissionError::DecodedInstructionCountExceeded(
+                            iroha_data_model::executor::DecodedInstructionLimitInfo {
+                                decoded_instructions: decoded_instr,
+                                limit: inst_cap,
+                            },
                         ),
-                    ).into());
-                }
-            }
-            if bytes_cap != 0 {
-                let decoded_bytes = u64::try_from(code.len()).unwrap_or(u64::MAX);
-                if decoded_bytes > bytes_cap {
-                    return Err(TransactionRejectionReason::Validation(
-                        ValidationFail::IvmAdmission(
-                            iroha_data_model::executor::IvmAdmissionError::DecodedCodeSizeExceeded(
-                                iroha_data_model::executor::DecodedCodeSizeLimitInfo {
-                                    decoded_bytes,
-                                    limit: bytes_cap,
-                                },
-                            ),
-                        ),
-                    )
-                    .into());
-                }
+                    ),
+                ).into());
             }
         }
-        // Admission guard: reject bytecode that invokes syscalls outside the ABI surface.
-        if let Some(decoded) = decoded.as_ref() {
-            debug_assert_eq!(meta.abi_version, 1, "only ABI v1 is supported");
-            let policy = ivm::SyscallPolicy::AbiV1;
-            for op in decoded.iter() {
-                // The syscall forms are the engine's: C10 has one 24-bit `SCALL`; the baseline an
-                // 8-bit `SCALL` and a 24-bit `SYSTEM`.
-                let number = engine.syscall_number(op.inst);
-                if let Some(number) = number
-                    && !ivm::syscalls::is_syscall_allowed(policy, number)
-                {
-                    return Err(TransactionRejectionReason::Validation(
-                        ValidationFail::NotPermitted(format!(
-                            "unknown syscall number 0x{number:02x} for abi_version {}",
-                            meta.abi_version
-                        )),
-                    )
-                    .into());
-                }
+        if bytes_cap != 0 {
+            if decoded_bytes > bytes_cap {
+                return Err(
+                    TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
+                        iroha_data_model::executor::IvmAdmissionError::DecodedCodeSizeExceeded(
+                            iroha_data_model::executor::DecodedCodeSizeLimitInfo {
+                                decoded_bytes,
+                                limit: bytes_cap,
+                            },
+                        ),
+                    ))
+                    .into(),
+                );
             }
         }
         // Every present registration binds the complete artifact and its own ABI.
@@ -5650,11 +5584,6 @@ impl StateBlock<'_> {
                     abi_hash,
                 )
                 .map_err(manifest_error)?;
-            } else if profile.id() == ivm::IvmProfileId::C10_ABI_V1 {
-                return Err(manifest_error(
-                    iroha_data_model::executor::IvmAdmissionError::ManifestMalformed,
-                )
-                .into());
             }
         } else if manifest_metadata.is_some() || stored.is_some() || deploy_target.is_some() {
             return Err(
@@ -6611,9 +6540,7 @@ fn enforce_lane_policies(
             &lane_alias,
         )?
     };
-    if !publishes_space_directory_manifest
-        && let Some(engine) = state_transaction.lane_compliance.as_ref()
-    {
+    if !publishes_space_directory_manifest && let Some(engine) = state_transaction.lane_compliance {
         let (uaid_value, capability_tags) = lane_identity;
         let authority_domains = extract_lane_authority_domains(
             &state_transaction.world,
@@ -7451,6 +7378,7 @@ fn expected_band_from_score(score_bps: u16) -> iroha_data_model::fraud::FraudRis
 // component overlay. It owns rollback and never creates a Network output or proof.
 /// Execute one transaction in an isolated bounded component overlay, with rollback.
 ///
+/// On success, return all actual callbacks in invocation order, including by-call triggers.
 /// This uses current stateful admission and execution. It does not construct a Network
 /// output, account rejected output work, or authenticate a block or finality proof.
 ///
@@ -7500,7 +7428,11 @@ pub fn execute_component_transaction_for_testing(
         route,
         &policy_route,
         None,
-    ) {
+    )
+    // The returned DFS steps omit by-call invocations. Only the transaction's
+    // journal owns their completion events and authorizes applying the overlay.
+    .and_then(|_| overlay.complete_direct_callbacks(call_hash))
+    {
         Ok(sequence) => {
             overlay.apply();
             Ok(sequence)
@@ -7728,6 +7660,106 @@ pub mod tests {
         assert!(
             crate::sumeragi::lanes::routing::committed_root_scope(chain.state().view().world())
                 .is_some()
+        );
+    }
+    #[test]
+    fn component_transaction_applies_one_shot_callback_and_its_completion() {
+        use crate::smartcontracts::isi::triggers::set::SetReadOnly as _;
+        use iroha_data_model::{
+            events::execute_trigger::ExecuteTriggerEventFilter,
+            isi::ExecuteTrigger,
+            trigger::action::{Action, Repeats},
+        };
+
+        let (world, authority, keys) = world_with_authority("wonderland");
+        let chain = crate::block::tests::component_chain(State::new(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        let state = chain.state();
+        let id: TriggerId = "component_once".parse().unwrap();
+        let key: Name = "callback_applied".parse().unwrap();
+        let effect = InstructionBox::from(SetKeyValue::account(
+            authority.clone(),
+            key.clone(),
+            Json::new(true),
+        ));
+        let action = Action::new(
+            vec![effect.clone()],
+            Repeats::Exactly(1),
+            authority.clone(),
+            ExecuteTriggerEventFilter::new()
+                .for_trigger(id.clone())
+                .under_authority(authority.clone()),
+        )
+        .unwrap();
+        let mut builder = TransactionBuilder::new(
+            chain.network_id(),
+            authority.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        );
+        builder.set_creation_time(chain.genesis().header().creation_time());
+        let signed = builder
+            .with_instructions([
+                InstructionBox::from(Register::trigger(Trigger::new(id.clone(), action))),
+                InstructionBox::from(ExecuteTrigger::new(id.clone())),
+            ])
+            .sign(keys.private_key());
+        let call = signed.hash_as_entrypoint();
+        let (_clock, time_source) = TimeSource::new_mock(signed.creation_time());
+        let accepted = AcceptedTransaction::accept_with_time_source(
+            signed,
+            &chain.network_id(),
+            Duration::ZERO,
+            TransactionParameters::default(),
+            &transaction_fixture_policy(),
+            &time_source,
+        )
+        .unwrap();
+        let mut block = state.block(original_component_successor_header(state));
+        let steps = execute_component_transaction_for_testing(
+            &mut block,
+            accepted,
+            &mut IvmCache::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [DataTriggerStep {
+                id: id.clone(),
+                instructions: ExecutionStep(vec![effect].into()),
+            }]
+        );
+        let completions: Vec<_> = block
+            .world
+            .pending_external_events()
+            .iter()
+            .filter_map(|event| match event {
+                EventBox::TriggerCompleted(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            completions,
+            [&TriggerCompletedEvent::new(
+                id.clone(),
+                call,
+                0,
+                TriggerCompletedOutcome::Success
+            )]
+        );
+        assert!(block.world.triggers().inspect_by_id(&id, |_| ()).is_none());
+        block.commit_world_overlay_for_testing().unwrap();
+        let view = state.view();
+        assert_eq!(
+            view.world()
+                .account(&authority)
+                .unwrap()
+                .metadata()
+                .get(&key),
+            Some(&Json::new(true))
         );
     }
     fn configure_active_same_dataspace_lanes(state: &State, lane_count: NonZeroU32) {
@@ -15821,13 +15853,12 @@ pub mod tests {
         );
         assert!(AcceptedTransaction::ensure_signature_limit(2, &limits).is_ok());
     }
-    // Transactions are admitted under the interface profile: the frozen baseline engine.
-    const IVM_METADATA_HEADER_LEN: usize = ivm_abi::baseline::HEADER_SIZE;
+    const IVM_METADATA_HEADER_LEN: usize = ivm_abi::metadata::HEADER_SIZE;
     const LITERAL_SECTION_MAGIC: [u8; 4] = *b"LTLB";
-    const BASELINE_HALT: u32 = ivm_abi::baseline::encoding::encode_halt();
-    /// Build a minimal valid IVM program: the baseline 1.1 header (`max_cycles=1000`) + HALT.
+    const IVM_HALT: u32 = ivm_abi::encoding::encode_halt();
+    /// Build a minimal ordinary program with caller-supplied gas.
     fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
-        minimal_ivm_program_with_max_cycles(abi_version, 1_000)
+        minimal_ivm_program_with_max_cycles(abi_version, 0)
     }
     /// Build a minimal program declaring `max_cycles`.
     fn minimal_ivm_program_with_max_cycles(abi_version: u8, max_cycles: u64) -> Vec<u8> {
@@ -15839,8 +15870,8 @@ pub mod tests {
     }
     /// Build `header` + HALT without applying the header rules, so admission sees `header` as is.
     fn minimal_ivm_program_with_header(header: ivm::ProgramMetadata) -> Vec<u8> {
-        let mut program = crate::ivm_test_support::baseline_header(header);
-        program.extend_from_slice(&BASELINE_HALT.to_le_bytes());
+        let mut program = header.encode();
+        program.extend_from_slice(&IVM_HALT.to_le_bytes());
         program
     }
     /// Build a minimal ZK-mode program declaring the trace bound `max_cycles`.
@@ -15855,10 +15886,11 @@ pub mod tests {
     /// Build a minimal self-describing view returning one initialized Unit table word.
     /// Valid interface-bearing bytecode for contract and admission tests.
     pub(crate) fn minimal_ivm_contract_program() -> Vec<u8> {
-        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-            max_cycles: 1_000,
+        let mut program = ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
+        }
+        .encode();
         let interface = ivm::EmbeddedContractInterfaceV1 {
             events: Vec::new(),
             enum_types: Vec::new(),
@@ -15892,7 +15924,7 @@ pub mod tests {
             states: Vec::new(),
         };
         program.extend_from_slice(&interface.encode_section());
-        program.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+        program.extend_from_slice(&crate::ivm_test_support::unit_return());
         program
     }
     #[track_caller]
@@ -15903,13 +15935,14 @@ pub mod tests {
         assert!(instruction_count > 0, "instruction_count must be non-zero");
         let mut code = Vec::with_capacity(instruction_count * core::mem::size_of::<u32>());
         for _ in 0..instruction_count {
-            code.extend_from_slice(&BASELINE_HALT.to_le_bytes());
+            code.extend_from_slice(&IVM_HALT.to_le_bytes());
         }
-        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        let mut program = ivm::ProgramMetadata {
             abi_version,
-            max_cycles: 1_000,
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
+        }
+        .encode();
         program.extend_from_slice(&code);
         program
     }
@@ -15963,14 +15996,14 @@ pub mod tests {
     }
     /// Build a minimal program that issues a single `SCALL` (24-bit number) followed by HALT.
     fn minimal_ivm_program_with_syscall(abi_version: u8, syscall: u32) -> Vec<u8> {
-        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
+        let mut program = ivm::ProgramMetadata {
             abi_version,
-            max_cycles: 1_000,
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
-        program
-            .extend_from_slice(&crate::ivm_test_support::baseline_syscall(syscall).to_le_bytes());
-        program.extend_from_slice(&BASELINE_HALT.to_le_bytes());
+        }
+        .encode();
+        program.extend_from_slice(&ivm::encoding::wide::encode_scall(syscall).to_le_bytes());
+        program.extend_from_slice(&IVM_HALT.to_le_bytes());
         program
     }
     const TEST_GAS_LIMIT: u64 = 1_000_000;
@@ -16117,7 +16150,6 @@ pub mod tests {
         let expected = interface.abi_hash;
         interface.abi_hash[0] ^= 0x80;
         let actual = interface.abi_hash;
-        // Re-encode the header in the compiled artifact's own (baseline) layout.
         let mut stale = artifact[..parsed.header_len].to_vec();
         stale.extend_from_slice(&interface.encode_section());
         stale.extend_from_slice(
@@ -16522,8 +16554,8 @@ pub mod tests {
     #[test]
     fn validate_ivm_max_cycles_structured_error() {
         // A program whose cycle limit exceeds the default ceiling; expect a structured error.
-        let result = IvmAdmissionFixture::new()
-            .validate_program(minimal_ivm_program_with_max_cycles(1, 9_999_999));
+        let result =
+            IvmAdmissionFixture::new().validate_program(minimal_zk_ivm_program(1, 9_999_999));
         match result {
             Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
                 iroha_data_model::executor::IvmAdmissionError::MaxCyclesExceedsUpperBound(..),
@@ -16533,9 +16565,7 @@ pub mod tests {
     }
     #[test]
     fn validate_ivm_missing_max_cycles_rejected() {
-        // Every baseline header must declare a non-zero cycle limit.
-        let result =
-            IvmAdmissionFixture::new().validate_program(minimal_ivm_program_with_max_cycles(1, 0));
+        let result = IvmAdmissionFixture::new().validate_program(minimal_zk_ivm_program(1, 0));
         match result {
             Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
                 iroha_data_model::executor::IvmAdmissionError::MissingMaxCycles,
@@ -16544,56 +16574,22 @@ pub mod tests {
         }
     }
     #[test]
-    fn validate_ivm_max_cycles_exceeds_fuel_rejected() {
-        let mut fixture = IvmAdmissionFixture::new();
-        // Commit an upper bound above the fuel limit so the fuel check triggers first.
-        let mut pipeline = fixture.state.installed_pipeline().clone();
-        let fuel_limit = fixture
-            .state
-            .world
-            .parameters
-            .view()
-            .smart_contract()
-            .fuel()
-            .get();
-        pipeline.ivm_max_cycles_upper_bound =
-            std::num::NonZeroU64::new(fuel_limit + 10).expect("fuel limit plus ten is non-zero");
-        fixture.state.set_pipeline(pipeline);
+    fn ordinary_ivm_rejects_trace_bounds_and_accepts_zero() {
         let result =
-            fixture.validate_program(minimal_ivm_program_with_max_cycles(1, fuel_limit + 1));
-        match result {
-            Err(TransactionRejectionReason::Validation(ValidationFail::IvmAdmission(
-                iroha_data_model::executor::IvmAdmissionError::MaxCyclesExceedsFuel(info),
-            ))) => {
-                assert_eq!(info.fuel_limit, fuel_limit);
-                assert_eq!(info.max_cycles, fuel_limit + 1);
-            }
-            other => panic!("Expected MaxCyclesExceedsFuel error, got {other:?}"),
-        }
-    }
-    /// The committed fuel is inclusive: a cycle ceiling equal to it passes admission, and
-    /// the next value is the first one refused (the test above).
-    #[test]
-    fn validate_ivm_max_cycles_equal_to_fuel_is_admitted() {
-        let mut fixture = IvmAdmissionFixture::new();
-        let mut pipeline = fixture.state.installed_pipeline().clone();
-        let fuel_limit = fixture
-            .state
-            .world
-            .parameters
-            .view()
-            .smart_contract()
-            .fuel()
-            .get();
-        // Commit a ceiling above the fuel so only the fuel comparison decides.
-        pipeline.ivm_max_cycles_upper_bound =
-            std::num::NonZeroU64::new(fuel_limit + 10).expect("fuel limit plus ten is non-zero");
-        fixture.state.set_pipeline(pipeline);
-        let result = fixture.validate_program(minimal_ivm_program_with_max_cycles(1, fuel_limit));
+            IvmAdmissionFixture::new().validate_program(minimal_ivm_program_with_max_cycles(1, 1));
         assert!(
-            result.is_ok(),
-            "a cycle ceiling equal to the fuel is admitted: {result:?}"
+            matches!(
+                result,
+                Err(TransactionRejectionReason::Validation(
+                    ValidationFail::IvmAdmission(
+                        iroha_data_model::executor::IvmAdmissionError::BytecodeDecodingFailed(_)
+                    )
+                ))
+            ),
+            "{result:?}"
         );
+        let result = IvmAdmissionFixture::new().validate_program(minimal_ivm_program(1));
+        assert!(result.is_ok(), "{result:?}");
     }
     #[test]
     fn validate_ivm_instruction_limit_enforced() {
@@ -16633,6 +16629,45 @@ pub mod tests {
             result.is_ok(),
             "a process-local cache retention ceiling must not reject valid bytecode: {result:?}"
         );
+    }
+    #[test]
+    fn validate_ivm_warm_admission_counts_only_code_without_a_second_decode() {
+        let fixture = IvmAdmissionFixture::new();
+        let mut block = fixture.state.block(BlockHeader::new(
+            iroha_primitives::nonzero!(2_u64),
+            None,
+            None,
+            0,
+            0,
+        ));
+        let mut tx = block.transaction();
+        tx.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+        tx.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
+        let mut cache = IvmCache::with_prepared_contract_cache(4, tx.prepared_contract_cache());
+        let program = IvmBytecode::from_compiled(minimal_ivm_contract_program());
+        let code_bytes = crate::ivm_test_support::unit_return().len() as u64;
+        tx.pipeline.ivm_max_decoded_instructions = code_bytes / 4;
+        tx.pipeline.ivm_max_decoded_bytes = code_bytes;
+        cache
+            .summarize_executable(program.as_ref())
+            .expect("warm contract");
+        let budget = tx.execution_budget();
+        let previous_limit = budget.limit_bytes();
+        budget.set_limit_bytes(0);
+        let result = StateBlock::validate_ivm(
+            fixture.authority_id,
+            &mut tx,
+            &program,
+            None,
+            None,
+            &mut cache,
+        );
+        budget.set_limit_bytes(previous_limit);
+        assert!(
+            result.is_ok(),
+            "warm admission at both exact limits: {result:?}"
+        );
+        assert_eq!(cache.stats().metadata_hits, 1);
     }
     #[test]
     fn validate_ivm_decoded_byte_limit_enforced() {
@@ -16756,7 +16791,7 @@ pub mod tests {
         }
     }
     #[test]
-    fn validate_ivm_unknown_scallx_rejected_at_admission() {
+    fn validate_ivm_unknown_24_bit_syscall_rejected_at_admission() {
         let syscall = 0x02_0000;
         assert!(!ivm::syscalls::is_syscall_allowed(
             ivm::SyscallPolicy::AbiV1,
@@ -16871,10 +16906,9 @@ pub mod tests {
     fn ivm_bytecode_at_limit_is_accepted_at_admission() {
         use iroha_data_model::transaction::{Executable, TransactionBuilder};
         use std::time::Duration;
-        const BYTECODE_LIMIT: u64 = 1021;
+        const BYTECODE_LIMIT: u64 = 1024;
         let (authority_id, kp) = gen_ed25519_account();
-        // Use an exact bytecode-size limit that can be represented by the 49-byte baseline
-        // metadata header plus a valid literal-prefix alignment.
+        // Both the header and literal section are word aligned.
         let default_limits = TransactionParameters::default();
         let limits = TransactionParameters::with_max_signatures(
             NonZeroU64::new(1).unwrap(),

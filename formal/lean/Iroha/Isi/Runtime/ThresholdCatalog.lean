@@ -61,6 +61,18 @@ theorem reach_beacon {c : Crypto} {w w' : World State} (h : Reach (Step c) w w')
     (hb : (w.fam.beacons i).isSome = true) : (w'.fam.beacons i).isSome = true :=
   h.invariant (P := fun w => (w.fam.beacons i).isSome = true) (fun a b => step_beacon b a) hb
 
+/-- A signed PQ epoch cannot install a threshold transcript, even at genesis. -/
+theorem finalizeBeacon_excludes_pq {c a cert} {w w' : World State}
+    (h : (finalizeBeacon c a cert).run w = .ok ((), w')) :
+    ∃ auth, w.fam.authority = some auth ∧ auth.beacon ≠ .pqV1 := by
+  obtain ⟨_, g, _⟩ := (finalizeBeacon_ok ..).1 h
+  simp only [beaconGuards, asAction] at g
+  cases hd : c.decodeBeacon cert.publicState with
+  | none => simp [hd] at g
+  | some b =>
+    simp only [hd, List.forall_mem_cons] at g
+    simpa [Option.any_eq_true] using g.2.2.2.2.1
+
 /-- A finalized beacon session is installed at most once over the whole history. -/
 theorem finalizeBeacon_once {c a cert} {w w' v v' : World State}
     (h : (finalizeBeacon c a cert).run w = .ok ((), w')) (later : Reach (Step c) w' v)
@@ -157,7 +169,7 @@ isi "iroha.consensus.threshold-key-lifecycle.apply.v1" / "FinalizeGlobalBeaconKe
   characterization := [finalizeBeacon_ok]
   effects := [finalizeBeacon_within]
   authority := [finalizeBeacon_authority]
-  invariant := [finalizeBeacon_once]
+  invariant := [finalizeBeacon_once, finalizeBeacon_excludes_pq]
 
 isi "iroha.consensus.threshold-key-lifecycle.apply.v1" / "InstallParliamentTleKey" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for consensus_keys::ApplyThresholdKeyLifecycleCertificateV1 {",

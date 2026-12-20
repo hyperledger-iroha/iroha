@@ -8,6 +8,7 @@ LIB = "crates/iroha_data_model/src/lib.rs"
 NODE = "crates/iroha_core/src/sumeragi"
 CORE = "crates/iroha_sumeragi/src"
 STORE = f"{NODE}/block_store.rs"
+KURA = "crates/iroha_core/src/kura.rs"
 READ = f"{NODE}/block_store/committed_read.rs"
 WRITE = f"{NODE}/block_store/publication.rs"
 EXECUTION = f"{NODE}/block_store/execution.rs"
@@ -17,7 +18,10 @@ VALID = "crates/iroha_core/src/block.rs"
 RESULT = "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs"
 BLOCK = "crates/iroha_data_model/src/block/mod.rs"
 BLOCK_PAYLOAD = "crates/iroha_data_model/src/block/payload.rs"
+PROPOSAL_OWNER = "crates/iroha_data_model/src/block/output_proposal.rs"
 OUTPUT_STRUCTURE = "crates/iroha_data_model/src/block/native_results.rs"
+REGISTRY = "crates/iroha_data_model/src/sumeragi_finality/checked_wire/parent.rs"
+COMPARED = "crates/iroha_data_model/src/sumeragi_finality/checked_wire/publication.rs"
 PROJECTION = "crates/iroha_data_model/src/block/proposal.rs"
 CUSTODY = f"{CORE}/availability/artifact/custody.rs"
 IMPL = "impl BlockStore for KuraBlockStore"
@@ -25,6 +29,8 @@ IMPL = "impl BlockStore for KuraBlockStore"
 RULES = {
     "kuraAppendDelegate": (STORE, IMPL, "fn append(&self, body:"),
     "kuraWrite": (WRITE, "KuraBlockStore", "pub(super) fn write("),
+    "kuraIndexWitness": (STORE, "PreparedIndexWitness<'_>", "pub(crate) fn covers(&self, indexed:"),
+    "kuraIndexValidation": (KURA, "Kura", "fn index_outputs_valid("),
     "kuraStagingGet": (STORE, "Staging", "pub fn get(&self, block_hash:"),
     "kuraStagePrepared": (STORE, "Staging", "pub(super) fn stage_prepared("),
     "kuraReplaceStaged": (STORE, "Staging", "fn replace("),
@@ -36,7 +42,7 @@ RULES = {
     "kuraRecordAppend": (STORE, "Staging", "fn record_append("),
     "kuraAppendedIdentity": (STORE, "Staging", "pub(super) fn appended_identity<'block>("),
     "kuraCertifiedSource": (READ, None, "pub(super) fn certified_source("),
-    "kuraMatchesPayload": (WRITE, None, "pub(super) fn matches_payload("),
+    "kuraMatchesPayload": (WRITE, None, "pub(super) fn matches_payload<'a>("),
     "kuraOriginalProposal": (BLOCK, "SignedBlock", "pub fn matches_original_proposal_wire("),
     "kuraCompareProposal": (BLOCK, "SignedBlock", "fn matches_proposal_wire("),
     "kuraFinalityMerkle": (BLOCK_PAYLOAD, "SignedBlock", "pub fn validate_finality_merkle_commitments("),
@@ -52,6 +58,22 @@ RULES = {
 }
 
 WIRING = {
+    # Both durable retries and the fresh append lend the same witness to the
+    # index. Public store and startup have no preparation to lend.
+    "kuraStoreWithIndexWitness": (KURA, "Kura", "pub(crate) fn store_block_with_index_witness("),
+    "kuraComparedShape": (REGISTRY, None, "pub(super) fn closed_transfer_body("),
+    "kuraComparedRegistry": (REGISTRY, "Registry", "pub(super) fn current("),
+    "kuraComparedRegistryCapture": (REGISTRY, "Registry", "pub(super) fn capture("),
+    "kuraComparedRegistryMatches": (REGISTRY, "Registry", "fn same_installation("),
+    "kuraCheckStorageBudget": (KURA, "Kura", "fn check_storage_budget("),
+    "kuraBlockRequiredBytes": (KURA, "Kura", "fn block_required_bytes("),
+    "kuraProposalComparison": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub fn compare(block: &'a SignedBlock,"),
+    "kuraComparedWire": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub fn covers_stored_wire("),
+    "kuraPublicationField": (COMPARED, "impl <'a> ComparedProposal<'a>", "pub(crate) fn payload_for("),
+    "kuraCanonicalStoredWire": (BLOCK, "SignedBlock", "pub fn canonical_wire_with_proposal("),
+    "kuraSetIndex": (KURA, "Kura", "fn set_transaction_entrypoint_index_entry("),
+    "kuraStartupIndex": (KURA, "Kura", "fn insert_transaction_entrypoint_heights("),
+    "kuraBuildIndex": (KURA, "Kura", "fn index_transaction_entrypoints("),
     **{key: RULES[key] for key in (
         "kuraWitnessedOutputSeal",
         "kuraValidateExecutionOutputs",
@@ -87,6 +109,12 @@ WIRING = {
     "kuraAuthorizeOutput": (SEAL, "StateBlock<'_>", "fn authorize_output_publication("),
     "kuraMeasureAfterAppend": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn after_append("),
     "kuraSealBinding": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn verify_binding("),
+    "kuraProposalNew": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn new(block: &'block mut SignedBlock)"),
+    "kuraProposalChecked": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn checked(&self)"),
+    "kuraProposalInstall": (PROPOSAL_OWNER, "impl <'block> OutputProposal<'block>", "pub fn install("),
+    "kuraProposalCommitRows": (BLOCK, "SignedBlock", "fn install_checked_outputs("),
+    "kuraOutputTree": (PROPOSAL_OWNER, None, "pub(super) fn output_tree("),
+    "kuraIndexedTree": ("crates/iroha_crypto/src/merkle.rs", "impl <T> MerkleTree<T>", "pub fn try_from_indexed_leaves("),
     "kuraMintSeal": (SEAL, "StateBlock<'_>", "fn attach_execution_outputs<'block, E>("),
     "kuraRetainedRowBytes": (SEAL, None, "pub(super) fn retained_row_bytes("),
     "kuraSealAfterAttach": (SEAL, "StateBlock<'_>", "pub(crate) fn execute_and_seal_ordinary_outputs_with_amx<E>("),
@@ -111,9 +139,16 @@ WIRING = {
     "kuraCheckBlock": (RESULT, "CertifiedResultV1", "pub fn check_block("),
 }
 
-ATTRIBUTES = {key: "#[must_use]" for key in ("kuraStagingGet", "kuraConstruct", "kuraResultDigest")}
+ATTRIBUTES = {key: "#[must_use]" for key in ("kuraStagingGet", "kuraConstruct", "kuraResultDigest", "kuraComparedWire")}
+
+ATTRIBUTES.update({
+    "kuraProposalInstall": "#[allow(clippy::too_many_arguments)]",
+    "kuraProposalCommitRows": '#[cfg(any(test, feature = "transparent_api"))] #[allow(clippy::too_many_arguments)]',
+})
 
 BINDING_TOKENS = {
+    "kuraProposalOwnerModule": (BLOCK, '#[cfg(any(test, feature = "transparent_api"))] mod output_proposal;'),
+    "kuraComparisonModule": ("crates/iroha_data_model/src/sumeragi_finality/checked_wire.rs", "mod publication;"),
     "kuraWitnessedBlockModule": (f"{NODE}/executor.rs", "pub(super) mod witnessed_block;"),
     "kuraBlockModule": (LIB, "pub mod block;"),
     "kuraPayloadModule": (BLOCK, '#[doc = "Payload container types shared between block variants."] pub mod payload;'),

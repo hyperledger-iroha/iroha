@@ -367,3 +367,24 @@ fn a_lost_payout_or_substituted_registration_blocks_the_upgrade() {
     rows.source.wallet.remove(0);
     assert_eq!(rows.prepare().err(), Some(BpngError::Wallet));
 }
+
+#[test]
+fn runtime_pins_preflight_checks_route_network_and_authority_controllers() {
+    let fixture = inventory();
+    let mut pins: Vec<_> = fixture
+        .authorities
+        .iter()
+        .map(|(alias, id)| (*alias, id.as_str()))
+        .collect();
+    let mut route = fixture.source.route;
+    let check = |route: &KinaRoute, prefix, pins: &[(&str, &str)]| {
+        check_runtime_pins(TAIRA_CHAIN_ID_V1, TAIRA_NETWORK_ID_V1, prefix, route, pins)
+    };
+    assert_eq!(check(&route, PREFIX, &pins), Ok(15));
+    assert_eq!(check(&route, PREFIX + 1, &pins), Err(BpngError::Checkpoint));
+    route.lane += 1;
+    assert_eq!(check(&route, PREFIX, &pins), Err(BpngError::Definition));
+    route.lane -= 1;
+    pins[0] = pins[1];
+    assert_eq!(check(&route, PREFIX, &pins), Err(BpngError::Authority));
+}

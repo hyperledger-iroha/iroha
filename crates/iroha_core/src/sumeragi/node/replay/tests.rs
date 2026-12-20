@@ -122,10 +122,16 @@ fn inventory(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             if entry.file_type().unwrap().is_dir() {
                 visit(root, &entry.path(), files);
             } else if entry.file_type().unwrap().is_file() {
-                files.insert(
-                    entry.path().strip_prefix(root).unwrap().to_path_buf(),
-                    std::fs::read(entry.path()).unwrap(),
-                );
+                let relative = entry.path().strip_prefix(root).unwrap().to_path_buf();
+                // Windows applies the live Kura lock even to a read at EOF. Prove the
+                // root lock is empty and keep its exact entry in the inventory.
+                #[cfg(windows)]
+                if relative == Path::new(crate::kura::STORE_ROOT_LOCK_FILE_NAME) {
+                    assert_eq!(entry.metadata().unwrap().len(), 0);
+                    files.insert(relative, Vec::new());
+                    continue;
+                }
+                files.insert(relative, std::fs::read(entry.path()).unwrap());
             }
         }
     }

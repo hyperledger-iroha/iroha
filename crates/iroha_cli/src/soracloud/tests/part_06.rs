@@ -180,18 +180,18 @@ fn app_deploy_split_app_cid_only_skips_reserved_static_site_config() {
     assert_eq!(live.execution_plane, "HttpService");
     assert_eq!(live.runtime, "Inrou");
     assert_eq!(live.route_path_prefix.as_deref(), Some("/api/v1"));
-    assert!(live.workspace_dir.ends_with("services/live"));
+    assert!(Path::new(&live.workspace_dir).ends_with("services/live"));
     assert!(
         live.workspace_scripts
             .dev
             .as_deref()
-            .is_some_and(|path| path.ends_with("services/live/dev.sh"))
+            .is_some_and(|path| Path::new(path).ends_with("services/live/dev.sh"))
     );
     assert!(
         live.workspace_scripts
             .build
             .as_deref()
-            .is_some_and(|path| path.ends_with("services/live/build.sh"))
+            .is_some_and(|path| Path::new(path).ends_with("services/live/build.sh"))
     );
     assert!(live.workspace_scripts.verify_build.is_none());
     assert!(
@@ -207,7 +207,7 @@ fn app_deploy_split_app_cid_only_skips_reserved_static_site_config() {
     assert_eq!(vault.execution_plane, "DeterministicService");
     assert_eq!(vault.runtime, "Ivm");
     assert_eq!(vault.route_path_prefix.as_deref(), Some("/api"));
-    assert!(vault.workspace_dir.ends_with("services/vault"));
+    assert!(Path::new(&vault.workspace_dir).ends_with("services/vault"));
     assert_optional_path_ends_with(
         vault.workspace_scripts.verify_build.as_deref(),
         "services/vault/verify-build.sh",
@@ -649,7 +649,7 @@ fn static_asset_bytes_order_and_reconstruction_are_stable() {
     }
     assert_eq!(
         hex::encode(digest.finalize()),
-        "d178d544d5d60df68fa6837178a9f8a84ad1e82ef2c735615d6dd2992229ff9e"
+        "d5db715622acab28a02bdcc724c830a16ce8c4a2c3d204d7bf52d7254d5ae2e9"
     );
     assert_eq!(
         webapp_api_server_mjs().strip_prefix(soracloud_auth_core_mjs()),

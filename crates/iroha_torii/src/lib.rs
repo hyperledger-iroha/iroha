@@ -26524,6 +26524,7 @@ async fn handler_post_asset_transfer(
 #[cfg(feature = "app_api")]
 async fn handler_post_contract_call(
     State(app): State<SharedAppState>,
+    Extension(verified): Extension<crate::app_auth::VerifiedCanonicalRequest>,
     headers: axum::http::HeaderMap,
     axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<std::net::SocketAddr>,
     request: NoritoJson<crate::routing::ContractCallDto>,
@@ -26541,6 +26542,7 @@ async fn handler_post_contract_call(
         &app.endpoint_execution,
         &(app.queue),
         &(app.state),
+        &verified,
         request.0,
     ) {
         Ok(prepared) => submit_prepared_contract_call(app, headers, prepared).await,

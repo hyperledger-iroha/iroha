@@ -34,6 +34,7 @@ use iroha::{
         NetworkId,
         isi::{
             consensus_keys::ApplyThresholdKeyLifecycleCertificateV1,
+            error::InstructionExecutionError,
             staking::{
                 ExitPublicLaneValidator, PublicLaneCandidateAuthorization,
                 RegisterPublicLaneCandidate, RegisterPublicLaneValidator,
@@ -232,14 +233,37 @@ async fn read_validator_committee(
     .await??)
 }
 
+/// Only the node's typed conflict for this exact operation qualifies as a refusal.
+fn verify_staking_refusal<T>(result: iroha::Result<T>, reason: &str) -> Result<()> {
+    let Err(error) = result else {
+        return Err(eyre!(
+            "staking preparation unexpectedly succeeded, expected {reason}"
+        ));
+    };
+    let Some(refusal) = error.api_error() else {
+        return Err(eyre!(
+            "staking preparation failed without a node refusal: {error:#}"
+        ));
+    };
+    let expected = InstructionExecutionError::InvariantViolation(reason.into());
+    ensure!(
+        refusal.status() == 409
+            && refusal.code() == iroha_torii_shared::STAKING_PREPARATION_REFUSED_CODE
+            && refusal.message() == expected.to_string(),
+        "expected staking refusal {reason}, received {error:#}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn staking_read_distinguishes_timely_refusal_from_expired_observation() -> Result<()> {
+    const NO_ENTITLEMENT: &str = "no funded reward entitlement is available to claim";
     let refusal = |status| iroha::Error::Api {
         operation: "nexus.staking.prepare",
         error: Box::new(iroha::ApiError::new(
             status,
             iroha_torii_shared::STAKING_PREPARATION_REFUSED_CODE,
-            "no funded reward entitlement is available to claim",
+            InstructionExecutionError::InvariantViolation(NO_ENTITLEMENT.into()).to_string(),
         )),
     };
     let mut polls = 0;
@@ -249,7 +273,15 @@ async fn staking_read_distinguishes_timely_refusal_from_expired_observation() ->
     })
     .await?;
     assert_eq!(polls, 2);
-    assert_eq!(timely.unwrap_err().http_status(), Some(409));
+    assert_eq!(timely.as_ref().unwrap_err().http_status(), Some(409));
+    verify_staking_refusal(timely, NO_ENTITLEMENT)?;
+    assert!(verify_staking_refusal(Ok(()), NO_ENTITLEMENT).is_err());
+    assert!(verify_staking_refusal::<()>(Err(refusal(503)), NO_ENTITLEMENT).is_err());
+    assert!(verify_staking_refusal::<()>(Err(refusal(409)), "available to claim").is_err());
+    assert!(
+        verify_staking_refusal::<()>(Err(refusal(409)), "validator has not opted into delegation")
+            .is_err()
+    );
     let deadline = Instant::now() + Duration::from_millis(50);
     let late = committee_read_until(deadline, async || {
         polls += 1;
@@ -801,6 +833,52 @@ fn ranked_target(
         .take(seats)
         .map(|(_, peer)| peer)
         .collect()
+}
+
+/// Only the new operators signed delegation terms. One will be at capacity
+/// throughout the pending withdrawal. The other can still quote the treasury bond.
+#[cfg(unix)]
+fn returning_seats(target: &[PeerId], genesis: &BTreeSet<PeerId>) -> Result<BTreeSet<PeerId>> {
+    let opted_in = target
+        .iter()
+        .filter(|peer| !genesis.contains(*peer))
+        .take(2)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        opted_in.len() == 2,
+        "returning voters need distinct opted-in nomination and treasury targets"
+    );
+    let survivors = opted_in
+        .iter()
+        .chain(target.iter().filter(|peer| !opted_in.contains(*peer)))
+        .take(4)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        survivors.len() == 4,
+        "return election must retain four distinct seats"
+    );
+    Ok(survivors)
+}
+
+#[cfg(unix)]
+#[test]
+fn return_election_keeps_independent_delegation_capacity_for_both_reads() -> Result<()> {
+    let peers = (1_u8..=7)
+        .map(|seed| {
+            let key = KeyPair::from_seed(vec![seed; 32], iroha::crypto::Algorithm::Ed25519);
+            PeerId::new(key.public_key().clone())
+        })
+        .collect::<Vec<_>>();
+    let genesis = peers[..4].iter().cloned().collect::<BTreeSet<_>>();
+    let survivors = returning_seats(&peers, &genesis)?;
+    assert_eq!(
+        survivors,
+        BTreeSet::from([0, 1, 4, 5].map(|i| peers[i].clone()))
+    );
+    assert!(returning_seats(&peers[..5], &genesis).is_err());
+    Ok(())
 }
 
 fn validator_xor_escrow(
@@ -2471,22 +2549,8 @@ async fn run_custody_or_activation_scenario(
         .map(iroha_test_network::NetworkPeer::id)
         .collect::<Vec<_>>();
     let survivors = if scenario == QualificationScenario::ActivateSevenThenReturnFour {
-        // Include one consenting, newly registered operator for the nomination
-        // exit. The actual return roster still comes from the next paid election.
-        let nominee = first
-            .target
-            .iter()
-            .find(|peer| !genesis_voters.contains(*peer))
-            .ok_or_else(|| eyre!("the seven-seat election needs a new operator"))?;
-        let survivors = std::iter::once(nominee)
-            .chain(first.target.iter().filter(|peer| *peer != nominee))
-            .take(4)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        ensure!(
-            survivors.len() == 4,
-            "return election must retain four distinct seats"
-        );
+        // The actual return roster still comes from the next paid election.
+        let survivors = returning_seats(&first.target, genesis_voters)?;
         for peer in pool.difference(&survivors) {
             let owner = operators
                 .get(peer)
@@ -2872,6 +2936,17 @@ async fn run_custody_or_activation_scenario(
         .difference(&return_target)
         .next()
         .ok_or_else(|| eyre!("seven-seat committee has no departing validator"))?;
+    let mut opted_in = return_target.difference(genesis_voters);
+    let nominee = opted_in
+        .next()
+        .and_then(|peer| operators.get(peer))
+        .ok_or_else(|| eyre!("the nomination requires an opted-in returning validator"))?;
+    let reserve_validator = opted_in
+        .next()
+        .and_then(|peer| operators.get(peer))
+        .ok_or_else(|| {
+            eyre!("treasury observation requires another opted-in returning validator")
+        })?;
     let mut lifecycle = committee_staking::schedule_retained_withdrawal(
         network,
         admin,
@@ -2879,15 +2954,11 @@ async fn run_custody_or_activation_scenario(
             .get(departing)
             .ok_or_else(|| eyre!("departing seat has no real owner"))?,
         genesis_voters.contains(departing),
+        reserve_validator,
         &return_preparation,
         signed_genesis_hash,
     )
     .await?;
-    let nominee = return_target
-        .difference(genesis_voters)
-        .next()
-        .and_then(|peer| operators.get(peer))
-        .ok_or_else(|| eyre!("the nomination requires an opted-in returning validator"))?;
     let nomination = lifecycle.schedule_nomination_exit(nominee).await?;
     // The departing voter's operator double-signs while its whole bond is pending release.
     // The one candidate the election never seated lends its stopped process's transport.
@@ -2916,7 +2987,7 @@ async fn run_custody_or_activation_scenario(
         second.target.len() == 4 && second.prepared.len() == 4,
         "return attempt must prove all four target custodians"
     );
-    Box::pin(lifecycle.verify_retained_after_restart(network, &offence)).await?;
+    Box::pin(lifecycle.verify_retained_after_restart(network, &offence, &nomination)).await?;
     let second_cutoff = TARGET_LAST;
     advance_to_height(network, &first.target, second_cutoff).await?;
     let (_, return_chain) = read_on_dedicated_thread({

@@ -62,7 +62,7 @@ thread_local! {
         const { RefCell::new(Recent::new()) };
     static DEFINITIONS: RefCell<Recent<AssetDefinitionId, DefinitionText>> =
         const { RefCell::new(Recent::new()) };
-    static RETAIL_ACTIVATION_PATHS: RefCell<Recent<AssetDefinitionId, StatePath>> =
+    static RETAIL_ACTIVATION_PATHS: RefCell<Recent<AssetDefinitionId, arrayvec::ArrayString<128>>> =
         const { RefCell::new(Recent::new()) };
 }
 
@@ -123,19 +123,33 @@ pub(crate) fn definition_within<const N: usize>(definition: &AssetDefinitionId) 
 }
 
 /// Check the current overlay, including uncommitted writes and deletions.
-/// StatePath orders its borrowed strings lexicographically, so a single
-/// lower bound proves the entire prefix absent.
+/// StatePath orders its borrowed strings lexicographically. Live extrema
+/// often settle the query without constructing a bidirectional range.
 pub(super) fn has_prefix(
     state: &impl mv::storage::StorageReadOnly<StatePath, Vec<u8>>,
     prefix: &str,
 ) -> bool {
     use std::ops::Bound::{Included, Unbounded};
 
-    !state.is_empty()
-        && state
-            .range::<str>((Included(prefix), Unbounded))
-            .next()
-            .is_some_and(|(first, _)| first.as_ref().starts_with(prefix))
+    let Some((first, _)) = state.first_key_value() else {
+        return false;
+    };
+    if first.as_ref() >= prefix {
+        return first.as_ref().starts_with(prefix);
+    }
+    if let Some((last, _)) = state.last_key_value() {
+        if last.as_ref() < prefix {
+            return false;
+        }
+        if last.as_ref().starts_with(prefix) {
+            return true;
+        }
+    }
+    // Both extrema can lie outside a nonempty matching interval.
+    state
+        .range::<str>((Included(prefix), Unbounded))
+        .next()
+        .is_some_and(|(first, _)| first.as_ref().starts_with(prefix))
 }
 
 /// Look up a digest-keyed row in the current overlay. Every key produced by
@@ -154,25 +168,22 @@ pub(crate) fn lookup<'a, K: AsRef<str>>(
     state.get(key.as_ref()).map(|bytes| (key, bytes.as_slice()))
 }
 
-/// `compute(definition)` for the retail DAY activation marker path of `definition`.
-///
-/// `compute` must be the pure path constructor; its result is reused for the same
-/// definition on this thread.
-pub(crate) fn retail_activation_path(
+/// Fixed-capacity spelling of the physical activation key. Retain only the
+/// canonical lookup text, never a policy row, verdict or absence. Every read
+/// still accesses the current overlay and charges its own decoder.
+pub(super) fn retail_activation_lookup(
     definition: &AssetDefinitionId,
-    compute: impl FnOnce(&AssetDefinitionId) -> StatePath,
-) -> StatePath {
+) -> arrayvec::ArrayString<128> {
     if let Some(path) =
         RETAIL_ACTIVATION_PATHS.with(|recent| recent.borrow().lookup(|entry| entry == definition))
     {
         return path;
     }
-    let path = compute(definition);
-    RETAIL_ACTIVATION_PATHS.with(|recent| {
-        recent
-            .borrow_mut()
-            .remember(definition.clone(), path.clone())
-    });
+    let spelling =
+        iroha_data_model::asset::retail_daily_limit::retail_state_lookup_v1(definition, None);
+    let path = arrayvec::ArrayString::from(spelling.as_ref())
+        .expect("canonical activation lookup fits the fixed retail path buffer");
+    RETAIL_ACTIVATION_PATHS.with(|recent| recent.borrow_mut().remember(definition.clone(), path));
     path
 }
 
@@ -180,6 +191,42 @@ pub(crate) fn retail_activation_path(
 mod tests {
     use super::*;
     use iroha_crypto::KeyPair;
+
+    #[test]
+    fn prefix_matches_a_live_scan_across_edge_changes_and_rollback() {
+        use mv::storage::StorageReadOnly;
+
+        fn compare(rows: &impl StorageReadOnly<StatePath, Vec<u8>>) {
+            for prefix in ["", "a", "b", "b/", "b/1", "b/2", "b/9", "b0", "z", "zz"] {
+                assert_eq!(
+                    has_prefix(rows, prefix),
+                    rows.iter().any(|(k, _)| k.as_ref().starts_with(prefix)),
+                    "{prefix:?}"
+                );
+            }
+        }
+        let storage = mv::storage::Storage::<StatePath, Vec<u8>>::new();
+        let mut block = storage.block();
+        compare(&block);
+        for key in ["b/1", "b/3", "a", "z"] {
+            block.insert(key.parse().unwrap(), vec![]);
+            compare(&block);
+        }
+        for commit in [false, true] {
+            let mut tx = block.transaction();
+            for key in ["a", "b/1", "b/3", "z"] {
+                tx.remove(key.parse().unwrap());
+                compare(&tx);
+            }
+            if commit {
+                tx.apply();
+            } else {
+                drop(tx);
+            }
+            compare(&block);
+            assert_eq!(has_prefix(&block, "b/"), !commit);
+        }
+    }
 
     #[test]
     fn lookup_requires_the_exact_row_and_observes_live_overlay_changes() {
@@ -438,26 +485,22 @@ mod tests {
     #[test]
     fn retail_activation_path_is_computed_once_per_recent_definition() {
         let ids = definitions(RECENT + 2);
-        let mut computed = 0;
-        let mut path = |id: &AssetDefinitionId| -> StatePath {
-            retail_activation_path(id, |id| {
-                computed += 1;
-                iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(id)
-            })
-        };
-        let first = path(&ids[0]);
-        assert_eq!(
-            first,
-            iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(&ids[0])
-        );
-        assert_eq!(path(&ids[0]), first);
-        for id in &ids {
-            assert_eq!(
-                path(id),
-                iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(id)
-            );
+        RETAIL_ACTIVATION_PATHS.with(|recent| *recent.borrow_mut() = Recent::new());
+        let cursor = || RETAIL_ACTIVATION_PATHS.with(|recent| recent.borrow().next);
+        for (index, id) in ids.iter().enumerate() {
+            let canonical =
+                iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(id);
+            for _ in 0..2 {
+                assert_eq!(retail_activation_lookup(id).as_str(), canonical.as_ref());
+                assert_eq!(cursor(), (index + 1) % RECENT);
+            }
         }
-        // ids[0] hit once; every other definition missed once.
-        assert_eq!(computed, ids.len());
+        // The earliest definition was evicted. A new miss uses the same spelling.
+        assert_eq!(
+            retail_activation_lookup(&ids[0]).as_str(),
+            iroha_data_model::asset::retail_daily_limit::retail_state_lookup_v1(&ids[0], None)
+                .as_ref()
+        );
+        assert_eq!(cursor(), (ids.len() + 1) % RECENT);
     }
 }

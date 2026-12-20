@@ -208,7 +208,7 @@ fn supported_pairs_source() -> String {
         owners(&activate(spartan, &post_combined))
     );
     let spartan_lifecycle = activate(spartan, &post_lifecycle);
-    let selections = [
+    let mut selections = vec![
         catalog.lifecycle.clone(),
         combined,
         post_lifecycle,
@@ -216,31 +216,44 @@ fn supported_pairs_source() -> String {
         spartan_lifecycle,
         spartan_scoped,
     ];
+    // Pin both Time families, before and after Parliament. The service transition
+    // also rebinds the kernel and its bridge if they were already installed.
+    let c10 = catalog::additions::IVM_C10.module;
+    let kernel = catalog::additions::RUNTIME_LIFECYCLE.module;
+    let bridge = catalog::additions::CONTRACT_LIFECYCLE.module;
+    for index in 0..4 {
+        let root = &selections[index];
+        let registered = activate(c10, root);
+        let lifecycle = activate(kernel, root);
+        let contract = activate(bridge, &lifecycle);
+        let both = activate(kernel, &registered);
+        let all = activate(bridge, &both);
+        assert_eq!(both, activate(c10, &lifecycle));
+        assert_eq!(all, activate(c10, &contract));
+        selections.extend([registered, lifecycle, contract, both, all]);
+    }
     let mut source = String::from(
         "// Generated from the release catalog by regenerate_merged_lifecycle_supported_pairs.\n\
-         // Rows pin services, lifecycle implementation, Parliament owner and Spartan owner.\n\
-         type LifecyclePair = ([u8; 32], [u8; 32], Option<[u8; 32]>, Option<[u8; 32]>);\n\
+         // Services, native lifecycle implementation and Norito hash of all ordered bindings.\n\
+         type LifecyclePair = ([u8; 32], [u8; 32], [u8; 32]);\n\
          #[rustfmt::skip]\n\
          const SUPPORTED_LIFECYCLE_PAIRS: &[LifecyclePair] = &[\n",
     );
     for selection in &selections {
-        let owners = owners(selection).expect("complete lifecycle binding groups");
-        assert_eq!(
-            owners.parliament,
-            catalog.parliament_binding_owner(selection.services_profile)
-        );
-        if let Some(spartan) = owners.spartan {
-            assert_eq!(
-                catalog.spartan_predecessors[&owners.lifecycle].implementation,
-                spartan
-            );
-        }
+        selection.check_closure(&catalog.definitions).unwrap();
+        assert!(catalog.supports_lifecycle_bindings(selection));
+        let native = selection
+            .bindings
+            .iter()
+            .find(|binding| binding.wire_id == "iroha.set_parameter")
+            .unwrap()
+            .implementation;
+        let bindings = iroha_crypto::HashOf::try_new(&selection.bindings).unwrap();
         source.push_str(&format!(
-            "    ({:?}, {:?}, {:?}, {:?}),\n",
+            "    ({:?}, {:?}, {:?}),\n",
             selection.services_profile.0,
-            owners.lifecycle.0,
-            owners.parliament.map(|id| id.0),
-            owners.spartan.map(|id| id.0)
+            native.0,
+            bindings.as_ref(),
         ));
     }
     source.push_str("];\n");

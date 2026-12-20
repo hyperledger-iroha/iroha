@@ -69,7 +69,7 @@ use iroha_model_base::metadata::Metadata;
 use iroha_primitives::const_vec::ConstVec;
 use ivm::VMError;
 use mv::storage::{
-    Block as StorageBlock, Storage, StorageReadOnly, Transaction as StorageTransaction,
+    Block as StorageBlock, DeferredTransaction as StorageTransaction, Storage, StorageReadOnly,
     View as StorageView,
 };
 use norito::codec::{Decode, Encode};
@@ -436,11 +436,12 @@ fn hash_world_contract(entry: &IvmBytecodeEntry) -> core::result::Result<Hash, S
 /// [`IvmBytecode`]s keyed by contract hash.
 /// Stored together with usage counts so triggers sharing the same blob can be deduplicated.
 type TriggerContractStore = Storage<HashOf<IvmBytecode>, IvmBytecodeEntry>;
-type TriggerContractStoreTransaction<'block> =
-    StorageTransaction<'block, HashOf<IvmBytecode>, IvmBytecodeEntry>;
+type TriggerContractStoreTransaction<'block, 'set> =
+    StorageTransaction<'block, 'set, HashOf<IvmBytecode>, IvmBytecodeEntry>;
 type TriggerContractStoreView<'set> = StorageView<'set, HashOf<IvmBytecode>, IvmBytecodeEntry>;
 type ActiveTriggerIdStore = Storage<TriggerId, ()>;
-type ActiveTriggerIdStoreTransaction<'block> = StorageTransaction<'block, TriggerId, ()>;
+type ActiveTriggerIdStoreTransaction<'block, 'set> =
+    StorageTransaction<'block, 'set, TriggerId, ()>;
 type ActiveTriggerIdStoreView<'set> = StorageView<'set, TriggerId, ()>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -508,6 +509,9 @@ impl DataTriggerIndex {
         triggers: &impl StorageReadOnly<TriggerId, LoadedAction<DataEventFilter>>,
     ) -> Self {
         let mut index = Self::default();
+        if triggers.is_empty() {
+            return index;
+        }
         for (id, action) in triggers.iter() {
             index.insert(id, &action.filter);
         }
@@ -1715,7 +1719,7 @@ mod merge_write_set_tests {
     }
 }
 /// Trigger set for transaction's aggregated changes
-pub struct SetTransaction<'block> {
+pub struct SetTransaction<'block, 'set> {
     lifecycle_block_work: &'block std::cell::Cell<lifecycle_journal::LifecycleWorkBudget>,
     /// Enabled only by the committed lifecycle services selection (or test admission).
     lifecycle_journal: Option<lifecycle_journal::LifecycleJournal>,
@@ -1738,26 +1742,27 @@ pub struct SetTransaction<'block> {
     /// Deterministic, transaction-local postings for bounded data-event matching.
     data_trigger_index: DataTriggerIndex,
     /// Triggers using [`DataEventFilter`]
-    data_triggers: StorageTransaction<'block, TriggerId, LoadedAction<DataEventFilter>>,
+    data_triggers: StorageTransaction<'block, 'set, TriggerId, LoadedAction<DataEventFilter>>,
     /// Triggers using [`PipelineEventFilterBox`]
-    pipeline_triggers: StorageTransaction<'block, TriggerId, LoadedAction<PipelineEventFilterBox>>,
+    pipeline_triggers:
+        StorageTransaction<'block, 'set, TriggerId, LoadedAction<PipelineEventFilterBox>>,
     /// Triggers using [`TimeEventFilter`]
-    time_triggers: StorageTransaction<'block, TriggerId, LoadedAction<TimeEventFilter>>,
+    time_triggers: StorageTransaction<'block, 'set, TriggerId, LoadedAction<TimeEventFilter>>,
     /// Triggers using [`ExecuteTriggerEventFilter`]
     by_call_triggers:
-        StorageTransaction<'block, TriggerId, LoadedAction<ExecuteTriggerEventFilter>>,
+        StorageTransaction<'block, 'set, TriggerId, LoadedAction<ExecuteTriggerEventFilter>>,
     /// Trigger ids with type of events they process
-    ids: StorageTransaction<'block, TriggerId, TriggeringEventType>,
+    ids: StorageTransaction<'block, 'set, TriggerId, TriggeringEventType>,
     /// Active data trigger ids.
-    active_data_trigger_ids: ActiveTriggerIdStoreTransaction<'block>,
+    active_data_trigger_ids: ActiveTriggerIdStoreTransaction<'block, 'set>,
     /// Active pipeline trigger ids.
-    active_pipeline_trigger_ids: ActiveTriggerIdStoreTransaction<'block>,
+    active_pipeline_trigger_ids: ActiveTriggerIdStoreTransaction<'block, 'set>,
     /// Active time trigger ids.
-    active_time_trigger_ids: ActiveTriggerIdStoreTransaction<'block>,
+    active_time_trigger_ids: ActiveTriggerIdStoreTransaction<'block, 'set>,
     /// Active by-call trigger ids.
-    active_by_call_trigger_ids: ActiveTriggerIdStoreTransaction<'block>,
+    active_by_call_trigger_ids: ActiveTriggerIdStoreTransaction<'block, 'set>,
     /// Original [`IvmBytecode`]s by [`TriggerId`] for querying purposes.
-    contracts: TriggerContractStoreTransaction<'block>,
+    contracts: TriggerContractStoreTransaction<'block, 'set>,
 }
 /// Consistent point in time view of the [`Set`]
 pub struct SetView<'set> {
@@ -2576,7 +2581,7 @@ macro_rules! impl_set_ro {
     )*};
 }
 impl_set_ro! {
-    SetBlock<'_>, SetTransaction<'_>, SetView<'_>
+    SetBlock<'_>, SetTransaction<'_, '_>, SetView<'_>
 }
 impl Set {
     /// Retain inert original slots before acquiring any trigger writer.
@@ -2671,7 +2676,7 @@ impl Set {
         removed
     }
 }
-impl SetBlock<'_> {
+impl<'set> SetBlock<'set> {
     /// Scheduled deadline from the exact original parent, before this block's mutations.
     pub(crate) fn scheduled_progress_before_block_ms(
         &self,
@@ -2686,8 +2691,9 @@ impl SetBlock<'_> {
             next_height,
         )
     }
-    /// Create struct to apply transaction's changes
-    pub fn transaction(&mut self) -> SetTransaction<'_> {
+    /// Admit all ten stores in order. Read-only slots borrow the original
+    /// block writers. Each first edit opens its own rollback journal.
+    pub fn transaction(&mut self) -> SetTransaction<'_, 'set> {
         let data_trigger_index = DataTriggerIndex::from_triggers(&self.data_triggers);
         let fields = self.fields.as_mut().expect("original trigger block fields");
         SetTransaction {
@@ -2699,16 +2705,16 @@ impl SetBlock<'_> {
             registration_generations: BTreeMap::new(),
             data_trigger_eligibility_generations: BTreeMap::new(),
             data_trigger_index,
-            data_triggers: fields.data_triggers.transaction(),
-            pipeline_triggers: fields.pipeline_triggers.transaction(),
-            time_triggers: fields.time_triggers.transaction(),
-            by_call_triggers: fields.by_call_triggers.transaction(),
-            ids: fields.ids.transaction(),
-            active_data_trigger_ids: fields.active_data_trigger_ids.transaction(),
-            active_pipeline_trigger_ids: fields.active_pipeline_trigger_ids.transaction(),
-            active_time_trigger_ids: fields.active_time_trigger_ids.transaction(),
-            active_by_call_trigger_ids: fields.active_by_call_trigger_ids.transaction(),
-            contracts: fields.contracts.transaction(),
+            data_triggers: fields.data_triggers.deferred_transaction(),
+            pipeline_triggers: fields.pipeline_triggers.deferred_transaction(),
+            time_triggers: fields.time_triggers.deferred_transaction(),
+            by_call_triggers: fields.by_call_triggers.deferred_transaction(),
+            ids: fields.ids.deferred_transaction(),
+            active_data_trigger_ids: fields.active_data_trigger_ids.deferred_transaction(),
+            active_pipeline_trigger_ids: fields.active_pipeline_trigger_ids.deferred_transaction(),
+            active_time_trigger_ids: fields.active_time_trigger_ids.deferred_transaction(),
+            active_by_call_trigger_ids: fields.active_by_call_trigger_ids.deferred_transaction(),
+            contracts: fields.contracts.deferred_transaction(),
         }
     }
     /// Publish all original trigger journals before retiring any one journal.
@@ -2746,7 +2752,7 @@ impl TriggeringEventFilter for DataEventFilter {}
 impl TriggeringEventFilter for PipelineEventFilterBox {}
 impl TriggeringEventFilter for TimeEventFilter {}
 impl TriggeringEventFilter for ExecuteTriggerEventFilter {}
-impl<'block> SetTransaction<'block> {
+impl<'block, 'set> SetTransaction<'block, 'set> {
     /// Count distinct keys touched in each persistent trigger store by this child.
     #[cfg(test)]
     pub(crate) fn family_write_touch_count_for_testing(&self) -> usize {
@@ -2873,7 +2879,7 @@ impl<'block> SetTransaction<'block> {
         .then_some(generation)
     }
     fn set_active_id(
-        active_ids: &mut ActiveTriggerIdStoreTransaction<'block>,
+        active_ids: &mut ActiveTriggerIdStoreTransaction<'block, 'set>,
         id: &TriggerId,
         active: bool,
     ) {
@@ -3194,7 +3200,7 @@ impl<'block> SetTransaction<'block> {
         &mut self,
         trigger: SpecializedTrigger<F>,
         event_type: TriggeringEventType,
-        map: impl FnOnce(&mut Self) -> &mut StorageTransaction<'block, TriggerId, LoadedAction<F>>,
+        map: impl FnOnce(&mut Self) -> &mut StorageTransaction<'block, 'set, TriggerId, LoadedAction<F>>,
     ) -> Result<bool> {
         let SpecializedTrigger {
             id: trigger_id,
@@ -3444,8 +3450,8 @@ impl<'block> SetTransaction<'block> {
     ///
     /// Returns `true` if trigger was removed and `false` otherwise.
     fn remove_from<F: mv::Value + EventFilter>(
-        contracts: &mut TriggerContractStoreTransaction<'block>,
-        triggers: &mut StorageTransaction<'block, TriggerId, LoadedAction<F>>,
+        contracts: &mut TriggerContractStoreTransaction<'block, 'set>,
+        triggers: &mut StorageTransaction<'block, 'set, TriggerId, LoadedAction<F>>,
         trigger_id: TriggerId,
         journal: Option<(
             &mut lifecycle_journal::LifecycleJournal,
@@ -3618,10 +3624,10 @@ impl<'block> SetTransaction<'block> {
     /// Remove actions with zero execution count from `triggers`
     fn remove_zeros<F: mv::Value + EventFilter>(
         removed: &mut Vec<TriggerId>,
-        ids: &mut StorageTransaction<'block, TriggerId, TriggeringEventType>,
-        active_ids: &mut ActiveTriggerIdStoreTransaction<'block>,
-        contracts: &mut TriggerContractStoreTransaction<'block>,
-        triggers: &mut StorageTransaction<'block, TriggerId, LoadedAction<F>>,
+        ids: &mut StorageTransaction<'block, 'set, TriggerId, TriggeringEventType>,
+        active_ids: &mut ActiveTriggerIdStoreTransaction<'block, 'set>,
+        contracts: &mut TriggerContractStoreTransaction<'block, 'set>,
+        triggers: &mut StorageTransaction<'block, 'set, TriggerId, LoadedAction<F>>,
     ) {
         let mut to_remove: Vec<TriggerId> = triggers
             .iter()
@@ -4931,7 +4937,11 @@ mod dto_tests {
         });
         let copied = copied.unwrap().unwrap();
         let exact = usage.total_allocated_bytes();
-        assert!(exact > source.trigger_id().unwrap().name().as_ref().len());
+        // The 50-byte authority commitment is inline. Only the long trigger
+        // name needs independent storage in this filter.
+        let name = source.trigger_id().unwrap().name();
+        assert_eq!(exact, name.admission_clone_layout().unwrap().size());
+        assert_eq!(exact, name.as_ref().len());
         assert_eq!(norito::encode_canonical(&copied).unwrap(), original);
         let exact_copy = with_decode_limits_measured(limits(exact), || {
             BorrowedTriggerFilter::ExecuteTrigger(&source).try_own_without_staging()

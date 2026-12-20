@@ -41,6 +41,10 @@ pub(super) struct QuantityCommitmentJournal {
 }
 
 impl QuantityCommitmentJournal {
+    pub(super) fn plan_appends(&mut self, count: usize, scratch: &AllocationBudget) {
+        self.entries.plan_appends(count, scratch);
+    }
+
     pub(super) fn unsupported(&mut self, issue: CoverageGap) {
         if self.unsupported.is_none() {
             self.unsupported = Some(issue);
@@ -189,13 +193,32 @@ impl PreparedQuantityJournal {
         }
         let mut frame = None;
         for kind in kinds.clone() {
+            let kind = kind?;
             let ordinal = commitment.count();
+            // The caller froze a singleton before validation. Reuse only a complete
+            // match for the actual rollback-local prefix. Write and capacity permits
+            // below are always computed from the validated live operation.
+            if kinds.len() == 1
+                && ordinal == before.as_ref().map_or(0, |c| c.count())
+                && let Some((next, bytes)) = state.block_fastpq_quantity_candidate.prepared_step(
+                    state.current_entrypoint_index,
+                    before,
+                    context,
+                    authority_digest,
+                    authorization_context,
+                    kind,
+                )
+            {
+                commitment = next;
+                frame = Some(MeasuredQuantityFrame { ordinal, bytes });
+                continue;
+            }
             let measured = commitment
                 .append_measured(FastpqExecutionEffectRefV1 {
                     ordinal,
                     authority_digest,
                     authorization_context,
-                    kind: kind?.commitment_input(),
+                    kind: kind.commitment_input(),
                 })
                 .map_err(|_| PrepareError::Unsupported(QuantityCaptureIssue::InvalidFacts))?;
             if kinds.len() == 1 {

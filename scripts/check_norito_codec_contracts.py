@@ -361,14 +361,23 @@ def validate_framed_child(sources: dict[str, str], child: Function) -> Function:
             "encoding.framed_child_single_emission")
     require("iflengths.next>=lengths.used{returnNone;}letlen=lengths.entries[lengths.next];lengths.next+=1;Some(len)" in scratch
             and "ifself.rejected_write||field.used==usize::MAX||measured.is_some_and(|len|field.used.checked_sub(start)!=Some(len)){self.rejected_write=true;returnErr(Error::LengthMismatch);}" in scratch
-            and re.search(r"ifmeasured\.is_none\(\)\{field\.\w+\(at,reserved,compact\)\?;\}", scratch) is not None,
+            and re.search(r"field\.\w+\(compact,measured\)\?;letstart=field\.used;value\.serialize\(self\)\?;", scratch) is not None
+            and "letEncoderSink::Scratch(field)=&self.sinkelse{returnErr(Error::LengthMismatch);};" in scratch,
             "encoding.scratch_child_exact_fill")
     after_child = child.code.rsplit("value.serialize(self)?;", 1)[1]
     require(after_child.startswith("ifself.rejected_write{returnErr(Error::LengthMismatch);}"), "encoding.framed_child_rejects_overrun")
-    patch_call = re.search(r"EncoderSink::Buffer\(buffer\)=>(\w+)\(buffer,prefix_at,reserved,compact\)\?", after_child)
-    require(patch_call is not None, "encoding.framed_child_patches_written_length")
-    patch = operation(sources, ENCODER, patch_call.group(1))
-    require(".filter(|body_at|*body_at<=buffer.len())" in patch.code and "letlength=buffer.len()-body_at;" in patch.code, "encoding.prefix_patch_uses_written_length")
+    # Both destinations must patch the observed extent with the same operation.
+    patch_call = re.search(r"self\.(\w+)\(body_at,compact\)\?;", after_child)
+    require(patch_call is not None
+            and "if!matches!(self.sink,EncoderSink::Buffer(_)){returnErr(Error::LengthMismatch);}" in after_child[:patch_call.start()]
+            and re.search(r"EncoderSink::Buffer\(buffer\)=>\{\w+\(buffer,compact\);buffer\.len\(\)\}", child.code) is not None
+            and f"ifmeasured.is_none(){{self.{patch_call.group(1)}(start,compact)?;}}" in scratch,
+            "encoding.framed_child_patches_written_length")
+    patch = operation(sources, ENCODER, patch_call.group(1)).code
+    require("EncoderSink::Buffer(buffer)=>buffer.as_mut_slice()" in patch
+            and "EncoderSink::Scratch(field)=>&mutfield.bytes[..field.used]" in patch
+            and "letlength=bytes.len().checked_sub(body_at).ok_or(Error::LengthMismatch)?;" in patch,
+            "encoding.prefix_patch_uses_written_length")
     count = re.search(r"EncoderSink::Counting\(counter\)=>\{letstart=counter\.len;self\.(\w+)\(value,start,compact\)\?;ifcompact\{tls\.\w+\(\);\}returnOk\(\(\)\);\}", child.code)
     require(count is not None, "encoding.framed_child_counts_counted_length")
     counted = operation(sources, ENCODER, count.group(1)).code
@@ -448,7 +457,10 @@ def validate_encoding(sources: dict[str, str]) -> None:
             and appended.code.endswith(f"writer.{commit.name}(start,payload_end,&header,padding)")
             and commit.code.startswith(f"ifself.{in_place.name}().is_none_or(|bytes|bytes.len()<payload_end){{returnErr(Error::NonCanonicalEncoding);}}"),
             "encoding.frame_in_place_rechecks_destination")
-    require(".filter(|&n|n<=field.bytes.len())else{field.used=usize::MAX;returnErr(Error::LengthMismatch);}" in commit.code
+    capacity = re.search(r"letend=field\.(\w+)\(super::Header::SIZE\.saturating_add\(padding\)\)\?;", commit.code)
+    require(capacity is not None, "encoding.frame_in_place_commits_written_extent")
+    bounds = operation(sources, ENCODER, capacity.group(1)).code
+    require("self.used.checked_add(additional).filter(|&end|end<=self.bytes.len())else{self.used=usize::MAX;returnErr(Error::LengthMismatch);}" in bounds
             and "header.write(head)?;zeros.fill(0);field.used=end;" in commit.code
             and "EncoderSink::Buffer(buffer)=>&mut**buffer,_=>returnErr(Error::NonCanonicalEncoding)," in commit.code
             and "header.write(&mut*buffer)?;" in commit.code
@@ -551,6 +563,7 @@ RUNTIME_CONTRACTS = {
         "trusted_counting_measured_bytes_still_respect_an_active_bound",
         "actual_nested_frame_still_rejects_same_length_checksum_drift",
         "immutable_field_scratch_backpatches_after_the_preorder_table_is_full",
+        "nested_prefixes_use_the_written_length_in_buffers_and_scratch",
         "immutable_stream_stages_unrecorded_siblings_and_retries_large_values",
         "repeated_immutable_stream_checks_nested_and_spilled_lengths",
         "repeated_immutable_stream_declines_a_warm_plan_under_bounded_work",

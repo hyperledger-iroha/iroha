@@ -375,10 +375,6 @@ async fn pipeline_preflight_handler_returns_typed_norito_when_requested() {
             .ivm_max_cycles_upper_bound
             .get()
     );
-    assert_eq!(
-        payload.pipeline.ivm_admission_cycle_limit,
-        app.state.ivm_admission_cycle_limit().get()
-    );
 }
 #[tokio::test]
 async fn pipeline_status_global_read_evicts_stale_queued_cache() {

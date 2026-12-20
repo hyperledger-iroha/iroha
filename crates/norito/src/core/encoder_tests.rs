@@ -488,6 +488,45 @@ fn unbounded_bytes_before_between_and_after_scopes_do_not_shift_limits() {
 }
 
 #[test]
+fn mixed_writes_preserve_exact_offsets_across_internal_destinations() {
+    struct Mixed;
+    impl SerializePayload for Mixed {
+        fn serialize(&self, dst: &mut Encoder<'_>) -> Result<(), Error> {
+            assert_eq!(dst.write(b"a")?, 1);
+            dst.with_exact_length(4, |dst| {
+                assert_eq!(dst.write(b"bc")?, 2);
+                dst.write_all(b"de")?;
+                dst.write_all(&[])?;
+                dst.flush()?;
+                Ok(())
+            })?;
+            dst.write_all(b"f")?;
+            Ok(())
+        }
+    }
+
+    let expected = b"abcdef";
+    let mut buffer = Vec::new();
+    serialize_to_buffer(&Mixed, &mut buffer).unwrap();
+    assert_eq!(buffer, expected);
+    assert_eq!(encoded_payload_len(&Mixed).unwrap(), expected.len());
+    let (result, comparison) = Encoder::compare_against(expected, |dst| Mixed.serialize(dst));
+    assert!(comparison.finish_exact(result).is_ok());
+
+    let mut scratch = [0; 6];
+    assert_eq!(
+        Encoder::try_scratch(&Mixed, &mut scratch).unwrap(),
+        Some((6, false))
+    );
+    assert_eq!(&scratch, expected);
+    assert!(
+        Encoder::try_scratch(&Mixed, &mut scratch[..4])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn unbounded_writer_delegation_resumes_after_scoped_partial_accounting() {
     #[derive(Default)]
     struct Specialized {
@@ -516,6 +555,7 @@ fn unbounded_writer_delegation_resumes_after_scoped_partial_accounting() {
     encoder.write_all(b"before").unwrap();
     encoder
         .with_exact_length(2, |e| {
+            e.write_all(&[])?;
             e.write_all(b"AB")?;
             Ok(())
         })
@@ -1155,6 +1195,63 @@ fn immutable_field_scratch_backpatches_after_the_preorder_table_is_full() {
 }
 
 #[test]
+fn nested_prefixes_use_the_written_length_in_buffers_and_scratch() {
+    struct Inner<'a>(WireLayout, &'a [u8]);
+    impl SerializePayload for Inner<'_> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            let _layout = WireLayoutGuard::enter(self.0);
+            write_len_prefixed(writer, &Bytes(self.1))
+        }
+    }
+    struct Outer<'a>(Inner<'a>);
+    impl SerializePayload for Outer<'_> {
+        fn serialize(&self, writer: &mut Encoder<'_>) -> Result<(), Error> {
+            writer.write_all(&[0x42])?;
+            write_fixed_len_prefixed(writer, &self.0)
+        }
+    }
+
+    // The outer length includes any bytes added while widening the inner prefix.
+    for (len, varint) in [
+        (0, &[0][..]),
+        (1, &[1]),
+        (127, &[0x7f]),
+        (128, &[0x80, 1]),
+        (16_383, &[0xff, 0x7f]),
+        (16_384, &[0x80, 0x80, 1]),
+    ] {
+        let body: Vec<_> = (0..len).map(|i| i as u8).collect();
+        let fixed = (len as u64).to_le_bytes();
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let prefix = if layout == WireLayout::Fixed {
+                &fixed[..]
+            } else {
+                varint
+            };
+            let outer = ((prefix.len() + len) as u64).to_le_bytes();
+            let expected = [&[0x42][..], &outer, prefix, &body].concat();
+            let value = Outer(Inner(layout, &body));
+            let mut out = Vec::new();
+            serialize_to_buffer(&value, &mut out).unwrap();
+            assert_eq!(out, expected);
+
+            let n = expected.len();
+            let mut scratch = vec![0xa5; n + 1];
+            // For a wide varint, the body fits but the final prefix does not.
+            assert_eq!(
+                Encoder::try_scratch(&value, &mut scratch[..n - 1]).unwrap(),
+                None
+            );
+            assert_eq!(scratch[n - 1], 0xa5);
+            let result = Encoder::try_scratch(&value, &mut scratch[..n]).unwrap();
+            assert_eq!(result, Some((n, layout != WireLayout::Fixed)));
+            assert_eq!(&scratch[..n], expected);
+            assert_eq!(scratch[n], 0xa5);
+        }
+    }
+}
+
+#[test]
 fn scratch_matches_bare_compact_at_prefix_boundaries_and_restores_the_layout() {
     use crate::codec::{encode_adaptive, encode_adaptive_into_scratch};
     let _layout = WireLayoutGuard::enter(WireLayout::Dense);
@@ -1215,6 +1312,7 @@ fn unmetered_root_copy_keeps_exact_capacity_and_allocation_charges() {
     assert!(unmetered_encode_root());
     {
         let _depth = EncodeValueDepthGuard::enter().unwrap();
+        assert!(!at_encode_value_root());
         assert!(!unmetered_encode_root());
     }
     for bytes in [&[][..], &[5, 6, 7][..], &[0xaa; 141][..]] {
@@ -1224,6 +1322,7 @@ fn unmetered_root_copy_keeps_exact_capacity_and_allocation_charges() {
     }
     with_decode_limits_scope(DecodeLimits::new(64, 64, 64, 3, 64), || {
         assert!(!unmetered_encode_root());
+        assert!(at_encode_value_root());
         assert_eq!(copy_encoded_bytes(&[1, 2, 3]).unwrap(), [1, 2, 3]);
         assert!(copy_encoded_bytes(&[4]).is_err());
     });

@@ -332,7 +332,7 @@ RULES = {
                     height, reason: format!($missing_message:literal), },);
             }
             let block = wtx.parameters.get().block();
-            super::lifecycle_support::selected_output_support(wtx.runtime_selection.get(),
+            super::lifecycle_support::selected_output_support(&*wtx,
                 block.execution_output(), block.fastpq_source(),)
                 .map_err(|reason| crate::state::StateStorageAdmissionError::UnsupportedRuntime {
                     height, reason },)?;
@@ -382,6 +382,19 @@ def native_checks():
                      + f"${label}_log:literal); return false; }}")
         guards.append(success)
 
+    parts.append("""
+        match crate::governance::parliament_anonymous::ballot_capacity::installation_lapse(
+            &*wtx, &current, &applied.selection, height $(,)?) {
+            Ok(None) => {} $(,)?
+            Ok(Some(reason)) => {
+                iroha_logger::warn!(change_set = %id, %reason, $ballot_capacity_log:literal);
+                return false;
+            } $(,)?
+            Err(original) => { support_refusal = Some(original); return false; } $(,)?
+        }
+    """)
+    names.append("ballotCapacity")
+    guards.append("n .ballotCapacity")
     parts.append("""
         if !crate::smartcontracts::isi::sccp::risk::preserves_obligations(&*wtx, &applied.selection) {
             iroha_logger::warn!(change_set = %id, $sccp_accounting_log:literal); return false; }
@@ -706,6 +719,9 @@ structure Observations where
   migration : Bool
   sccpVerifiers : Bool
   stranded : Option Nat
+  /-- Release support followed by the first native call, installation_lapse. A local
+  refusal from either sets support_refusal. On a conclusive call, native .ballotCapacity
+  is true for Ok(None) (including no installation) and false for Ok(Some(reason)). -/
   support : Support
   native : NativeCheck → Bool
   /-- All three fallible activated-branch World writes return successfully. -/
@@ -733,7 +749,7 @@ def apply (s : Store) (r : Record) (x : Observations) : Option Candidate := do
 def common (x : Observations) : Bool :=
   x.capacity && x.transitions && x.migration && x.sccpVerifiers && x.stranded.{convert("absence", option)}
 
-/-- A missing definition or an encoding refusal stops this node before any row writes.
+/-- A missing definition or a local refusal stops this node before any row writes.
 Only a supported selection reaches the native filter. -/
 def filterRelease (x : Observations) (candidate : Option Candidate) : Option (Option Candidate) :=
   match candidate with

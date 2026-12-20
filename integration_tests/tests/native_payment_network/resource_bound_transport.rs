@@ -4,7 +4,6 @@ use super::*;
 use iroha_core::kura::{BlockIndex, BlockStore, Kura};
 use iroha_data_model::block::BlockHeader;
 use iroha_test_network::NetworkPeer;
-use std::{fs, fs::File, io::Read, os::unix::fs::MetadataExt as _, path::Path};
 
 #[path = "../nexus/atomic_private_settlement_transport.rs"]
 mod observations;
@@ -22,33 +21,6 @@ pub(super) fn processes(
                 .ok_or_else(|| eyre!("original process absent"))
         })
         .collect()
-}
-
-fn log_prefix(path: &Path) -> Result<Vec<u8>> {
-    let before = fs::symlink_metadata(path)?;
-    ensure!(
-        before.is_file() && !before.file_type().is_symlink() && before.len() <= 64 * 1024 * 1024
-    );
-    let mut file = File::open(path)?;
-    let opened = file.metadata()?;
-    ensure!(before.dev() == opened.dev() && before.ino() == opened.ino());
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(before.len())
-        .read_to_end(&mut bytes)?;
-    let current = fs::symlink_metadata(path)?;
-    ensure!(
-        bytes.len() as u64 == before.len()
-            && file.metadata()?.len() >= before.len()
-            && current.dev() == before.dev()
-            && current.ino() == before.ino()
-    );
-    if let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') {
-        bytes.truncate(end + 1);
-    } else {
-        bytes.clear();
-    }
-    Ok(bytes)
 }
 
 pub(super) fn verify_rows(
@@ -104,29 +76,26 @@ pub(super) fn verify_rows(
         width: usize::from(layout.data_shards) + usize::from(layout.parity_shards),
         stripes: shape.stripe_count(),
     };
-    let snapshot = network
-        .startup_snapshot()
-        .into_iter()
-        .find(|s| s.mnemonic == peer.mnemonic())
-        .ok_or_else(|| eyre!("process snapshot absent"))?;
-    ensure!(snapshot.is_running);
-    let stdout = snapshot
-        .logs
-        .stdout_log
-        .as_ref()
+    let live = peer
+        .live_log_run()
+        .ok_or_else(|| eyre!("live process absent"))?;
+    let stdout = peer
+        .latest_stdout_log_path()
         .ok_or_else(|| eyre!("stdout absent"))?;
-    let stderr = snapshot
-        .logs
-        .stderr_log
-        .as_ref()
+    let stderr = peer
+        .latest_stderr_log_path()
         .ok_or_else(|| eyre!("stderr absent"))?;
-    observations::current_run_log(
+    let run = observations::current_run_log(
         &network.env_dir().join(peer.mnemonic()),
-        snapshot.logs.stderr_run_id,
-        stdout,
-        stderr,
+        Some(live),
+        &stdout,
+        &stderr,
     )?;
-    let observed = observations::verify(&log_prefix(stdout)?, &expected)?;
+    let (_, observed) = observations::verify_live(&stdout, &expected, || false)?;
+    ensure!(
+        peer.is_running() && peer.live_log_run() == Some(run),
+        "peer run changed during row verification"
+    );
     if !expected.local_is_author {
         ensure!(
             observed.admitted_rows >= expected.k * expected.stripes,
@@ -147,7 +116,13 @@ pub(super) fn verify_cold_stores(
     deadline: Instant,
 ) -> Result<()> {
     let authenticated = authenticate_signed_genesis_v1(genesis, pins)?;
-    for peer in network.validators() {
+    let initial = SumeragiFinalityVerifier::new(
+        authenticated.block(),
+        &pins.chain_id,
+        authenticated.validators().to_vec(),
+    )?;
+    ensure!(initial.authenticated_height().is_none());
+    read_pairs(network.validators(), deadline, |_, peer| {
         ensure!(!peer.is_running(), "inspect the original closed store only");
         let mut store =
             BlockStore::open_read_only(Kura::canonical_storage_path(&peer.kura_store_dir()))?;
@@ -155,7 +130,7 @@ pub(super) fn verify_cold_stores(
             store.read_index_count()? == 3,
             "maximum carrier recovery must preserve the final tip"
         );
-        let mut trusted = verifier(genesis, pins)?;
+        let mut trusted = initial.clone();
         let mut stored_proof =
             |height: u64, block_header: BlockHeader| -> Result<SumeragiFinalityProof> {
                 ensure!(Instant::now() < deadline);
@@ -198,8 +173,9 @@ pub(super) fn verify_cold_stores(
                 "Kura must retain the successful/rejected distinction"
             );
         }
-    }
-    ensure!(Instant::now() < deadline);
+        Ok(())
+    })?;
+    ensure!(initial.authenticated_height().is_none());
     Ok(())
 }
 

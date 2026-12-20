@@ -46,44 +46,61 @@ export class ToriiDataModelMismatchError extends Error {
  * failed request is reported to the caller and probed again next time, so a
  * transient failure or a node upgrade never leaves the client unusable.
  */
-export function ensureNodeDataModelCompatibility(state, fetchCapabilities) {
-  const expected = EXPECTED_DATA_MODEL_VERSION;
-  if (state.dataModelValidation.status === "matched") {
-    return;
-  }
-  if (state.dataModelValidationPromise) {
-    return state.dataModelValidationPromise;
-  }
-  const promise = (async () => {
-    let capabilities;
-    try {
-      capabilities = await fetchCapabilities();
-    } catch (error) {
-      if (error instanceof ValidationError) {
-        // Torii answered, but its advert does not carry a usable data-model version.
-        state.dataModelValidation = { status: "mismatched", actual: null };
-        throw new ToriiDataModelMismatchError(expected, null, error);
+export function ensureNodeDataModelCompatibility(state, fetchCapabilities, signal, subscribeAbort) {
+  if (state.matched) return;
+  const waiter = Promise.withResolvers();
+  let probe;
+  if (signal) {
+    let cancelledDuringRegistration = false;
+    waiter.unsubscribe = subscribeAbort(signal, (reason) => {
+      waiter.reject(reason);
+      if (!probe) {
+        cancelledDuringRegistration = true;
+        return;
       }
-      throw error;
-    }
-    const actual = capabilities.dataModelVersion;
-    if (actual !== expected) {
-      state.dataModelValidation = { status: "mismatched", actual };
-      throw new ToriiDataModelMismatchError(expected, actual);
-    }
-    state.dataModelValidation = { status: "matched", actual };
-  })();
-  state.dataModelValidationPromise = promise;
-  promise
-    .finally(() => {
-      if (state.dataModelValidationPromise === promise) {
-        state.dataModelValidationPromise = null;
+      probe.waiters.delete(waiter);
+      if (probe.waiters.size === 0 && state.probe === probe) {
+        // Detach before aborting. Even a synchronous retry must get a fresh probe.
+        state.probe = null;
+        probe.controller.abort(reason);
       }
-    })
-    .catch(() => {
-      // Avoid unhandled rejections from the cleanup chain.
     });
-  return promise;
+    if (cancelledDuringRegistration) {
+      waiter.unsubscribe();
+      return waiter.promise;
+    }
+  }
+  // A signal-like object's listener registration may itself start a submission.
+  // Select the shared probe only after registration so neither waiter is orphaned.
+  probe = state.probe ?? { controller: new AbortController(), waiters: new Set() };
+  probe.waiters.add(waiter);
+  if (!state.probe) {
+    state.probe = probe;
+    void runCapabilityProbe(state, probe, fetchCapabilities);
+  }
+  return waiter.promise;
+}
+
+async function runCapabilityProbe(state, probe, fetchCapabilities) {
+  try {
+    const capabilities = await fetchCapabilities(probe.controller.signal);
+    const actual = capabilities.dataModelVersion;
+    // A delegated read may ignore cancellation and finish after its replacement.
+    if (state.probe !== probe) return;
+    if (actual !== EXPECTED_DATA_MODEL_VERSION) {
+      throw new ToriiDataModelMismatchError(EXPECTED_DATA_MODEL_VERSION, actual);
+    }
+    state.matched = true;
+    for (const waiter of probe.waiters) waiter.resolve();
+  } catch (error) {
+    const failure = error instanceof ValidationError
+      ? new ToriiDataModelMismatchError(EXPECTED_DATA_MODEL_VERSION, null, error)
+      : error;
+    for (const waiter of probe.waiters) waiter.reject(failure);
+  } finally {
+    if (state.probe === probe) state.probe = null;
+    for (const waiter of probe.waiters) waiter.unsubscribe?.();
+  }
 }
 
 /** Check the two positive integer fields of Torii's NodeCapabilitiesResponse before use. */

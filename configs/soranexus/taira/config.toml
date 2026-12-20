@@ -102,8 +102,8 @@ allowed_origins = [
   "https://mibank.soramitsu.io",
   "https://explorer-bpng.soramitsu.io",
   "https://bokolo-explorer.soramitsu.io",
-  # SORA CARS on SoraFS; each release has its own CID host origin.
-  "https://bafyr6ihjtvfsyx5nieck2hieoofa677c62drdrmhsoskvphpvpzstnjlf4.sorafs.taira.sora.org",
+  # SORA CARS November 10 game release. The retained asset CID needs no Torii access.
+  "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org",
 ]
 allowed_methods = ["GET", "POST", "DELETE", "OPTIONS"]
 allowed_headers = [

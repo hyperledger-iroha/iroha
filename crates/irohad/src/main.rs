@@ -41,7 +41,7 @@ mod runtime_provider_broker;
 /// Deployment-owned runtime-provider registry boundary for the standard launcher.
 pub mod runtime_provider_registry;
 /// In-node SCCP keeper with a node-generated keeper key.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[path = "sccp_keeper.rs"]
 mod sccp_keeper;
 mod sccp_staking_policy;
@@ -4740,7 +4740,7 @@ impl Iroha {
         }
         // The SCCP keeper is a supervised task of its own and never aborts the node: its
         // public RPC delays neither block production nor any other task.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if !emergency_fast
             && let Some(child) = sccp_keeper::start(
                 Arc::clone(&state),

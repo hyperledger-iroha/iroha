@@ -13,7 +13,7 @@ pub(super) fn capture(
     output: &Path,
 ) -> Result<()> {
     let bytes = artifact(false)?;
-    let prepared = ivm::prepare_contract_for_profile(bytes.into(), IvmProfileId::BASELINE_ABI_V1)?;
+    let prepared = ivm::prepare_contract_for_profile(bytes.into(), IvmProfileId::C10_ABI_V1)?;
     let authority = AccountId::new(key.public_key().clone());
     let view = chain.state().view();
     let alias = &view

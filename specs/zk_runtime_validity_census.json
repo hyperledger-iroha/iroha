@@ -1618,14 +1618,14 @@
     }
    ],
    "sites": [
-    ["crates/iroha_core/src/executor.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 2],
+    ["crates/iroha_core/src/executor.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 1],
     ["crates/iroha_core/src/executor.rs", "node_policy_read", "pipeline.quarantine_tx_max_gas", 1],
     ["crates/iroha_core/src/executor_execution_effects.rs", "node_policy_read", "pipeline.overlay_max_bytes", 1],
     ["crates/iroha_core/src/executor_execution_effects.rs", "node_policy_read", "pipeline.overlay_max_instructions", 1],
     ["crates/iroha_core/src/query/snapshot/mod.rs", "node_policy_read", "pipeline.query_stored_min_gas_units", 3],
     ["crates/iroha_core/src/smartcontracts/isi/query/valid_query_request.rs", "node_policy_read", "pipeline.query_stored_min_gas_units", 1],
     ["crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 1],
-    ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 2],
+    ["crates/iroha_core/src/smartcontracts/isi/world.rs", "node_policy_read", "pipeline.ivm_max_cycles_upper_bound", 3],
     ["crates/iroha_core/src/state/output_network.rs", "node_policy_read", "pipeline.quarantine_max_txs_per_block", 2],
     ["crates/iroha_core/src/state/output_network.rs", "node_policy_read", "pipeline.quarantine_tx_max_gas", 2],
     ["crates/iroha_core/src/state/repair_rehearsal.rs", "node_policy_read", "pipeline.quarantine_max_txs_per_block", 1],
@@ -3375,7 +3375,7 @@
    "decided_by": "Nothing in committed State: the failure is local. In a prover, wallet or key-generation call it fails that local call and nothing is submitted. On the validation path it defers the local attempt without a rejection or a vote (resource contract behavior `missing_local_resource_defers`) and never changes an accepted effect, gas or root; a validation site that turns it into a rejection is a defect of the owner.",
    "attribution": "path_rule",
    "sites": [
-    ["crates/ivm/src/proof_coverage/traps.rs", "unavailable", "local_resource", 12],
+    ["crates/ivm/src/proof_coverage/traps.rs", "unavailable", "local_resource", 11],
     ["crates/ivm/src/zk.rs", "unavailable", "local_resource", 1],
     ["crates/ivm/src/zk/cycle_roots.rs", "unavailable", "local_resource", 2],
     ["crates/ivm/src/zk/cycle_roots.rs", "unavailable", "unavailable", 3],
@@ -4452,9 +4452,8 @@
    "gates": "SCCP proofs: code that names an activation or a lifecycle state.",
    "decided_by": "Outside the ZK delivery plan; recorded for visibility only.",
    "attribution": "path_rule",
-   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged.",
+   "note": "SCCP bridge proofs and governed routes are outside the products of the ZK delivery plan. Proof-admission limits remain the committed ZK validity policy (cfg.zk.validity_policy). Route activation, suspension deadlines and generation membership are committed bridge State. Individually read forgery execution/restoration, liability, evidence and penalty rows use activation_height as the original validator-registration coordinate: captured lane, account, key and activation must agree with retained generation membership; current committee membership cannot substitute. These rows do not establish complete SCCP launch or retirement qualification (sccp.qualification and sccp.unavailable). Persisting a suspension table and cleaning expired rows alone does not establish pause-panel or selective-lift behavior. The forgery offender registration coordinate (`activation_height: offender.activation_height`) moved from forgery/execution.rs into forgery/execution/event_graph.rs. Shared reference_fixture_support.rs is now declared directly under #[cfg(test)] in sccp/mod.rs. Its fixture-only activation and deadline fields are excluded by the existing scanner; production route activation, committed deadlines and remaining SCCP limitations remain recorded unchanged. Native readiness reads the committed Parliament lifecycle policy and pending work. The projection confers no launch authority.",
    "sites": [
-    ["crates/iroha_cli/src/sccp/governance.rs", "activation", "lifecycle", 10],
     ["crates/iroha_cli/src/sccp/mod.rs", "activation", "activation", 5],
     ["crates/iroha_cli/src/sccp/origin.rs", "activation", "activation", 9],
     ["crates/iroha_cli/src/sccp/record.rs", "activation", "activation", 2],
@@ -4481,6 +4480,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/fast_pause.rs", "unavailable", "suspended", 13],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata.rs", "activation", "activation", 9],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "activation", "activation", 23],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "activation", "lifecycle", 6],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/registry.rs", "activation", "activation", 20],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/self_claim.rs", "activation", "activation", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs", "activation", "activation", 10],
@@ -4578,7 +4578,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/evidence.rs", "time_budget", "deadline", 5],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/fast_pause.rs", "time_budget", "deadline", 6],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata.rs", "time_budget", "deadline", 14],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "time_budget", "deadline", 7],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "time_budget", "deadline", 8],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/light_client_metadata.rs", "time_budget", "deadline", 18],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/message_metadata.rs", "time_budget", "deadline", 13],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/reconciliation.rs", "time_budget", "deadline", 4]
@@ -5313,11 +5313,43 @@
    "owner": "P.8",
    "path": "crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs",
    "symbol": "PARLIAMENT_BALLOT_QUALIFICATION_V1",
-   "gates": "For a Qualified Parliament ballot, attempt selection, certification and enactment require the exact owner-signed qualification digest named by PARLIAMENT_BALLOT_QUALIFICATION_V1. This release names none. A recognized, activated network bootstrap authorizes runtime-upgrade ballots for its own deployment. A candidate-testing purpose selected by signed genesis carries testing authority only.",
+   "gates": "The Qualified Parliament ballot requires the release digest, independent owner key, signed record and reviewed files. Core checks the qualified parameter envelope at policy installation and the authority on attempt admission. This release supplies no qualification. A recognized activated bootstrap authorizes only its deployment’s runtime upgrades. A candidate-testing purpose selected by signed genesis carries testing authority only.",
    "decided_by": "Committed State and proof validity under the committed relation, key and parameters, with qualification records kept as release evidence outside consensus (F.4 acceptance), unless the owner decides that the ballot stays outside the plan under its own release control.",
    "attribution": "read",
    "open_reason": "P.8 still owns the compiled qualification requirement for the general production ballot under design section 12.3. The Taira bootstrap covers runtime upgrades for its authorized plan. Neither the bootstrap nor candidate-testing certificates establish general release qualification or authorize SCCP.",
+   "anchors": [
+    {
+     "path": "crates/iroha_data_model/src/governance/anonymous_ballot/qualification.rs",
+     "contains": "pub const PARLIAMENT_BALLOT_QUALIFICATION_V1: Option<Digest512> = None;"
+    },
+    {
+     "path": "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs",
+     "contains": "const OWNER: Option<[u8; 32]> = None;"
+    },
+    {
+     "path": "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs",
+     "contains": "const RELEASE: Option<Artifacts<'static>> = None;"
+    },
+    {
+     "path": "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs",
+     "function": "verified",
+     "contains": "verify(PARLIAMENT_BALLOT_QUALIFICATION_V1, OWNER, RELEASE)"
+    }
+   ],
+   "tests": [
+    {
+     "path": "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs",
+     "name": "sccp_unqualified_catalog_has_no_binding_or_service_authority"
+    },
+    {
+     "path": "crates/iroha_core/src/governance/parliament_anonymous/qualification.rs",
+     "name": "sccp_binding_requires_the_exact_signed_release_and_separate_owner"
+    }
+   ],
    "sites": [
+    ["crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs", "qualification", "qualification", 2],
+    ["crates/iroha_core/src/governance/parliament_anonymous/qualification.rs", "qualification", "qualification", 3],
+    ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs", "qualification", "qualification", 1],
     ["crates/iroha_data_model/src/governance/anonymous_ballot.rs", "qualification", "qualification", 6],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/digests.rs", "qualification", "qualification", 1],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs", "qualification", "qualification", 21],
@@ -5359,13 +5391,16 @@
    "gates": "Parliament anonymous ballot lifecycle stages, frozen attempt durations, and the selected runtime support for admitting and completing a production attempt.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "The lifecycle identifiers (FrozenLifecyclePolicyV1, lifecycle_policy, the Lifecycle error field, ParliamentLifecycleParametersV1 with its error type and module, and LIFECYCLE_RECEIPT_ROW_MAX_BYTES_V1) name the attempt durations frozen at admission from the committed parliament_lifecycle_v1 parameter and compared with committed block time, and the byte cap of a lifecycle receipt row; `qualification_window_ms` is the frozen duration of the Qualification stage of an attempt. None reads an environment variable, node configuration, feature, digest, chain identity, signer, switch, manifest or wall clock. The release gate of the same product is voting.anonymous_ballot_qualification. Governance certificate lifecycle validation and the attempt identity and CloseQualificationEarly instruction refer to the same committed stage order, frozen policy and governance clock; Qualification here is an attempt stage, distinct from the release qualification of purpose.rs. is_production identifies the carried Qualified or NetworkBootstrap purpose. Core uses it to determine whether a certified attempt is terminal and to require the G3 result owner and handlers at admission. A successor runtime selection must preserve this support while a production attempt is pending. UnsupportedCandidate maps validation of the fixed V1 candidate version and semantic profile, selected only by original genesis, to its typed error; it does not certify qualification. validate_board_lifecycle (parliament_anonymous/ballot_lifecycle.rs) cross-checks a persisted board's opening schedule and closure against the reducer on restore; it reads the same committed stage order and confers no activation authority. anonymous_ballot/output.rs names the committed block-start lifecycle receipts (GovernanceLifecycleItemV1, LifecycleAppliedV1, LifecycleBoardDigestV1); its StartQualification and EndQualification items anchor and end the attempt's Qualification stage and are not the release qualification. The checked attempt constructor initializes the same Qualification stage while retaining an original identity-encoder refusal.",
+   "note": "The lifecycle identifiers (FrozenLifecyclePolicyV1, lifecycle_policy, the Lifecycle error field, ParliamentLifecycleParametersV1 with its error type and module, and LIFECYCLE_RECEIPT_ROW_MAX_BYTES_V1) name the attempt durations frozen at admission from the committed parliament_lifecycle_v1 parameter and compared with committed block time, and the byte cap of a lifecycle receipt row; `qualification_window_ms` is the frozen duration of the Qualification stage of an attempt. None reads an environment variable, node configuration, feature, digest, chain identity, signer, switch, manifest or wall clock. The release gate of the same product is voting.anonymous_ballot_qualification. Governance certificate lifecycle validation and the attempt identity and CloseQualificationEarly instruction refer to the same committed stage order, frozen policy and governance clock; Qualification here is an attempt stage, distinct from the release qualification of purpose.rs. is_production identifies the carried Qualified or NetworkBootstrap purpose. Core uses it to determine whether a certified attempt is terminal and to require the G3 result owner and handlers at admission. A successor runtime selection must preserve this support while a production attempt is pending. UnsupportedCandidate maps validation of the fixed V1 candidate version and semantic profile, selected only by original genesis, to its typed error; it does not certify qualification. validate_board_lifecycle (parliament_anonymous/ballot_lifecycle.rs) cross-checks a persisted board's opening schedule and closure against the reducer on restore; it reads the same committed stage order and confers no activation authority. anonymous_ballot/output.rs names the committed block-start lifecycle receipts (GovernanceLifecycleItemV1, LifecycleAppliedV1, LifecycleBoardDigestV1); its StartQualification and EndQualification items anchor and end the attempt's Qualification stage and are not the release qualification. The checked attempt constructor initializes the same Qualification stage while retaining an original identity-encoder refusal. Restore checks production attempts for a G3 owner. SCCP rechecks original board lifecycle against its certificate. During installation, UnsupportedRuntime aborts the local overlay. Only a completed policy refusal can lapse the addition. The separate release envelope remains open in voting.anonymous_ballot_qualification.",
    "sites": [
     ["crates/iroha_core/src/governance/parliament_anonymous.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/governance/parliament_anonymous.rs", "chain_condition", "production", 1],
+    ["crates/iroha_core/src/governance/parliament_anonymous/ballot_capacity.rs", "unavailable", "unsupported", 6],
     ["crates/iroha_core/src/governance/parliament_anonymous/ballot_lifecycle.rs", "activation", "lifecycle", 1],
+    ["crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs", "chain_condition", "production", 1],
     ["crates/iroha_core/src/smartcontracts/isi/parliament_anonymous.rs", "chain_condition", "production", 1],
+    ["crates/iroha_core/src/state/parliament_anonymous_tables.rs", "chain_condition", "production", 1],
     ["crates/iroha_data_model/src/governance/anonymous_ballot.rs", "activation", "lifecycle", 8],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/governance_certificate.rs", "activation", "lifecycle", 5],
     ["crates/iroha_data_model/src/governance/anonymous_ballot/identity.rs", "qualification", "qualification", 2],
@@ -5435,10 +5470,11 @@
    "gates": "private voting and timed OVN: typed unavailable, suspended or unsupported outcomes other than local-resource failures and version checks, which have their own entries. The names fall into two groups, which `note` separates for this entry: outcomes of an engine, profile, provider or protocol that is not available or not finished (EngineUnavailable, ProtocolUnavailable, CompiledProfileUnavailable, NotImplemented and the like), and rejections of a carried parameter value this release does not define (an unsupported degree, bit length, authority kind or layout).",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "`ParliamentBallotFailureKindV1::ReleasePulseUnavailable` and its telemetry label `BallotReleasePulseUnavailable` (crates/iroha_data_model/src/governance/types.rs): a terminal failure kind the governance reducer derives from persisted State when the release pulse of a ballot does not exist. Deterministic; nothing is unfinished. `ParliamentBallotFailureKindV1::ConfirmationJuryCapacityUnavailable` (governance/parliament/reducer_ballot.rs) and the anonymous attempt rejection `ConfirmationCapacityUnavailable` (governance/parliament_anonymous/ballot_lifecycle.rs) are the same kind of terminal outcome: the reducer derives them from the committed number of eligible Confirmation Jury candidates and the redraw budget after a narrow Policy Jury approval. The scanner classes the names `local_resource` because they end in `CapacityUnavailable`; no resource of this node is read, so they are recorded here and not in voting.local_resource.",
+   "note": "`ParliamentBallotFailureKindV1::ReleasePulseUnavailable` and its telemetry label `BallotReleasePulseUnavailable` (crates/iroha_data_model/src/governance/types.rs): a terminal failure kind the governance reducer derives from persisted State when the release pulse of a ballot does not exist. Deterministic; nothing is unfinished. `ParliamentBallotFailureKindV1::ConfirmationJuryCapacityUnavailable` (governance/parliament/reducer_ballot.rs) and the anonymous attempt rejection `ConfirmationCapacityUnavailable` (governance/parliament_anonymous/ballot_lifecycle.rs) are the same kind of terminal outcome: the reducer derives them from the committed number of eligible Confirmation Jury candidates and the redraw budget after a narrow Policy Jury approval. The scanner classes the names `local_resource` because they end in `CapacityUnavailable`; no resource of this node is read, so they are recorded here and not in voting.local_resource. SCCP readiness projects this same ConfirmationCapacityUnavailable outcome from the recorded attempt.",
    "sites": [
     ["crates/iroha_core/src/governance/parliament/reducer_ballot.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/governance/parliament_anonymous/ballot_lifecycle.rs", "unavailable", "local_resource", 1],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_data_model/src/governance/types.rs", "unavailable", "unavailable", 2]
    ]
   },
@@ -6197,7 +6233,7 @@
    "gates": "SCCP original source and restoration custody, native-only decoder boundaries, compiled light-client profile availability, pending settlement reasons and incomplete destination operations.",
    "decided_by": "Outside the ZK delivery plan; native SCCP source and operation requirements remain independently enforced.",
    "attribution": "read",
-   "note": "Native committee, rotation, finality, message and control HTTP reads now invoke the admitted original native reader. Missing or inconsistent original source/rotation custody remains unavailable, not authenticated absence; actual Pruned has its own response. UnsupportedScope requires the actual Global root. Request deadline/cancellation is 408 and local capacity or source refusal is 503, with no-store responses. Forgery synchronous execution rechecks the original parent and uses a sticky local storage refusal for missing/inconsistent source or resource failure before any deterministic result can publish; bad signed evidence remains a separate protocol rejection. Native evidence-record and funded-attribution decoders explicitly refuse SCCP data: they are not the independent SccpRestore archive reauthentication owner selected by sumeragi/evidence/restoration.rs. Missing required original anchors refuse that SCCP restoration; decoded snapshot claims are not authority. Light-client profile absence still arms VerifierArtifactsUnavailable during execution, and fee-sink absence remains a deterministic pending reason. RegisterRoute launch gaps remain sccp.qualification. The block hook now calls generation/anchor pruning, which preserves pending forgery penalties and retained generation boundaries. Generation/anchor allocation failure remains Deferred rather than deterministic Degraded. This inventory does not qualify complete SCCP delivery. The CLI TON evidence helper (iroha_cli sccp/ton.rs) turns BuildError::Unavailable of the account-state proof builder into no evidence (`Ok(None)`): a local client outcome, not authenticated absence. Current forgery/read proofs preserve UnsupportedGeometry and the original physical pairing/allocation refusal; neither is authenticated absence. ForgeryLocalRefusal now distinguishes Storage(original), armed on State, from Execution(original), retained in World as execution deferral. Count changes do not qualify SCCP delivery. The borrowed source_error signature preserves original refusal classification. Coalition collateral additionally refuses missing committed staking policy explicitly; this new unavailable occurrence is not a readiness gate. Fee exemption (sccp/fees.rs) reads keepalive::DueWorkUnavailable as no due Parliament work, so that keepalive is not fee-exempt; it is not a readiness gate either.",
+   "note": "Native committee, rotation, finality, message and control HTTP reads now invoke the admitted original native reader. Missing or inconsistent original source/rotation custody remains unavailable, not authenticated absence; actual Pruned has its own response. UnsupportedScope requires the actual Global root. Request deadline/cancellation is 408 and local capacity or source refusal is 503, with no-store responses. Forgery synchronous execution rechecks the original parent and uses a sticky local storage refusal for missing/inconsistent source or resource failure before any deterministic result can publish; bad signed evidence remains a separate protocol rejection. Native evidence-record and funded-attribution decoders explicitly refuse SCCP data: they are not the independent SccpRestore archive reauthentication owner selected by sumeragi/evidence/restoration.rs. Missing required original anchors refuse that SCCP restoration; decoded snapshot claims are not authority. Light-client profile absence still arms VerifierArtifactsUnavailable during execution, and fee-sink absence remains a deterministic pending reason. RegisterRoute launch gaps remain sccp.qualification. The block hook now calls generation/anchor pruning, which preserves pending forgery penalties and retained generation boundaries. Generation/anchor allocation failure remains Deferred rather than deterministic Degraded. This inventory does not qualify complete SCCP delivery. The CLI TON evidence helper (iroha_cli sccp/ton.rs) turns BuildError::Unavailable of the account-state proof builder into no evidence (`Ok(None)`): a local client outcome, not authenticated absence. Current forgery/read proofs preserve UnsupportedGeometry and the original physical pairing/allocation refusal; neither is authenticated absence. ForgeryLocalRefusal now distinguishes Storage(original), armed on State, from Execution(original), retained in World as execution deferral. Count changes do not qualify SCCP delivery. The borrowed source_error signature preserves original refusal classification. Coalition collateral additionally refuses missing committed staking policy explicitly; this new unavailable occurrence is not a readiness gate. Fee exemption (sccp/fees.rs) reads keepalive::DueWorkUnavailable as no due Parliament work, so that keepalive is not fee-exempt; it is not a readiness gate either. A failed native read of Parliament or reconciliation authority yields Unavailable. The governance clock refuses an undecidable due prefix before block execution.",
    "sites": [
     ["crates/iroha_cli/src/sccp/mod.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_cli/src/sccp/recipient_claim.rs", "unavailable", "unavailable", 1],
@@ -6213,16 +6249,17 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/keeper.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/forgery/restoration.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/generations.rs", "unavailable", "local_resource", 1],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/governance_clock.rs", "unavailable", "unavailable", 8],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/governance_clock.rs", "unavailable", "unavailable", 11],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/hook.rs", "unavailable", "local_resource", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/keepalive.rs", "unavailable", "unavailable", 14],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/light_clients.rs", "unavailable", "unavailable", 14],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs", "unavailable", "unavailable", 12],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/coalition.rs", "unavailable", "unavailable", 27],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "unavailable", "unavailable", 25],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native.rs", "unavailable", "unsupported", 3],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/fast_pause.rs", "unavailable", "unavailable", 3],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "unavailable", "unavailable", 4],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "unavailable", "unavailable", 10],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/light_client_metadata.rs", "unavailable", "unavailable", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/message_metadata.rs", "unavailable", "unavailable", 2],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/settle.rs", "unavailable", "unavailable", 2],
@@ -6267,16 +6304,18 @@
    "owner": null,
    "path": "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs",
    "symbol": "fn register_route(",
-   "gates": "SCCP RegisterRoute requires original native committee/deployment authority and completed Parliament and reconciliation launch relations.",
+   "gates": "Parliament RegisterRoute requires an authenticated deployment, a qualified binding ballot, reviewed reconciliation and a covered attempt latency.",
    "decided_by": "Outside the ZK delivery plan; actual canonical authority and launch relations must be implemented before registration.",
    "attribution": "read",
-   "note": "RegisterRoute validates original Global/NetworkId/instance identity, retained generation pins and successor chains, canonical-time margins, TON StateInit with locked code and the exact locked EVM CREATE2 address. It still refuses missing Parliament and reconciliation launch authority; a valid pin or deployment shape is not permission to register. Readiness projections in SDK, CLI and native metadata expose these implementation and committed-state requirements without granting authority. parliament_binding_ballot_available and sccp_reconciliation_available remain false; no launch qualification is claimed. The Taira doctor's `--parliament` check reads the same public readiness projection through a signer-free client as a diagnostic (taira_doctor_accounts.rs); it authorizes nothing.",
+   "note": "RegisterRoute validates original Global/NetworkId/instance identity, retained generation pins and successor chains, canonical-time margins, TON StateInit with locked code and the exact locked EVM CREATE2 address. It still refuses missing Parliament and reconciliation launch authority. A valid pin or deployment shape cannot authorize registration. The binding ballot needs the verified release record, the selected Global pass and a covered ballot policy. Reconciliation needs separate review evidence bound to that ballot and the selected accounting support. The release supplies neither authority. The latency check also binds the service statement to current policy and pulse scheduling. The qualification window in the schedule is a committed stage duration. Only the test-network operator fixed in authenticated Global genesis can enact directly without these Parliament gates. Its actions and the SDK, CLI and Taira readiness projections confer no Parliament authority.",
    "sites": [
     ["crates/iroha/src/blocking/sccp.rs", "qualification", "readiness", 3],
     ["crates/iroha/src/client/sccp.rs", "qualification", "readiness", 4],
-    ["crates/iroha_cli/src/sccp/governance.rs", "qualification", "qualification", 1],
     ["crates/iroha_cli/src/sccp/governance.rs", "qualification", "readiness", 8],
     ["crates/iroha_cli/src/taira_doctor_accounts.rs", "qualification", "readiness", 2],
+    ["crates/iroha_core/src/governance/parliament_anonymous/schedule/latency.rs", "qualification", "qualification", 3],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs", "qualification", "qualification", 4],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs", "qualification", "qualification", 9],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata.rs", "qualification", "readiness", 1],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "qualification", "readiness", 5],
     ["crates/iroha_torii/src/sccp.rs", "qualification", "readiness", 1],
@@ -6287,7 +6326,27 @@
    "anchors": [
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/sccp/parliament_iface.rs",
-     "contains": "pub const fn parliament_binding_ballot_available() -> bool {\n    false\n}"
+     "function": "parliament_binding_ballot_available",
+     "contains": "let Some(record) = qualification::qualified_record() else"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs",
+     "contains": "const RECONCILIATION_REVIEW: Option<(Digest512, &[u8])> = None;"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs",
+     "function": "sccp_reconciliation_available",
+     "contains": "reviewed_reconciliation(PARLIAMENT_BALLOT_QUALIFICATION_V1, RECONCILIATION_REVIEW)"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs",
+     "function": "register_route",
+     "contains": "gates.0 && gates.1"
+    },
+    {
+     "path": "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs",
+     "function": "register_route",
+     "contains": "require_attempt_hold(world, gates.2)?;"
     },
     {
      "path": "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs",
@@ -6375,13 +6434,36 @@
     {
      "path": "crates/iroha_torii/src/private_settlement.rs",
      "function": "validate_phase_manifest_policy_at_view",
-     "contains": "PrivateSettlementPolicyV1::from_parameters"
+     "contains": "private_settlement_admission_window_at_view_v1(authoritative_height, view)?"
+    },
+    {
+     "path": "crates/iroha_torii/src/private_settlement.rs",
+     "function": "private_settlement_admission_window_at_view_v1",
+     "contains": "read_private_settlement_policy_v1(world.parameters(), protocol, height)"
+    },
+    {
+     "path": "crates/iroha_torii/src/private_settlement.rs",
+     "function": "private_settlement_admission_window_at_view_v1",
+     "contains": "private_settlement_admission_deadline_v1(&policy, protocol)"
+    },
+    {
+     "path": "crates/iroha_core/src/private_settlement/mod.rs",
+     "contains": "pub use policy::read as read_private_settlement_policy_v1;"
+    },
+    {
+     "path": "crates/iroha_core/src/private_settlement/policy.rs",
+     "function": "read",
+     "contains": "PrivateSettlementPolicyV1::from_parameters(parameters).map_err(attempt)?"
     }
    ],
    "tests": [
     {
      "path": "crates/iroha_data_model/src/privacy/private_settlement_policy.rs",
      "name": "original_drain_is_checked_and_admission_deadline_is_exclusive"
+    },
+    {
+     "path": "crates/iroha_core/src/private_settlement/policy.rs",
+     "name": "committed_extension_decoder_refusal_retains_the_original_owner"
     }
    ]
   },
@@ -6597,7 +6679,7 @@
     }
    ],
    "sites": [
-    ["crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs", "unavailable", "unavailable", 12],
+    ["crates/iroha_core/src/governance/parliament_anonymous/ballot_input.rs", "unavailable", "unavailable", 15],
     ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unavailable", 6]
    ]
   },
@@ -6615,6 +6697,28 @@
    "sites": [
     ["crates/iroha_core/src/queue/anonymous_ballots.rs", "time_budget", "deadline", 1],
     ["crates/iroha_core/src/queue/anonymous_ballots.rs", "unavailable", "unsupported", 4]
+   ]
+  },
+  {
+   "id": "voting.anonymous_ballot_peer_refusal",
+   "kind": "activation_lifecycle",
+   "status": "not_a_gate",
+   "owner": null,
+   "path": "crates/iroha/src/client/anonymous_ballot.rs",
+   "symbol": "pub enum AnonymousBallotPeerUnavailable",
+   "gates": "Rust client retry of an unchanged public ballot request.",
+   "decided_by": "Transport failure or HTTP 429 or 503 from the chosen peer.",
+   "attribution": "read",
+   "note": "The client and its re-export expose transient peer refusal to the submitter. Neither a transport error nor a retry decides the validity of a carried ballot.",
+   "tests": [
+    {
+     "path": "crates/iroha/src/client/anonymous_ballot.rs",
+     "name": "only_transient_ballot_responses_invite_an_exact_retry"
+    }
+   ],
+   "sites": [
+    ["crates/iroha/src/client.rs", "unavailable", "unavailable", 1],
+    ["crates/iroha/src/client/anonymous_ballot.rs", "unavailable", "unavailable", 4]
    ]
   },
   {
@@ -7022,11 +7126,12 @@
    "owner": null,
    "path": "crates/iroha_core/src/runtime/soracloud_service_permission.rs",
    "symbol": "pub fn activation(",
-   "gates": "Drafting a governed change set for a service permission.",
+   "gates": "Drafting a governed service permission or matching the exact candidate Parliament addition.",
    "decided_by": "The change set carries its qualification field and the execution root selects the addition.",
    "attribution": "read",
-   "note": "The draft copies qualification into the proposed change set. These sites do not consult a local release verdict.",
+   "note": "The service draft carries the proposed qualification field. Candidate activation verifies the certificate and reproduces the exact addition using that field. Neither reads a node-local release verdict.",
    "sites": [
+    ["crates/iroha_core/src/runtime/parliament_candidate_activation.rs", "qualification", "qualification", 2],
     ["crates/iroha_core/src/runtime/soracloud_service_permission.rs", "qualification", "qualification", 2]
    ]
   },
@@ -7524,7 +7629,7 @@
    "test-network-parliament-signers": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 2},
    "test-network-private-settlement-evidence": {"class": "availability_gate", "entry": "feature.test_network_hooks", "cfg_sites": 0},
    "zk-ipa-native": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 1},
-   "zk-preverify": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 15},
+   "zk-preverify": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 14},
    "zk-proof-tags": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 0},
    "zk-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "kagemusha-simulator": {"class": "development_or_test", "reason": "Explicit nonshipping software-key wallet simulator for genuine-proof merchant acceptance; not a node release feature."}
@@ -7552,7 +7657,7 @@
    "application": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "bfv-accel": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "bfv-test-fixtures": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 116},
+   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 117},
    "consensus": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "crypto-parity-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
@@ -7700,9 +7805,9 @@
   }
  },
  "summary": {
-  "entries": 252,
-  "sites": 1638,
-  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 131, "open": 39, "out_of_plan": 21, "unsupported": 18},
-  "by_owner": {"-": 152, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
+  "entries": 253,
+  "sites": 1651,
+  "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 132, "open": 39, "out_of_plan": 21, "unsupported": 18},
+  "by_owner": {"-": 153, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 30, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 9, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
 }

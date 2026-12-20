@@ -16,55 +16,29 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use eyre::{Result, WrapErr, bail, ensure, eyre};
+use eyre::{Result, bail, ensure, eyre};
 use iroha::{
     client::{AnonymousBallotPeerUnavailable, Client},
     config::Config,
     data_model::governance::anonymous_ballot::{
         ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1, BALLOT_BOARD_RECORD_MAX_BYTES_V1, BallotChoiceV1,
-        ParliamentBallotBoardRecordV1, digests::verify_stamp_encoded_v1,
+        ParliamentBallotBoardRecordV1,
     },
 };
-use iroha_fs::{PrivateDirectory, PublishMode};
+use iroha_fs::PrivateDirectory;
 use iroha_parliament_ballot::{
-    ballot::{CastingWindowStatusV1, verify_ballot_proof_v1},
     board::BallotBoardV1,
     context::ScopedBallotContextV1,
     wallet::{
         BallotDisclosureAcknowledgementV1, BallotDisclosureV1, BallotPreparationOptionsV1,
-        BallotSubmissionV1, CREDENTIAL_SECRET_BYTES, CredentialHandleV1, DisclosureStatementV1,
-        JobOutcomeV1, spawn_ballot_preparation_v1,
+        DisclosureStatementV1, JobOutcomeV1,
+        local::{
+            READY, checked_open_board_v1, checked_relay_v1, confirm_submission_v1,
+            persist_choice_v1,
+        },
+        spawn_ballot_preparation_v1,
     },
 };
-use zeroize::Zeroizing;
-
-const READY: &str = "ready-ballot.nrt";
-const INTENT: &str = "ballot-intent.nrt";
-// A V1 lock contains fixed-size fields and a Norito frame.
-const MAX_INTENT_BYTES: usize = 4096;
-
-fn checked_open_board(
-    seal: &ParliamentBallotBoardRecordV1,
-    current: ParliamentBallotBoardRecordV1,
-    now_ms: u64,
-) -> Result<BallotBoardV1> {
-    ensure!(
-        current.context == seal.context
-            && current.body_instance_id == seal.body_instance_id
-            && current.purpose == seal.purpose
-            && current.proposal_content_id == seal.proposal_content_id
-            && current.roster_root == seal.roster_root
-            && current.registration_mapping_digest == seal.registration_mapping_digest
-            && current.sealed_timestamp_ms == seal.sealed_timestamp_ms,
-        "the peer's board differs from the authenticated seal"
-    );
-    let board = BallotBoardV1::restore(current)?;
-    ensure!(
-        board.status_at(now_ms) == CastingWindowStatusV1::Open,
-        "casting is closed or has yet to open"
-    );
-    Ok(board)
-}
 
 fn read_choice(
     context: &ScopedBallotContextV1,
@@ -100,68 +74,6 @@ fn read_choice(
         _ => bail!("ballot cancelled before locking a choice"),
     };
     Ok((choice, disclosure.acknowledge(&DisclosureStatementV1::ALL)?))
-}
-
-fn persist_choice(
-    directory: &PrivateDirectory,
-    context: &ScopedBallotContextV1,
-    choice: BallotChoiceV1,
-    acknowledgement: &BallotDisclosureAcknowledgementV1,
-) -> Result<CredentialHandleV1> {
-    let secret = directory.read("credential", CREDENTIAL_SECRET_BYTES)?;
-    let secret = secret
-        .as_slice()
-        .try_into()
-        .wrap_err("wrong credential length")?;
-    let previous = directory.read_optional(INTENT, MAX_INTENT_BYTES)?;
-    let mut handle = CredentialHandleV1::import_v1(
-        *context.body_context(),
-        secret,
-        previous.as_ref().map(|bytes| bytes.as_slice()),
-    )?;
-    let intent = handle.lock_choice_v1(context, choice, acknowledgement)?;
-    if previous.is_none() {
-        let record = Zeroizing::new(intent.record_bytes()?);
-        match directory.write_atomic(INTENT, &record, PublishMode::CreateNew) {
-            Ok(()) => {}
-            // Another invocation might have locked a different statement. Compare the
-            // stored bytes with this invocation's intent before releasing either proof.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    directory.sync()?;
-    let record = directory.read(INTENT, MAX_INTENT_BYTES)?;
-    handle.confirm_choice_persisted_v1(&record)?;
-    Ok(handle)
-}
-
-/// Only relay an envelope that still proves the durable choice for this credential.
-fn checked_relay(
-    bytes: Vec<u8>,
-    context: &ScopedBallotContextV1,
-    handle: &CredentialHandleV1,
-    choice: BallotChoiceV1,
-) -> Result<BallotSubmissionV1> {
-    let submission = BallotSubmissionV1::relay_v1(bytes)?;
-    let envelope = submission.envelope().envelope()?;
-    let lock = handle
-        .choice_lock()
-        .ok_or_else(|| eyre!("missing ballot intent"))?;
-    ensure!(
-        submission.identity()? == lock.identity() && envelope.ballot.vote == choice,
-        "saved ballot differs from the durable choice"
-    );
-    ensure!(
-        verify_stamp_encoded_v1(
-            &envelope.authorization(),
-            context.encoded_context(),
-            &envelope.ballot.stamp.nonce
-        )?,
-        "invalid saved ballot stamp"
-    );
-    verify_ballot_proof_v1(context, &envelope)?;
-    Ok(submission)
 }
 
 fn relay_exit(result: Result<()>, resume: bool) -> Result<ExitCode> {
@@ -235,14 +147,14 @@ fn cast(
         .duration_since(UNIX_EPOCH)?
         .as_millis()
         .try_into()?;
-    let board = checked_open_board(&seal, norito::decode_canonical(&current)?, now_ms)?;
+    let board = checked_open_board_v1(&seal, norito::decode_canonical(&current)?, now_ms)?;
     let (choice, acknowledgement) = read_choice(board.context(), input, output)?;
-    let handle = persist_choice(directory, board.context(), choice, &acknowledgement)?;
+    let handle = persist_choice_v1(directory, board.context(), choice, &acknowledgement)?;
     if resume
         && let Some(bytes) =
             directory.read_optional(READY, ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1)?
     {
-        let submission = checked_relay(bytes.to_vec(), board.context(), &handle, choice)?;
+        let submission = checked_relay_v1(bytes.to_vec(), board.context(), &handle, choice)?;
         writeln!(
             output,
             "Type submit to relay the saved ballot, or cancel to stop."
@@ -278,17 +190,7 @@ fn cast(
         JobOutcomeV1::WorkerPanicked => return Err(eyre!("ballot preparation worker failed")),
     };
     if resume {
-        // Publish only after explicit confirmation. A concurrent creator wins and this
-        // invocation must retry from its file, never transmit a second proof.
-        directory.write_atomic(READY, submission.as_bytes(), PublishMode::CreateNew)?;
-        directory.sync()?;
-        ensure!(
-            directory
-                .read(READY, ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1)?
-                .as_slice()
-                == submission.as_bytes(),
-            "saved ballot differs from prepared ballot"
-        );
+        confirm_submission_v1(directory, &submission)?;
     }
     client.submit_anonymous_ballot(submission.envelope())
 }
@@ -297,8 +199,12 @@ fn cast(
 mod tests {
     use iroha::data_model::governance::anonymous_ballot::{BallotScopeV1, NullifierV1};
     use iroha::http::{HttpTransport, Method, Response, TransportFuture, TransportRequest};
+    use iroha_fs::PublishMode;
     use iroha_parliament_ballot::ballot::{
         AdmissionScopeV1, AdmissionStateV1, precheck_admission_v1,
+    };
+    use iroha_parliament_ballot::wallet::{
+        CREDENTIAL_SECRET_BYTES, CredentialHandleV1, local::INTENT,
     };
     use std::{
         num::NonZeroUsize,
@@ -389,7 +295,7 @@ mod tests {
     #[test]
     fn board_requires_the_authenticated_seal_and_an_open_window() {
         let sealed = seal();
-        assert!(checked_open_board(&sealed, sealed.clone(), 0).is_err());
+        assert!(checked_open_board_v1(&sealed, sealed.clone(), 0).is_err());
         let mut opened = sealed.clone();
         let at = sealed.sealed_timestamp_ms + sealed.context.policy.binding.vote_notice_ms;
         opened.opening_at_ms = Some(at);
@@ -401,11 +307,11 @@ mod tests {
         let bytes = norito::core::to_bytes_bounded(&opened, BALLOT_BOARD_RECORD_MAX_BYTES_V1)
             .expect("Torii board response");
         let decoded = norito::decode_canonical(&bytes).expect("decode Torii frame");
-        assert!(checked_open_board(&sealed, decoded, at).is_ok());
+        assert!(checked_open_board_v1(&sealed, decoded, at).is_ok());
         opened.context.list_digest = Digest512::new([0; 64]);
-        assert!(checked_open_board(&sealed, opened.clone(), at).is_err());
+        assert!(checked_open_board_v1(&sealed, opened.clone(), at).is_err());
         // Even matching expected bytes must pass the protocol's recomputation.
-        assert!(checked_open_board(&opened, opened.clone(), at).is_err());
+        assert!(checked_open_board_v1(&opened, opened.clone(), at).is_err());
     }
 
     #[test]
@@ -430,21 +336,22 @@ mod tests {
                 PublishMode::CreateNew,
             )
             .expect("credential");
-        let handle = persist_choice(&owner, context, choice, &acknowledgement).expect("new lock");
+        let handle =
+            persist_choice_v1(&owner, context, choice, &acknowledgement).expect("new lock");
         assert!(handle.is_choice_persisted());
         drop(owner);
         let owner = PrivateDirectory::open(&path).expect("re-open");
         assert_eq!(
-            persist_choice(&owner, context, choice, &acknowledgement)
+            persist_choice_v1(&owner, context, choice, &acknowledgement)
                 .expect("retry")
                 .choice_lock(),
             handle.choice_lock()
         );
-        assert!(persist_choice(&owner, context, BallotChoiceV1::Nay, &acknowledgement).is_err());
+        assert!(persist_choice_v1(&owner, context, BallotChoiceV1::Nay, &acknowledgement).is_err());
         owner
             .write_atomic(INTENT, b"truncated", PublishMode::Replace)
             .expect("corrupt test record");
-        assert!(persist_choice(&owner, context, choice, &acknowledgement).is_err());
+        assert!(persist_choice_v1(&owner, context, choice, &acknowledgement).is_err());
     }
 
     #[derive(Debug)]
@@ -599,19 +506,19 @@ mod tests {
             &[0x40; CREDENTIAL_SECRET_BYTES],
             None,
         )?;
-        assert!(checked_relay(bytes.clone(), context, &handle, choice).is_err());
+        assert!(checked_relay_v1(bytes.clone(), context, &handle, choice).is_err());
         let record = handle
             .lock_choice_v1(context, choice, &acknowledgement)?
             .record_bytes()?;
         handle.confirm_choice_persisted_v1(&record)?;
-        let valid = checked_relay(bytes.clone(), context, &handle, choice)?;
+        let valid = checked_relay_v1(bytes.clone(), context, &handle, choice)?;
         assert_eq!(valid.as_bytes(), bytes);
-        assert!(checked_relay(bytes.clone(), context, &handle, BallotChoiceV1::Nay).is_err());
+        assert!(checked_relay_v1(bytes.clone(), context, &handle, BallotChoiceV1::Nay).is_err());
         let mut modified = valid.envelope().envelope()?;
         modified.ballot.stamp.nonce =
             iroha::data_model::governance::anonymous_ballot::AdmissionNonceV1::new([0; 32]);
         let modified = iroha::data_model::governance::anonymous_ballot::CanonicalAnonymousBallotEnvelopeV1::from_envelope(&modified)?;
-        assert!(checked_relay(modified.as_bytes().to_vec(), context, &handle, choice).is_err());
+        assert!(checked_relay_v1(modified.as_bytes().to_vec(), context, &handle, choice).is_err());
         Ok(())
     }
 
@@ -632,7 +539,7 @@ mod tests {
         let context = peer.opened.context();
         let acknowledgement =
             BallotDisclosureV1::for_context_v1(context).acknowledge(&DisclosureStatementV1::ALL)?;
-        persist_choice(&owner, context, BallotChoiceV1::Aye, &acknowledgement)?;
+        persist_choice_v1(&owner, context, BallotChoiceV1::Aye, &acknowledgement)?;
         owner.write_atomic(READY, &bytes, PublishMode::CreateNew)?;
         owner.sync()?;
         drop(owner);
@@ -680,7 +587,7 @@ mod tests {
             .is_err()
         );
         assert_eq!(peer.handled.load(Ordering::SeqCst), 0);
-        assert!(owner.read_optional(INTENT, MAX_INTENT_BYTES)?.is_some());
+        assert!(owner.read_optional(INTENT, 4096)?.is_some());
         assert!(
             owner
                 .read_optional(READY, ANONYMOUS_BALLOT_ENVELOPE_MAX_BYTES_V1)?

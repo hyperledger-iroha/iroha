@@ -14328,13 +14328,19 @@ impl ToriiBootleLanternIssuer {
         })
     }
 }
+/// Lexical paths for configuration tests. Keep parent components for rejection cases.
+#[cfg(test)]
+fn absolute_fixture_path(relative: &str) -> PathBuf {
+    Path::new(if cfg!(windows) { "C:/" } else { "/" }).join(relative)
+}
+
 #[cfg(test)]
 mod torii_bootle_lantern_issuer_tests {
     use super::*;
     fn valid_config() -> ToriiBootleLanternIssuer {
         ToriiBootleLanternIssuer {
             enabled: true,
-            state_dir: PathBuf::from("/var/lib/iroha/privacy/bootle-lantern/issuer"),
+            state_dir: absolute_fixture_path("var/lib/iroha/privacy/bootle-lantern/issuer"),
             max_inflight: Some(2),
             issuer_id_hex: Some("41".repeat(32)),
             policy_id_hex: Some("42".repeat(32)),
@@ -25955,7 +25961,9 @@ mod sorafs_moderation_orchestrator_tests {
     fn valid_config() -> SorafsModerationOrchestrator {
         SorafsModerationOrchestrator {
             enabled: true,
-            checkpoint_path: PathBuf::from("/var/lib/iroha/sorafs/moderation/orchestrator.norito"),
+            checkpoint_path: absolute_fixture_path(
+                "var/lib/iroha/sorafs/moderation/orchestrator.norito",
+            ),
             checkpoint_store_handle: Some(
                 "sealed-cas.sorafs.moderation-checkpoint.primary".to_owned(),
             ),
@@ -30104,7 +30112,7 @@ mod sorafs_repair_gc_tests {
                 origins: [(hex::encode([0x64; 32]), "https://provider.example".into())].into(),
                 authority: iroha_data_model::account::AccountId::new(key.public_key().clone())
                     .to_string(),
-                credential: PathBuf::from("/private/runtime/repair-credential"),
+                credential: absolute_fixture_path("private/runtime/repair-credential"),
                 timeout_ms: 60_000,
             }),
             ..SorafsRepair::default()

@@ -1,7 +1,7 @@
 //! ABI policy regression tests for syscall allowlist behavior.
 use ivm::{self, SyscallPolicy};
 #[test]
-fn baseline_policy_allows_known_surface_numbers() {
+fn abi_v1_policy_allows_known_surface_numbers() {
     use ivm::syscalls::*;
     // Spot-check a mix of core helpers and WSV-bridged calls that must remain available
     let allowed = [

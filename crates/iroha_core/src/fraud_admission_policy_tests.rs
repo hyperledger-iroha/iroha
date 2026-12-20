@@ -84,7 +84,7 @@ fn committed_fraud_projection_ignores_node_semantics_and_preserves_transport() {
         assert_eq!(policy_of(&state.view().fraud_monitoring), committed);
         let mut block = state.block(header(2));
         assert_eq!(policy_of(&block.fraud_monitoring), committed);
-        assert_eq!(policy_of(&block.transaction().fraud_monitoring), committed);
+        assert_eq!(policy_of(block.transaction().fraud_monitoring), committed);
     }
 }
 
@@ -144,7 +144,7 @@ fn fraud_policy_change_applies_only_after_its_original_block() {
     let state = state_with(&policy(true));
     let mut block = state.block(header(2));
     let mut transaction = block.transaction();
-    assert!(accepts_missing(&transaction.fraud_monitoring));
+    assert!(accepts_missing(transaction.fraud_monitoring));
     SetParameter::new(Parameter::Custom(policy(false).into_custom_parameter()))
         .execute(&ALICE_ID, &mut transaction)
         .unwrap();
@@ -152,14 +152,14 @@ fn fraud_policy_change_applies_only_after_its_original_block() {
         transaction.world.parameters.get().fraud_policy(),
         &policy(false)
     );
-    assert_eq!(policy_of(&transaction.fraud_monitoring), policy(true));
+    assert_eq!(policy_of(transaction.fraud_monitoring), policy(true));
     assert!(
-        accepts_missing(&transaction.fraud_monitoring),
+        accepts_missing(transaction.fraud_monitoring),
         "same transaction retains predecessor"
     );
     transaction.apply();
     assert!(
-        accepts_missing(&block.transaction().fraud_monitoring),
+        accepts_missing(block.transaction().fraud_monitoring),
         "later transaction in the same block retains predecessor"
     );
     block.commit_world_overlay_for_testing().unwrap();
@@ -181,7 +181,7 @@ fn set_parameter_refuses_malformed_fraud_before_any_publication() {
             .is_err()
     );
     assert_eq!(transaction.world.parameters.get(), &before);
-    assert_eq!(policy_of(&transaction.fraud_monitoring), policy(true));
+    assert_eq!(policy_of(transaction.fraud_monitoring), policy(true));
 }
 
 #[test]

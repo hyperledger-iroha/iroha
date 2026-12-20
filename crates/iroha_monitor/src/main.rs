@@ -29,7 +29,7 @@ use ratatui::{
 };
 use std::{
     collections::VecDeque,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     time::Duration,
 };
 use tokio::{signal, sync::mpsc, time, time::MissedTickBehavior};
@@ -225,7 +225,17 @@ async fn run_monitor(
 ) -> Result<()> {
     let refresh = Duration::from_millis(args.refresh_ms.max(200));
     let headless_limit = headless_limit_from_args(args);
-    if let Err(err) = crossterm::terminal::enable_raw_mode() {
+    // Windows can still open the console when a caller redirects our streams.
+    // Only enter raw mode when the UI can both receive keys and draw frames.
+    let raw_mode = if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        crossterm::terminal::enable_raw_mode()
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "standard input or output is redirected",
+        ))
+    };
+    if let Err(err) = raw_mode {
         if should_fallback_to_headless(&err) {
             eprintln!(
                 "iroha_monitor: terminal raw mode unavailable ({err}); falling back to headless output. Press Ctrl+C to exit."

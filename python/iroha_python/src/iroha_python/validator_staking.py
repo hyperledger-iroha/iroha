@@ -491,10 +491,16 @@ def _validate(value):
     if type(value) is StakingMonetaryPlanV1:
         if (
             value.valid_until_height == 0
+            or value.precondition.activation_height == 0
             or not _positive_xor_amount(value.amount)
             or not _same_global_asset(value.source_asset, value.destination_asset)
         ):
             raise ValueError("invalid staking monetary plan")
+        if type(value.precondition) is StakingMonetarySlashV1:
+            exposure = value.precondition.slashable_exposure
+            amount = value.amount
+            if exposure.mantissa * 10**amount.scale < amount.mantissa * 10**exposure.scale:
+                raise ValueError("slash exceeds retained exposure")
     elif type(value) is StakingFeeRewardClaimV1:
         if (
             not any(value.lifecycle_seal)
@@ -867,7 +873,7 @@ def validate_staking_preparation_v1(
             and type(plan.precondition) is StakingMonetaryUnbondV1
             and plan.destination_asset.account == intent.staker
         )
-        if not matched or plan.precondition.activation_height == 0:
+        if not matched:
             fail("monetary_intent")
         assets.extend((plan.source_asset, plan.destination_asset))
     else:

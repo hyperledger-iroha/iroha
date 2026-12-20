@@ -6,10 +6,33 @@ import { isExactJsonMediaType } from "./toriiBoundedResponse.js";
 export const PIPELINE_STATUS_MISS_MAX_BYTES = 4096;
 const MISS_CODE = "pipeline_transaction_status_not_found";
 
+// Node, browser and Nexus expose different error types. Retain the poller's
+// original classification separately from mutable fields on a delegated error.
+const waitFailures = new WeakMap();
+
+/** Return evidence only for an SDK poll of this same signed transaction. */
+export function pipelineWaitFailure(error, hash) {
+  const failure = waitFailures.get(error);
+  return failure?.hash === hash ? failure : null;
+}
+
 // A sibling listener can stop propagation on the caller's signal before a
 // transaction wait or request sees it. A private follower still aborts.
 export function followAbortSignal(signal) {
   return signal == null ? signal : AbortSignal.any([signal]);
+}
+
+/** A delegated waiter can reuse a status as its result and retain its callback. */
+export function createStatusObserver(onStatus, active) {
+  return {
+    notify: onStatus && ((kind, payload, attempt) => {
+      if (!onStatus || !active()) return;
+      const snapshot = structuredClone(payload);
+      // Copying a delegated record can itself cancel the wait or consume its budget.
+      if (onStatus && active()) return onStatus(kind, snapshot, attempt);
+    }),
+    close() { onStatus = null; },
+  };
 }
 
 /** Resolve a delegated waiter before dispatch and bind its result to the signed bytes. */
@@ -25,9 +48,10 @@ export function captureTransactionWaiter(client, builtIn, subscribeAbort, timeou
   }
   return (hash, options) => withStatusDeadline(
     options, subscribeAbort, () => timeoutError(hash, options.timeoutMs),
-    async (signal, checkDeadline) => {
+    async (signal, checkDeadline, onStatus) => {
       checkDeadline();
-      const result = await Reflect.apply(wait, client, [hash, { ...options, signal }]);
+      const pending = Reflect.apply(wait, client, [hash, { ...options, signal, onStatus }]);
+      const result = typeof pending?.then === "function" ? await pending : pending;
       checkDeadline();
       // Rejections from the waiter retain their typed status and timeout details.
       // A fulfilled promise must still establish the requested transaction's result.
@@ -52,8 +76,11 @@ export function captureTransactionWaiter(client, builtIn, subscribeAbort, timeou
 }
 
 /** Check a bounded HTTP 404 body against the exact pipeline status lookup. */
-export function assertPipelineTransactionStatusMiss(text, contentType, hash, scope) {
+export function assertPipelineTransactionStatusMiss(text, contentType, hash, scope, rejectCode) {
   const context = "pipeline transaction status HTTP 404";
+  if (rejectCode != null && rejectCode !== MISS_CODE) {
+    throw new TypeError(`${context} has a conflicting rejection code`);
+  }
   if (!isExactJsonMediaType(contentType)) {
     throw new TypeError(`${context} must use application/json`);
   }
@@ -76,15 +103,26 @@ export function assertPipelineTransactionStatusMiss(text, contentType, hash, sco
 // observations and delays. They retain their own response and error types.
 export async function pollPipelineTransactionStatus({
   intervalMs, timeoutMs, maxAttempts, signal, onStatus,
-  read, classify, statusError, timeoutError, subscribeAbort,
+  client, hash, headers, classify, statusError, timeoutError, subscribeAbort,
 }) {
   let attempts = 0;
   let payload = null;
-  const poll = async (readSignal, checkDeadline, delay) => {
+  const failure = (error, status = null) => {
+    waitFailures.set(error, Object.freeze({ hash, status, payload }));
+    return error;
+  };
+  const poll = async (readSignal, checkDeadline, notify, delay) => {
     for (;;) {
       checkDeadline();
+      const read = client.getTransactionStatus;
+      // A delegated method lookup can cancel the operation or consume the budget.
+      checkDeadline();
+      const options = { signal: readSignal, scope: "global" };
+      if (headers !== undefined) options.headers = { ...headers };
       attempts += 1;
-      const observed = await read(readSignal);
+      const pending = Reflect.apply(read, client, [hash, options]);
+      // Awaiting a plain record would let a queued callback recycle it first.
+      const observed = typeof pending?.then === "function" ? await pending : pending;
       checkDeadline();
       // A delegated reader may reuse its record while an observer awaits.
       // Only a validated, on-time snapshot can replace the timeout diagnostic.
@@ -97,27 +135,25 @@ export async function pollPipelineTransactionStatus({
         Object.freeze(snapshot);
       }
       payload = snapshot;
-      // An observer can annotate its own copy without changing a later
-      // return value, rejection or timeout diagnostic.
-      if (onStatus) await onStatus(kind, structuredClone(payload), attempts);
+      if (notify) await notify(kind, payload, attempts);
       checkDeadline();
       if (resolution?.resolvedFrom === "state") {
         if (kind === "Applied") return payload;
-        if (kind === "Rejected" || kind === "Expired") throw statusError(kind, payload);
+        if (kind === "Rejected" || kind === "Expired") throw failure(statusError(kind, payload), kind);
       }
       if (maxAttempts !== null && attempts >= maxAttempts) {
-        throw timeoutError(attempts, payload, true);
+        throw failure(timeoutError(attempts, payload, true));
       }
       await delay(intervalMs);
     }
   };
 
   return withStatusDeadline(
-    { signal, timeoutMs }, subscribeAbort, () => timeoutError(attempts, payload, false), poll,
+    { signal, timeoutMs, onStatus }, subscribeAbort, () => failure(timeoutError(attempts, payload, false)), poll,
   );
 }
 
-async function withStatusDeadline({ signal, timeoutMs }, subscribeAbort, expire, run) {
+async function withStatusDeadline({ signal, timeoutMs, onStatus }, subscribeAbort, expire, run) {
   // Wall-clock corrections must never extend a wait or invalidate an on-time result.
   const deadline = timeoutMs === null ? Infinity : performance.now() + timeoutMs;
   const controller = timeoutMs === null ? null : new AbortController();
@@ -163,16 +199,18 @@ async function withStatusDeadline({ signal, timeoutMs }, subscribeAbort, expire,
     } while (remaining > 0);
   };
   const unsubscribe = signal ? subscribeAbort(signal, interrupt) : undefined;
+  const observer = createStatusObserver(onStatus, () => interruption === undefined && performance.now() < deadline);
   try {
     if (controller) armDeadline();
     // An injected transport or observer may ignore cancellation entirely.
-    return await Promise.race([interrupted, run(readSignal, checkDeadline, delay)]);
+    return await Promise.race([interrupted, run(readSignal, checkDeadline, observer.notify, delay)]);
   } catch (error) {
     // A read or observer can throw after consuming the remaining budget
     // without yielding to the deadline timer.
     checkDeadline();
     throw error;
   } finally {
+    observer.close();
     clearTimeout(deadlineTimer);
     clearTimeout(intervalTimer);
     unsubscribe?.();

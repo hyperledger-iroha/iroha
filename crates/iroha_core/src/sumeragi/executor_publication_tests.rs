@@ -1243,6 +1243,107 @@ fn publication_refuses_durable_substitution_with_identical_header_and_certificat
 }
 
 #[test]
+fn kura_index_tree_witness_is_bound_to_one_prepared_allocation_and_codec_scope() {
+    use crate::{kura::INDEX_TREE_REUSES, sumeragi::block_store::PreparedIndexWitness};
+    use iroha_data_model::block::SharedSignedBlock;
+    use norito::core::{DecodeFlagsGuard, EncodeWorkLimits, with_bounded_encode_work};
+
+    with_worker(|chain, worker, blocks, _| {
+        let (body, qc) = executed(chain, worker);
+        assert_eq!(worker.prepare(&body, &qc).unwrap(), Some(qc.result));
+        let PublicationPhase::Prepared {
+            staged,
+            prepared_wire,
+            ..
+        } = &worker.live.as_ref().unwrap().phase
+        else {
+            panic!("original prepared owner");
+        };
+        let block = &staged.executed;
+        let witness = |block| PreparedIndexWitness {
+            block,
+            prepared: prepared_wire,
+            proposal: None,
+        };
+        let independent = SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
+            .unwrap()
+            .initialize(block.as_ref().clone());
+        assert_eq!(
+            independent.encode_wire().unwrap(),
+            block.encode_wire().unwrap()
+        );
+        assert!(witness(block).covers(block));
+        assert!(!witness(block).covers(&independent));
+        assert!(!witness(&independent).covers(&independent));
+        {
+            let _flags = DecodeFlagsGuard::enter(0);
+            assert!(!witness(block).covers(block));
+        }
+        norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 64),
+            || assert!(!witness(block).covers(block)),
+        );
+        with_bounded_encode_work(
+            EncodeWorkLimits {
+                max_frame_bytes: 4096,
+                max_byte_visits: 4096,
+                max_operations: 4096,
+                max_depth: 64,
+            },
+            || {
+                assert!(!witness(block).covers(block));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        INDEX_TREE_REUSES.set(0);
+        blocks.append(&body, &qc).unwrap();
+        assert_eq!(INDEX_TREE_REUSES.get(), 1);
+        let kura = chain.kura();
+        let hash = block.network_input_hashes().next().unwrap();
+        let heights = kura.get_block_heights_by_entrypoint_hash(hash).unwrap();
+        assert_eq!(
+            heights,
+            std::collections::BTreeSet::from([std::num::NonZeroUsize::new(2).unwrap()])
+        );
+
+        let proposal = SharedSignedBlock::reserve(&worker.state.ivm_execution_budget())
+            .unwrap()
+            .initialize(block.canonical_resultless_proposal().unwrap());
+        assert_eq!(proposal.hash(), block.hash());
+        assert!(matches!(
+            kura.store_block_with_index_witness(proposal, Some(witness(block))),
+            Err(crate::kura::Error::CanonicalBlockWireMismatch { height: 2 })
+        ));
+        assert_eq!(INDEX_TREE_REUSES.get(), 1);
+        assert_eq!(
+            kura.get_block_heights_by_entrypoint_hash(hash).unwrap(),
+            heights
+        );
+
+        // Each exact durable retry still compares the canonical bytes. A
+        // public store and a byte-identical new allocation both rehash.
+        kura.store_block(block.clone()).unwrap();
+        kura.store_block_with_index_witness(independent.clone(), Some(witness(block)))
+            .unwrap();
+        assert_eq!(INDEX_TREE_REUSES.get(), 1);
+        assert_eq!(
+            kura.get_block_heights_by_entrypoint_hash(hash).unwrap(),
+            heights
+        );
+        kura.store_block_with_index_witness(block.clone(), Some(witness(block)))
+            .unwrap();
+        assert_eq!(INDEX_TREE_REUSES.get(), 2);
+        assert_eq!(
+            kura.get_block_heights_by_entrypoint_hash(hash).unwrap(),
+            heights
+        );
+        worker.commit(&body, &qc).unwrap();
+    });
+}
+
+#[test]
 fn prepare_wire_identity_follows_only_the_checked_execution_through_restage_and_durable_append() {
     use iroha_data_model::block::SharedSignedBlock;
     use norito::core::{EncodeWorkLimits, with_bounded_encode_work};

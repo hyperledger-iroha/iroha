@@ -632,7 +632,7 @@ impl StateBlock<'_> {
                 validate_executed_genesis(&self.world, &source.current)?;
                 params
             } else {
-                crate::resource_coherence::validate_final_policy(&self.world, source.height)
+                crate::resource_coherence::validate_block_policy(&self.world, source.height)
                     .map_err(|error| {
                         error.map_rejection(|error| ScheduleError::Epoch(error.to_string()))
                     })?;
@@ -710,8 +710,18 @@ pub fn validate_executed_genesis(
         world.parameters().sumeragi().block_cadence_ms().get(),
     )
     .map_err(|error| ScheduleError::Epoch(error.to_string()))?;
-    crate::smartcontracts::isi::sccp::keepalive::clock_parameters(world)
-        .map_err(|error| ScheduleError::Epoch(error.into()))?;
+    // Genesis is a consensus decision. Preserve the policy's exact invariant and
+    // keep a local refusal attached to the original decode attempt.
+    crate::smartcontracts::isi::sccp::keepalive::checked_clock_parameters(world).map_err(
+        |error| {
+            error.map_rejection(|cause| match cause {
+                iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                    reason,
+                ) => ScheduleError::Epoch(reason.into()),
+                other => ScheduleError::Epoch(other.to_string()),
+            })
+        },
+    )?;
     crate::resource_coherence::validate_final_policy(world, 1)
         .map_err(|error| error.map_rejection(|error| ScheduleError::Epoch(error.to_string())))?;
     crate::executor::root_fees::validate_committed(world).map_err(|error| {

@@ -8,7 +8,7 @@
 
 #[cfg(test)]
 use super::zk;
-use super::{IVM, IvmEngine, TraceMode, VMError, completed_instruction_cycles};
+use super::{IVM, TraceMode, VMError, completed_instruction_cycles};
 use crate::error::VmDeferral;
 #[cfg(test)]
 use iroha_allocation::AllocationBudget;
@@ -23,7 +23,6 @@ mod change_counts;
 /// policy or allocation pool. Trace storage retains its own allocation owner.
 pub(super) struct InvocationTrace {
     mode: TraceMode,
-    engine: IvmEngine,
     cycles: bool,
 }
 
@@ -90,16 +89,8 @@ impl IVM {
     pub(super) fn begin_trace_invocation(&mut self) -> Result<InvocationTrace, VMError> {
         let invocation = InvocationTrace {
             mode: self.trace_mode,
-            engine: self.engine(),
             cycles: self.zk_trace_collection_enabled() && self.max_cycles != 0,
         };
-        if invocation.cycles && invocation.engine == IvmEngine::Baseline {
-            // Completed-cycle proof traces are C10 rows; the baseline producer is not
-            // reconstructed (`run_baseline` refuses it first), so never record C10 rows here.
-            return Err(VMError::Deferred(VmDeferral::ExecutionDeferred(
-                crate::error::ExecutionDeferral::TraceOwnerUnavailable,
-            )));
-        }
         if invocation.cycles {
             // Every completed cycle records the memory root. Allocate its Merkle
             // storage now, before root arguments or guest effects, so no step
@@ -111,18 +102,10 @@ impl IVM {
             match invocation.mode {
                 TraceMode::Off => Ok(()),
                 TraceMode::PcOnly => vm.pc_trace.prepare(1, scope),
-                TraceMode::DeltaRegisters => match invocation.engine {
-                    IvmEngine::C10 => {
-                        vm.delta_trace
-                            .prepare_batch(1, crate::parallel::REGISTER_COUNT, 0, scope)
-                    }
-                    IvmEngine::Baseline => vm.delta_trace.prepare_baseline_batch(
-                        1,
-                        crate::registers::BASELINE_REGISTER_COUNT,
-                        0,
-                        scope,
-                    ),
-                },
+                TraceMode::DeltaRegisters => {
+                    vm.delta_trace
+                        .prepare_batch(1, crate::parallel::REGISTER_COUNT, 0, scope)
+                }
             }
         })?;
         Ok(invocation)
@@ -134,24 +117,17 @@ impl IVM {
         match invocation.mode {
             TraceMode::Off => {}
             TraceMode::PcOnly => self.pc_trace.record_reserved(self.pc),
-            TraceMode::DeltaRegisters => match invocation.engine {
-                IvmEngine::C10 => self.delta_trace.record_reserved(
-                    self.pc,
-                    self.registers.snapshot(),
-                    self.registers.snapshot_tags(),
-                ),
-                IvmEngine::Baseline => self.delta_trace.record_baseline_reserved(
-                    self.pc,
-                    &self.registers.baseline_snapshot(),
-                    &self.registers.baseline_snapshot_tags(),
-                ),
-            },
+            TraceMode::DeltaRegisters => self.delta_trace.record_reserved(
+                self.pc,
+                self.registers.snapshot(),
+                self.registers.snapshot_tags(),
+            ),
         }
     }
 
     /// Admit completed cycles and the next pre-fetch row, then all later preflight.
     ///
-    /// `tail_preflight` admits register rows, syscall shells, shared cycles and
+    /// `tail_preflight` admits register rows, syscall shells and
     /// native capture before the caller debits opcode gas or performs effects.
     /// A refused/panicking tail cancels unobserved credit without losing earlier
     /// observations. Nested host callbacks do not own or finish this batch.
@@ -169,14 +145,7 @@ impl IVM {
             return tail_preflight(self);
         }
         let changes = if invocation.cycles || invocation.mode == TraceMode::DeltaRegisters {
-            match invocation.engine {
-                IvmEngine::C10 => change_counts::instruction(instruction)?,
-                // The baseline refuses proof-trace cycle collection (`run_baseline`), so only
-                // its delta observations reach here.
-                IvmEngine::Baseline => {
-                    change_counts::baseline::instruction(instruction, self.baseline.vector_length)?
-                }
-            }
+            change_counts::instruction(instruction)?
         } else {
             0
         };
@@ -199,13 +168,7 @@ impl IVM {
             match invocation.mode {
                 TraceMode::Off => {}
                 TraceMode::PcOnly => vm.pc_trace.prepare(1, scope)?,
-                TraceMode::DeltaRegisters => match invocation.engine {
-                    IvmEngine::C10 => vm.delta_trace.prepare_batch(1, changes, 0, scope)?,
-                    IvmEngine::Baseline => {
-                        vm.delta_trace
-                            .prepare_baseline_batch(1, changes, 0, scope)?;
-                    }
-                },
+                TraceMode::DeltaRegisters => vm.delta_trace.prepare_batch(1, changes, 0, scope)?,
             }
             Ok(())
         })?;
@@ -319,8 +282,6 @@ fn overflow() -> VMError {
     ))
 }
 
-#[cfg(test)]
-mod baseline_tests;
 #[cfg(test)]
 mod runtime_tests;
 #[cfg(test)]

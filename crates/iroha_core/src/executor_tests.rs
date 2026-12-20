@@ -415,22 +415,23 @@ mod zk_hydration_route_tests {
     #[inline(never)]
     fn assert_trigger_route_after_genesis(state: &State) {
         let trigger_id: TriggerId = "hydration_registry_callback".parse().unwrap();
-        let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-            max_cycles: 1_000,
+        let mut program = ivm::ProgramMetadata {
+            max_cycles: 0,
             ..ivm::ProgramMetadata::default()
-        });
+        }
+        .encode();
         // HALT itself costs zero gas; execute one real arithmetic instruction so
         // the unchanged fresh-retry gas assertion witnesses actual VM execution.
         program.extend_from_slice(
-            &ivm_abi::baseline::encoding::wide::encode_ri(
-                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            &ivm_abi::encoding::wide::encode_ri(
+                ivm_abi::instruction::wide::arithmetic::ADDI,
                 5,
                 0,
                 1,
             )
             .to_le_bytes(),
         );
-        program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+        program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
         let trigger = Trigger::new(
             trigger_id.clone(),
             Action::new(
@@ -1439,20 +1440,16 @@ fn borrowed_transaction_proof_rejects_without_authoritative_relation() {
 fn borrowed_raw_ivm_keeps_original_bytecode_and_completed_work() {
     let account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let state = state_after_genesis(World::with([], [account], []));
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            1,
-            0,
-            1,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 1, 0, 1)
+            .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let signed = TransactionBuilder::new(
         *state.network_id_ref(),
         ALICE_ID.clone(),
@@ -1558,20 +1555,16 @@ fn successful_live_batch_settlement_retains_nested_execute_trigger_ivm_gas() {
     let account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let state = state_after_genesis(World::with([], [account], []));
     let trigger_id: TriggerId = "live_batch_ivm_gas".parse().expect("trigger id");
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            1,
-            0,
-            1,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 1, 0, 1)
+            .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let trigger = Trigger::new(
         trigger_id.clone(),
         Action::new(
@@ -7372,20 +7365,16 @@ fn genesis_raw_ivm_carriers_reject_before_debit_or_supply_change() {
 fn transaction_execution_keeps_authenticated_genesis_generic_ivm_fee_free() {
     let (mut config, authority, fee_asset) = authenticated_genesis_fee_config();
     let trigger_id: TriggerId = "authenticated_genesis_generic_ivm".parse().unwrap();
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            5,
-            0,
-            1,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 5, 0, 1)
+            .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let trigger = Trigger::new(
         trigger_id.clone(),
         Action::new(
@@ -7465,20 +7454,16 @@ fn local_custody_invariant_abandons_transaction_without_gas_or_fee() {
 fn check_local_checkout_abandons_transaction(reason: ivm::error::ExecutionDeferral) {
     let (state, keypair, authority, _, _, fee_asset, _) =
         pipeline_fee_state_fixture(state_after_genesis);
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            5,
-            0,
-            1,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 5, 0, 1)
+            .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let transaction = TransactionBuilder::new(
         state.network_id,
         authority.clone(),
@@ -12851,36 +12836,33 @@ fn loaded_executor_returning_past_heap_result() -> LoadedExecutor {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        max_cycles: 100_000,
+        max_cycles: 0,
         abi_version: 1,
     };
-    let mut program = crate::ivm_test_support::baseline_header(metadata.clone());
+    let mut program = metadata.encode();
     let mut displacement = Memory::HEAP_MAX_SIZE - EXECUTOR_LENGTH_PREFIX_BYTES_U64;
+    let max_chunk = u64::try_from(ivm_abi::instruction::wide::IMM14_MAX)
+        .expect("ADDI accepts positive displacements");
     while displacement != 0 {
-        let chunk = displacement.min(127);
+        let chunk = displacement.min(max_chunk);
         program.extend_from_slice(
-            &ivm_abi::baseline::encoding::wide::encode_ri(
-                ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+            &ivm_abi::encoding::wide::encode_ri(
+                ivm_abi::instruction::wide::arithmetic::ADDI,
                 10,
                 10,
-                i8::try_from(chunk).expect("bounded ADDI chunk"),
+                i16::try_from(chunk).expect("bounded ADDI chunk"),
             )
             .to_le_bytes(),
         );
         displacement -= chunk;
     }
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            11,
-            0,
-            0,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 11, 0, 0)
+            .to_le_bytes(),
     );
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
+        &ivm_abi::encoding::wide::encode_ri(
+            ivm_abi::instruction::wide::arithmetic::ADDI,
             11,
             11,
             16,
@@ -12888,15 +12870,15 @@ fn loaded_executor_returning_past_heap_result() -> LoadedExecutor {
         .to_le_bytes(),
     );
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_store(
-            ivm_abi::baseline::instruction::wide::memory::STORE64,
+        &ivm_abi::encoding::wide::encode_store(
+            ivm_abi::instruction::wide::memory::STORE64,
             10,
             11,
             0,
         )
         .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     let raw = data_model_executor::Executor::new(IvmBytecode::from_compiled(program));
     LoadedExecutor::load(raw).expect("load past-heap executor test program")
 }
@@ -13213,12 +13195,12 @@ fn contract_program_with_entrypoint_kind(
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        max_cycles: 1_000_000,
+        max_cycles: 0,
         abi_version: 1,
     };
-    let mut program = crate::ivm_test_support::baseline_header(metadata.clone());
+    let mut program = metadata.encode();
     program.extend_from_slice(&interface_section);
-    program.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+    program.extend_from_slice(&crate::ivm_test_support::unit_return());
     (program, expected_entrypoint_pc)
 }
 fn contract_program_with_private_input_entrypoint(
@@ -13278,13 +13260,12 @@ fn contract_program_with_private_input_entrypoint(
         max_cycles: 1_000_000,
         abi_version: 1,
     };
-    let mut program = crate::ivm_test_support::baseline_header(metadata.clone());
+    let mut program = metadata.encode();
     program.extend_from_slice(&interface.encode_section());
     program.extend_from_slice(
-        &crate::ivm_test_support::baseline_syscall(ivm::syscalls::SYSCALL_GET_PRIVATE_INPUT)
-            .to_le_bytes(),
+        &ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_GET_PRIVATE_INPUT).to_le_bytes(),
     );
-    program.extend_from_slice(&crate::ivm_test_support::baseline_unit_return());
+    program.extend_from_slice(&crate::ivm_test_support::unit_return());
     program
 }
 fn prepared_parameterized_trigger_contract() -> ivm::PreparedContract {
@@ -14963,14 +14944,9 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
         .build(&authority);
     let account = Account::new(authority.clone()).build(&authority);
     let state = state_after_genesis(World::with([domain], [account], []));
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
-        ..ivm::ProgramMetadata::default()
-    });
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    let program = crate::ivm_test_support::program(&[ivm::encoding::wide::encode_halt()]);
     let generic_code_hash = ivm::contract_code_hash(&program);
-    let executable = Executable::Ivm(IvmBytecode::from_compiled(program));
-    let transaction = |metadata: Metadata| {
+    let transaction = |metadata: Metadata, bytes: &[u8]| {
         TransactionBuilder::new(
             state.network_id,
             authority.clone(),
@@ -14980,7 +14956,7 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
             ),
         )
         .with_metadata(metadata)
-        .with_executable(executable.clone())
+        .with_executable(Executable::Ivm(IvmBytecode::from_compiled(bytes.to_vec())))
         .sign(ALICE_KEYPAIR.private_key())
     };
     let generic_metadata = Metadata::default();
@@ -14996,7 +14972,7 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
         0,
         0,
     ));
-    let signed = transaction(generic_metadata.clone());
+    let signed = transaction(generic_metadata.clone(), &program);
     let mut state_transaction =
         block.transaction_for_fastpq_testing(Hash::from(signed.hash_as_entrypoint()));
     state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
@@ -15014,7 +14990,7 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
             .expect("contract-manifest metadata key"),
         Json::new("malformed-reserved-value"),
     );
-    let signed = transaction(reserved_metadata);
+    let signed = transaction(reserved_metadata, &program);
     let mut state_transaction =
         block.transaction_for_fastpq_testing(Hash::from(signed.hash_as_entrypoint()));
     state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
@@ -15055,7 +15031,7 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
         },
     );
     state_transaction.apply();
-    let signed = transaction(Metadata::default());
+    let signed = transaction(Metadata::default(), &program);
     let mut state_transaction =
         block.transaction_for_fastpq_testing(Hash::from(signed.hash_as_entrypoint()));
     state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
@@ -15074,13 +15050,20 @@ fn direct_generic_ivm_remains_reachable_and_rejects_contract_metadata() {
         ),
     );
     state_transaction.apply();
-    let signed = transaction(Metadata::default());
+    block.zk.pipa_r.enabled = true;
+    let mut zk_program = ivm::ProgramMetadata {
+        mode: ivm::ivm_mode::ZK,
+        max_cycles: 51,
+        ..ivm::ProgramMetadata::default()
+    }
+    .encode();
+    zk_program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    let signed = transaction(Metadata::default(), &zk_program);
     let mut state_transaction =
         block.transaction_for_fastpq_testing(Hash::from(signed.hash_as_entrypoint()));
     state_transaction.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
     state_transaction.world.current_dataspace_id = Some(DataSpaceId::UNIVERSAL);
-    // The live ceiling bounds the declared cycle limit of every baseline program (the anchor's
-    // rule).
+    // Only ZK traces have a declared limit.
     state_transaction.pipeline.ivm_max_cycles_upper_bound = nonzero!(50_u64);
     let error = super::Executor::Initial
         .execute_transaction(&mut state_transaction, &authority, &signed, &mut ivm_cache)

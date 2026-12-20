@@ -21,6 +21,7 @@ use crate::telemetry::StateTelemetry;
 use crate::{
     block::CommittedBlock,
     secure_file_metadata::{self, SecureMetadata},
+    sumeragi::block_store::PreparedIndexWitness,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use block_hash_range::checked_block_hash_read_range;
@@ -49,6 +50,7 @@ use iroha_data_model::{
     },
     kaigi::KaigiId,
     nexus::{LaneCatalog, LaneLifecycleParameterV1},
+    sumeragi_finality::ComparedProposal,
     transaction::signed::TransactionEntrypoint,
 };
 use iroha_file_mmap::ReadOnlyMmap;
@@ -142,6 +144,8 @@ include!("kura/bound_progress_and_retained_support.rs");
 include!("kura/windows_evidence.rs");
 #[cfg(test)]
 std::thread_local! {
+    pub(crate) static INDEX_TREE_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static APPEND_FRAME_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static AUTONOMOUS_ATTEMPT_FRAME_DECODES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static SIDECAR_DIRECTORY_CANONICALIZATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static AUTONOMOUS_ARTIFACT_VALIDATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -562,12 +566,34 @@ impl Kura {
         height: NonZeroUsize,
         block: &SignedBlock,
     ) {
+        Self::index_transaction_entrypoints(index, height, block, None);
+    }
+
+    fn index_outputs_valid(block: &SignedBlock, witness: Option<PreparedIndexWitness<'_>>) -> bool {
+        if witness.is_some_and(|witness| witness.covers(block)) {
+            // The original execution witness verified every leaf and internal
+            // node before the certificate-only move. Recheck all fallible
+            // proposal, output, fee and policy structure in this invocation.
+            #[cfg(test)]
+            INDEX_TREE_REUSES.set(INDEX_TREE_REUSES.get() + 1);
+            block.validate_execution_result_structure().is_ok()
+        } else {
+            block.validate_output_merkle_cache().is_ok()
+        }
+    }
+
+    fn index_transaction_entrypoints(
+        index: &mut TransactionEntrypointIndex,
+        height: NonZeroUsize,
+        block: &SignedBlock,
+        witness: Option<PreparedIndexWitness<'_>>,
+    ) {
         Self::remove_transaction_entrypoint_height(index, height);
         if u64::try_from(height.get()).ok() != Some(block.header().height().get())
             || block
                 .execution_context()
                 .is_some_and(|context| !context.has_current_version())
-            || block.validate_output_merkle_cache().is_err()
+            || !Self::index_outputs_valid(block, witness)
             || u32::try_from(block.network_entrypoint_count()).is_err()
         {
             index.incomplete_heights.insert(height);
@@ -838,12 +864,13 @@ impl Kura {
         height: usize,
         block: &SignedBlock,
         chain_len: usize,
+        witness: Option<PreparedIndexWitness<'_>>,
     ) {
         let Some(height) = NonZeroUsize::new(height) else {
             return;
         };
         let mut index = self.transaction_entrypoint_index.lock();
-        Self::insert_transaction_entrypoint_heights(&mut index, height, block);
+        Self::index_transaction_entrypoints(&mut index, height, block, witness);
         index.complete =
             index.incomplete_heights.is_empty() && index.indexed_heights.len() == chain_len;
     }
@@ -6085,10 +6112,17 @@ impl Kura {
             .saturating_add(Self::file_len_or_zero(&data_tmp)?)
             .saturating_add(Self::file_len_or_zero(&index_tmp)?))
     }
-    fn block_required_bytes(block: &SignedBlock) -> Result<u64> {
-        let wire = block.canonical_wire()?;
-        let frame = wire.into_vec();
-        let frame_len = u64::try_from(frame.len())?;
+    fn block_required_bytes(
+        block: &SignedBlock,
+        proposal: Option<&mut AppendProposal<'_>>,
+    ) -> Result<u64> {
+        let compared = proposal.as_ref().map(|p| p.compared);
+        let reusable = compared.is_some_and(|p| p.covers_stored_wire(block));
+        let wire = block.canonical_wire_with_proposal(compared)?;
+        let frame_len = u64::try_from(wire.as_framed().len())?;
+        if let Some(proposal) = proposal {
+            proposal.budgeted = reusable.then_some(wire);
+        }
         Ok(frame_len
             .saturating_add(BlockIndex::SIZE)
             .saturating_add(SIZE_OF_BLOCK_HASH))
@@ -6499,7 +6533,7 @@ impl Kura {
         let mut pending_bytes = 0u64;
         for block in pending_blocks {
             pending_bytes = pending_bytes
-                .checked_add(Self::block_required_bytes(&block)?)
+                .checked_add(Self::block_required_bytes(&block, None)?)
                 .ok_or_else(|| {
                     Self::invalid_lane_artifact_error(
                         self.store_root.clone(),
@@ -6555,10 +6589,19 @@ impl Kura {
         self.publish_durable_budget_snapshot(persisted_count, unindexed_bytes);
         Ok((persisted_count, unindexed_bytes))
     }
-    fn check_storage_budget(&self, block: &SignedBlock) -> Result<()> {
+    fn check_storage_budget(
+        &self,
+        block: &SignedBlock,
+        proposal: Option<&mut AppendProposal<'_>>,
+    ) -> Result<()> {
         if self.max_disk_usage_bytes == 0 || self.store_root.as_os_str().is_empty() {
             return Ok(());
         }
+        // Keep the optional handoff local until all quota checks succeed.
+        let mut measured = proposal.as_ref().map(|p| AppendProposal {
+            compared: p.compared,
+            budgeted: None,
+        });
         self.ensure_disk_usage_initialized()?;
         let (persisted_count, unindexed_bytes) = self.persisted_count_and_unindexed_bytes()?;
         let pending = self.pending_block_bytes(persisted_count, unindexed_bytes)?;
@@ -6566,7 +6609,7 @@ impl Kura {
         let required = [
             pending,
             self.membership_storage.pending_bytes(),
-            Self::block_required_bytes(block)?,
+            Self::block_required_bytes(block, measured.as_mut())?,
         ]
         .into_iter()
         .try_fold(used, u64::checked_add)
@@ -6590,6 +6633,9 @@ impl Kura {
                 required,
             });
         }
+        if let (Some(proposal), Some(measured)) = (proposal, measured) {
+            proposal.budgeted = measured.budgeted;
+        }
         Ok(())
     }
     /// Persist the canonical block after checking append capacity and durable ordering.
@@ -6599,7 +6645,16 @@ impl Kura {
     /// conflict with the durable chain, append capacity is unavailable, or canonical
     /// encoding, storage accounting, or durable I/O fails.
     pub fn store_block(&self, block: iroha_data_model::block::SharedSignedBlock) -> Result<()> {
-        let result = self.store_block_durable(&block);
+        self.store_block_with_index_witness(block, None)
+    }
+    /// The global executor may lend its exact output-tree witness to the
+    /// reverse index. Persistence and all capacity checks are unconditional.
+    pub(crate) fn store_block_with_index_witness(
+        &self,
+        block: iroha_data_model::block::SharedSignedBlock,
+        witness: Option<PreparedIndexWitness<'_>>,
+    ) -> Result<()> {
+        let result = self.store_block_durable(&block, witness);
         // This consuming entry point retires its shared handle after the persistence attempt.
         drop(block);
         result
@@ -10936,7 +10991,7 @@ impl BlockStore {
         // Borrow the original body through the same writer; offline persistence
         // needs neither a cloned execution graph nor a new shared control.
         let start_height = self.read_index_count()?;
-        self.append_block_batch_at(start_height, &[block], 0)
+        self.append_block_batch_at(start_height, &[block], 0, None)
     }
     /// Append multiple blocks to the chain in a single I/O batch.
     ///
@@ -10951,14 +11006,31 @@ impl BlockStore {
         blocks: &[iroha_data_model::block::SharedSignedBlock],
     ) -> Result<()> {
         let start_height = self.read_index_count()?;
-        self.append_block_batch_at(start_height, blocks, 0)
+        self.append_block_batch_at(start_height, blocks, 0, None)
     }
+    // With the exclusive writer still held, a successful inline append
+    // normally establishes the exact data and index lengths itself. Only
+    // trust the same open regular file after write and flush. A stale tail,
+    // failed observation or staged rewrite keeps the original resize and
+    // its error. This is never a substitute for a journal or marker sync.
+    fn finish_append_extent(file: &std::fs::File, end: u64, staged: bool) -> std::io::Result<()> {
+        if !staged
+            && file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == end)
+        {
+            return Ok(());
+        }
+        file.set_len(end)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn append_block_batch_at<B: core::ops::Deref<Target = SignedBlock>>(
         &mut self,
         start_height: u64,
         blocks: &[B],
         max_disk_usage_bytes: u64,
+        mut proposal: Option<AppendProposal<'_>>,
     ) -> Result<()> {
         if blocks.is_empty() {
             return Ok(());
@@ -11005,7 +11077,22 @@ impl BlockStore {
                 block_idx = idx,
                 "append_block_batch encoding block"
             );
-            let wire = block.canonical_wire()?;
+            // Only a single immutable carrier can consume the exact frame
+            // counted by this same store. Discard a miss before re-encoding.
+            let budgeted = proposal.as_mut().and_then(|p| {
+                p.budgeted.take().filter(|wire| {
+                    blocks.len() == 1
+                        && p.compared.covers_stored_wire(block)
+                        && wire.payload().len() as u64 <= norito::core::max_archive_len()
+                })
+            });
+            let wire = if let Some(wire) = budgeted {
+                #[cfg(test)]
+                APPEND_FRAME_REUSES.set(APPEND_FRAME_REUSES.get() + 1);
+                wire
+            } else {
+                block.canonical_wire_with_proposal(proposal.as_ref().map(|p| p.compared))?
+            };
             let frame = wire.into_vec();
             let frame_len = u64::try_from(frame.len())?;
             frames.push(frame);
@@ -11095,7 +11182,7 @@ impl BlockStore {
             );
             data_file.try_io(|file| {
                 file.seek(SeekFrom::Start(end_pos))?;
-                file.set_len(end_pos)
+                Self::finish_append_extent(file, end_pos, rewrite_stage.is_some())
             })?;
             let hashes_file = self.ensure_hashes_file()?;
             let start_location = start_height * SIZE_OF_BLOCK_HASH;
@@ -11127,8 +11214,7 @@ impl BlockStore {
                     file.write_all(&bytes)?;
                 }
                 file.flush()?;
-                file.set_len(new_index_len)?;
-                Ok(())
+                Self::finish_append_extent(file, new_index_len, rewrite_stage.is_some())
             })?;
             debug!(
                 start_height,

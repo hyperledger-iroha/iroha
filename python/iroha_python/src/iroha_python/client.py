@@ -10690,7 +10690,6 @@ _PIPELINE_PREFLIGHT_SECTION_FIELDS: Dict[str, Tuple[str, ...]] = {
         "signature_batch_max_bls",
         "overlay_max_instructions",
         "ivm_max_cycles_upper_bound",
-        "ivm_admission_cycle_limit",
         "ivm_max_decoded_instructions",
     ),
     "queue": ("size", "queued", "inflight"),
@@ -10710,7 +10709,6 @@ _PIPELINE_PREFLIGHT_POSITIVE_FIELDS = frozenset(
     {
         ("sumeragi", "block_cadence_ms"),
         ("pipeline", "ivm_max_cycles_upper_bound"),
-        ("pipeline", "ivm_admission_cycle_limit"),
     }
 )
 _PIPELINE_PREFLIGHT_FEE_STRINGS = (
@@ -10792,6 +10790,8 @@ class ToriiPipelinePreflight:
             if value < minimum:
                 qualifier = "positive" if positive else "non-negative"
                 raise ValueError(f"{context} must be {qualifier}")
+            if value > (1 << 64) - 1:
+                raise ValueError(f"{context} must be an unsigned 64-bit integer")
             return value
 
         sections: Dict[str, Dict[str, Any]] = {}
@@ -12251,13 +12251,9 @@ class ToriiClient(
 
         return self._submit_signed_transaction(payload)
 
-    def _submit_signed_transaction(
-        self,
-        payload: bytes,
-        expected_hash: Optional[str] = None,
-        *,
-        return_pending_on_timeout: bool = False,
-    ) -> Optional[Any]:
+    @staticmethod
+    def _signed_submission_hash(payload: bytes, expected_hash: Optional[str]) -> str:
+        """Authenticate the exact bytes before trusting the caller's envelope identity."""
         if type(payload) is not bytes:
             raise TypeError("signed transaction must be exact immutable bytes")
         crypto = _require_crypto()
@@ -12266,15 +12262,26 @@ class ToriiClient(
         )
         if expected_hash is not None and not hmac.compare_digest(hash_hex, expected_hash):
             raise ValueError("signed transaction hash does not match the supplied envelope hash")
-        self._ensure_data_model_validation()
+        return hash_hex
+
+    def _signed_submission_target(self, path: str) -> tuple[str, Dict[str, Any]]:
         # Session state can change during preflight. Digest auth and response
         # hooks can resend a POST even with adapter retries and redirects off.
         _reject_session_route_secrets(self._session)
         if any(getattr(self._session, "hooks", {}).values()):
             raise ValueError("transaction submission forbids session response hooks")
-        endpoint, query = _pipeline_request_target(
-            self._session, "POST", self._base_url + TRANSACTION_SUBMISSION_ROUTE_V1, {}
-        )
+        return _pipeline_request_target(self._session, "POST", self._base_url + path, {})
+
+    def _submit_signed_transaction(
+        self,
+        payload: bytes,
+        expected_hash: Optional[str] = None,
+        *,
+        return_pending_on_timeout: bool = False,
+    ) -> Optional[Any]:
+        hash_hex = self._signed_submission_hash(payload, expected_hash)
+        self._ensure_data_model_validation()
+        endpoint, query = self._signed_submission_target(TRANSACTION_SUBMISSION_ROUTE_V1)
         # A timeout during the capabilities check cannot represent a lost
         # acknowledgment. Only dispatch and receipt transport can be ambiguous.
         response = None
@@ -12292,7 +12299,7 @@ class ToriiClient(
                 allow_retry=False,
                 stream=True,
             )
-            return self._read_transaction_acknowledgment(response, endpoint, hash_hex, crypto)
+            return self._read_transaction_acknowledgment(response, endpoint, hash_hex)
         except BaseException as exc:
             if (
                 return_pending_on_timeout
@@ -12313,7 +12320,7 @@ class ToriiClient(
             raise
 
     def _read_transaction_acknowledgment(
-        self, response: requests.Response, endpoint: str, hash_hex: str, crypto: ModuleType
+        self, response: requests.Response, endpoint: str, hash_hex: str
     ) -> Optional[Any]:
         _require_pipeline_response_endpoint(response, endpoint, "transaction acknowledgment")
         self._expect_status(
@@ -12345,7 +12352,7 @@ class ToriiClient(
             return None
         content_type = _submission_header(response, "Content-Type", context)
         if content_type and content_type.strip(" \t").lower() == "application/x-norito":
-            body = crypto.decode_transaction_receipt_json(body).encode("utf-8")
+            body = _require_crypto().decode_transaction_receipt_json(body).encode("utf-8")
         else:
             self._require_application_json_media_type(response, context)
         receipt = decode_exact_json_bytes(body.strip(b" \t\r\n"), context, maximum_bytes=limit)
@@ -13470,26 +13477,44 @@ class ToriiClient(
         *,
         timeout: Optional[float] = None,
     ) -> SorafsPinRegisterResponse:
-        """Submit one already-signed native pin-registration transaction."""
+        """Dispatch one signed registration and require a matching queue admission."""
 
-        payload = bytes(transaction.signed_transaction_versioned)
-        if not payload:
-            raise ValueError("transaction must contain non-empty versioned signed bytes")
-        response = self._request(
-            "POST",
-            "/v1/sorafs/pin/register",
-            data=payload,
-            headers={
-                "Content-Type": "application/x-norito",
-                "Accept": "application/json",
-            },
-            timeout=timeout,
-        )
-        self._expect_status(response, (202,))
-        body = type(self)._maybe_json(response)
-        if not isinstance(body, Mapping):
-            raise RuntimeError("sorafs pin register endpoint returned malformed payload")
-        return SorafsPinRegisterResponse.from_payload(body, "sorafs_pin_register")
+        path = "/v1/sorafs/pin/register"
+        payload = transaction.signed_transaction_versioned
+        hash_hex = self._signed_submission_hash(payload, self._envelope_hash_hex(transaction))
+        endpoint, query = self._signed_submission_target(path)
+        context = "SoraFS pin registration"
+        try:
+            response = self._request(
+                "POST", path, params=query or None, data=payload,
+                headers={"Content-Type": "application/x-norito", "Accept": "application/json"},
+                timeout=timeout, allow_retry=False, stream=True,
+            )
+            _require_pipeline_response_endpoint(response, endpoint, context)
+            self._expect_status(response, (202,))
+            try:
+                if _submission_header(response, "x-iroha-reject-code", context) is not None:
+                    raise RuntimeError(f"{context} HTTP 202 contains contradictory rejection evidence")
+                # The pin route returns its identity in JSON. A proxy may also echo it.
+                for name in ("x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash"):
+                    value = _submission_header(response, name, context)
+                    if value is not None and value != hash_hex:
+                        raise RuntimeError(f"{context} {name} does not match the signed transaction")
+            except BaseException:
+                response.close()
+                raise
+            body = self._bounded_strict_json_object_response(
+                response, TRANSACTION_SUBMISSION_MAX_RESPONSE_BYTES_V1, context
+            )
+            if body is None:
+                raise RuntimeError(f"{context} returned an empty admission")
+            admission = SorafsPinRegisterResponse.from_payload(body, "sorafs_pin_register")
+            if admission.tx_hash_hex != hash_hex:
+                raise RuntimeError(f"{context} does not match the signed transaction")
+            return admission
+        except BaseException as exc:
+            exc.__dict__["signed_transaction_hash_hex"] = hash_hex
+            raise
 
     def get_sorafs_orderbook(
         self,
@@ -15385,10 +15410,10 @@ class ToriiClient(
             raise TypeError("pipeline preflight response must be a JSON object")
         return ToriiPipelinePreflight.from_payload(payload)
 
-    def get_health(self) -> Optional[Any]:
-        """Return Torii health information (`GET /v1/health`)."""
+    def get_health(self) -> str:
+        """Return Torii's plain-text liveness response from `GET /health`."""
 
-        return self.request_json("GET", "/v1/health", expected_status=(200,))
+        return self.get_health_status()
 
     def get_configuration(self) -> ConfigurationSnapshot:
         """Return the validated operator-authenticated node configuration."""
@@ -15963,7 +15988,7 @@ class ToriiClient(
             if type(self) is not ToriiClient:
                 raise TypeError("bounded staking preparation requires the canonical ToriiClient")
             check_alias_state(self._sorafs_alias_metrics, self._last_sorafs_alias_evaluation)
-            response = send_bounded_request(
+            return send_bounded_request(
                 session=self._session, method=method_upper,
                 url=f"{bounded_client['base_url']}{normalized_path}", headers=signed_headers,
                 body=payload, timeout=request_timeout, deadline_ns=_operation_deadline_ns,
@@ -15972,19 +15997,6 @@ class ToriiClient(
                 alias_warning_hook=self._sorafs_alias_warning_hook,
                 alias_logger=self._sorafs_alias_logger,
             )
-            # The worker already ran the canonical proof policy and emitted each
-            # admitted warning once. Only closed in-memory data is touched here.
-            check_alias_state(self._sorafs_alias_metrics, self._last_sorafs_alias_evaluation)
-            evaluation = response._iroha_alias_evaluation
-            self._last_sorafs_alias_evaluation = evaluation
-            if evaluation is not None:
-                metrics = self._sorafs_alias_metrics
-                metrics["total"] = metrics.get("total", 0) + 1
-                label = evaluation.status_label or evaluation.state
-                metrics[label] = metrics.get(label, 0) + 1
-                if evaluation.state == "refresh_window" or evaluation.rotation_due:
-                    metrics["warnings"] = metrics.get("warnings", 0) + 1
-            return response
 
         if isinstance(
             signed_headers,
@@ -16063,7 +16075,7 @@ class ToriiClient(
         proof; execution rechecks every effect and expiry. Transport dispatches
         once, rejects redirects, byte-bounds success/error streams, and closes
         after completion or failure. A private Requests worker owns blocking
-        I/O under the original absolute deadline on POSIX. Unsupported custom
+        I/O under the original absolute deadline on POSIX and Windows. Unsupported custom
         Sessions/adapters are rejected before dispatch; there is no fallback.
 
         A non-200 raises ``requests.HTTPError`` retaining the bounded body as
@@ -16074,7 +16086,7 @@ class ToriiClient(
         would reject with; any canonical Torii error envelope is decoded so.
         """
         started_ns = time.monotonic_ns()
-        from .requests_deadline import _remaining, check_preparation_inputs
+        from .requests_deadline import _remaining, check_alias_state, check_preparation_inputs
         original_timeout, network, request = check_preparation_inputs(self, request, xor_asset_definition_id)
         if original_timeout > (((1 << 64) - 1 - started_ns) // 1_000_000_000):
             raise ValueError("staking preparation timeout exceeds the absolute deadline range")
@@ -16107,7 +16119,20 @@ class ToriiClient(
                 raise _StakingPreparationHTTPError.from_response(response, raw)
             prepared = decode_staking_preparation_frame_v1(StakingPreparationV1, raw)
             validated = validate_staking_preparation_v1(prepared, request, network, xor_asset_definition_id)
+            # The worker checked the proof and emitted any admitted warning.
+            # Publish its evaluation only after the complete observation has
+            # passed validation within the original deadline.
+            metrics = self._sorafs_alias_metrics
+            check_alias_state(metrics, self._last_sorafs_alias_evaluation)
+            evaluation = response._iroha_alias_evaluation
             _remaining(deadline_ns)
+            self._last_sorafs_alias_evaluation = evaluation
+            if evaluation is not None:
+                metrics["total"] = metrics.get("total", 0) + 1
+                label = evaluation.status_label or evaluation.state
+                metrics[label] = metrics.get(label, 0) + 1
+                if evaluation.state == "refresh_window" or evaluation.rotation_due:
+                    metrics["warnings"] = metrics.get("warnings", 0) + 1
             return validated
         finally:
             response.close()
@@ -16224,11 +16249,18 @@ class ToriiClient(
         _require_pipeline_response_endpoint(response, endpoint, "transaction status")
         self._expect_status(response, {200, 404})
         if response.status_code == 404:
+            code = _PIPELINE_STATUS_NOT_FOUND_CODE
+            try:
+                reject = _submission_header(response, "x-iroha-reject-code", "transaction status")
+                if reject is not None and reject != code:
+                    raise RuntimeError("transaction status HTTP 404 has a conflicting x-iroha-reject-code")
+            except BaseException:
+                response.close()
+                raise
             envelope = self._bounded_strict_json_object_response(
                 response, _PIPELINE_STATUS_NOT_FOUND_MAX_BYTES, "transaction status absence",
                 check_deadline=remaining,
             )
-            code = _PIPELINE_STATUS_NOT_FOUND_CODE
             if (
                 envelope is None
                 or set(envelope) != {"code", "message", "details"}

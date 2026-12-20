@@ -34,6 +34,7 @@ eyre = { workspace = true }
 hex = { workspace = true, features = ["alloc", "std"] }
 iroha_crypto = { workspace = true, default-features = false, features = ["node-crypto"] }
 iroha_data_model = { path = "../../crates/iroha_data_model", default-features = false, features = ["application-model"] }
+iroha_fs = { workspace = true }
 iroha_primitives = { workspace = true, features = ["json"] }
 iroha_schema = { path = "../../crates/iroha_schema", optional = true }
 norito = { path = "../../crates/norito", features = ["node-codec"], default-features = false }

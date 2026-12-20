@@ -61,7 +61,6 @@ def require(test, detail):
 # ---------------------------------------------------------------------------
 # Shared MIR reading
 
-_HEADER = re.compile(r"^fn (.+?)\(((?:_\d+: .*?)?)\) -> (.+) \{$", re.M)
 _CONST = re.compile(r"^const (.+?): (.+) = \{$", re.M)
 _DECL = re.compile(r" *(?:debug .+;|let (?:mut )?_\d+: .+;|scope \d+ \{|\}|)")
 
@@ -73,10 +72,11 @@ def functions(mir):
     rustc emits a `const fn` twice (CTFE and runtime body) under one name, so names
     are not unique; lookups below require a unique (name, parameters) match."""
     out = []
-    for m in _HEADER.finditer(mir):
+    for m in re.finditer(r"^fn .*$", mir, re.M):
+        name, params, result = reader.function_header(m[0])
         end = mir.find("\n}\n", m.end())
-        require(end >= 0, f"unterminated {m[1]}")
-        out.append((m[1], m[2], m[3], mir[m.end():end + 2]))
+        require(end >= 0, f"unterminated {name}")
+        out.append((name, params, result, mir[m.end():end + 2]))
     require(len(re.findall(r"^fn ", mir, re.M)) == len(out), "unparsed function header")
     return tuple(out)
 

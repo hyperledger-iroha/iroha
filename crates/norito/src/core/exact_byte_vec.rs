@@ -37,20 +37,8 @@ fn exact_byte_vec_with_capacity<Owner, E>(
         .map_err(|_| BoundedEncodeError::AllocationFailed { bytes })?;
     reserve_decode_allocation(layout.size())?;
     let owner = admit(layout).map_err(BoundedFrameError::Admission)?;
-    if bytes == 0 {
-        return Ok(BoundedFrame {
-            bytes: Vec::new(),
-            _owner: owner,
-        });
-    }
-    // SAFETY: `layout` is non-zero and describes exactly `bytes` byte slots.
-    // Null is rejected before ownership; `Vec` deallocates the same layout.
-    let allocation = unsafe { std::alloc::alloc(layout) };
-    let allocation = core::ptr::NonNull::new(allocation)
-        .ok_or(BoundedEncodeError::AllocationFailed { bytes })?;
     Ok(BoundedFrame {
-        // SAFETY: the allocation owns `bytes` uninitialized byte slots.
-        bytes: unsafe { Vec::from_raw_parts(allocation.as_ptr(), 0, bytes) },
+        bytes: try_exact_vec(bytes).map_err(|_| BoundedEncodeError::AllocationFailed { bytes })?,
         _owner: owner,
     })
 }

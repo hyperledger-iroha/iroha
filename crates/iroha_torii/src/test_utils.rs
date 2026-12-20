@@ -250,23 +250,42 @@ pub fn finalize_committed_block(
         iroha_sumeragi::types::ControlWitness::default(),
     )
 }
-/// Build a minimal self-describing contract artifact containing a single HALT.
-///
-/// ABI V1 artifacts are stored and read on the frozen baseline engine, so the header, the CNTR
-/// ABI hash and the HALT all use the baseline profile; its header declares a positive cycle limit.
+/// Return Unit through the protected ABI V1 calling convention.
+pub(crate) fn unit_return_code() -> Vec<u8> {
+    use ivm_abi::{
+        encoding::wide,
+        instruction::wide::{arithmetic, control, memory},
+    };
+    [
+        wide::encode_store(memory::STORE64, 12, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
+        wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+        wide::encode_ri(control::JALR, 0, 1, 0),
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect()
+}
+/// Build a self-describing ABI V1 contract with a single Unit-returning view.
+/// The ABI version may be overridden for rejection tests.
 pub fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
     let meta = ivm::ProgramMetadata {
         version_major: 1,
         version_minor: 1,
         mode: 0,
-        max_cycles: 10_000,
+        max_cycles: 0,
         abi_version,
     };
     let interface = ivm::EmbeddedContractInterfaceV1 {
         events: Vec::new(),
         enum_types: Vec::new(),
         permissions: Vec::new(),
-        callables: Vec::new(),
+        callables: vec![ivm::call::EmbeddedCallableV1 {
+            entry_pc: 0,
+            frame_bytes: 0,
+            arguments: ivm::call::CallSchemaV1::empty(),
+            results: ivm::call::CallSchemaV1::unit(),
+        }],
         seiyaku_name: "TestContract".to_owned(),
         compiler_fingerprint: "torii-test-utils".to_owned(),
         abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
@@ -294,9 +313,9 @@ pub fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
         error_types: Vec::new(),
         states: Vec::new(),
     };
-    let mut out = meta.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+    let mut out = meta.encode();
     out.extend_from_slice(&interface.encode_section());
-    out.extend_from_slice(&ivm_abi::baseline::encoding::encode_halt().to_le_bytes());
+    out.extend_from_slice(&unit_return_code());
     out
 }
 /// Compute the hex-encoded contract code hash for a `.to` program.
@@ -305,8 +324,7 @@ pub fn minimal_ivm_program(abi_version: u8) -> Vec<u8> {
 pub fn contract_code_hash_hex(code_bytes: &[u8]) -> String {
     ivm::ProgramMetadata::parse_for_profile(
         code_bytes,
-        ivm::IvmProfileId::declared(code_bytes)
-            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+        ivm::IvmProfileId::declared(code_bytes).expect("known fixture profile"),
     )
     .expect("parse contract artifact");
     let h = ivm::contract_code_hash(code_bytes);
@@ -1685,6 +1703,8 @@ mod tests {
     #[test]
     fn contract_code_hash_hex_matches_domain_separated_full_artifact_hash() {
         let code = minimal_ivm_program(1);
+        let admitted = ivm::verify_contract_artifact(&code).expect("valid Unit-returning view");
+        assert_eq!(admitted.profile, ivm::IvmProfileId::C10_ABI_V1);
         let expected = hex::encode(<[u8; 32]>::from(ivm::contract_code_hash(&code)));
         assert_eq!(contract_code_hash_hex(&code), expected);
     }

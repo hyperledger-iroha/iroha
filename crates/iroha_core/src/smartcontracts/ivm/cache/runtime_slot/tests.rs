@@ -570,20 +570,16 @@ fn runtime_slot_shortage_declines_optional_retention_without_changing_completed_
     let _retention = retention();
     // One canonical generic ADDI followed by HALT supplies both success and a
     // completed typed OutOfGas control, without introducing a new opcode/profile.
-    let mut program = crate::ivm_test_support::baseline_header(ivm::ProgramMetadata {
-        max_cycles: 1_000,
+    let mut program = ivm::ProgramMetadata {
+        max_cycles: 0,
         ..ivm::ProgramMetadata::default()
-    });
+    }
+    .encode();
     program.extend_from_slice(
-        &ivm_abi::baseline::encoding::wide::encode_ri(
-            ivm_abi::baseline::instruction::wide::arithmetic::ADDI,
-            7,
-            0,
-            23,
-        )
-        .to_le_bytes(),
+        &ivm_abi::encoding::wide::encode_ri(ivm_abi::instruction::wide::arithmetic::ADDI, 7, 0, 23)
+            .to_le_bytes(),
     );
-    program.extend_from_slice(&ivm_abi::baseline::encoding::wide::encode_halt().to_le_bytes());
+    program.extend_from_slice(&ivm_abi::encoding::wide::encode_halt().to_le_bytes());
     for fault in [false, true] {
         let budget = AllocationBudget::new(LIMIT);
         let mut cache = local_cache(&budget, 1);
@@ -684,6 +680,63 @@ fn runtime_slot_shortage_declines_optional_retention_without_changing_completed_
 }
 
 #[test]
+fn trigger_metadata_stays_cold_without_evicting_warm_contracts_or_runtimes() {
+    let _retention = retention();
+    let budget = AllocationBudget::new(LIMIT);
+    let mut cache = local_cache(&budget, 1);
+    let shared = cache.prepared_contract_cache();
+    let program = contract_program();
+    let warm = cache.summarize_program(&program).unwrap();
+    assert!(warm.prepared_contract().has_measured_metadata());
+    drop(warm.checkout_runtime(GAS, HEAP).unwrap());
+    drop(cache.checkout_runtime(&warm, &program, GAS, HEAP).unwrap());
+    let warm_bytes = budget.reserved_bytes();
+
+    let trigger = kotodama_lang::compiler::Compiler::new()
+        .compile_source(
+            r#"seiyaku Demo {
+                permission Trigger;
+                kotoage fn run() authorize(Trigger) {}
+                trigger wake -> run { on time pre_commit; metadata { tag: "alpha"; } }
+            }"#,
+        )
+        .unwrap();
+    let cold = cache.summarize_program(&trigger).unwrap();
+    assert!(!cold.prepared_contract().has_measured_metadata());
+    assert!(!cold.prepared_contract().try_retain_allocations());
+    assert!(shared.get(cold.code_hash).is_none());
+    assert!(
+        cache
+            .cached_program_summary(cold.code_hash)
+            .unwrap()
+            .is_none()
+    );
+    let nested = cold.checkout_runtime(GAS, HEAP).unwrap();
+    assert!(nested.baseline.is_none() && nested.backing.is_none());
+    drop(nested);
+    let local = cache.checkout_runtime(&cold, &trigger, GAS, HEAP).unwrap();
+    assert!(local.baseline.is_none() && local.backing.is_none());
+    drop((local, cold));
+    assert_eq!(budget.reserved_bytes(), warm_bytes);
+
+    let retained = shared.get(warm.code_hash).expect("warm artifact");
+    assert!(ivm::PreparedContract::ptr_eq(
+        &retained,
+        warm.prepared_contract()
+    ));
+    drop(warm.checkout_runtime(GAS, HEAP).unwrap());
+    drop(cache.checkout_runtime(&warm, &program, GAS, HEAP).unwrap());
+    assert_eq!(shared.stats().evictions, 0);
+    assert_eq!(shared.stats().runtime_hits, 1);
+    assert_eq!(shared.stats().runtime_template_builds, 1);
+    assert_eq!(cache.stats().evictions, 0);
+    assert_eq!(cache.stats().runtime_hits, 1);
+    assert_eq!(cache.stats().template_builds, 1);
+    drop((retained, warm, shared, cache));
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn zero_retention_and_zero_capacity_do_not_allocate_runtime_row_slots() {
     for (capacity, max_bytes) in [(0, usize::MAX), (4, 0)] {
         let _retention = ivm::ivm_cache::CacheLimitsGuard::new(ivm::ivm_cache::CacheLimits {
@@ -692,7 +745,9 @@ fn zero_retention_and_zero_capacity_do_not_allocate_runtime_row_slots() {
             max_decoded_ops: 0,
         });
         for route in 0..3 {
-            let budget = AllocationBudget::new(LIMIT);
+            // A minimum-stack guest fits. A second copy of its 3 MiB + 64 KiB
+            // memory image would defer checkout before the guest can run.
+            let budget = AllocationBudget::new(5 * 1024 * 1024);
             let cache_capacity = usize::from(capacity != 0);
             if route == 0 {
                 let cache =
@@ -705,6 +760,7 @@ fn zero_retention_and_zero_capacity_do_not_allocate_runtime_row_slots() {
                     cache.checkout_runtime(&prepared, GAS, HEAP).unwrap()
                 });
                 assert!(!row_requested);
+                assert!(runtime.baseline.is_none());
                 assert!(runtime.backing.is_none());
                 assert!(budget.reserved_bytes() > program.len());
                 assert_eq!(
@@ -713,6 +769,8 @@ fn zero_retention_and_zero_capacity_do_not_allocate_runtime_row_slots() {
                     ()
                 );
                 drop(runtime);
+                assert_eq!(cache.stats().runtime_prepared_loads, 1);
+                assert_eq!(cache.stats().runtime_template_builds, 0);
                 assert_eq!(cache.stats().runtime_dirty_resets, 0);
                 assert!(cache.with_store(|store| {
                     store
@@ -734,6 +792,7 @@ fn zero_retention_and_zero_capacity_do_not_allocate_runtime_row_slots() {
                                 .unwrap()
                         });
                     assert!(!row_requested);
+                    assert!(runtime.baseline.is_none());
                     assert!(runtime.backing.is_none());
                     assert_eq!(
                         (runtime.run_with_host(&mut ivm::host::DefaultHost::new()))
@@ -752,6 +811,7 @@ fn zero_retention_and_zero_capacity_do_not_allocate_runtime_row_slots() {
                             cache.checkout_generic_runtime(&summary, GAS, HEAP).unwrap()
                         });
                     assert!(!row_requested);
+                    assert!(runtime.baseline.is_none());
                     assert!(runtime.backing.is_none());
                     assert_eq!(
                         (runtime.run_with_host(&mut ivm::host::DefaultHost::new()))
@@ -761,6 +821,8 @@ fn zero_retention_and_zero_capacity_do_not_allocate_runtime_row_slots() {
                     drop(runtime);
                     drop(summary);
                 }
+                assert_eq!(cache.stats().prepared_loads, 1);
+                assert_eq!(cache.stats().template_builds, 0);
                 assert_eq!(cache.stats().dirty_resets, 0);
                 assert!(cache.with_local(|local| {
                     local

@@ -272,6 +272,22 @@ test("Node submission preserves the built-in waiter's attempt and payload diagno
   });
 });
 
+test("Node snapshots a synchronous delegated wait result before it can change", async () => {
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(), fetchImpl: unexpectedFetch,
+  });
+  client.submitTransaction = async () => {};
+  client.waitForTransactionStatus = () => {
+    const reply = structuredClone(appliedStatus);
+    reply.status.kind = "Rejected";
+    queueMicrotask(() => { reply.status.kind = "Applied"; });
+    return reply;
+  };
+  await assert.rejects(client.submitTransactionAndWait(SIGNED_TRANSACTION), {
+    name: "TypeError", hashHex: TRANSACTION_HASH,
+  });
+});
+
 test("Node captures the finality waiter before dispatch and validates its snapshot", async () => {
   const client = new ToriiClient("https://node.example", {
     [TORII_TEST_NATIVE_BINDING]: transactionNative(), fetchImpl: unexpectedFetch,
@@ -326,6 +342,251 @@ test("only duplicate responses for the submitted identity start polling", async 
     assert.equal(posts, 2);
     assert.equal(waits, 1);
   }
+});
+
+for (const method of ["registerSorafsPinManifest", "registerSorafsPinManifestTyped"]) {
+  test(`${method} binds the admission to the signed transaction and the pin endpoint`, async () => {
+    const admission = { status: "submitted", tx_hash_hex: TRANSACTION_HASH, manifest_digest_hex: "bc".repeat(32) };
+    let reply;
+    let posts = 0;
+    const client = new ToriiClient("https://node.example", {
+      [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+      retryMethods: ["POST"], maxRetries: 2, backoffInitialMs: 1,
+      fetchImpl: (_url, init) => {
+        if (init.method === "GET") return jsonResponse(capabilities());
+        posts++;
+        assert.equal(init.redirect, "error");
+        return reply;
+      },
+    });
+    const submit = () => client[method](SIGNED_TRANSACTION);
+    reply = jsonResponse(admission, 202);
+    assert.deepEqual(await submit(), admission);
+    const json = JSON.stringify(admission);
+    const invalid = [
+      jsonResponse({ ...admission, tx_hash_hex: "cd".repeat(32) }, 202),
+      jsonResponse({ ...admission, manifest_digest_hex: "BC".repeat(32) }, 202),
+      jsonResponse({ ...admission, status: "confirmed" }, 202),
+      jsonResponse({ ...admission, pin_fee: "1" }, 202),
+      new Response(json.replace("{", '{"status":"rejected",'), {
+        status: 202, headers: { "content-type": "application/json" },
+      }),
+      new Response(json, { status: 202 }),
+      new Response(" ".repeat(1024 * 1024) + json, {
+        status: 202, headers: { "content-type": "application/json" },
+      }),
+      { status: 202, url: "https://node.example/other", body: Response.json(admission).body,
+        headers: new Headers({ "content-type": "application/json" }) },
+      ...["x-iroha-entrypoint-hash", "x-iroha-signed-transaction-hash", "x-iroha-reject-code"].map((key) =>
+        Response.json(admission, { status: 202, headers: { [key]: "cd".repeat(32) } })),
+    ];
+    for (reply of invalid) await assert.rejects(submit());
+    assert.equal(posts, 1 + invalid.length);
+  });
+}
+
+test("pin registration observes cancellation even when fetch ignores its signal", { timeout: 5000 }, async () => {
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const controller = new AbortController();
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    fetchImpl: (_url, init) => {
+      if (init.method === "GET") return jsonResponse(capabilities());
+      started.resolve();
+      return pending.promise;
+    },
+  });
+  const outcome = client.registerSorafsPinManifest(SIGNED_TRANSACTION, { signal: controller.signal })
+    .catch((error) => error);
+  await started.promise;
+  const reason = new Error("disconnected");
+  controller.abort(reason);
+  try {
+    assert.equal(await Promise.race([outcome, new Promise((resolve) => setImmediate(resolve, "stuck"))]), reason);
+  } finally {
+    pending.resolve(jsonResponse({}, 202));
+    await outcome;
+  }
+});
+
+test("cancelling the last submission detaches a stalled capability probe before immediate retry", async () => {
+  for (const method of ["submitTransaction", "submitTransactionBatch", "registerSorafsPinManifest"]) {
+    const controller = new AbortController();
+    const first = Promise.withResolvers();
+    const signals = [];
+    let posts = 0;
+    const client = new ToriiClient("https://node.example", {
+      [TORII_TEST_NATIVE_BINDING]: transactionNative(), timeoutMs: 0, maxRetries: 0,
+      fetchImpl: (url, init) => {
+        if (init.method === "POST") {
+          posts++;
+          return minimalSubmissionResponse();
+        }
+        signals.push(init.signal);
+        return signals.length === 1 ? first.promise : jsonResponse(capabilities());
+      },
+    });
+    const input = method === "submitTransactionBatch" ? [SIGNED_TRANSACTION] : SIGNED_TRANSACTION;
+    const cancelled = client[method](input, { signal: controller.signal });
+    const reason = new Error("caller left");
+    controller.abort(reason);
+    const retry = client.submitTransaction(SIGNED_TRANSACTION);
+    try {
+      await assert.rejects(cancelled, (error) => error === reason);
+      assert.equal(signals.length, 2, method);
+      assert.equal(signals[0].aborted, true);
+      await retry;
+      assert.equal(posts, 1);
+    } finally {
+      first.resolve(jsonResponse(capabilities()));
+      await Promise.allSettled([cancelled, retry]);
+    }
+  }
+});
+
+test("a caller cancelled during signal registration cannot start a capability probe", async () => {
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    fetchImpl: () => minimalSubmissionResponse(),
+  });
+  let probes = 0;
+  client.getNodeCapabilities = () => {
+    probes++;
+    return { dataModelVersion: 5 };
+  };
+  const signal = {
+    aborted: false,
+    reason: new Error("cancelled while subscribing"),
+    addEventListener(_type, listener) {
+      this.aborted = true;
+      listener();
+    },
+    removeEventListener() {},
+  };
+  await assert.rejects(client.submitTransaction(SIGNED_TRANSACTION, { signal }),
+    (reason) => reason === signal.reason);
+  assert.equal(probes, 0);
+  await client.submitTransaction(SIGNED_TRANSACTION);
+  assert.equal(probes, 1);
+});
+
+test("a submission started during signal registration shares the same capability probe", { timeout: 5000 }, async () => {
+  let probes = 0;
+  let posts = 0;
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    fetchImpl: () => { posts++; return minimalSubmissionResponse(); },
+  });
+  client.getNodeCapabilities = () => {
+    probes++;
+    return { dataModelVersion: 5 };
+  };
+  let sibling;
+  const signal = {
+    aborted: false,
+    addEventListener() { sibling ??= client.submitTransaction(SIGNED_TRANSACTION); },
+    removeEventListener() {},
+  };
+  const original = client.submitTransaction(SIGNED_TRANSACTION, { signal });
+  await Promise.all([original, sibling]);
+  assert.equal(probes, 1);
+  assert.equal(posts, 2);
+});
+
+test("one cancelled caller cannot interrupt a capability probe shared by another submission", async () => {
+  const pending = Promise.withResolvers();
+  const controller = new AbortController();
+  const signals = [];
+  let posts = 0;
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(), timeoutMs: 0,
+    fetchImpl: (url, init) => {
+      if (init.method === "POST") {
+        posts++;
+        return minimalSubmissionResponse();
+      }
+      signals.push(init.signal);
+      return pending.promise;
+    },
+  });
+  const cancelled = client.submitTransaction(SIGNED_TRANSACTION, { signal: controller.signal });
+  const survivor = client.submitTransaction(SIGNED_TRANSACTION);
+  controller.abort(null);
+  pending.resolve(jsonResponse(capabilities()));
+  await assert.rejects(cancelled, (reason) => reason === null);
+  await survivor;
+  await client.submitTransaction(SIGNED_TRANSACTION);
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].aborted, false);
+  assert.equal(posts, 2);
+});
+
+test("an abandoned capability result cannot match the client while a later probe is in flight", async () => {
+  const pending = [Promise.withResolvers(), Promise.withResolvers()];
+  const controller = new AbortController();
+  let probes = 0;
+  let posts = 0;
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    fetchImpl: () => { posts++; return minimalSubmissionResponse(); },
+  });
+  client.getNodeCapabilities = () => pending[probes++]?.promise ?? { dataModelVersion: 5 };
+  const first = client.submitTransaction(SIGNED_TRANSACTION, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(first, { name: "AbortError" });
+  const second = client.submitTransaction(SIGNED_TRANSACTION);
+  pending[0].resolve({ dataModelVersion: 5 });
+  await new Promise((resolve) => setImmediate(resolve));
+  const third = client.submitTransaction(SIGNED_TRANSACTION);
+  pending[1].resolve({ dataModelVersion: 6 });
+  const results = await Promise.allSettled([second, third]);
+  assert.equal(probes, 2);
+  assert.equal(posts, 0);
+  for (const result of results) assert.ok(result.reason instanceof ToriiDataModelMismatchError);
+  await client.submitTransaction(SIGNED_TRANSACTION);
+  assert.equal(probes, 3);
+  assert.equal(posts, 1);
+});
+
+test("a capability advert with an explicit rejection cannot authorize a submission", async () => {
+  let posts = 0;
+  const client = new ToriiClient("https://node.example", {
+    [TORII_TEST_NATIVE_BINDING]: transactionNative(),
+    fetchImpl: (url, init) => {
+      if (init.method === "POST") { posts++; return minimalSubmissionResponse(); }
+      return Response.json(capabilities(), { headers: { "x-iroha-reject-code": "busy" } });
+    },
+  });
+  await assert.rejects(client.submitTransaction(SIGNED_TRANSACTION), /rejection code/u);
+  assert.equal(posts, 0);
+});
+
+test("browser capability discovery rejects contradictory success responses", async () => {
+  const client = new ToriiBrowserClient("https://node.example", {
+    fetchImpl: () => Response.json(capabilities(), { headers: { "x-iroha-reject-code": "busy" } }),
+  });
+  await assert.rejects(client.getNodeCapabilities(), /rejection code/u);
+});
+
+test("browser status polling checks the same status that selected the success path", async () => {
+  const client = new ToriiBrowserClient("https://node.example", {
+    fetchImpl: () => {
+      const response = Response.json(appliedStatus, { headers: { "x-iroha-reject-code": "busy" } });
+      return { ok: true, body: response.body, headers: response.headers };
+    },
+  });
+  await assert.rejects(client.getTransactionStatus(TRANSACTION_HASH), /rejection code/u);
+});
+
+test("Node checks rejection headers against the actual transaction status response", async () => {
+  const client = new ToriiClient("https://node.example", {
+    fetchImpl: () => Object.defineProperty(
+      Response.json(appliedStatus, { headers: { "x-iroha-reject-code": "busy" } }),
+      "status", { value: 202 },
+    ),
+  });
+  await assert.rejects(client.getTransactionStatus(TRANSACTION_HASH), /rejection code/u);
 });
 
 test("an ignored capability timeout does not pin the shared submission preflight", { timeout: 5000 }, async () => {
@@ -1105,6 +1366,19 @@ for (const [name, makeClient, timeoutName] of [
     assert.equal(reads, 1);
   });
 
+  test(`${name} rejects a conflicting rejection header on a scoped status miss`, async () => {
+    const code = "pipeline_transaction_status_not_found";
+    const miss = { code, message: "missing", details: { [code]: { hash: TRANSACTION_HASH, scope: "global" } } };
+    let reject = code;
+    const client = makeClient(async () => Response.json(miss, {
+      status: 404, headers: { "x-iroha-reject-code": reject },
+    }));
+    assert.equal(await client.getTransactionStatus(TRANSACTION_HASH), null);
+    for (reject of ["route_unavailable", ""]) {
+      await assert.rejects(client.getTransactionStatus(TRANSACTION_HASH), /reject/i);
+    }
+  });
+
   test(`${name} bounds compressed and decoded status responses independently`, async () => {
     const code = "pipeline_transaction_status_not_found";
     const miss = JSON.stringify({
@@ -1212,8 +1486,35 @@ for (const [name, makeClient, timeoutName] of [
     }
   });
 
-  // ToriiBrowserClient offers polling without an onStatus callback.
-  const supportsObserver = name !== "ToriiBrowserClient";
+  test(`${name} snapshots a synchronous refusal before the reader recycles its record`, async () => {
+    const client = makeClient();
+    const reply = structuredClone(appliedStatus);
+    reply.status.kind = "Rejected";
+    client.getTransactionStatus = () => {
+      queueMicrotask(() => { reply.status.kind = "Applied"; });
+      return reply;
+    };
+    await assert.rejects(client.waitForTransactionStatus(TRANSACTION_HASH, { maxAttempts: 1 }),
+      (error) => error.status === "Rejected" && error.payload.status.kind === "Rejected");
+    assert.equal(reply.status.kind, "Applied");
+  });
+
+  test(`${name} rechecks cancellation between reader lookup and dispatch`, async () => {
+    const client = makeClient();
+    const controller = new AbortController();
+    let reads = 0;
+    Object.defineProperty(client, "getTransactionStatus", {
+      get() {
+        controller.abort(null);
+        return () => { reads++; return appliedStatus; };
+      },
+    });
+    await assert.rejects(client.waitForTransactionStatus(TRANSACTION_HASH, {
+      signal: controller.signal, maxAttempts: 1,
+    }), (error) => error === null);
+    assert.equal(reads, 0);
+  });
+
   test(`${name} retains the classified status when a delegated reader reuses its record`, async () => {
     for (const [kind, source] of [["Applied", "state"], ["Rejected", "state"], ["Applied", "cache"]]) {
       const client = makeClient();
@@ -1228,16 +1529,15 @@ for (const [name, makeClient, timeoutName] of [
         shared.status.block_height = 9;
         shared.hash = "cd".repeat(32);
       };
-      const options = { maxAttempts: 1 };
-      if (supportsObserver) {
-        options.onStatus = async () => {
+      const options = {
+        maxAttempts: 1,
+        async onStatus() {
           await Promise.resolve();
           reuse();
-        };
-      }
+        },
+      };
       const outcome = await client.waitForTransactionStatus(TRANSACTION_HASH, options)
         .then((result) => ({ result }), (error) => ({ error }));
-      if (!supportsObserver) reuse();
       if (source === "cache") assert.equal(outcome.error?.name, timeoutName);
       else if (kind === "Rejected") assert.equal(outcome.error?.status, kind);
       else assert.ok(outcome.result);
@@ -1277,25 +1577,23 @@ for (const [name, makeClient, timeoutName] of [
     }
   });
 
-  if (supportsObserver) {
-    test(`${name} keeps observer edits out of the transaction result`, async () => {
-      const applied = {
-        hash: TRANSACTION_HASH, scope: "global", resolved_from: "state",
-        status: { kind: "Applied", block_height: 7 },
-      };
-      const client = makeClient(async () => jsonResponse(applied));
-      const result = await client.waitForTransactionStatus(TRANSACTION_HASH, {
-        onStatus(kind, observation) {
-          assert.equal(kind, "Applied");
-          observation.status.kind = "Rejected";
-          observation.hash = "changed";
-        },
-      });
-      assert.deepEqual(result, applied);
+  test(`${name} keeps observer edits out of the transaction result`, async () => {
+    const applied = {
+      hash: TRANSACTION_HASH, scope: "global", resolved_from: "state",
+      status: { kind: "Applied", block_height: 7 },
+    };
+    const client = makeClient(async () => jsonResponse(applied));
+    const result = await client.waitForTransactionStatus(TRANSACTION_HASH, {
+      onStatus(kind, observation) {
+        assert.equal(kind, "Applied");
+        observation.status.kind = "Rejected";
+        observation.hash = "changed";
+      },
     });
-  }
+    assert.deepEqual(result, applied);
+  });
 
-  for (const stage of supportsObserver ? ["read", "observer"] : ["read"]) {
+  for (const stage of ["read", "observer"]) {
     test(`${name} preserves the deadline when a late ${stage} throws`, async (t) => {
       let now = 0;
       t.mock.method(performance, "now", () => now);

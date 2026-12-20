@@ -226,15 +226,12 @@ impl LintArgs {
 }
 #[derive(Args, Clone, Debug)]
 struct HostProfileArgs {
-    /// Exact named ABI V1 host profile required by the produced contract: `abi-v1`, the frozen
-    /// baseline every root runs (the default); `iroha.ivm.c10.v1`, C10's own ABI V1 surface, which
-    /// a root runs only after a governed change set activates the `iroha.runtime.ivm_c10.v1`
-    /// release addition; or `iroha.ivm.runtime_lifecycle.v1`, the runtime-lifecycle profile on
-    /// the C10 engine.
+    /// ABI V1 host profile required by the contract. Defaults to `iroha.ivm.c10.v1`.
+    /// Select `iroha.ivm.runtime_lifecycle.v1` for lifecycle operations.
     #[arg(
         long,
-        value_parser = [BASELINE_HOST_PROFILE, C10_HOST_PROFILE, ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE],
-        default_value = BASELINE_HOST_PROFILE
+        value_parser = [C10_HOST_PROFILE, ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE],
+        default_value = C10_HOST_PROFILE
     )]
     host_profile: String,
 }
@@ -260,7 +257,7 @@ struct BuildArgs {
     /// Write the manifest to this path, or `-` for stdout (one source only).
     #[arg(long, value_name = "FILE.json")]
     manifest_out: Option<PathBuf>,
-    /// C10-only ZK trace bound. Baseline artifacts use a cycle ceiling of 1,000,000.
+    /// Trace cycle bound for a ZK-mode artifact.
     #[arg(long, value_name = "COUNT", requires = "zk")]
     zk_trace_cycles: Option<std::num::NonZeroU64>,
     #[command(flatten)]
@@ -1053,21 +1050,14 @@ fn check_paths(
     }
     (checked, DiagnosticBundle::new(diagnostics))
 }
-/// `--host-profile` name of the frozen baseline profile, the default build target.
-const BASELINE_HOST_PROFILE: &str = "abi-v1";
-/// `--host-profile` name of C10's own ABI V1 surface, the host profile of the
-/// `iroha.runtime.ivm_c10.v1` release addition.
+/// Default ABI V1 host profile for compilation and local testing.
 const C10_HOST_PROFILE: &str = "iroha.ivm.c10.v1";
 
 /// The compiled profile a `--host-profile` name builds for, `None` for an unknown name.
 ///
-/// `abi-v1` builds for the engine the interface policy runs (the frozen baseline); C10's own ABI
-/// V1 surface and the runtime-lifecycle profile run on the C10 engine. Building for a profile
-/// does not authorize deploying it: a root admits an artifact only under a profile its
-/// committed selection activates.
+/// Deployment requires the root to select the compiled host profile.
 fn host_profile_target(name: &str) -> Option<ivm::IvmProfileId> {
     match name {
-        BASELINE_HOST_PROFILE => Some(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
         C10_HOST_PROFILE => Some(ivm::IvmProfileId::C10_ABI_V1),
         ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE => {
             Some(ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE)
@@ -1100,12 +1090,6 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
         sources: inputs,
     } = args;
     let target = target.profile();
-    if zk_trace_cycles.is_some() && target.engine() == ivm::IvmEngine::Baseline {
-        return Err(KotoError::Usage(format!(
-            "--zk-trace-cycles requires a C10 host profile; abi-v1 uses a cycle ceiling of {}",
-            kotodama_lang::compiler::DEFAULT_BASELINE_MAX_CYCLES
-        )));
-    }
     let publish_mode = if verify {
         PublishMode::Verify
     } else {
@@ -1150,7 +1134,7 @@ fn build(args: BuildArgs) -> Result<(), KotoError> {
         })
         .transpose()?;
     let mut compiler_options = CompilerOptions::default();
-    (compiler_options.host_policy, compiler_options.engine) = (target.policy(), target.engine());
+    compiler_options.host_policy = target.policy();
     if let Some(zk_trace_cycles) = zk_trace_cycles {
         compiler_options.zk_trace_cycles = zk_trace_cycles;
     }
@@ -3277,12 +3261,8 @@ mod tests {
     }
     #[test]
     fn host_profile_names_select_their_compiled_profiles() {
-        assert_eq!(
-            build_args(&["a.ko"]).target.host_profile,
-            BASELINE_HOST_PROFILE
-        );
+        assert_eq!(build_args(&["a.ko"]).target.host_profile, C10_HOST_PROFILE);
         for (name, profile) in [
-            (BASELINE_HOST_PROFILE, ivm::IvmProfileId::BASELINE_ABI_V1),
             (C10_HOST_PROFILE, ivm::IvmProfileId::C10_ABI_V1),
             (
                 ivm::syscalls::RUNTIME_LIFECYCLE_HOST_PROFILE,
@@ -3298,7 +3278,6 @@ mod tests {
             assert_eq!(host_profile_target(name), Some(profile));
             let session = CompilerSession::new(CompilerOptions {
                 host_policy: profile.policy(),
-                engine: profile.engine(),
                 ..CompilerOptions::default()
             });
             let output = session
@@ -3313,6 +3292,7 @@ mod tests {
         }
         assert!(parse_cli(&["build", "--host-profile", "iroha.ivm.c11.v1", "a.ko"]).is_err());
         assert_eq!(host_profile_target("C10"), None);
+        assert!(parse_cli(&["build", "--host-profile", "abi-v1", "a.ko"]).is_err());
     }
     #[test]
     fn offline_upgrade_verification_accepts_only_exact_compiled_host_profiles() {
@@ -3320,11 +3300,8 @@ mod tests {
             ivm::SyscallPolicy::AbiV1,
             ivm::SyscallPolicy::AbiV1RuntimeLifecycle,
         ] {
-            // Each named policy is built for the engine that implements it: the baseline for
-            // ABI V1, C10 for the runtime-lifecycle profile.
             let session = CompilerSession::new(CompilerOptions {
                 host_policy: policy,
-                engine: ivm::IvmProfileId::of_policy(policy).engine(),
                 ..CompilerOptions::default()
             });
             let output = session
@@ -3335,7 +3312,7 @@ mod tests {
                 .unwrap();
             let verified = verify_build_contract_artifact(&output.artifact).unwrap();
             assert_eq!(verified.syscall_policy, policy);
-            let layout = verified.profile.engine().header_layout();
+            let layout = ivm_abi::HEADER_LAYOUT;
             let mut unknown = output.artifact;
             unknown[layout.abi_hash_offset..layout.size].fill(0xA5);
             assert!(verify_build_contract_artifact(&unknown).is_err());

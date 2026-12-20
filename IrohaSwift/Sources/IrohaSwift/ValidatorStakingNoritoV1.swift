@@ -196,7 +196,7 @@ public enum ValidatorStakingNoritoV1 {
             let proof = try Record(record.field(2), fields: 2)
             constantProofCommitment = try proof.fixed(0, count: 96)
             constantProofResponse = try proof.fixed(1, count: 32)
-            signature = record.field(3)
+            signature = try record.signature(3, expectedBytes: 96)
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -216,9 +216,12 @@ public enum ValidatorStakingNoritoV1 {
             self.record = record
             recipientIndex = try record.u16(0)
             validator = record.field(1)
+            guard try PeerID(noritoPayload: validator).algorithm == .blsNormal else {
+                throw CanonicalNoritoDecodingError.invalidField("DKG recipient requires a BLS-normal validator")
+            }
             x25519PublicKey = try record.fixed(2, count: 32)
             mlkem768PublicKey = try Record.byteVector(record.field(3))
-            signature = record.field(4)
+            signature = try record.signature(4, expectedBytes: 96)
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -248,7 +251,7 @@ public enum ValidatorStakingNoritoV1 {
             ephemeralX25519PublicKey = try record.fixed(5, count: 32)
             mlkem768Ciphertext = try Record.byteVector(record.field(6))
             encryptedShare = try Record.byteVector(record.field(7))
-            signature = record.field(8)
+            signature = try record.signature(8, expectedBytes: 96)
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -272,7 +275,7 @@ public enum ValidatorStakingNoritoV1 {
             dealerCommitmentHash = try record.fixed(2, count: 32)
             encryptedShareHash = try record.fixed(3, count: 32)
             acceptedHeight = try record.u64(4)
-            signature = record.field(5)
+            signature = try record.signature(5, expectedBytes: 96)
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -609,6 +612,12 @@ public enum ValidatorStakingNoritoV1 {
             }
         }
 
+        // Compare the full mantissa and scale without narrowing to a machine decimal.
+        fileprivate func comparisonValue() throws -> CanonicalNumeric {
+            let value = try CanonicalNorito.decodeCompactQuantity(noritoPayload)
+            return CanonicalNumeric(isNegative: false, scale: scale, digits: value.mantissa.canonicalString)
+        }
+
         public var noritoPayload: Data { record.encode() }
     }
 
@@ -798,11 +807,17 @@ public enum ValidatorStakingNoritoV1 {
             destinationAsset = try AssetID(noritoPayload: record.field(3))
             amount = try Quantity(noritoPayload: record.field(4))
             precondition = try MonetaryPrecondition(noritoPayload: record.field(5))
-            guard validUntilHeight > 0,
+            guard validUntilHeight > 0, precondition.activationHeight > 0,
                   sourceAsset.definition == destinationAsset.definition,
                   sourceAsset.scopeDataspace == nil, destinationAsset.scopeDataspace == nil,
                   !amount.mantissaLittleEndian.isEmpty, amount.scale <= ValidatorStakingNoritoV1.xorScale else {
                 throw CanonicalNoritoDecodingError.invalidField("invalid staking monetary plan")
+            }
+            if case .slash(let slash) = precondition {
+                guard !slash.slashableExposure.mantissaLittleEndian.isEmpty,
+                      try slash.slashableExposure.comparisonValue().compared(to: amount.comparisonValue()) != .orderedAscending else {
+                    throw CanonicalNoritoDecodingError.invalidField("slash exceeds retained exposure")
+                }
             }
         }
 
@@ -832,7 +847,7 @@ public enum ValidatorStakingNoritoV1 {
             amount = try Quantity(noritoPayload: record.field(5))
             expectedClaimSequence = try record.u64(6)
             guard lifecycleSeal.contains(where: { $0 != 0 }),
-                  !beneficiaryID.isEmpty,
+                  AccountIdCodec.isCanonical(beneficiaryID),
                   !amount.mantissaLittleEndian.isEmpty, amount.scale <= ValidatorStakingNoritoV1.xorScale,
                   sourceAsset.scopeDataspace == nil, destinationAsset.scopeDataspace == nil,
                   sourceAsset.definition == destinationAsset.definition else {
@@ -888,11 +903,11 @@ public enum ValidatorStakingNoritoV1 {
             // LaneId is a one-field Norito newtype around the u32 lane number.
             laneID = try Record(record.field(0), fields: 1).u32(0)
             validator = record.field(1)
-            peerID = record.field(2)
-            peerSignature = record.field(3)
-            guard !peerSignature.isEmpty else {
-                throw CanonicalNoritoDecodingError.invalidField("replacement-peer consent is required")
+            guard AccountIdCodec.isCanonical(validator) else {
+                throw CanonicalNoritoDecodingError.invalidField("validator account is not canonical")
             }
+            peerID = try PeerID(noritoPayload: record.field(2)).noritoPayload
+            peerSignature = try record.signature(3)
         }
 
         public var noritoPayload: Data { record.encode() }
@@ -919,6 +934,15 @@ private struct Record: Sendable {
     }
 
     func field(_ index: Int) -> Data { fields[index] }
+
+    // Signature and SignatureOf both carry a ConstVec<u8>. Retain the signed field verbatim.
+    func signature(_ index: Int, expectedBytes: Int? = nil) throws -> Data {
+        let bytes = try NoritoLayoutCodec.decodeConstVec(fields[index], layout: .compact)
+        guard bytes.contains(where: { $0 != 0 }), expectedBytes == nil || bytes.count == expectedBytes else {
+            throw CanonicalNoritoDecodingError.invalidField("invalid staking signature payload")
+        }
+        return fields[index]
+    }
 
     func fixed(_ index: Int, count: Int) throws -> Data {
         let payload = fields[index]

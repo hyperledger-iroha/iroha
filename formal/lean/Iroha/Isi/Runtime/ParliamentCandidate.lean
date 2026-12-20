@@ -2,7 +2,9 @@ import Iroha.Isi.Runtime.ParliamentBootstrap
 
 /-! Unanimous consent to schedule one testing-only Parliament addition. The candidate
 receipt and marker are disjoint from the deployment-specific bootstrap. The marker
-stands for the domain-separated identity of the full plan. -/
+stands for the domain-separated identity of the full plan. This model describes
+completed checks. A local codec refusal during root authentication, admission or
+scheduling discards the transaction overlay before it can publish any result. -/
 
 namespace Iroha.Isi.Runtime.ChangeSets.Candidate
 
@@ -83,7 +85,8 @@ structure Checks where
 def foundation (s : Tables) : Bool :=
   s.host.globalScope && !s.host.taira && !s.qualified && decide (1 < s.host.height) &&
     s.original.grantReceipt == some s.host.network && s.original.testing &&
-    s.host.selection == s.original.baseline && s.index.isEmpty && s.receipt.isNone
+    s.host.selection == s.original.baseline && s.host.admin.isNone &&
+    s.index.isEmpty && s.receipt.isNone
 
 def unanimous (c : Checks) (a : Consent) (roster : List Nat) : Bool :=
   a.plan.committee == roster && roster.length == 4 && decide roster.Nodup &&
@@ -167,13 +170,13 @@ theorem original_and_fresh {c who a} {w w' : World Tables}
     (h : (schedule c who a).run w = .ok ((), w')) :
     w.fam.host.globalScope = true ∧ w.fam.host.taira = false ∧ w.fam.qualified = false ∧
     w.fam.original.grantReceipt = some w.fam.host.network ∧ w.fam.original.testing = true ∧
-    w.fam.host.selection = w.fam.original.baseline ∧
+    w.fam.host.selection = w.fam.original.baseline ∧ w.fam.host.admin = none ∧
     w.fam.receipt = none ∧ ∀ i, w.fam.host.records i = none := by
   have auth := (schedule_authority h).2.1
   simp only [foundation, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq, List.isEmpty_iff,
     Option.isNone_iff_eq_none, and_assoc] at auth
-  obtain ⟨global, localChain, gate, _, grant, testing, baseline, empty, fresh⟩ := auth
-  refine ⟨global, localChain, gate, grant, testing, baseline, fresh, fun i => ?_⟩
+  obtain ⟨global, localChain, gate, _, grant, testing, baseline, noAdmin, empty, fresh⟩ := auth
+  refine ⟨global, localChain, gate, grant, testing, baseline, noAdmin, fresh, fun i => ?_⟩
   cases eq : w.fam.host.records i with
   | none => rfl
   | some _ =>
@@ -261,13 +264,19 @@ isi "iroha.runtime.parliament_candidate_activation.schedule.v1" where
     "crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs::pub fn verify(",
     "crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs::pub fn validate(",
     "crates/iroha_data_model/src/runtime/parliament_candidate_activation.rs::pub fn signing_bytes(",
+    "crates/iroha_core/src/runtime.rs::fn draft_addition_for_selection(",
     "crates/iroha_core/src/runtime/catalog/parliament_runtime_enactment.rs::pub(super) fn draft_parliament_anonymous(",
     "crates/iroha_core/src/runtime/catalog/service_addition.rs::pub(super) fn draft_service_addition(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn needs_disable_notice(",
     "crates/iroha_core/src/runtime/change_set.rs::pub fn notice_for(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit_proposal(",
-    "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
-    "crates/iroha_core/src/runtime/change_set.rs::fn admit_projection<S>(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn require_global(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn admit_proposal(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(crate) fn enact(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::pub(super) fn upgrade_policy(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::fn check_provenance(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::fn id(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::fn apply_checked(",
+    "crates/iroha_core/src/runtime/change_set/anonymous.rs::fn admit(",
     "crates/iroha_core/src/runtime/change_set.rs::pub(super) fn checked_support_window(",
     "crates/iroha_core/src/runtime/change_set.rs::fn spartan_cutover("]
   model := schedule

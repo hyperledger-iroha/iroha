@@ -118,6 +118,60 @@ fn append_block_to_chain_roundtrip_decodes() {
     assert_eq!(decoded.hash(), block.hash());
 }
 #[test]
+fn append_extent_skips_only_exact_unstaged_lengths_on_the_open_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    std::fs::write(&path, b"body").unwrap();
+    // A read-only descriptor makes an attempted set_len observable even
+    // when the requested size happens to be the current file length.
+    let reader = std::fs::File::open(&path).unwrap();
+    BlockStore::finish_append_extent(&reader, 4, false).unwrap();
+    assert!(BlockStore::finish_append_extent(&reader, 4, true).is_err());
+    assert!(BlockStore::finish_append_extent(&reader, 3, false).is_err());
+    assert!(BlockStore::finish_append_extent(&reader, 5, false).is_err());
+
+    let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    BlockStore::finish_append_extent(&writer, 3, false).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"bod");
+    BlockStore::finish_append_extent(&writer, 7, false).unwrap();
+    assert_eq!(writer.metadata().unwrap().len(), 7);
+}
+
+#[test]
+fn append_extent_trims_an_abandoned_tail_and_keeps_the_marker_barrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store =
+        BlockStore::with_fsync(dir.path(), FsyncMode::Batched, Duration::from_secs(3600));
+    store.create_files_if_they_do_not_exist().unwrap();
+    let mut blocks = NativeBlocks::new();
+    let first = blocks.next();
+    let second = blocks.next();
+    let mut expected = first.encode_wire().unwrap();
+    let data = dir.path().join(DATA_FILE_NAME);
+    // Simulate a previous write that stopped before extending the index.
+    std::fs::write(&data, vec![0xaa; expected.len() + 31]).unwrap();
+    store.append_block_to_chain(&first).unwrap();
+    assert_eq!(std::fs::read(&data).unwrap(), expected);
+    store.append_block_to_chain(&second).unwrap();
+    expected.extend_from_slice(&second.encode_wire().unwrap());
+    assert_eq!(std::fs::read(&data).unwrap(), expected);
+    assert_eq!(store.read_index_count().unwrap(), 2);
+    assert_eq!(store.read_durable_index_count().unwrap(), 0);
+    store.flush_pending_fsync(true).unwrap();
+    assert_eq!(store.read_durable_index_count().unwrap(), 2);
+    drop(store);
+
+    let mut reopened = BlockStore::new(dir.path());
+    reopened.create_files_if_they_do_not_exist().unwrap();
+    assert_eq!(reopened.read_durable_index_count().unwrap(), 2);
+    assert_eq!(
+        reopened.read_block_hashes(0, 2).unwrap(),
+        vec![first.hash(), second.hash()]
+    );
+    assert_eq!(std::fs::read(data).unwrap(), expected);
+}
+
+#[test]
 fn append_block_batch_persists_all_blocks() {
     let dir = tempfile::tempdir().unwrap();
     let mut block_store = BlockStore::new(dir.path());
@@ -162,11 +216,11 @@ fn append_block_batch_sidecars_block_when_inline_budget_exceeded() {
     let block1_len = u64::try_from(block1_frame.len()).expect("block1 length");
     let block2_len = u64::try_from(block2_frame.len()).expect("block2 length");
     block_store
-        .append_block_batch_at(0, std::slice::from_ref(&block1), 0)
+        .append_block_batch_at(0, std::slice::from_ref(&block1), 0, None)
         .expect("append first block");
     let inline_budget = block1_len.saturating_add(2 * (BlockIndex::SIZE + SIZE_OF_BLOCK_HASH));
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget, None)
         .expect("append sidecar block");
     assert_eq!(block_store.read_index_count().unwrap(), 2);
     assert_eq!(block_store.read_hashes_count().unwrap(), 2);
@@ -223,10 +277,10 @@ fn restart_resolves_staged_evicted_rewrite_by_durable_marker() {
         .expect("block one length")
         .saturating_add(2 * (BlockIndex::SIZE + SIZE_OF_BLOCK_HASH));
     block_store
-        .append_block_batch_at(0, std::slice::from_ref(&block1), 0)
+        .append_block_batch_at(0, std::slice::from_ref(&block1), 0, None)
         .expect("append first block");
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget, None)
         .expect("append original evicted block");
     let sidecar_path = block_store.da_block_path(2);
     let original_sidecar = std::fs::read(&sidecar_path).expect("read original sidecar");
@@ -240,7 +294,7 @@ fn restart_resolves_staged_evicted_rewrite_by_durable_marker() {
         .fail_next_da_rewrite_before_marker
         .store(true, Ordering::Release);
     let error = block_store
-        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget, None)
         .expect_err("injected pre-marker failure must roll back before returning");
     assert!(matches!(error, Error::IO(_, _)));
     assert_eq!(
@@ -280,7 +334,7 @@ fn restart_resolves_staged_evicted_rewrite_by_durable_marker() {
         .fail_next_da_rewrite_after_marker
         .store(true, Ordering::Release);
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget, None)
         .expect("a durable replacement marker is a committed success");
     assert!(
         !block_store.da_block_rewrite_stage_path().exists(),
@@ -331,10 +385,10 @@ fn startup_recovers_both_abrupt_da_rewrite_boundaries() {
         .expect("block one length")
         .saturating_add(2 * (BlockIndex::SIZE + SIZE_OF_BLOCK_HASH));
     block_store
-        .append_block_batch_at(0, std::slice::from_ref(&block1), 0)
+        .append_block_batch_at(0, std::slice::from_ref(&block1), 0, None)
         .expect("append first block");
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&block2), inline_budget, None)
         .expect("append original evicted block");
     let sidecar_path = block_store.da_block_path(2);
     let original_sidecar = std::fs::read(&sidecar_path).expect("read original sidecar");
@@ -342,7 +396,7 @@ fn startup_recovers_both_abrupt_da_rewrite_boundaries() {
         .crash_next_da_rewrite_before_marker
         .store(true, Ordering::Release);
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget, None)
         .expect_err("simulate abrupt stop before marker publication");
     assert!(block_store.da_block_rewrite_stage_path().is_file());
     assert_eq!(
@@ -376,7 +430,7 @@ fn startup_recovers_both_abrupt_da_rewrite_boundaries() {
         .crash_next_da_rewrite_after_marker
         .store(true, Ordering::Release);
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget)
+        .append_block_batch_at(1, std::slice::from_ref(&replacement), inline_budget, None)
         .expect_err("simulate abrupt stop after marker publication");
     assert!(block_store.da_block_rewrite_stage_path().is_file());
     assert_eq!(
@@ -442,7 +496,7 @@ fn append_block_batch_at_rewrites_tail() {
     );
     assert_ne!(replacement.hash(), block2.hash(), "replacement must differ");
     block_store
-        .append_block_batch_at(1, std::slice::from_ref(&replacement), 0)
+        .append_block_batch_at(1, std::slice::from_ref(&replacement), 0, None)
         .unwrap();
     assert_eq!(block_store.read_index_count().unwrap(), 2);
     assert_eq!(block_store.read_hashes_count().unwrap(), 2);

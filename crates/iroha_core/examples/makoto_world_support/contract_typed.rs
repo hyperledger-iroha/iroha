@@ -22,6 +22,10 @@ use ivm_abi::state_value::{
     StateValueAtomV1 as Atom, StateValueKindV1 as Kind, StateValueNodeV1 as Node,
     StateValueRecordV1, StateValueSchemaV1, state_value_schema_hash_v1,
 };
+use ivm_abi::{
+    encoding::wide,
+    instruction::wide::{arithmetic, control, memory},
+};
 
 pub(crate) fn typed() -> bool {
     env::args().nth(2).as_deref() == Some("--contract-typed")
@@ -38,8 +42,8 @@ pub(super) fn item_limit() -> Option<NonZeroU64> {
     }
     None
 }
-pub(super) fn cycles() -> u64 {
-    if mode() == "cycle" { 14 } else { 1000 }
+pub(super) fn cycle_limit_case() -> bool {
+    mode() == "cycle"
 }
 pub(super) fn native_slot() -> bool {
     mode() == "native"
@@ -202,7 +206,7 @@ fn foreign_cursor() -> Result<Vec<u8>> {
     }
     .encode_frame()?)
 }
-// Use all frozen calls in one entry per family. Each instruction reloads its
+// Exercise every numeric syscall in each family. Each instruction reloads its
 // operands, including reserved zero registers, from canonical literals.
 fn arithmetic(
     words: &mut Vec<u32>,
@@ -227,13 +231,20 @@ fn arithmetic(
         (_, true) => SYSCALL_INT_ADD..=SYSCALL_INT_ADD,
         (_, false) => SYSCALL_DECIMAL_ADD..=SYSCALL_DECIMAL_ADD,
     };
-    words.push(0x20060c00); // preserve the protected result pointer
+    words.push(wide::encode_ri(arithmetic::ADDI, 6, 12, 0)); // preserve the protected result pointer
     for op in calls {
         words.extend([
-            0x340a0003, 0x340b0004, 0x200c0000, 0x200d0000, 0x200e0000, 0x200f0000,
+            wide::encode_literal(memory::LDLIT, 10, 3),
+            wide::encode_literal(memory::LDLIT, 11, 4),
+            wide::encode_ri(arithmetic::ADDI, 12, 0, 0),
+            wide::encode_ri(arithmetic::ADDI, 13, 0, 0),
+            wide::encode_ri(arithmetic::ADDI, 14, 0, 0),
+            wide::encode_ri(arithmetic::ADDI, 15, 0, 0),
         ]);
         match op {
-            SYSCALL_INT_FROM_I64 | SYSCALL_INT_FROM_U64 => words.push(0x200a0004),
+            SYSCALL_INT_FROM_I64 | SYSCALL_INT_FROM_U64 => {
+                words.push(wide::encode_ri(arithmetic::ADDI, 10, 0, 4))
+            }
             SYSCALL_INT_TO_I64
             | SYSCALL_INT_TO_U64
             | SYSCALL_INT_NEG
@@ -242,15 +253,23 @@ fn arithmetic(
             | SYSCALL_DECIMAL_NEG
             | SYSCALL_DECIMAL_TO_INT_EXACT
             | SYSCALL_DECIMAL_TO_INT_TRUNC
-            | SYSCALL_DECIMAL_TO_INT_ROUND => words.push(0x200b0000),
-            SYSCALL_DECIMAL_FROM_INT => words.extend([0x340a0005, 0x200b0000]),
-            SYSCALL_DECIMAL_DIV_ROUND => words.push(0x340c0005),
-            SYSCALL_DECIMAL_MUL_DIV_ROUND => words.extend([0x340c0004, 0x340d0005]),
+            | SYSCALL_DECIMAL_TO_INT_ROUND => {
+                words.push(wide::encode_ri(arithmetic::ADDI, 11, 0, 0))
+            }
+            SYSCALL_DECIMAL_FROM_INT => words.extend([
+                wide::encode_literal(memory::LDLIT, 10, 5),
+                wide::encode_ri(arithmetic::ADDI, 11, 0, 0),
+            ]),
+            SYSCALL_DECIMAL_DIV_ROUND => words.push(wide::encode_literal(memory::LDLIT, 12, 5)),
+            SYSCALL_DECIMAL_MUL_DIV_ROUND => words.extend([
+                wide::encode_literal(memory::LDLIT, 12, 4),
+                wide::encode_literal(memory::LDLIT, 13, 5),
+            ]),
             _ => {}
         }
-        words.push(0x62000000 | op);
+        words.push(wide::encode_scall(op));
     }
-    words.push(0x200c0600);
+    words.push(wide::encode_ri(arithmetic::ADDI, 12, 6, 0));
     Ok(())
 }
 /// Exercise each reachable numeric rejection with canonical typed operands.
@@ -304,11 +323,17 @@ fn numeric_rejection(words: &mut Vec<u32>, literals: &mut Vec<Vec<u8>>, mode: &s
     };
     literals.push(left);
     words.extend([
-        0x20060c00, 0x340a0003, 0x200b0000, 0x200c0000, 0x200d0000, 0x200e0000, 0x200f0000,
+        wide::encode_ri(arithmetic::ADDI, 6, 12, 0),
+        wide::encode_literal(memory::LDLIT, 10, 3),
+        wide::encode_ri(arithmetic::ADDI, 11, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 12, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 13, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 14, 0, 0),
+        wide::encode_ri(arithmetic::ADDI, 15, 0, 0),
     ]);
     if !right.is_empty() {
         literals.push(right);
-        words.push(0x340b0004);
+        words.push(wide::encode_literal(memory::LDLIT, 11, 4));
     }
     match mode {
         "math-bad-scale" | "math-rounding" => {
@@ -316,23 +341,25 @@ fn numeric_rejection(words: &mut Vec<u32>, literals: &mut Vec<Vec<u8>>, mode: &s
                 &Ty::Int,
                 if mode == "math-rounding" { "2" } else { "29" },
             )?);
-            words.push(0x340c0005);
+            words.push(wide::encode_literal(memory::LDLIT, 12, 5));
             if mode == "math-rounding" {
-                words.push(0x200d0007);
+                words.push(wide::encode_ri(arithmetic::ADDI, 13, 0, 7));
             }
         }
-        "math-mode" => words.push(0x200e0002),
-        "math-reserved" => words.push(0x200c0001),
-        "math-address" => words.push(0x200a0000),
+        "math-mode" => words.push(wide::encode_ri(arithmetic::ADDI, 14, 0, 2)),
+        "math-reserved" => words.push(wide::encode_ri(arithmetic::ADDI, 12, 0, 1)),
+        "math-address" => words.push(wide::encode_ri(arithmetic::ADDI, 10, 0, 0)),
         _ => {}
     }
-    words.extend([0x62000000 | call, 0x200c0600]);
+    words.extend([
+        wide::encode_scall(call),
+        wide::encode_ri(arithmetic::ADDI, 12, 6, 0),
+    ]);
     Ok(())
 }
 pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result<()> {
     let ty = scalar()?;
     let mode = mode();
-    let call = |n| 0x62000000u32 | n;
     let path = if mode == "bad-path" {
         encode_tlv(Ptr::NoritoBytes, &[1])?
     } else {
@@ -351,25 +378,32 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
         for slot in 0..2 {
             // The exact predecessor presence selects insert or replacement.
             words.extend([
-                0x340a0000 | slot,
-                call(SYSCALL_STATE_HAS),
-                0x20080a00,
-                0x340a0000 | slot,
-                0x340b0002,
-                0x34090003,
-                0x0209090b,
-                0x10090908,
-                0x010b0b09,
-                call(SYSCALL_STATE_SET),
+                wide::encode_literal(memory::LDLIT, 10, slot),
+                wide::encode_scall(SYSCALL_STATE_HAS),
+                wide::encode_ri(arithmetic::ADDI, 8, 10, 0),
+                wide::encode_literal(memory::LDLIT, 10, slot),
+                wide::encode_literal(memory::LDLIT, 11, 2),
+                wide::encode_literal(memory::LDLIT, 9, 3),
+                wide::encode_rr(arithmetic::SUB, 9, 9, 11),
+                wide::encode_rr(arithmetic::MUL, 9, 9, 8),
+                wide::encode_rr(arithmetic::ADD, 11, 11, 9),
+                wide::encode_scall(SYSCALL_STATE_SET),
             ]);
         }
     } else if native_slot() {
-        words.extend([0x340a0000, call(SYSCALL_STATE_HAS)]);
+        words.extend([
+            wide::encode_literal(memory::LDLIT, 10, 0),
+            wide::encode_scall(SYSCALL_STATE_HAS),
+        ]);
     } else if map() {
         // Preserve the protected result pointer while r12 carries the page limit.
-        words.extend([0x20060c00, 0x340a0000, call(SYSCALL_STATE_COUNT)]);
+        words.extend([
+            wide::encode_ri(arithmetic::ADDI, 6, 12, 0),
+            wide::encode_literal(memory::LDLIT, 10, 0),
+            wide::encode_scall(SYSCALL_STATE_COUNT),
+        ]);
         if mode != "count" {
-            words.push(0x340a0000);
+            words.push(wide::encode_literal(memory::LDLIT, 10, 0));
             if mode == "bad-cursor" || mode == "wrong-scope" {
                 let cursor = if mode == "bad-cursor" {
                     vec![1]
@@ -377,9 +411,9 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
                     foreign_cursor()?
                 };
                 literals.push(encode_tlv(Ptr::NoritoBytes, &cursor)?);
-                words.push(0x340b0001);
+                words.push(wide::encode_literal(memory::LDLIT, 11, 1));
             } else {
-                words.push(0x200b0000);
+                words.push(wide::encode_ri(arithmetic::ADDI, 11, 0, 0));
             }
             let limit = match mode.as_str() {
                 "bad-limit" => 65,
@@ -388,20 +422,25 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
                 _ => 1,
             };
             words.extend([
-                0x200c0000 | limit,
-                0x200d0000,
-                0x200e0000,
-                0x200f0000,
-                call(SYSCALL_STATE_SCAN),
+                wide::encode_ri(arithmetic::ADDI, 12, 0, limit),
+                wide::encode_ri(arithmetic::ADDI, 13, 0, 0),
+                wide::encode_ri(arithmetic::ADDI, 14, 0, 0),
+                wide::encode_ri(arithmetic::ADDI, 15, 0, 0),
+                wide::encode_scall(SYSCALL_STATE_SCAN),
             ]);
             if mode == "scan" || mode == "scan-gas" {
                 // Resume with the exact r11 returned by the previous stock page, through exhaustion.
                 for _ in 0..2 {
-                    words.extend([0x340a0000, 0x200c0001, 0x200d0000, call(SYSCALL_STATE_SCAN)]);
+                    words.extend([
+                        wide::encode_literal(memory::LDLIT, 10, 0),
+                        wide::encode_ri(arithmetic::ADDI, 12, 0, 1),
+                        wide::encode_ri(arithmetic::ADDI, 13, 0, 0),
+                        wide::encode_scall(SYSCALL_STATE_SCAN),
+                    ]);
                 }
             }
         }
-        words.push(0x200c0600);
+        words.push(wide::encode_ri(arithmetic::ADDI, 12, 6, 0));
     } else {
         let first = if mode == "bad-record" {
             vec![1]
@@ -421,22 +460,22 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
         literals.push(encode_tlv(Ptr::NoritoBytes, &record(&ty, false)?)?);
         // Select the replacement only when the predecessor contained this exact slot.
         words.extend([
-            0x340a0000,
-            call(SYSCALL_STATE_HAS),
-            0x20080a00,
-            0x340a0000,
-            call(SYSCALL_STATE_GET),
-            0x340a0000,
-            0x340b0001,
-            0x34090002,
-            0x0209090b,
-            0x10090908,
-            0x010b0b09,
-            call(SYSCALL_STATE_SET),
-            0x340a0000,
-            call(SYSCALL_STATE_GET),
-            0x340a0000,
-            call(SYSCALL_STATE_COUNT),
+            wide::encode_literal(memory::LDLIT, 10, 0),
+            wide::encode_scall(SYSCALL_STATE_HAS),
+            wide::encode_ri(arithmetic::ADDI, 8, 10, 0),
+            wide::encode_literal(memory::LDLIT, 10, 0),
+            wide::encode_scall(SYSCALL_STATE_GET),
+            wide::encode_literal(memory::LDLIT, 10, 0),
+            wide::encode_literal(memory::LDLIT, 11, 1),
+            wide::encode_literal(memory::LDLIT, 9, 2),
+            wide::encode_rr(arithmetic::SUB, 9, 9, 11),
+            wide::encode_rr(arithmetic::MUL, 9, 9, 8),
+            wide::encode_rr(arithmetic::ADD, 11, 11, 9),
+            wide::encode_scall(SYSCALL_STATE_SET),
+            wide::encode_literal(memory::LDLIT, 10, 0),
+            wide::encode_scall(SYSCALL_STATE_GET),
+            wide::encode_literal(memory::LDLIT, 10, 0),
+            wide::encode_scall(SYSCALL_STATE_COUNT),
         ]);
         if mode.starts_with("math-") {
             numeric_rejection(&mut words, &mut literals, &mode)?;
@@ -444,27 +483,34 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
             arithmetic(&mut words, &mut literals, &ty, &mode)?;
         }
         if mode == "divide-word" {
-            words.push(0x14080000); // DIV r8,r0,r0
+            words.push(wide::encode_rr(arithmetic::DIV, 8, 0, 0));
         }
         if matches!(mode.as_str(), "clear" | "remove" | "remove-gas") {
             words.extend([
-                0x340a0000,
-                call(SYSCALL_STATE_DEL),
-                0x340a0000,
-                call(SYSCALL_STATE_COUNT),
+                wide::encode_literal(memory::LDLIT, 10, 0),
+                wide::encode_scall(SYSCALL_STATE_DEL),
+                wide::encode_literal(memory::LDLIT, 10, 0),
+                wide::encode_scall(SYSCALL_STATE_COUNT),
             ]);
         }
     }
     if mode == "abort" {
-        words.push(call(SYSCALL_ABORT));
+        words.push(wide::encode_scall(SYSCALL_ABORT));
     }
     if mode == "bad-result" {
         // Write a well-formed result table containing an invalid Unit word.
-        words.extend([0x20080001, 0x310c0800]);
+        words.extend([
+            wide::encode_ri(arithmetic::ADDI, 8, 0, 1),
+            wide::encode_store(memory::STORE64, 12, 8, 0),
+        ]);
     } else if mode != "no-result" {
-        words.push(0x310c0000);
+        words.push(wide::encode_store(memory::STORE64, 12, 0, 0));
     }
-    words.extend([0x200a0c00, 0x200b0001, 0x48000100]);
+    words.extend([
+        wide::encode_ri(arithmetic::ADDI, 10, 12, 0),
+        wide::encode_ri(arithmetic::ADDI, 11, 0, 1),
+        wide::encode_rr(control::JALR, 0, 1, 0),
+    ]);
     let size = literals.iter().map(Vec::len).sum::<usize>();
     let pad = (4 - (code.len() - header + size) % 4) % 4;
     code.extend(b"LTLB");
@@ -518,7 +564,7 @@ pub(crate) fn capture_fault(output: &Path, fault: &IvmFaultV1) -> Result<u8> {
             IvmFaultKindV1::PointerAbi(PointerAbiFaultV1::InvalidAddress),
             100,
         )),
-        "divide-word" => Some((IvmFaultKindV1::AssertionFailed, 64)),
+        "divide-word" => Some((IvmFaultKindV1::Numeric(NumericFaultV1::DivisionByZero), 64)),
         "items" => Some((IvmFaultKindV1::HostOutputItemsExceeded, 76)),
         _ => None,
     };
@@ -658,4 +704,32 @@ pub(super) fn execute(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_probes_encode_every_24_bit_call_in_order() {
+        for (ty, first, last) in [
+            (Ty::Int, SYSCALL_INT_FROM_I64, SYSCALL_INT_MEAN),
+            (
+                Ty::Decimal,
+                SYSCALL_DECIMAL_FROM_INT,
+                SYSCALL_DECIMAL_MUL_DIV_ROUND,
+            ),
+        ] {
+            let mut words = Vec::new();
+            arithmetic(&mut words, &mut Vec::new(), &ty, "arithmetic").unwrap();
+            let mut calls = Vec::new();
+            for word in words {
+                ivm_abi::instruction::wide::validate_word(word).unwrap();
+                if let Some(number) = ivm_abi::instruction::wide::decoded_syscall_number(word) {
+                    calls.push(number);
+                }
+            }
+            assert_eq!(calls, (first..=last).collect::<Vec<_>>());
+        }
+    }
 }

@@ -304,10 +304,12 @@ impl FastpqExecutionEffectCommitmentV1 {
     /// Start an empty journal for the exact independently selected source context.
     #[must_use]
     pub fn new(context: FastpqExecutionEffectContextV1) -> Self {
+        static EMPTY: std::sync::LazyLock<Hash> =
+            std::sync::LazyLock::new(|| Hash::new(b"fastpq:execution-effects:v1:empty|"));
         Self {
             context,
             count: 0,
-            chain: Hash::new(b"fastpq:execution-effects:v1:empty|"),
+            chain: *EMPTY,
         }
     }
     /// Borrow the original source context without altering the chain.
