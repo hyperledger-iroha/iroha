@@ -1,25 +1,33 @@
 //! Process-lifetime ownership lock for durable replay ledgers.
 #[cfg(unix)]
 use super::snapshot_file::SNAPSHOT_O_NOFOLLOW_FLAG;
+#[cfg(windows)]
+use super::snapshot_file::Temporary;
 use super::snapshot_file::{CustodiedSnapshotPath, persist_temporary_snapshot};
 use std::{
     ffi::OsString,
-    fmt,
-    fs::{self, File, OpenOptions},
-    io::{self, Write as _},
+    fmt, io,
     path::{Path, PathBuf},
 };
+#[cfg(not(windows))]
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write as _,
+};
+#[cfg(not(windows))]
 use tempfile::NamedTempFile;
 
-const ENROLLED: [u8; 1] = [1];
+pub(super) const ENROLLED: [u8; 1] = [1];
 
 // Keep the actual predecessor open, so a replacement cannot reuse its inode
 // while this writer sleeps. A sidecar may move away and back between checks.
+#[cfg(not(windows))]
 struct Snapshot {
     file: File,
     #[cfg(unix)]
     metadata: fs::Metadata,
 }
+#[cfg(not(windows))]
 impl Snapshot {
     fn new(file: File) -> io::Result<Self> {
         Ok(Self {
@@ -75,12 +83,16 @@ impl Snapshot {
     }
 }
 
-/// Exclusive advisory lock held for as long as a persistent ledger is open.
+/// Exclusive lock held for as long as a persistent ledger is open.
 pub(super) struct ExclusiveLedgerLock {
+    #[cfg(not(windows))]
     file: File,
+    #[cfg(not(windows))]
     path: PathBuf,
     custody: CustodiedSnapshotPath,
+    #[cfg(not(windows))]
     snapshot: Option<Snapshot>,
+    #[cfg(not(windows))]
     poisoned: bool,
 }
 impl fmt::Debug for ExclusiveLedgerLock {
@@ -100,6 +112,38 @@ impl ExclusiveLedgerLock {
             ));
         }
         let custody = CustodiedSnapshotPath::prepare(ledger_path)?;
+        // The Windows custody object acquires the exclusive handle before selecting
+        // the predecessor and keeps it through the last journal validation.
+        #[cfg(windows)]
+        {
+            Ok(Self { custody })
+        }
+        #[cfg(not(windows))]
+        Self::lock_sidecar(custody)
+    }
+    pub(super) fn custody(&self) -> &CustodiedSnapshotPath {
+        &self.custody
+    }
+}
+#[cfg(windows)]
+impl ExclusiveLedgerLock {
+    pub(super) fn require_owned(&self) -> io::Result<()> {
+        self.custody.require_owned()
+    }
+    pub(super) fn is_poisoned(&self) -> bool {
+        self.custody.is_poisoned()
+    }
+    pub(super) fn publish(
+        &self,
+        temporary: Temporary<'_>,
+        subject: &'static str,
+    ) -> io::Result<()> {
+        persist_temporary_snapshot(temporary, &self.custody, subject)
+    }
+}
+#[cfg(not(windows))]
+impl ExclusiveLedgerLock {
+    fn lock_sidecar(custody: CustodiedSnapshotPath) -> io::Result<Self> {
         let lock_path = lock_path(custody.destination());
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -107,12 +151,6 @@ impl ExclusiveLedgerLock {
         {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600).custom_flags(SNAPSHOT_O_NOFOLLOW_FLAG);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         custody.verify_parent()?;
         let file = options.open(&lock_path)?;
@@ -174,9 +212,6 @@ impl ExclusiveLedgerLock {
         self.file.sync_all()
     }
 
-    pub(super) fn custody(&self) -> &CustodiedSnapshotPath {
-        &self.custody
-    }
     /// A failed identity check invalidates this handle even if its original
     /// inode reappears. Another owner may have advanced the ledger meanwhile.
     pub(super) fn require_owned(&mut self) -> io::Result<()> {
@@ -280,7 +315,7 @@ fn has_reserved_lock_suffix(path: &Path) -> bool {
             .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".lock"))
     })
 }
-fn lock_path(ledger_path: &Path) -> PathBuf {
+pub(super) fn lock_path(ledger_path: &Path) -> PathBuf {
     let mut path = OsString::from(ledger_path.as_os_str());
     path.push(".lock");
     PathBuf::from(path)
@@ -302,12 +337,13 @@ mod tests {
         staged
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn failed_recovery_preserves_enrollment_before_accepting_a_namespace() {
         use super::super::replay::{
             PersistentReplayLedger, ReplayInsertStatus, ReplayLedgerLimits,
         };
+        use std::fs;
 
         let directory = tempdir().unwrap();
         let path = directory.path().join("tickets.nrt");
@@ -335,6 +371,37 @@ mod tests {
             resumed.insert(spent, 500, 20).unwrap(),
             ReplayInsertStatus::Duplicate
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn displaced_snapshot_permanently_disables_windows_writer() {
+        use super::super::snapshot_file::create_temporary_direct_regular_file;
+        use std::{fs, io::Write as _};
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("ledger.nrt");
+        let saved = directory.path().join("saved.nrt");
+        let owner = ExclusiveLedgerLock::acquire(&path).unwrap();
+        let mut staged =
+            create_temporary_direct_regular_file(owner.custody(), "test snapshot").unwrap();
+        staged.write_all(b"history").unwrap();
+        staged.as_file().sync_all().unwrap();
+        owner.publish(staged, "test snapshot").unwrap();
+        assert!(!owner.is_poisoned());
+        fs::rename(&path, &saved).unwrap();
+        assert!(owner.require_owned().is_err());
+        fs::rename(saved, &path).unwrap();
+        assert!(owner.is_poisoned());
+        assert!(owner.require_owned().is_err());
+        drop(owner);
+        let sidecar = lock_path(&path);
+        assert_eq!(fs::read(&sidecar).unwrap(), ENROLLED);
+        for invalid in [&[0][..], &[1, 1]] {
+            fs::write(&sidecar, invalid).unwrap();
+            assert!(ExclusiveLedgerLock::acquire(&path).is_err());
+            assert_eq!(fs::read(&sidecar).unwrap(), invalid);
+        }
     }
 
     #[cfg(unix)]
@@ -437,7 +504,7 @@ mod tests {
         assert!(first.is_poisoned());
         assert_eq!(fs::read(ledger).unwrap(), b"new");
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn ledger_lock_excludes_concurrent_owner_and_releases_on_drop() {
         let directory = tempdir().expect("temporary directory");
@@ -505,11 +572,9 @@ mod tests {
         }
         assert!(!has_reserved_lock_suffix(Path::new("ledger.lock.backup")));
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn ledger_lock_reserves_its_live_sidecar_name() {
-        use std::os::unix::ffi::OsStringExt as _;
-
         let directory = tempdir().expect("temporary directory");
         let ledger = directory.path().join("replays.norito");
         let owner = ExclusiveLedgerLock::acquire(&ledger).expect("primary ledger owner");
@@ -520,9 +585,22 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("reserved .lock suffix"));
 
-        let mut non_utf8_name = vec![0xFF];
-        non_utf8_name.extend_from_slice(b".LOCK");
-        let non_utf8 = directory.path().join(OsString::from_vec(non_utf8_name));
+        #[cfg(unix)]
+        let non_utf8 = {
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let mut name = vec![0xFF];
+            name.extend_from_slice(b".LOCK");
+            directory.path().join(OsString::from_vec(name))
+        };
+        #[cfg(windows)]
+        let non_utf8 = {
+            use std::os::windows::ffi::OsStringExt as _;
+
+            let mut name = OsString::from_wide(&[0xD800]);
+            name.push(".LOCK");
+            directory.path().join(name)
+        };
         let error = ExclusiveLedgerLock::acquire(&non_utf8)
             .expect_err("non-UTF-8 names must retain the reserved suffix check");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);

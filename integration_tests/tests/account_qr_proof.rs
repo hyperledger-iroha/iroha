@@ -853,17 +853,37 @@ struct ProgramRun {
 }
 
 fn run_python(arguments: &[&str]) -> Result<ProgramRun> {
-    let output = Command::new("python3")
-        .arg("-I")
+    // Native CPython installs python.exe on Windows. Isolated mode ignores
+    // PYTHONUTF8, so request UTF-8 explicitly for the non-ASCII account text.
+    let interpreter = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python3"
+    };
+    let output = Command::new(interpreter)
+        .args(["-I", "-X", "utf8"])
         .args(arguments)
         .current_dir(iroha_test_network::repo_root())
         .output()
-        .wrap_err("run python3")?;
+        .wrap_err_with(|| format!("run {interpreter}"))?;
     Ok(ProgramRun {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
     })
+}
+
+#[test]
+fn isolated_python_preserves_unicode_account_arguments() {
+    let literal = "いろは";
+    let output = run_python(&[
+        "-c",
+        "import sys; assert sys.flags.isolated; print(sys.argv[1])",
+        literal,
+    ])
+    .expect("run the isolated QR reader interpreter");
+    assert!(output.success, "{}", output.stderr);
+    assert_eq!(output.stdout, literal);
 }
 
 fn python(arguments: &[&str]) -> Result<String> {

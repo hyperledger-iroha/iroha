@@ -477,6 +477,20 @@ def test_torii_ipa_commitment_requires_both_owners(owner: str) -> None:
     )
 
 
+def test_xtask_only_selects_torii_profiling_on_unix() -> None:
+    """Workspace feature unification must keep the Unix sampler off Windows."""
+    document = FEATURE_HYGIENE._load_toml(ROOT / "xtask" / "Cargo.toml")
+    workspace = FEATURE_HYGIENE._load_toml(ROOT / "Cargo.toml")["workspace"]
+    selections = FEATURE_HYGIENE._non_dev_explicit_opt_in_dependency_selections(
+        document, workspace["dependencies"]
+    )
+    assert [
+        section
+        for section, _, package, feature in selections
+        if package == "iroha_torii" and feature == "profiling"
+    ] == ["target.cfg(unix).dependencies"]
+
+
 @pytest.mark.parametrize("members", [[], ["dep:pprof"], ["dep:bytes"], ["pprof", "dep:bytes"]])
 def test_torii_profiling_retains_both_explicit_dependency_owners(members) -> None:
     """Profiling owns target pprof and host bytes without exporting a pprof alias."""

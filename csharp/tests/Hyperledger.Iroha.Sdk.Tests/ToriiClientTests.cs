@@ -1817,7 +1817,7 @@ public sealed partial class ToriiClientTests
                   "items": [
                     {
                       "id": "{{ExplorerDirectoryAccountId}}",
-                      "i105_address": "{{ExplorerDirectoryAccountId}}",
+                      "controller": { "status": "too_large" },
                       "network_prefix": 753,
                       "metadata": { "tier": "gold" },
                       "owned_domains": 1,
@@ -1842,7 +1842,7 @@ public sealed partial class ToriiClientTests
         Assert.True(page.HasMore);
         Assert.Single(page.Items);
         Assert.Equal(ExplorerDirectoryAccountId, page.Items[0].Id);
-        Assert.Equal(ExplorerDirectoryAccountId, page.Items[0].I105Address);
+        Assert.Same(ToriiAccountControllerRead.TooLarge, page.Items[0].Controller);
         Assert.Equal("gold", page.Items[0].Metadata!["tier"]!.GetValue<string>());
         Assert.Equal("/v1/explorer/accounts/query", handler.LastRequest!.RequestUri!.PathAndQuery);
     }
@@ -1855,7 +1855,7 @@ public sealed partial class ToriiClientTests
             Content = new StringContent($$"""
                 {
                   "id": "{{ExplorerDirectoryAccountId}}",
-                  "i105_address": "{{ExplorerDirectoryAccountId}}",
+                  "controller": { "status": "recorded", "record": { "Single": "ed0120AB" } },
                   "network_prefix": 753,
                   "metadata": { "tier": "gold" },
                   "owned_domains": 1,
@@ -1869,7 +1869,8 @@ public sealed partial class ToriiClientTests
         var account = await client.GetExplorerAccountAsync("member@universal", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Equal(ExplorerDirectoryAccountId, account.Id);
-        Assert.Equal(ExplorerDirectoryAccountId, account.I105Address);
+        Assert.Equal(ToriiAccountControllerRead.RecordedStatus, account.Controller.Status);
+        Assert.Equal("ed0120AB", account.Controller.Record!.Value.GetProperty("Single").GetString());
         Assert.Equal((uint)2, account.OwnedAssets);
         Assert.Equal("gold", account.Metadata!["tier"]!.GetValue<string>());
         Assert.Equal("/v1/explorer/accounts/member%40universal", handler.LastRequest!.RequestUri!.AbsolutePath);
@@ -1977,16 +1978,16 @@ public sealed partial class ToriiClientTests
             yield return new object?[]
             {
                 "account-detail",
-                "i105_address",
-                ExplorerDirectoryResponseJson("account-detail", "i105_address", invalidAccountId),
+                "id",
+                ExplorerDirectoryResponseJson("account-detail", "id", invalidAccountId),
                 "canonical I105",
             };
         }
         yield return new object?[]
         {
             "account-detail",
-            "i105_address",
-            ExplorerDirectoryResponseJson("account-detail", "i105_address", "i105:sorauロ 1Nholder"),
+            "id",
+            ExplorerDirectoryResponseJson("account-detail", "id", "i105:sorauロ 1Nholder"),
             "whitespace",
         };
         yield return new object?[]
@@ -2070,7 +2071,7 @@ public sealed partial class ToriiClientTests
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
         {
             yield return new object[] { "accounts-page", "items[0].id", ExplorerDirectoryResponseJson("accounts-page", "items[0].id", invalidAccountId), "canonical I105" };
-            yield return new object[] { "account-detail", "i105_address", ExplorerDirectoryResponseJson("account-detail", "i105_address", invalidAccountId), "canonical I105" };
+            yield return new object[] { "account-detail", "id", ExplorerDirectoryResponseJson("account-detail", "id", invalidAccountId), "canonical I105" };
         }
         yield return new object[] { "account-detail", "network_prefix", ExplorerDirectoryResponseJson("account-detail", "network_prefix", "753"), "unsigned integer" };
         yield return new object[] { "account-detail", "owned_assets", ExplorerDirectoryResponseJson("account-detail", "owned_assets", "2"), "unsigned integer" };
@@ -2099,14 +2100,37 @@ public sealed partial class ToriiClientTests
     }
 
     [Fact]
-    public void RawExplorerAccountWriteRejectsMalformedI105Address()
+    public void ExplorerAccountUsesOneCanonicalIdAndRequiresController()
+    {
+        var payload = ExplorerDirectoryAccountJsonObject();
+        var account = Assert.IsType<ToriiExplorerAccount>(payload.Deserialize<ToriiExplorerAccount>());
+        Assert.Same(ToriiAccountControllerRead.Absent, account.Controller);
+        Assert.True(JsonNode.DeepEquals(payload, JsonSerializer.SerializeToNode(account)));
+
+        payload["i105_address"] = ExplorerDirectoryAccountId;
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        payload.Remove("id");
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+
+        payload = ExplorerDirectoryAccountJsonObject();
+        payload.Remove("controller");
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        payload["controller"] = null;
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        payload["controller"] = new JsonObject { ["status"] = "recorded" };
+        Assert.Throws<JsonException>(() => payload.Deserialize<ToriiExplorerAccount>());
+        Assert.Throws<JsonException>(() => JsonSerializer.Serialize(account with { Controller = null! }));
+    }
+
+    [Fact]
+    public void RawExplorerAccountWriteRejectsMalformedId()
     {
         var response = ValidExplorerAccount();
-        SetPrivateField(response, "i105Address", "i105:sorauロ 1Nholder");
+        SetPrivateField(response, "id", "i105:sorauロ 1Nholder");
 
         var error = Assert.Throws<JsonException>(() => JsonSerializer.Serialize(response));
 
-        Assert.Contains("i105_address", error.Message);
+        Assert.Contains("explorer account.id", error.Message);
         Assert.Contains("whitespace", error.Message);
     }
 
@@ -2122,6 +2146,7 @@ public sealed partial class ToriiClientTests
                     {
                       "id": "rose#wonderland.paynet",
                       "owning_domain": "wonderland.paynet",
+                      "owning_dataspace": null,
                       "mintable": "Infinitely",
                       "logo": "https://cdn.example/rose.svg",
                       "metadata": { "category": "flora" },
@@ -2147,6 +2172,7 @@ public sealed partial class ToriiClientTests
 
         Assert.Single(page.Items);
         Assert.Equal(ExplorerAssetDefinitionOwnerAccountId, page.Items[0].OwnedBy);
+        Assert.Null(page.Items[0].OwningDataspace);
         Assert.Equal("975", page.Items[0].CirculatingQuantity);
         Assert.Equal("flora", page.Items[0].Metadata!["category"]!.GetValue<string>());
         Assert.Equal(
@@ -2163,6 +2189,7 @@ public sealed partial class ToriiClientTests
                 {
                   "id": "rose#wonderland.paynet",
                   "owning_domain": null,
+                  "owning_dataspace": "18446744073709551615",
                   "mintable": "Infinitely",
                   "logo": null,
                   "metadata": { "category": "flora" },
@@ -2180,6 +2207,8 @@ public sealed partial class ToriiClientTests
 
         Assert.Equal("Infinitely", definition.Mintable);
         Assert.Null(definition.OwningDomain);
+        Assert.Equal(ulong.MaxValue, definition.OwningDataspace);
+        Assert.Equal("18446744073709551615", JsonSerializer.SerializeToNode(definition)!["owning_dataspace"]!.GetValue<string>());
         Assert.Equal(ExplorerAssetDefinitionOwnerAccountId, definition.OwnedBy);
         Assert.Equal("975", definition.CirculatingQuantity);
         Assert.Equal("/v1/explorer/asset-definitions/rose%23wonderland.paynet", handler.LastRequest!.RequestUri!.AbsolutePath);
@@ -2965,6 +2994,12 @@ public sealed partial class ToriiClientTests
         yield return new object[] { "asset-definitions-page", "items", ExplorerInventoryDuplicatePropertyJson("asset-definitions-page", "items"), "must not appear more than once" };
         yield return new object[] { "asset-definitions-page", "items[0].assets", ExplorerInventoryResponseJson("asset-definitions-page", "items[0].assets", "12"), "unsigned integer" };
         yield return new object[] { "asset-definitions-page", "owning_domain", ExplorerInventoryWithoutItemPropertyJson("asset-definitions-page", "owning_domain"), "must be present" };
+        yield return new object[] { "asset-definitions-page", "owning_dataspace", ExplorerInventoryWithoutItemPropertyJson("asset-definitions-page", "owning_dataspace"), "must be present" };
+        yield return new object[] { "asset-definition-detail", "owning_dataspace", ExplorerInventoryResponseJson("asset-definition-detail", "owning_dataspace", 42), "must be a string" };
+        foreach (var invalidId in new[] { "01", "+1", "1.0", "18446744073709551616" })
+        {
+            yield return new object[] { "asset-definition-detail", "owning_dataspace", ExplorerInventoryResponseJson("asset-definition-detail", "owning_dataspace", invalidId), "canonical unsigned" };
+        }
         yield return new object[] { "asset-definition-detail", "total_quantity", ExplorerInventoryDuplicateItemPropertyJson("asset-definition-detail", "total_quantity"), "must not appear more than once" };
         yield return new object[] { "assets-page", "items[0].value", ExplorerInventoryResponseJson("assets-page", "items[0].value", 25), "string" };
         yield return new object[] { "asset-detail", "account_id", ExplorerInventoryResponseJson("asset-detail", "account_id", 1), "string" };
@@ -3030,14 +3065,14 @@ public sealed partial class ToriiClientTests
         var account = new ToriiExplorerAccount
         {
             Id = ExplorerDirectoryAccountId,
-            I105Address = ExplorerDirectoryAccountId,
+            Controller = ToriiAccountControllerRead.TooLarge,
             NetworkPrefix = 753,
             Metadata = new JsonObject(),
             OwnedDomains = 1,
             OwnedAssets = 2,
             OwnedNfts = 3,
         };
-        var replacementAccount = account with { Id = CanonicalAccountId, I105Address = CanonicalAccountId };
+        var replacementAccount = account with { Id = CanonicalAccountId };
         var accountItems = new List<ToriiExplorerAccount> { account };
         var accountsPage = new Page<ToriiExplorerAccount>([..accountItems], null);
 
@@ -3045,6 +3080,7 @@ public sealed partial class ToriiClientTests
         var roundTripAccounts = Assert.IsType<Page<ToriiExplorerAccount>>(
             ReadExplorerPage<ToriiExplorerAccount>(JsonSerializer.Serialize(new { items = accountsPage.Items, next_cursor = accountsPage.NextCursor })));
         Assert.Equal(ExplorerDirectoryAccountId, Assert.Single(roundTripAccounts.Items).Id);
+        Assert.Same(ToriiAccountControllerRead.TooLarge, Assert.Single(roundTripAccounts.Items).Controller);
 
         var domain = new ToriiExplorerDomain
         {
@@ -3259,7 +3295,7 @@ public sealed partial class ToriiClientTests
         foreach (var invalidAccountId in InvalidCanonicalAccountIds())
         {
             yield return new object[] { "account-detail", "id", invalidAccountId };
-            yield return new object[] { "account-detail", "i105_address", invalidAccountId };
+            yield return new object[] { "accounts-page", "id", invalidAccountId };
             yield return new object[] { "domain-detail", "owned_by", invalidAccountId };
             yield return new object[] { "asset-definition-detail", "owned_by", invalidAccountId };
             yield return new object[] { "asset-detail", "account_id", invalidAccountId };
@@ -5200,7 +5236,7 @@ public sealed partial class ToriiClientTests
     public static IEnumerable<object?[]> InvalidDirectExplorerDirectoryInventoryMetadata()
     {
         yield return new object?[] { "account", "Id", "i105:sorauロ 1Nholder" };
-        yield return new object?[] { "account", "I105Address", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001" };
+        yield return new object?[] { "account", "Id", "soraQｺUS3ｷaaｶヰﾛRkﾃgyYﾚMQｱFQ3ｶﾚﾁbPKﾔﾁﾕuﾕ98FJFｾzｽﾍﾙr4jWNKヰHｦfAﾒvgDDU8SJ\u0001" };
         yield return new object?[] { "domain", "Id", "wonderland paynet" };
         yield return new object?[] { "domain", "Logo", "" };
         yield return new object?[] { "domain", "OwnedBy", "i105:sorauロ 1Nowner" };
@@ -17597,10 +17633,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return (operation, field) switch
         {
             ("account-detail", "id") => SerializeWithPrivateField(ValidExplorerAccount(), "id", accountId),
-            ("account-detail", "i105_address") => SerializeWithPrivateField(
-                ValidExplorerAccount(),
-                "i105Address",
-                accountId),
+            ("accounts-page", "id") => SerializeAccountPage(),
             ("domain-detail", "owned_by") => SerializeWithPrivateField(ValidExplorerDomain(), "ownedBy", accountId),
             ("asset-definition-detail", "owned_by") => SerializeWithPrivateField(
                 ValidExplorerAssetDefinition(),
@@ -17615,6 +17648,13 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
                 operation,
                 "Unknown explorer account write operation."),
         };
+
+        string SerializeAccountPage()
+        {
+            var account = ValidExplorerAccount();
+            SetPrivateField(account, "id", accountId);
+            return JsonSerializer.Serialize(new { items = new[] { account }, next_cursor = (string?)null });
+        }
     }
 
     private static string SerializeWithPrivateField(object response, string fieldName, object? value)
@@ -19290,10 +19330,6 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             {
                 Id = RequiredStringValue(value),
             },
-            ("account", "I105Address") => ValidExplorerAccount() with
-            {
-                I105Address = RequiredStringValue(value),
-            },
             ("domain", "Id") => ValidExplorerDomain() with
             {
                 Id = RequiredStringValue(value),
@@ -19403,7 +19439,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new ToriiExplorerAccount
         {
             Id = ExplorerDirectoryAccountId,
-            I105Address = ExplorerDirectoryAccountId,
+            Controller = ToriiAccountControllerRead.Absent,
             NetworkPrefix = 753,
             Metadata = new JsonObject(),
             OwnedDomains = 1,
@@ -22935,10 +22971,6 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             case "id":
                 target["id"] = JsonValueForExplorer(value);
                 break;
-            case "items[0].i105_address":
-            case "i105_address":
-                target["i105_address"] = JsonValueForExplorer(value);
-                break;
             case "items[0].logo":
             case "logo":
                 target["logo"] = JsonValueForExplorer(value);
@@ -23030,7 +23062,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         return new JsonObject
         {
             ["id"] = ExplorerDirectoryAccountId,
-            ["i105_address"] = ExplorerDirectoryAccountId,
+            ["controller"] = new JsonObject { ["status"] = "absent" },
             ["network_prefix"] = 753,
             ["metadata"] = new JsonObject
             {
@@ -23105,6 +23137,9 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
             case "items[0].owning_domain":
             case "owning_domain":
                 target["owning_domain"] = JsonValueForExplorer(value);
+                break;
+            case "owning_dataspace":
+                target["owning_dataspace"] = JsonValueForExplorer(value);
                 break;
             case "items[0].logo":
             case "logo":
@@ -23280,6 +23315,7 @@ data: {"authority":"{{{ExplorerInstructionAuthorityAccountId}}}","created_at":"2
         {
             ["id"] = "rose#wonderland.paynet",
             ["owning_domain"] = "wonderland.paynet",
+            ["owning_dataspace"] = null,
             ["mintable"] = "Infinitely",
             ["logo"] = "https://cdn.example/rose.svg",
             ["metadata"] = new JsonObject

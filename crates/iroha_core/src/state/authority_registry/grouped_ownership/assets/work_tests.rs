@@ -35,9 +35,8 @@ fn independent_balance_reference_and_original_fixture_boundaries_are_exact() {
         .build(&ALICE_ID),
     );
     world.rebuild_asset_definition_indexes().unwrap();
-    // No undo: definition source168/inverse168; references943; domain422;
-    // holder134; nonzero135; count69, with actual domain geometry63+63 and
-    // 50-byte account IDs.
+    // Per image with no undo and a 63+63-byte domain, charge both definition passes,
+    // references, domain, holder, nonzero holder and count in that order.
     assert_eq!(
         ASSET_BALANCE_WORK_PER_ROW,
         2 * (336 + 943 + 422 + 134 + 135 + 69)
@@ -130,6 +129,7 @@ fn every_asset_physical_mask_lookup_and_member_tail_is_prepaid() {
         .map(|member| ((first.clone(), member.clone()), ()))
         .collect();
     let member_view = member_rows.try_committed_view_nonblocking().unwrap();
+    let membership = 2 * (1 + 4 * 67);
     for key in &members {
         assert_eq!(
             contains(
@@ -137,7 +137,7 @@ fn every_asset_physical_mask_lookup_and_member_tail_is_prepaid() {
                 GroupImage::Current,
                 &first,
                 key,
-                &mut AssetBalanceWork::bounded(2 * (270) - 3)
+                &mut AssetBalanceWork::bounded(membership - 1)
             ),
             Err(GroupedOwnershipError::WorkLimit)
         );
@@ -147,7 +147,7 @@ fn every_asset_physical_mask_lookup_and_member_tail_is_prepaid() {
                 GroupImage::Current,
                 &first,
                 key,
-                &mut AssetBalanceWork::bounded(2 * (270) - 2)
+                &mut AssetBalanceWork::bounded(membership)
             ),
             Ok(true)
         );
@@ -208,7 +208,6 @@ fn complete_asset_account_domain_scope_geometry_preserves_refusal() {
         )
         .unwrap(),
     );
-    // A multisig controller is a 50-byte commitment like any other account ID.
     let exact = 2 * 50;
     assert_eq!(
         equal(
@@ -353,14 +352,14 @@ fn asset_group_reference_and_image_phases_keep_original_failure_precedence() {
     );
 }
 #[test]
-fn retained_malformed_keys_and_unused_values_add_no_asset_authority() {
+fn unknown_accounts_and_unused_values_add_no_asset_authority() {
     let account =
         crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
     let asset = AssetId::new(definition("coin"), account.clone());
     let mut world = fixture(false);
     world.accounts = Storage::default();
     world.assets = Storage::from_iter([(asset.clone(), value(&asset, 0))]);
-    // A mismatched definition body id and an unused malformed domain remain outside this relation.
+    // The stored key identifies the definition even when its embedded ID differs.
     world.asset_definitions.insert(
         definition("coin"),
         AssetDefinition::numeric(

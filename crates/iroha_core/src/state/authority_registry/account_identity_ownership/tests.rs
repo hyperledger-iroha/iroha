@@ -341,7 +341,7 @@ fn consumed_accounts_capture_checks_sources_before_allocating_leaves() {
 }
 
 #[test]
-fn exact_identity_reference_keeps_implicit_accounts_and_complete_controller_work() {
+fn exact_identity_reference_keeps_implicit_accounts_and_fixed_account_work() {
     assert_eq!(ACCOUNT_IDENTITY_WORK_PER_ROW, 1388);
     for (world, exact) in [(single(), 1388), (fixture(), 1794)] {
         assert_eq!(exact_world_work(&world), exact);
@@ -427,7 +427,7 @@ fn every_physical_mask_and_lookup_candidate_is_prepaid_after_a_match() {
 }
 
 #[test]
-fn full_reverse_opaque_tail_and_wide_controller_geometry_are_admitted() {
+fn full_reverse_opaque_tail_and_fixed_multisig_id_geometry_are_admitted() {
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
     let mut members = [opaque(1), opaque(2)];
     members.sort();
@@ -459,17 +459,17 @@ fn full_reverse_opaque_tail_and_wide_controller_geometry_are_admitted() {
         .insert(owner.clone(), details(Some(uaid()), vec![opaque(1)]));
     world.uaid_accounts.insert(uaid(), owner.clone());
     world.opaque_uaids.insert(opaque(1), uaid());
-    // A multisig owner is the same 50-byte commitment as a single-key one.
     assert_eq!(exact_world_work(&world), 1388);
     assert_eq!(
         without_allocations(|| CheckedAccountIdentities::capture(&world, 1387)).err(),
         Some(IdentityOwnershipError::WorkLimit)
     );
     without_allocations(|| CheckedAccountIdentities::capture(&world, 1388)).unwrap();
-    for (left, right, exact) in [
-        (ALICE_ID.clone(), BOB_ID.clone(), 100),
-        (ALICE_ID.clone(), owner.clone(), 100),
-        (owner.clone(), owner, 100),
+    let exact = 2 * 50;
+    for (left, right) in [
+        (ALICE_ID.clone(), BOB_ID.clone()),
+        (ALICE_ID.clone(), owner.clone()),
+        (owner.clone(), owner),
     ] {
         assert_eq!(
             without_allocations(|| equal(&left, &right, &mut Work(exact - 1))),
@@ -483,21 +483,32 @@ fn full_reverse_opaque_tail_and_wide_controller_geometry_are_admitted() {
 }
 
 #[test]
-fn malformed_typed_account_equality_keeps_membership_without_validity_or_ord() {
-    let owner = super::super::borrowed_controller_work::unknown_account_commitment();
-    let mut world = World::default();
-    world
-        .accounts
-        .insert(owner.clone(), details(Some(uaid()), vec![opaque(1)]));
-    world.uaid_accounts.insert(uaid(), owner);
-    world.opaque_uaids.insert(opaque(1), uaid());
-    assert_eq!(exact_world_work(&world), 1388);
-    without_allocations(|| CheckedAccountIdentities::capture(&world, 1388)).unwrap();
-    world.uaid_accounts = Storage::from_iter([(uaid(), ALICE_ID.clone())]);
-    assert_eq!(
-        check_error(&world),
-        corrupt(IdentityImage::Current, IdentityMismatch::UaidBinding)
+fn account_identity_requires_exact_membership_without_a_known_controller() {
+    let protocol = AccountId::protocol(
+        iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
+        &[b"account identity ownership"],
     );
+    let unknown =
+        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
+    for owner in [protocol, unknown] {
+        let mut world = World::default();
+        world
+            .accounts
+            .insert(owner.clone(), details(Some(uaid()), vec![opaque(1)]));
+        world.uaid_accounts.insert(uaid(), owner);
+        world.opaque_uaids.insert(opaque(1), uaid());
+        assert_eq!(exact_world_work(&world), 1388);
+        assert_eq!(
+            without_allocations(|| CheckedAccountIdentities::capture(&world, 1387)).err(),
+            Some(IdentityOwnershipError::WorkLimit)
+        );
+        without_allocations(|| CheckedAccountIdentities::capture(&world, 1388)).unwrap();
+        world.uaid_accounts = Storage::from_iter([(uaid(), ALICE_ID.clone())]);
+        assert_eq!(
+            check_error(&world),
+            corrupt(IdentityImage::Current, IdentityMismatch::UaidBinding)
+        );
+    }
 }
 
 #[test]

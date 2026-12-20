@@ -884,9 +884,11 @@ fn js_string_literal(path: &Path) -> String {
     format!("{:?}", path.to_string_lossy())
 }
 fn run_bash_syntax_check(script_path: &Path) {
+    // Supply the exact fixture bytes without passing a Windows drive path
+    // through the Bash launcher's separate filesystem namespace.
     let output = Command::new("bash")
         .arg("-n")
-        .arg(script_path)
+        .stdin(fs::File::open(script_path).expect("open scaffold script"))
         .output()
         .expect("run bash syntax check");
     assert!(
@@ -952,7 +954,7 @@ fn assert_scaffold_file_contract(root: &Path, case: &str) {
 }
 fn assert_optional_path_ends_with(path: Option<&str>, suffix: &str) {
     assert!(
-        path.is_some_and(|path| path.ends_with(suffix)),
+        path.is_some_and(|path| Path::new(path).ends_with(suffix)),
         "expected optional path ending in `{suffix}`, got {path:?}"
     );
 }

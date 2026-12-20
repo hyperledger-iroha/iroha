@@ -53,7 +53,8 @@ def main : IO Unit := do
     ("enqueueSend", DriverOutbox.sendRust), ("drainOutputs", DriverOutbox.drainRust),
     ("outputLimit", DriverOutbox.limitRust), ("clearOutputs", DriverOutbox.clearRust),
     ("recoveryGuard", DriverOutbox.recoveryGuardRust), ("forwardBroadcast", DriverOutbox.broadcastRust),
-    ("fileOrder", DriverPipeline.fileOrderRust)]
+    ("fileOrder", DriverPipeline.fileOrderRust),
+    ("windowsFileOrder", DriverPipeline.windowsFileOrderRust)]
   IO.println (Lean.Json.mkObj ((ExecutorPrepare.rustRules ++ ExecutorPublication.rustRules ++
     KuraAppend.rustRules ++ KuraDurability.rustRules ++ KuraReopen.rustRules ++
     CrashApplication.rustRules ++ CertificateBitmap.rustRules ++ RouteCertificate.rustRules ++ RouteInstall.rustRules ++

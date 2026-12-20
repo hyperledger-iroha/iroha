@@ -38,8 +38,24 @@ fn sidecar_physical_assert_unavailable(kura: &Kura) {
     }
 }
 
+fn sidecar_physical_stage_file(path: &Path, bytes: &[u8]) {
+    // Recovery admits only private NTFS journal originals. An ordinary write inherits
+    // the directory ACL and fails admission before exercising the promotion barriers.
+    #[cfg(windows)]
+    iroha_fs::OwnerDirectory::open(path.parent().unwrap())
+        .unwrap()
+        .write_private_atomic(
+            path.file_name().unwrap(),
+            bytes,
+            iroha_fs::PublishMode::CreateNew,
+        )
+        .unwrap();
+    #[cfg(not(windows))]
+    fs::write(path, bytes).unwrap();
+}
+
 fn sidecar_physical_stage_rewrite(data: &Path, index: &Path, payload: &[u8], height: u64) {
-    fs::write(data.with_extension("norito.tmp"), payload).unwrap();
+    sidecar_physical_stage_file(&data.with_extension("norito.tmp"), payload);
     let mut bytes = SidecarIndexLayout::base_header(height).to_vec();
     if !payload.is_empty() {
         bytes.extend_from_slice(
@@ -50,7 +66,7 @@ fn sidecar_physical_stage_rewrite(data: &Path, index: &Path, payload: &[u8], hei
             .to_bytes(),
         );
     }
-    fs::write(index.with_extension("index.tmp"), bytes).unwrap();
+    sidecar_physical_stage_file(&index.with_extension("index.tmp"), &bytes);
 }
 
 #[test]
@@ -355,7 +371,7 @@ fn sidecar_physical_failed_recovery_keeps_all_families_unavailable() {
         if fail_promotion {
             sidecar_physical_stage_rewrite(&data, &index, &payload, 1);
         } else {
-            fs::write(data.with_extension("norito.tmp"), &payload).unwrap();
+            sidecar_physical_stage_file(&data.with_extension("norito.tmp"), &payload);
         }
         kura.reconcile_physical_resource_inventory().unwrap();
         let _owner = kura.sidecar_lock.lock();
@@ -370,6 +386,8 @@ fn sidecar_physical_failed_recovery_keeps_all_families_unavailable() {
         assert_eq!(fs::read(&index).unwrap(), old_index);
         sidecar_physical_assert_unavailable(&kura);
         if fail_promotion {
+            assert_eq!(fs::read(&data).unwrap(), payload);
+            assert!(index.with_extension("index.tmp").is_file());
             assert!(kura.recover_indexed_sidecar_with_physical_resources(
                 &data,
                 &index,

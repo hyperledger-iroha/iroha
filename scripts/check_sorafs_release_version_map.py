@@ -93,8 +93,34 @@ def _json_object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[st
     return result
 
 
+def _is_link(metadata: os.stat_result) -> bool:
+    """Treat NTFS junctions and other reparse points as indirect paths."""
+
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def _read_bytes_no_follow(path: Path) -> bytes:
     """Read a regular file without following a final-component symlink."""
+
+    if os.name == "nt":
+        if __package__:
+            from . import release_artifact_windows as windows
+        else:
+            import release_artifact_windows as windows
+
+        metadata = path.lstat()
+        if _is_link(metadata):
+            raise OSError("version source must not be a reparse point")
+        if not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("version source must be a regular file")
+        _, payload = windows.read(
+            path.parent, path.name, max_size=None, return_payload=True, allow_empty=True
+        )
+        if payload is None:
+            raise OSError("missing version source payload")
+        return payload
 
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags)
@@ -135,7 +161,7 @@ def _require_regular_repo_file(root: Path, relative: object) -> Path:
             metadata = current.lstat()
         except FileNotFoundError as error:
             raise ValueError("package version source is missing") from error
-        if stat.S_ISLNK(metadata.st_mode):
+        if _is_link(metadata):
             raise ValueError("package path must not contain symlinks")
         if index + 1 < len(logical.parts):
             if not stat.S_ISDIR(metadata.st_mode):

@@ -1406,7 +1406,9 @@ mod fakes {
 
 #[cfg(test)]
 mod tests {
-    use std::{num::NonZeroUsize, os::unix::fs::PermissionsExt as _, path::Path, time::Instant};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::{num::NonZeroUsize, path::Path, time::Instant};
 
     use iroha_config::parameters::actual::Queue as QueueConfig;
     use iroha_config_base::WithOrigin;
@@ -1610,6 +1612,7 @@ mod tests {
         SccpKeeper::defaults_for_kura_store_dir(&WithOrigin::inline(dir.to_path_buf()))
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         std::fs::symlink_metadata(path)
             .expect("metadata")
@@ -1645,8 +1648,16 @@ mod tests {
         // holds no registered key of any kind.
         assert!(started(&config, SccpLightClientKeeper::default()));
         let key_file = key_dir.join(key_store::KEY_FILE_NAME);
-        assert_eq!(mode(&key_dir), 0o700);
-        assert_eq!(mode(&key_file), 0o600);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&key_dir), 0o700);
+            assert_eq!(mode(&key_file), 0o600);
+        }
+        #[cfg(windows)]
+        iroha_fs::PrivateDirectory::open_exact(&key_dir)
+            .expect("owner-only keeper directory")
+            .open_retained_private(key_store::KEY_FILE_NAME)
+            .expect("single-link owner-only keeper key");
         let key = std::fs::read(&key_file).expect("key file");
 
         // Later starts keep the key, also when only the key is needed.
@@ -1654,6 +1665,12 @@ mod tests {
         assert!(
             started(&config, idle()),
             "heartbeat duty runs independently"
+        );
+        let mut heartbeat_only = config.clone();
+        heartbeat_only.watch = false;
+        assert!(
+            started(&heartbeat_only, idle()),
+            "local heartbeat alone runs"
         );
         let mut no_duties = config.clone();
         no_duties.keepalive = false;
@@ -1679,11 +1696,23 @@ mod tests {
         std::fs::write(&not_a_directory, b"x").expect("write file");
         unusable.key_dir = WithOrigin::inline(not_a_directory);
         assert!(!started(&unusable, SccpLightClientKeeper::default()));
-        let mut linked = config;
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&key_dir, &link).expect("symlink");
-        linked.key_dir = WithOrigin::inline(link);
-        assert!(!started(&linked, SccpLightClientKeeper::default()));
+        #[cfg(unix)]
+        {
+            let mut linked = config;
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&key_dir, &link).expect("symlink");
+            linked.key_dir = WithOrigin::inline(link);
+            assert!(!started(&linked, SccpLightClientKeeper::default()));
+        }
+        #[cfg(windows)]
+        {
+            let alias = key_dir.join("alias");
+            std::fs::hard_link(&key_file, &alias).expect("shared key fixture");
+            assert!(!started(&heartbeat_only, idle()));
+            std::fs::remove_file(alias).unwrap();
+            assert!(started(&heartbeat_only, idle()));
+            assert_eq!(std::fs::read(&key_file).unwrap(), key);
+        }
         shutdown.send();
     }
 

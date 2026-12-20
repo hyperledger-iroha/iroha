@@ -45,7 +45,11 @@ def test_actual_candidate_sources_have_the_complete_reviewed_projection(captured
     rows = {row.name: row for row in projected.members}
     for name in ("anonymous-ballot.d.ts", "kagemusha-wallet-read.d.ts", "sccp-read.d.ts",
                  "src/anonymousBallot.js", "src/kagemushaWalletRead.js", "src/sccpRead.js",
-                 "src/offchainSigning.js", "src/toriiErrorEnvelope.js"):
+                 "src/offchainSigning.js", "src/toriiErrorEnvelope.js", "stock-settlement.d.ts",
+                 "src/accountControllerRead.js", "src/authorityWitness.js", "src/multisigSpecResponse.js",
+                 "src/nativePayment.js", "src/paymentQr.js", "src/stockAdmission.js", "src/stockReplay.js",
+                 "src/stockSession.js", "src/stockSettlement.js", "src/stockSettlementNative.js",
+                 "src/stockSettlementPrompt.js"):
         member = "dist/" + name[4:] if name.startswith("src/") else name
         assert rows[member].source == name and rows[member].content is sources[name]
     ordinary = rows["dist/crc64Xz.js"]

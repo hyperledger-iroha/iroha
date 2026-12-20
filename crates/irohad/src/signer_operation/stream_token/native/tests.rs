@@ -10,7 +10,7 @@ use sorafs_manifest::signer::stream_token_evidence::{
     SignerStreamTokenObservationExpectedV1, SignerStreamTokenObservationPhaseV1,
     verify_stream_token_signer_current_evidence_v1,
 };
-use std::{fs, time::SystemTime};
+use std::time::SystemTime;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -40,9 +40,7 @@ fn write(path: &Path, bytes: &[u8]) {
         .unwrap();
 }
 fn config(fixture: &Fixture) -> (tempfile::TempDir, actual::SorafsStorage) {
-    let parent = std::env::current_dir().unwrap().join("target");
-    fs::create_dir_all(&parent).unwrap();
-    let dir = tempfile::tempdir_in(parent).unwrap();
+    let dir = crate::runtime_credential::credential_fixture_directory(".stream-token-signer-");
     let private = iroha_fs::PrivateDirectory::open_or_create(dir.path().join("private")).unwrap();
     let root = private.path().to_path_buf();
     for (name, seed) in [("role", 4), ("operator", 2), ("observer", 3)] {

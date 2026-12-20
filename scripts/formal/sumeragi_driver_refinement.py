@@ -195,6 +195,8 @@ _BINDING_TOKENS = {
     "qcHashDomain": (PREIMAGE, 'pub const TAG_QC: &[u8] = b"sumeragi/qc";'),
     "blockHashDomain": (PREIMAGE, 'pub const TAG_BLOCK: &[u8] = b"sumeragi/block";'),
     "platformUnix": (f"{FS}/lib.rs", '#[cfg(unix)] #[path = "unix.rs"] mod platform;'),
+    "windowsOwner": (f"{FS}/lib.rs", "#[cfg(windows)] pub mod windows;"),
+    "platformWindows": (f"{FS}/lib.rs", "#[cfg(windows)] use windows as platform;"),
     "platformApple": (f"{FS}/unix.rs", '#[cfg(target_vendor = "apple")] #[path = "apple_sync.rs"] pub(super) mod apple_sync;'),
     "barrierCommand": (f"{FS}/apple_sync.rs", "const F_BARRIERFSYNC: i32 = 85;"),
     "recordExtension": (RECORDS, 'const RECORD_EXTENSION: &str = "record";'),
@@ -365,6 +367,19 @@ _WIRING = {
     "appleSync": (f"{FS}/apple_sync.rs", None, "pub(crate) fn before_rename("),
     "appleBarrierOrFlush": (f"{FS}/apple_sync.rs", None, "fn barrier_or_flush("),
     "appleBarrier": (f"{FS}/apple_sync.rs", None, "fn barrier(file:"),
+    # Windows maps the same staged head, tail, file flush, rename and directory
+    # barrier to the shared NTFS writer. Pin the dispatch and actual handle operations
+    # as well as the record-store adapter whose fault events exercise that order.
+    "observedWrite": (f"{FS}/lib.rs", "OwnerDirectory", "pub fn write_atomic_observed("),
+    "windowsWrite": (f"{FS}/windows.rs", "Directory", "pub(super) fn write_atomic_observed("),
+    "windowsStage": (f"{FS}/windows.rs", "Directory", "pub(super) fn write_atomic_from_staging_observed("),
+    "windowsOpen": (f"{FS}/windows.rs", None, "fn open_file("),
+    "windowsPath": (f"{FS}/windows.rs", None, "fn wide_path("),
+    "windowsRename": (f"{FS}/windows.rs", None, "fn rename_handle("),
+    "windowsRenamePolicy": (f"{FS}/windows.rs", None, "fn rename_handle_with_policy("),
+    "windowsSync": (f"{FS}/windows.rs", "Directory", "pub(super) fn sync("),
+    "windowsSyncLink": (f"{FS}/windows.rs", None, "fn sync_retained_directory_link("),
+    "windowsBarrier": (f"{FS}/windows.rs", None, "fn sync_directory_metadata("),
 }
 
 # These are the reviewed lint/derive attributes directly on the selected item.
@@ -705,6 +720,15 @@ def sources(root: Path = ROOT):
     if start is None:
         raise ValueError("missing first write of staged bytes")
     rules["fileOrder"] = atomic[start.start():atomic.rindex("}")]
+    # Records stage in their destination directory. A second, different staging
+    # parent is never used by this adapter.
+    native = items["windowsStage"]
+    code = _source_code(native)
+    first = list(re.finditer(_token_pattern("before(AtomicWriteStep::WriteHead,"), code))
+    last = list(re.finditer(_token_pattern("self.sync()?;"), code))
+    if len(first) != 1 or len(last) != 1 or first[0].start() >= last[0].start():
+        raise ValueError("expected one NTFS write through its directory barrier")
+    rules["windowsFileOrder"] = native[first[0].start():last[0].end()]
     return rules, pins
 
 

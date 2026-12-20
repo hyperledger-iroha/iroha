@@ -1,7 +1,7 @@
 //! Controls for the real removed-source daemon's test-owned inputs and observations.
 
 use super::*;
-use std::io::Write as _;
+use std::io::{Seek as _, Write as _};
 
 fn event(message: &str, field: &str, value: Value) -> String {
     let mut fields = norito::json::Map::new();
@@ -85,13 +85,19 @@ fn partial_log_records_and_oversized_logs_do_not_complete_startup() {
     let directory = tempfile::tempdir().unwrap();
     let mut output =
         RetainedFile::create_new_private(directory.path().join("daemon.jsonl")).unwrap();
-    let mut reader = RetainedFile::open_private(directory.path().join("daemon.jsonl")).unwrap();
+    let mut reader = log_reader(&output, &directory.path().join("daemon.jsonl")).unwrap();
     let lines = startup(7, 10);
     for line in &lines[..3] {
         output.file_mut().write_all(line.as_bytes()).unwrap();
     }
     let listener = lines[3].trim_end_matches('\n');
     output.file_mut().write_all(listener.as_bytes()).unwrap();
+    let append_position = output.file_mut().stream_position().unwrap();
+    reader.rewind().unwrap();
+    assert_eq!(
+        output.file_mut().stream_position().unwrap(),
+        append_position
+    );
     assert!(
         !read_progress(&output, &mut reader, 7, 10)
             .unwrap()
@@ -121,17 +127,34 @@ fn daemon_log_progress_refuses_another_reader_and_replaced_original() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("daemon.jsonl");
     let output = RetainedFile::create_new_private(&path).unwrap();
-    let mut reader = RetainedFile::open_private(&path).unwrap();
+    let mut reader = log_reader(&output, &path).unwrap();
     let other = directory.path().join("other.jsonl");
     let mut substitute = RetainedFile::create_new_private(&other).unwrap();
     for line in startup(7, 10) {
         substitute.file_mut().write_all(line.as_bytes()).unwrap();
     }
-    assert!(read_progress(&output, &mut substitute, 7, 10).is_err());
-    std::fs::rename(&path, directory.path().join("original.jsonl")).unwrap();
-    std::fs::rename(other, &path).unwrap();
-    assert!(read_progress(&output, &mut reader, 7, 10).is_err());
-    assert!(output.seal().is_err());
+    assert!(log_reader(&output, &other).is_err());
+    assert!(read_progress(&output, substitute.file_mut(), 7, 10).is_err());
+    let displaced = directory.path().join("original.jsonl");
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&path, &displaced).unwrap();
+        std::fs::rename(other, &path).unwrap();
+        assert!(read_progress(&output, &mut reader, 7, 10).is_err());
+        assert!(output.seal().is_err());
+    }
+    #[cfg(windows)]
+    {
+        let error = std::fs::rename(&path, &displaced).expect_err("writer pins the original log");
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+        assert!(!displaced.try_exists().unwrap());
+        assert!(read_progress(&substitute, &mut reader, 7, 10).is_err());
+        let sealed = output.seal().unwrap();
+        assert_eq!(
+            read_progress(&sealed, &mut reader, 7, 10).unwrap(),
+            Progress::default()
+        );
+    }
 }
 
 #[test]
@@ -139,22 +162,29 @@ fn final_daemon_log_refuses_an_append_after_sealing() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("daemon.jsonl");
     let mut owner = RetainedFile::create_new_private(&path).unwrap();
-    let mut reader = RetainedFile::open_private(&path).unwrap();
+    let mut reader = log_reader(&owner, &path).unwrap();
     for line in startup(7, 10) {
         owner.file_mut().write_all(line.as_bytes()).unwrap();
     }
+    // A child could still hold a duplicate of its original output handle.
+    #[cfg(windows)]
+    let mut child_output = owner.file().try_clone().unwrap();
     let sealed = owner.seal().unwrap();
     assert!(
         read_progress(&sealed, &mut reader, 7, 10)
             .unwrap()
             .listening
     );
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .unwrap()
-        .write_all(b"changed")
-        .unwrap();
+    let external = std::fs::OpenOptions::new().append(true).open(path);
+    #[cfg(not(windows))]
+    external.unwrap().write_all(b"changed").unwrap();
+    #[cfg(windows)]
+    {
+        let error = external.expect_err("sealed owner excludes a new writer");
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+        sealed.revalidate().unwrap();
+        child_output.write_all(b"changed").unwrap();
+    }
     assert!(read_progress(&sealed, &mut reader, 7, 10).is_err());
 }
 
@@ -197,14 +227,31 @@ fn checkpoint_copy_refuses_truncation_growth_and_replaced_original() {
         std::fs::read(owner.path().join("copy")).unwrap(),
         b"original"
     );
-    std::fs::rename(
-        owner.path().join("source"),
-        owner.path().join("retired-name"),
-    )
-    .unwrap();
-    owner
-        .write_atomic("source", b"original", PublishMode::CreateNew)
-        .unwrap();
+    let displaced = owner.path().join("retired-name");
+    let rename = std::fs::rename(owner.path().join("source"), &displaced);
+    #[cfg(not(windows))]
+    {
+        rename.unwrap();
+        owner
+            .write_atomic("source", b"original", PublishMode::CreateNew)
+            .unwrap();
+    }
+    #[cfg(windows)]
+    let original = {
+        let error = rename.expect_err("retained checkpoint excludes rename");
+        assert!(matches!(error.raw_os_error(), Some(5 | 32)), "{error}");
+        assert!(!displaced.try_exists().unwrap());
+        original.recheck().unwrap();
+        // The copied bytes still cannot satisfy the original checkpoint's snapshot.
+        assert_ne!(
+            original.file.identity().unwrap(),
+            copy.file.identity().unwrap()
+        );
+        OriginalInput {
+            file: copy.file,
+            snapshot: original.snapshot,
+        }
+    };
     assert!(
         original.recheck().is_err(),
         "same bytes at a substituted path are insufficient"

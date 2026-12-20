@@ -782,12 +782,20 @@ fn snapshot_regular_files_recursively(root: &Path) -> BTreeMap<PathBuf, Vec<u8>>
             if metadata.is_dir() {
                 collect(root, &path, files);
             } else {
-                files.insert(
-                    path.strip_prefix(root)
-                        .expect("snapshot file is below root")
-                        .to_path_buf(),
-                    fs::read(&path).expect("read snapshot file"),
-                );
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("snapshot file is below root")
+                    .to_path_buf();
+                // A second reader cannot cross the mandatory Windows byte-range
+                // lock, even at EOF. Check and inventory the empty root lock.
+                #[cfg(windows)]
+                if relative == Path::new(crate::kura::STORE_ROOT_LOCK_FILE_NAME) {
+                    assert!(metadata.is_file());
+                    assert_eq!(metadata.len(), 0);
+                    files.insert(relative, Vec::new());
+                    continue;
+                }
+                files.insert(relative, fs::read(&path).expect("read snapshot file"));
             }
         }
     }

@@ -2,9 +2,30 @@
 
 `grouped_ownership/repo_agreements.rs` owns the sole private relation for committed and frozen repo agreement images. Initiator Current/Predecessor checks precede counterparty Current/Predecessor, then optional custodian Current/Predecessor; each source membership pass precedes its inverse membership-row pass. Each index stores one `(participant, RepoAgreementId) -> ()` row per membership, so MissingMember and ForeignMember are its only mismatches and no empty group can exist. Storage keys identify members; the relation adds no record-ID, account/asset/reference, economics, quantity/rate/time, settlement, consent, permission, finality or replay predicate.
 
-The existing sealed `RawStorageImages` accepts only actual Committed/Frozen owners. Every physical advance, complete current×undo mask, final undo Option, custodian Option, lookup and membership-row tail is admitted before access. Matching does not shorten the remaining tail. Comparisons borrow Eq after paying both complete operands: `RepoAgreementId` is transparent Name UTF-8 bytes, AccountId uses the shared fixed 50-byte account-ID work, and a membership row pays both components. There is no parser, normalization, clone, wire/hash surrogate, native Ord lookup, rebuilt image or second validator. These work tariffs are local operational admission, never gas, ledger validity or proof of physical backing.
+The sealed `RawStorageImages` accepts only actual committed or frozen owners.
+Every physical advance, complete current×undo mask, final undo option,
+custodian option, lookup and membership scan is admitted before access.
+Matching does not shorten the scan. Borrowed equality charges both complete
+operands. Each `RepoAgreementId` pays for the UTF-8 bytes of its name. Each
+`AccountId` pays for one 50-byte commitment, regardless of account class.
+Membership rows pay for both components. No parser, key or member inspection,
+normalization, clone, surrogate hash, native lookup or rebuilt image is needed.
+Local work admission sets no gas charge, ledger validity rule or physical bound.
 
-For Name width 15 and account-ID geometry 50, required groups cost 528 each and Some custody costs 532; totals 1060/1588. The finite 1588 capture reference is not a worst-case bound. Independent tests cover width 2/255 (1276/7348), two-member multisig, which costs what a single key does (1060/1588), migrations 2687/2588, absent source rows 140/168, absent participant membership rows 256, empty optional indexes 2, and complete physical/lookup/membership tails 108/162/150/256/244. The genuine original restored fixture asserts its native current/undo widths and prior-value presence before the 8272 boundary and 8271 refusal.
+For a 15-byte name and no undo, each required group costs
+`4*(1+1+100+30)=528` across both images. The custodian group costs 4 when
+absent and 532 when present. The totals are 1060 and 1588 for single-key
+and multisig participants alike. The latter total is the local per-row
+capture reference. With a custodian, names of 2 and 255 bytes cost 1276
+and 7348 respectively.
+
+Adding a custodian while exchanging participants costs 2687. Removing one
+while exchanging participants costs 2588. An absent source undo adds 140
+without a custodian or 168 with one. An absent participant membership undo
+adds 256 to a populated index or 2 to the empty optional index. The physical
+scan costs 108, the two lookups cost 162 and 150, and the two membership
+scans cost 256 and 244. The restored fixture checks its actual current and
+undo widths and prior-value presence before accepting 8272 and refusing 8271.
 
 Committed capture retains all four original readers, materializes row/initiator/counterparty/custodian currentness Results before propagation, and holds the real canonical paired-encoding Result through native checks, reader drop and the final State generation fence. Publication change supersedes stale success, work, stable corruption or encoding refusal. Encoding borrows the original State allocation pool.
 

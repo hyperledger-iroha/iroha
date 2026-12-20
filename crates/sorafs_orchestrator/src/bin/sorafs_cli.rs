@@ -506,7 +506,10 @@ fn run() -> Result<(), String> {
                 _ => Err(governance_usage()),
             }
         }
-        "--help" | "-h" | "help" => Err(usage()),
+        "--help" | "-h" | "help" if args.next().is_none() => {
+            println!("{}", usage());
+            Ok(())
+        }
         _ => Err(usage()),
     }
 }

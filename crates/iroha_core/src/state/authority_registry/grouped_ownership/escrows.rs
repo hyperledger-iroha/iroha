@@ -79,7 +79,7 @@ impl<'world> CheckedEscrows<'world> {
     }
 }
 
-/// Single Ed25519 seller/buyer (50-byte IDs) and three singleton groups on both images, no undo.
+/// A 50-byte seller and buyer with three singleton groups on both images and no undo.
 /// This local scheduling reference is neither a validity limit nor a worst-case bound.
 pub(in crate::state) const ESCROW_WORK_PER_ROW: u64 = 1604;
 

@@ -27,6 +27,7 @@ use iroha_data_model::{
         TransactionBuilder, executable::ContractInvocation, signed::TransactionPayload,
     },
 };
+use iroha_fs::{FileIdentity as NativeIdentity, FileMetadata};
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
 use iroha_model_base::peer::PeerId;
@@ -183,7 +184,7 @@ impl FixtureOptions {
         ensure_safe_owned_path(&source_root, &fixtures)?;
         let fixture_metadata = fs::symlink_metadata(&fixtures)
             .with_context(|| format!("canonical fixtures JSON missing: {}", fixtures.display()))?;
-        if fixture_metadata.file_type().is_symlink() || !fixture_metadata.is_file() {
+        if is_namespace_link(&fixture_metadata) || !fixture_metadata.is_file() {
             return Err(eyre!(
                 "canonical fixtures JSON must be a regular non-symlink file: {}",
                 fixtures.display()
@@ -217,13 +218,14 @@ impl FixtureOptions {
                     .parent()
                     .expect("non-root output path has a parent");
                 reject_symlink_components(parent)?;
-                let parent_metadata = fs::symlink_metadata(parent).with_context(|| {
-                    format!(
-                        "create-only fixture output parent does not exist: {}",
-                        parent.display()
-                    )
-                })?;
-                if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+                let parent_metadata =
+                    FileMetadata::symlink_metadata(parent).with_context(|| {
+                        format!(
+                            "create-only fixture output parent does not exist: {}",
+                            parent.display()
+                        )
+                    })?;
+                if is_namespace_link(&parent_metadata) || !parent_metadata.is_dir() {
                     bail!(
                         "fixture output parent must be a regular non-symlink directory: {}",
                         parent.display()
@@ -307,6 +309,14 @@ fn reject_ambiguous_root(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn is_namespace_link(metadata: &fs::Metadata) -> bool {
+    // A Windows junction can redirect a directory walk without being a symlink.
+    #[cfg(windows)]
+    if metadata.file_attributes() & 0x400 != 0 {
+        return true;
+    }
+    metadata.file_type().is_symlink()
+}
 fn reject_symlink_components(path: &Path) -> Result<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -316,7 +326,7 @@ fn reject_symlink_components(path: &Path) -> Result<()> {
         }
         let metadata = fs::symlink_metadata(&current)
             .with_context(|| format!("failed to inspect output ancestor {}", current.display()))?;
-        if metadata.file_type().is_symlink() {
+        if is_namespace_link(&metadata) {
             bail!(
                 "fixture output path must not traverse a symlink: {}",
                 current.display()
@@ -344,7 +354,7 @@ fn ensure_safe_owned_path(root: &Path, target: &Path) -> Result<()> {
     for component in relative.components() {
         current.push(component.as_os_str());
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+            Ok(metadata) if is_namespace_link(&metadata) => {
                 bail!(
                     "fixture output path contains a symlink: {}",
                     current.display()
@@ -2060,7 +2070,7 @@ impl PublicationSnapshot {
     fn capture_complete_tree(root: &Path) -> Result<Self> {
         let root_metadata = fs::symlink_metadata(root)
             .with_context(|| format!("failed to inspect publication root {}", root.display()))?;
-        if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        if is_namespace_link(&root_metadata) || !root_metadata.is_dir() {
             bail!(
                 "publication root must be a regular non-symlink directory: {}",
                 root.display()
@@ -2100,7 +2110,7 @@ impl PublicationSnapshot {
     fn capture(root: &Path, expected_paths: &[PathBuf]) -> Result<Self> {
         let root_metadata = fs::symlink_metadata(root)
             .with_context(|| format!("failed to inspect publication root {}", root.display()))?;
-        if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
+        if is_namespace_link(&root_metadata) || !root_metadata.is_dir() {
             bail!(
                 "publication root must be a regular non-symlink directory: {}",
                 root.display()
@@ -2268,9 +2278,9 @@ fn collect_publication_tree(
         let logical = normalize_publication_path(&relative)?;
         let identity = publication_path_identity(&logical);
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)
+        let metadata = FileMetadata::symlink_metadata(&path)
             .with_context(|| format!("failed to inspect generated output {}", path.display()))?;
-        if metadata.file_type().is_symlink() {
+        if is_namespace_link(&metadata) {
             bail!(
                 "generated publication contains a symlink: {}",
                 path.display()
@@ -2391,9 +2401,9 @@ where
     let parent = destination_root
         .parent()
         .ok_or_else(|| eyre!("create-only fixture output root has no parent"))?;
-    let parent_metadata = fs::symlink_metadata(parent)
+    let parent_metadata = FileMetadata::symlink_metadata(parent)
         .with_context(|| format!("failed to inspect output parent {}", parent.display()))?;
-    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+    if is_namespace_link(&parent_metadata) || !parent_metadata.is_dir() {
         bail!(
             "create-only fixture output parent must be a regular non-symlink directory: {}",
             parent.display()
@@ -2637,98 +2647,41 @@ fn sync_directory(_path: &Path) -> Result<()> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileIdentity {
+    native: NativeIdentity,
     len: u64,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
     #[cfg(unix)]
     change_time_seconds: i64,
     #[cfg(unix)]
     change_time_nanoseconds: i64,
-    #[cfg(windows)]
-    volume_serial_number: u32,
-    #[cfg(windows)]
-    file_index: u64,
     #[cfg(windows)]
     creation_time: u64,
     #[cfg(windows)]
     last_write_time: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DirectoryIdentity {
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(windows)]
-    volume_serial_number: u32,
-    #[cfg(windows)]
-    file_index: u64,
-}
+struct DirectoryIdentity(NativeIdentity);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LinkedFileIdentity {
+    native: NativeIdentity,
     links: u64,
     mode: u32,
-    #[cfg(unix)]
-    device: u64,
-    #[cfg(unix)]
-    inode: u64,
-    #[cfg(windows)]
-    volume_serial_number: u32,
-    #[cfg(windows)]
-    file_index: u64,
 }
 #[derive(Clone, Debug)]
 struct GuardedFile {
     identity: FileIdentity,
     bytes: Vec<u8>,
 }
-#[cfg(unix)]
-fn directory_identity(metadata: &fs::Metadata, path: &Path) -> Result<DirectoryIdentity> {
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+fn directory_identity(metadata: &FileMetadata, path: &Path) -> Result<DirectoryIdentity> {
+    if is_namespace_link(metadata) || !metadata.is_dir() {
         bail!(
             "fixture publication namespace must be a regular non-symlink directory: {}",
             path.display()
         );
     }
-    Ok(DirectoryIdentity {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    })
-}
-#[cfg(windows)]
-fn directory_identity(metadata: &fs::Metadata, path: &Path) -> Result<DirectoryIdentity> {
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        bail!(
-            "fixture publication namespace must be a regular non-symlink directory: {}",
-            path.display()
-        );
-    }
-    Ok(DirectoryIdentity {
-        volume_serial_number: metadata.volume_serial_number().ok_or_else(|| {
-            eyre!(
-                "missing volume identity for fixture publication directory {}",
-                path.display()
-            )
-        })?,
-        file_index: metadata.file_index().ok_or_else(|| {
-            eyre!(
-                "missing file identity for fixture publication directory {}",
-                path.display()
-            )
-        })?,
-    })
-}
-#[cfg(not(any(unix, windows)))]
-fn directory_identity(_metadata: &fs::Metadata, path: &Path) -> Result<DirectoryIdentity> {
-    bail!(
-        "fixture publication is unavailable because directory identity cannot be proven on this platform: {}",
-        path.display()
-    )
+    Ok(DirectoryIdentity(metadata.identity()))
 }
 fn capture_directory_identity(path: &Path) -> Result<DirectoryIdentity> {
-    let metadata = fs::symlink_metadata(path)
+    let metadata = FileMetadata::symlink_metadata(path)
         .with_context(|| format!("failed to inspect publication directory {}", path.display()))?;
     directory_identity(&metadata, path)
 }
@@ -2742,61 +2695,20 @@ fn require_directory_identity(path: &Path, expected: DirectoryIdentity) -> Resul
     }
     Ok(())
 }
-#[cfg(unix)]
 fn linked_file_identity(path: &Path) -> Result<LinkedFileIdentity> {
-    let metadata = fs::symlink_metadata(path)
+    let metadata = FileMetadata::symlink_metadata(path)
         .with_context(|| format!("failed to inspect staged fixture seal {}", path.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if is_namespace_link(&metadata) || !metadata.is_file() {
         bail!(
             "staged fixture seal must be a regular non-symlink file: {}",
             path.display()
         );
     }
     Ok(LinkedFileIdentity {
-        links: metadata.nlink(),
+        native: metadata.identity(),
+        links: metadata.links(),
         mode: canonical_mode(&metadata),
-        device: metadata.dev(),
-        inode: metadata.ino(),
     })
-}
-#[cfg(windows)]
-fn linked_file_identity(path: &Path) -> Result<LinkedFileIdentity> {
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("failed to inspect staged fixture seal {}", path.display()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        bail!(
-            "staged fixture seal must be a regular non-symlink file: {}",
-            path.display()
-        );
-    }
-    Ok(LinkedFileIdentity {
-        links: u64::from(metadata.number_of_links().ok_or_else(|| {
-            eyre!(
-                "missing link count for staged fixture seal {}",
-                path.display()
-            )
-        })?),
-        mode: canonical_mode(&metadata),
-        volume_serial_number: metadata.volume_serial_number().ok_or_else(|| {
-            eyre!(
-                "missing volume identity for staged fixture seal {}",
-                path.display()
-            )
-        })?,
-        file_index: metadata.file_index().ok_or_else(|| {
-            eyre!(
-                "missing file identity for staged fixture seal {}",
-                path.display()
-            )
-        })?,
-    })
-}
-#[cfg(not(any(unix, windows)))]
-fn linked_file_identity(path: &Path) -> Result<LinkedFileIdentity> {
-    bail!(
-        "cannot prove staged fixture seal identity on this platform: {}",
-        path.display()
-    )
 }
 fn verify_publication_namespace(
     parent: &Path,
@@ -2815,75 +2727,34 @@ fn verify_publication_namespace(
     }
     Ok(())
 }
-#[cfg(unix)]
-fn file_identity(metadata: &fs::Metadata, path: &Path) -> Result<FileIdentity> {
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+fn file_identity(metadata: &FileMetadata, path: &Path) -> Result<FileIdentity> {
+    if is_namespace_link(metadata) || !metadata.is_file() {
         bail!(
             "fixture publication preimage must be a regular non-symlink file: {}",
             path.display()
         );
     }
-    if metadata.nlink() != 1 {
+    if metadata.links() != 1 {
         bail!(
             "fixture publication preimage must not be hard-linked: {}",
             path.display()
         );
     }
     Ok(FileIdentity {
+        native: metadata.identity(),
         len: metadata.len(),
-        device: metadata.dev(),
-        inode: metadata.ino(),
+        #[cfg(unix)]
         change_time_seconds: metadata.ctime(),
+        #[cfg(unix)]
         change_time_nanoseconds: metadata.ctime_nsec(),
-    })
-}
-#[cfg(windows)]
-fn file_identity(metadata: &fs::Metadata, path: &Path) -> Result<FileIdentity> {
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        bail!(
-            "fixture publication preimage must be a regular non-symlink file: {}",
-            path.display()
-        );
-    }
-    let links = metadata.number_of_links().ok_or_else(|| {
-        eyre!(
-            "failed to prove hard-link count for fixture publication preimage {}",
-            path.display()
-        )
-    })?;
-    if links != 1 {
-        bail!(
-            "fixture publication preimage must not be hard-linked: {}",
-            path.display()
-        );
-    }
-    Ok(FileIdentity {
-        len: metadata.len(),
-        volume_serial_number: metadata.volume_serial_number().ok_or_else(|| {
-            eyre!(
-                "missing volume identity for fixture preimage {}",
-                path.display()
-            )
-        })?,
-        file_index: metadata.file_index().ok_or_else(|| {
-            eyre!(
-                "missing file identity for fixture preimage {}",
-                path.display()
-            )
-        })?,
+        #[cfg(windows)]
         creation_time: metadata.creation_time(),
+        #[cfg(windows)]
         last_write_time: metadata.last_write_time(),
     })
 }
-#[cfg(not(any(unix, windows)))]
-fn file_identity(_metadata: &fs::Metadata, path: &Path) -> Result<FileIdentity> {
-    bail!(
-        "fixture publication is unavailable because file identity cannot be proven on this platform: {}",
-        path.display()
-    )
-}
 fn read_guarded_file(path: &Path, expected_identity: FileIdentity) -> Result<Vec<u8>> {
-    let path_identity = file_identity(&fs::symlink_metadata(path)?, path)?;
+    let path_identity = file_identity(&FileMetadata::symlink_metadata(path)?, path)?;
     if path_identity != expected_identity {
         bail!(
             "fixture publication preimage identity changed: {}",
@@ -2892,7 +2763,7 @@ fn read_guarded_file(path: &Path, expected_identity: FileIdentity) -> Result<Vec
     }
     let mut file = File::open(path)
         .with_context(|| format!("failed to open guarded fixture preimage {}", path.display()))?;
-    let handle_identity = file_identity(&file.metadata()?, path)?;
+    let handle_identity = file_identity(&FileMetadata::of(&file)?, path)?;
     if handle_identity != expected_identity {
         bail!(
             "fixture publication preimage handle changed: {}",
@@ -2908,7 +2779,7 @@ fn read_guarded_file(path: &Path, expected_identity: FileIdentity) -> Result<Vec
     })?;
     let mut bytes = Vec::with_capacity(expected_len);
     file.read_to_end(&mut bytes)?;
-    let final_identity = file_identity(&fs::symlink_metadata(path)?, path)?;
+    let final_identity = file_identity(&FileMetadata::symlink_metadata(path)?, path)?;
     if final_identity != expected_identity {
         bail!(
             "fixture publication preimage changed while reading: {}",
@@ -2918,7 +2789,7 @@ fn read_guarded_file(path: &Path, expected_identity: FileIdentity) -> Result<Vec
     Ok(bytes)
 }
 fn capture_optional_guarded_file(path: &Path) -> Result<Option<GuardedFile>> {
-    let metadata = match fs::symlink_metadata(path) {
+    let metadata = match FileMetadata::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -3001,7 +2872,7 @@ fn compare_owned_publication(
     Ok(())
 }
 fn read_canonical_owned_file(path: &Path) -> Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path)
+    let metadata = FileMetadata::symlink_metadata(path)
         .with_context(|| format!("failed to inspect owned fixture {}", path.display()))?;
     let identity = file_identity(&metadata, path)?;
     let mode = canonical_mode(&metadata);
@@ -3132,8 +3003,9 @@ fn collect_norito_paths(directory: &Path) -> Result<BTreeSet<PathBuf>> {
             .collect::<std::io::Result<Vec<_>>>()?;
         entries.sort_by_key(fs::DirEntry::file_name);
         for entry in entries {
-            let file_type = entry.file_type()?;
-            if file_type.is_symlink() {
+            let metadata = entry.metadata()?;
+            let file_type = metadata.file_type();
+            if is_namespace_link(&metadata) {
                 bail!(
                     "fixture directory must not contain symlinks: {}",
                     entry.path().display()
@@ -4325,6 +4197,48 @@ mod tests {
             .expect_err("a partial publication without its final seal must fail closed");
         assert!(format!("{error:?}").contains("canonical manifest seal is missing"));
     }
+    #[test]
+    fn fixture_preimage_binds_native_handle_and_directory_identity() {
+        let root = tempdir().expect("publication root");
+        let directory = root.path().join("fixtures");
+        fs::create_dir(&directory).expect("create original directory");
+        let original = capture_directory_identity(&directory).expect("original directory");
+        let path = directory.join("fixture.json");
+        fs::write(&path, b"fixture").expect("original fixture");
+        let guarded = capture_required_guarded_file(&path).expect("guarded fixture");
+        let file = File::open(&path).expect("original handle");
+        assert_eq!(guarded.identity.native, NativeIdentity::of(&file).unwrap());
+        drop(file);
+        verify_preimage(&path, Some(&guarded)).expect("unchanged preimage");
+
+        fs::rename(&directory, root.path().join("retained")).expect("retain original directory");
+        fs::create_dir(&directory).expect("replace directory");
+        fs::write(&path, b"fixture").expect("identical replacement bytes");
+        assert!(require_directory_identity(&directory, original).is_err());
+        assert!(verify_preimage(&path, Some(&guarded)).is_err());
+    }
+
+    #[test]
+    fn fixture_seal_requires_two_names_for_one_native_object() {
+        let root = tempdir().expect("publication root");
+        let pending = root.path().join("pending");
+        let seal = root.path().join("manifest.json");
+        fs::write(&pending, b"seal").expect("staged seal");
+        set_canonical_file_mode(&pending).expect("canonical mode");
+        fs::hard_link(&pending, &seal).expect("link seal");
+        require_staged_manifest_link(&pending, &seal, b"seal").expect("two-link seal");
+        let error = capture_required_guarded_file(&seal).expect_err("preimages require one link");
+        assert!(error.to_string().contains("must not be hard-linked"));
+
+        fs::hard_link(&pending, root.path().join("third")).expect("extra name");
+        assert!(require_staged_manifest_link(&pending, &seal, b"seal").is_err());
+        fs::remove_file(&seal).expect("retire seal name");
+        fs::write(&seal, b"seal").expect("same bytes on a different object");
+        set_canonical_file_mode(&seal).expect("canonical mode");
+        fs::hard_link(&seal, root.path().join("alias")).expect("second two-link file");
+        assert!(require_staged_manifest_link(&pending, &seal, b"seal").is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn tracked_publication_rejects_wrong_modes_hard_links_and_symlinks() {

@@ -781,7 +781,11 @@ fn verify_certified_join() {
 
     // The retained native file owner detects the changed custody before any digest comparison;
     // the join preserves that original I/O refusal, as the source-only recheck does.
-    std::fs::write(directory.path().join("handler.rs"), b"substituted").unwrap();
+    change_retained_source(
+        &sources,
+        directory.path().join("handler.rs"),
+        b"substituted",
+    );
     assert!(matches!(
         verify_source_candidate(&sources, &new_parent_cut, &new_child_cuts, &mut |_, _| {
             panic!("changed source refuses before receipt acquisition")

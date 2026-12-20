@@ -36,17 +36,13 @@ use norito::{
 use reqwest::{Client, StatusCode};
 use std::{
     collections::BTreeMap,
-    path::Path,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tempfile::tempdir;
 use toml::value::{Table, Value as TomlValue};
 const TEST_NAME: &str = "da_replication_policy_is_enforced";
 #[tokio::test]
 async fn da_replication_policy_is_enforced() -> Result<()> {
-    let manifest_dir = tempdir()?;
-    let replay_dir = tempdir()?;
     let default_policy = PolicyNumbers {
         hot_retention_secs: 900,
         cold_retention_secs: 3600,
@@ -67,13 +63,7 @@ async fn da_replication_policy_is_enforced() -> Result<()> {
         .with_auto_populated_trusted_peers()
         .with_npos_genesis_bootstrap(stake_amount)
         .with_config_layer(|layer| {
-            configure_da_ingest_layer(
-                layer,
-                manifest_dir.path(),
-                replay_dir.path(),
-                &default_policy,
-                &override_policy,
-            );
+            configure_da_ingest_layer(layer, &default_policy, &override_policy);
         });
     let Some(network) = start_network_async_or_skip(builder, TEST_NAME).await? else {
         return Ok(());
@@ -321,20 +311,10 @@ fn assert_override_applied(manifest: &DaManifestV1, override_policy: &PolicyNumb
 }
 fn configure_da_ingest_layer<'a>(
     layer: &'a mut iroha_config_base::toml::Writer<'a>,
-    manifest_dir: &Path,
-    replay_dir: &Path,
     default_policy: &PolicyNumbers,
     override_policy: &PolicyNumbers,
 ) {
     layer
-        .write(
-            ["torii", "da_ingest", "manifest_store_dir"],
-            manifest_dir.display().to_string(),
-        )
-        .write(
-            ["torii", "da_ingest", "replay_cache_store_dir"],
-            replay_dir.display().to_string(),
-        )
         .write(
             [
                 "torii",

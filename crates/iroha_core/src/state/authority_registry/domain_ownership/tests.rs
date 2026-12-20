@@ -265,7 +265,7 @@ fn one_domain(owner: AccountId, id: DomainId) -> World {
 }
 
 #[test]
-fn named_descriptor_and_full_controller_geometry_are_exact_local_work() {
+fn named_descriptor_and_fixed_owner_id_geometry_are_exact_local_work() {
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
     let max = DomainId::try_new("a".repeat(63), "b".repeat(63)).unwrap();
     let world = one_domain(ALICE_ID.clone(), max);
@@ -278,8 +278,7 @@ fn named_descriptor_and_full_controller_geometry_are_exact_local_work() {
     ];
     let owner = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());
     let world = one_domain(owner, id("live"));
-    // A multisig ID is the same 50-byte commitment: A=50; D=4+9=13. Both images
-    // fund every ID byte before equality, not only matching prefixes.
+    // The multisig commitment takes 50 bytes. The two domain labels take 4 + 9.
     let exact = 8 + 8 * (50 + 13);
     assert_eq!(error(&world, exact - 1), DomainOwnershipError::WorkLimit);
     without_allocations(|| CheckedDomainOwnership::capture(&world, exact)).unwrap();
@@ -301,8 +300,8 @@ fn single_noop_insert_and_empty_absent_images_have_exact_physical_work() {
         } else {
             one_domain(ALICE_ID.clone(), id("live"))
         };
-        // A=50 and D=4+9=13. Each image pays one source and one membership
-        // advance plus both full pair equalities; masks pay 1+26 and 1+63.
+        // Each image pays four advances and two full pair comparisons.
+        // Domain and owner mask probes pay 1 + 26 and 1 + 126 respectively.
         let exact = match kind {
             0 => 512,
             1 => {
@@ -375,33 +374,37 @@ fn physical_next_and_complete_key_equality_require_admission_first() {
 }
 
 #[test]
-fn malformed_typed_keys_preserve_exact_membership_without_ord_error_allocation() {
-    let malformed = super::super::borrowed_controller_work::unknown_account_commitment();
-    let mut world = one_domain(malformed.clone(), id("live"));
-    // An ID that commits to no known controller is still 50 bytes. The relation
-    // deliberately does not introduce controller admission or key decoding;
-    // exact equality remains valid and costs A=50.
-    without_allocations(|| CheckedDomainOwnership::capture(&world, 512)).unwrap();
-    assert_eq!(error(&world, 511), DomainOwnershipError::WorkLimit);
-    world.domains_by_owner = Storage::from_iter([((ALICE_ID.clone(), id("live")), ())]);
-    assert_eq!(
-        error(&world, 1_000_000),
-        DomainOwnershipError::Corrupt {
-            image: OwnershipImage::Current,
-            mismatch: OwnershipMismatch::MissingDomain,
-        }
+fn owner_requires_exact_membership_without_a_known_controller() {
+    let protocol = AccountId::protocol(
+        iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
+        &[b"domain ownership"],
     );
-    world.domains_by_owner = Storage::from_iter([
-        ((malformed.clone(), id("live")), ()),
-        ((malformed, id("ghost")), ()),
-    ]);
-    assert_eq!(
-        error(&world, 1_000_000),
-        DomainOwnershipError::Corrupt {
-            image: OwnershipImage::Current,
-            mismatch: OwnershipMismatch::ForeignDomain,
-        }
-    );
+    let unknown =
+        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
+    for owner in [protocol, unknown] {
+        let mut world = one_domain(owner.clone(), id("live"));
+        without_allocations(|| CheckedDomainOwnership::capture(&world, 512)).unwrap();
+        assert_eq!(error(&world, 511), DomainOwnershipError::WorkLimit);
+        world.domains_by_owner = Storage::from_iter([((ALICE_ID.clone(), id("live")), ())]);
+        assert_eq!(
+            error(&world, 1_000_000),
+            DomainOwnershipError::Corrupt {
+                image: OwnershipImage::Current,
+                mismatch: OwnershipMismatch::MissingDomain,
+            }
+        );
+        world.domains_by_owner = Storage::from_iter([
+            ((owner.clone(), id("live")), ()),
+            ((owner, id("ghost")), ()),
+        ]);
+        assert_eq!(
+            error(&world, 1_000_000),
+            DomainOwnershipError::Corrupt {
+                image: OwnershipImage::Current,
+                mismatch: OwnershipMismatch::ForeignDomain,
+            }
+        );
+    }
 }
 
 #[test]
@@ -484,7 +487,7 @@ fn predecessor_masking_funds_every_physical_candidate_after_an_equal_key() {
 }
 
 #[test]
-fn complete_controller_work_precedes_equality_even_when_variant_or_key_differs() {
+fn complete_account_id_work_precedes_equality_even_when_class_or_id_differs() {
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
     let multisig = AccountId::new_multisig(
         MultisigPolicy::new(
@@ -496,10 +499,11 @@ fn complete_controller_work_precedes_equality_even_when_variant_or_key_differs()
         )
         .unwrap(),
     );
-    for (left, right, exact) in [
-        (ALICE_ID.clone(), BOB_ID.clone(), 100),
-        (ALICE_ID.clone(), multisig.clone(), 100),
-        (multisig.clone(), multisig, 100),
+    let exact = 2 * 50;
+    for (left, right) in [
+        (ALICE_ID.clone(), BOB_ID.clone()),
+        (ALICE_ID.clone(), multisig.clone()),
+        (multisig.clone(), multisig),
     ] {
         assert_eq!(
             without_allocations(|| equal(&left, &right, &mut Work(exact - 1))),

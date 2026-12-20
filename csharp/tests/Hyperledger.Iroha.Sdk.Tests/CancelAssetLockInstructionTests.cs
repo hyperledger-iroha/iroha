@@ -45,7 +45,7 @@ public sealed class CancelAssetLockInstructionTests
               }
             }
 
-            """,
+            """.ReplaceLineEndings("\n"),
             Encoding.UTF8.GetString(instruction.EncodeInstructionJson()));
 
         var payload = new FixedFieldReader(
@@ -83,6 +83,10 @@ public sealed class CancelAssetLockInstructionTests
         Assert.Equal(norito, fromNorito.EncodeNorito());
 
         var json = expected.EncodePayloadJson();
+        Assert.Equal(
+            "{\n  \"escrow_id\": \"" + MerchantEscrowId
+            + "\",\n  \"expected_remaining_amount\": \"1.25\"\n}\n",
+            Encoding.UTF8.GetString(json));
         var fromJson = CancelAssetLockInstruction.DecodePayloadJson(json);
         Assert.Equal(expected.EscrowId, fromJson.EscrowId);
         Assert.Equal(

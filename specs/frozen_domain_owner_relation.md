@@ -10,16 +10,17 @@ categories; an empty owner group cannot be represented. The rule adds no
 account existence, embedded Domain id, authentication or execution authority
 predicate. It never repairs either native image.
 
-Each physical current/undo row is prepaid before its actual iterator advance. Empty iterators consume no work. Predecessor masking scans all
-original undo candidates by equality, including every candidate after an equal
-key, then visits all undo entries including absent preimages. Full DomainId name
-and dataspace UTF-8 bytes for both operands are funded before equality. Both
-AccountId operands are funded before equality. Every account ID is the fixed
-50-byte commitment (`ACCOUNT_ID_LEN`), so a single-key, multisig or protocol owner
-costs one 50-unit prepayment and reads no key or member list. No fallible key
-parse, tree lookup, allocating Ord, clone, sort or scratch allocation occurs.
-An ID that commits to no known controller preserves exact membership semantics and
-error categories; measuring it grants no key validity or authority.
+Each physical current or undo row is prepaid before its iterator advances.
+Empty iterators consume no work. Predecessor masking scans all original undo
+candidates by equality, including every candidate after an equal key, then
+visits all undo entries including absent preimages. Domain comparisons prepay
+the full UTF-8 lengths of the name and data space labels for both operands.
+Owner comparisons prepay `ACCOUNT_ID_LEN` (50) per operand through
+`borrowed_controller_work::prepay_account_id`. Single-key, multisig and protocol
+owners all cost 100 per comparison, even when their classes differ. Equality
+uses the stored commitments directly, without key parsing, member traversal,
+tree lookup, cloning, sorting or scratch allocation. An unknown commitment
+must still match its recorded membership exactly.
 
 Every domain scans every original membership row, funding both complete owner
 and domain comparisons even when one differs. Every membership row scans every
@@ -27,16 +28,16 @@ original domain with both comparisons funded before combining results. A complet
 match boolean is retained until each scan ends. Checked conversion/subtraction
 refuses with WorkLimit before unadmitted work, without a validity verdict.
 
-One domain/membership row with owner geometry A and domain geometry D costs
-`8 + 8*(A+D)` over both images without undo. The `live.universal`
-fixture costs 512 (A=50,D=13); an equal no-op pair costs 824; an inserted pair with
-absent preimages costs 414; two otherwise empty maps each retaining an absent undo
-row cost 2. Tests bind exact-1/exact and allocation-free results to those formulas.
-The named committed descriptor is 1416=`8+8*(50+126)`, for one 50-byte owner ID
-and the two existing maximum 63-byte DomainId components. Runtime funding uses
-actual borrowed bytes. Multiple rows and quadratic predecessor
-scans may defer for a larger admitted local allowance. This changes no controller,
-ledger row, codec, gas, execution or validity limit.
+One domain and its membership row cost `8 + 8 * (50 + D)` over both images
+without undo, where `D` is the combined byte length of the two domain labels.
+The `live.universal` fixture costs 512 with `D = 13`. Rewriting both rows with
+equal values costs 824. Inserting both with absent preimages costs 414. Two
+otherwise empty maps each retaining one absent undo row cost 2. Allocation-free
+tests check `WorkLimit` one unit below each exact cost and success at the boundary.
+The committed per-row reference of 1,416 uses two maximum 63-byte labels.
+Runtime funding uses actual borrowed lengths. Multiple rows and quadratic
+predecessor scans can require a larger local allowance without changing gas,
+codec limits or ledger validity.
 
 Committed capture keeps both original readers through validation, checks both
 original publication identities before returning success, corruption or work

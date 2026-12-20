@@ -17,6 +17,70 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="requires Window
 PAYLOAD = b"\x00\x1a\xff\r\n\n\r"
 
 
+def test_release_auth_document_discovery_checks_native_identity(tmp_path: Path) -> None:
+    from scripts import check_sorafs_release_automation as automation
+
+    nested = tmp_path / "docs" / "nested"
+    nested.mkdir(parents=True)
+    (nested / "policy.md").write_bytes(b"policy\n")
+    assert "docs/nested/policy.md" in automation._release_auth_document_paths(tmp_path)
+    alias = nested / "alias.md"
+    os.link(nested / "policy.md", alias)
+    with pytest.raises(ValueError, match="must not be hard linked"):
+        automation._release_auth_document_paths(tmp_path)
+    alias.unlink()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = nested / "junction"
+    subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+        cwd=tmp_path, capture_output=True, check=True,
+    )
+    try:
+        with pytest.raises(ValueError, match="must not contain symlinks"):
+            automation._release_auth_document_paths(tmp_path)
+    finally:
+        link.rmdir()
+
+
+def test_native_archive_publication_preserves_creator_and_protected_access(tmp_path: Path):
+    staged = tmp_path / "temporary"
+    archive = tmp_path / "署名-🚗.tar.gz"
+    with contract.windows.output(archive, 0o644, staging=staged) as fd:
+        assert not os.get_inheritable(fd)
+        assert not archive.exists()
+        assert os.write(fd, PAYLOAD) == len(PAYLOAD)
+        os.lseek(fd, 0, os.SEEK_SET)
+        assert os.read(fd, 128) == PAYLOAD
+        original = os.fstat(fd)
+    assert not staged.exists()
+    assert os.path.samestat(original, archive.stat())
+    info, payload = contract.stable_read_path(archive)
+    assert payload == PAYLOAD and info.mode == 0o644
+    with pytest.raises(FileExistsError):
+        with contract.windows.output(archive, 0o644, staging=staged) as fd:
+            os.write(fd, b"conflict")
+    assert not staged.exists()
+    assert archive.read_bytes() == PAYLOAD
+
+
+def test_native_archive_requires_a_distinct_non_executable_sibling(tmp_path: Path):
+    (tmp_path / "other").mkdir()
+    for name, mode, temporary in (
+        ("archive", 0o644, "archive"),
+        ("archive", 0o644, "other/archive.tmp"),
+        ("archive", 0o644, "executable.exe"),
+        ("archive.exe", 0o644, "stage"),
+        ("archive", 0o600, "stage"),
+        ("archive.exe", 0o755, "stage"),
+    ):
+        with pytest.raises(OSError):
+            with contract.windows.output(tmp_path / name, mode, staging=tmp_path / temporary):
+                pytest.fail("unsafe staged output was created")
+        assert not (tmp_path / temporary).exists()
+        assert not (tmp_path / name).exists()
+
+
 def test_native_release_capture_retains_binary_original_and_ancestry(tmp_path: Path):
     root = tmp_path / "version"
     root.mkdir()

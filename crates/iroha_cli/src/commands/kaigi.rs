@@ -1577,8 +1577,9 @@ mod tests {
         let instant = UNIX_EPOCH + Duration::new(1_700_000_000, 123);
         let first = generated_call_label(instant, 7).expect("generated label");
         let other_process = generated_call_label(instant, 8).expect("generated label");
-        let next_tick =
-            generated_call_label(instant + Duration::from_nanos(1), 7).expect("generated label");
+        // Windows SystemTime represents instants in 100 ns ticks.
+        let tick = Duration::from_nanos(if cfg!(windows) { 100 } else { 1 });
+        let next_tick = generated_call_label(instant + tick, 7).expect("generated label");
 
         assert!(first.starts_with("kaigi_demo_"));
         assert_ne!(first, other_process);

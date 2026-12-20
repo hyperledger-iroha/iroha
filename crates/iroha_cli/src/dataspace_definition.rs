@@ -194,14 +194,15 @@ mod tests {
 
     #[test]
     fn admits_one_definition_and_resolves_only_its_owner_path() {
+        let definitions = std::path::absolute("/definitions").unwrap();
         let definition = parse_definition(
             definition("https://EXAMPLE.com/").as_bytes(),
-            Path::new("/definitions/acme.toml"),
+            &definitions.join("acme.toml"),
         )
         .unwrap();
         assert_eq!(
             definition.dataspace.owner_key,
-            Path::new("/definitions/owner.key")
+            definitions.join("owner.key")
         );
         assert_eq!(
             definition_endpoint(&definition).unwrap().as_str(),

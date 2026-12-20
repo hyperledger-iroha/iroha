@@ -40,7 +40,7 @@ from staking_transport_server import expire_at_phase, observation_server
 def fixture(name="registration"):
     lines = (
         (Path(__file__).resolve().parents[3] / "fixtures/validator_staking/preparation_v1.tsv")
-        .read_text()
+        .read_text(encoding="utf-8")
         .splitlines()
     )
     rows = dict(row.split("\t") for row in lines if row and not row.startswith("#"))

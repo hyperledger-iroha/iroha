@@ -36,9 +36,9 @@ fn multisig() -> AccountId {
 }
 #[test]
 fn independent_escrow_singletons_wide_keys_and_original_fixture_work_are_exact() {
-    // Each seller and buyer source and inverse visit compares two 50-byte account IDs.
     assert_eq!(ESCROW_WORK_PER_ROW, 2 * (166 + 166 + 167 + 167 + 68 + 68));
-    for (buyer, exact) in [(false, 940), (true, 1604)] {
+    let singletons = [(false, 940), (true, 1604)];
+    for (buyer, exact) in singletons {
         let world = fixture(buyer);
         assert_eq!(world_work(&world), exact);
         assert_eq!(
@@ -48,8 +48,7 @@ fn independent_escrow_singletons_wide_keys_and_original_fixture_work_are_exact()
         assert_eq!(check(&world, exact), Ok(()));
         assert!(world_work(&world) < TEST_WORK_ALLOWANCE);
     }
-    // A multisig controller is a 50-byte commitment, so it costs what a single key costs.
-    for (buyer, exact) in [(false, 940), (true, 1604)] {
+    for (buyer, exact) in singletons {
         let mut world = fixture(buyer);
         let mut record = world.asset_escrows.view().get(&id()).unwrap().clone();
         record.seller = multisig();
@@ -80,7 +79,7 @@ fn independent_escrow_singletons_wide_keys_and_original_fixture_work_are_exact()
             block.commit();
         }
         let actual = world_work(&world);
-        // Seller1466 + status682 + optional-buyer571/472 from actual native history.
+        // The seller costs 1466 and status 682. Adding a buyer costs 571 and removing one costs 472.
         assert_eq!(actual, migration_work);
         assert!(actual < TEST_WORK_ALLOWANCE);
         assert_eq!(check(&world, actual), Ok(()));
@@ -233,13 +232,13 @@ fn matching_current_with_two_absent_undo_rows_prepays_every_mask_and_option() {
 #[test]
 fn complete_escrow_controller_id_status_and_optional_projection_geometry_is_paid() {
     let wide = multisig();
-    let discarded =
+    let unknown =
         crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
     for (left, right, exact, truth) in [
         (&*ALICE_ID, &*ALICE_ID, 100, true),
         (&wide, &wide, 100, true),
         (&*ALICE_ID, &wide, 100, false),
-        (&discarded, &discarded, 100, true),
+        (&unknown, &unknown, 100, true),
     ] {
         assert_eq!(
             equal(left, right, &mut EscrowWork::bounded(exact - 1)),
@@ -438,7 +437,7 @@ fn first_busy_escrow_source_retains_its_actual_release_before_later_changes() {
     assert_eq!(check(&world, TEST_WORK_ALLOWANCE), Ok(()));
 }
 #[test]
-fn retained_malformed_keys_and_unused_escrow_fields_add_no_new_authority() {
+fn unknown_sellers_and_unused_escrow_fields_add_no_new_authority() {
     let mut world = fixture(false);
     let mut record = world.asset_escrows.view().get(&id()).unwrap().clone();
     record.seller =

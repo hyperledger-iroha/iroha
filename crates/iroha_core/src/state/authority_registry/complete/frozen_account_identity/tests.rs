@@ -287,37 +287,42 @@ fn all_six_identity_mismatches_reject_either_original_image() {
 }
 
 #[test]
-fn malformed_typed_controller_preserves_exact_inverse_without_new_key_admission() {
-    // An ID that commits to no known controller costs the 50 bytes of any account ID:
-    // the one-account reference of `ACCOUNT_IDENTITY_WORK_PER_ROW`.
-    let owner =
-        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
-    let mut world = World::new();
-    world.accounts = Storage::from_iter([(owner.clone(), details(Some(uaid()), vec![opaque(1)]))]);
-    world.uaid_accounts = Storage::from_iter([(uaid(), owner)]);
-    world.opaque_uaids = Storage::from_iter([(opaque(1), uaid())]);
-    let state = state(world);
-    let mut block = state.block(header());
-    freeze(&mut block);
-    let original = Original::retain(&block).unwrap();
-    assert_eq!(
-        without_allocations(|| validate_original_account_identities(
-            &original.accounts,
-            &original.uaids,
-            &original.opaques,
-            1387
-        )),
-        Err(IdentityOwnershipError::WorkLimit)
+fn account_identity_preserves_exact_inverse_without_a_known_controller() {
+    let protocol = AccountId::protocol(
+        iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
+        &[b"frozen account identity"],
     );
-    without_allocations(|| {
-        validate_original_account_identities(
-            &original.accounts,
-            &original.uaids,
-            &original.opaques,
-            1388,
-        )
-    })
-    .unwrap();
+    let unknown =
+        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
+    for owner in [protocol, unknown] {
+        let mut world = World::new();
+        world.accounts =
+            Storage::from_iter([(owner.clone(), details(Some(uaid()), vec![opaque(1)]))]);
+        world.uaid_accounts = Storage::from_iter([(uaid(), owner)]);
+        world.opaque_uaids = Storage::from_iter([(opaque(1), uaid())]);
+        let state = state(world);
+        let mut block = state.block(header());
+        freeze(&mut block);
+        let original = Original::retain(&block).unwrap();
+        assert_eq!(
+            without_allocations(|| validate_original_account_identities(
+                &original.accounts,
+                &original.uaids,
+                &original.opaques,
+                1387
+            )),
+            Err(IdentityOwnershipError::WorkLimit)
+        );
+        without_allocations(|| {
+            validate_original_account_identities(
+                &original.accounts,
+                &original.uaids,
+                &original.opaques,
+                1388,
+            )
+        })
+        .unwrap();
+    }
 }
 
 #[test]

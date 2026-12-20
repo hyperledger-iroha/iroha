@@ -607,8 +607,7 @@ impl TicketRevocationStore {
     ///
     /// The path must be absolute and its parent chain must be custodied by the
     /// process owner or root; snapshots and sidecar locks are owner-private.
-    /// Persistent custody is currently supported only on Unix; [`Self::in_memory`]
-    /// remains available on other targets.
+    /// Unix enforces owner/mode custody. Windows retains NTFS originals with a private DACL.
     ///
     /// # Errors
     /// Returns [`TicketRevocationStoreError`] if the limits are invalid or the on-disk
@@ -1059,18 +1058,7 @@ mod tests {
         let bytes = to_bytes(&snapshot).expect("encode revocation snapshot");
         write_private_test_file(path, &bytes);
     }
-    fn write_private_test_file(path: &std::path::Path, bytes: &[u8]) {
-        use std::io::Write as _;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path).expect("open private test file");
-        file.write_all(bytes).expect("write private test file");
-    }
+    use crate::soranet::snapshot_file::write_private_test_file;
     #[test]
     fn ticket_debug_redacts_bearer_proof_material() {
         let ticket = Ticket {

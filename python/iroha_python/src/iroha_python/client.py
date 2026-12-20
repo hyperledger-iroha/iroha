@@ -15450,10 +15450,10 @@ class ToriiClient(
             raise TypeError("pipeline preflight response must be a JSON object")
         return ToriiPipelinePreflight.from_payload(payload)
 
-    def get_health(self) -> Optional[Any]:
-        """Return Torii health information (`GET /v1/health`)."""
+    def get_health(self) -> str:
+        """Return Torii's plain-text liveness response from `GET /health`."""
 
-        return self.request_json("GET", "/v1/health", expected_status=(200,))
+        return self.get_health_status()
 
     def get_configuration(self) -> ConfigurationSnapshot:
         """Return the validated operator-authenticated node configuration."""
@@ -16028,7 +16028,7 @@ class ToriiClient(
             if type(self) is not ToriiClient:
                 raise TypeError("bounded staking preparation requires the canonical ToriiClient")
             check_alias_state(self._sorafs_alias_metrics, self._last_sorafs_alias_evaluation)
-            response = send_bounded_request(
+            return send_bounded_request(
                 session=self._session, method=method_upper,
                 url=f"{bounded_client['base_url']}{normalized_path}", headers=signed_headers,
                 body=payload, timeout=request_timeout, deadline_ns=_operation_deadline_ns,
@@ -16037,19 +16037,6 @@ class ToriiClient(
                 alias_warning_hook=self._sorafs_alias_warning_hook,
                 alias_logger=self._sorafs_alias_logger,
             )
-            # The worker already ran the canonical proof policy and emitted each
-            # admitted warning once. Only closed in-memory data is touched here.
-            check_alias_state(self._sorafs_alias_metrics, self._last_sorafs_alias_evaluation)
-            evaluation = response._iroha_alias_evaluation
-            self._last_sorafs_alias_evaluation = evaluation
-            if evaluation is not None:
-                metrics = self._sorafs_alias_metrics
-                metrics["total"] = metrics.get("total", 0) + 1
-                label = evaluation.status_label or evaluation.state
-                metrics[label] = metrics.get(label, 0) + 1
-                if evaluation.state == "refresh_window" or evaluation.rotation_due:
-                    metrics["warnings"] = metrics.get("warnings", 0) + 1
-            return response
 
         if isinstance(
             signed_headers,
@@ -16128,7 +16115,7 @@ class ToriiClient(
         proof; execution rechecks every effect and expiry. Transport dispatches
         once, rejects redirects, byte-bounds success/error streams, and closes
         after completion or failure. A private Requests worker owns blocking
-        I/O under the original absolute deadline on POSIX. Unsupported custom
+        I/O under the original absolute deadline on POSIX and Windows. Unsupported custom
         Sessions/adapters are rejected before dispatch; there is no fallback.
 
         A non-200 raises ``requests.HTTPError`` retaining the bounded body as
@@ -16139,7 +16126,7 @@ class ToriiClient(
         would reject with; any canonical Torii error envelope is decoded so.
         """
         started_ns = time.monotonic_ns()
-        from .requests_deadline import _remaining, check_preparation_inputs
+        from .requests_deadline import _remaining, check_alias_state, check_preparation_inputs
         original_timeout, network, request = check_preparation_inputs(self, request, xor_asset_definition_id)
         if original_timeout > (((1 << 64) - 1 - started_ns) // 1_000_000_000):
             raise ValueError("staking preparation timeout exceeds the absolute deadline range")
@@ -16172,7 +16159,20 @@ class ToriiClient(
                 raise _StakingPreparationHTTPError.from_response(response, raw)
             prepared = decode_staking_preparation_frame_v1(StakingPreparationV1, raw)
             validated = validate_staking_preparation_v1(prepared, request, network, xor_asset_definition_id)
+            # The worker checked the proof and emitted any admitted warning.
+            # Publish its evaluation only after the complete observation has
+            # passed validation within the original deadline.
+            metrics = self._sorafs_alias_metrics
+            check_alias_state(metrics, self._last_sorafs_alias_evaluation)
+            evaluation = response._iroha_alias_evaluation
             _remaining(deadline_ns)
+            self._last_sorafs_alias_evaluation = evaluation
+            if evaluation is not None:
+                metrics["total"] = metrics.get("total", 0) + 1
+                label = evaluation.status_label or evaluation.state
+                metrics[label] = metrics.get(label, 0) + 1
+                if evaluation.state == "refresh_window" or evaluation.rotation_due:
+                    metrics["warnings"] = metrics.get("warnings", 0) + 1
             return validated
         finally:
             response.close()

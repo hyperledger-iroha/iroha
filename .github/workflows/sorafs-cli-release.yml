@@ -523,6 +523,7 @@ jobs:
           GIT_CONFIG_VALUE_2: "true"
       - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
         with:
+          toolchain: ${{ matrix.target == 'x86_64-pc-windows-msvc' && '1.99.1-x86_64-pc-windows-msvc' || '1.99.1' }}
           target: ${{ matrix.target }}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

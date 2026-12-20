@@ -21,22 +21,23 @@ and paid even after a match. No native get/contains/Ord, key parse, clone, sort,
 filtering predecessor iterator, allocating error conversion or scratch map occurs
 in the production relation.
 
-Each comparison admits both complete keys before Eq. UAID and opaque keys cost
-the existing Hash::LENGTH (32) per operand. AccountId work is shared
-with the domain relation through `borrowed_controller_work::prepay_account_id`:
-every account ID is the fixed 50-byte commitment, so each operand is one 50-unit
-prepayment whatever its controller. The helper preserves the callback's original
-typed refusal. An ID that commits to no known controller remains an exact equality
-input without being granted validity or producing Ord's fallible key error allocation.
+Each comparison admits both complete keys before equality. UAID and opaque
+identifiers cost `Hash::LENGTH` (32) per operand. The domain and account relations
+share `borrowed_controller_work::prepay_account_id`, which charges `ACCOUNT_ID_LEN`
+(50) once per account operand and preserves the caller's typed refusal. Each
+account comparison costs 100 even when the classes differ. Equality reads only
+the stored commitments and requires no signing key or multisig member list.
+The same check applies when the controller for a commitment is unknown.
 
-One account with one UAID and one opaque costs 296 forward +166 UAID reverse
-+232 opaque reverse per image, or 1388 over both images without undo.
-The explicit-plus-implicit fixture costs 1794; one two-member Ed25519 multisig and
-one unknown commitment each cost 1388, as a single key does. Two opaque members cost 2632,
-including the tail after a reverse match. Exact-1/exact tests bind these to actual
-physical scans. The named committed descriptor 1388 is a local reference only.
-Long vectors and quadratic cuts can defer for a larger admitted
-allowance. No controller/member/row/gas/codec/ledger validity limit is changed.
+One account with one UAID and one opaque identifier costs 296 for the forward
+scan, 166 for the reverse UAID scan and 232 for the reverse opaque scan per image.
+Both images without undo cost 1,388 for single-key, multisig and protocol accounts
+alike. Adding an implicit account brings the total to 1,794. A single account
+with two opaque members costs 2,632, including the tail after a reverse match.
+Tests check `WorkLimit` one unit below the exact cost and success at the boundary.
+The committed per-row reference of 1,388 governs local scheduling only. Long
+opaque lists and quadratic scans can require a larger allowance without changing
+gas, codec limits or ledger validity.
 
 Committed capture retains all three original readers. All three native identity
 Result probes are evaluated before applying any error propagation or boolean

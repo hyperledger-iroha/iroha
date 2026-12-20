@@ -111,9 +111,8 @@ impl<'world> CheckedDomainOwnership<'world> {
     }
 }
 
-/// Local descriptor for one owner (a 50-byte account ID of any class) at maximum
-/// existing domain text. Quadratic cuts may require a larger admitted allowance;
-/// this is never a controller, ledger row, gas or validity limit.
+/// Local reference for one 50-byte owner ID and two maximum-length domain labels.
+/// Quadratic scans may need a larger local allowance.
 pub(super) const DOMAIN_OWNER_WORK_PER_ROW: u64 = 8 + 8 * (50 + 2 * 63);
 
 struct Work(u64);
@@ -128,8 +127,7 @@ impl Work {
     }
 }
 
-// Equality retains the exact stored relation, including malformed typed keys.
-// It cannot construct the error String that AccountId/PublicKey Ord may create.
+// Prepay both stored IDs in full even when equality short-circuits.
 trait WorkKey: mv::Key {
     fn prepay(&self, work: &mut Work) -> Result<(), DomainOwnershipError>;
 }

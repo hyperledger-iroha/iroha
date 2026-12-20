@@ -59,6 +59,9 @@ def test_live_driver_correspondence(gate, live, lean):
      "live.publication_queue = None;"),
     ("executorFinish", "view.latest_block_hash() != Some(pending.state_hash)", "false"),
     ("executorFinish", "let Some(queue) = &pending.queue", "let Some(queue) = &self.queue"),
+    ("executorFinish", "remove_committed_hashes_with_state(\n"
+     "                pending.hashes.as_slice().iter().copied(),\n                self.state,",
+     "remove_committed_hashes(pending.hashes.as_slice().iter().copied(), None,"),
     ("kuraWrite", "original_qc != *qc", "false"),
     ("kuraIndexWitness", "std::ptr::eq(self.block.as_ref(), indexed)", "true"),
     ("kuraIndexWitness", "self.prepared.for_block(self.block).is_some()", "true"),
@@ -304,6 +307,9 @@ def test_live_driver_correspondence(gate, live, lean):
     ("fileOrder", "file.write_all(tail)?", "file.write_all(head)?"),
     ("fileOrder", "iroha_fs::sync_file_before_rename(&file)?", "let _ = iroha_fs::sync_file_before_rename(&file)"),
     ("fileOrder", "sync_dir(faults, dir)", "Ok(())"),
+    ("windowsFileOrder", "file.write_all(tail)?", "file.write_all(head)?"),
+    ("windowsFileOrder", "rename_handle(&file, &destination, mode)?;", ""),
+    ("windowsFileOrder", "self.sync()?;", ""),
 ])
 def test_changed_decision_rejected(gate, live, lean, key, original, changed):
     rules, _ = live
@@ -480,6 +486,11 @@ def test_vote_call_order_checked(gate, live, lean, item, first, second):
     ("appleBarrier", "!= -1", "== -1"),
     ("createDir", "parent.map_or(Ok(()), |parent| sync_dir(faults, parent))", "Ok(())"),
     ("syncDir", "File::open(dir)?.sync_all()", "Ok(())"),
+    ("syncDir", "iroha_fs::OwnerDirectory::open(dir)?.sync()", "Ok(())"),
+    ("atomicWrite", "AtomicWriteStep::Publish => FsStep::Rename", "AtomicWriteStep::Publish => FsStep::SyncDir"),
+    ("windowsSync", "sync_retained_directory_link(self.current())?;", ""),
+    ("windowsOpen", "FILE_FLAG_WRITE_THROUGH", "0"),
+    ("windowsPath", "checked.push(checked_name(name)?);", "checked.push(name);"),
 ])
 def test_changed_enclosing_method_invalidates_its_anchor(gate, live, key, original, changed):
     path, owner, declaration = gate._WIRING[key]

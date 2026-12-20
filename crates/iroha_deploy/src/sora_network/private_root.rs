@@ -255,7 +255,9 @@ fn prepare_private_root_selected(
     }
     let mut prepared = prepare_fresh(name, directory, ports, spec, publication_root, amx)
         .map_err(|error| Error::Invalid(format!("private-root preparation failed: {error:#}")))?;
-    verify_retained(&directory.canonicalize()?, &prepared, spec)?;
+    // Bind fresh and reopened artifacts to the same private directory spelling.
+    let root = iroha_fs::PrivateDirectory::open(directory)?;
+    verify_retained(root.path(), &prepared, spec)?;
     if let Some(root) = publication_root {
         prepared.context.client_config = root.join("client.toml");
         for (index, peer) in prepared.peers.iter_mut().enumerate() {
@@ -266,7 +268,6 @@ fn prepare_private_root_selected(
         spec: spec.clone(),
         prepared: prepared.clone(),
     };
-    let root = iroha_fs::PrivateDirectory::open(directory)?;
     root.write_atomic(
         PREPARED,
         norito::json::to_json(&retained)
@@ -1061,6 +1062,10 @@ mod tests {
         let ports = LocalnetPorts::reserve().unwrap();
         let spec = spec();
         let prepared = prepare_private_root("private", &directory, &ports, &spec).unwrap();
+        let directory = iroha_fs::PrivateDirectory::open(&directory)
+            .unwrap()
+            .path()
+            .to_path_buf();
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             369,
@@ -1069,14 +1074,11 @@ mod tests {
         assert_eq!(prepared.context.dataspace_id, spec.dataspace_id.as_u64());
         assert_eq!(
             prepared.build_cache_root(),
-            directory
-                .canonicalize()
-                .unwrap()
-                .join("runtime/build-cache")
+            directory.join("runtime/build-cache")
         );
         assert!(!prepared.build_cache_root().exists());
         assert_eq!(prepared.peers.len(), 4);
-        verify_retained(&directory.canonicalize().unwrap(), &prepared, &spec).unwrap();
+        verify_retained(&directory, &prepared, &spec).unwrap();
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             369,
@@ -1436,14 +1438,14 @@ mod tests {
         )
         .unwrap();
         assert!(verify_private_credentials(&prepared).is_err());
-        assert!(verify_retained(&directory.canonicalize().unwrap(), &prepared, &spec).is_err());
+        assert!(verify_retained(&directory, &prepared, &spec).is_err());
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             369,
             "retained credential refusal restores the parent profile",
         );
         custody::replace(peer_path, bytes.as_slice()).unwrap();
-        verify_retained(&directory.canonicalize().unwrap(), &prepared, &spec).unwrap();
+        verify_retained(&directory, &prepared, &spec).unwrap();
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             369
@@ -1475,7 +1477,7 @@ mod tests {
             Hash::new(b"foreign parent"),
         ));
         assert!(prepare_private_root("private", &directory, &ports, &foreign).is_err());
-        assert!(verify_retained(&directory.canonicalize().unwrap(), &prepared, &foreign).is_err());
+        assert!(verify_retained(&directory, &prepared, &foreign).is_err());
         assert_eq!(
             iroha_data_model::account::address::chain_discriminant(),
             369,

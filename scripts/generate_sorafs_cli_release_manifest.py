@@ -23,6 +23,11 @@ try:
 except ModuleNotFoundError:  # Python 3.10 uses the pinned backport.
     import tomli as tomllib
 
+if __package__:
+    from .package_sorafs_cli_candidate import _signer_inventory
+else:
+    from package_sorafs_cli_candidate import _signer_inventory
+
 
 SCHEMA = "sorafs.cli.release-manifest.v1"
 MAX_CHECKSUM_MANIFEST_BYTES = 1024 * 1024
@@ -68,6 +73,7 @@ def required_candidate_payload_paths(version: str, target: str) -> set[str]:
     validator_package = f"iroha-{version}-{target}"
     cli_package = f"sorafs-cli-{version}-{target}"
     return {
+        *_signer_inventory(target),
         f"sorafs_cli{suffix}",
         f"sorafs_fetch{suffix}",
         f"iroha{suffix}",
@@ -141,7 +147,7 @@ def _open_regular(path: Path, label: str) -> tuple[BinaryIO, os.stat_result]:
         raise ManifestError(f"{label} must be a regular file")
     if before.st_nlink != 1:
         raise ManifestError(f"{label} must have exactly one hard link")
-    flags = os.O_RDONLY
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
@@ -248,7 +254,9 @@ def _candidate_files(candidate_dir: Path, target: str) -> list[Path]:
             entry_prefix = (*prefix, entry.name)
             relative = "/".join(entry_prefix)
             try:
-                metadata = entry.stat(follow_symlinks=False)
+                # Windows DirEntry.stat omits inode and link-count information.
+                # Inspect the actual child before checking identity and links.
+                metadata = os.lstat(entry.path)
             except OSError as exc:
                 raise ManifestError(
                     f"candidate path changed during enumeration: {relative}"
@@ -500,7 +508,8 @@ def canonical_payload(manifest: dict[str, object]) -> bytes:
 
 def _write_new(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    # os.write must preserve the canonical LF bytes used for the manifest digest.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:

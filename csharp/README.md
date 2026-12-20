@@ -143,10 +143,17 @@ accept `Filter`, `Select` (through `.Rows`), `Limit` and `Cursor`, and reject
 Explorer pages at 100. An empty page with a cursor still has more work; iterators
 follow it. Detail and event stream methods remain separate.
 
-Reads are public; when credentials are configured the request is signed, which only widens
-visibility into restricted dataspaces. Row identity fields (`Id`; `AccountId`, `Asset`,
-`Scope` and `Quantity` for balances; `EntrypointHash`, `BlockHeight` and `BlockIndex` for
-transactions) are always present; every other field may be `null`.
+Reads are public. Configuring credentials signs each request and can widen visibility
+into restricted data spaces. Full rows always include their identity fields, such as
+`AccountId`, `Asset`, `Scope` and `Quantity` for balances and `EntrypointHash`,
+`BlockHeight` and `BlockIndex` for transactions.
+
+`AccountRow` and `ToriiExplorerAccount` expose the canonical I105 address in `Id`.
+Their required `Controller` reports `recorded` with the record, `absent` if no
+record exists, or `too_large` when the record exceeds the route's response limit.
+`AssetDefinitionRow` and `ToriiExplorerAssetDefinition` expose a direct data space
+ID as `OwningDataspace` (`ulong?`). Torii encodes this ID as exact decimal text
+and sends `null` for domain-owned and global definitions.
 
 ```csharp
 using Hyperledger.Iroha.Query;

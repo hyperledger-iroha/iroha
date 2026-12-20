@@ -50,7 +50,6 @@ fn independent_reference_and_original_fixture_have_exact_full_boundaries() {
         *reference::definition(0, &ALICE_ID, false, Some(41)).confidential_policy(),
     );
     let world = World::with([Domain::new(domain).build(&ALICE_ID)], [], [value]);
-    // The owner phase compares four 50-byte account IDs per image.
     assert_eq!(ASSET_DEFINITION_WORK_PER_ROW, 2 * (831 + 268 + 575 + 318));
     assert_eq!(reference::world_work(&world), 3984);
     assert_eq!(check(&world, 3983), Err(GroupedOwnershipError::WorkLimit));
@@ -186,7 +185,6 @@ fn asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal()
         )
         .unwrap(),
     );
-    // A multisig controller is a 50-byte commitment like any other account ID.
     let exact = 2 * 50;
     assert_eq!(
         equal(&owner, &owner, &mut AssetDefinitionWork::bounded(exact - 1)),
@@ -238,7 +236,7 @@ fn asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal()
     );
 }
 #[test]
-fn malformed_typed_identity_and_unused_policy_fields_add_no_validity_rule() {
+fn unknown_owners_and_unused_policy_fields_add_no_validity_rule() {
     let owner =
         crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
     let mut value = reference::definition(1, &owner, false, None); // embedded id differs from stored key

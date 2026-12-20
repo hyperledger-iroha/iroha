@@ -550,6 +550,24 @@ class CSharpNativePackageTests(unittest.TestCase):
             'jobs:\n',
             workflow,
         )
+        # Both Windows jobs need the same Git settings before checkout and
+        # through artifact verification. Unix keeps the native link checkout.
+        producer_env = native_job.split("    steps:\n", 1)[0]
+        self.assertIn("    env: &native-package-git\n", producer_env)
+        self.assertIn("matrix.os == 'windows-latest' && '1.99.1-x86_64-pc-windows-msvc'", native_job)
+        self.assertIn(
+            "      GIT_CONFIG_COUNT: ${{ matrix.os == 'windows-latest' && '3' || '1' }}\n"
+            "      GIT_CONFIG_KEY_1: core.symlinks\n"
+            '      GIT_CONFIG_VALUE_1: "false"\n'
+            "      GIT_CONFIG_KEY_2: core.longpaths\n"
+            '      GIT_CONFIG_VALUE_2: "true"\n',
+            producer_env,
+        )
+        self.assertIn("    env: *native-package-git\n", smoke_job.split("    steps:\n", 1)[0])
+        self.assertLess(
+            native_job.index("--native-artifact-manifest"),
+            native_job.index("cargo build --locked --release -p connect_norito_bridge"),
+        )
         for runner, target, rid, library_name in reviewed_rows:
             row = (
                 f"          - os: {runner}\n"

@@ -2127,8 +2127,23 @@ fn completed_journal_must_match_actual_writer_bytes_and_preserve_original_inode(
         terminal_receipt::DigestWriter::new(BufWriter::new(original.writer_file().unwrap()));
     writer.write_all(b"original").unwrap();
     let (writer, identity) = writer.finish().unwrap();
-    drop(writer);
-    std::fs::write(&path, b"mutated!").unwrap();
+    #[cfg(windows)]
+    {
+        // NTFS denies a second writer. Corrupt the same original through the
+        // retained writer after the digest is final to exercise seal readback.
+        use std::io::Seek as _;
+        let error = std::fs::write(&path, b"mutated!").unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(32));
+        let mut writer = writer;
+        writer.rewind().unwrap();
+        writer.write_all(b"mutated!").unwrap();
+        writer.flush().unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        drop(writer);
+        std::fs::write(&path, b"mutated!").unwrap();
+    }
     assert!(original.seal(identity).is_err());
 }
 

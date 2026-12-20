@@ -1,7 +1,7 @@
-//! Literal Name/controller geometry, complete original tails and refusal custody.
+//! Literal Name and account ID geometry, complete original tails and refusal custody.
 use super::test_support::*;
 use super::*;
-use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+use iroha_data_model::account::{MultisigMember, MultisigPolicy, protocol_domains};
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
 use std::collections::BTreeMap;
@@ -35,8 +35,7 @@ fn multisig() -> AccountId {
 }
 #[test]
 fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exact() {
-    // Required group per image: source (1+1+100+30) and membership (1+1+30+100) rows,
-    // each comparing two 50-byte account IDs.
+    // Required group per image: source (1+1+100+30) and membership (1+1+30+100) rows.
     // Some custodian adds one option tag to each of its four visits.
     assert_eq!(
         REPO_AGREEMENT_WORK_PER_ROW,
@@ -66,7 +65,6 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
         );
         assert_eq!(check(&world, exact), Ok(()));
     }
-    // A multisig controller is a 50-byte commitment, so it costs what a single key costs.
     for (custodian, exact) in [(false, 1060), (true, 1588)] {
         let mut world = fixture(custodian);
         let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
@@ -96,7 +94,7 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
             tx.apply();
             block.commit();
         }
-        // Mandatory groups 1126 each; optional appearing/disappearing group 435/336.
+        // Each mandatory group costs 1126. The optional group costs 435 or 336.
         assert_eq!(world_work(&world), exact);
         assert_eq!(
             check(&world, exact - 1),
@@ -158,8 +156,7 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
             undo
         );
     }
-    // Required groups 3280 each (source 2040 + membership 1240); optional group
-    // 1712 (967 + 745).
+    // Current and predecessor scans cost 748 + 2532 per required group and 262 + 1450 for the custodian.
     assert_eq!(world_work(&world), 8272);
     assert_eq!(check(&world, 8271), Err(GroupedOwnershipError::WorkLimit));
     assert_eq!(check(&world, 8272), Ok(()));
@@ -305,15 +302,18 @@ fn masked_repo_current_rows_and_every_absent_preimage_are_prepaid() {
     );
 }
 #[test]
-fn full_repo_name_and_controller_geometry_precedes_equal_or_unequal_keys() {
+fn full_repo_name_and_account_geometry_precedes_equal_or_unequal_keys() {
     let wide = multisig();
-    let discarded =
+    let protocol = AccountId::protocol(protocol_domains::ESCROW_CUSTODY, &[b"repo participant"]);
+    let unknown =
         crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
     for (left, right, exact, truth) in [
         (&*ALICE_ID, &*ALICE_ID, 100, true),
         (&wide, &wide, 100, true),
         (&*ALICE_ID, &wide, 100, false),
-        (&discarded, &discarded, 100, true),
+        (&unknown, &unknown, 100, true),
+        (&protocol, &protocol, 100, true),
+        (&wide, &protocol, 100, false),
     ] {
         assert_eq!(
             equal(left, right, &mut RepoWork::bounded(exact - 1)),
@@ -518,18 +518,22 @@ fn all_repo_original_results_preserve_first_actual_native_refusal() {
 }
 #[test]
 fn repo_grouping_does_not_add_economic_reference_or_record_id_authority() {
-    let mut world = fixture(false);
-    let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
-    record.initiator =
+    let protocol = AccountId::protocol(protocol_domains::ESCROW_CUSTODY, &[b"unknown initiator"]);
+    let unknown =
         crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
-    record.id = other_id();
-    record.cash_leg.quantity = iroha_primitives::numeric::Quantity::zero();
-    record.collateral_leg.quantity = iroha_primitives::numeric::Quantity::zero();
-    record.maturity_timestamp_ms = 0;
-    world.accounts = Storage::default();
-    world.repo_agreements.insert(id(), record);
-    world.rebuild_repo_agreement_indexes();
-    assert_eq!(check(&world, TEST_WORK_ALLOWANCE), Ok(()));
+    for initiator in [protocol, unknown] {
+        let mut world = fixture(false);
+        let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
+        record.initiator = initiator;
+        record.id = other_id();
+        record.cash_leg.quantity = iroha_primitives::numeric::Quantity::zero();
+        record.collateral_leg.quantity = iroha_primitives::numeric::Quantity::zero();
+        record.maturity_timestamp_ms = 0;
+        world.accounts = Storage::default();
+        world.repo_agreements.insert(id(), record);
+        world.rebuild_repo_agreement_indexes();
+        assert_eq!(check(&world, TEST_WORK_ALLOWANCE), Ok(()));
+    }
     let source = include_str!("../repo_agreements.rs");
     let source = source.split("#[cfg(test)]").next().unwrap();
     for retired in [

@@ -288,24 +288,40 @@ def test_native_original_excludes_writer_and_deletion(tmp_path):
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows parent security latch")
 def test_native_root_security_change_and_restore_stays_latched(tmp_path):
+    import ctypes
+    from ctypes import wintypes
+
     keeper = module("workspace_source_keeper")
     root = tmp_path / "source"
     root.mkdir()
     (root / "input").write_bytes(b"original")
-    with pytest.raises((RuntimeError, OSError), match="changed"):
-        with keeper.SourceKeeper(root) as guard:
-            guard.capture(["input"])
-            # Save and restore the exact descriptor outside the watched tree.
-            quoted = "'" + str(root).replace("'", "''") + "'"
-            script = ("$ErrorActionPreference='Stop'; $p=" + quoted + "; $a=Get-Acl -LiteralPath $p; "
-                      "$r=[System.Security.AccessControl.FileSystemAccessRule]::new("
-                      "[System.Security.Principal.WindowsIdentity]::GetCurrent().User,"
-                      "'Write','Deny'); $b=Get-Acl -LiteralPath $p; "
-                      "$b.AddAccessRule($r); Set-Acl -LiteralPath $p -AclObject $b; "
-                      "Set-Acl -LiteralPath $p -AclObject $a")
-            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                            script], check=True)
+    guard = keeper.SourceKeeper(root)
+    try:
+        guard.capture(["input"])
+        native = guard._native
+        handle = guard.originals[root].handle
+        before = native._security_snapshot(handle)
+        # Set-Acl can change the DACL auto-inheritance flag on restore and
+        # depends on the caller's PowerShell module path. Restore the original
+        # binary DACL so only the notification can reveal the transient change.
+        restore = native._function(native.security, "SetFileSecurityW",
+                                   [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p],
+                                   wintypes.BOOL)
+        try:
+            subprocess.run(["icacls.exe", str(root), "/deny", "*S-1-1-0:(W)", "/Q"], check=True)
+            assert native._security_snapshot(handle) != before
+        finally:
+            if not restore(str(root), 4, before):  # DACL_SECURITY_INFORMATION
+                raise native._error()
+        assert native._security_snapshot(handle) == before
+        with pytest.raises(OSError, match="changed"):
             guard.watches[1].revalidate()
+        with pytest.raises(OSError, match="changed"):
+            guard.revalidate()
+        with pytest.raises(keeper.SourceCustodyError, match="permanently refused"):
+            guard.revalidate()
+    finally:
+        guard.close()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows reparse payload parser")

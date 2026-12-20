@@ -2,7 +2,7 @@
 use super::test_support::*;
 use super::*;
 use iroha_crypto::Hash;
-use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+use iroha_data_model::account::{MultisigMember, MultisigPolicy, protocol_domains};
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_KEYPAIR};
 use mv::storage::Storage;
 use std::collections::BTreeMap;
@@ -289,40 +289,34 @@ fn both_complete_id_domain_name_hash_operands_precede_equal_or_unequal_keys() {
     );
 }
 #[test]
-fn borrowed_controller_geometry_preserves_every_tag_member_payload_admission() {
+fn borrowed_account_geometry_prepays_one_commitment_per_operand() {
     let wide = multisig();
-    let discarded =
-        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
-    // Every account ID, multisig or unknown, is a 50-byte commitment.
-    exact_equality(&*ALICE_ID, &*ALICE_ID, 100, true);
-    exact_equality(&wide, &wide, 100, true);
+    let protocol = AccountId::protocol(protocol_domains::NFT_CUSTODY, &[b"owner work"]);
     exact_equality(&*ALICE_ID, &wide, 100, false);
-    exact_equality(&discarded, &discarded, 100, true);
-    // The same shared borrowed-controller owner preserves every original callback.
-    let mut admissions = Vec::new();
-    assert_eq!(
-        prepay_account_id(&wide, |amount| {
-            admissions.push(amount);
-            Ok::<_, GroupedOwnershipError>(())
-        }),
-        Ok(())
-    );
-    assert_eq!(admissions.iter().sum::<usize>(), 50);
-    for stop in 0..admissions.len() {
+    exact_equality(&wide, &protocol, 100, false);
+    let unknown =
+        crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
+    for id in [&*ALICE_ID, &wide, &protocol, &unknown] {
+        exact_equality(id, id, 100, true);
+        let mut admissions = Vec::new();
+        assert_eq!(
+            prepay_account_id(id, |amount| {
+                admissions.push(amount);
+                Ok::<_, GroupedOwnershipError>(())
+            }),
+            Ok(())
+        );
+        assert_eq!(admissions, [50]);
         let mut calls = 0;
         assert_eq!(
-            prepay_account_id(&wide, |_| {
-                let current = calls;
+            prepay_account_id(id, |amount| {
+                assert_eq!(amount, 50);
                 calls += 1;
-                if current == stop {
-                    Err(GroupedOwnershipError::WorkLimit)
-                } else {
-                    Ok(())
-                }
+                Err(GroupedOwnershipError::WorkLimit)
             }),
             Err(GroupedOwnershipError::WorkLimit)
         );
-        assert_eq!(calls, stop + 1);
+        assert_eq!(calls, 1);
     }
 }
 #[test]
@@ -562,24 +556,27 @@ fn changed_original_sources_precede_stable_work_or_corruption_results() {
 }
 #[test]
 fn unused_record_fields_and_unknown_accounts_domains_add_no_authority() {
-    let mut world = fixture();
-    let discarded =
+    let protocol = AccountId::protocol(protocol_domains::NFT_CUSTODY, &[b"unknown owner"]);
+    let unknown =
         crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
-    let mut nft = world.nfts.view().get(&nft_id()).unwrap().clone();
-    nft.owned_by = discarded.clone();
-    let mut rwa = world.rwas.view().get(&rwa_id()).unwrap().clone();
-    rwa.owned_by = discarded;
-    rwa.quantity = iroha_primitives::numeric::Quantity::zero();
-    rwa.primary_reference = String::new();
-    rwa.controls.freeze_enabled = false;
-    world.accounts = Storage::default();
-    world.domains = Storage::default();
-    world.nfts.insert(nft_id(), nft);
-    world.rwas.insert(rwa_id(), rwa);
-    world.rebuild_nft_owner_index();
-    world.rebuild_rwa_indexes();
-    assert_eq!(check(&world, false), Ok(()));
-    assert_eq!(check(&world, true), Ok(()));
+    for owner in [protocol, unknown] {
+        let mut world = fixture();
+        let mut nft = world.nfts.view().get(&nft_id()).unwrap().clone();
+        nft.owned_by = owner.clone();
+        let mut rwa = world.rwas.view().get(&rwa_id()).unwrap().clone();
+        rwa.owned_by = owner;
+        rwa.quantity = iroha_primitives::numeric::Quantity::zero();
+        rwa.primary_reference = String::new();
+        rwa.controls.freeze_enabled = false;
+        world.accounts = Storage::default();
+        world.domains = Storage::default();
+        world.nfts.insert(nft_id(), nft);
+        world.rwas.insert(rwa_id(), rwa);
+        world.rebuild_nft_owner_index();
+        world.rebuild_rwa_indexes();
+        assert_eq!(check(&world, false), Ok(()));
+        assert_eq!(check(&world, true), Ok(()));
+    }
     let source = include_str!("../nfts_rwas.rs");
     let source = source.split("#[cfg(test)]").next().unwrap();
     for retired in [

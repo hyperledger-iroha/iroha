@@ -295,6 +295,14 @@ fn exact_storage_key_owner_relation_has_no_account_or_embedded_id_predicate() {
     let mut block = state.block(header());
     freeze(&mut block);
     let original = Original::retain(&block).unwrap();
+    assert_eq!(
+        without_allocations(|| validate_original_domain_ownership(
+            &original.rows,
+            &original.index,
+            511
+        )),
+        Err(DomainOwnershipError::WorkLimit)
+    );
     without_allocations(|| {
         validate_original_domain_ownership(&original.rows, &original.index, 512)
     })
@@ -309,61 +317,65 @@ fn exact_storage_key_owner_relation_has_no_account_or_embedded_id_predicate() {
 }
 
 #[test]
-fn malformed_typed_owner_equality_is_allocation_free_in_both_original_images() {
-    let owner =
+fn owner_equality_without_a_known_controller_is_allocation_free_in_both_images() {
+    let protocol = AccountId::protocol(
+        iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
+        &[b"frozen domain ownership"],
+    );
+    let unknown =
         crate::state::authority_registry::borrowed_controller_work::unknown_account_commitment();
-    for previous in [false, true] {
-        let mut state = state(one_domain());
-        // Build fixture storage under an owner that commits to no known controller,
-        // outside the measured relation; the relation never orders, reparses or clones it.
-        if previous {
-            state.world.domains =
-                Storage::from_iter([(id("live"), Domain::new(id("live")).build(&owner))]);
-            state.world.domains_by_owner = Storage::from_iter([
-                ((owner.clone(), id("live")), ()),
-                ((owner.clone(), id("ghost")), ()),
-            ]);
-        }
-        let mut block = state.block(header());
-        if previous {
-            block
-                .world
-                .domains_by_owner
-                .remove((owner.clone(), id("ghost")));
-        } else {
-            // Use the same retained unknown owner for both tables, never parse it.
-            block
-                .world
-                .domains
-                .insert(id("live"), Domain::new(id("live")).build(&owner));
-            block
-                .world
-                .domains_by_owner
-                .remove((ALICE_ID.clone(), id("live")));
-            for name in ["live", "ghost"] {
+    for owner in [protocol, unknown] {
+        for previous in [false, true] {
+            let mut state = state(one_domain());
+            // Place the extra membership in exactly one original image.
+            if previous {
+                state.world.domains =
+                    Storage::from_iter([(id("live"), Domain::new(id("live")).build(&owner))]);
+                state.world.domains_by_owner = Storage::from_iter([
+                    ((owner.clone(), id("live")), ()),
+                    ((owner.clone(), id("ghost")), ()),
+                ]);
+            }
+            let mut block = state.block(header());
+            if previous {
                 block
                     .world
                     .domains_by_owner
-                    .insert((owner.clone(), id(name)), ());
+                    .remove((owner.clone(), id("ghost")));
+            } else {
+                block
+                    .world
+                    .domains
+                    .insert(id("live"), Domain::new(id("live")).build(&owner));
+                block
+                    .world
+                    .domains_by_owner
+                    .remove((ALICE_ID.clone(), id("live")));
+                for name in ["live", "ghost"] {
+                    block
+                        .world
+                        .domains_by_owner
+                        .insert((owner.clone(), id(name)), ());
+                }
             }
+            freeze(&mut block);
+            let original = Original::retain(&block).unwrap();
+            assert_eq!(
+                without_allocations(|| validate_original_domain_ownership(
+                    &original.rows,
+                    &original.index,
+                    1_000_000
+                )),
+                Err(DomainOwnershipError::Corrupt {
+                    image: if previous {
+                        OwnershipImage::Predecessor
+                    } else {
+                        OwnershipImage::Current
+                    },
+                    mismatch: OwnershipMismatch::ForeignDomain,
+                })
+            );
         }
-        freeze(&mut block);
-        let original = Original::retain(&block).unwrap();
-        assert_eq!(
-            without_allocations(|| validate_original_domain_ownership(
-                &original.rows,
-                &original.index,
-                1_000_000
-            )),
-            Err(DomainOwnershipError::Corrupt {
-                image: if previous {
-                    OwnershipImage::Predecessor
-                } else {
-                    OwnershipImage::Current
-                },
-                mismatch: OwnershipMismatch::ForeignDomain,
-            })
-        );
     }
 }
 

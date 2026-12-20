@@ -295,7 +295,7 @@ impl SnapshotMaker {
                 "pending checkpoint differs from the original acknowledged image",
             ));
         }
-        self.finish_pending(&pending, &bound, schedule.as_ref())
+        self.finish_pending(&pending, bound, schedule.as_ref())
     }
 
     /// Verify a repeated original's exact named retained image and repeat durability barriers.
@@ -308,7 +308,23 @@ impl SnapshotMaker {
         let name = format!("{}-{}", capture.height, capture.committed_ms);
         let path = checkpoint_store::checkpoints_dir(&self.store_dir).join(&name);
         match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // NTFS also reports PATH_NOT_FOUND below a regular file. Preserve the
+                // original persistence refusal in that case, as for ENOTDIR on Unix.
+                // A redirected or malformed checkpoint store still goes through inspection.
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt as _;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                    if std::fs::symlink_metadata(&self.store_dir).is_ok_and(|entry| {
+                        entry.is_file()
+                            && entry.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                    }) {
+                        return Err(error.into());
+                    }
+                }
+                return Ok(false);
+            }
             Err(error) => return Err(error.into()),
             Ok(_) => {}
         }
@@ -334,9 +350,9 @@ impl SnapshotMaker {
         bound
             .verify_generation_unchanged()
             .map_err(CheckpointWriteError::from)?;
-        bound.payload.handle.sync_all()?;
+        bound.payload.sync_all()?;
         for artifact in &bound.artifacts {
-            artifact.handle.sync_all()?;
+            artifact.sync_all()?;
         }
         super::sync_snapshot_directory(&bound.snapshot_directory, bound.snapshot_identity)
             .map_err(CheckpointWriteError::from)?;
@@ -370,7 +386,7 @@ impl SnapshotMaker {
     fn finish_pending(
         &self,
         entry: &PendingEntry,
-        bound: &super::BoundSnapshotGeneration,
+        bound: super::BoundSnapshotGeneration,
         schedule: Option<&checkpoint_store::CheckpointSchedule>,
     ) -> WriterResult<()> {
         bound
@@ -404,6 +420,19 @@ impl SnapshotMaker {
             .map_err(CheckpointWriteError::from)?;
         // The artifacts are already durable and single-linked. Atomic relocation has no
         // partially deleted canonical spool state after a crash.
+        #[cfg(windows)]
+        {
+            // The first artifact is the payload. Release its second reader too.
+            drop(bound.payload);
+            super::move_snapshot_directory_noreplace(
+                &entry.path,
+                bound.snapshot_identity,
+                &destination,
+                parent,
+                bound.artifacts,
+            )?;
+        }
+        #[cfg(not(windows))]
         std::fs::rename(&entry.path, &destination)?;
         super::sync_snapshot_directory(&directory, parent).map_err(CheckpointWriteError::from)?;
         super::sync_snapshot_directory(&bound.generations_dir, bound.generations_dir_identity)
@@ -500,7 +529,7 @@ impl SnapshotMaker {
             drop(view);
             drop(outcome);
             let schedule = self.current_checkpoint_schedule()?;
-            self.finish_pending(&entry, &bound, Some(&schedule))?;
+            self.finish_pending(&entry, bound, Some(&schedule))?;
         }
         Ok(())
     }

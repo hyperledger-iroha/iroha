@@ -12,6 +12,16 @@ import pytest
 from scripts import windows_native_consumers as runner
 
 
+def test_windows_packaging_checks_real_release_inputs():
+    workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
+    step = workflow.split("name: Exercise native CLI packaging", 1)[1].split("      - name:", 1)[0]
+    assert "if: runner.os == 'Windows'" in step
+    for check in ("check_sorafs_release_automation", "check_sorafs_release_version_map"):
+        assert f"python scripts/{check}.py\n" in step
+    for suite in ("check_sorafs_release_version_map", "sorafs_evidence_json", "release_artifact_windows"):
+        assert f"scripts/tests/{suite}_test.py" in step
+
+
 def test_manual_workflow_runs_every_consumer_group():
     workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
     checkout = workflow.split("env: &native-checkout", 1)[1].split("with:", 1)[0]
@@ -238,6 +248,12 @@ def test_native_workflow_checks_cli_library_tests_and_validates_serial_selection
     assert gas.index("unset IVM_REQUIRED_NATIVE_SHA256 IROHA_GAS_POLICY_TEST_CHILD") < gas.index("cargo test")
     assert "--test ivm_group_03 gas_bench_policy::" in gas
     assert "verify_result(GAS_BENCH_POLICY," in gas
+    producer = workflow.split("- name: Exercise producer admission", 1)[1].split("- name:", 1)[0]
+    assert producer.index("RUSTUP_TOOLCHAIN RUST_BACKTRACE RUST_LOG") < producer.index(
+        "rustup which --toolchain 1.99.1-x86_64-pc-windows-msvc rustc"
+    ) < producer.index('export PATH="${compiler%/*}:$PATH"') < producer.index(
+        "grep -Fx 'host: x86_64-pc-windows-msvc'"
+    ) < producer.index("python -m pytest")
     sdk = workflow.split("- name: Execute the actual Rust SDK", 1)[1].split("- name:", 1)[0]
     assert 'sdk_suite(windows=sys.platform == "win32")' in sdk
     assert "--lib -- " + " ".join(runner.sdk_suite(windows=True).filters) in sdk
@@ -348,6 +364,17 @@ def test_engine_requires_restart_secret_custody_and_both_continuations_but_allow
         runner.verify_result(suite, passing_transcript(names[1:]))
 
 
+def test_release_requires_both_native_cli_help_commands():
+    workflow = (runner.ROOT / ".github/workflows/sorafs-cli-release.yml").read_text(encoding="utf-8")
+    assert "1.99.1-x86_64-pc-windows-msvc" in workflow
+    case = "release_help_writes_usage_to_stdout_and_rejects_invalid_arguments"
+    for binary, target in (("sorafs_fetch", "sorafs_fetch_cli"), ("sorafs_cli", "sorafs_cli")):
+        assert f'"artifacts/sorafs-cli/{binary}${{suffix}}" --help >' in workflow
+        suite, = (s for s in runner.GROUPS["sorafs"] if s.target == ("--test", target))
+        assert suite.minimum[case] == 1
+        assert not suite.filters
+
+
 def test_windows_kubo_step_authenticates_archive_and_requires_both_real_runs():
     workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
     step = workflow.split("- name: Check real Kubo publication", 1)[1].split("- name:", 1)[0]
@@ -431,14 +458,34 @@ def test_native_persistence_and_removal_groups_require_every_windows_case():
         (core, "streaming::tests::native_snapshot_", 2),
         (core, "da::shard_cursor::tests::native_journal_", 2),
         (core, "sumeragi::artifact_read::tests::windows_path_original_", 2),
+        (core, "sumeragi::records::tests::", 24),
+        (core, "sumeragi::durable_artifact::tests::", 10),
+        (core, "sumeragi::bodies::tests::", 15),
+        (core, "sumeragi::node::replay::check::crash_tests::", 5),
+        (core, "sumeragi::node::replay::check::tests::inventory_checks_the_locked_root_and_reads_nested_namesakes", 1),
+        (core, "snapshot::checkpoint_pending::tests::", 14),
+        (core, "snapshot::checkpoint_store::tests::", 5),
+        (core, "snapshot::native_snapshot_moves_keep_exact_artifacts_and_refuse_occupied_names", 1),
+        (core, "snapshot::tests::bound_generation_rejects_same_byte_directory_substitution", 1),
+        (core, "kura::checkpoint_prefix::tests::", 11),
+        (core, "kura::tests::sidecar_physical_", 4),
         (torii, "zk_attachments::tests::exact_", 3),
     ):
         assert prefix in suite.filters
         assert suite.minimum[prefix] == count
     for name, count in (
         ("query::finalized_archive_fs::windows::tests::", 15),
+        ("sumeragi::bodies::tests::original_body_read_can_be_pruned_and_reports_only_actual_missing_source", 1),
         ("query::provider_ingest_finalized::tests::", 96),
         ("query::reputation_finalized::tests::", 68),
+        ("pipeline_gas_policy::tests::policy_and_receiver_preserve_original_scoped_resource_refusals", 1),
+        ("full_reverse_opaque_tail_and_fixed_multisig_id_geometry_are_admitted", 1),
+        ("named_descriptor_and_fixed_owner_id_geometry_are_exact_local_work", 1),
+        ("asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal", 1),
+        ("complete_asset_account_domain_scope_geometry_preserves_refusal", 1),
+        ("complete_escrow_controller_id_status_and_optional_projection_geometry_is_paid", 1),
+        ("borrowed_account_geometry_prepays_one_commitment_per_operand", 1),
+        ("full_repo_name_and_account_geometry_precedes_equal_or_unequal_keys", 1),
         ("state::tiered::geometry_attempt::tests::", 12),
         ("state::tiered::geometry_attempt::tests::native_kura_sibling_pin_allows_cold_root_startup_relabel_and_rollback", 1),
         ("state::tiered::geometry_attempt::tests::preparation_refuses_moving_a_configured_root_or_its_ancestor", 1),
@@ -493,13 +540,50 @@ def test_daemon_requires_portable_device_resolution_and_bounded_log_drain():
 
 def test_daemon_requires_credential_and_signer_checks_independently_of_symlink_privilege():
     daemon, = (suite for suite in runner.GROUPS["services"] if suite.package == "irohad_lib")
-    assert daemon.minimum["runtime_credential::tests::"] == 5
+    assert daemon.minimum["runtime_credential::tests::"] == 6
     for case in (
+        "runtime_credential::tests::credential_fixtures_keep_independent_private_stores",
         "runtime_credential_requires_an_absolute_single_link_file",
         "windows_runtime_credential_rejects_inherited_access_and_competing_writers",
         "windows_native_signer_refuses_inherited_dacl_and_competing_writer",
         "windows_native_signer_refuses_symlink_to_valid_credential",
     ):
+        assert daemon.minimum[case] == 1
+
+
+def test_network_requires_durable_soranet_revocations_and_replay_protection():
+    crypto, = (suite for suite in runner.GROUPS["network"] if suite.package == "iroha_crypto")
+    for prefix, case in (
+        ("pow", "revocation_store_materializes_empty_ledger_on_load"),
+        ("pow", "revocation_store_high_watermark_prevents_clock_rollback_replay"),
+        ("pow", "revocation_store_rejects_concurrent_ledger_owner"),
+        ("pow", "raw_ticket_revocation_rejects_replay_and_persists"),
+        ("replay_lock", "ledger_lock_reserves_its_live_sidecar_name"),
+        ("token", "persistent_store_blocks_replay_after_restart"),
+    ):
+        assert any(f"soranet::{prefix}::tests::{case}".startswith(f) for f in crypto.filters)
+        assert crypto.minimum[case] == 1
+    assert "soranet::snapshot_file::" in crypto.filters
+    assert crypto.minimum["soranet::snapshot_file::windows::tests::"] == 4
+    assert "soranet::replay::tests::" in crypto.filters
+
+
+def test_daemon_requires_offline_checks_including_both_live_store_refusals():
+    daemon, = (suite for suite in runner.GROUPS["services"] if suite.package == "irohad_lib")
+    for prefix, count, action in (
+        ("compatibility_probe::tests::", 9, "storage"),
+        ("replay_check::tests::", 12, "replay"),
+    ):
+        assert prefix in daemon.filters
+        assert daemon.minimum[prefix] == count
+        assert daemon.minimum[f"check_{action}_refuses_a_store_owned_by_a_running_node"] == 1
+    assert daemon.minimum["inventory_keeps_empty_locked_files_and_complete_nonempty_bytes"] == 1
+    assert daemon.minimum["soracloud_runtime::tests::windows_inrou_egress_"] == 4
+    for case in (
+        "read_json_optional_treats_only_a_missing_file_as_absent",
+        "startup_rejects_invalid_persisted_snapshot_before_returning_handle",
+    ):
+        assert f"soracloud_runtime::tests::{case}" in daemon.filters
         assert daemon.minimum[case] == 1
 
 
@@ -523,11 +607,63 @@ def test_daemon_requires_all_portable_receipt_tests_including_lock_and_process_c
             runner.verify_result(suite, passing_transcript(names).replace(missing, "replacement"))
 
 
+@pytest.mark.parametrize(("package", "prefix", "count", "case"), [
+    ("iroha_core", "query::stream_token_gateway::storage::tests::", 10,
+     "gateway_storage_missing_or_rolled_back_heads_cannot_hide_retained_history"),
+    ("iroha_core", "query::stream_token_gateway::observation::tests::", 23,
+     "serving_consumption_rechecks_durable_qc_even_without_state_publication"),
+    ("iroha_torii", "sorafs::token::tests::", 33,
+     "cancelled_account_worker_recovers_one_exact_receipt_with_fresh_observations"),
+    ("iroha_torii", "sorafs::stream_token_admission::tests::", 21,
+     "callback_crash_retains_row_for_exact_restart_replay"),
+    ("iroha_torii", "sorafs::api::advert_tests::storage_token_", 14,
+     "storage_token_runtime_signer_failures_are_payload_free_and_fail_closed"),
+    ("iroha_torii", "sorafs::api::advert_tests::car_route_", 7,
+     "car_route_current_custody_cutoff_excludes_revoked_unavailable_stale_and_wrong_phase"),
+    ("irohad_lib", "signer_operation::stream_token::native::tests::", 32,
+     "native_software_issue_and_recovery_execute_exact_signed_queue_operations"),
+    ("irohad_lib", "sorafs_stream_token_gateway_runtime::native::tests::", 15,
+     "native_gateway_provider_executes_real_admission_ack_serving_and_release_under_one_deadline"),
+])
+def test_native_stream_token_owners_require_recovery_and_custody_cases(package, prefix, count, case):
+    owner, = (s for s in runner.GROUPS["core"] + runner.GROUPS["services"] if s.package == package)
+    assert any(prefix.startswith(selector) for selector in owner.filters)
+    assert owner.minimum[prefix] == count
+    assert owner.minimum[case] == 1
+    focused = runner.Suite(package, (prefix,), minimum={key: owner.minimum[key] for key in (prefix, case)})
+    module = prefix.rsplit("::", 1)[0]
+    names = [f"{module}::{case}", *(f"{prefix}other_{i}" for i in range(count - 1))]
+    assert runner.verify_result(focused, passing_transcript(names)) == count
+    with pytest.raises(ValueError, match=case):
+        runner.verify_result(focused, passing_transcript([prefix + "replacement", *names[1:]]))
+    with pytest.raises(ValueError, match="missing required passes"):
+        runner.verify_result(focused, passing_transcript(names[:-1]))
+
+
+def test_torii_issuer_expected_panic_counts_once_only_on_a_libtest_pass():
+    torii, = (s for s in runner.GROUPS["services"] if s.package == "iroha_torii")
+    case = "sorafs::stream_token_runtime::tests::enabled_issuer_requires_operator_signatures"
+    assert any(case.startswith(selector) for selector in torii.filters)
+    assert torii.minimum[case] == 1
+    focused = runner.Suite(torii.package, (case,))
+    output = passing_transcript(["before", case + " - should panic", "after"])
+    assert runner.verify_result(focused, output) == 3
+    for bad in (
+        output.replace("should panic ... ok", "should panic ... FAILED"),
+        output.replace("should panic", "unexpected panic"),
+        output.replace("before", case),
+    ):
+        with pytest.raises(ValueError):
+            runner.verify_result(focused, bad)
+
+
 def test_node_requires_root_walk_checkpointed_publication_and_ingest_leases():
     suite, = (s for s in runner.GROUPS["sorafs"] if s.package == "sorafs_node" and s.target == ("--lib",))
     for case in (
         "windows_root_walk_allows_unrelated_sibling_changes",
         "windows_root_walk_rejects_indirect_parent_of_the_same_directory",
+        "retained_directory_retries_only_transient_metadata_races_on_the_same_handle",
+        "two_slot_open_create_is_concurrent_and_canonical_wins",
         "source_loader_accepts_checkpointed_full_history_from_real_publisher",
         "slow_fetch_renews_the_source_lease_until_atomic_storage_finishes",
         "missed_renewal_expires_the_claim_before_fetch_can_finish",
