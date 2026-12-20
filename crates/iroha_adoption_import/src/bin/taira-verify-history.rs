@@ -1,6 +1,7 @@
 //! Audit a contiguous Taira adoption export against an independently selected
 //! header and execution result. No snapshot, signature or runtime is produced.
-//! Inputs are public, read-only files. The optional encoding mode verifies
+//! Migration mode also consumes private local receipt and inventory exports.
+//! The optional encoding mode verifies
 //! a full successor from a separate source before writing a new, offline pin
 //! file. The operator commissions it separately. No voting height is selected.
 
@@ -18,6 +19,8 @@ use iroha_data_model::sumeragi_finality::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+#[path = "taira-verify-history/migration.rs"]
+mod migration;
 const LIMIT: usize = MAX_FINALITY_BLOCK_BYTES + 1024 * 1024;
 
 fn proof(root: &Path, height: u64) -> Result<SumeragiFinalityProof> {
@@ -159,6 +162,11 @@ fn digest(value: &str) -> Result<[u8; 32]> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [flag, rest @ ..] = args.as_slice()
+        && flag == "--migration"
+    {
+        return migration::run(rest);
+    }
     let usage = "usage: taira-verify-history DIRECTORY HEIGHT BLOCK_HASH_HEX RESULT_HEX [--encoding-boundary FOUNDATION_HEIGHT FOUNDATION_HASH CURRENT_DIRECTORY CURRENT_HASH CURRENT_RESULT NEW_FILE]";
     let [root, height, hash, result, options @ ..] = args.as_slice() else {
         return Err(usage.into());

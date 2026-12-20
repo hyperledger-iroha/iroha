@@ -69,6 +69,7 @@ use self::predecessor::{
 
 pub mod issued_assets;
 pub mod predecessor;
+pub mod retained_history;
 pub mod sora2_claim;
 pub mod taira_parliament;
 pub mod xor_balances;

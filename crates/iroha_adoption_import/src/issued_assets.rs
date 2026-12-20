@@ -15,6 +15,8 @@ use thiserror::Error;
 
 use crate::AccountTable;
 
+pub mod migration;
+
 /// Monetary fields read from the definition independently of the holdings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuedDefinition<Owner> {
