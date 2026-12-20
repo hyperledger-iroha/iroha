@@ -1282,7 +1282,7 @@ fn two_withholders_require_real_spares_and_do_not_create_a_ban() {
             .map(|s| s.record.peer_id.public_key().clone())
             .collect::<Vec<_>>();
         let proposed = source
-            .select_excluding(network(), 0, [8; 32], 21, 30, &missing)
+            .select_excluding(network(), 0, [8; 32], 21, 30, None, &missing)
             .unwrap();
         assert_eq!(proposed.seats().len(), if pool == 9 { 7 } else { 4 });
         assert!(

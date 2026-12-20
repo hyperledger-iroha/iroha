@@ -396,8 +396,7 @@ fn ivm_manifest_matching_abi_hash_accepted_at_admission() {
     .expect("register exact contract manifest");
     // The lifecycle binding creates the protocol subject. Ordinary account registration
     // cannot create a contract subject under authenticated genesis.
-    stx1.world
-        .bind_inactive_contract_subject_for_testing(contract_address.clone(), account_id.clone());
+    bind_inactive_subject(&mut stx1, &contract_address, &account_id);
     iroha_data_model::isi::smart_contract_code::ActivateContractInstance {
         contract_address: contract_address.clone(),
         expected_revision: 1,

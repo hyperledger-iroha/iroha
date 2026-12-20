@@ -471,8 +471,8 @@ fn measured_candidate_source_frames_keep_exact_intrinsic_and_obligation_bounds()
     use iroha_primitives::bigint::BigInt;
     let mut maximum = [0xff; 64];
     maximum[63] = 0x7f;
-    for (members, count, account_bytes, input_bytes, statement_bytes) in
-        [(1, 16, 98, 547_248, 24_941), (16, 1, 98, 34_203, 1_796)]
+    for (members, count, input_bytes, statement_bytes) in
+        [(1, 16, 547_248, 24_941), (16, 1, 34_203, 1_796)]
     {
         let from = candidate_controller(members, 17);
         let to = candidate_controller(members, 23);
