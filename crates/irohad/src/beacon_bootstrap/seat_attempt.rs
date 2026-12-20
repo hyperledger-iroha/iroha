@@ -17,6 +17,9 @@ pub(super) struct SeatDkgAttemptPreparation<'a> {
     pub(super) roster: &'a [PeerId],
     pub(super) signer_index: u16,
     pub(super) signer: KeyPair,
+    /// The seat's custody root for this session's period. Generation derives
+    /// every secret from it; there is no path that draws them from an RNG.
+    pub(super) custody_root: DkgCustodyRootV1,
     pub(super) public_input: File,
     pub(super) finality_input: File,
     pub(super) clock: NativeJournalCursor,
@@ -32,6 +35,7 @@ use input::{FrameInput, FrameReadError};
 use iroha_allocation::{
     AllocationBudget, AllocationRefusal, ChargedBuffer, PrepaidBufferError, RetainedPayload,
 };
+use iroha_crypto::threshold_bls::custody::DkgCustodyRootV1;
 use iroha_core::beacon::{
     AuthenticatedGlobalBeaconDkgAttemptV1, GlobalBeaconAggregateOwnerV1,
     GlobalThresholdBeaconInputErrorV1, LocalGlobalThresholdBeaconDkgSeatV1,
@@ -363,6 +367,9 @@ pub struct SeatDkgAttempt {
     provider_handle: ChargedBuffer<u8>,
     provider_revision: u64,
     signer: KeyPair,
+    /// Taken once, by generation; a restored attempt restores its sealed
+    /// checkpoint instead and drops the root unused.
+    custody_root: Option<DkgCustodyRootV1>,
     signer_index: u16,
     session: GlobalThresholdBeaconDkgSessionV1,
     input_bounds: [usize; 3],
@@ -382,6 +389,7 @@ impl SeatDkgAttempt {
             roster,
             signer_index,
             signer,
+            custody_root,
             public_input,
             finality_input,
             clock,
@@ -584,6 +592,7 @@ impl SeatDkgAttempt {
             provider_handle: handle,
             provider_revision,
             signer,
+            custody_root: Some(custody_root),
             signer_index,
             session,
             input_bounds,
@@ -1369,8 +1378,9 @@ impl SeatDkgAttempt {
     #[inline(never)]
     fn generate_claimed_seat(&mut self) -> std::result::Result<(), AttemptError> {
         let prepared = self.prepared.take().ok_or(AttemptError::Phase)?;
+        let root = self.custody_root.take().ok_or(AttemptError::Phase)?;
         self.phase = Phase::Terminal;
-        self.local = Some(prepared.generate(&self.signer)?);
+        self.local = Some(prepared.generate_derived(&self.signer, &root)?);
         self.phase = Phase::Generated;
         Ok(())
     }

@@ -373,6 +373,10 @@ pub(super) fn provision_genesis_seat_command(
     if signer.public_key() != roster[usize::from(signer_index - 1)].public_key() {
         return Err(Error::InvalidCustody);
     }
+    // The custody root of this session's period, from the same external
+    // custody as the consensus key. Every secret of the seat derives from it.
+    let custody_root = crate::taira_runtime_signer::load_inherited_global_beacon_custody_root()
+        .map_err(|_| Error::InvalidCustody)?;
     let handle = &request.provider_handles[usize::from(signer_index - 1)];
     // SAFETY: distinct inherited FIFO sources were validated above and are
     // moved once, never duplicated or reacquired on a retained attempt retry.
@@ -381,6 +385,7 @@ pub(super) fn provision_genesis_seat_command(
         roster: &roster,
         signer_index,
         signer,
+        custody_root,
         public_input: unsafe { File::from_raw_fd(public_fd) },
         finality_input: unsafe { File::from_raw_fd(finality_fd) },
         clock: verifier,

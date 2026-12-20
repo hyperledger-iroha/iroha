@@ -648,9 +648,12 @@ their separate authenticated evidence; an all-edge receipt is not activation.
 
 A beacon seat holds one long-term secret besides its consensus key: a 32-byte
 custody root, generated and held by the same external custody and selected by
-that custody for the seat's current period. Every secret of a seat's DKG
-attempt is a function of the root, the 186-byte canonical session encoding `S`
-and the seat index, with
+that custody for the seat's current period. `irohad` receives it only on the
+inherited descriptor 199 (`TAIRA_GLOBAL_BEACON_CUSTODY_ROOT_FD_V1`): exactly 32
+bytes, not all zero, in one regular file of mode `0600` with a single link,
+owned by the daemon's user. The daemon never writes it. Every secret of a
+seat's DKG attempt is a function of the root, the 186-byte canonical session
+encoding `S` and the seat index, with
 `L = "iroha.global-threshold-beacon."` and `BEn(x)` the `n`-byte big-endian
 encoding of `x`:
 

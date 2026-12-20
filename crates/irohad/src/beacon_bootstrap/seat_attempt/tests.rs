@@ -37,6 +37,15 @@ fn identities() -> (GlobalThresholdBeaconDkgSessionV1, Vec<KeyPair>, Vec<PeerId>
         roster,
     )
 }
+/// The custody root of seat `index` in these tests: fixed, so an attempt
+/// prepared again in a fresh directory derives the same seat.
+pub(super) fn custody_root(index: u16) -> DkgCustodyRootV1 {
+    let [high, low] = index.to_be_bytes();
+    let mut root = zeroize::Zeroizing::new([0x5c_u8; 32]);
+    root[30] = high;
+    root[31] = low;
+    DkgCustodyRootV1::from_bytes(root).unwrap()
+}
 pub(super) fn root() -> (tempfile::TempDir, PathBuf) {
     let temporary = tempfile::Builder::new()
         .prefix(".retained-attempt-")
@@ -118,6 +127,7 @@ pub(super) fn prepare_with_sources(
         roster: &roster,
         signer_index: 1,
         signer: keys[0].clone(),
+        custody_root: custody_root(1),
         public_input: public_read,
         finality_input: finality_read,
         clock,
@@ -502,4 +512,30 @@ fn original_dealer_retirement_waits_for_complete_durable_delivery_publication() 
     drop(peers);
     drop(attempt);
     assert_eq!(budget.reserved_bytes(), 0);
+}
+
+/// Generation is reachable only in its derived form. Two attempts prepared in
+/// fresh attempt directories with the same custody root, as after a whole-disk
+/// restore that lost every checkpoint, publish the same recipient key and
+/// dealer commitment; generation from an RNG would publish other rows. The
+/// source of this module also names no RNG generation call.
+#[test]
+fn fresh_attempt_directories_on_one_custody_root_publish_identical_rows() {
+    let budget = AllocationBudget::new(512 * 1024 * 1024);
+    let mut rows = Vec::new();
+    for _ in 0..2 {
+        let (_directory, path) = root();
+        let (mut attempt, _writes) = prepare(&path, &budget).unwrap();
+        for expected in [Phase::Claimed, Phase::GenerationIntentDurable, Phase::Generated] {
+            attempt.step().unwrap();
+            assert_eq!(attempt.phase, expected);
+        }
+        assert!(attempt.custody_root.is_none(), "generation consumes the root");
+        let (recipient, dealer) = attempt.local.as_ref().unwrap().publication();
+        rows.push((recipient.clone(), dealer.clone()));
+    }
+    assert_eq!(rows[0], rows[1]);
+    let source = include_str!("../seat_attempt.rs");
+    assert!(source.contains(".generate_derived(&self.signer, &root)"));
+    assert!(!source.contains(".generate(&self.signer)"));
 }

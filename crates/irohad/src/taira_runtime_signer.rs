@@ -75,6 +75,13 @@ fn invocation_does_not_start_a_node(argument: &OsStr) -> bool {
 pub const TAIRA_RUNTIME_SIGNER_FD_V1: RawFd = 198;
 /// Fixed inherited descriptor containing the configured global-beacon credential.
 pub const TAIRA_GLOBAL_BEACON_CREDENTIAL_FD_V1: RawFd = 200;
+/// Fixed inherited descriptor containing the global-beacon custody root of the
+/// seat's current custody period. The external custody that holds the consensus
+/// key generates, holds and selects the root by period; the daemon only
+/// receives it, derives the seat's DKG secrets from it and never stores it.
+pub const TAIRA_GLOBAL_BEACON_CUSTODY_ROOT_FD_V1: RawFd = 199;
+/// Exact byte length of the inherited global-beacon custody root record.
+pub const TAIRA_GLOBAL_BEACON_CUSTODY_ROOT_BYTES_V1: u64 = 32;
 /// Exact adapter/public-policy revision of the first-release Taira signer.
 pub const TAIRA_RUNTIME_SIGNER_REVISION_V1: u64 = 1;
 /// Exact byte length of one canonical Ed25519 private multihash plus newline.
@@ -530,7 +537,9 @@ pub(crate) fn take_inherited_private_file(
 ) -> Result<File, TairaRuntimeSignerErrorV1> {
     if !matches!(
         descriptor,
-        TAIRA_RUNTIME_SIGNER_FD_V1 | TAIRA_GLOBAL_BEACON_CREDENTIAL_FD_V1
+        TAIRA_RUNTIME_SIGNER_FD_V1
+            | TAIRA_GLOBAL_BEACON_CUSTODY_ROOT_FD_V1
+            | TAIRA_GLOBAL_BEACON_CREDENTIAL_FD_V1
     ) {
         return Err(TairaRuntimeSignerErrorV1::UntrustedDescriptor);
     }
@@ -597,6 +606,25 @@ fn load_inherited_global_beacon_signer(
         network_id,
         configured,
         budget,
+    )
+}
+
+/// Consume the inherited global-beacon custody root: exactly 32 bytes in one
+/// owner-only regular file, not all zero.
+pub(crate) fn load_inherited_global_beacon_custody_root()
+-> Result<iroha_crypto::threshold_bls::custody::DkgCustodyRootV1, TairaRuntimeSignerErrorV1> {
+    load_private_record_from_file(
+        take_inherited_private_file(TAIRA_GLOBAL_BEACON_CUSTODY_ROOT_FD_V1)?,
+        TAIRA_GLOBAL_BEACON_CUSTODY_ROOT_BYTES_V1,
+        |bytes| {
+            let mut root = zeroize::Zeroizing::new([0_u8; 32]);
+            if bytes.len() != root.len() {
+                return Err(TairaRuntimeSignerErrorV1::InvalidKey);
+            }
+            root.copy_from_slice(bytes);
+            iroha_crypto::threshold_bls::custody::DkgCustodyRootV1::from_bytes(root)
+                .map_err(|_| TairaRuntimeSignerErrorV1::InvalidKey)
+        },
     )
 }
 

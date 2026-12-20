@@ -198,6 +198,10 @@ pub(super) fn provision_rotation_seat_command(
     if signer.public_key() != roster[usize::from(signer_index - 1)].public_key() {
         return Err(Error::InvalidCustody);
     }
+    // The custody root of this session's period, from the same external
+    // custody as the consensus key. Every secret of the seat derives from it.
+    let custody_root = crate::taira_runtime_signer::load_inherited_global_beacon_custody_root()
+        .map_err(|_| Error::InvalidCustody)?;
     let verifier = rotation_phase_verifier(proof, &evidence, budget)?;
     let authority =
         iroha_core::beacon::AuthenticatedGlobalBeaconDkgAttemptV1::rotation(&selected, &verifier)?;
@@ -211,6 +215,7 @@ pub(super) fn provision_rotation_seat_command(
         roster: &roster,
         signer_index,
         signer,
+        custody_root,
         public_input: unsafe { File::from_raw_fd(public_fd) },
         finality_input: unsafe { File::from_raw_fd(finality_fd) },
         clock: verifier,

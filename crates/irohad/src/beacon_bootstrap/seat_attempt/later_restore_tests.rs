@@ -566,6 +566,7 @@ fn fresh_four_and_maximum_committee_claim_uses_genuine_producer_owners_without_r
             roster: &roster,
             signer_index: count,
             signer: source.validator_keys[usize::from(count - 1)].clone(),
+            custody_root: super::tests::custody_root(count),
             public_input: File::from(public_read),
             finality_input: File::from(finality_read),
             clock,
