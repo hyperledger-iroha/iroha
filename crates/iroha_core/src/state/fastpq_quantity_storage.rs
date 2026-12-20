@@ -1,6 +1,6 @@
 //! Transaction-local raw quantity write detection around the original MV journal.
 //!
-//! The value journal keeps up to three existing rows private. Each read
+//! The value journal keeps up to four existing rows private. Each read
 //! sees their current value, including readback by a later fee instruction. Every raw mutable lease,
 //! insert and remove latches refusal independently of an enclosing callback.
 //! Only the sibling quantity owner can use the separate typed write methods.
@@ -426,6 +426,60 @@ mod tests {
             .unwrap();
         assert!(transaction.has_raw_write());
         assert_eq!(transaction.get(&id), Some(&definition));
+    }
+
+    #[test]
+    fn ordered_permits_survive_repeated_debits_and_a_separate_fee_recipient() {
+        let (id, _) = definition();
+        let fee = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("quantity-write-owner", "universal").unwrap(),
+            "fee".parse().unwrap(),
+        );
+        let keys = [
+            AssetId::of(id.clone(), ALICE_ID.clone()),
+            AssetId::of(id, BOB_ID.clone()),
+            AssetId::of(fee.clone(), ALICE_ID.clone()),
+            AssetId::of(fee, BOB_ID.clone()),
+        ];
+        for count in [3, 4] {
+            for apply in [false, true] {
+                let value = |n: u32| AssetValue::new(Quantity::from(n));
+                let storage = Storage::from_iter(keys.iter().cloned().map(|k| (k, value(10))));
+                let mut block = storage.block();
+                let mut tx = QuantityStorageTransaction::new(block.value_transaction());
+                let edits = [(0, 10, 9), (1, 10, 11), (2, 10, 8), (0, 9, 7), (3, 10, 12)];
+                let ordered = &edits[..count + 1];
+                let mut plan = QuantityWritePlan::new(
+                    ordered
+                        .iter()
+                        .map(|&(i, before, after)| {
+                            expected(QuantityWriteKey::Balance(keys[i].clone()), before, after)
+                        })
+                        .collect(),
+                    ordered.len(),
+                )
+                .unwrap();
+                for &(i, before, after) in ordered {
+                    assert_eq!(tx.get(&keys[i]), Some(&value(before)));
+                    tx.replace_present_balance(&keys[i], value(after), Some(&mut plan))
+                        .unwrap();
+                    assert_eq!(tx.get_before_transaction(&keys[i]), Some(&value(10)));
+                }
+                assert_eq!(tx.touched_entries().count(), count);
+                plan.finish().unwrap();
+                assert!(!tx.has_raw_write());
+                if apply {
+                    tx.apply();
+                } else {
+                    drop(tx);
+                }
+                for (i, after) in [7, 11, 8, 12].into_iter().enumerate() {
+                    let expected = if apply && i < count { after } else { 10 };
+                    assert_eq!(block.get(&keys[i]), Some(&value(expected)));
+                    assert_eq!(block.get_before_block(&keys[i]), Some(&value(10)));
+                }
+            }
+        }
     }
 
     #[test]

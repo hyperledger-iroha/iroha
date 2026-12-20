@@ -3472,6 +3472,12 @@ fn run_network_qualification(scenario: QualificationScenario) -> Result<()> {
     })
 }
 
+// A single SCCP rotation spans multiple real one-hour epochs. Queue these
+// scenarios before starting their runtimes so one scenario cannot exhaust
+// another's network permit deadline while holding the same process's slot.
+#[cfg(unix)]
+static COMMITTEE_SCENARIO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Own one named, explicitly sized thread and runtime for a real-peer qualification.
 #[cfg(unix)]
 fn run_on_qualification_runtime<F>(
@@ -3482,6 +3488,7 @@ where
     F: Future<Output = Result<()>>,
 {
     const NETWORK_STACK_BYTES: usize = 32 * 1024 * 1024;
+    let scenario = COMMITTEE_SCENARIO.lock().expect("committee scenario lock");
     let handle = std::thread::Builder::new()
         .name(name.to_owned())
         .stack_size(NETWORK_STACK_BYTES)
@@ -3495,10 +3502,25 @@ where
                 .block_on(qualification())
         })
         .wrap_err("start the NPoS qualification test thread")?;
-    match handle.join() {
+    let outcome = handle.join();
+    // Release before propagating a worker panic to the test harness.
+    drop(scenario);
+    match outcome {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn committee_runtime_owns_the_scenario_slot_before_network_startup() -> Result<()> {
+    run_on_qualification_runtime("committee-slot", || async {
+        assert!(matches!(
+            COMMITTEE_SCENARIO.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        Ok(())
+    })
 }
 
 #[test]

@@ -307,7 +307,12 @@ A same-source daemon, the full-World disclosure containment gate and privileged
 bank roles are prerequisites. This source candidate is not network qualification
 or G3 State-proof readiness.
 
-The `sumeragi_npos_committee_transition` staking cases cover validator exits,
+The `sumeragi_npos_committee_transition` binary queues its live committee
+scenarios before network startup. The SCCP rotation spans real one-hour epochs.
+Waiting for another scenario in this binary does not consume the permit timeout
+for contention with other processes. Each scenario keeps its own deadlines.
+
+The staking cases cover validator exits,
 a finality-owned slash and withdrawals on actual peers. Every genesis signs a
 staking policy with a slash sink distinct from the stake escrow and a one-tenth
 slash fraction. Evidence has no HTTP, CLI or instruction entry, so the fixture
@@ -315,7 +320,10 @@ acts as the offending validator's operator: it stops one separately running,
 never-seated candidate process, runs the unchanged P2P stack under that
 process's own transport identity and configuration, and delivers to every other
 current voter two Prepare votes for the next uncommitted height, both signed
-with the offender's real consensus key. No daemon has a fault control.
+with the offender's real consensus key. The fixture signs once. It resends the
+same frames only to witnesses still in the vote window that have yet to report
+the conflict. The restarted candidate must serve HTTP using its retained
+genesis before the fixture proceeds. No daemon has a fault control.
 
 - `double_signing_voter_is_slashed_to_the_signed_sink_after_the_signed_delay`
   uses five processes (four bonded genesis voters and one candidate) and needs

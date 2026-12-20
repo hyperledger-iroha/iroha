@@ -65,6 +65,50 @@ fn string_destination_refusal_preserves_original_cause_and_logical_priority() {
 }
 
 #[test]
+fn string_refusals_preserve_plain_and_escaped_cursor_positions() {
+    for (input, position) in [(r#"  "雪"!"#, 7), (r#"  "\u96ea"!"#, 3)] {
+        let mut parser = Parser::new(input);
+        let result = parser.parse_string_with_buffer(|length| {
+            assert_eq!(length, "雪".len());
+            Err::<Vec<u8>, _>(Failure::Original(17))
+        });
+        assert!(matches!(result, Err(Failure::Original(17))));
+        assert_eq!(parser.position(), position);
+    }
+}
+
+#[test]
+fn visitors_keep_pending_values_and_exact_delimiter_positions() {
+    let mut parser = Parser::new(r#"{"n":1, "m":2}!"#);
+    let mut map = MapVisitor::new(&mut parser).unwrap();
+    assert_eq!(map.next_key().unwrap().unwrap().as_str(), "n");
+    // A callback that consumes nothing cannot advance the object.
+    assert!(matches!(
+        map.parse_value_with_parser(|_| Ok(())),
+        Err(Error::ExpectedCommaOrObjectEnd { byte: 5, .. })
+    ));
+    assert!(map.next_key().is_err());
+    map.skip_value().unwrap();
+    assert_eq!(map.parser().input_from_pos(), r#" "m":2}!"#);
+    assert_eq!(map.next_entry::<u64>().unwrap(), Some(("m".into(), 2)));
+    assert!(map.is_finished());
+    map.finish().unwrap();
+    assert_eq!(parser.input_from_pos(), "!");
+
+    let mut parser = Parser::new("[1, \n 2]");
+    let mut seq = SeqVisitor::new(&mut parser).unwrap();
+    seq.skip_element().unwrap();
+    assert_eq!(seq.parser().input_from_pos(), " \n 2]");
+    // Consuming the closing bracket inside the callback leaves no delimiter.
+    let result = seq.next_element_with_parser_typed(|p| {
+        p.parse_u64()?;
+        p.expect(b']')
+    });
+    assert!(matches!(result, Err(Error::UnexpectedEof { byte: 8, .. })));
+    assert!(!seq.is_finished());
+}
+
+#[test]
 fn typed_object_and_sequence_callbacks_preserve_refusal_count_and_delimiters() {
     let mut parser = Parser::new(r#"{"value":[1,2]}"#);
     let mut map = MapVisitor::new(&mut parser).unwrap();

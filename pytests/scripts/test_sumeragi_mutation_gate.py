@@ -270,15 +270,21 @@ def test_ms59_requires_both_original_signing_refusals(monkeypatch, tmp_path, def
         assert result["named"]["causal_failures"] == dict.fromkeys(names, True)
 
 
-@pytest.mark.parametrize("platform,unlink,identity,sync", [
-    ("unix", "unlinkat(", "before.identity", "self.current().sync()?"),
-    ("windows", "FileDispositionInfo,", "before.0.id", "sync_directory_metadata("),
+@pytest.mark.parametrize("platform,unlinks,identity,sync", [
+    ("unix", ("unlinkat(",), "before.identity", "self.current().sync()?"),
+    # A single-link public file retires its name with POSIX disposition; every
+    # other admitted file takes the ordinary delete-pending disposition.
+    ("windows", ("FileDispositionInfoEx,\n", "custody_io::dispose(&file)?"),
+     "before.0.id", "sync_directory_metadata("),
 ])
-def test_release_notifies_the_original_reader_before_native_sync(platform, unlink, identity, sync):
+def test_release_notifies_the_original_reader_before_native_sync(platform, unlinks, identity, sync):
     """Pin the fault boundary on both native paths, including the non-host target."""
     native = named_rust_function(
         (ROOT / f"crates/iroha_fs/src/{platform}.rs").read_text(), "remove_file_native")
-    assert native.index(unlink) < native.index(f"removed({identity})?") < native.index(sync)
+    notified = native.index(f"removed({identity})?")
+    for unlink in unlinks:
+        assert native.rindex(unlink) < notified, unlink
+    assert notified < native.index(sync)
     release = named_rust_function(
         (ROOT / "crates/iroha_core/src/sumeragi/bodies.rs").read_text(), "release")
     assert (release.index("directory.remove_regular_observed(")
@@ -4804,14 +4810,31 @@ def test_detached_native_amx_source_has_exact_transfer_mutation_and_control():
     assert 'all(test, sumeragi_core_mutation = "HC182")' in transfer
     assert "source.bytes = None;" in transfer
     assert transfer.index("source.acquire_bytes()?") < transfer.index("self.source.take()")
-    body = (source / "sumeragi/amx/proof_tests.rs").read_text().split("fn " + name + "(", 1)[1].split("#[test]", 1)[0]
+    proof_tests = (source / "sumeragi/amx/proof_tests.rs").read_text()
+    body = proof_tests.split("fn " + name + "(", 1)[1].split("#[test]", 1)[0]
+    # The original name is challenged while the detached source holds the file:
+    # Unix replaces it under the open descriptor, Windows refuses both mutations.
+    challenge = re.sub(r"\s+", "", named_rust_function(proof_tests, "challenge_pinned_archive"))
+    unix, windows = challenge.split("#[cfg(windows)]", 1)
+    windows, restore = windows.split("move||", 1)
+    assert unix.index("#[cfg(not(windows))]") < unix.index(
+        "fs::rename(archive,&retained_path).unwrap();") < unix.index(
+        "fs::write(archive,replacement).unwrap();")
+    for refusal in ["fs::rename(archive,&retained_path).unwrap_err().raw_os_error(),Some(32)",
+                    "fs::write(archive,replacement).unwrap_err().raw_os_error(),Some(32)",
+                    "assert_eq!(fs::read(archive).unwrap(),original);"]:
+        assert refusal in windows, refusal
+    assert restore.index("#[cfg(not(windows))]") < restore.index(
+        "fs::rename(&retained_path,archive).unwrap();") < restore.index(
+        "assert_eq!(fs::read(archive).unwrap(),original);")
     for obligation in ["detached AMX source must retain the exact acquired frame",
                        "drop(read)", "drop(view)", "owned.complete().unwrap_err()",
                        "detach must not retire original prefix or source charges inside the State borrow",
                        "NativeAmxRecordProofErrorV1::Admission(actual)",
                        "AllocationRefusal::Capacity", "budget.try_reserve_bytes(*requested_bytes)",
                        "owned.acquired_frame().unwrap().as_ptr()", "proof.belongs_to(&budget)",
-                       "!proof.belongs_to(&foreign)", "fs::rename(&archive, &retained_path)",
+                       "!proof.belongs_to(&foreign)",
+                       "let restore = challenge_pinned_archive(&archive, &original_file,", "restore();",
                        "let tracker = AmxForeignInstanceV1::new(chain.instance().0,"
                        "authenticated_genesis(chain.genesis()).map(|genesis| genesis.into_parts().0).unwrap(),"
                        "iroha_data_model::sumeragi_finality::CertifiedResultScope::TairaGlobal,).unwrap();",

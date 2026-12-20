@@ -32,6 +32,9 @@ use crate::http::{
     optional_array, optional_str, required_array, required_str,
 };
 
+mod discovery;
+pub use discovery::{DestinationReceiptCursor, DestinationReceiptPage};
+
 /// Why a hex string was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HexError {
@@ -452,8 +455,8 @@ pub enum DestinationLogDirection {
     Backward,
 }
 
-/// One bounded destination response, including its actual inclusive block range.
-/// An empty response covers the same range as a nonempty one.
+/// One bounded destination response. A pending receipt cursor means the
+/// single named block is still incomplete, including when no logs matched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DestinationLogPage {
     /// First block queried.
@@ -462,6 +465,8 @@ pub struct DestinationLogPage {
     pub through: u64,
     /// Untrusted discovery data in the order returned by the endpoint.
     pub logs: Vec<EvmLog>,
+    /// Receipt scan progress when even one block exceeded the log query limits.
+    pub receipts: Option<DestinationReceiptPage>,
 }
 
 /// Decode a published certificate for independent original-state verification.
@@ -659,14 +664,16 @@ impl EvmClient {
 
     /// Read a contiguous page from one edge of an inclusive destination range.
     ///
-    /// If the response exceeds the log count, body size or JSON decode limits,
-    /// retry the retained half under the same transport budget. At most twelve
-    /// queries reach a single block. Only the final response supplies logs.
-    /// Advance a cursor using the returned bounds, even for an empty response.
+    /// If a response exceeds the log count, byte, JSON or 16-rotation limit,
+    /// or the provider explicitly reports too many results, retry the retained
+    /// half under the same transport budget. At most twelve queries reach a
+    /// single block. If that block is still too large,
+    /// walk its receipts in transaction order. Finish any continuation with
+    /// [`Self::resume_destination_log_page`] before advancing across the block.
     ///
     /// # Errors
-    /// As [`Self::destination_logs`] for an invalid query, malformed answer or
-    /// a single block exceeding the limits. A spent poll budget ends the read.
+    /// Refuses invalid queries, inconsistent or missing receipts, malformed
+    /// answers and spent budgets. Every receipt has a transport byte limit.
     pub fn destination_log_page(
         &self,
         address: [u8; 20],
@@ -676,27 +683,31 @@ impl EvmClient {
         direction: DestinationLogDirection,
     ) -> Result<DestinationLogPage, RpcError> {
         loop {
-            match self.query_destination_logs(address, from, through, topics, from < through) {
+            match self.query_destination_logs(address, from, through, topics, true) {
                 Ok(Some(logs)) => {
-                    return Ok(DestinationLogPage {
-                        from,
-                        through,
-                        logs,
+                    // The monitor checks at most 16 installations on a pass.
+                    // Even a small response can exceed that inspection bound.
+                    let mut rotations = logs.iter().filter(|log| {
+                        log.topics.first()
+                            == Some(&iroha_sccp::v1::destination_abi::TOPIC_COMMITTEE_ROTATED)
                     });
+                    if rotations.nth(16).is_none() {
+                        return Ok(DestinationLogPage {
+                            from,
+                            through,
+                            logs,
+                            receipts: None,
+                        });
+                    }
                 }
                 Ok(None) => {}
                 // A later unavailable peer must not hide an earlier peer
                 // that could serve a smaller range. Never restart a spent poll.
-                Err(RpcError::Exhausted { failures })
-                    if from < through
-                        && failures.iter().any(|failure| {
-                            matches!(
-                                failure.error,
-                                RpcError::ResponseTooLarge { .. }
-                                    | RpcError::ResponseTooComplex { .. }
-                            )
-                        }) => {}
+                Err(error) if discovery::log_capacity_error(&error) => {}
                 Err(error) => return Err(error),
+            }
+            if from == through {
+                return self.receipt_page(address, topics, from, None, discovery::LOGS_PER_PAGE);
             }
             // The difference is bounded and computing it first also works at u64::MAX.
             let half = (through - from) / 2;
@@ -707,9 +718,8 @@ impl EvmClient {
         }
     }
 
-    // An overfull array is a signal to narrow only when the caller has a
-    // smaller range to try. Otherwise reject it inside the transport attempt
-    // so the next call moves past the endpoint that supplied it.
+    // Only paginated callers can replace an overfull answer with a smaller
+    // query or a receipt walk. Exact requests still refuse inside the attempt.
     fn query_destination_logs(
         &self,
         address: [u8; 20],

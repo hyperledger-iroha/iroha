@@ -4,6 +4,11 @@
 //! subscriptions through [`crate::collections::Collection`] and [`crate::collections::ListQuery`].
 //! Prepare drafts with [`crate::client::AccountClient::subscriptions`]. Preparing a draft never
 //! submits a transaction. Signing and submission are explicit account operations.
+//! Submit every instruction of an owner action in order in one transaction.
+//! If another action consumed its revision, obtain the current state before
+//! preparing a new draft. Trigger changes check the subscription NFT binding.
+//! Billing and usage callbacks can update the row without changing the owner
+//! revision. Review the current billing state before signing.
 
 pub use crate::client::subscriptions::{AccountSubscriptions, Subscriptions};
 use iroha_data_model::{asset::AssetDefinitionId, nft::NftId, trigger::TriggerId};
@@ -106,7 +111,7 @@ pub enum SubscriptionDraftOperation {
 /// Decoded unsigned draft bound to its account, network, operation and resources.
 ///
 /// This is a preparation result, never a submission receipt. Instruction drafts
-/// retain the server's executable programs for explicit review before signing.
+/// verify each registered billing or usage trigger's complete IVM program.
 #[derive(Clone, Debug, norito::derive::JsonSerialize)]
 pub struct SubscriptionDraft {
     network_id: iroha_data_model::NetworkId,

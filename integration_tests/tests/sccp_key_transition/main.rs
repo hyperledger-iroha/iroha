@@ -799,22 +799,7 @@ async fn run_key_change() -> Result<()> {
 #[cfg(unix)]
 fn actual_native_key_change_rotates_sccp_four_to_seven() -> Result<()> {
     let _descriptor_slots = iroha_test_network::reserve_disposable_ceremony_descriptors()?;
-    const STACK: usize = 32 * 1024 * 1024;
-    let worker = std::thread::Builder::new()
-        .name(SCENARIO.to_owned())
-        .stack_size(STACK)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .thread_stack_size(STACK)
-                .enable_all()
-                .build()?
-                .block_on(run_key_change())
-        })?;
-    match worker.join() {
-        Ok(result) => result,
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
+    run_on_qualification_runtime(SCENARIO, run_key_change)
 }
 
 #[test]

@@ -19,9 +19,10 @@ use iroha_sccp::{
     },
 };
 use iroha_sccp_rpc::{
+    RpcError,
     evm::{
-        BlockId, BlockTag, DestinationLogDirection, EvmCallRequest, EvmLog,
-        MAX_DESTINATION_LOG_BLOCKS, decode_certificate,
+        BlockId, BlockTag, DestinationLogDirection, DestinationLogPage, DestinationReceiptCursor,
+        EvmCallRequest, EvmLog, MAX_DESTINATION_LOG_BLOCKS, decode_certificate,
     },
     ton::AccountId as TonAccount,
 };
@@ -30,6 +31,8 @@ use super::*;
 
 const SCAN_PAGE: usize = 64;
 const EVM_RECHECK_BLOCKS: u64 = 64;
+/// Bound receipt requests per range even with a long or fast poll.
+const EVM_RECEIPT_PAGES: usize = 4;
 const CURSOR_POOL_BYTES: usize = 8 << 20;
 const SOURCE_POOL_BYTES: usize = 128 << 20;
 const ALERT_LEAD_MS: u64 = 3 * 24 * 60 * 60 * 1000;
@@ -82,6 +85,58 @@ struct EvmCursor {
     /// Last block still pending in the independent descending scan.
     older: Option<u64>,
     deferred: Option<Deferred<u64>>,
+    /// A partial block is independent of the last fully inspected range.
+    recent_receipts: Option<DestinationReceiptCursor>,
+    older_receipts: Option<DestinationReceiptCursor>,
+}
+
+impl EvmCursor {
+    fn retry_deferred(&mut self, generation: u64) {
+        let Some(pending) = self.deferred.filter(|p| p.generation <= generation) else {
+            return;
+        };
+        // The lowest generation and newest block can come from different
+        // pages. Either consumed prefix below that high-water mark can
+        // contain a certificate that is now verifiable.
+        for progress in [&mut self.recent_receipts, &mut self.older_receipts] {
+            if progress.is_some_and(|c| c.block <= pending.newest) {
+                *progress = None;
+            }
+        }
+        Deferred::resume(&mut self.deferred, generation, &mut self.older, |h| h);
+    }
+}
+
+/// Save each successfully inspected receipt page immediately. A refused
+/// submission, timeout or malformed response must leave that page retryable.
+/// A changed block invalidates only its own partial walk.
+fn inspect_evm_range(
+    progress: &mut Option<DestinationReceiptCursor>,
+    mut fetch: impl FnMut(Option<DestinationReceiptCursor>) -> eyre::Result<DestinationLogPage>,
+    mut inspect: impl FnMut(&DestinationLogPage) -> eyre::Result<bool>,
+) -> eyre::Result<Option<(u64, u64)>> {
+    for _ in 0..EVM_RECEIPT_PAGES {
+        let page = match fetch(*progress) {
+            Ok(page) => page,
+            Err(error) => {
+                if matches!(
+                    error.downcast_ref::<RpcError>(),
+                    Some(RpcError::DestinationChanged { .. })
+                ) {
+                    *progress = None;
+                }
+                return Err(error);
+            }
+        };
+        if !inspect(&page)? {
+            return Ok(None);
+        }
+        *progress = page.receipts.and_then(|r| r.next);
+        if progress.is_none() {
+            return Ok(Some((page.from, page.through)));
+        }
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -129,7 +184,7 @@ impl Row {
     /// failover can return a head below even the retained overlap. Re-read a
     /// bounded window there, preserving any older work still below it.
     /// The visitor returns the actual inclusive bounds after any narrowing,
-    /// or `None` when a submission still needs to be published.
+    /// or `None` while receipts or a submission remain outstanding.
     fn scan_evm(
         &mut self,
         head: u64,
@@ -138,6 +193,7 @@ impl Row {
             u64,
             u64,
             DestinationLogDirection,
+            &mut Option<DestinationReceiptCursor>,
         ) -> eyre::Result<Option<(u64, u64)>>,
     ) -> eyre::Result<()> {
         use DestinationLogDirection::{Backward, Forward};
@@ -146,7 +202,14 @@ impl Row {
             Some(next) if next <= head => (next, next.saturating_add(span).min(head), Forward),
             _ => (head.saturating_sub(span), head, Backward),
         };
-        let Some((first, last)) = inspect_range(from, through, direction)? else {
+        // Finish a busy tip even when more blocks arrive between polls.
+        // A lower failover head must be free to establish a new starting range.
+        if self.evm.recent_receipts.is_some_and(|c| c.block > head) {
+            self.evm.recent_receipts = None;
+        }
+        let Some((first, last)) =
+            inspect_range(from, through, direction, &mut self.evm.recent_receipts)?
+        else {
             return Ok(());
         };
         let older = match (self.evm.next, self.evm.older) {
@@ -165,8 +228,20 @@ impl Row {
         };
         self.evm.next = Some(next);
         self.evm.older = older;
+        if self
+            .evm
+            .older_receipts
+            .is_some_and(|c| Some(c.block) != older)
+        {
+            self.evm.older_receipts = None;
+        }
         if let Some(end) = older
-            && let Some((start, _)) = inspect_range(end.saturating_sub(span), end, Backward)?
+            && let Some((start, _)) = inspect_range(
+                end.saturating_sub(span),
+                end,
+                Backward,
+                &mut self.evm.older_receipts,
+            )?
         {
             self.evm.older = start.checked_sub(1);
         }
@@ -456,7 +531,7 @@ impl Lane {
         };
         let result = match (&self.source, row.deployment) {
             (Source::Evm(client), SccpDeploymentV1::Evm(deployment)) => {
-                Deferred::resume(&mut row.evm.deferred, current, &mut row.evm.older, |h| h);
+                row.evm.retry_deferred(current);
                 self.poll_evm(client, deployment.address, &mut row, host, control)
             }
             (Source::Ton(client), SccpDeploymentV1::Ton(deployment)) => {
@@ -518,29 +593,41 @@ impl Lane {
             .wrap_err(InvalidWatchData("invalid EVM watch committee state"))?;
         let revision = row.revision;
         let mut deferred = row.evm.deferred;
-        let result = row.scan_evm(head, committee, |first, last, direction| {
-            check(control)?;
-            let page = client.destination_log_page(
-                address,
-                first,
-                last,
-                &[
-                    TOPIC_CERTIFICATE,
-                    TOPIC_COMMITTEE_ROTATED,
-                    TOPIC_CHECKPOINTED,
-                    TOPIC_LATCHED,
-                ],
-                direction,
-            )?;
-            let mut future = None;
-            let complete =
-                inspect_evm_page(&page.logs, self.network, revision, control, |evidence| {
-                    inspect(host, evidence, &self.work, control, &mut future)
-                })?;
-            if complete && let Some(generation) = future {
-                Deferred::record(&mut deferred, generation, page.through, |h| h);
-            }
-            Ok(complete.then_some((page.from, page.through)))
+        let topics = [
+            TOPIC_CERTIFICATE,
+            TOPIC_COMMITTEE_ROTATED,
+            TOPIC_CHECKPOINTED,
+            TOPIC_LATCHED,
+        ];
+        let result = row.scan_evm(head, committee, |first, last, direction, progress| {
+            inspect_evm_range(
+                progress,
+                |cursor| {
+                    check(control)?;
+                    Ok(match cursor {
+                        Some(cursor) => {
+                            client.resume_destination_watch_page(address, &topics, cursor)?
+                        }
+                        None => {
+                            client.destination_log_page(address, first, last, &topics, direction)?
+                        }
+                    })
+                },
+                |page| {
+                    let mut future = None;
+                    let complete = inspect_evm_page(
+                        &page.logs,
+                        self.network,
+                        revision,
+                        control,
+                        |evidence| inspect(host, evidence, &self.work, control, &mut future),
+                    )?;
+                    if complete && let Some(generation) = future {
+                        Deferred::record(&mut deferred, generation, page.through, |h| h);
+                    }
+                    Ok(complete)
+                },
+            )
         });
         row.evm.deferred = deferred;
         result
@@ -1033,11 +1120,175 @@ mod tests {
         high: 15,
     };
 
+    fn receipt_cursor(block: u64, tx: u64) -> DestinationReceiptCursor {
+        format!("receipt:{block}:{tx}:3:3:21000:{}", "12".repeat(32))
+            .parse()
+            .unwrap()
+    }
+
+    fn receipt_page(block: u64, next: Option<DestinationReceiptCursor>) -> DestinationLogPage {
+        DestinationLogPage {
+            from: block,
+            through: block,
+            logs: vec![],
+            receipts: Some(iroha_sccp_rpc::evm::DestinationReceiptPage {
+                timestamp: 12,
+                next,
+            }),
+        }
+    }
+
+    #[test]
+    fn receipt_walk_saves_only_inspected_prefixes_and_reopens_changed_blocks() {
+        let mut progress = None;
+        let first = receipt_cursor(9, 1);
+        let second = receipt_cursor(9, 2);
+        let pending = inspect_evm_range(
+            &mut progress,
+            |input| {
+                Ok(receipt_page(
+                    9,
+                    Some(if input.is_none() { first } else { second }),
+                ))
+            },
+            |page| Ok(page.receipts.unwrap().next == Some(first)),
+        )
+        .unwrap();
+        assert_eq!(pending, None, "queued work must not advance a block");
+        assert_eq!(progress, Some(first));
+        let refused = inspect_evm_range(
+            &mut progress,
+            |input| {
+                assert_eq!(input, Some(first));
+                Ok(receipt_page(9, Some(second)))
+            },
+            |_| eyre::bail!("refused certificate"),
+        );
+        assert!(refused.is_err());
+        assert_eq!(progress, Some(first));
+        let timeout = inspect_evm_range(
+            &mut progress,
+            |input| match input {
+                Some(cursor) if cursor == first => Ok(receipt_page(9, Some(second))),
+                _ => eyre::bail!("poll deadline"),
+            },
+            |_| Ok(true),
+        );
+        assert!(timeout.is_err());
+        assert_eq!(progress, Some(second));
+        let changed = inspect_evm_range(
+            &mut progress,
+            |_| Err(RpcError::DestinationChanged { block: 9 }.into()),
+            |_| panic!("cannot inspect a changed block"),
+        );
+        assert!(changed.is_err());
+        assert_eq!(progress, None);
+    }
+
+    #[test]
+    fn a_partial_tip_survives_new_blocks_and_is_independent_of_backfill() {
+        let mut row = evm_row();
+        let mut calls = 0;
+        row.scan_evm(9, COMMITTEE, |_, _, _, progress| {
+            inspect_evm_range(
+                progress,
+                |input| {
+                    assert_eq!(input, (calls > 0).then(|| receipt_cursor(9, calls)));
+                    calls += 1;
+                    Ok(receipt_page(9, Some(receipt_cursor(9, calls))))
+                },
+                |_| Ok(true),
+            )
+        })
+        .unwrap();
+        assert_eq!(calls, EVM_RECEIPT_PAGES as u64);
+        assert_eq!((row.evm.next, row.evm.older), (None, None));
+        assert_eq!((row.generation, row.until_ms), (1, 100));
+
+        // The new head must not skip the remaining transactions at height 9.
+        row.scan_evm(10, COMMITTEE, |_, end, _, progress| {
+            if end == 10 {
+                assert_eq!(*progress, Some(receipt_cursor(9, calls)));
+                return inspect_evm_range(progress, |_| Ok(receipt_page(9, None)), |_| Ok(true));
+            }
+            assert_eq!(end, 8);
+            assert!(progress.is_none());
+            *progress = Some(receipt_cursor(8, 2));
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!((row.evm.next, row.evm.older), (Some(10), Some(8)));
+        assert_eq!((row.generation, row.until_ms), (1, 100));
+        row.scan_evm(10, COMMITTEE, |_, end, _, progress| {
+            if end == 10 {
+                assert!(progress.is_none());
+                return Ok(Some((10, 10)));
+            }
+            assert_eq!(*progress, Some(receipt_cursor(8, 2)));
+            inspect_evm_range(progress, |_| Ok(receipt_page(8, None)), |_| Ok(true))
+        })
+        .unwrap();
+        assert_eq!((row.generation, row.until_ms), (2, 200));
+        assert_eq!(row.evm.older, Some(7));
+        assert!(row.evm.older_receipts.is_none());
+    }
+
+    #[test]
+    fn a_newer_deferred_block_cannot_hide_an_older_partial_prefix() {
+        let mut row = evm_row();
+        row.evm.next = Some(10);
+        row.evm.older = Some(9);
+        row.evm.recent_receipts = Some(receipt_cursor(10, 2));
+        row.evm.older_receipts = Some(receipt_cursor(9, 3));
+        Deferred::record(&mut row.evm.deferred, 3, 9, |h| h);
+        Deferred::record(&mut row.evm.deferred, 4, 10, |h| h);
+        row.evm.retry_deferred(3);
+        let mut ends = Vec::new();
+        row.scan_evm(10, COMMITTEE, |_, end, _, progress| {
+            assert!(progress.is_none(), "must recheck the prefix of block {end}");
+            ends.push(end);
+            Ok(Some((end, end)))
+        })
+        .unwrap();
+        assert_eq!(ends, [10, 9]);
+        assert_eq!(row.evm.older, Some(8));
+    }
+
+    #[test]
+    fn a_lower_head_or_newly_known_generation_reopens_the_affected_receipts() {
+        let mut row = evm_row();
+        row.evm.next = Some(90);
+        row.evm.recent_receipts = Some(receipt_cursor(90, 1));
+        row.evm.older = Some(80);
+        row.evm.older_receipts = Some(receipt_cursor(80, 1));
+        Deferred::record(&mut row.evm.deferred, 3, 80, |h| h);
+        row.evm.retry_deferred(2);
+        assert!(row.evm.older_receipts.is_some());
+        row.evm.retry_deferred(3);
+        assert!(row.evm.older_receipts.is_none());
+        assert_eq!(row.evm.older, Some(80));
+        assert!(row.evm.recent_receipts.is_some());
+        row.evm.older_receipts = Some(receipt_cursor(80, 1));
+        row.scan_evm(5, COMMITTEE, |first, last, _, progress| {
+            assert!(progress.is_none());
+            assert_eq!((first, last), (0, 5));
+            Ok(Some((first, last)))
+        })
+        .unwrap();
+        assert_eq!(
+            row.evm,
+            EvmCursor {
+                next: Some(0),
+                ..EvmCursor::default()
+            }
+        );
+    }
+
     #[test]
     fn first_evm_refusal_or_queued_evidence_cannot_pin_the_next_endpoint() {
         for queued in [false, true] {
             let mut row = evm_row();
-            let result = row.scan_evm(u64::MAX, COMMITTEE, |first, last, _| {
+            let result = row.scan_evm(u64::MAX, COMMITTEE, |first, last, _, _| {
                 assert_eq!((first, last), (u64::MAX - 2047, u64::MAX));
                 eyre::ensure!(queued, "refused page");
                 Ok(None)
@@ -1046,7 +1297,7 @@ mod tests {
             assert_eq!(row.evm, EvmCursor::default());
             assert_eq!((row.generation, row.until_ms), (1, 100));
             let mut calls = Vec::new();
-            row.scan_evm(5000, COMMITTEE, |first, last, _| {
+            row.scan_evm(5000, COMMITTEE, |first, last, _, _| {
                 calls.push((first, last));
                 Ok(Some((first, last)))
             })
@@ -1061,7 +1312,7 @@ mod tests {
     fn recent_watch_and_older_backfill_have_independent_bounded_progress() {
         for queued in [false, true] {
             let mut row = evm_row();
-            let result = row.scan_evm(5000, COMMITTEE, |first, last, _| {
+            let result = row.scan_evm(5000, COMMITTEE, |first, last, _, _| {
                 if (first, last) == (2953, 5000) {
                     return Ok(Some((first, last)));
                 }
@@ -1078,7 +1329,7 @@ mod tests {
                 ..COMMITTEE
             };
             let mut calls = Vec::new();
-            row.scan_evm(8000, newer, |first, last, _| {
+            row.scan_evm(8000, newer, |first, last, _, _| {
                 calls.push((first, last));
                 Ok(Some((first, last)))
             })
@@ -1086,7 +1337,7 @@ mod tests {
             assert_eq!(calls, [(4937, 6984), (905, 2952)]);
             assert_eq!((row.generation, row.until_ms), (2, 200));
             calls.clear();
-            row.scan_evm(8000, newer, |first, last, _| {
+            row.scan_evm(8000, newer, |first, last, _, _| {
                 calls.push((first, last));
                 Ok(Some((first, last)))
             })
@@ -1105,12 +1356,12 @@ mod tests {
         }
         row.evm.next = Some(8000);
         row.evm.older = Some(3000);
-        Deferred::resume(&mut row.evm.deferred, 6, &mut row.evm.older, |h| h);
+        row.evm.retry_deferred(6);
         assert_eq!(row.evm.older, Some(3000));
-        Deferred::resume(&mut row.evm.deferred, 7, &mut row.evm.older, |h| h);
+        row.evm.retry_deferred(7);
         assert!(row.evm.deferred.is_none());
         let mut calls = Vec::new();
-        row.scan_evm(8100, COMMITTEE, |first, last, _| {
+        row.scan_evm(8100, COMMITTEE, |first, last, _, _| {
             calls.push((first, last));
             Ok(Some((first, last)))
         })
@@ -1148,7 +1399,7 @@ mod tests {
         let mut requests = Vec::new();
         // Every query can fit only one block. The initial read keeps the
         // tip, the backfill walks down and each partial catch-up walks up.
-        let mut one_block = |from, through, direction| {
+        let mut one_block = |from, through, direction, _: &mut Option<DestinationReceiptCursor>| {
             requests.push((from, through, direction));
             let height = match direction {
                 Forward => from,
@@ -1193,13 +1444,14 @@ mod tests {
             (0, vec![(0, 0)]),
         ] {
             let mut row = evm_row();
-            row.scan_evm(5000, COMMITTEE, |first, last, _| Ok(Some((first, last))))
+            row.scan_evm(5000, COMMITTEE, |first, last, _, _| Ok(Some((first, last))))
                 .unwrap();
             let before = row.evm;
-            row.scan_evm(head, COMMITTEE, |_, _, _| Ok(None)).unwrap();
+            row.scan_evm(head, COMMITTEE, |_, _, _, _| Ok(None))
+                .unwrap();
             assert_eq!(row.evm, before);
             let mut calls = Vec::new();
-            row.scan_evm(head, COMMITTEE, |first, last, _| {
+            row.scan_evm(head, COMMITTEE, |first, last, _, _| {
                 calls.push((first, last));
                 Ok(Some((first, last)))
             })

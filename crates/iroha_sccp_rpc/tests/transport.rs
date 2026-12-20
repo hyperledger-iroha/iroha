@@ -4,6 +4,8 @@
 //! public mainnet endpoints (`fixtures/sccp/rpc/transport`) and synthetic
 //! failures. Nothing here touches the network.
 
+#[path = "transport/destination_receipts.rs"]
+mod destination_receipts;
 #[path = "transport/transaction_proof.rs"]
 mod transaction_proof;
 
@@ -58,11 +60,26 @@ enum Reply {
     /// Read the request, then stay silent for the duration and close.
     Stall(Duration),
     /// Answer 200 with the headers at once (`Content-Length` included), then
-    /// write the body one byte per interval.
-    Drip { body: Vec<u8>, interval: Duration },
+    /// write one chunk per interval.
+    Drip {
+        body: Vec<u8>,
+        interval: Duration,
+        chunk_size: usize,
+    },
 }
 
 impl Reply {
+    // One sleep per request avoids accumulating scheduler jitter across
+    // hundreds of per-byte sleeps when testing a shared deadline.
+    fn split_result(id: usize, result: &str, interval: Duration) -> Self {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#).into_bytes();
+        Self::Drip {
+            chunk_size: body.len().div_ceil(2),
+            body,
+            interval,
+        }
+    }
+
     fn status(status: u16, content_type: &str, body: &[u8]) -> Self {
         Self::Respond {
             status,
@@ -263,7 +280,11 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
     };
     match reply {
         Reply::Stall(duration) => thread::sleep(duration),
-        Reply::Drip { body, interval } => {
+        Reply::Drip {
+            body,
+            interval,
+            chunk_size,
+        } => {
             let head = format!(
                 "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
                 body.len()
@@ -271,8 +292,8 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) {
             if stream.write_all(head.as_bytes()).is_err() {
                 return;
             }
-            for byte in body {
-                if stream.write_all(&[byte]).is_err() || stream.flush().is_err() {
+            for chunk in body.chunks(chunk_size) {
+                if stream.write_all(chunk).is_err() || stream.flush().is_err() {
                     return;
                 }
                 thread::sleep(interval);
@@ -549,6 +570,7 @@ fn dense_destination_pages_keep_the_requested_edge_and_only_the_final_logs() {
             .destination_log_page([0x11; 20], 8, 12, &[[0x22; 32]], direction)
             .unwrap();
         assert_eq!((page.from, page.through), expected);
+        assert!(page.receipts.is_none());
         assert_eq!(page.logs.len(), 1);
         assert_eq!(page.logs[0].block_number, Some(block));
         let requests = server.requests();
@@ -560,8 +582,8 @@ fn dense_destination_pages_keep_the_requested_edge_and_only_the_final_logs() {
             assert_eq!(filter["toBlock"], Value::from(format_quantity(through)));
         }
     }
-    // Both an exact request and the smallest possible page fail inside the
-    // transport attempt. The next query starts at the other endpoint.
+    // An exact request never changes its bounds or switches to receipts.
+    // An oversized result rotates the endpoint even for one block.
     let first = MockServer::start(vec![overfull.clone()]);
     let second = MockServer::start(vec![overfull]);
     let client = EvmClient::new(transport(&[&first, &second], 1).0);
@@ -573,13 +595,7 @@ fn dense_destination_pages_keep_the_requested_edge_and_only_the_final_logs() {
     assert_eq!(client.transport().endpoints().preferred(), 1);
     assert!(
         client
-            .destination_log_page(
-                [0x11; 20],
-                10,
-                10,
-                &[[0x22; 32]],
-                DestinationLogDirection::Forward
-            )
+            .destination_logs([0x11; 20], 10, 10, &[[0x22; 32]])
             .is_err()
     );
     assert_eq!(client.transport().endpoints().preferred(), 0);
@@ -974,6 +990,7 @@ fn slow_drip_bodies_hit_the_total_deadline() {
     // Every read returns within 50 ms, but the whole body would take 10 s:
     // the attempt ends at its 500 ms total deadline and fails over.
     let drip = || Reply::Drip {
+        chunk_size: 1,
         body: format!(
             r#"{{"jsonrpc":"2.0","id":1,"result":"0x1","pad":"{}"}}"#,
             "x".repeat(150)
@@ -2160,6 +2177,7 @@ fn streamed_receipt_slow_body_preserves_the_total_attempt_deadline() {
     let server = MockServer::start(vec![
         Reply::rpc_result(&norito::json::to_json(&block).unwrap()),
         Reply::Drip {
+            chunk_size: 1,
             body,
             interval: Duration::from_millis(20),
         },

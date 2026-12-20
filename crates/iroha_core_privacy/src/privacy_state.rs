@@ -85,6 +85,63 @@ impl From<String> for PrivacyStateValidationErrorV1 {
 const PRIVACY_PGC_POOL_INVARIANT_DIGEST_DOMAIN_V1: &[u8] = b"iroha:privacy:pgc-pool-invariant:v1";
 const PRIVACY_PUBLIC_RESERVE_ASSET_DIGEST_DOMAIN_V1: &[u8] =
     b"iroha:privacy:public-reserve-asset:v1";
+
+// The same public balances recur across transfers and their fee settlements. Index
+// only successful canonical encodings by the complete fixed-width asset identifier.
+// No custody record, owner, absence or validation decision survives a lookup.
+struct PublicReserveDigests {
+    rows: [Option<(AssetId, [u8; 32])>; 256],
+    used: [u16; 256],
+    clock: u16,
+}
+
+const _: () = {
+    assert!(!std::mem::needs_drop::<AssetId>());
+    assert!(size_of::<PublicReserveDigests>() <= 32 * 1024);
+};
+
+std::thread_local! {
+    static PUBLIC_RESERVE_DIGESTS: std::cell::RefCell<PublicReserveDigests> =
+        const { std::cell::RefCell::new(PublicReserveDigests {
+            rows: [const { None }; 256],
+            used: [0; 256],
+            clock: 0,
+        }) };
+}
+
+impl PublicReserveDigests {
+    /// Return the matching digest or the insertion slot on a miss.
+    fn probe(&mut self, asset: &AssetId) -> Result<[u8; 32], usize> {
+        // The first two account bytes are the class and curve. Spread the probe
+        // using commitment, definition and scope bytes. Even deliberately colliding
+        // keys cost at most eight comparisons. Clock wrap affects eviction only.
+        let scope = match asset.scope() {
+            AssetBalanceScope::Global => 0,
+            AssetBalanceScope::Dataspace(space) => space.as_u64().to_le_bytes()[0],
+        };
+        let first =
+            asset.account().id_bytes().as_bytes()[2] ^ asset.definition().aid_bytes()[0] ^ scope;
+        self.clock = self.clock.wrapping_add(1);
+        let mut oldest = usize::from(first);
+        for offset in 0..8 {
+            let index = usize::from(first.wrapping_add(offset));
+            let Some((id, digest)) = &self.rows[index] else {
+                return Err(index);
+            };
+            if id == asset {
+                self.used[index] = self.clock;
+                return Ok(*digest);
+            }
+            if self.clock.wrapping_sub(self.used[index])
+                > self.clock.wrapping_sub(self.used[oldest])
+            {
+                oldest = index;
+            }
+        }
+        Err(oldest)
+    }
+}
+
 mod protocol_policy;
 use iroha_data_model::privacy::PrivacyProtocolPolicyKeyV1;
 pub use protocol_policy::{
@@ -6892,38 +6949,26 @@ impl PrivacyCommitmentKeyV1 {
     ///
     /// Rejects failed canonical asset-identifier encoding.
     fn public_reserve_asset_digest(reserve_asset_id: &AssetId) -> Result<[u8; 32], String> {
-        // Source, destination and fee legs often revisit the same asset. Only
-        // the pure canonical digest is reusable. The owner, collision and
-        // uniqueness checks still read each live overlay.
-        std::thread_local! {
-            static RECENT: std::cell::RefCell<[Option<(AssetId, [u8; 32])>; 2]> =
-                const { std::cell::RefCell::new([None, None]) };
-        }
-        let unmetered = norito::core::unmetered_encode_root();
-        if unmetered
-            && let Some(digest) = RECENT.with(|entries| {
-                entries
-                    .borrow()
-                    .iter()
-                    .flatten()
-                    .find_map(|(id, digest)| (id == reserve_asset_id).then_some(*digest))
-            })
-        {
-            return Ok(digest);
-        }
+        let slot = if norito::core::unmetered_encode_root() {
+            match PUBLIC_RESERVE_DIGESTS.with_borrow_mut(|cache| cache.probe(reserve_asset_id)) {
+                Ok(digest) => return Ok(digest),
+                Err(index) => Some(index),
+            }
+        } else {
+            None
+        };
         let mut hasher = blake3::Hasher::new();
         hasher.update(PRIVACY_PUBLIC_RESERVE_ASSET_DIGEST_DOMAIN_V1);
         let mut frame = [0; 256];
-        if unmetered
+        if let Some(index) = slot
             && let Ok(Some(len)) =
                 norito::core::try_canonical_frame_into_scratch(reserve_asset_id, &mut frame)
         {
             hasher.update(&frame[..len]);
             let digest = *hasher.finalize().as_bytes();
-            RECENT.with(|recent| {
-                let mut entries = recent.borrow_mut();
-                entries[1] = entries[0].take();
-                entries[0] = Some((reserve_asset_id.clone(), digest));
+            PUBLIC_RESERVE_DIGESTS.with_borrow_mut(|cache| {
+                cache.rows[index] = Some((reserve_asset_id.clone(), digest));
+                cache.used[index] = cache.clock;
             });
             return Ok(digest);
         }
@@ -10571,6 +10616,64 @@ mod tests {
     include!("privacy_state/test_fixtures.rs");
     include!("privacy_state/retained_window_growth_tests.rs");
     include!("privacy_state/public_reserve_digest_tests.rs");
+
+    #[test]
+    fn public_reserve_digest_collisions_preserve_exact_keys_across_wrap_and_eviction() {
+        use iroha_data_model::account::commitment::AccountIdBytes;
+        use iroha_model_base::topology::DataSpaceId;
+
+        let account = account(92);
+        let mut uuid = [0; 16];
+        uuid[0] = account.id_bytes().as_bytes()[2] ^ 255;
+        uuid[6] = 0x40;
+        uuid[8] = 0x80;
+        let definition = AssetDefinitionId::from_uuid_bytes(uuid).unwrap();
+        // Every probe starts at slot 255. The differences are outside the index
+        // bytes, including the distinction between Global and data space zero.
+        let mut ids = vec![AssetId::new(definition.clone(), account.clone())];
+        let mut other = account.id_bytes().to_array();
+        other[49] ^= 1;
+        ids.push(AssetId::new(
+            definition.clone(),
+            AccountId::from_id_bytes(AccountIdBytes::parse(&other).unwrap()),
+        ));
+        uuid[15] ^= 1;
+        ids.push(AssetId::new(
+            AssetDefinitionId::from_uuid_bytes(uuid).unwrap(),
+            account.clone(),
+        ));
+        ids.extend((0..7).map(|i| {
+            AssetId::with_scope(
+                definition.clone(),
+                account.clone(),
+                AssetBalanceScope::Dataspace(DataSpaceId::new(i * 256)),
+            )
+        }));
+        PUBLIC_RESERVE_DIGESTS.with_borrow_mut(|cache| {
+            cache.rows.fill(None);
+            cache.clock = u16::MAX - 4;
+        });
+        let check = |asset: &AssetId| {
+            let mut expected = blake3::Hasher::new();
+            expected.update(PRIVACY_PUBLIC_RESERVE_ASSET_DIGEST_DOMAIN_V1);
+            norito::core::write_canonical_to_writer(asset, &mut expected).unwrap();
+            let digest = PrivacyCommitmentKeyV1::public_reserve_asset_digest(asset).unwrap();
+            assert_eq!(digest, *expected.finalize().as_bytes());
+            assert_eq!(
+                PUBLIC_RESERVE_DIGESTS.with_borrow_mut(|cache| cache.probe(asset)),
+                Ok(digest)
+            );
+        };
+        ids.iter().take(8).for_each(check);
+        check(&ids[0]);
+        check(&ids[8]);
+        PUBLIC_RESERVE_DIGESTS.with_borrow_mut(|cache| {
+            assert!(cache.probe(&ids[0]).is_ok());
+            assert!(cache.probe(&ids[1]).is_err());
+        });
+        ids.iter().rev().for_each(check);
+    }
+
     mod funded_allowance_tests {
         use super::*;
         include!("privacy_state/funded_allowance_tests.rs");

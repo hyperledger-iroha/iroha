@@ -2599,21 +2599,31 @@ verify the deployment before the vote (§4.14.4).
     witness from local Kura, and submits it. It alerts before both the last
     safe send time and expiry (§7.4). Watching is a node-local duty.
 
-    On EVM, a poll inspects one recent page and then at most one older
-    page. A first read or failover below the saved range starts at the
-    reported tip. Neither that starting point nor the observed committee
-    deadline changes until the recent page passes inspection. A catch-up
-    page ending below the tip advances to the next block and keeps the
+    On EVM, a poll inspects one recent range and then at most one older
+    range. A first read or failover below the saved range starts at the
+    reported tip. The recent range must pass inspection before the keeper
+    publishes its bounds or updates the observed committee deadline. A catch-up
+    range ending below the tip advances to the next block and keeps the
     previous deadline. At the tip the next poll rechecks up to 64 blocks
-    of the completed page. Older pages walk down toward genesis. A failed
+    of the completed range. Older ranges walk down toward genesis. A failed
     backfill preserves completed recent work.
+
+    Each range can use up to four receipt pages for one busy block under
+    the original poll deadline. The first page selects up to 16 matching
+    events. Keeper continuations select up to 256, with one additional
+    adjacent rotation allowed on either kind of page. The keeper saves
+    separate recent and backfill positions after inspection. A pending
+    submission or interrupted read retains the first uninspected page.
+    A changed block or receipt discards the affected continuation. A
+    partial block never advances the range or the committee deadline.
 
     A certificate from a generation ahead of local State cannot authorize
     a submission. The keeper continues looking for the original rotation
     (§5.1 step 12). For each deployment it saves the lowest such generation
     and the newest affected page. Once the committed Taira generation
     reaches that number, the descending scan revisits that page and older
-    ones. Each certificate must pass the native verifier on that visit.
+    ones, including already inspected prefixes of partial blocks. Each
+    certificate must pass the native verifier on that visit.
 
     The transport handles RPC failover. When a deadline interrupts a
     round, the next poll starts at the first untried endpoint. The watch
@@ -6092,21 +6102,41 @@ the control step of step 5.
   the matching report string unchanged. The cursor flags are mutually exclusive.
   - EVM reads at most 2,048 blocks and 16 new certificate positions per
     pass. The CLI and keeper halve a range if it exceeds 4,096 logs or
-    if all transport attempts fail and at least one hits a byte or JSON
-    limit. The keeper shares one poll budget across all retries. A retry
+    16 rotations, the provider explicitly refuses the result count or
+    size, or all transport attempts fail and at least one hits a byte or
+    JSON limit. A rate limit alone never triggers a split. A retry
     keeps the newest block for initial reads and backfill, or the oldest
     block on forward scans. At most 12 range queries reach a single block.
-    If that block still exceeds a limit the page fails. Only the final
-    accepted range supplies logs and cursor bounds. A malformed
-    certificate consumes its position and holds the cursor. The monitor
-    still inspects other decodable certificates in the page. It rechecks
-    the supplied resume certificate separately. Supply
-    `next_evm` as `--evm-cursor BLOCK:LOG_INDEX` (both decimal). The cursor
-    is exclusive. Its certificate must still be present unless the index
-    is `18446744073709551615`, which marks the end of the entire queried
-    range, including an empty range. A completed range resumes at the
-    next block once it exists. Removed, reordered, duplicate or
-    conflicting positions invalidate the page.
+    If that block still exceeds a limit, discovery reads its ordered
+    transaction hashes and streams up to eight receipts per page. The CLI
+    keeps up to 16 matching events plus an adjacent rotation so that a
+    checkpoint and its rotation stay together. It checks every log's
+    position, including unrelated events, the receipt status and gas
+    progression, and the final gas total. Each receipt must fit the HTTP
+    response limit (64 MiB by default). Missing or inconsistent receipts,
+    removed logs and invalid positions stop the page. Even on ordinary
+    pages, each rotation requires the complete successful receipt to agree
+    with the transaction's filtered history and its position in the block.
+
+    Pass `next_evm` unchanged as `--evm-cursor`. An ordinary
+    `BLOCK:LOG_INDEX` (both decimal) resumes after that certificate and
+    rechecks it. The reserved index `18446744073709551615` marks a
+    completed range, including an empty one. It resumes at the next block
+    once that block exists. A malformed certificate consumes a slot and
+    holds the cursor. The monitor still inspects other decodable
+    certificates on that page.
+
+    A `receipt:` continuation keeps the current block open even if this
+    page had no matches. It binds the filter, block, ordered transaction
+    list and position. When a transaction spans pages, discovery rereads
+    its entire receipt and compares the log digest before releasing the
+    next slice. A trailing `:recheck:LOG_INDEX` carries an outstanding
+    ordinary certificate check until that position is reached. If the
+    block changes, resume from the last completed block before it. For
+    example, after reviewing through block 41, restart block 42 with
+    `--evm-cursor 41:18446744073709551615`. These checks detect
+    inconsistent observations. Only original native state can
+    authenticate evidence.
   - TON discovery reads up to 16 linked transactions, newest first, one
     distinct root per transaction in a single bag of cells. The account
     cursor lookup accepts at most two distinct roots. These bounds apply

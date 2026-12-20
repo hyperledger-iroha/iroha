@@ -618,10 +618,11 @@ are refused as before.
   --step start|cut-over|retire --effective-height <height> --qualification <hex>`), and endorses,
   proposes and attests it like any change set.
 
-The typed migration and mutable-suspension paths are now one source candidate; their combined
-compiled execution tests remain pending. No production migration is declared. TODO: qualify the
-combined MV and State retry owners and fund each concrete adapter's callback and scratch graph
-before claiming migration readiness.
+The Core migration tests exercise bounded copying, cutover, draining and retirement with
+a fixture adapter. The State publication tests cover suspension and retry of the same
+barrier journal, including rollback of partial writes and preservation of completed
+callbacks. No production migration is declared. Each production adapter still needs
+qualified retry handling and a resource budget for its callbacks and scratch space.
 
 A storage definition names the definition a release founded or added the field with. A field
 whose definition an identity cutover replaced is migrated by a migration compiled against the

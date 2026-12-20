@@ -25,6 +25,7 @@ WIRING = {
     "kuraSyncDir": (f"{DIRECTORY}/file_error_support.rs", None, "fn sync_dir("),
     "kuraStoreBlock": (KURA, "Kura", "pub fn store_block("),
     "kuraStoreDurable": (DURABLE, "Kura", "fn store_block_durable("),
+    "kuraAcquireAppend": (DURABLE, None, "fn acquire_for_append<G>("),
     "kuraPersistHeight": (DURABLE, "Kura", "fn persist_block_at_height_while_locked("),
     "kuraWireIdentity": (WIRE, "Kura", "fn canonical_block_wire_identity("),
     "kuraIsEvicted": (KURA, "BlockIndex", "fn is_evicted("),

@@ -899,10 +899,12 @@ impl StateTransaction<'_, '_> {
         &self,
         plan: &QuantityWritePlan<QuantityWriteKey, Quantity>,
     ) -> bool {
-        if !plan.lifecycles().iter().all(|(id, incarnation)| {
-            let retired = plan.ordered_projections().any(|(key, _, _)|
-                matches!(key, QuantityWriteKey::Retire(asset) if &asset.definition == id && &asset.incarnation == incarnation));
-            if retired {
+        // Both ports of a movement normally name one immutable lifecycle.
+        // Keep their individual write checks below, sharing only identical
+        // post-state lookups within this borrow.
+        if !plan.lifecycles().chunk_by(|a, b| a == b).all(|group| {
+            let (id, incarnation) = &group[0];
+            if plan.retires(id, *incarnation) {
                 self.world.asset_definitions.get(id).is_none()
                     && self.world.axt_asset_incarnations.get(id).is_none()
                     && self.quantity_retirement_indexes_empty(id)

@@ -60,8 +60,12 @@ overrun also prevents growth. If every attempt at the largest size misses
 the hint, its fastest rate and the aggregate rate both constrain the cap.
 With backlog and no competing work, the worker can then adopt a size
 two other executions in that rotation served within budget. Every miss
-bounds growth by its own rate. This requires the entire rotation to fit
-in the eight-sample history.
+bounds growth by its own rate. When the rotation exceeds eight observations,
+every evicted call must have met the hint. The retained history must include
+two positive-duration successes and the latest must have served more than
+the current cap in less than the hint. Recovery is bounded by the latest
+batch and by the rate obtained by charging its entire duration to the
+old cap. A longer rotation permits no extra probe on this evidence.
 
 A rotating leader can repeatedly see two affordable executions at its own
 cap followed by a larger miss. If the second largest affordable size equals
@@ -533,8 +537,9 @@ refusal remain observable on that read.
 
 Sibling transactions on a thread can reuse the most recent complete block
 header hash after comparing every field. The public reserve digest retains
-at most two full asset identifiers and digests per thread. A hit still
-requires the live custody and uniqueness checks. Both optimizations require
+up to 256 full asset identifiers and digests in a 32 KiB per-thread budget.
+Each lookup probes at most eight entries and requires complete key equality.
+A hit still requires the live custody and uniqueness checks. Both optimizations require
 an unmetered encoding root. Wallet reserve keys can encode the same asset
 frame in a 256-byte buffer. Direct SoraFS operations check the instruction
 type before encoding a pair of instructions for equality when unmetered.
@@ -644,8 +649,14 @@ since its last use. This lets a subset warm during a 128-signer rotation.
 After eight further consecutive returns within 64 equations of the prior
 use, the grace period falls to 64 so that a small, regularly recurring
 set can turn over quickly. A longer gap restores the full grace period.
-Misses run the direct equation. Invalid equations neither warm a key
-nor advance the clock.
+A local miss can borrow another worker's table for the exact 32-byte
+public key. The process index has 64 banks of four entries. Lookups and
+insertions skip a busy bank. One successful publisher keeps each listing
+alive until eviction or thread exit. Removal waits only for the short index
+operation and frees the last handle outside the lock. The key table and
+its reference counter both use fallible allocation. A complete miss uses
+the direct equation. Every signature is checked individually. Invalid
+equations neither warm a key nor advance the clock.
 
 The output attachment may borrow the bare payload field of the funded
 proposal wire. This requires a complete canonical comparison against the live
@@ -753,8 +764,8 @@ journal with its cleanup and rollback guards. An unopened child has no
 private touches. Applying it advances the checked parent counter exactly
 once, including after read-only accesses. The ten ordinary trigger stores
 use the same slots. They retain independent preimages, the existing lifecycle
-journal and reverse apply order. Prepaid maps, cells and quantity journals
-retain their existing reservation and rollback paths.
+journal and reverse apply order. Prepaid maps and cells retain their
+existing reservation and rollback paths.
 After admission the output owner installs its State child in the rollback
 slot. Other callers can consume it by value without first filling a slot.
 Ordinary maps retain the first key for each ordered equivalence class.
@@ -764,6 +775,23 @@ keys into a tree.
 Both expose the same preimages and no-op touches. The guard covers key
 cloning, promotion and destruction. Prepaid touches retain their original
 funding.
+
+The balance and asset definition stores keep replacements for up to four
+present rows per child in key order. The first edit reserves three entries
+for the payer, recipient and fee debit. A fourth entry for a separate fee
+recipient is reserved only when needed. An exclusive block borrow keeps both
+original writers stable. Point and range reads see every earlier replacement,
+including a debit against a balance credited in the same child. A fifth
+distinct edit, insertion or removal first moves all private rows through
+the ordinary checkpoints. Discard drops the private values. Apply hands
+them to the block in key order, keeps the first block preimage across
+siblings and advances the application counter once. A failed handoff
+prevents capture and publication of the parent. The separate FASTPQ
+quantity witness still consumes every individual permit in execution order.
+
+Each worker can retain the canonical physical retail activation key for
+recent asset definitions. Each policy read still checks the live contract
+overlay and decodes the current value, including after a sibling rollback.
 
 A child reads a matching World data space catalog in place. A different
 effective catalog or the first edit stages a private copy. Only World apply
@@ -830,7 +858,12 @@ across both passes and computes at most 1,024 commitment pairs. A second
 miss leaves the rest of the window to ordinary execution.
 
 Workers compute canonical effect frames and ordered commitment prefixes
-from these values. Only a live, authorized singleton effect matching the
+from these values. With at least 128 positions and an available parallel
+pool, State starts with the first sixteenth of the window rounded up.
+Workers finish the remaining predictions while State executes that prefix.
+The two pieces share the original row budget. The caller joins the workers
+even on an error or unwind and installs the suffix only after success.
+Only a live, authorized singleton effect matching the
 input position, entry and source context, prior commitment, both digests,
 operation, physical balances, incarnations, amounts and all before and after
 values can consume the result. Execution still checks arithmetic, live
@@ -845,6 +878,18 @@ reads still occur in their original order.
 The executor drops the window on success or error. A separate 16 MiB
 process budget covers window backing and position indexes. Failure to
 reserve that scratch leaves the original State admission path available.
+
+Write plans keep up to two key and lifecycle index entries inline while
+reserving the same layout charges as larger plans. Adjacent ports sharing
+an asset definition and incarnation can share a post-state lifecycle check.
+Retirement lookup uses the sorted port index. Each physical write still
+has its own post-state check.
+
+Native validation can project events before witness extraction from the
+original measured attachment and a freshly checked execution seal. An
+active codec meter, missing measurement or invalidated seal requires full
+validation. Rejections retain the authenticated proposal check. Finishing
+checks the execution seal independently.
 
 At an unmetered compact V1 root the first single-delta occurrence with
 empty witness paths can reuse its measured lengths by the sum of the
@@ -909,6 +954,14 @@ State retains the quantity witness. Reuse requires an unmetered encoding
 root, the same archive limit and the same ordered data payloads and time
 events. Any miss leaves the ordinary publication traversal in place.
 
+The LtHash execution seal and its pre-tail World journal share the projected
+post-state under one exclusive overlay borrow at an unmetered root. The
+journal retains its own scratch reservation and checks the resulting root
+and entry count against the execution commitment before accepting the cut.
+Commitment errors keep precedence. Active codec meters require both
+traversals. A retry must match the retained cut. The keyed execution seal
+continues to retain its immutable execution version.
+
 ## Durable publication
 
 An ordinary unmetered framed block read checks the decoded block
@@ -916,6 +969,12 @@ directly against every byte of its canonical frame. A complete match
 also proves the length. A mismatch keeps the original sizing error
 precedence. Metered reads retain both the count and the comparison.
 Prepared native reads still use their original funded decoder.
+
+For a capped store, Kura can pass the canonical frame used for disk quota
+accounting directly to append. Reuse requires the same immutable block and
+encoding context. A contended lock drops the frame before waiting. The
+ordinary encoder then runs at append. Data, marker and directory sync
+ordering and the recovery checks are unchanged.
 
 Repeating prepare after a successful append can preserve Kura's measured
 wire identity in the staging slot. This requires the same core hash, the
@@ -1103,7 +1162,10 @@ serial leaf with its own remaining quotas.
 These measurements stay with one immutable block. When the successor check
 adopts the parent that the same attempt has already read, it can use both
 measurements on that exact shared body. It still checks the storage owner,
-slot, pool, State cut, root scope and parent linkage. An independent read
+slot, pool, State cut, root scope and parent linkage. The same attempt can
+also offer the acquired signed genesis body to the successor. The successor
+checks the original source, admission, codec limits and bytes and performs
+its own signed genesis policy authentication. An independent read
 always acquires the original bytes. For simple successful transfers it
 can reuse a resident graph only after the same strict decoder mode has
 accepted the identical complete frame under the same instruction registry.

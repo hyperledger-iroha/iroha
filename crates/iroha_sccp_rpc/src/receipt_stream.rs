@@ -2,8 +2,8 @@
 
 use crate::{
     RpcError,
-    evm::{parse_data_array, parse_quantity_u64},
-    http::{decode_json_rpc_response, invalid_response},
+    evm::{EvmLog, parse_data_array, parse_quantity_u64},
+    http::{decode_json_rpc_response, invalid_response, optional},
 };
 use iroha_sccp::ethereum_source::{rlp_encode_bytes, rlp_encode_u64};
 use norito::json::{Map, Value};
@@ -18,6 +18,18 @@ pub struct Receipt {
     pub block_number: u64,
     pub cumulative_gas: u64,
     pub gas_used: u64,
+}
+
+/// Receipt identity and gas accounting to bind a streamed log page to its block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReceiptPosition {
+    pub transaction_hash: [u8; 32],
+    pub transaction_index: u64,
+    pub block_hash: [u8; 32],
+    pub block_number: u64,
+    pub cumulative_gas: u64,
+    pub gas_used: u64,
+    pub status: u8,
 }
 
 struct Json<'a> {
@@ -468,17 +480,22 @@ fn logs(json: &mut Json<'_>, limit: usize) -> Result<Vec<u8>, RpcError> {
     wrap(out, true, limit)
 }
 
-fn receipt(json: &mut Json<'_>, limit: usize) -> Result<Receipt, RpcError> {
+// Proof construction encodes the logs as RLP. Discovery consumes them individually.
+// Both read the same receipt fields, including those following the logs array.
+fn receipt_fields<T>(
+    json: &mut Json<'_>,
+    mut read_logs: impl FnMut(&mut Json<'_>) -> Result<T, RpcError>,
+) -> Result<(Map, T), RpcError> {
     json.expect(b'{')?;
     let mut first = true;
     let mut fields = Map::new();
-    let mut encoded_logs = None;
+    let mut output = None;
     while let Some(key) = json.member(&mut first)? {
         if fields.contains_key(&key) || fields.len() > 64 {
             return Err(invalid_response("receipt repeats a field or exceeds bound"));
         }
         if key == "logs" {
-            encoded_logs = Some(logs(json, limit)?);
+            output = Some(read_logs(json)?);
             fields.insert(key, Value::Null);
         } else if matches!(
             key.as_str(),
@@ -498,13 +515,32 @@ fn receipt(json: &mut Json<'_>, limit: usize) -> Result<Receipt, RpcError> {
             fields.insert(key, Value::Null);
         }
     }
-    let status = word(required(&fields, "status")?)?;
-    if status > 1 {
-        return Err(invalid_response("invalid receipt status"));
-    }
-    let cumulative = word(required(&fields, "cumulativeGasUsed")?)?;
+    Ok((
+        fields,
+        output.ok_or_else(|| invalid_response("missing receipt logs"))?,
+    ))
+}
+
+fn receipt_position(fields: &Map) -> Result<ReceiptPosition, RpcError> {
+    let status = match word(required(fields, "status")?)? {
+        0 => 0,
+        1 => 1,
+        _ => return Err(invalid_response("invalid receipt status")),
+    };
+    Ok(ReceiptPosition {
+        transaction_hash: hash(required(fields, "transactionHash")?)?,
+        transaction_index: word(required(fields, "transactionIndex")?)?,
+        block_hash: hash(required(fields, "blockHash")?)?,
+        block_number: word(required(fields, "blockNumber")?)?,
+        cumulative_gas: word(required(fields, "cumulativeGasUsed")?)?,
+        gas_used: word(required(fields, "gasUsed")?)?,
+        status,
+    })
+}
+
+fn receipt_bloom(fields: &Map) -> Result<Vec<u8>, RpcError> {
     let bloom = crate::evm::parse_data(
-        required(&fields, "logsBloom")?
+        required(fields, "logsBloom")?
             .as_str()
             .ok_or_else(|| invalid_response("receipt bloom is not text"))?,
     )
@@ -512,34 +548,134 @@ fn receipt(json: &mut Json<'_>, limit: usize) -> Result<Receipt, RpcError> {
     if bloom.len() != 256 {
         return Err(invalid_response("invalid receipt bloom length"));
     }
-    let mut bytes = rlp_encode_u64(status);
-    append(&mut bytes, &rlp_encode_u64(cumulative), limit)?;
-    append(&mut bytes, &rlp_encode_bytes(&bloom), limit)?;
-    append(
-        &mut bytes,
-        &encoded_logs.ok_or_else(|| invalid_response("missing receipt logs"))?,
-        limit,
-    )?;
-    bytes = wrap(bytes, true, limit)?;
+    Ok(bloom)
+}
+
+fn receipt_type(fields: &Map) -> Result<u8, RpcError> {
     let kind = fields.get("type").map(word).transpose()?.unwrap_or(0);
-    if kind > 127 {
-        return Err(invalid_response("invalid typed receipt prefix"));
-    }
+    u8::try_from(kind)
+        .ok()
+        .filter(|kind| *kind <= 127)
+        .ok_or_else(|| invalid_response("invalid typed receipt prefix"))
+}
+
+fn receipt(json: &mut Json<'_>, limit: usize) -> Result<Receipt, RpcError> {
+    let (fields, encoded_logs) = receipt_fields(json, |json| logs(json, limit))?;
+    let position = receipt_position(&fields)?;
+    let bloom = receipt_bloom(&fields)?;
+    let mut bytes = rlp_encode_u64(u64::from(position.status));
+    append(&mut bytes, &rlp_encode_u64(position.cumulative_gas), limit)?;
+    append(&mut bytes, &rlp_encode_bytes(&bloom), limit)?;
+    append(&mut bytes, &encoded_logs, limit)?;
+    bytes = wrap(bytes, true, limit)?;
+    let kind = receipt_type(&fields)?;
     if kind > 0 {
         let old = bytes.len();
         append(&mut bytes, &[0], limit)?;
         bytes.copy_within(0..old, 1);
-        bytes[0] =
-            u8::try_from(kind).map_err(|_| invalid_response("invalid typed receipt prefix"))?;
+        bytes[0] = kind;
     }
     Ok(Receipt {
         bytes,
-        transaction_hash: hash(required(&fields, "transactionHash")?)?,
-        transaction_index: word(required(&fields, "transactionIndex")?)?,
-        block_hash: hash(required(&fields, "blockHash")?)?,
-        block_number: word(required(&fields, "blockNumber")?)?,
-        cumulative_gas: cumulative,
-        gas_used: word(required(&fields, "gasUsed")?)?,
+        transaction_hash: position.transaction_hash,
+        transaction_index: position.transaction_index,
+        block_hash: position.block_hash,
+        block_number: position.block_number,
+        cumulative_gas: position.cumulative_gas,
+        gas_used: position.gas_used,
+    })
+}
+
+fn discovery_log(json: &mut Json<'_>, limit: usize) -> Result<EvmLog, RpcError> {
+    json.expect(b'{')?;
+    let mut first = true;
+    let mut fields = Map::new();
+    let mut address = None;
+    let mut topics = None;
+    let mut data = None;
+    while let Some(key) = json.member(&mut first)? {
+        if fields.len() == 64 || fields.contains_key(&key) {
+            return Err(invalid_response(
+                "receipt log repeats a field or exceeds bound",
+            ));
+        }
+        match key.as_str() {
+            "address" => {
+                address = Some(
+                    json.hex(20)?
+                        .try_into()
+                        .map_err(|_| invalid_response("invalid log address"))?,
+                );
+            }
+            "topics" => {
+                json.expect(b'[')?;
+                let mut first = true;
+                let mut values = Vec::new();
+                while json.end_or_next(&mut first, b']')? {
+                    if values.len() == 4 {
+                        return Err(invalid_response("receipt log has more than four topics"));
+                    }
+                    values.push(hash(&json.scalar()?)?);
+                }
+                topics = Some(values);
+            }
+            "data" => data = Some(json.hex(limit)?),
+            "logIndex" | "transactionIndex" | "transactionHash" | "blockHash" | "blockNumber"
+            | "removed" => {
+                fields.insert(key, json.scalar()?);
+                continue;
+            }
+            _ => json.skip(0)?,
+        }
+        fields.insert(key, Value::Null);
+    }
+    let removed = match optional(&fields, "removed") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| invalid_response("log.removed is not a boolean"))?,
+    };
+    Ok(EvmLog {
+        address: address.ok_or_else(|| invalid_response("missing log address"))?,
+        topics: topics.ok_or_else(|| invalid_response("missing log topics"))?,
+        data: data.ok_or_else(|| invalid_response("missing log data"))?,
+        log_index: optional(&fields, "logIndex").map(word).transpose()?,
+        transaction_index: optional(&fields, "transactionIndex")
+            .map(word)
+            .transpose()?,
+        transaction_hash: optional(&fields, "transactionHash").map(hash).transpose()?,
+        block_hash: optional(&fields, "blockHash").map(hash).transpose()?,
+        block_number: optional(&fields, "blockNumber").map(word).transpose()?,
+        removed,
+    })
+}
+
+/// Visit logs in receipt order under the original transport byte ceiling.
+/// The caller must stage every effect until the entire envelope succeeds and
+/// the receipt position matches the selected block and transaction.
+pub(crate) fn visit_logs(
+    input: &mut dyn std::io::Read,
+    id: u64,
+    endpoint: &str,
+    limit: usize,
+    mut visit: impl FnMut(EvmLog) -> Result<(), RpcError>,
+) -> Result<ReceiptPosition, RpcError> {
+    decode_result(input, id, endpoint, |json| {
+        let (fields, empty) = receipt_fields(json, |json| {
+            json.expect(b'[')?;
+            let mut first = true;
+            while json.end_or_next(&mut first, b']')? {
+                visit(discovery_log(json, limit)?)?;
+            }
+            Ok(first)
+        })?;
+        let position = receipt_position(&fields)?;
+        receipt_bloom(&fields)?;
+        receipt_type(&fields)?;
+        if position.status == 0 && !empty {
+            return Err(invalid_response("failed transaction contains logs"));
+        }
+        Ok(position)
     })
 }
 
@@ -629,6 +765,129 @@ mod tests {
             Ok(count)
         }
     }
+
+    #[test]
+    fn discovery_stream_preserves_positions_and_large_log_data_across_chunks() {
+        let receipt = receipt(&format!("0x{}", "ab".repeat(8_193))).replace(
+            r#""ignored":"#,
+            &format!(
+                r#""removed":true,"logIndex":"0x12","transactionIndex":"0x0","transactionHash":"0x{}","blockHash":"0x{}","blockNumber":"0x1","ignored":"#,
+                "44".repeat(32), "55".repeat(32)
+            ),
+        );
+        let expected =
+            crate::evm::parse_receipt(&norito::json::from_str(&receipt).unwrap()).unwrap();
+        let wire = format!(r#"{{"result":{receipt},"id":7,"jsonrpc":"2.0"}}"#);
+        for maximum in [1, 3, 8192] {
+            let mut seen = 0;
+            let position = visit_logs(
+                &mut Chunk {
+                    bytes: wire.as_bytes(),
+                    maximum,
+                },
+                7,
+                "test",
+                8_193,
+                |log| {
+                    assert_eq!(log, expected.logs[seen]);
+                    seen += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, 1);
+            assert_eq!(
+                position,
+                ReceiptPosition {
+                    transaction_hash: expected.transaction_hash,
+                    transaction_index: expected.transaction_index,
+                    block_hash: expected.block_hash,
+                    block_number: expected.block_number,
+                    cumulative_gas: expected.cumulative_gas_used,
+                    gas_used: expected.gas_used,
+                    status: 1,
+                }
+            );
+        }
+        assert!(visit_logs(&mut wire.as_bytes(), 7, "test", 8_192, |_| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn discovery_visits_past_the_range_row_limit_and_stops_on_refusal() {
+        let log = format!(
+            r#"{{"address":"0x{}","topics":[],"data":"0x"}},"#,
+            "11".repeat(20)
+        );
+        let receipt =
+            receipt("0xff").replace(r#""logs":["#, &format!(r#""logs":[{}"#, log.repeat(4096)));
+        let wire = format!(r#"{{"result":{receipt},"id":7,"jsonrpc":"2.0"}}"#);
+        let mut seen = 0;
+        visit_logs(&mut wire.as_bytes(), 7, "test", wire.len(), |log| {
+            assert!(log.log_index.is_none());
+            assert!(!log.removed);
+            if seen == 4096 {
+                assert_eq!(log.data, [0xff]);
+            } else {
+                assert!(log.data.is_empty());
+            }
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, 4097);
+        let mut attempts = 0;
+        let error = visit_logs(&mut wire.as_bytes(), 7, "test", wire.len(), |_| {
+            attempts += 1;
+            Err(invalid_response("visitor refused"))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert!(
+            matches!(error, RpcError::InvalidResponse { detail } if detail == "visitor refused")
+        );
+    }
+
+    #[test]
+    fn discovery_refuses_invalid_logs_receipts_and_envelopes() {
+        let wire = format!(r#"{{"result":{},"id":7,"jsonrpc":"2.0"}}"#, receipt("0x01"));
+        let read = |wire: &str| visit_logs(&mut wire.as_bytes(), 7, "test", wire.len(), |_| Ok(()));
+        let topic = format!(r#""0x{}""#, "22".repeat(32));
+        for invalid in [
+            wire.replace(&topic, &[topic.as_str(); 5].join(",")),
+            wire.replace(&topic, r#""0x00""#),
+            wire.replace(r#""address":"#, r#""wrong":"#),
+            wire.replace(r#""data":"#, r#""data":"0x","data":"#),
+            wire.replace(r#""data":"#, r#""removed":1,"data":"#),
+            wire.replace(r#""data":"#, r#""logIndex":"0x00","data":"#),
+            wire.replace(r#""logs":"#, r#""logs":[],"logs":"#),
+            wire.replace(r#""logs":"#, r#""unrelated":"#),
+            wire.replace(r#""status":"0x1""#, r#""status":"0x0""#),
+            wire.replace(r#""transactionHash":"#, r#""missing":"#),
+            wire.replace(r#""type":"0x2""#, r#""type":"0x80""#),
+            wire.replace(r#""gasUsed":"#, r#""gasUsed":"0x0","gasUsed":"#),
+            wire.replace(r#""id":7"#, r#""id":8"#),
+            format!("{wire}null"),
+        ] {
+            assert!(read(&invalid).is_err(), "{invalid}");
+        }
+        let mut failed: Value = norito::json::from_str(&wire).unwrap();
+        let fields = failed
+            .as_object_mut()
+            .unwrap()
+            .get_mut("result")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        fields.insert("logs".into(), Value::Array(Vec::new()));
+        fields.insert("status".into(), Value::from("0x0"));
+        assert_eq!(
+            read(&norito::json::to_json(&failed).unwrap())
+                .unwrap()
+                .status,
+            0
+        );
+    }
+
     #[test]
     fn every_chunk_boundary_preserves_canonical_receipt_rlp_and_json_escapes() {
         for data in ["0x", "0x00", "0x7f", "0x80", "0x010203", r"0\u00783031"] {

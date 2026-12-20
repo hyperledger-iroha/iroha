@@ -209,23 +209,52 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
     ) -> Result<(), ExecutionAttemptError<String>> {
         use crate::state::fastpq_quantity_capture::ordered::{Pass, WINDOW};
         for chunk in order.chunks(WINDOW) {
-            let resume = self.plan_ordered_window(chunk, Pass::Initial, pool)?;
-            for (offset, &index) in chunk.iter().enumerate() {
-                if resume == Some(offset) {
-                    let _ = self.plan_ordered_window(&chunk[offset..], Pass::Resume, pool)?;
-                }
-                self.execute_network_source(index, cache)?;
+            if let Some(offset) = self.execute_payment_pass(chunk, Pass::Initial, pool, cache)? {
+                self.execute_payment_pass(&chunk[offset..], Pass::Resume, pool, cache)?;
             }
         }
         Ok(())
     }
 
-    fn plan_ordered_window(
+    /// Execute each input once, on the caller. No worker may inspect the
+    /// ordered overlay or determine whether the next input can execute.
+    fn execute_payment_pass(
         &mut self,
         chunk: &[usize],
         pass: crate::state::fastpq_quantity_capture::ordered::Pass,
         pool: Option<&rayon::ThreadPool>,
+        cache: &mut IvmCache,
     ) -> Result<Option<usize>, ExecutionAttemptError<String>> {
+        let plan = self.plan_ordered_window(chunk, pass, pool)?;
+        let run = &chunk[..plan.resume.unwrap_or(chunk.len())];
+        let mut execute = |indices: &[usize]| {
+            indices
+                .iter()
+                .try_for_each(|&index| self.execute_network_source(index, cache))
+        };
+        if let Some(pending) = plan.pending {
+            let (result, ready) =
+                pending.finish_during(|lead| execute(&run[..lead]).map(|()| &run[lead..]));
+            let tail = result?;
+            ready.install(&mut self.state.fastpq_quantity_candidate);
+            for &index in tail {
+                self.execute_network_source(index, cache)?;
+            }
+        } else {
+            execute(run)?;
+        }
+        Ok(plan.resume)
+    }
+
+    fn plan_ordered_window<'pool>(
+        &mut self,
+        chunk: &[usize],
+        pass: crate::state::fastpq_quantity_capture::ordered::Pass,
+        pool: Option<&'pool rayon::ThreadPool>,
+    ) -> Result<
+        crate::state::fastpq_quantity_capture::ordered::PlannedWindow<'pool>,
+        ExecutionAttemptError<String>,
+    > {
         let start = chunk[0];
         let frozen = &self
             .network_sources
@@ -245,14 +274,10 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             };
             Some((signed, entries.get(index)?))
         });
-        Ok(self.state.plan_payment_window(
-            start,
-            &entries[..start],
-            inputs,
-            chunk.len(),
-            pass,
-            pool,
-        ))
+        Ok(self
+            .state
+            .plan_payment_window(start, &entries[..start], inputs, chunk.len(), pass, pool)
+            .unwrap_or_default())
     }
 
     /// Recheck ordinary envelopes against the actual block-start parameters.

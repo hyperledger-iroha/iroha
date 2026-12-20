@@ -348,6 +348,10 @@ struct OutputTransaction<'block, 'state> {
 impl<'block, 'state> OutputTransaction<'block, 'state> {
     // Keep the large State child in its final stack slot across witness
     // acquisition and execution. Only the error branch carries an owned string.
+    #[expect(
+        clippy::inline_always,
+        reason = "avoid a second large State transaction stack frame in unoptimized builds"
+    )]
     #[inline(always)]
     fn new(state: &'block mut StateBlock<'state>) -> Result<Self, String> {
         let mut owner = Self {

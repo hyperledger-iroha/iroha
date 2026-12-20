@@ -62,7 +62,7 @@ thread_local! {
         const { RefCell::new(Recent::new()) };
     static DEFINITIONS: RefCell<Recent<AssetDefinitionId, DefinitionText>> =
         const { RefCell::new(Recent::new()) };
-    static RETAIL_ACTIVATION_PATHS: RefCell<Recent<AssetDefinitionId, StatePath>> =
+    static RETAIL_ACTIVATION_PATHS: RefCell<Recent<AssetDefinitionId, arrayvec::ArrayString<128>>> =
         const { RefCell::new(Recent::new()) };
 }
 
@@ -168,25 +168,22 @@ pub(crate) fn lookup<'a, K: AsRef<str>>(
     state.get(key.as_ref()).map(|bytes| (key, bytes.as_slice()))
 }
 
-/// `compute(definition)` for the retail DAY activation marker path of `definition`.
-///
-/// `compute` must be the pure path constructor; its result is reused for the same
-/// definition on this thread.
-pub(crate) fn retail_activation_path(
+/// Fixed-capacity spelling of the physical activation key. Retain only the
+/// canonical lookup text, never a policy row, verdict or absence. Every read
+/// still accesses the current overlay and charges its own decoder.
+pub(super) fn retail_activation_lookup(
     definition: &AssetDefinitionId,
-    compute: impl FnOnce(&AssetDefinitionId) -> StatePath,
-) -> StatePath {
+) -> arrayvec::ArrayString<128> {
     if let Some(path) =
         RETAIL_ACTIVATION_PATHS.with(|recent| recent.borrow().lookup(|entry| entry == definition))
     {
         return path;
     }
-    let path = compute(definition);
-    RETAIL_ACTIVATION_PATHS.with(|recent| {
-        recent
-            .borrow_mut()
-            .remember(definition.clone(), path.clone())
-    });
+    let spelling =
+        iroha_data_model::asset::retail_daily_limit::retail_state_lookup_v1(definition, None);
+    let path = arrayvec::ArrayString::from(spelling.as_ref())
+        .expect("canonical activation lookup fits the fixed retail path buffer");
+    RETAIL_ACTIVATION_PATHS.with(|recent| recent.borrow_mut().remember(definition.clone(), path));
     path
 }
 
@@ -488,26 +485,22 @@ mod tests {
     #[test]
     fn retail_activation_path_is_computed_once_per_recent_definition() {
         let ids = definitions(RECENT + 2);
-        let mut computed = 0;
-        let mut path = |id: &AssetDefinitionId| -> StatePath {
-            retail_activation_path(id, |id| {
-                computed += 1;
-                iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(id)
-            })
-        };
-        let first = path(&ids[0]);
-        assert_eq!(
-            first,
-            iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(&ids[0])
-        );
-        assert_eq!(path(&ids[0]), first);
-        for id in &ids {
-            assert_eq!(
-                path(id),
-                iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(id)
-            );
+        RETAIL_ACTIVATION_PATHS.with(|recent| *recent.borrow_mut() = Recent::new());
+        let cursor = || RETAIL_ACTIVATION_PATHS.with(|recent| recent.borrow().next);
+        for (index, id) in ids.iter().enumerate() {
+            let canonical =
+                iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(id);
+            for _ in 0..2 {
+                assert_eq!(retail_activation_lookup(id).as_str(), canonical.as_ref());
+                assert_eq!(cursor(), (index + 1) % RECENT);
+            }
         }
-        // ids[0] hit once; every other definition missed once.
-        assert_eq!(computed, ids.len());
+        // The earliest definition was evicted. A new miss uses the same spelling.
+        assert_eq!(
+            retail_activation_lookup(&ids[0]).as_str(),
+            iroha_data_model::asset::retail_daily_limit::retail_state_lookup_v1(&ids[0], None)
+                .as_ref()
+        );
+        assert_eq!(cursor(), (ids.len() + 1) % RECENT);
     }
 }

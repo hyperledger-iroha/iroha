@@ -61,10 +61,7 @@ pub fn policy_key(definition: &AssetDefinitionId, dataspace: DataSpaceId) -> Sta
 /// The immutable per-definition marker is also the exact governed-asset index.
 /// Native admission can find it without scanning every installed policy.
 pub fn activation_key(definition: &AssetDefinitionId) -> StatePath {
-    super::canonical_text_digest::retail_activation_path(
-        definition,
-        retail_activation_state_path_v1,
-    )
+    retail_activation_state_path_v1(definition)
 }
 
 fn policy_digest(policy: &RetailDailyLimitPolicyV1) -> Result<[u8; 32], String> {
@@ -312,10 +309,10 @@ fn activation_for_exact_attempt(
     owner: Option<&WorldTransaction<'_, '_>>,
     policy: &RetailDailyLimitPolicyV1,
 ) -> Result<RetailDailyActivationV1, ReadError> {
-    let path = retail_state_lookup_v1(&policy.asset_definition_id, None);
+    let path = super::canonical_text_digest::retail_activation_lookup(&policy.asset_definition_id);
     let bytes = world
         .smart_contract_state()
-        .get(path.as_ref())
+        .get(path.as_str())
         .ok_or_else(|| "retail DAY policy has no exact activation marker".to_owned())?;
     let activation: RetailDailyActivationV1 = decode_attempt(owner, bytes, "activation")?;
     validate_activation(&activation, policy)?;
@@ -363,8 +360,8 @@ fn activation_for_definition(
     owner: Option<&WorldTransaction<'_, '_>>,
     definition: &AssetDefinitionId,
 ) -> Result<Option<RetailDailyActivationV1>, ReadError> {
-    let path = retail_state_lookup_v1(definition, None);
-    let Some(bytes) = world.smart_contract_state().get(path.as_ref()) else {
+    let path = super::canonical_text_digest::retail_activation_lookup(definition);
+    let Some(bytes) = world.smart_contract_state().get(path.as_str()) else {
         // The native write is atomic, and snapshot validation rejects an orphan policy.
         return Ok(None);
     };
@@ -917,6 +914,39 @@ mod tests {
                 retail_activation_state_path_v1(&definition)
             );
         }
+    }
+
+    #[test]
+    fn cached_activation_spelling_observes_live_policy_changes_and_rollback() {
+        use crate::smartcontracts::isi::sccp::test_support::header;
+        let (world, policy, _) = snapshot_fixture();
+        let state = State::new_for_testing(
+            world,
+            crate::kura::Kura::blank_kura_for_testing(),
+            crate::query::store::LiveQueryStore::start_test(),
+        );
+        let mut block = state.block(header(2));
+        let id = &policy.asset_definition_id;
+        let key = activation_key(id);
+        let mut tx = block.transaction();
+        assert!(!has_policy_for_definition_in_transaction(&tx.world, id).unwrap());
+        let activation = activation_for_policy(&policy, 1_000).unwrap();
+        tx.world.smart_contract_state.insert(
+            policy_key(id, policy.physical_dataspace),
+            norito::encode_canonical(&policy).unwrap(),
+        );
+        tx.world
+            .smart_contract_state
+            .insert(key.clone(), norito::encode_canonical(&activation).unwrap());
+        assert!(has_policy_for_definition_in_transaction(&tx.world, id).unwrap());
+        activation_for_exact_in_transaction(&tx.world, &policy).unwrap();
+        assert!(tx.world.smart_contract_state.remove(key.clone()).is_some());
+        assert!(!has_policy_for_definition_in_transaction(&tx.world, id).unwrap());
+        tx.world.smart_contract_state.insert(key, vec![0xff]);
+        assert!(has_policy_for_definition_in_transaction(&tx.world, id).is_err());
+        drop(tx);
+        let tx = block.transaction();
+        assert!(!has_policy_for_definition_in_transaction(&tx.world, id).unwrap());
     }
 
     #[test]

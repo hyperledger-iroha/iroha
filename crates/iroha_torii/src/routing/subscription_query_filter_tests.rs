@@ -83,7 +83,13 @@ fn state_with_plans_and_subscriptions(
         .into_iter()
         .map(|(nft_id, state, invoice)| {
             let mut metadata = Metadata::default();
+            let revision = SubscriptionRevision {
+                number: u64::from(state.status == SubscriptionStatus::Paused),
+                paused: state.status == SubscriptionStatus::Paused,
+            };
+            metadata.insert(revision.key(), IrohaJson::new(true));
             metadata.insert((*SUBSCRIPTION_KEY).clone(), IrohaJson::new(state));
+
             if let Some(invoice) = invoice {
                 metadata.insert((*SUBSCRIPTION_INVOICE_KEY).clone(), IrohaJson::new(invoice));
             }
@@ -700,7 +706,7 @@ async fn handle_post_v1_subscription_actions_return_exact_unsigned_drafts() {
         vec![
             (active_id.clone(), active_state, None),
             (paused_id.clone(), paused_state, None),
-            (keep_id.clone(), keep_state, None),
+            (keep_id.clone(), keep_state.clone(), None),
         ],
     );
     let pause_req = SubscriptionActionRequest {
@@ -754,6 +760,7 @@ async fn handle_post_v1_subscription_actions_return_exact_unsigned_drafts() {
         cancel["details"]["resulting_subscription"]["status"]["status"].as_str(),
         Some("canceled")
     );
+    register_interface_billing(&state, &keep_id, &keep_state);
     let keep_req = SubscriptionActionRequest {
         authority: subscriber.clone(),
         charge_at_ms: None,
@@ -834,8 +841,9 @@ async fn handle_post_v1_subscription_cancel_period_end_marks_cancellation_window
         &(provider),
         &(subscriber),
         vec![(plan_id, plan)],
-        vec![(subscription_id.clone(), subscription_state, None)],
+        vec![(subscription_id.clone(), subscription_state.clone(), None)],
     );
+    register_interface_billing(&state, &subscription_id, &subscription_state);
     let req = SubscriptionActionRequest {
         authority: subscriber.clone(),
         charge_at_ms: None,
@@ -1005,4 +1013,326 @@ async fn subscription_action_routes_reject_irrelevant_or_defaulted_options() {
         cancel.is_err(),
         "cancel must not default an omitted cancellation mode"
     );
+}
+
+fn register_interface_billing(state: &CoreState, id: &NftId, row: &SubscriptionState) {
+    use iroha_core::smartcontracts::Execute;
+    use iroha_data_model::block::BlockHeader;
+
+    let trigger = build_billing_trigger(
+        row.billing_trigger_id.clone(),
+        row.subscriber.clone(),
+        id.clone(),
+        Some(row.next_charge_ms),
+    );
+    let mut block = state.block(BlockHeader::new(NonZeroU64::MIN, None, None, 0, 0));
+    let mut tx = block.transaction();
+    Register::trigger(trigger)
+        .execute(&row.subscriber, &mut tx)
+        .unwrap();
+    tx.apply();
+    block.commit_world_overlay_for_testing().unwrap();
+}
+
+#[test]
+fn subscription_revision_requires_one_matching_canonical_key() {
+    let mut row = sample_subscription_state(
+        test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400fa"),
+        ALICE_ID.clone(),
+        BOB_ID.clone(),
+        SubscriptionStatus::Active,
+        "bill_revision".parse().unwrap(),
+    );
+    let mut metadata = Metadata::default();
+    assert!(subscription_revision(&row, &metadata).is_err());
+    let live = SubscriptionRevision::INITIAL;
+    let pause = live.next(true).unwrap();
+    metadata.insert(live.key(), IrohaJson::new(false));
+    assert!(subscription_revision(&row, &metadata).is_err());
+    metadata.insert(live.key(), IrohaJson::new(true));
+    assert_eq!(subscription_revision(&row, &metadata).unwrap(), live);
+    metadata.insert(pause.key(), IrohaJson::new(true));
+    assert!(subscription_revision(&row, &metadata).is_err());
+    metadata.remove(&live.key());
+    assert!(subscription_revision(&row, &metadata).is_err());
+    row.status = SubscriptionStatus::Paused;
+    assert_eq!(subscription_revision(&row, &metadata).unwrap(), pause);
+    metadata.insert(
+        "subscription_pause_01".parse().unwrap(),
+        IrohaJson::new(true),
+    );
+    assert!(subscription_revision(&row, &metadata).is_err());
+}
+
+#[test]
+fn subscription_revision_exhaustion_still_allows_immediate_cancellation() {
+    let id: NftId = "sub-last$wonderland.universal".parse().unwrap();
+    let row = sample_subscription_state(
+        test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400fa"),
+        ALICE_ID.clone(),
+        BOB_ID.clone(),
+        SubscriptionStatus::Paused,
+        "bill_last".parse().unwrap(),
+    );
+    let last = SubscriptionRevision {
+        number: u64::MAX,
+        paused: false,
+    };
+    let draft = |immediate| {
+        let mut updated = row.clone();
+        if immediate {
+            updated.status = SubscriptionStatus::Canceled;
+        }
+        subscription_action_draft_response(
+            BOB_ID.clone(),
+            if immediate { "cancel" } else { "pause" },
+            id.clone(),
+            (updated, last),
+            (false, false),
+            (None, immediate.then_some(SubscriptionCancelMode::Immediate)),
+            Vec::new(),
+        )
+    };
+    assert!(draft(false).is_err());
+    let terminal = draft(true).unwrap().0;
+    assert_eq!(terminal.tx_instructions.len(), 2);
+    let remove = &terminal.tx_instructions[1];
+    assert_eq!(
+        iroha_data_model::isi::decode_instruction_from_pair(
+            &remove.wire_id,
+            &hex::decode(&remove.payload_hex).unwrap()
+        )
+        .unwrap(),
+        InstructionBox::from(iroha_data_model::isi::RemoveKeyValue::nft(id, last.key())),
+    );
+}
+
+#[test]
+fn subscription_trigger_programs_match_sdk() {
+    use iroha_torii_shared::subscriptions::{
+        SUBSCRIPTION_BILLING_PROGRAM, SUBSCRIPTION_USAGE_PROGRAM,
+    };
+    for (syscall, expected) in [
+        (
+            ivm::syscalls::SYSCALL_SUBSCRIPTION_BILL,
+            SUBSCRIPTION_BILLING_PROGRAM,
+        ),
+        (
+            ivm::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE,
+            SUBSCRIPTION_USAGE_PROGRAM,
+        ),
+    ] {
+        assert_eq!(ivm_syscall_program(syscall).as_ref(), expected);
+    }
+}
+
+#[tokio::test]
+async fn subscription_resume_requires_recorded_subscriber_and_plan_provider() {
+    let id: NftId = "sub-identity$wonderland.universal".parse().unwrap();
+    let plan_id = test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554405fa");
+    for (subscriber, provider, message) in [
+        (
+            ALICE_ID.clone(),
+            ALICE_ID.clone(),
+            "subscription owner must be the recorded subscriber",
+        ),
+        (
+            BOB_ID.clone(),
+            BOB_ID.clone(),
+            "subscription provider must match the plan",
+        ),
+    ] {
+        let row = sample_subscription_state(
+            plan_id.clone(),
+            provider,
+            subscriber,
+            SubscriptionStatus::Paused,
+            "bill_identity".parse().unwrap(),
+        );
+        let state = state_with_plans_and_subscriptions(
+            &ALICE_ID,
+            &BOB_ID,
+            vec![(plan_id.clone(), sample_plan(ALICE_ID.clone()))],
+            vec![(id.clone(), row, None)],
+        );
+        let result = handle_post_v1_subscription_resume(
+            state,
+            id.clone(),
+            NoritoJson(SubscriptionActionRequest {
+                authority: BOB_ID.clone(),
+                charge_at_ms: Some(5_000),
+                cancel_mode: None,
+            }),
+        )
+        .await;
+        assert!(matches!(result,
+            Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::Conversion(reason),
+            ))) if reason == message
+        ));
+    }
+}
+
+#[tokio::test]
+async fn subscription_rescheduling_requires_current_plan_ownership() {
+    let plan_id = test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554405fa");
+    let id: NftId = "sub-plan-owner$wonderland.universal".parse().unwrap();
+    for (plan_provider, reason) in [
+        (
+            BOB_ID.clone(),
+            "subscription plan owner does not match provider",
+        ),
+        (
+            ALICE_ID.clone(),
+            "subscription provider must match the plan",
+        ),
+    ] {
+        let row = sample_subscription_state(
+            plan_id.clone(),
+            BOB_ID.clone(),
+            BOB_ID.clone(),
+            SubscriptionStatus::Active,
+            "bill_provider".parse().unwrap(),
+        );
+        let state = state_with_plans_and_subscriptions(
+            &ALICE_ID,
+            &BOB_ID,
+            vec![(plan_id.clone(), sample_plan(plan_provider))],
+            vec![(id.clone(), row, None)],
+        );
+        let result = handle_post_v1_subscription_charge_now(
+            state,
+            id.clone(),
+            NoritoJson(SubscriptionActionRequest {
+                authority: BOB_ID.clone(),
+                charge_at_ms: Some(5_000),
+                cancel_mode: None,
+            }),
+        )
+        .await;
+        assert!(matches!(result,
+            Err(Error::Query(iroha_data_model::ValidationFail::QueryFailed(
+                iroha_data_model::query::error::QueryExecutionFail::Conversion(message),
+            ))) if reason == message
+        ));
+    }
+}
+
+#[tokio::test]
+async fn subscription_trigger_ids_must_be_distinct_and_unoccupied() {
+    use iroha_core::smartcontracts::Execute;
+    use iroha_data_model::block::BlockHeader;
+    use iroha_data_model::subscription::SubscriptionUsagePricing;
+    let plan_id = test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554405fa");
+    let id: NftId = "sub-collision$wonderland.universal".parse().unwrap();
+    let mut plan = sample_plan(ALICE_ID.clone());
+    plan.pricing = SubscriptionPricing::Usage(SubscriptionUsagePricing {
+        unit_price: Quantity::from(1_u32),
+        unit_key: "calls".parse().unwrap(),
+        asset_definition: test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554400f1"),
+    });
+    let taken: TriggerId = "taken_by_usage".parse().unwrap();
+    let paused = sample_subscription_state(
+        plan_id.clone(),
+        ALICE_ID.clone(),
+        BOB_ID.clone(),
+        SubscriptionStatus::Paused,
+        taken.clone(),
+    );
+    let state = state_with_plans_and_subscriptions(
+        &ALICE_ID,
+        &BOB_ID,
+        vec![(plan_id.clone(), plan)],
+        vec![(id.clone(), paused, None)],
+    );
+    {
+        let mut block = state.block(BlockHeader::new(NonZeroU64::MIN, None, None, 0, 0));
+        let mut tx = block.transaction();
+        Register::trigger(build_usage_trigger(taken.clone(), BOB_ID.clone()))
+            .execute(&BOB_ID, &mut tx)
+            .unwrap();
+        tx.apply();
+        block.commit_world_overlay_for_testing().unwrap();
+    }
+    let other: TriggerId = "another_billing".parse().unwrap();
+    for (bill, usage) in [
+        (other.clone(), other.clone()),
+        (taken.clone(), other.clone()),
+        (other, taken),
+    ] {
+        let req = SubscriptionCreateRequest {
+            authority: BOB_ID.clone(),
+            subscription_id: "sub-new$wonderland.universal".parse().unwrap(),
+            plan_id: plan_id.clone(),
+            billing_trigger_id: Some(bill),
+            usage_trigger_id: Some(usage),
+            first_charge_ms: Some(5_000),
+            grant_usage_to_provider: None,
+        };
+        assert!(
+            handle_post_v1_subscription_create(state.clone(), NoritoJson(req))
+                .await
+                .is_err()
+        );
+    }
+    let request = SubscriptionActionRequest {
+        authority: BOB_ID.clone(),
+        charge_at_ms: Some(5_000),
+        cancel_mode: None,
+    };
+    assert!(
+        handle_post_v1_subscription_resume(state, id, NoritoJson(request))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn subscription_period_end_requires_the_live_schedule_but_immediate_cancel_can_exit() {
+    use iroha_core::smartcontracts::Execute;
+    use iroha_data_model::block::BlockHeader;
+    let plan_id = test_asset_definition_id_from_hex("550e8400e29b41d4a7164466554405fa");
+    let id: NftId = "sub-schedule$wonderland.universal".parse().unwrap();
+    let row = sample_subscription_state(
+        plan_id.clone(),
+        ALICE_ID.clone(),
+        BOB_ID.clone(),
+        SubscriptionStatus::Active,
+        "bill_schedule".parse().unwrap(),
+    );
+    for disabled in [false, true] {
+        let state = state_with_plans_and_subscriptions(
+            &ALICE_ID,
+            &BOB_ID,
+            vec![(plan_id.clone(), sample_plan(ALICE_ID.clone()))],
+            vec![(id.clone(), row.clone(), None)],
+        );
+        let mut registered = row.clone();
+        if !disabled {
+            registered.next_charge_ms += 1;
+        }
+        register_interface_billing(&state, &id, &registered);
+        if disabled {
+            let mut block = state.block(BlockHeader::new(
+                NonZeroU64::new(2).unwrap(),
+                None,
+                None,
+                1,
+                0,
+            ));
+            let mut tx = block.transaction();
+            SetKeyValue::trigger(
+                row.billing_trigger_id.clone(),
+                "__enabled".parse().unwrap(),
+                IrohaJson::new(false),
+            )
+            .execute(&BOB_ID, &mut tx)
+            .unwrap();
+            tx.apply();
+            block.commit_world_overlay_for_testing().unwrap();
+        }
+        let world = state.world_view();
+        assert!(subscription_billing_trigger_exists(&world, &id, &row, &BOB_ID, false).is_err());
+        assert!(subscription_billing_trigger_exists(&world, &id, &row, &BOB_ID, true).unwrap());
+    }
 }

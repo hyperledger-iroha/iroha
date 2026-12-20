@@ -166,7 +166,7 @@ impl JsonPreflightSyntax {
             Self::InvalidUnicodeEscape => "invalid JSON Unicode escape",
             Self::UnexpectedLowSurrogate => "unexpected low surrogate",
             Self::InvalidNumber => "invalid JSON number",
-            Self::LeadingZero => "leading zeros are not allowed in JSON numbers",
+            Self::LeadingZero => super::Parser::LEADING_ZERO_MSG,
             Self::InvalidLiteral => "invalid JSON literal",
         }
     }
@@ -414,7 +414,6 @@ enum ScanMode {
 struct StringProfile {
     encoded_bytes: usize,
     decoded_bytes: usize,
-    capacity_bytes: usize,
     escaped: bool,
 }
 
@@ -651,47 +650,19 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
     fn parse_number(&mut self) -> Result<(), JsonPreflightError> {
-        if self.peek() == Some(b'-') {
-            self.offset += 1;
-        }
-        match self.peek() {
-            Some(b'0') => {
-                self.offset += 1;
-                if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(self.error(JsonPreflightSyntax::LeadingZero));
-                }
-            }
-            Some(b'1'..=b'9') => {
-                self.offset += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.offset += 1;
-                }
-            }
-            _ => return Err(self.error(JsonPreflightSyntax::InvalidNumber)),
-        }
-        if self.peek() == Some(b'.') {
-            self.offset += 1;
-            let digits = self.offset;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.offset += 1;
-            }
-            if self.offset == digits {
-                return Err(self.error(JsonPreflightSyntax::InvalidNumber));
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.offset += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.offset += 1;
-            }
-            let digits = self.offset;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.offset += 1;
-            }
-            if self.offset == digits {
-                return Err(self.error(JsonPreflightSyntax::InvalidNumber));
-            }
-        }
+        use super::number::{self, ScanMode, Syntax};
+
+        let (end, _) =
+            number::scan(self.bytes, self.offset, ScanMode::Value).map_err(|(offset, issue)| {
+                let syntax = match issue {
+                    Syntax::LeadingZero => JsonPreflightSyntax::LeadingZero,
+                    Syntax::Integer | Syntax::Fraction | Syntax::Exponent => {
+                        JsonPreflightSyntax::InvalidNumber
+                    }
+                };
+                JsonPreflightError::syntax(offset, syntax)
+            })?;
+        self.offset = end;
         Ok(())
     }
     fn parse_string(&mut self) -> Result<StringProfile, JsonPreflightError> {
@@ -753,7 +724,6 @@ impl<'a> Scanner<'a> {
         Ok(StringProfile {
             encoded_bytes,
             decoded_bytes,
-            capacity_bytes: decoded_bytes,
             escaped,
         })
     }
@@ -783,13 +753,13 @@ impl<'a> Scanner<'a> {
             .profile
             .max_decoded_string_bytes
             .max(string.decoded_bytes);
-        self.profile.string_capacity_bytes =
-            self.checked_add(self.profile.string_capacity_bytes, string.capacity_bytes)?;
+        // Each string destination reserves its exact decoded length.
+        self.profile.string_capacity_bytes = decoded;
         if string.escaped {
             self.profile.max_escaped_string_capacity_bytes = self
                 .profile
                 .max_escaped_string_capacity_bytes
-                .max(string.capacity_bytes);
+                .max(string.decoded_bytes);
         }
         Ok(())
     }
@@ -820,13 +790,9 @@ impl<'a> Scanner<'a> {
             let digit = self
                 .bump()
                 .ok_or_else(|| self.error(JsonPreflightSyntax::InvalidUnicodeEscape))?;
-            let nibble = match digit {
-                b'0'..=b'9' => u32::from(digit - b'0'),
-                b'a'..=b'f' => u32::from(digit - b'a' + 10),
-                b'A'..=b'F' => u32::from(digit - b'A' + 10),
-                _ => return Err(self.error(JsonPreflightSyntax::InvalidUnicodeEscape)),
-            };
-            value = (value << 4) | nibble;
+            let nibble = super::hex_digit(digit)
+                .ok_or_else(|| self.error(JsonPreflightSyntax::InvalidUnicodeEscape))?;
+            value = (value << 4) | u32::from(nibble);
         }
         Ok(value)
     }

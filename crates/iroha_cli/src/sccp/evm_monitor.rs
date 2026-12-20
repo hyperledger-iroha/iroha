@@ -1,15 +1,15 @@
 //! Bounded destination observations and certificate discovery from configured EVM transports.
 
 use super::*;
-use crate::sccp::monitor::{Discovery, EvmCursor, Observation as MonitorObservation};
+use crate::sccp::monitor::{Discovery, EvmCursor, EvmResume, Observation as MonitorObservation};
 use iroha_sccp::light_client::proof::SccpRotationObservationV1;
 use iroha_sccp::v1::{
     destination_abi::{TOPIC_CERTIFICATE, TOPIC_CHECKPOINTED, TOPIC_COMMITTEE_ROTATED},
     evm_abi::decode_rotation_logs,
 };
 use iroha_sccp_rpc::evm::{
-    DestinationLogDirection, DestinationLogPage, EvmLog, EvmReceipt, MAX_DESTINATION_LOG_BLOCKS,
-    decode_certificate,
+    DestinationLogDirection, DestinationLogPage, DestinationReceiptPage, EvmLog,
+    MAX_DESTINATION_LOG_BLOCKS, decode_certificate,
 };
 
 const DISCOVERY_TOPICS: [[u8; 32]; 3] = [
@@ -120,50 +120,28 @@ fn check_log_history(logs: &[EvmLog], after: Option<EvmCursor>) -> Result<()> {
     Ok(())
 }
 
-// Filtered RPC logs can omit intervening events. Recheck the two actual
-// neighbours in the successful receipt before observing an installation.
-fn check_receipt(
-    receipt: &EvmReceipt,
-    history: &[EvmLog],
-    checkpoint: &EvmLog,
-    rotation: &EvmLog,
-) -> Result<()> {
-    // A matching window cannot excuse a second, conflicting window or an
-    // omitted certificate in this transaction's filtered log history.
-    let events = receipt.logs.iter().filter(|log| {
-        log.address == rotation.address
-            && log
-                .topics
-                .first()
-                .is_some_and(|topic| DISCOVERY_TOPICS.contains(topic))
-    });
-    let reported = history
-        .iter()
-        .filter(|log| log.transaction_hash == rotation.transaction_hash);
-    ensure!(
-        receipt.status == Some(1)
-            && Some(receipt.block_hash) == rotation.block_hash
-            && Some(receipt.block_number) == rotation.block_number
-            && Some(receipt.transaction_hash) == rotation.transaction_hash
-            && Some(receipt.transaction_index) == rotation.transaction_index
-            && events.eq(reported)
-            && receipt
-                .logs
-                .windows(2)
-                .any(|logs| &logs[0] == checkpoint && &logs[1] == rotation),
-        "missing or conflicting successful rotation receipt"
-    );
-    Ok(())
-}
-
 fn discovery_page(
     logs: &[EvmLog],
     after: Option<EvmCursor>,
     through: u64,
+    receipts: Option<&DestinationReceiptPage>,
     result: &mut Discovery,
-    mut receipt_time: impl FnMut(&EvmLog, &EvmLog) -> Result<u64>,
+    mut receipt_time: impl FnMut(&EvmLog) -> Result<u64>,
 ) -> Result<()> {
-    check_log_history(logs, after)?;
+    let continuation = receipts.and_then(|page| page.next);
+    // A resumed certificate can lie beyond this entire receipt page. Only
+    // skip positions covered by the old cursor and keep the recheck pending.
+    let (required, recheck) = match (after, continuation) {
+        (Some(position), Some(cursor))
+            if position.block == through
+                && position.log_index != u64::MAX
+                && cursor.next_log_index() <= position.log_index =>
+        {
+            (None, Some(position.log_index))
+        }
+        _ => (after, None),
+    };
+    check_log_history(logs, required)?;
     // Keep the signatures for independent evidence inspection even when an
     // earlier or later installation in the page has no usable receipt.
     let mut page = 0..logs.len();
@@ -193,7 +171,7 @@ fn discovery_page(
             // position consumes a slot, including an undecodable certificate.
             if !resume {
                 slots += 1;
-                next = Some(cursor);
+                next = Some(EvmResume::Log(cursor));
             }
             match decode_certificate(log) {
                 Ok(cert) if !resume => result.certificates.push(cert),
@@ -215,11 +193,15 @@ fn discovery_page(
     if let Some(error) = decode_error {
         return Err(error);
     }
-    // The exclusive cursor covers the complete queried range, even an empty range.
+    // An empty receipt slice can still have more transactions in this block.
+    ensure!(
+        receipts.is_none() || page.end == logs.len(),
+        "receipt page exceeds the certificate limit"
+    );
     if page.end == logs.len() {
-        next = Some(EvmCursor {
-            block: through,
-            log_index: u64::MAX,
+        next = Some(match continuation {
+            Some(cursor) => EvmResume::Receipt { cursor, recheck },
+            None => EvmResume::range_end(through),
         });
     }
     let events = &logs[page];
@@ -240,10 +222,18 @@ fn discovery_page(
         );
         let (installed, checkpoint_id) =
             decode_rotation_logs(&checkpoint.topics, &checkpoint.data, &log.topics, &log.data)?;
+        // A receipt page already checked the complete successful receipt,
+        // every global log position and the transaction in its pinned block.
+        let timestamp = match receipts {
+            Some(page) => page.timestamp,
+            None => receipt_time(log)?,
+        };
         result.rotations.push(SccpRotationObservationV1 {
             installed,
             checkpoint_id,
-            source_time_ms: receipt_time(checkpoint, log)?,
+            source_time_ms: timestamp
+                .checked_mul(1000)
+                .ok_or_else(|| eyre!("rotation time overflows"))?,
         });
     }
     result.next_evm = next;
@@ -288,7 +278,7 @@ impl EvmDestination {
 
     pub(crate) fn monitor_certificates(
         &self,
-        after: Option<EvmCursor>,
+        after: Option<EvmResume>,
         page: &mut Discovery,
     ) -> Result<()> {
         let latest = self
@@ -297,51 +287,83 @@ impl EvmDestination {
             .ok_or_else(|| eyre!("no latest destination block"))?
             .header
             .number;
-        let (first, last, direction) = discovery_range(latest, after)?;
+        // A fully inspected tip needs no replay, even if its logs now require receipts.
+        if after == Some(EvmResume::range_end(latest)) {
+            page.next_evm = after;
+            page.includes_tip = true;
+            return Ok(());
+        }
+        let position = after.and_then(EvmResume::position);
         let DestinationLogPage {
             from,
             through,
             logs,
-        } = self.client.destination_log_page(
-            self.contract,
-            first,
-            last,
-            &DISCOVERY_TOPICS,
-            direction,
-        )?;
-        discovery_page(&logs, after, through, page, |checkpoint, rotation| {
-            let hash = rotation
-                .transaction_hash
-                .ok_or_else(|| eyre!("missing rotation hash"))?;
-            let receipt = self
-                .client
-                .transaction_receipt(&hash)?
-                .ok_or_else(|| eyre!("rotation receipt unavailable"))?;
-            check_receipt(&receipt, &logs, checkpoint, rotation)?;
+            receipts,
+        } = match after {
+            Some(EvmResume::Receipt { cursor, .. }) => {
+                ensure!(
+                    cursor.block <= latest,
+                    "receipt cursor is ahead of destination"
+                );
+                self.client
+                    .resume_destination_log_page(self.contract, &DISCOVERY_TOPICS, cursor)?
+            }
+            _ => {
+                let (first, last, direction) = discovery_range(latest, position)?;
+                self.client.destination_log_page(
+                    self.contract,
+                    first,
+                    last,
+                    &DISCOVERY_TOPICS,
+                    direction,
+                )?
+            }
+        };
+        // A single transaction can install multiple committees. Its first
+        // receipt check covers every filtered event, in order, in that transaction.
+        let mut checked = None;
+        let receipt_time = |rotation: &EvmLog| {
+            let (Some(hash), Some(index), Some(number)) = (
+                rotation.transaction_hash,
+                rotation.transaction_index,
+                rotation.block_number,
+            ) else {
+                return Err(eyre!("missing rotation transaction or block"));
+            };
+            if let Some((previous, timestamp)) = checked
+                && previous == hash
+            {
+                return Ok(timestamp);
+            }
+            self.client.check_destination_receipt(
+                &hash,
+                self.contract,
+                &DISCOVERY_TOPICS,
+                &logs,
+            )?;
             let block = self
                 .client
-                .block_by_number(BlockTag::Number(receipt.block_number))?
+                .block_by_number(BlockTag::Number(number))?
                 .ok_or_else(|| eyre!("rotation block unavailable"))?;
             ensure!(
-                block.header.hash == receipt.block_hash
-                    && block.header.number == receipt.block_number
-                    && block
-                        .transactions
-                        .get(usize::try_from(receipt.transaction_index)?)
-                        == Some(&hash),
+                Some(block.header.hash) == rotation.block_hash
+                    && block.header.number == number
+                    && block.transactions.get(usize::try_from(index)?) == Some(&hash),
                 "rotation receipt differs from its block"
             );
-            block
-                .header
-                .timestamp
-                .checked_mul(1000)
-                .ok_or_else(|| eyre!("rotation time overflows"))
-        })?;
+            checked = Some((hash, block.header.timestamp));
+            Ok(block.header.timestamp)
+        };
+        discovery_page(
+            &logs,
+            position,
+            through,
+            receipts.as_ref(),
+            page,
+            receipt_time,
+        )?;
         page.includes_deployment = from == 0 && after.is_none();
-        page.includes_tip = through == latest
-            && page
-                .next_evm
-                .is_some_and(|cursor| cursor.log_index == u64::MAX);
+        page.includes_tip = page.next_evm == Some(EvmResume::range_end(latest));
         Ok(())
     }
 }
@@ -375,26 +397,23 @@ mod tests {
             &[log],
             Some(certificate),
             15,
+            None,
             &mut page,
-            |_, _| unreachable!(),
+            |_| unreachable!(),
         )
         .unwrap();
         assert!(page.certificates.is_empty());
-        assert_eq!(
-            discovery_range(5000, page.next_evm).unwrap(),
-            (16, 2063, Forward)
-        );
+        let next = page.next_evm.and_then(EvmResume::position);
+        assert_eq!(discovery_range(5000, next).unwrap(), (16, 2063, Forward));
         let mut empty = Discovery::default();
-        discovery_page(&[], page.next_evm, 16, &mut empty, |_, _| unreachable!()).unwrap();
+        discovery_page(&[], next, 16, None, &mut empty, |_| unreachable!()).unwrap();
+        let after_empty = empty.next_evm.and_then(EvmResume::position);
         assert_eq!(
-            discovery_range(5000, empty.next_evm).unwrap(),
+            discovery_range(5000, after_empty).unwrap(),
             (17, 2064, Forward)
         );
-        assert_eq!(
-            discovery_range(16, empty.next_evm).unwrap(),
-            (16, 16, Forward)
-        );
-        assert!(discovery_range(15, empty.next_evm).is_err());
+        assert_eq!(discovery_range(16, after_empty).unwrap(), (16, 16, Forward));
+        assert!(discovery_range(15, after_empty).is_err());
         for block in [u64::MAX - 1, u64::MAX] {
             let cursor = EvmCursor {
                 block,
@@ -442,6 +461,74 @@ mod tests {
     }
 
     #[test]
+    fn receipt_pages_recheck_a_resumed_certificate_before_advancing() {
+        let cursor = |tx, index, gas| {
+            format!("receipt:15:{tx}:{index}:{index}:{gas}:{}", "12".repeat(32))
+                .parse()
+                .unwrap()
+        };
+        let read = |events: &[EvmLog], after, next| -> Result<Discovery> {
+            let receipts = DestinationReceiptPage { timestamp: 1, next };
+            let mut page = Discovery::default();
+            discovery_page(events, after, 15, Some(&receipts), &mut page, |_| {
+                panic!("receipt already checked")
+            })?;
+            Ok(page)
+        };
+        let original = EvmCursor {
+            block: 15,
+            log_index: 4,
+        };
+        let first = cursor(1, 4, 21000);
+        let empty = read(&[], None, Some(first)).unwrap();
+        assert_eq!(
+            empty.next_evm,
+            Some(EvmResume::Receipt {
+                cursor: first,
+                recheck: None
+            })
+        );
+        let (cert, _) = rotation_certificate();
+        let early = read(std::slice::from_ref(&cert), Some(original), Some(first)).unwrap();
+        assert!(early.certificates.is_empty());
+        assert_eq!(
+            early.next_evm,
+            Some(EvmResume::Receipt {
+                cursor: first,
+                recheck: Some(4)
+            })
+        );
+        let after = early.next_evm.and_then(EvmResume::position);
+        assert_eq!(after, Some(original));
+        assert_eq!(
+            read(&[], after, Some(first)).unwrap().next_evm,
+            early.next_evm
+        );
+        assert!(read(&[], after, None).is_err());
+        let second = cursor(2, 6, 42000);
+        let mut logs = [4, 5].map(|index| EvmLog {
+            log_index: Some(index),
+            transaction_index: Some(1),
+            transaction_hash: Some([5; 32]),
+            ..cert.clone()
+        });
+        assert!(read(&logs[1..], after, Some(second)).is_err());
+        let resumed = read(&logs, after, Some(second)).unwrap();
+        assert_eq!(resumed.certificates.len(), 1);
+        assert_eq!(
+            resumed.next_evm,
+            Some(EvmResume::Receipt {
+                cursor: second,
+                recheck: None
+            })
+        );
+        logs[0].data.clear();
+        assert!(read(&logs, after, Some(second)).is_err());
+        let end = read(&[], resumed.next_evm.and_then(EvmResume::position), None).unwrap();
+        assert_eq!(end.next_evm, Some(EvmResume::range_end(15)));
+    }
+
+    #[test]
     fn malformed_certificate_holds_the_cursor_without_hiding_its_neighbours() {
         let (cert, _) = rotation_certificate();
         let mut logs: Vec<_> = (0..17)
@@ -452,7 +539,7 @@ mod tests {
             .collect();
         let inspect = |logs: &[EvmLog], after, expected: usize| {
             let mut page = Discovery::default();
-            let error = discovery_page(logs, after, 15, &mut page, |_, _| {
+            let error = discovery_page(logs, after, 15, None, &mut page, |_| {
                 panic!("certificate-only page")
             })
             .unwrap_err();
@@ -502,51 +589,53 @@ mod tests {
                 ..cert.clone()
             });
         }
-        let receipt = EvmReceipt {
-            tx_type: 2,
-            status: Some(1),
-            state_root: None,
-            cumulative_gas_used: 1,
-            logs_bloom: [0; 256],
-            logs: logs.clone(),
-            transaction_hash: [3; 32],
-            transaction_index: 0,
-            block_hash: [4; 32],
-            block_number: 15,
-            gas_used: 1,
-            effective_gas_price: None,
-            from: None,
-            to: Some(cert.address),
-            contract_address: None,
-            blob_gas_used: None,
-            blob_gas_price: None,
-        };
-        let read = |events: &[EvmLog], receipt: &EvmReceipt, after| -> Result<Discovery> {
+        let read = |events: &[EvmLog], after| -> Result<Discovery> {
             let mut page = Discovery::default();
-            discovery_page(events, after, 15, &mut page, |checkpoint, rotation| {
-                check_receipt(receipt, events, checkpoint, rotation)?;
-                Ok(x.timestamp_ms())
+            discovery_page(events, after, 15, None, &mut page, |_| {
+                Ok(x.timestamp_ms().div_ceil(1000))
             })?;
             Ok(page)
         };
-        let fresh = read(&logs, &receipt, None).unwrap();
+        let fresh = read(&logs, None).unwrap();
         assert_eq!(fresh.certificates.len(), 1);
         assert_eq!(fresh.rotations.len(), 1);
         assert!(fresh.rotations[0].matches_handoff(&x));
+        let read_receipts = |events: &[EvmLog], timestamp| -> Result<Discovery> {
+            let receipts = DestinationReceiptPage {
+                timestamp,
+                next: None,
+            };
+            let mut page = Discovery::default();
+            discovery_page(events, None, 15, Some(&receipts), &mut page, |_| {
+                panic!("receipt already checked")
+            })?;
+            Ok(page)
+        };
+        let dense = read_receipts(&logs, 17).unwrap();
+        assert_eq!(dense.rotations.len(), 1);
+        assert_eq!(dense.rotations[0].source_time_ms, 17000);
+        assert_eq!(dense.rotations[0].installed, fresh.rotations[0].installed);
+        assert!(read_receipts(&logs, u64::MAX).is_err());
+        let mut unpaired = logs.clone();
+        unpaired[2].log_index = Some(3);
+        assert!(read_receipts(&unpaired, 17).is_err());
+        unpaired[2].log_index = Some(2);
+        unpaired[2].transaction_index = Some(1);
+        unpaired[2].transaction_hash = Some([7; 32]);
+        assert!(read_receipts(&unpaired, 17).is_err());
         let cursor = EvmCursor {
             block: 15,
             log_index: 0,
         };
-        let resumed = read(&logs, &receipt, Some(cursor)).unwrap();
+        let resumed = read(&logs, Some(cursor)).unwrap();
         assert!(resumed.certificates.is_empty());
         assert_eq!(resumed.rotations, fresh.rotations);
         let mut malformed_cursor = logs.clone();
         malformed_cursor[0].data.clear();
-        assert!(read(&malformed_cursor, &receipt, Some(cursor)).is_err());
+        assert!(read(&malformed_cursor, Some(cursor)).is_err());
         assert!(
             read(
                 &logs,
-                &receipt,
                 Some(EvmCursor {
                     log_index: 1,
                     ..cursor
@@ -554,48 +643,29 @@ mod tests {
             )
             .is_err()
         );
-        let mut cached = receipt.clone();
-        cached.logs.remove(0);
-        let page = read(&cached.logs, &cached, None).unwrap();
+        let page = read(&logs[1..], None).unwrap();
         assert!(page.certificates.is_empty());
         assert_eq!(page.rotations, fresh.rotations);
-        assert_eq!(page.next_evm.unwrap().log_index, u64::MAX);
-        assert!(read(&logs[2..], &cached, None).is_err());
-        assert!(read(&cached.logs, &receipt, None).is_err());
-        for field in 0..8 {
-            let mut changed = cached.clone();
-            match field {
-                0 => changed.status = Some(0),
-                1 => changed.block_hash[0] ^= 1,
-                2 => changed.logs.swap(0, 1),
-                3 => changed.logs.insert(1, cert.clone()),
-                4 => changed.logs[1].log_index = Some(3),
-                5 => changed.logs[0].address[0] ^= 1,
-                6 => {
-                    changed.logs[1].transaction_index = Some(1);
-                    changed.logs[1].transaction_hash = Some([7; 32]);
-                }
-                _ => changed.logs.extend(cached.logs.clone()),
-            }
-            assert!(read(&changed.logs, &changed, None).is_err());
-            assert!(read(&cached.logs, &changed, None).is_err());
-        }
+        let end = Some(EvmResume::range_end(15));
+        assert_eq!(page.next_evm, end);
+        assert!(read(&logs[2..], None).is_err());
 
         // The sixteenth certificate can precede an installation. Its pair
         // belongs to the next page, never half to each page.
-        let mut full = receipt.clone();
-        full.logs.splice(0..1, vec![cert; 16]);
-        for (index, log) in full.logs.iter_mut().enumerate() {
+        let mut full = logs.clone();
+        full.splice(0..1, vec![cert; 16]);
+        for (index, log) in full.iter_mut().enumerate() {
             log.log_index = Some(index as u64);
         }
-        let first = read(&full.logs, &full, None).unwrap();
+        let first = read(&full, None).unwrap();
         assert_eq!(first.certificates.len(), 16);
         assert!(first.rotations.is_empty());
-        assert_eq!(first.next_evm.unwrap().log_index, 15);
-        let next = read(&full.logs, &full, first.next_evm).unwrap();
+        let position = first.next_evm.and_then(EvmResume::position);
+        assert_eq!(position.unwrap().log_index, 15);
+        let next = read(&full, position).unwrap();
         assert!(next.certificates.is_empty());
         assert_eq!(next.rotations, fresh.rotations);
-        assert_eq!(next.next_evm.unwrap().log_index, u64::MAX);
+        assert_eq!(next.next_evm, end);
 
         let mut surrounding = logs.clone();
         surrounding.push(EvmLog {
@@ -604,7 +674,7 @@ mod tests {
         });
         let mut failed = Discovery::default();
         assert!(
-            discovery_page(&surrounding, None, 15, &mut failed, |_, _| {
+            discovery_page(&surrounding, None, 15, None, &mut failed, |_| {
                 Err(eyre!("missing receipt"))
             })
             .is_err()

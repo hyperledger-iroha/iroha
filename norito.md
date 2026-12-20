@@ -1128,7 +1128,10 @@ Lexical preflight keeps one fixed-stack entry per open array or object. Each
 entry records the container kind, starting offset and entry count. Document
 and single-value scans reject trailing commas immediately. When counting
 entries for a typed visitor, the scanner leaves that error to the visitor
-so it can report it at the same point in the input.
+to report on the next entry request or when the visitor finishes.
+Preflight, the token reader and native value parsing share the number
+grammar. Range checks happen during conversion, so a reader can return
+the original spelling of a number outside the native range.
 
 JSON decoding also enforces every active `DecodeLimits` nesting budget against
 the complete structure before allocating decoder storage. The root requires no
@@ -2245,6 +2248,9 @@ occurrence before reading its value.
 Lexical preflight and unescaped key reads scan ordinary string content eight
 bytes at a time. Preflight limits each scan to the first byte that could exceed
 the decoded string budget, preserving the exact refusal offset and byte count.
+The parser measures a quoted string once before choosing its destination.
+Plain keys borrow the original UTF-8. Escaped keys and owned values use
+the measured decoded length to reserve their destination before writing.
 The ordinary string writer and both passes of the bounded writer process UTF-8
 runs up to the next ASCII escape, including in object keys. The portable scanner
 checks eight bytes at a time. NEON and AVX2 builds can skip larger blocks.

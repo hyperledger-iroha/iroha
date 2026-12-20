@@ -323,19 +323,63 @@ async fn consensus_status(
     deadline: Instant,
 ) -> Result<iroha::data_model::sumeragi::SumeragiStatus> {
     let client = peer.client().client().with_request_deadline(deadline);
-    committee_observation_until(
-        deadline,
-        read_on_dedicated_thread(move || client.get_sumeragi_status()),
-    )
-    .await?
-    .wrap_err("consensus status worker failed")
+    read_on_dedicated_thread(move || client.get_sumeragi_status())
+        .await
+        .wrap_err_with(|| format!("consensus status worker failed for voter {}", peer.id()))
+}
+
+/// Observe the bounded roster concurrently while the evidence is in the view window.
+/// Keep each voter paired with its result in roster order across successive polls.
+async fn observe_witnesses<W: Copy, T>(
+    witnesses: &[W],
+    deadline: Instant,
+    phase: &str,
+    read: impl AsyncFn(W, Instant) -> Result<T>,
+) -> Result<Vec<(W, T)>> {
+    let reads = witnesses.iter().enumerate().map(|(index, &witness)| {
+        let read = &read;
+        async move {
+            let status = committee_observation_until(deadline, read(witness, deadline))
+                .await
+                .flatten()
+                .wrap_err_with(|| format!("double-sign {phase}, witness {index}"))?;
+            Ok((witness, status))
+        }
+    });
+    futures_util::future::try_join_all(reads).await
+}
+
+/// Keep the first positive observation even after Core prunes the evidence key.
+/// An unconfirmed witness can receive the same pair only within its vote window.
+fn witnessed_double_sign(
+    retained: bool,
+    before: u64,
+    observed: u64,
+    signed_view: u64,
+    current_view: u64,
+) -> Result<bool> {
+    let expected = before
+        .checked_add(1)
+        .ok_or_else(|| eyre!("evidence count overflow"))?;
+    ensure!(
+        observed <= expected,
+        "voter reported an unrelated consensus offence"
+    );
+    if retained || observed == expected {
+        return Ok(true);
+    }
+    ensure!(
+        current_view.abs_diff(signed_view) <= 1,
+        "voter in view {current_view} missed the double-sign in view {signed_view}"
+    );
+    Ok(false)
 }
 
 /// Double-sign the next uncommitted height as `offender` through `carrier`'s transport.
 ///
 /// `tip` is the caller's independently authenticated committed tip. Every other voter of its
 /// committee must have applied it and no later block; each receives both votes directly and
-/// must retain the conflict before the carrier process is restarted. The votes name the view
+/// must retain the conflict for delivery to succeed. The votes name the view
 /// the voters report once the transport is authenticated. Exactly one pair is signed: a
 /// failed delivery fails the fixture and never signs a second offence.
 #[cfg(unix)]
@@ -375,12 +419,12 @@ pub async fn double_sign(
         .cloned()
         .collect::<Vec<_>>();
     let witness_processes = exact_process_roster(network, &witnesses)?;
+    let observe = |phase| observe_witnesses(&witness_processes, deadline, phase, consensus_status);
 
     // Every voter must have applied the authenticated tip, and none may have passed it.
     loop {
         let mut applying = false;
-        for process in &witness_processes {
-            let status = consensus_status(process, deadline).await?;
+        for (process, status) in observe("tip application").await? {
             ensure!(
                 status.instance == certificate.instance.0
                     && status.applied_height <= tip.height()
@@ -507,8 +551,7 @@ pub async fn double_sign(
         let (view, reported) = loop {
             let mut views = Vec::with_capacity(witness_processes.len());
             let mut reported = Vec::with_capacity(witness_processes.len());
-            for process in &witness_processes {
-                let status = consensus_status(process, deadline).await?;
+            for (process, status) in observe("view convergence").await? {
                 ensure!(
                     status.height == height
                         && status.applied_height == tip.height()
@@ -523,7 +566,7 @@ pub async fn double_sign(
                 .iter()
                 .max()
                 .ok_or_else(|| eyre!("committee has no witness besides the offender"))?;
-            if views.iter().all(|view| view + 1 >= highest) {
+            if views.iter().all(|view| highest - view <= 1) {
                 break (highest, reported);
             }
             ensure!(
@@ -540,8 +583,8 @@ pub async fn double_sign(
         );
 
         let transport = P2pNet::new(endpoint.clone());
-        for vote in [&first, &second] {
-            let frame = Frame {
+        let frame = |vote: &Vote| -> Result<Frame> {
+            Ok(Frame {
                 instance: vote.instance,
                 class: TrafficClass::Control,
                 bytes: Arc::from(
@@ -549,41 +592,46 @@ pub async fn double_sign(
                         .encode()
                         .map_err(|error| eyre!("encode the signed vote: {error}"))?,
                 ),
-            };
-            for process in &witness_processes {
-                let recipient = core_key(process.network_peer_id().public_key())
-                    .map_err(|error| eyre!("voter transport key: {error}"))?;
-                ensure!(
-                    Instant::now() < deadline,
-                    "offence delivery deadline elapsed"
-                );
-                ensure!(
-                    matches!(transport.send(&recipient, &frame), SendOutcome::Admitted),
-                    "the transport refused a signed vote for voter {}",
-                    process.id()
-                );
-            }
-        }
-        // The core's deduplication key is the only pre-commit observation of a retained
-        // conflict. Every witness must report exactly this one new offence; the key itself
-        // leaves the core's view window later, so one observation per witness is retained.
+            })
+        };
+        let frames = [frame(&first)?, frame(&second)?];
+        // Admission only transfers a frame into the local transport queue.
+        // Reuse the same signed pair until each witness reports the conflict.
         let mut retained = vec![false; witness_processes.len()];
         loop {
-            for ((process, before), retained) in
-                witness_processes.iter().zip(&reported).zip(&mut retained)
-            {
-                let status = consensus_status(process, deadline).await?;
+            for (process, confirmed) in witness_processes.iter().zip(&retained) {
+                if *confirmed {
+                    continue;
+                }
+                let recipient = core_key(process.network_peer_id().public_key())
+                    .map_err(|error| eyre!("voter transport key: {error}"))?;
+                for frame in &frames {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "offence delivery deadline elapsed"
+                    );
+                    ensure!(
+                        matches!(transport.send(&recipient, frame), SendOutcome::Admitted),
+                        "the transport refused a signed vote for voter {}",
+                        process.id()
+                    );
+                }
+            }
+            let observations = observe("evidence retention").await?;
+            for (index, (process, status)) in observations.into_iter().enumerate() {
                 ensure!(
                     status.height == height && status.applied_height == tip.height(),
-                    "the double-signed height advanced before every voter retained the conflict"
-                );
-                let observed = status.footprint.evidence_keys;
-                ensure!(
-                    observed <= before + 1,
-                    "voter {} reported an unrelated consensus offence",
+                    "voter {} left the double-signed height before every voter retained the conflict",
                     process.id()
                 );
-                *retained |= observed == before + 1;
+                retained[index] = witnessed_double_sign(
+                    retained[index],
+                    reported[index],
+                    status.footprint.evidence_keys,
+                    view,
+                    status.view,
+                )
+                .wrap_err_with(|| format!("evidence retention for voter {}", process.id()))?;
             }
             ensure!(
                 Instant::now() < deadline,
@@ -601,16 +649,28 @@ pub async fn double_sign(
         .start()
         .await
         .map_err(|error| eyre!("transport endpoint shutdown: {error:?}"));
-    let (first, second) = delivered?;
-    closed?;
-
-    carrier_process
-        .start_checked(
-            network.config_layers_for_peer(carrier_process),
-            Some(&genesis),
+    // Restore the carrier for the network's shutdown census even if delivery failed.
+    // Its original address must first be released by the temporary endpoint.
+    let restored = async {
+        closed?;
+        // Reuse the retained genesis. Supplying it again lets start_checked
+        // accept old Kura blocks before this boot can serve HTTP or shut down cleanly.
+        tokio::time::timeout(
+            network.peer_startup_timeout(),
+            carrier_process.start_checked(network.config_layers_for_peer(carrier_process), None),
         )
         .await
-        .wrap_err("restart the original transport process")?;
+        .wrap_err("transport process restart did not reach HTTP readiness")?
+        .wrap_err("restart the original transport process")
+    }
+    .await;
+    let (first, second) = match (delivered, restored) {
+        (Ok(votes), Ok(())) => votes,
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
+        (Err(error), Err(cleanup)) => {
+            return Err(error).wrap_err(format!("carrier cleanup also failed: {cleanup:#}"));
+        }
+    };
     Ok(DoubleSign {
         offender: offender.clone(),
         height,
@@ -753,6 +813,79 @@ mod tests {
     };
     use iroha_core::sumeragi::test_chain::fixture_keys;
     use iroha_sumeragi::types::EpochId;
+
+    #[test]
+    fn unconfirmed_votes_can_only_repeat_in_the_original_view_window() -> Result<()> {
+        // One witness saw both original frames. Another missed one of them.
+        let confirmed = witnessed_double_sign(false, 0, 1, 7, 7)?;
+        assert!(confirmed);
+        for current in 6..=8 {
+            assert!(!witnessed_double_sign(false, 0, 0, 7, current)?);
+        }
+        assert!(witnessed_double_sign(false, 0, 1, 7, 8)?);
+        assert!(witnessed_double_sign(confirmed, 0, 0, 7, 9)?);
+        assert!(witnessed_double_sign(false, 0, 0, 7, 9).is_err());
+        assert!(witnessed_double_sign(false, 0, 0, 7, 5).is_err());
+        assert!(witnessed_double_sign(confirmed, 0, 2, 7, 8).is_err());
+        assert!(witnessed_double_sign(false, u64::MAX, 0, 7, 7).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn witness_reads_overlap_and_preserve_roster_order() -> Result<()> {
+        let deadline = Instant::now() + WAIT;
+        let release_first = tokio::sync::Notify::new();
+        let completed = std::cell::Cell::new(0);
+        let batch = observe_witnesses(
+            &[2, 0, 1],
+            deadline,
+            "evidence retention",
+            async |witness, cutoff| {
+                assert_eq!(cutoff, deadline);
+                if witness == 2 {
+                    release_first.notified().await;
+                }
+                completed.set(completed.get() + 1);
+                Ok(witness + 10)
+            },
+        );
+        tokio::pin!(batch);
+        assert!(futures_util::poll!(&mut batch).is_pending());
+        assert_eq!(completed.get(), 2, "both later witnesses must finish first");
+        release_first.notify_one();
+        assert_eq!(batch.await?, [(2, 12), (0, 10), (1, 11)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn witness_reads_reject_expired_dispatch_and_preserve_phase_and_error() {
+        let expired = observe_witnesses(
+            &[0],
+            Instant::now(),
+            "view convergence",
+            async |_, _| -> Result<()> { panic!("expired read was dispatched") },
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{expired:#}");
+        assert!(message.contains("view convergence, witness 0"));
+        assert!(message.contains("original read deadline"));
+
+        let failed = observe_witnesses(
+            &[2, 0, 1],
+            Instant::now() + WAIT,
+            "evidence retention",
+            async |witness, _| {
+                ensure!(witness != 0, "status unavailable");
+                Ok(witness)
+            },
+        )
+        .await
+        .expect_err("one failed witness invalidates the whole observation");
+        let message = format!("{failed:#}");
+        assert!(message.contains("evidence retention, witness 1"));
+        assert!(message.contains("status unavailable"));
+    }
 
     #[test]
     fn certified_effects_require_one_original_admission_and_one_exact_delayed_slash() -> Result<()>
