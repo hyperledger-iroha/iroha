@@ -16,6 +16,7 @@ mod membership_storage;
 mod native_sidecar_transaction;
 mod runtime_boundary;
 mod sidecar_index_extents;
+mod taira_history;
 use crate::telemetry::StateTelemetry;
 use crate::{
     block::CommittedBlock,
@@ -91,6 +92,7 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+pub use taira_history::TairaArchiveV1;
 impl From<CommittedBlock> for iroha_data_model::block::SharedSignedBlock {
     fn from(value: CommittedBlock) -> Self {
         value.into_shared()
@@ -438,6 +440,8 @@ pub struct Kura {
     /// Last block of this chain that its predecessor release executed, when the chain adopted the
     /// live-upgrade foundation there (`state::upgrade_checkpoint`).
     upgrade_checkpoint: std::sync::OnceLock<crate::state::upgrade_checkpoint::UpgradeCheckpointV1>,
+    // Immutable original Taira authority and staged proofs for strict adoption.
+    taira_history: Option<Arc<TairaArchiveV1>>,
     /// Highest history boundary this store has learned, loaded before snapshot selection.
     runtime_history_boundary: Mutex<Option<crate::state::upgrade_checkpoint::UpgradeCheckpointV1>>,
 }
@@ -956,7 +960,7 @@ impl Kura {
         lane_config: &LaneConfig,
     ) -> Result<(Arc<Self>, BlockCount)> {
         Self::validate_fresh_single_lane_store(config, lane_config)?;
-        Self::new_inner(config, lane_config, None)
+        Self::new_inner(config, lane_config, None, None)
     }
     fn validate_fresh_single_lane_store(config: &Config, lane_config: &LaneConfig) -> Result<()> {
         let store_root = config.store_dir.resolve_relative_path();
@@ -1089,12 +1093,18 @@ impl Kura {
         lane_config: &LaneConfig,
         configured_lane_catalog: &LaneCatalog,
     ) -> Result<(Arc<Self>, BlockCount)> {
-        Self::new_with_configured_lane_catalog_inner(config, lane_config, configured_lane_catalog)
+        Self::new_with_configured_lane_catalog_inner(
+            config,
+            lane_config,
+            configured_lane_catalog,
+            None,
+        )
     }
     fn new_with_configured_lane_catalog_inner(
         config: &Config,
         lane_config: &LaneConfig,
         configured_lane_catalog: &LaneCatalog,
+        taira_history: Option<Arc<TairaArchiveV1>>,
     ) -> Result<(Arc<Self>, BlockCount)> {
         let authenticated_lane_config = LaneConfig::from_catalog(configured_lane_catalog);
         let Some(configured_primary) = authenticated_lane_config.entries().first() else {
@@ -1130,6 +1140,7 @@ impl Kura {
             Some(LaneLifecycleParameterV1::catalog_hash(
                 configured_lane_catalog,
             )),
+            taira_history,
         )
     }
     /// Whether this exact Kura owns its isolated disposable staging directory.
@@ -1328,6 +1339,7 @@ impl Kura {
         config: &Config,
         _lane_config: &LaneConfig,
         configured_catalog_hash: Option<Hash>,
+        taira_history: Option<Arc<TairaArchiveV1>>,
     ) -> Result<(Arc<Self>, BlockCount)> {
         let init_started_at = Instant::now();
         let configured_store_dir = config.store_dir.resolve_relative_path();
@@ -1493,6 +1505,7 @@ impl Kura {
         }
         let mut block_store =
             BlockStore::with_fsync(&blocks_root, config.fsync_mode, config.fsync_interval);
+        block_store.taira_history = taira_history.clone();
         let mut fast_preflight_height = None;
         match config.init_mode {
             InitMode::Fast => {
@@ -1682,6 +1695,7 @@ impl Kura {
             total_disk_usage_scan_paused: AtomicBool::new(false),
             temp_store_dir: None,
             upgrade_checkpoint: std::sync::OnceLock::new(),
+            taira_history,
             runtime_history_boundary: Mutex::new(None),
         });
 
@@ -1907,6 +1921,7 @@ impl Kura {
             total_disk_usage_scan_paused: AtomicBool::new(false),
             temp_store_dir: Some(temp_store_dir),
             upgrade_checkpoint: std::sync::OnceLock::new(),
+            taira_history: None,
             runtime_history_boundary: Mutex::new(None),
         })
     }
@@ -5061,6 +5076,20 @@ impl Kura {
         }
         let data_len = block_store.data_file_len()?;
         block_store.verify_checkpoint_prefix(expected)?;
+        let archive = block_store.taira_history.clone();
+        let mut history = if let Some(source) = &archive {
+            if block_store.checkpoint_prefix.is_some() {
+                return Err(Error::CanonicalBlockWireMismatch { height: 1 });
+            }
+            Some(source.start_walk(expected).map_err(|reason| {
+                Error::IO(
+                    std::io::Error::new(ErrorKind::InvalidData, reason),
+                    block_store.path_to_blockchain.clone(),
+                )
+            })?)
+        } else {
+            None
+        };
         let mut buffer = Vec::new();
         let mut previous = None;
         block_store.scan_index_prefix(
@@ -5070,9 +5099,31 @@ impl Kura {
                     .ok_or(Error::HashesFileHeightMismatch)?;
                 let hash = expected[index_height.get() - 1];
                 let index = transaction_entrypoint_index.as_deref_mut();
-                if let Some(bytes) =
-                    block_store.read_committed_slot(height, slot, data_len, &mut buffer)?
+                let bytes = block_store.read_committed_slot(height, slot, data_len, &mut buffer)?;
+                if let (Some(source), Some(walk)) = (&archive, &mut history)
+                    && height <= source.boundary.last_archived
                 {
+                    let bytes = bytes.ok_or(Error::CanonicalBlockWireMismatch { height })?;
+                    let proof = source
+                        .match_slot(height, hash, bytes)
+                        .map_err(|_| Error::CanonicalBlockWireMismatch { height })?;
+                    if proof.block_header.prev_block_hash() != previous {
+                        return Err(Error::CanonicalBlockWireMismatch { height });
+                    }
+                    if height > 1 {
+                        walk.advance(&proof)
+                            .map_err(|_| Error::CanonicalBlockWireMismatch { height })?;
+                    }
+                    if height == source.boundary.last_archived
+                        && walk.tip().2 != source.boundary.archived_result
+                    {
+                        return Err(Error::CanonicalBlockWireMismatch { height });
+                    }
+                    // Historical proofs grant no current transaction locators.
+                    if let Some(index) = index {
+                        index.incomplete_heights.insert(index_height);
+                    }
+                } else if let Some(bytes) = bytes {
                     // The decoder compares the complete canonical encoding to these bytes as it
                     // streams. Re-encoding here would allocate a second full frame per block.
                     let block = decode_framed_signed_block(bytes).map_err(Error::CodecAttempt)?;
@@ -5571,6 +5622,18 @@ impl Kura {
             ExecutionAttemptError as Attempt, canonical_decode_attempt_error,
         };
         use iroha_data_model::block::SharedSignedBlock;
+        if self.taira_history.as_ref().is_some_and(|archive| {
+            u64::try_from(block_height.get()).is_ok_and(|h| h <= archive.boundary.last_archived)
+        }) {
+            return Err(Error::IO(
+                std::io::Error::new(
+                    ErrorKind::Unsupported,
+                    "Taira predecessor bodies require the authenticated archive reader",
+                ),
+                self.active_blocks_dir.lock().clone(),
+            )
+            .into());
+        }
         let reserve =
             || SharedSignedBlock::reserve(budget).map_err(|error| Attempt::Deferred(error.into()));
         if self.prune_recovery_is_required()
@@ -7031,6 +7094,13 @@ impl Kura {
         &self,
         checkpoint: &crate::state::upgrade_checkpoint::UpgradeCheckpointV1,
     ) -> Result<(), String> {
+        if self
+            .taira_history
+            .as_ref()
+            .is_some_and(|source| source.checkpoint != *checkpoint)
+        {
+            return Err("Taira upgrade checkpoint differs from the audited archive".into());
+        }
         let stored = usize::try_from(checkpoint.height)
             .ok()
             .and_then(NonZeroUsize::new)
@@ -7729,6 +7799,7 @@ impl BlockStore {
             #[cfg(any(test, feature = "iroha-core-tests"))]
             body_read_calls: AtomicUsize::new(0),
             fast_prevalidated_count: None,
+            taira_history: None,
             checkpoint_prefix: None,
             commit_marker_count: 0,
             commit_marker_pending: None,

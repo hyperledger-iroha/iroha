@@ -277,13 +277,15 @@ fn load(
 }
 
 /// One reservation, specialized for two certificates and their shared native ancestry.
-/// Four units cover cumulative admitted decode/owned projection/scratch; one covers
+/// Four units cover the reservation controls and cumulative decode/owned projection/scratch.
+/// One covers
 /// the currently read canonical frame; one the final response and one its encoder.
 /// The existing fixed allowance remains reserved throughout. This phase split does
 /// not by itself qualify the remaining native crypto/cache and decoded-graph owners.
 /// No per-frame budget is reset or enlarged.
 #[derive(Clone, Copy, Debug)]
 struct CommitteeMemoryEnvelope {
+    reservation: QueryFanoutMemoryEnvelope,
     limits: NativeFinalityLimits,
     response_bytes: usize,
 }
@@ -293,9 +295,19 @@ impl CommitteeMemoryEnvelope {
         clippy::result_large_err,
         reason = "HTTP rejections retain the complete Axum response at this transport boundary."
     )]
-    fn new(working_set_bytes: usize) -> Result<Self, Response> {
-        let phases = QueryFanoutMemoryEnvelope::new(working_set_bytes, 0)?;
+    fn new(working_set_bytes: usize, response_ceiling: usize) -> Result<Self, Response> {
+        // This GET owns no request frame. A zero-length signed query would
+        // still prepay eight possible request representations at admission
+        // and refuse even an idle pool. Mark the absence of a request before
+        // the producer is built, and fund its live controls inside our four
+        // decode units. Never reinterpret a permit from another request.
+        let mut phases = QueryFanoutMemoryEnvelope::new(working_set_bytes, 0)?;
         let unit = phases.route_body_bytes;
+        let metadata = history_producer::ProducerBudget::native_finality_metadata_bytes()
+            .filter(|bytes| *bytes <= unit)
+            .ok_or_else(|| crate::native_projection_response::capacity().into_response())?;
+        phases.request_decode_allocated_bytes = 0;
+        phases.candidate_encoded_bytes = metadata;
         // QueryFanoutMemoryEnvelope already checked the fixed allowance plus seven
         // units against the acquired reservation, so these smaller products fit.
         let limits = NativeFinalityLimits {
@@ -304,11 +316,12 @@ impl CommitteeMemoryEnvelope {
                 .final_body_bytes
                 .min(NATIVE_FINALITY_MAX_JOURNAL_BYTES),
             block_count: NATIVE_FINALITY_MAX_BLOCK_COUNT,
-            allocated_bytes: unit * 4,
+            allocated_bytes: unit * 4 - metadata,
         };
         Ok(Self {
+            reservation: phases,
             limits,
-            response_bytes: unit,
+            response_bytes: unit.min(response_ceiling),
         })
     }
 }
@@ -333,21 +346,20 @@ pub async fn handler_validator_committee_status(
     );
     rate_limit_requests_with_cost(&app, &key, FINALITY_HEAVY_QUERY_RATE_COST).await?;
     let admission = acquire_query_admission(app.as_ref(), true).await?;
-    let reservation = match try_acquire_query_fanout_memory(&app) {
-        Ok(reservation) => reservation,
+    // This bodyless GET owns two native finality artifacts and potentially
+    // the entire pending DKG transcript. Use the configured finality ceiling
+    // with the committee's seven phases. Acquire exactly that working set
+    // from the shared pool before opening State, and retain it through egress.
+    let envelope = match CommitteeMemoryEnvelope::new(
+        app.finality_working_set_bytes,
+        app.torii_proxy_max_response_bytes,
+    ) {
+        Ok(envelope) => envelope,
         Err(response) => return Ok(response),
     };
-    // Committee evidence reads complete certified blocks. The ordinary name/ID
-    // query source bound is only 1 KiB and cannot describe this workload. Reserve
-    // a complete working set before reading State and retain it through egress.
-    let envelope = match CommitteeMemoryEnvelope::new(app.query_fanout_working_set_bytes) {
-        Ok(envelope) => envelope,
-        Err(response) => {
-            return Ok(hold_query_fanout_memory_in_response_body(
-                response,
-                reservation,
-            ));
-        }
+    let reservation = match try_acquire_query_memory_envelope(&app, envelope.reservation) {
+        Ok(reservation) => reservation,
+        Err(response) => return Ok(response),
     };
     let response_limit = envelope.response_bytes;
     let limits = envelope.limits;
@@ -412,23 +424,62 @@ mod tests {
     fn committee_envelope_preserves_one_working_set_and_original_fixed_allowance() {
         let fixed = query_fanout_fixed_overhead_bytes().unwrap();
         for reserved in [48 * 1024 * 1024, 64 * 1024 * 1024, 128 * 1024 * 1024] {
-            let envelope = CommitteeMemoryEnvelope::new(reserved).unwrap();
+            let envelope = CommitteeMemoryEnvelope::new(reserved, usize::MAX).unwrap();
             let phase = QueryFanoutMemoryEnvelope::new(reserved, 0)
                 .unwrap()
                 .route_body_bytes;
-            assert_eq!(envelope.limits.allocated_bytes, phase * 4);
+            let metadata =
+                history_producer::ProducerBudget::native_finality_metadata_bytes().unwrap();
+            assert_eq!(envelope.reservation.request_decode_allocated_bytes, 0);
+            assert_eq!(envelope.reservation.candidate_encoded_bytes, metadata);
+            assert!(envelope.reservation.phases_fit());
+            assert_eq!(envelope.limits.allocated_bytes + metadata, phase * 4);
             assert_eq!(envelope.response_bytes, phase);
             assert_eq!(
                 envelope.limits.block_bytes,
                 phase.min(NATIVE_FINALITY_MAX_BLOCK_BYTES)
             );
             assert!(
-                fixed + envelope.limits.allocated_bytes + phase + 2 * envelope.response_bytes
+                fixed
+                    + metadata
+                    + envelope.limits.allocated_bytes
+                    + phase
+                    + 2 * envelope.response_bytes
                     <= reserved
             );
             envelope.limits.validate().unwrap();
         }
-        assert!(CommitteeMemoryEnvelope::new(fixed).is_err());
+        assert!(CommitteeMemoryEnvelope::new(fixed, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn committee_finality_reservation_fits_a_full_ml_dsa_transcript_and_caps_egress() {
+        use iroha_config::parameters::defaults::torii;
+        use iroha_core::state::THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1 as FULL;
+        let ceiling = usize::try_from(torii::MAX_CONTENT_LEN.get()).unwrap();
+        let reserved = usize::try_from(
+            torii::finality_working_set_bytes(
+                torii::QUERY_FANOUT_MAX_RETAINED_BYTES.get(),
+                torii::FINALITY_MAX_WORKING_SET_BYTES.get(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ordinary = CommitteeMemoryEnvelope::new(
+            usize::try_from(torii::QUERY_FANOUT_MAX_WORKING_SET_BYTES.get()).unwrap(),
+            ceiling,
+        )
+        .unwrap();
+        assert!(ordinary.limits.block_bytes < FULL);
+        let envelope = CommitteeMemoryEnvelope::new(reserved, ceiling).unwrap();
+        envelope.limits.validate().unwrap();
+        assert_eq!(envelope.reservation.working_set_bytes, reserved);
+        assert!(envelope.limits.block_bytes >= FULL);
+        assert!(envelope.response_bytes >= FULL);
+        let narrow = CommitteeMemoryEnvelope::new(reserved, 1024).unwrap();
+        assert_eq!(narrow.response_bytes, 1024);
+        assert_eq!(narrow.reservation, envelope.reservation);
+        assert_eq!(narrow.limits, envelope.limits);
     }
 
     #[test]
@@ -514,7 +565,7 @@ mod tests {
         // decode unit, then exhausts it. The full committee envelope retains room
         // for the complete source work and final artifact together.
         let chain = committee_source_with_logs(256 * 1024);
-        let envelope = CommitteeMemoryEnvelope::new(48 * 1024 * 1024).unwrap();
+        let envelope = CommitteeMemoryEnvelope::new(48 * 1024 * 1024, usize::MAX).unwrap();
         let legacy = QueryFanoutMemoryEnvelope::new(48 * 1024 * 1024, 0).unwrap();
         let view = chain.state().view();
         let read = |limits: NativeFinalityLimits| {
@@ -593,7 +644,7 @@ mod tests {
         // reads exceed this request's cumulative decode allowance. The larger
         // payload keeps this refusal meaningful after source-copy reductions.
         let chain = committee_source_with_logs(3 * 1024 * 1024);
-        let envelope = CommitteeMemoryEnvelope::new(48 * 1024 * 1024).unwrap();
+        let envelope = CommitteeMemoryEnvelope::new(48 * 1024 * 1024, usize::MAX).unwrap();
         let lengths =
             [1, 3, 2].map(|height| chain.committed(height).block().encode_wire().unwrap().len());
         assert!(

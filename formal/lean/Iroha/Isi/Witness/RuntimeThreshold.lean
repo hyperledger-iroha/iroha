@@ -35,6 +35,12 @@ theorem finalize_succeeds :
 
 witness "iroha.consensus.threshold-key-lifecycle.apply.v1" / "FinalizeGlobalBeaconKey" := finalize_succeeds
 
+/-- The identical certificate and roster cannot bootstrap a threshold beacon in a PQ epoch. -/
+theorem pq_epoch_refuses_threshold :
+    (finalizeBeacon crypto ⟨1⟩ (cert none [1])).succeeds
+      (world { base with authority := some ⟨1, 0, [1, 2, 3, 4], 0, 1, 100, .pqV1⟩ }) = false := by
+  decide +kernel
+
 theorem install_succeeds :
     (installTle crypto ⟨1⟩ (cert none [1])).succeeds (world base) = true := by decide +kernel
 

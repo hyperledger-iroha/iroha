@@ -1253,6 +1253,8 @@ mod sns;
 #[cfg(feature = "app_api")]
 mod soracloud;
 mod soranet_privacy_ingress;
+#[cfg(feature = "connect")]
+pub mod taira_connect_relay;
 #[cfg(all(feature = "app_api", feature = "telemetry"))]
 mod telemetry;
 #[cfg(any(test, feature = "test-fixtures"))]

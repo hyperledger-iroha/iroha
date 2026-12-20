@@ -9,6 +9,7 @@ use super::{
         w1_packed_bytes,
     },
     validate_mldsa_material_not_all_zero, validate_mldsa_secret_key_len,
+    validate_mldsa_signature_len,
 };
 use sha3::digest::{ExtendableOutput, Update, XofReader};
 use shake::Shake256;
@@ -37,15 +38,45 @@ pub(super) fn sign(
     message: &[u8],
     draw_coins: impl FnOnce(&mut [u8; RNDBYTES]) -> Result<(), MlDsaError>,
 ) -> Result<Vec<u8>, MlDsaError> {
+    let mut signature = vec![0_u8; suite.signature_len()];
+    sign_into(
+        suite,
+        secret_key,
+        context,
+        message,
+        draw_coins,
+        &mut signature,
+    )?;
+    Ok(signature)
+}
+/// Validate the key and context, draw signing coins only after both pass, and
+/// write the signature into `signature`. Every refusal leaves `signature`
+/// untouched; success overwrites every byte.
+#[inline]
+pub(super) fn sign_into(
+    suite: MlDsaSuite,
+    secret_key: &[u8],
+    context: &[u8],
+    message: &[u8],
+    draw_coins: impl FnOnce(&mut [u8; RNDBYTES]) -> Result<(), MlDsaError>,
+    signature: &mut [u8],
+) -> Result<(), MlDsaError> {
     if context.len() > ML_DSA_CONTEXT_MAX_LEN {
         return Err(MlDsaError::ContextTooLong { len: context.len() });
     }
     validate_mldsa_secret_key_len(suite, secret_key)?;
     validate_mldsa_material_not_all_zero(suite, suite.secret_key_kind(), secret_key)?;
+    validate_mldsa_signature_len(suite, signature)?;
     match suite {
-        MlDsaSuite::MlDsa44 => mldsa44::sign(secret_key, context, message, draw_coins),
-        MlDsaSuite::MlDsa65 => mldsa65::sign(secret_key, context, message, draw_coins),
-        MlDsaSuite::MlDsa87 => mldsa87::sign(secret_key, context, message, draw_coins),
+        MlDsaSuite::MlDsa44 => {
+            mldsa44::sign_into(secret_key, context, message, draw_coins, signature)
+        }
+        MlDsaSuite::MlDsa65 => {
+            mldsa65::sign_into(secret_key, context, message, draw_coins, signature)
+        }
+        MlDsaSuite::MlDsa87 => {
+            mldsa87::sign_into(secret_key, context, message, draw_coins, signature)
+        }
     }
 }
 #[expect(
@@ -55,9 +86,9 @@ pub(super) fn sign(
 #[inline(always)]
 pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Result<(), MlDsaError> {
     match suite {
-        MlDsaSuite::MlDsa44 => mldsa44::validate_secret_key(secret_key).map(drop),
-        MlDsaSuite::MlDsa65 => mldsa65::validate_secret_key(secret_key).map(drop),
-        MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key).map(drop),
+        MlDsaSuite::MlDsa44 => mldsa44::validate_secret_key(secret_key).map(|_| ()),
+        MlDsaSuite::MlDsa65 => mldsa65::validate_secret_key(secret_key).map(|_| ()),
+        MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key).map(|_| ()),
     }
 }
 #[expect(
@@ -70,9 +101,9 @@ pub(super) fn public_key_from_secret_key(
     secret_key: &[u8],
 ) -> Result<Vec<u8>, MlDsaError> {
     match suite {
-        MlDsaSuite::MlDsa44 => mldsa44::validate_secret_key(secret_key),
-        MlDsaSuite::MlDsa65 => mldsa65::validate_secret_key(secret_key),
-        MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key),
+        MlDsaSuite::MlDsa44 => mldsa44::validate_secret_key(secret_key).map(Vec::from),
+        MlDsaSuite::MlDsa65 => mldsa65::validate_secret_key(secret_key).map(Vec::from),
+        MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key).map(Vec::from),
     }
 }
 pub(super) fn shake256_into(out: &mut [u8], inputs: &[&[u8]]) {
@@ -158,7 +189,7 @@ macro_rules! mldsa_suite {
                 let mut secret_key = Zeroizing::new(vec![0_u8; SECRET_KEY_BYTES]);
                 pack_sk(secret_key.as_mut(), ETA, &rho, &*tr, &key, &t0, &s1, &s2);
                 Ok(MlDsaKeyPair {
-                    public_key,
+                    public_key: public_key.to_vec(),
                     secret_key,
                 })
             }
@@ -208,7 +239,7 @@ macro_rules! mldsa_suite {
                     &mut self,
                     secret_key: &[u8],
                     matrix: Option<&[Polyvecl; K]>,
-                ) -> Result<Vec<u8>, MlDsaError> {
+                ) -> Result<[u8; PUBLIC_KEY_BYTES], MlDsaError> {
                     let Self {
                         rho,
                         tr,
@@ -217,7 +248,7 @@ macro_rules! mldsa_suite {
                         s2,
                         t0,
                     } = self;
-                    let mut canonical = Zeroizing::new(vec![0_u8; SECRET_KEY_BYTES]);
+                    let mut canonical = Zeroizing::new([0_u8; SECRET_KEY_BYTES]);
                     pack_sk(canonical.as_mut(), ETA, rho, tr, key, t0, s1, s2);
                     vec_ntt(s1);
                     let product = match matrix {
@@ -254,7 +285,9 @@ macro_rules! mldsa_suite {
             }
 
             #[inline(never)]
-            pub(super) fn validate_secret_key(secret_key: &[u8]) -> Result<Vec<u8>, MlDsaError> {
+            pub(super) fn validate_secret_key(
+                secret_key: &[u8],
+            ) -> Result<[u8; PUBLIC_KEY_BYTES], MlDsaError> {
                 validate_mldsa_secret_key_len($suite, secret_key)?;
                 let mut parts = SigningKey::empty();
                 parts.unpack(secret_key)?;
@@ -265,30 +298,31 @@ macro_rules! mldsa_suite {
                 rho: &[u8; SEEDBYTES],
                 mut t: Polyveck,
                 s2: &Polyveck,
-            ) -> (Vec<u8>, Polyveck) {
+            ) -> ([u8; PUBLIC_KEY_BYTES], Polyveck) {
                 // The once-reduced dot product is already small enough for INTT.
                 vec_invntt_tomont(&mut t);
                 vec_add(&mut t, s2);
                 vec_caddq(&mut t);
                 let (t1, t0) = vec_power2round(&t);
-                let mut public_key = vec![0_u8; PUBLIC_KEY_BYTES];
+                let mut public_key = [0_u8; PUBLIC_KEY_BYTES];
                 pack_pk(&mut public_key, rho, &t1);
                 (public_key, t0)
             }
             #[inline(never)]
-            pub(super) fn sign(
+            pub(super) fn sign_into(
                 secret_key: &[u8],
                 context: &[u8],
                 message: &[u8],
                 draw_coins: impl FnOnce(&mut [u8; RNDBYTES]) -> Result<(), MlDsaError>,
-            ) -> Result<Vec<u8>, MlDsaError> {
+                signature: &mut [u8],
+            ) -> Result<(), MlDsaError> {
                 let mut parts = SigningKey::empty();
                 parts.unpack(secret_key)?;
                 let matrix = matrix_expand::<K, L>(&parts.rho);
                 parts.validate_and_transform(secret_key, Some(&matrix))?;
                 let mut coins = Zeroizing::new([0; RNDBYTES]);
                 draw_coins(&mut coins)?;
-                sign_validated(&mut parts, &matrix, context, message, &coins)
+                sign_validated(&mut parts, &matrix, context, message, &coins, signature)
             }
 
             // Share one rejection loop across the distinct entropy sources.
@@ -299,7 +333,8 @@ macro_rules! mldsa_suite {
                 context: &[u8],
                 message: &[u8],
                 coins: &[u8; RNDBYTES],
-            ) -> Result<Vec<u8>, MlDsaError> {
+                signature: &mut [u8],
+            ) -> Result<(), MlDsaError> {
                 let SigningKey {
                     tr,
                     key,
@@ -370,11 +405,10 @@ macro_rules! mldsa_suite {
                     if hint_weight(GAMMA2, &w0, &w1) > OMEGA {
                         continue;
                     }
-                    let mut signature = vec![0_u8; SIGNATURE_BYTES];
                     let (response, hint) = signature.split_at_mut(SIGNATURE_BYTES - OMEGA - K);
                     pack_sig_response(response, c_tilde.as_ref(), GAMMA1, &z);
                     pack_hint(hint, GAMMA2, &w0, &w1);
-                    return Ok(signature);
+                    return Ok(());
                 }
             }
         }

@@ -61,6 +61,7 @@ impl State {
             execution: None,
             published,
             schema,
+            public_stock: None,
         })));
         Ok(true)
     }
@@ -86,6 +87,12 @@ impl State {
             .and_then(std::num::NonZeroUsize::new)
             .and_then(|index| self.kura.get_block_hash(index))
             .ok_or_else(|| Error::Capture("snapshot certified successor is unavailable".into()))?;
+        if self.kura.taira_origin().is_some() {
+            // The pinned verifier cannot read Taira's pre-adoption archive. Tip
+            // restoration walked that archive, the current suffix and this exact
+            // certified successor, whose frame is still present here.
+            return Self::taira_snapshot_header(view, claim);
+        }
         let chain = CertifiedChain::for_snapshot(
             self.chain_id_ref(),
             self.network_id_ref(),
@@ -155,6 +162,43 @@ impl State {
         Ok(header)
     }
 
+    /// Resolve a restored Taira tip against the authenticated canonical history without
+    /// opening a retired genesis body.
+    fn taira_snapshot_header(
+        view: &StateView<'_>,
+        claim: RestoredKeyedClaim,
+    ) -> Result<BlockHeader, WorldStateVerificationError> {
+        use WorldStateVerificationError as Error;
+        let index = usize::try_from(claim.tip.height())
+            .ok()
+            .and_then(core::num::NonZeroUsize::new)
+            .ok_or_else(|| Error::Capture("invalid Taira snapshot height".into()))?;
+        let mut tip = None;
+        view.canonical_history()
+            .visit_executed_backwards_from_checkpoints(
+                index,
+                index,
+                |_, _| Ok(()),
+                |receipt| {
+                    tip = Some(receipt);
+                    Ok(core::ops::ControlFlow::Break(()))
+                },
+            )
+            .map_err(history_error)?;
+        let block = tip.ok_or_else(|| Error::Capture("missing Taira snapshot receipt".into()))?;
+        if block.height() != claim.tip.height()
+            || block.block_hash() != claim.tip.iroha_hash()
+            || block.core_hash() != claim.tip.core_hash()
+            || block.result() != claim.tip.result()
+            || block.root_scope() != claim.tip.root_scope()
+        {
+            return Err(Error::Capture(
+                "restored Taira keyed State differs from its certified tip".into(),
+            ));
+        }
+        Ok(block.block().header())
+    }
+
     /// Build the complete selected State published at `tip` from a pristine acquisition of
     /// the committed fields. `header` is the stored header of that tip.
     fn cold_committed_keyed_image(
@@ -205,6 +249,58 @@ impl State {
                 CutError::Deferred(reason) => Error::KeyedDeferred(reason),
             })?;
         Ok((schema, cold))
+    }
+
+    /// Read-only predecessor of a locally published pulse. A replacement
+    /// overlay exposes the retained original rows without block-start work.
+    /// The caller verifies both original tips, holds the generation fence
+    /// through consumption, and drops this overlay without applying it.
+    pub(crate) fn pq_predecessor_world(
+        &self,
+        previous: NativeExecutionTip,
+        current: NativeExecutionTip,
+        expected: KeyedStateRoot,
+    ) -> Result<WorldBlock<'_>, String> {
+        let world = self
+            .world
+            .try_block_and_revert(&self.ivm_execution_budget())
+            .map_err(|error| error.to_string())?;
+        if runtime::keyed_state::selected(world.runtime_selection.get()) {
+            // The publication owner installs previous only on consecutive
+            // successful commits. Snapshot decoding cannot populate it. In
+            // particular, restoration at B−1 requires a separate B−2 replay.
+            let versions = self.keyed_versions.lock();
+            let original = versions
+                .previous
+                .as_ref()
+                .filter(|cut| cut.tip == previous)
+                .ok_or("missing original pre-opening keyed publication")?;
+            if versions
+                .current
+                .as_ref()
+                .is_none_or(|cut| cut.tip != current || cut.execution.is_none())
+                || KeyedStateRoot(original.published.root()) != expected
+            {
+                return Err("PQ election keyed publications differ from certified parent".into());
+            }
+            // Only reuse the funded schema of this authenticated predecessor.
+            // Resolve the overlay selection outside the publication lock.
+            let prior = original.schema.clone();
+            drop(versions);
+            let schema = schema_for_world(&world, &self.ivm_execution_budget(), Some(&prior))
+                .map_err(|_| "unavailable pre-opening schema")?;
+            if prior.digest != schema.digest {
+                return Err("PQ election keyed schema differs from certified parent".into());
+            }
+        } else {
+            let selection = world.runtime_selection.get();
+            let captured = crate::state::world_projection::WorldStateAccumulator::capture(&world)?
+                .root(selection)?;
+            if captured != world.state_accumulator.get().root(selection)? || expected != captured {
+                return Err("PQ election predecessor World differs from certified parent".into());
+            }
+        }
+        Ok(world)
     }
 
     /// Verify the selected State commitment at the end of native replay. This is an

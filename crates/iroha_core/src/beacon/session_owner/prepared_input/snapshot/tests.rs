@@ -23,20 +23,21 @@ fn original_layout_bytes(
         3 => (n, n * n, n),
         _ => unreachable!(),
     };
+    let signature = roster[0].public_key().algorithm().signature_payload_len();
     let children = roster[..rows]
         .iter()
         .map(|peer| peer.public_key().retained_allocation_layout().size())
         .sum::<usize>()
         + rows
             * (soranet_pq::MlKemSuite::MlKem768.public_key_len()
-                + 2 * iroha_crypto::Algorithm::BlsNormal.signature_payload_len()
+                + 2 * signature
                 + usize::from(session.threshold)
                     * (std::mem::size_of::<[u8; 96]>() + std::mem::size_of::<SequenceSpan>()))
         + edges
             * (soranet_pq::MlKemSuite::MlKem768.ciphertext_len()
                 + iroha_crypto::threshold_bls::DAS_REN_PRIVATE_SHARE_CIPHERTEXT_BYTES_V1
-                + iroha_crypto::Algorithm::BlsNormal.signature_payload_len())
-        + acceptances * iroha_crypto::Algorithm::BlsNormal.signature_payload_len();
+                + signature)
+        + acceptances * signature;
     outer::<PreparedRecipient>(rows)
         + outer::<PreparedDealer>(rows)
         + outer::<Edge>(edges)
@@ -53,8 +54,13 @@ fn original_layout_bytes(
 
 #[test]
 fn local_publication_bank_physical_layout_census_scales_actual_four_and_thirty_one_geometry() {
-    for n in [4, 31] {
-        let keys = crate::beacon::fixtures::adaptive_fixture_signing_keys(n);
+    for (n, algorithm) in [
+        (4, Algorithm::BlsNormal),
+        (31, Algorithm::BlsNormal),
+        (4, Algorithm::MlDsa),
+        (31, Algorithm::MlDsa),
+    ] {
+        let keys = crate::beacon::fixtures::adaptive_fixture_signing_keys_for(n, algorithm);
         let roster = keys
             .iter()
             .map(|key| PeerId::new(key.public_key().clone()))
@@ -93,7 +99,7 @@ fn local_publication_bank_physical_layout_census_scales_actual_four_and_thirty_o
             assert_eq!(pool.reserved_bytes() - before, expected);
             assert!(bank.as_ref().unwrap().belongs_to(&pool));
             eprintln!(
-                "local publication bank n{n} phase{phase}: physical requested bytes={expected}, actual allocations={count}"
+                "local publication bank {algorithm:?} n{n} phase{phase}: physical requested bytes={expected}, actual allocations={count}"
             );
             prepared.push(bank.unwrap());
         }

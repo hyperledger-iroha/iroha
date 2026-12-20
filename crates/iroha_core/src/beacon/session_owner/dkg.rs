@@ -350,10 +350,8 @@ pub(in crate::beacon) fn validate_dkg_recipient_bounds(
     row: &GlobalThresholdBeaconDkgRecipientKeyV1,
 ) -> Result<(), GlobalThresholdBeaconError> {
     crate::beacon::validate_participant(session, row.recipient_index)?;
-    if row.validator.public_key().algorithm() != iroha_crypto::Algorithm::BlsNormal
+    if !crate::beacon::dkg_signature_shape(row, &row.signature)
         || row.mlkem768_public_key.len() != soranet_pq::MlKemSuite::MlKem768.public_key_len()
-        || row.signature.payload().len()
-            != iroha_crypto::Algorithm::BlsNormal.signature_payload_len()
     {
         return Err(GlobalThresholdBeaconError::InvalidDkgRecipientKey);
     }
@@ -361,33 +359,34 @@ pub(in crate::beacon) fn validate_dkg_recipient_bounds(
 }
 pub(in crate::beacon) fn validate_dkg_dealer_bounds(
     session: &GlobalThresholdBeaconDkgSessionV1,
+    signer: &GlobalThresholdBeaconDkgRecipientKeyV1,
     row: &GlobalThresholdBeaconDkgDealerCommitmentV1,
 ) -> Result<(), GlobalThresholdBeaconError> {
     crate::beacon::validate_participant(session, row.dealer_index)?;
     if row.coefficient_commitments.len() != usize::from(session.threshold)
-        || row.signature.payload().len()
-            != iroha_crypto::Algorithm::BlsNormal.signature_payload_len()
+        || !crate::beacon::dkg_signature_shape(signer, &row.signature)
     {
         return Err(GlobalThresholdBeaconError::DealerCommitmentEquivocation);
     }
     Ok(())
 }
 pub(in crate::beacon) fn validate_dkg_edge_bounds(
+    signer: &GlobalThresholdBeaconDkgRecipientKeyV1,
     row: &GlobalThresholdBeaconDkgEncryptedShareV1,
 ) -> Result<(), GlobalThresholdBeaconError> {
     if row.mlkem768_ciphertext.len() != soranet_pq::MlKemSuite::MlKem768.ciphertext_len()
         || row.encrypted_share.len() != 12 + 96 + 16
-        || row.signature.payload().len()
-            != iroha_crypto::Algorithm::BlsNormal.signature_payload_len()
+        || !crate::beacon::dkg_signature_shape(signer, &row.signature)
     {
         return Err(GlobalThresholdBeaconError::InvalidDkgEncryptedShare);
     }
     Ok(())
 }
 pub(in crate::beacon) fn validate_dkg_acceptance_bounds(
+    signer: &GlobalThresholdBeaconDkgRecipientKeyV1,
     row: &GlobalThresholdBeaconDkgShareAcceptanceV1,
 ) -> Result<(), GlobalThresholdBeaconError> {
-    if row.signature.payload().len() != iroha_crypto::Algorithm::BlsNormal.signature_payload_len() {
+    if !crate::beacon::dkg_signature_shape(signer, &row.signature) {
         return Err(GlobalThresholdBeaconError::InvalidDkgShareAcceptance);
     }
     Ok(())

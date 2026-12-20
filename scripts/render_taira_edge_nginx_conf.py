@@ -78,9 +78,9 @@ PUBLIC_TORII_CORS_ORIGINS = [
     "https://mibank.soramitsu.io",
     "https://explorer-bpng.soramitsu.io",
     "https://bokolo-explorer.soramitsu.io",
-    # SORA CARS on SoraFS: the gateway serves each release on its own CID host, so a
-    # repackaged release replaces this exact origin here and in the Taira Torii config.
-    "https://bafyr6ihjtvfsyx5nieck2hieoofa677c62drdrmhsoskvphpvpzstnjlf4.sorafs.taira.sora.org",
+    # SORA CARS November 10 game release. Replace this exact origin here and
+    # in the Taira Torii config when the next game package is published.
+    "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org",
 ]
 PUBLIC_TORII_CORS_METHODS = "GET, POST, DELETE, OPTIONS"
 PUBLIC_TORII_CORS_HEADERS = (
@@ -627,6 +627,36 @@ def _render_soracloud_alias_server(
     return lines
 
 
+def render_taira_mlkem_locations(port: int) -> list[str]:
+    """Pin both roles to one local relay. Preserve the original URI and CORS."""
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise ValueError("Taira ML-KEM requires an unprivileged loopback port")
+    prefix = "/v1/connect/ml-kem-768/v1/"
+    upstream = f"127.0.0.1:{port}"
+    lines = ["  # Dedicated Taira ML-KEM-768 relay. No failover to legacy Torii."]
+    for location in (
+        _render_exact_proxy_location(
+            prefix + "ws", upstream, host_expr="$host", websocket=True, forwarded_host_expr="$host",
+        ),
+        _render_prefix_proxy_location(
+            prefix, upstream, host_expr="$host", forwarded_host_expr="$host",
+        ),
+    ):
+        # No request tokens in access logs, proxy caches or temporary files.
+        lines.extend([
+            location[0],
+            "    access_log off;",
+            "    client_max_body_size 4096;",
+            "    proxy_request_buffering off;",
+            "    proxy_next_upstream off;",
+            "    proxy_cache off;",
+            '    proxy_set_header Cookie "";',
+            *location[1:],
+            "",
+        ])
+    return lines
+
+
 def _render_connect_stateful_locations(
     connect_upstream: str,
     *,
@@ -1143,6 +1173,7 @@ def render_edge_nginx_conf(
     sorafs_sites: list[str] | None = None,
     public_host: str = DEFAULT_PUBLIC_HOST,
     public_upstream_validator: str | None = None,
+    taira_mlkem_loopback_port: int | None = None,
     explorer_host: str = DEFAULT_EXPLORER_HOST,
     tls_lineage: str = DEFAULT_TLS_LINEAGE,
     certbot_root: str = DEFAULT_CERTBOT_ROOT,
@@ -1299,6 +1330,16 @@ def render_edge_nginx_conf(
         ]
     )
     lines.extend(_render_public_torii_cors_server_lines())
+    if taira_mlkem_loopback_port is not None:
+        if public_host != DEFAULT_PUBLIC_HOST:
+            raise ValueError("Taira ML-KEM requires the exact Taira public hostname")
+        locations = render_taira_mlkem_locations(taira_mlkem_loopback_port)
+        if any(
+            item.upstream_address == f"127.0.0.1:{taira_mlkem_loopback_port}"
+            for item in [*validators, *soracloud_alias_routes]
+        ) or any(item.https_port == taira_mlkem_loopback_port for item in validators):
+            raise ValueError("Taira ML-KEM requires a dedicated loopback port")
+        lines.extend(locations)
     lines.extend(
         _render_connect_stateful_locations(
             public_validator_upstream,
@@ -1511,6 +1552,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backend-trusted-edge-address", help="Exact authenticated TLS edge source IPv4; all other sources denied")
     parser.add_argument("--public-host", default=DEFAULT_PUBLIC_HOST)
     parser.add_argument(
+        "--taira-mlkem-loopback-port", type=int,
+        help="Enable only the separate Taira ML-KEM-768 Connect route to this local relay port",
+    )
+    parser.add_argument(
         "--public-upstream-validator",
         default=None,
         help=(
@@ -1569,6 +1614,11 @@ def main(argv: list[str] | None = None) -> int:
         backend_arguments = (
             args.backend_listen_address, args.backend_port_base, args.backend_trusted_edge_address,
         )
+        if args.taira_mlkem_loopback_port is not None and (
+            args.validator_listeners_only or args.validator_verification_listeners_only
+            or args.private_backend_listeners_only
+        ):
+            raise ValueError("Taira ML-KEM routing requires the public edge scope")
         if args.validator_listeners_only or args.validator_verification_listeners_only:
             if any(value is not None for value in backend_arguments):
                 raise ValueError("private backend arguments require private backend scope")
@@ -1607,6 +1657,7 @@ def main(argv: list[str] | None = None) -> int:
                 sorafs_sites=args.sorafs_site,
                 public_host=args.public_host,
                 public_upstream_validator=args.public_upstream_validator,
+                taira_mlkem_loopback_port=args.taira_mlkem_loopback_port,
                 explorer_host=args.explorer_host,
                 tls_lineage=args.tls_lineage,
                 certbot_root=args.certbot_root,

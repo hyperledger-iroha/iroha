@@ -7,8 +7,8 @@ use crate::stock::tests::{
 use crate::{
     WalletNetwork,
     stock::{
-        StockEvidenceV1, StockFinalityPolicyV1, StockPositionV1, StockSuccessorV1, StockTrustV1,
-        tests::finality_keys,
+        StockEvidenceV1, StockFinalityPolicyV1, StockHistoryPageV1, StockHistoryV1,
+        StockObservationV1, StockPositionV1, StockSuccessorV1, StockTrustV1, tests::finality_keys,
     },
 };
 use iroha_core_privacy::execution_proofs;
@@ -142,17 +142,12 @@ impl CertifiedRow {
     fn order(&self, wallet: &WalletInfo, action: StockActionV1) -> StockOrderV1 {
         StockOrderV1 {
             wallet: wallet.clone(),
+            trust_profile: StockTrustProfileV1::Strict,
             session_id: self.row.session_id,
             revision: self.row.revision,
             xor_asset: self.row.asset_definition.clone(),
             max_fee: 1_u32.into(),
-            creation_time_ms: u64::try_from(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis(),
-            )
-            .unwrap(),
+            creation_time_ms: current_ms(),
             ttl_ms: 120_000,
             action,
         }
@@ -192,6 +187,16 @@ fn initial(
     (temporary, store, relayer, chain, before)
 }
 
+fn current_ms() -> u64 {
+    u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
 fn fixture() -> (
     tempfile::TempDir,
     WalletStore,
@@ -200,7 +205,7 @@ fn fixture() -> (
     CertifiedRow,
 ) {
     let (temporary, store, relayer, mut chain, before) =
-        initial(NativeFinalityFixture::start_pq(CHAIN));
+        initial(NativeFinalityFixture::start_pq_at(CHAIN, current_ms()));
     let paid = partially_paid(&before.row);
     let after = CertifiedRow::certify(&mut chain, paid, Some(&before));
     (temporary, store, relayer, before, after)
@@ -318,6 +323,7 @@ fn stock_signs_only_the_replayed_settlement_and_remaining_owner_claim() {
                 |review| {
                     assert_eq!(reads.get(), 1);
                     assert_eq!(review.height, height);
+                    assert_eq!(review.order.trust_profile, StockTrustProfileV1::Strict);
                     assert_eq!(review.order.action, order.action);
                     assert_eq!(review.payload_hash, builder.payload_hash());
                     assert_eq!(review.session, &view.row);
@@ -421,6 +427,129 @@ fn stock_never_prompts_for_different_bytes_terms_or_operation() {
 }
 
 #[test]
+fn stock_order_requires_the_selected_trust_profile_on_every_read() {
+    let (_temporary, store, relayer, before, _) = fixture();
+    let mut order = before.order(&relayer, StockActionV1::Settle);
+    let payload = builder_for(&order, &before.read().unwrap())
+        .unwrap()
+        .0
+        .encode_payload();
+
+    for mismatch in 1..=3 {
+        let mut reads = 0;
+        let error = store
+            .approve_stock(
+                &order,
+                &payload,
+                || {
+                    reads += 1;
+                    let mut read = before.read()?;
+                    if reads == mismatch {
+                        // Isolate the policy check from the network and payload checks.
+                        read.trust_profile = StockTrustProfileV1::TairaTestnet;
+                    }
+                    Ok(read)
+                },
+                |review| {
+                    assert_ne!(mismatch, 1, "unselected profile reached confirmation");
+                    Ok(Some(review.payload_hash))
+                },
+            )
+            .err()
+            .expect("unselected trust profile");
+        assert!(error.to_string().contains("trust profile"));
+        assert_eq!(reads, mismatch);
+    }
+
+    order.trust_profile = StockTrustProfileV1::TairaTestnet;
+    let mut read = before.read().unwrap();
+    assert!(
+        order
+            .require_scope(&read)
+            .unwrap_err()
+            .to_string()
+            .contains("trust profile")
+    );
+    read.trust_profile = StockTrustProfileV1::TairaTestnet;
+    assert!(
+        order
+            .require_scope(&read)
+            .unwrap_err()
+            .to_string()
+            .contains("Taira network prefix")
+    );
+    order.wallet.network.chain_discriminant = 369;
+    assert!(
+        order
+            .require_scope(&read)
+            .unwrap_err()
+            .to_string()
+            .contains("canonical XOR")
+    );
+}
+
+#[test]
+fn stock_signing_clock_accepts_only_the_inclusive_desktop_window() {
+    for (block, allowed) in [
+        (39_999, false),
+        (40_000, true),
+        (105_000, true),
+        (105_001, false),
+    ] {
+        assert_eq!(require_fresh_tip(block, 100_000).is_ok(), allowed);
+    }
+    assert!(require_fresh_tip(u64::MAX, 0).is_err());
+    assert!(require_fresh_tip(0, u128::MAX).is_err());
+    assert!(require_fresh_tip(u64::MAX, u128::from(u64::MAX)).is_ok());
+}
+
+#[test]
+fn stock_historical_tip_remains_readable_but_cannot_authorize_a_new_fee() {
+    let (_temporary, store, relayer, _chain, before) =
+        initial(NativeFinalityFixture::start_pq(CHAIN));
+    assert_eq!(before.read().unwrap().block.height(), 2);
+    let order = before.order(&relayer, StockActionV1::Settle);
+    let error = store
+        .approve_stock(
+            &order,
+            &[],
+            || before.read(),
+            |_| panic!("historical row reached consent"),
+        )
+        .err()
+        .expect("stale approval");
+    assert!(error.to_string().contains("stale or future Stock decision"));
+}
+
+#[test]
+fn stock_last_witness_height_allows_reading_but_never_prompts_for_a_new_payment() {
+    let (_temporary, store, relayer, mut before, mut after) = fixture();
+    let claim = after.claim();
+    for (view, action, height) in [
+        (&mut before, StockActionV1::Settle, 2),
+        (&mut after, claim, 3),
+    ] {
+        let order = view.order(&relayer, action);
+        let payload = builder_for(&order, &view.read().unwrap())
+            .unwrap()
+            .0
+            .encode_payload();
+        view.trust.heights = 2..=height;
+        assert_eq!(view.read().unwrap().block.height(), height);
+        let error = store
+            .approve_stock(
+                &order,
+                &payload,
+                || view.read(),
+                |_| panic!("no verifiable receipt"),
+            )
+            .err()
+            .expect("exhausted witness interval");
+        assert!(error.to_string().contains("later execution receipt"));
+    }
+}
+
+#[test]
 fn stock_refusal_wrong_digest_and_expiry_never_release_a_signature() {
     let (_temporary, store, relayer, before, _) = fixture();
     let order = before.order(&relayer, StockActionV1::Settle);
@@ -518,6 +647,7 @@ fn evidence_for(
             proof: cert.proof.clone(),
             next_keys: None,
             votes: advance(&mut verifier, &cert.proof),
+            beacon: None,
         })
         .collect();
     let evidence = StockEvidenceV1 {
@@ -528,6 +658,387 @@ fn evidence_for(
         responses: cut.responses.to_vec(),
     };
     (pins, evidence)
+}
+
+#[test]
+fn stock_rejects_bls_epoch_selection_before_the_first_boundary() {
+    let (_temporary, _store, _relayer, chain, before) =
+        initial(NativeFinalityFixture::start_pq(CHAIN));
+    let (mut pins, _) = evidence_for(&chain, &[&before]);
+    let mut mixed = NativeFinalityFixture::start_mldsa_npos(CHAIN);
+    assert_eq!(mixed.genesis_proof().committee, pins.initial);
+    pins.genesis = mixed.genesis().encode_wire().unwrap();
+    pins.network = mixed.network_id();
+    let error = StockHistoryV1::new(
+        &norito::encode_canonical(&pins).unwrap(),
+        pins.network,
+        None,
+    )
+    .err()
+    .expect("the signed NPoS mode must exclude this deployment at installation");
+    assert!(error.to_string().contains("BLS beacon"));
+
+    // A caller can supply a generic verifier directly to the witness producer.
+    // Give it a real authenticated successor under the mixed deployment.
+    let row = forced_source(mixed.network_id(), &[1]);
+    let world = snapshot(&row);
+    let block = mixed.block_with_submitted_work(mixed.next_header());
+    let proof = mixed.certify_with_world_root(block, world.root);
+    let verifier = pq_verifier(&mixed, &[&proof]);
+    let trust = StockTrustV1::from_pinned_roster(
+        pins.network,
+        pins.chain,
+        pins.schema,
+        pins.first..=pins.last,
+        pins.witnesses,
+    )
+    .unwrap();
+    let error = trust
+        .prepare(&verifier, &proof, &world, row.session_id, &row)
+        .err()
+        .expect("a standalone witness must enforce the same policy");
+    assert!(error.to_string().contains("BLS beacon"));
+}
+
+#[test]
+fn stock_policy_refuses_reused_keys_before_accepting_any_history() {
+    let (_temporary, _store, _relayer, chain, before) =
+        initial(NativeFinalityFixture::start_pq(CHAIN));
+    let (pins, _) = evidence_for(&chain, &[&before]);
+    let authority = chain
+        .genesis()
+        .external_transactions()
+        .next()
+        .unwrap()
+        .bound_authority_witness()
+        .unwrap()
+        .view()
+        .single_public_key()
+        .unwrap();
+    let install = |policy: &StockFinalityPolicyV1| {
+        StockHistoryV1::new(
+            &norito::encode_canonical(policy).unwrap(),
+            chain.network_id(),
+            None,
+        )
+    };
+    assert_eq!(install(&pins).unwrap().height(), 0);
+    let mut wrong = pins.clone();
+    wrong.initial_keys[1] = authority.clone();
+    assert!(install(&wrong).is_err());
+    let mut wrong = pins.clone();
+    wrong.witnesses[2].1 = authority.clone();
+    assert!(install(&wrong).is_err());
+    let mut wrong = pins.clone();
+    wrong.witnesses[0].0 = authority;
+    assert!(install(&wrong).is_err());
+    let mut wrong = pins.clone();
+    wrong.initial_keys[0] = pins.initial[3].public_key.clone();
+    assert!(install(&wrong).is_err());
+    let mut wrong = pins.clone();
+    wrong.witnesses[2].1 = pins.initial_keys[1].clone();
+    assert!(install(&wrong).is_err());
+    let mut wrong = pins.clone();
+    // Keep each pair internally distinct while reusing an earlier validator.
+    wrong.witnesses[0].0 = key(51).public_key().clone();
+    wrong.witnesses[1].1 = pins.initial[0].public_key.clone();
+    assert!(install(&wrong).is_err());
+}
+
+#[test]
+fn stock_handoff_roles_allow_different_committees_without_reassigning_pinned_keys() {
+    let (_temporary, _store, _relayer, chain, before) =
+        initial(NativeFinalityFixture::start_pq(CHAIN));
+    let authority = chain
+        .genesis()
+        .external_transactions()
+        .next()
+        .unwrap()
+        .bound_authority_witness()
+        .unwrap()
+        .view()
+        .single_public_key()
+        .unwrap();
+    // Exercise the role check on a seven-seat candidate, independent of
+    // the native schedule and certificate checks that authenticate a handoff.
+    let native: Vec<_> = (10..17).map(|i| key(i).public_key().clone()).collect();
+    let execution: Vec<_> = (20..27).map(|i| key(i).public_key().clone()).collect();
+    let trust = &before.trust;
+    trust
+        .check_roles(&authority, native.iter(), &execution)
+        .unwrap();
+    assert!(!trust.matches_roster(native.iter()));
+    assert!(
+        trust
+            .check_roles(&authority, native.iter(), &execution[..4])
+            .is_err()
+    );
+    assert!(
+        trust
+            .check_roles(&authority, native[..5].iter(), &execution[..5])
+            .is_err()
+    );
+    let (validator, witness) = &trust.validators[0];
+    for forbidden in [&authority, validator, witness, &native[4]] {
+        let mut wrong = execution.clone();
+        wrong[3] = forbidden.clone();
+        assert!(
+            trust
+                .check_roles(&authority, native.iter(), &wrong)
+                .is_err()
+        );
+    }
+    for forbidden in [&authority, witness, &execution[5]] {
+        let mut wrong = native.clone();
+        wrong[6] = forbidden.clone();
+        assert!(
+            trust
+                .check_roles(&authority, wrong.iter(), &execution)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn stock_history_checks_the_pinned_roster_only_at_eligible_heights_and_rejects_pages_atomically() {
+    let (_temporary, _store, _relayer, mut chain, before) =
+        initial(NativeFinalityFixture::start_pq(CHAIN));
+    let after = CertifiedRow::certify(&mut chain, partially_paid(&before.row), Some(&before));
+    let (mut pins, evidence) = evidence_for(&chain, &[&before, &after]);
+    pins.first = 3;
+    pins.witnesses.swap(0, 1);
+    let mut history = StockHistoryV1::new(
+        &norito::encode_canonical(&pins).unwrap(),
+        chain.network_id(),
+        None,
+    )
+    .unwrap();
+    let whole = evidence.history_pages(3).unwrap();
+    assert!(history.advance(&whole[0], 3).is_err());
+    assert_eq!(history.height(), 0);
+    let pages = evidence.history_pages(2).unwrap();
+    assert_eq!(history.advance(&pages[0], 2).unwrap(), 2);
+    assert!(history.advance(&pages[1], 3).is_err());
+    assert_eq!(history.height(), 2);
+}
+
+#[test]
+fn stock_history_rejects_incomplete_or_divergent_pages_without_mutating_its_prefix() {
+    let (_temporary, _store, _relayer, mut chain, before) =
+        initial(NativeFinalityFixture::start_pq(CHAIN));
+    let after = CertifiedRow::certify(&mut chain, partially_paid(&before.row), Some(&before));
+    let (pins, evidence) = evidence_for(&chain, &[&before, &after]);
+    let policy = norito::encode_canonical(&pins).unwrap();
+    let network = chain.network_id();
+    let id = before.row.session_id;
+    let prior = StockPositionV1 {
+        height: 2,
+        digest: *before.verifier.tip_digest().unwrap(),
+    };
+    let expected = StockPositionV1 {
+        height: 3,
+        digest: *after.verifier.tip_digest().unwrap(),
+    };
+    let observation = evidence.observation_bytes().unwrap();
+    let pages = evidence.history_pages(1).unwrap();
+    assert_eq!(pages.len(), 3);
+    assert!(evidence.history_pages(0).is_err());
+    assert!(
+        evidence
+            .history_pages(StockHistoryPageV1::MAX_DECISIONS + 1)
+            .is_err()
+    );
+    let whole = &evidence.history_pages(3).unwrap()[0];
+    let split = evidence.history_pages(2).unwrap();
+    assert_eq!(split.len(), 2);
+    assert_eq!(split[1], pages[2]);
+    let mut reader = StockHistoryV1::new(&policy, network, Some(prior)).unwrap();
+    assert_eq!(reader.witness_heights(), pins.first..=pins.last);
+    assert_eq!(reader.clone().witness_heights(), pins.first..=pins.last);
+    assert_eq!(reader.height(), 0);
+    assert!(reader.advance(&pages[1], 3).is_err());
+    assert!(reader.advance(whole, 2).is_err());
+    assert!(reader.advance(whole, pins.last + 1).is_err());
+    assert!(reader.advance(&observation, 3).is_err());
+    let mut trailing = whole.clone();
+    trailing.push(0);
+    assert!(reader.advance(&trailing, 3).is_err());
+    let empty = StockHistoryPageV1 {
+        genesis: None,
+        successors: vec![],
+    };
+    assert!(empty.encode_frame().is_err());
+    assert!(
+        reader
+            .advance(&norito::encode_canonical(&empty).unwrap(), 3)
+            .is_err()
+    );
+    let mut bad = StockHistoryPageV1 {
+        genesis: Some(evidence.genesis.clone()),
+        successors: evidence.successors.clone(),
+    };
+    assert_eq!(bad.encode_frame().unwrap(), *whole);
+    bad.successors[1].votes.pop();
+    assert!(reader.advance(&bad.encode_frame().unwrap(), 3).is_err());
+    assert_eq!(reader.height(), 0);
+    assert_eq!(reader.advance(&pages[0], 3).unwrap(), 1);
+    assert!(reader.authenticate(&observation, id).is_err());
+    assert!(reader.advance(&pages[0], 3).is_err());
+    assert!(reader.advance(&pages[2], 3).is_err());
+    bad.genesis = None;
+    assert!(reader.advance(&bad.encode_frame().unwrap(), 3).is_err());
+    bad.successors = evidence.successors.clone();
+    bad.successors[1].next_keys = Some(pins.initial_keys.clone());
+    assert!(reader.advance(&bad.encode_frame().unwrap(), 3).is_err());
+    assert_eq!(reader.height(), 1);
+    assert_eq!(reader.advance(&pages[1], 2).unwrap(), 2);
+    assert!(reader.authenticate(&observation, id).is_err());
+    assert!(reader.advance(&pages[1], 3).is_err());
+    assert_eq!(reader.advance(&pages[2], 3).unwrap(), 3);
+    assert!(
+        reader
+            .authenticate(&observation, Hash::new(b"other session"))
+            .is_err()
+    );
+    assert!(reader.authenticate(whole, id).is_err());
+    let mut altered = StockObservationV1 {
+        session: evidence.session.clone(),
+        membership: evidence.membership.clone(),
+        responses: evidence.responses.clone(),
+    };
+    assert_eq!(altered.encode_frame().unwrap(), observation);
+    altered.responses.swap(2, 1);
+    altered.responses[0] = altered.responses[1].clone();
+    assert!(
+        reader
+            .authenticate(&altered.encode_frame().unwrap(), id)
+            .is_err()
+    );
+    altered.responses = evidence.responses.clone();
+    altered.session.revision += 1;
+    assert!(
+        reader
+            .authenticate(&altered.encode_frame().unwrap(), id)
+            .is_err()
+    );
+    let outcome = reader.authenticate(&observation, id).unwrap();
+    assert_eq!(outcome.tip, expected);
+    assert_eq!(outcome.session.encode(), after.row.encode());
+
+    let mut wrong = StockHistoryV1::new(
+        &policy,
+        network,
+        Some(StockPositionV1 {
+            digest: [0; 48],
+            ..prior
+        }),
+    )
+    .unwrap();
+    assert!(wrong.advance(whole, 3).is_err());
+    assert_eq!(wrong.height(), 0);
+    for height in [0, 1, pins.last + 1] {
+        assert!(
+            StockHistoryV1::new(&policy, network, Some(StockPositionV1 { height, ..prior }))
+                .is_err()
+        );
+    }
+    let mut catching_up = StockHistoryV1::new(&policy, network, Some(expected)).unwrap();
+    let (_, old) = evidence_for(&chain, &[&before]);
+    catching_up.advance(&split[0], 3).unwrap();
+    assert!(
+        catching_up
+            .authenticate(&old.observation_bytes().unwrap(), id)
+            .is_err()
+    );
+    catching_up.advance(&split[1], 3).unwrap();
+    assert_eq!(
+        catching_up.authenticate(&observation, id).unwrap().tip,
+        expected
+    );
+}
+
+#[test]
+fn stock_opening_requires_a_fresh_block_even_after_review_is_cleared() {
+    use iroha_data_model::{
+        game::{GamePayoutPolicyV1, GamePhaseV1, game_dispute_root_v1, game_message_hash_v1},
+        isi::game::OpenGameSessionV1,
+    };
+    let mut chain = NativeFinalityFixture::start_pq(CHAIN);
+    let network = chain.network_id();
+    let mut row = crate::stock::tests::synthetic_record(network);
+    let id = row.session_id;
+    row.manifest.payout_policy = GamePayoutPolicyV1::EqualWinnersOrRefund;
+    row.manifest_hash = game_message_hash_v1(&network, "session-manifest", &row.manifest);
+    row.stake = 3_u32.into();
+    row.phase = GamePhaseV1::Lobby;
+    row.revision = 1;
+    row.epoch = 0;
+    row.next_tick = 0;
+    row.deadline_height = 100;
+    row.roster_hash = Hash::new([]);
+    row.dispute_root = game_dispute_root_v1(&row);
+    let author = key(77);
+    let mut builder = TransactionBuilder::new(
+        network,
+        AccountId::new(author.public_key().clone()),
+        FeePaymentIntent::authority(vec![], None),
+    );
+    let header = chain.next_header();
+    builder.set_creation_time(Duration::from_millis(header.creation_time_ms - 1));
+    let tx = builder
+        .with_instructions([OpenGameSessionV1::new(
+            id,
+            row.manifest.clone(),
+            row.asset_definition.clone(),
+            row.stake.clone(),
+            row.deadline_height,
+        )])
+        .sign(author.private_key());
+    let hash = tx.hash_as_entrypoint();
+    let mut block = BlockBuilder::new(header);
+    block.push_transaction(tx);
+    let mut block = block.build(BlockSignatures::default());
+    NativeFinalityFixture::install_network_results(&mut block, vec![Ok(Vec::new())]);
+    let world = snapshot(&row);
+    let proof = chain.certify_with_world_root(block, world.root);
+    let verifier = pq_verifier(&chain, &[&proof]);
+    let trust = StockTrustV1::from_pinned_roster(
+        network,
+        CHAIN.into(),
+        world.schema_hash,
+        2..=4,
+        proof
+            .committee
+            .iter()
+            .enumerate()
+            .map(|(i, member)| {
+                (
+                    member.public_key.clone(),
+                    key(u8::try_from(i).unwrap()).public_key().clone(),
+                )
+            })
+            .collect(),
+    )
+    .unwrap();
+    let opened = CertifiedRow::from_cut(row, world, proof, verifier, trust);
+    let (pins, evidence) = evidence_for(&chain, &[&opened]);
+    let policy = norito::encode_canonical(&pins).unwrap();
+    let page = &evidence.history_pages(2).unwrap()[0];
+    let observation = evidence.observation_bytes().unwrap();
+    let mut history = StockHistoryV1::new(&policy, network, None).unwrap();
+    history.advance(page, 2).unwrap();
+    let mut reviewed = history.clone();
+    reviewed.review(&observation, id).unwrap();
+    assert!(reviewed.receipt(&observation, id, hash, true).is_err());
+    reviewed.clear_review();
+    assert!(reviewed.receipt(&observation, id, hash, true).is_err());
+    assert!(history.receipt(&observation, id, hash, false).is_err());
+    let receipt = history.receipt(&observation, id, hash, true).unwrap();
+    assert_eq!(receipt.session.encode(), opened.row.encode());
+    assert!(history.receipt(&observation, id, hash, true).is_err());
+    let mut restarted = StockHistoryV1::new(&policy, network, Some(receipt.tip)).unwrap();
+    restarted.advance(page, 2).unwrap();
+    assert!(restarted.receipt(&observation, id, hash, true).is_err());
 }
 
 #[test]
@@ -600,16 +1111,19 @@ fn stock_external_evidence_requires_exact_position_policy_and_both_quorums() {
 
 #[test]
 fn stock_wallet_authenticates_its_own_relay_and_full_payout_at_successive_heights() {
+    relay_and_payout_vector(1_u32.into());
+}
+
+#[test]
+fn stock_wallet_authenticates_fee_capped_relay_and_full_payout() {
+    relay_and_payout_vector("0.0125".parse().unwrap());
+}
+
+fn relay_and_payout_vector(max_fee: Quantity) {
     // This vector also exercises the desktop wallet's real freshness policy.
     // Author the genesis before signing so the height-two cut uses the same
     // clock as the settlement, claim and receipt.
-    let now = u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap();
+    let now = current_ms();
     let (_temporary, store, relayer, mut chain, before) =
         initial(NativeFinalityFixture::start_pq_at(CHAIN, now));
     // Export only public test artifacts for the JS wallet parity runner.
@@ -635,7 +1149,8 @@ fn stock_wallet_authenticates_its_own_relay_and_full_payout_at_successive_height
             })
         };
     let approve = |cut: &CertifiedRow, action| {
-        let order = cut.order(&relayer, action);
+        let mut order = cut.order(&relayer, action);
+        order.max_fee = max_fee.clone();
         let (builder, _, _) = builder_for(&order, &cut.read().unwrap()).unwrap();
         store
             .approve_stock(
@@ -705,6 +1220,191 @@ fn stock_wallet_authenticates_its_own_relay_and_full_payout_at_successive_height
     };
     assert_eq!(confirm(claim_hash).unwrap().tip.height, 4);
     assert!(confirm(approved).is_err());
+
     let vector = norito::json!({"settlement": settlement_vector, "claim": claim_vector, "execution_hex": (hex::encode(&execution_bytes))});
     println!("STOCK_WALLET={}", norito::json::to_json(&vector).unwrap());
+}
+
+#[test]
+#[ignore = "diagnostic: signs and verifies over 64 MiB of synthetic ML-DSA block history"]
+fn stock_history_accepts_more_than_one_archive_of_consecutive_public_pages() {
+    use iroha_data_model::{isi::Log, level::Level};
+
+    let (_temporary, _store, _relayer, mut chain, first) =
+        initial(NativeFinalityFixture::start_pq(CHAIN));
+    let (mut pins, seed) = evidence_for(&chain, &[&first]);
+    pins.last = 66;
+    let policy = norito::encode_canonical(&pins).unwrap();
+    let mut history = StockHistoryV1::new(&policy, chain.network_id(), None).unwrap();
+    let initial = &seed.history_pages(2).unwrap()[0];
+    history.advance(initial, 2).unwrap();
+    let mut total = initial.len();
+    let author = key(77);
+    let mut verifier = first.verifier.clone();
+    let mut tip = first.proof;
+    // Bound this diagnostic to 64 additional decisions. Each carries at least
+    // one MiB of synthetic work. Neither publisher nor reader builds an archive.
+    for height in 3..=pins.last {
+        let header = chain.next_header();
+        let mut builder = TransactionBuilder::new(
+            chain.network_id(),
+            AccountId::new(author.public_key().clone()),
+            FeePaymentIntent::authority(vec![], None),
+        );
+        builder.set_creation_time(Duration::from_millis(header.creation_time_ms - 1));
+        let work = builder
+            .with_instructions([Log::new(Level::INFO, "x".repeat(1024 * 1024))])
+            .sign(author.private_key());
+        let mut block = BlockBuilder::new(header);
+        block.push_transaction(work);
+        let mut block = block.build(BlockSignatures::default());
+        NativeFinalityFixture::install_network_results(&mut block, vec![Ok(Vec::new())]);
+        tip = chain.certify_with_world_root(block, first.world.root);
+        let page = StockHistoryPageV1 {
+            genesis: None,
+            successors: vec![StockSuccessorV1 {
+                proof: tip.clone(),
+                next_keys: None,
+                votes: advance(&mut verifier, &tip),
+                beacon: None,
+            }],
+        }
+        .encode_frame()
+        .unwrap();
+        total += page.len();
+        assert_eq!(history.advance(&page, height).unwrap(), height);
+    }
+    assert!(total > StockFinalityPolicyV1::MAX_EVIDENCE_BYTES);
+    let trust = StockTrustV1::from_pinned_roster(
+        pins.network,
+        pins.chain,
+        pins.schema,
+        pins.first..=pins.last,
+        pins.witnesses,
+    )
+    .unwrap();
+    let cut = CertifiedRow::from_cut(first.row, first.world, tip, verifier, trust);
+    let id = cut.row.session_id;
+    let observation = StockObservationV1 {
+        session: cut.row,
+        membership: cut.world.row,
+        responses: cut.responses.to_vec(),
+    }
+    .encode_frame()
+    .unwrap();
+    let authenticated = history.authenticate(&observation, id).unwrap();
+    assert_eq!(authenticated.tip.height, pins.last);
+    assert_eq!(
+        authenticated.tip.digest,
+        *cut.verifier.tip_digest().unwrap()
+    );
+}
+
+#[test]
+fn stock_history_receipts_consume_an_exact_review_and_match_the_resulting_claim_balance() {
+    let (_temporary, _store, _relayer, mut chain, before) =
+        initial(NativeFinalityFixture::start_pq(CHAIN));
+    let author = key(77);
+    let network = chain.network_id();
+    let builder = |height: u64| {
+        let mut builder = TransactionBuilder::new(
+            network,
+            AccountId::new(author.public_key().clone()),
+            FeePaymentIntent::authority(vec![], None),
+        );
+        builder.set_creation_time(Duration::from_millis(height - 1));
+        builder
+    };
+    let relay = builder(3)
+        .with_instructions([before.read().unwrap().settlement.unwrap()])
+        .sign(author.private_key());
+    let approved = relay.hash_as_entrypoint();
+    let mut row = partially_paid(&before.row);
+    row.revision = before.row.revision + 1;
+    row.liability = 6_u32.into();
+    row.payout_claims[0].remaining = 6_u32.into();
+    let settled = before.commit(&mut chain, row, relay);
+    let payment = builder(4)
+        .with_instructions([ClaimGamePayoutV1::new(
+            settled.row.session_id,
+            0,
+            settled.row.participants[0].account.clone(),
+            6_u32.into(),
+        )])
+        .sign(author.private_key());
+    let claim_hash = payment.hash_as_entrypoint();
+    let mut paid = settled.row.clone();
+    paid.revision += 1;
+    paid.liability = Quantity::zero();
+    paid.payout_claims[0].remaining = Quantity::zero();
+    let mut fork_chain = chain.clone();
+    let mut outstanding = paid.clone();
+    outstanding.liability = 2_u32.into();
+    outstanding.payout_claims[0].remaining = 2_u32.into();
+    let incomplete = settled.commit(&mut fork_chain, outstanding, payment.clone());
+    let completed = settled.commit(&mut chain, paid, payment);
+    let signed_at = StockPositionV1 {
+        height: 3,
+        digest: *settled.verifier.tip_digest().unwrap(),
+    };
+    let (policy, execution) = evidence_for(&chain, &[&before, &settled, &completed]);
+    let policy_bytes = norito::encode_canonical(&policy).unwrap();
+    let (_, approved_evidence) = evidence_for(&chain, &[&before, &settled]);
+
+    // Stream identical artifacts from an untrusted publisher. A failed check
+    // must not discard the reviewed row or install a different predecessor.
+    let id = before.row.session_id;
+    let pages = execution.history_pages(1).unwrap();
+    let (_, first) = evidence_for(&chain, &[&before]);
+    let first = first.observation_bytes().unwrap();
+    let second = approved_evidence.observation_bytes().unwrap();
+    let last = execution.observation_bytes().unwrap();
+    let mut history = StockHistoryV1::new(&policy_bytes, chain.network_id(), None).unwrap();
+    history.advance(&pages[0], 2).unwrap();
+    history.advance(&pages[1], 2).unwrap();
+    history.review(&first, id).unwrap();
+    let mut exposed = history.review(&first, id).unwrap();
+    exposed.session.revision += 1;
+    exposed.tip.height = 4;
+    assert!(history.receipt(&first, id, approved, false).is_err());
+    assert!(history.advance(&pages[3], 4).is_err());
+    history.advance(&pages[2], 3).unwrap();
+    let mut cleared = history.clone();
+    cleared.clear_review();
+    assert!(cleared.receipt(&second, id, approved, false).is_err());
+    assert!(history.review(&first, id).is_err());
+    assert!(history.receipt(&second, id, claim_hash, false).is_err());
+    assert!(history.receipt(&second, id, approved, true).is_err());
+    let mut renewed = history.clone();
+    assert_eq!(
+        history.receipt(&second, id, approved, false).unwrap().tip,
+        signed_at
+    );
+    assert!(history.receipt(&second, id, approved, false).is_err());
+    history.advance(&pages[3], 4).unwrap();
+    assert!(history.receipt(&last, id, claim_hash, false).is_err());
+
+    // A newer successful review replaces the old settlement review.
+    assert_eq!(renewed.review(&second, id).unwrap().tip, signed_at);
+
+    // The same signed claim and a genuine QC do not suffice when the
+    // certified ledger row still retains part of the paid award.
+    let mut fork = renewed.clone();
+    let (_, unpaid) = evidence_for(&fork_chain, &[&before, &settled, &incomplete]);
+    let partial_page = &unpaid.history_pages(1).unwrap()[3];
+    let partial_observation = unpaid.observation_bytes().unwrap();
+    fork.advance(partial_page, 4).unwrap();
+    fork.authenticate(&partial_observation, id).unwrap();
+    assert!(
+        fork.receipt(&partial_observation, id, claim_hash, false)
+            .is_err()
+    );
+    assert!(fork.advance(&pages[3], 4).is_err());
+
+    renewed.advance(&pages[3], 4).unwrap();
+    assert!(renewed.receipt(&last, id, approved, false).is_err());
+    let paid = renewed.receipt(&last, id, claim_hash, false).unwrap();
+    assert_eq!(paid.session.encode(), completed.row.encode());
+    assert_eq!(paid.tip.height, 4);
+    assert!(renewed.receipt(&last, id, claim_hash, false).is_err());
 }

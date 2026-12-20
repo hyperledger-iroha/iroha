@@ -347,12 +347,12 @@ fn validate_npos_crypto_policy(
     consensus_mode: SumeragiConsensusMode,
 ) -> color_eyre::Result<RawGenesisTransaction> {
     if matches!(consensus_mode, SumeragiConsensusMode::Npos)
-        && !genesis
-            .crypto_admission_policy()
-            .allows(Algorithm::BlsNormal)
+        && ![Algorithm::BlsNormal, Algorithm::MlDsa]
+            .into_iter()
+            .any(|algorithm| genesis.crypto_admission_policy().allows(algorithm))
     {
         return Err(color_eyre::eyre::eyre!(
-            "the NPoS genesis account controllers require explicitly allowing bls_normal"
+            "NPoS requires explicitly allowing the validator signature suite (bls_normal or ml-dsa)"
         ));
     }
     Ok(genesis)
@@ -1358,7 +1358,7 @@ mod explicit_crypto_policy_tests {
     use super::*;
 
     #[test]
-    fn npos_requires_explicit_bls_membership_without_rewriting_policy() {
+    fn npos_requires_explicit_validator_membership_without_rewriting_policy() {
         let source = |members| {
             GenesisBuilder::new_without_executor(
                 ChainId::from("explicit-npos-policy"),
@@ -1380,18 +1380,20 @@ mod explicit_crypto_policy_tests {
             permissioned.crypto_admission_policy(),
             absent.crypto_admission_policy()
         );
-        let present = source(vec![Algorithm::BlsNormal]);
-        let validated =
-            validate_npos_crypto_policy(present.clone(), SumeragiConsensusMode::Npos).unwrap();
-        assert_eq!(
-            validated.crypto_admission_policy(),
-            present.crypto_admission_policy()
-        );
-        assert!(
-            !validated
-                .crypto_admission_policy()
-                .allows(Algorithm::Ed25519)
-        );
+        for algorithm in [Algorithm::BlsNormal, Algorithm::MlDsa] {
+            let present = source(vec![algorithm]);
+            let validated =
+                validate_npos_crypto_policy(present.clone(), SumeragiConsensusMode::Npos).unwrap();
+            assert_eq!(
+                validated.crypto_admission_policy(),
+                present.crypto_admission_policy()
+            );
+            assert!(
+                !validated
+                    .crypto_admission_policy()
+                    .allows(Algorithm::Ed25519)
+            );
+        }
     }
 
     #[test]

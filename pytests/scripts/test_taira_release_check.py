@@ -500,8 +500,17 @@ class BeaconGateTests(unittest.TestCase):
     def test_current_amx_owner_requires_funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_without_preview(self):
         self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_cumulative_prefix_refusal_precedes_late_invalid_quantity_without_preview')
 
+    def test_current_amx_owner_requires_funded_native_leg_preserves_canonical_header_error_order_without_crc_preview(self):
+        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_canonical_header_error_order_without_crc_preview')
+
     def test_current_amx_owner_requires_funded_native_leg_destination_reset_retains_backing_and_rechecks_original_frame(self):
         self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_destination_reset_retains_backing_and_rechecks_original_frame')
+
+    def test_current_amx_owner_requires_partial_native_leg_rejects_substituted_frame_and_retains_original_graph_through_retry(self):
+        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::partial_native_leg_rejects_substituted_frame_and_retains_original_graph_through_retry')
+
+    def test_current_amx_owner_requires_partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_original_backing(self):
+        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::partial_native_retry_rechecks_cached_field_and_depth_limits_without_retiring_original_backing')
 
     def test_current_amx_owner_requires_completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund(self):
         self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::completed_native_leg_retains_original_graph_counter_controls_and_last_owner_refund')
@@ -511,9 +520,6 @@ class BeaconGateTests(unittest.TestCase):
 
     def test_current_amx_owner_requires_borrowed_policy_validation_preserves_canonical_causes_and_member_storage(self):
         self.assert_current_amx_owner_control_required('data-model', 'account::controller::borrowed_validation_tests::borrowed_policy_validation_preserves_canonical_causes_and_member_storage')
-
-    def test_current_amx_owner_requires_funded_native_leg_preserves_canonical_header_error_order_without_crc_preview(self):
-        self.assert_current_amx_owner_control_required('data-model', 'sumeragi_amx::native::leg_decode::tests::funded_native_leg_preserves_canonical_header_error_order_without_crc_preview')
 
     def test_current_amx_owner_requires_borrowed_public_key_recheck_preserves_canonical_limits_and_original_backing(self):
         self.assert_current_amx_owner_control_required('crypto', 'prepared_decode::tests::borrowed_public_key_recheck_preserves_canonical_limits_and_original_backing')
@@ -587,7 +593,7 @@ class BeaconGateTests(unittest.TestCase):
         self.assertRegex(mask(parent.read_text()), r'#\[cfg\(test\)\]\s+mod tests;')
         declared = re.findall(r'#\[test\]\s*fn\s+(\w+)\s*\(', mask(source.read_text()))
         prefix = 'sumeragi_amx::native::leg_decode::tests::'
-        self.assertEqual(len(declared), 8)
+        self.assertEqual(len(declared), 10)
         for scope in gate.QUALIFICATION_SCOPES:
             selected = [name for _, names in gate.qualification_stages(scope)['data-model']
                         for name in names if name.startswith(prefix)]
@@ -599,6 +605,13 @@ class BeaconGateTests(unittest.TestCase):
             with self.subTest(leaf=leaf):
                 self.assert_current_amx_owner_control_required(
                     'data-model', 'account::commitment_codec_tests::' + leaf)
+
+    def test_account_controller_canonical_decode_is_required_in_both_scopes(self):
+        for leaf in ('borrowed_account_payload_matches_the_owned_decoder_without_allocation',
+                     'multisig_direct_decode_validation_preserves_errors_and_recovers_across_layouts'):
+            with self.subTest(leaf=leaf):
+                self.assert_current_amx_owner_control_required(
+                    'data-model', 'account::controller::canonical_decode::tests::' + leaf)
 
     def assert_multisig_witness_required(self, leaf):
         root = SCRIPT.resolve().parents[1]
@@ -1713,6 +1726,12 @@ class BasicReleaseQualificationTests(unittest.TestCase):
         writer = admission_source[body_start + 1:module_end - 1]
         ordinary = admission_source[:module_start] + admission_source[module_end:]
         checkpoint = names((root / "vendor/concread/src/internals/bptree/checkpoint_tests.rs").read_text())
+        for leaf in (
+            "deferred_checkpoint_refuses_the_same_final_generation_and_opens_at_first_edit",
+            "untouched_deferred_checkpoint_applies_and_aborts_without_changing_the_writer",
+            "deferred_checkpoint_edits_nesting_apply_and_abort_match_an_eager_checkpoint",
+        ):
+            self.assertEqual(checkpoint.count(leaf), 1, leaf)
         replacement = [name for name in names(
             (root / "crates/mv/src/storage/admitted_tests.rs").read_text()
         ) if name.startswith("admitted_replacement_")]

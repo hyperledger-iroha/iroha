@@ -74,16 +74,21 @@ and wire definitions below describe that candidate, not a claim of release or li
    executor MAY answer `Failed` from a local wall-clock comparison (`ClockAhead`,
    `StaleDueWork`) for a block executed with `certified = false`. This is liveness-only: it
    delays only that node's Prepare vote and is never a validity verdict.
-6. **Cryptography.** EUF-CMA signatures with aggregation. Production: BLS12-381 in the min-pk
-   setting, `iroha_crypto::Algorithm::BlsNormal` (public key = compressed G1 point, 48 bytes;
-   signature and aggregate = compressed G2 point, 96 bytes). Proof-of-possession is checked by the
-   application when a key enters a committee, so rogue-key attacks are excluded. Collision-resistant
-   `H`. The simulator uses a fake scheme with identical interfaces and provenance tracking (§13).
+6. **Cryptography.** Signed genesis fixes the initial voting suite. Section 10 governs a later NPoS handoff. The application
+   checks possession of every committee key. The simulator uses a fake scheme with identical
+   interfaces and provenance tracking (§13). Combined runtime and network qualification remain open.
 
-   **Consensus signing suite (application binding).** The current signer/verifier migration
-   is implemented; combined runtime and network qualification remain open. Production
-   signatures of kinds `0x01`–`0x05` (§3.3) and of the RS16 availability statements (§12.8) are
-   made and checked only through the consensus API `iroha_crypto::bls::consensus`. It signs
+   **ML-DSA-65.** Each public key has 1,952 bytes. Its possession proof signs the public key
+   bytes with context `iroha.sumeragi.validator-pop.v1`. Each consensus signature covers the
+   complete allowlisted preimage `P` below with context `iroha.sumeragi.consensus.v1`. The
+   certificate carries the 3,309-byte detached signatures in signer bitmap order, exactly one
+   per selected signer. The verifier checks every signature against that position's key and
+   preimage, including each timeout's own view. The native ML-DSA committee limit is 31.
+
+   **BLS-normal.** BLS12-381 uses min-pk with a compressed 48-byte G1 public key and a
+   compressed 96-byte G2 signature or aggregate. BLS signatures of kinds `0x01`–`0x05`
+   (§3.3) and of the RS16 availability statements (§12.8) use the consensus API
+   `iroha_crypto::bls::consensus`. It signs
    `m = SHA-256(P)` for an allowlisted preimage `P`, as `sk · hash_to_G2(m, DST_SIG)` with
    `DST_SIG = ASCII("BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_")`, the IETF min-pk
    proof-of-possession ciphersuite. `ConsensusDigest::from_preimage(P)` returns `SHA-256(P)` iff
@@ -2830,6 +2835,39 @@ and reports `LocalFault(ConfigTooTight)` instead of halting.
    exact committee geometry/order, complete PoPs, generation ownership and certified decision.
    The core checks ID equality, interval membership, exact epoch continuity and retained-generation
    committee equality. Context IDs never depend on which exact quorum produced a local receipt.
+   Ordinary candidate admission, activation, rebinding and election use the incumbent voting
+   algorithm. Each election filters by one algorithm before sizing the largest eligible
+   `3f+1` prefix. Fewer than four eligible seats yield no preparation.
+
+   **Governed voting upgrade.** An authorized `SetParameter` may publish
+   `validator_voting_upgrade_v1` on an existing NPoS network. Its closed fields are
+   `network_id` (original genesis), `selection_epoch` E (strictly future, E+2 representable),
+   `source` (BLS-normal) and `target` (ML-DSA-65). Reject another network, genesis,
+   a different incumbent algorithm, or replacement before completion of the prior E+2
+   handoff. Validators must implement both verifiers before governance uses this rule.
+   The order opens target candidate admission through E. All stake, consent, proof,
+   liability, key lead-time and eligibility checks still apply. Candidate registration
+   cannot change the voting roster.
+
+   Only at E does the original B−1 State order select ML-DSA-65 seats. Mark the resulting
+   preparation version 2. All fields retain their canonical positions. The version is
+   covered by the frozen transition ID and hence the beacon session ID. The E+1 voters
+   certify version 2 `Activate` for E+2 only for that exact target, with full readiness,
+   custody and installed beacon credentials. Missing readiness yields version 1
+   `RetainAndCancel` for the exact frozen ID. An empty election or cancellation cannot
+   retry automatically. The next simultaneous election follows the actual E+1 outcome.
+   Ordinary preparations, activations, retention and genesis keep version 1.
+   Reject mixed committees, downgrade, gratuitous version 2 or an ordinary version 1
+   suite change. A handoff changes neither the network ID nor any earlier certificate.
+
+   Full, portable and sparse verification link every activation and cancellation to the
+   incumbent-certified selecting boundary. Verify the transition ID, preparing authority,
+   bounds, generation, original roster and beacon session. Retain the outstanding selection
+   across page boundaries and bounded pruning. A reader missing this evidence must recover
+   it before accepting the change. Verify each height with the keys authorized for that
+   height, including the old quorum at the activation boundary. Supplementary execution
+   signatures remain independent. A BLS trust root stays classical and NPoS still requires
+   the threshold BLS pulse. No voting order changes the separate Stock wallet trust policy.
 2. **Lagged parameters, applied authority.** Ordinary chain parameters retain lag two. At the
    penultimate height `B−1`, `BlockApplied` installs an explicit pending slot for `B+1`.
    It MUST NOT install a prospective roster or copy incumbents into that slot. Height `B` is
@@ -2857,6 +2895,18 @@ and reports `LocalFault(ConfigTooTight)` instead of halting.
    immutable generation. Subsequent selection creates a new transition/transcript. A frozen
    committee cannot shrink or reroll in place. Key rotation takes effect only with its complete
    authenticated context, never through an in-place core config replacement.
+   In a DKG, the recipient signs its encryption key and acceptance. The dealer signs its
+   commitment and encrypted share. Each signature uses the exact seat identity. Even partial
+   transcripts must use one native suite. Restart verification preserves the original roster,
+   session and signed rows. This changes no threshold group, share proof or pulse. NPoS still
+   requires threshold BLS for randomness. The public-state allowance for a global beacon
+   installation authorized by an ML-DSA roster includes two detached signatures per target
+   seat and directed edge, plus each target public key, including canonical byte framing at the
+   31-seat maximum. A BLS incumbent may use the same allowance only for the exact
+   ML-DSA target session of a certified voting upgrade, during its live preparation window
+   and with the installed predecessor. The incumbent still supplies the exact signing quorum.
+   The transcript itself cannot select the allowance. The 4 MiB base remains the limit for
+   every other lifecycle action. The signed transaction and block limits still apply.
 5. **Fresh scheduling and obligations.** Even retained committees receive fresh authenticated
    epoch leader randomness, consumed by the actual topology permutation. Retention extends a
    generation's lifetime and makes no forward-security claim. Exit requests do not end voting
@@ -3833,8 +3883,8 @@ certificate under its authenticated historical authority. Missing frames, missin
 reordered keys, incomplete or forged proofs of possession and broken parent links are errors;
 local append history is not a substitute for verification. The canonical result preimage is
 at most 64 KiB and decodes under explicit Norito collection, field, allocation and nesting
-limits. Authority has exactly 4..31 members in `3f + 1` geometry, 48-byte BLS-normal keys and
-96-byte proofs. Genesis block and transaction signatures are verified against its network-pinned
+limits. Authority has exactly 4..31 members in `3f + 1` geometry and the uniform key and
+proof widths specified by §1 item 6. Genesis block and transaction signatures are verified against its network-pinned
 body before the reader uses its registered authority. Genesis's `Genesis` receipt authenticates
 that signed body, not the result-only execution preimage added afterwards: `R_g` is anchored by
 the verified height-2 certificate's signed `parent_result`, or by independent deterministic
@@ -5101,8 +5151,8 @@ profile and the same strict named-test, normal-exit and complete-harness require
 | HC895 | Discard a historical read on a concurrent Global append | `concurrent_append_retries_the_original_carrier_but_stable_absence_fails` | A cache miss during growth retains the exact reader. Stable absence fails and a retry must authenticate the original tip. |
 | HC896 | Leave a stale gossip position after retirement | `queue::pending_order::tests::gossip_fifo_retains_one_position_per_live_admission` | Each resident owns at most one position in the gossip FIFO. Removal releases it immediately, even before the first send. |
 | HC997 | Reuse a retired position for a concurrent resend | `gossip_retry_cannot_replace_another_position_in_the_same_poll` | One poll consumes only its sampled admission identities. A retry remains available for a subsequent poll. |
-| HC1000 | Dispatch against a superseded State publication | `gossip_dispatch_rechecks_original_publication_before_each_target` | Each transport handoff requires the original stable publication covering route, visibility and target selection. |
-| HC1001 | Transfer a prepared frame to a later admission of the same hash | `gossip_dispatch_and_delayed_retry_cannot_adopt_same_hash_readmission` | Dispatch checks the original Queue incarnation. Delayed retries schedule only that admission. |
+| HC1006 | Dispatch against a superseded State publication | `gossip_dispatch_rechecks_original_publication_before_each_target` | Each transport handoff requires the original stable publication covering route, visibility and target selection. |
+| HC1007 | Transfer a prepared frame to a later admission of the same hash | `gossip_dispatch_and_delayed_retry_cannot_adopt_same_hash_readmission` | Dispatch checks the original Queue incarnation. Delayed retries schedule only that admission. |
 | HC259 | Global and routing-lane selection includes future signed inputs | `proposer_clock_selection_retains_future_signed_inputs_until_the_exact_time`; `lane_proposer_clock_selection_preserves_future_inputs_and_resumes_after_advance` | A valid queued input one millisecond ahead of the injected proposer clock remains resident and unselected; advancing to its exact time selects its unchanged identity, and rewinding withholds it again. |
 | HC260 | Publish an original canonical payload before its proposer clock boundary | `proposer_clock_retains_final_input_and_canonical_output_until_due`; `proposer_clock_retains_certified_lane_floor_and_completed_original` | Genuine signed Queue inputs and certified lane ranges wait through canonical assembly and completed output reuse. Advancing the injected clock releases the same original backing; rewinding withholds it again. `clock_ahead_payload_retries_without_another_queue_notification` separately checks the actual scheduler's timed retry with no new input. |
 | HC264 | Routing lane builder collapses a clock wait into an empty answer | `sumeragi::lanes::executor::tests::future_only_lane_work_retries_without_an_empty_answer_or_new_traffic` | Future-only work yields a local retry and no empty callback. Advancing the injected clock lets the unchanged queue source produce the same signed transaction without another admission event. |
@@ -5161,6 +5211,10 @@ restart and full release qualification remain separate required controls.
 | DM57 | Numeric I105 readings convert the remaining readings after one meets the resource bound | `account::commitment::tests::numeric_sentinels_meet_the_resource_bound_before_any_conversion` | Every reading of a numeric-sentinel literal meets the payload bound before any reading is converted; a reading over the bound ends the parse with `DecodeResourceLimit` and no conversion. The mutation omits only that terminal check, restoring conversion of the readings that fit. |
 | DM58 | Numeric I105 readings record an allocator refusal as an undecodable reading and convert the rest | `account::commitment::tests::numeric_conversion_refusal_ends_the_parse_before_a_later_reading` | An allocation failure ends the parse immediately with its requested layout. No other reading can replace it. A fresh retry of the identical literal succeeds. |
 | DM60 | Replace an I105 scratch allocation failure with the intrinsic symbol bound | `account::commitment::tests::i105_allocation_failure_preserves_the_refused_layout_and_exact_retry` | The address error retains the requested allocation size and the common public resource code. An overlong payload has only the deterministic bound. |
+| DM63 | Activate a homogeneous committee from another voting suite | `sumeragi::epoch::tests::activation_preserves_the_genesis_voting_suite` |
+| DM64 | Freeze a valid target using another voting suite | `sumeragi::epoch::tests::frozen_preparation_preserves_the_genesis_voting_suite` |
+| DM65 | Apply a voting order outside its scheduled election | `sumeragi::epoch::tests::voting_upgrade_is_bound_to_the_network_and_a_single_election` |
+| DM66 | Activate without a prior certified preparation | `sumeragi_finality::preparation::tests::activation_and_cancellation_settle_the_exact_frozen_election` |
 | DM25 | persisted AccountId storage keys: erase original typed refusal at canonical delegation | `json_key_codec::tests::account_storage_keys_preserve_original_refusal_fields_scope_and_retry` | The actual canonical AccountId key owner admits the original literal and preserves carried resource fields and exact scoped identity through real mv Storage restoration. The test retries the unchanged source with the same original finite context and verifies cumulative debit and context-pool refund. The mutation stringifies only a genuine typed refusal after the current canonical decode; valid/malformed parsing and writer bytes remain unchanged. |
 | DM26 | persisted role assignment keys: erase original account refusal at canonical delegation | `role::native_assignment_tests::role_assignment_storage_keys_preserve_original_account_refusal_and_retry` | The account component of the actual `account|role` storage key uses canonical AccountId JSON admission while role grammar errors remain terminal. Direct keys and real committed role Storage restoration preserve original fields/scope, retry and refund. The mutation omits only the returned account refusal cause; it restores no retired text parser or alternate decoder. |
 | DM27 | Kaigi participant metadata: erase original typed refusal at canonical map delegation | `kaigi::tests::kaigi_participant_metadata_preserves_original_account_refusal_and_canonical_map` | The actual KaigiRecord participant map uses canonical BTreeMap node/key admission and duplicate rejection while retaining its deterministic lexical serializer. Every below-demand quota through the genuine helper/full DTO preserves original fields/scope, same-input retry and context refund; exact writer/binary parity and malformed/duplicate keys remain mandatory. The mutation stringifies only a genuine typed refusal returned by this canonical delegation; it creates no raw Value/manual decoder. |
@@ -5388,14 +5442,20 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC808 | Anonymous tables restore accepts a due index the attempts and boards do not give | `governance::parliament_anonymous::world_tests::restore_accepts_exactly_the_tables_the_reducer_produces` | The due index lists exactly the nonterminal attempts with their boards; any other index refuses the cut, so listing reads at most `K` attempts |
 | HC809 | Keepalive exemption at execution ignores the block's own governance pass | `smartcontracts::isi::sccp::fees::tests::a_keepalive_is_exempt_exactly_when_parliament_or_sccp_makes_it_due` | A keepalive that the block's applied Parliament work alone makes due is fee-exempt (K3), as admission predicted |
 | HC810 | Parliament's next-governance-progress time omits the height-progress ticket | `governance::parliament_anonymous::world_pass::tests::the_next_due_time_is_the_earliest_time_parliament_work_falls_due` | While a generation awaits a slot ahead, the keeper wakes at the parent's time plus the committed cadence |
-| HC1002 | Spend the global ballot scan on a saturated ordinary prefix | `queue::pending_order::tests::global_partitions_advance_independently_through_a_saturated_prefix` | The fresh global proposer samples both partitions inside one bounded window. Ordinary churn cannot hide verified ballots or reset their scan. |
-| HC1003 | Restart an exhausted partition while the other still has pages | `queue::pending_order::tests::mixed_retries_stop_after_both_partitions_finish_a_sweep` | A finished partition continues to sample its oldest rows and later admissions. Offset page boundaries cannot keep waking the global proposer once both scans finish. |
+| HC1008 | Spend the global ballot scan on a saturated ordinary prefix | `queue::pending_order::tests::global_partitions_advance_independently_through_a_saturated_prefix` | The fresh global proposer samples both partitions inside one bounded window. Ordinary churn cannot hide verified ballots or reset their scan. |
+| HC1009 | Restart an exhausted partition while the other still has pages | `queue::pending_order::tests::mixed_retries_stop_after_both_partitions_finish_a_sweep` | A finished partition continues to sample its oldest rows and later admissions. Offset page boundaries cannot keep waking the global proposer once both scans finish. |
 | HC1021 | Reserve slots before a bounded scan retires expired ballots | `reservation_defers_a_lane_singleton_without_early_global_rescue` | The same lane scan can admit the newly fitting singleton. |
 | HC1022 | Require a new endorsement after eligibility returns | `sccp_pause_panel_latches_restored_quorums_without_another_signature` | The final Global overlay retains a restored quorum for the next block-start recheck. |
 | HC812 | Anonymous ballot budget charges no verification reservation for a ballot input | `governance::parliament_anonymous::ballot_input::tests::a_charge_that_does_not_fit_takes_nothing` | A block carries at most `B_work` ballot inputs of the `gov.parliament_ballot` value its parent commits, whatever their bytes; block validation and the proposer's offer count with this one charge |
 | HC813 | Anonymous ballot queue lets a second ballot claim a pending `(scope, nullifier)` | `queue::anonymous_ballots::tests::an_identity_has_one_verified_pending_holder_until_its_carrier_leaves` | A verified pending ballot is the one resident holder of its identity until its carrier leaves the queue, so rerandomized copies are dropped before verification and only one is offered to a proposer |
 | HC814 | Anonymous ballot route gives a ballot a lane on a global root whose selection does not install the family | `sumeragi::lanes::routing::tests::an_anonymous_ballot_routes_to_lane_zero_only_where_the_global_root_installs_the_family` | A ballot routes to lane zero only on a global root whose committed selection installs the anonymous family; every other root, and every native lane, gives it no route |
 | HC815 | Network output owner executes a ballot in a block whose governance pass ran no Parliament item | `state::output_capacity::producer::tests::network::ballots::a_ballot_needs_a_block_whose_governance_pass_ran_parliaments_items` | Only a block whose pass ran Parliament's items has boards to decide a ballot against; any other block that carries one is invalid and records nothing |
+| HC1000 | Election counts foreign-suite candidates toward committee sizing | `sumeragi::epoch_election::tests::election_ranks_only_the_incumbent_suite_before_committee_sizing` |
+| HC1001 | Global staking admission ignores the incumbent voting suite | `smartcontracts::isi::staking::tests::global_candidate_follows_the_authenticated_incumbent_signing_suite` |
+| HC1002 | Accept a mixed validator suite in a partial DKG | `beacon::tests::dkg_refuses_mixed_identity_suites_before_the_roster_is_complete` |
+| HC1003 | Size a full ML-DSA beacon rotation as a BLS transcript | `state::threshold_key_lifecycle_certificate_tests::lifecycle_transcript_allowance_follows_the_authorizing_suite` |
+| HC1004 | Replace a live voting order with a second parameter write | `smartcontracts::isi::staking::tests::voting_upgrade_admits_bonded_candidates_without_changing_current_voters` |
+| HC1005 | Extend the voting upgrade allowance to a different beacon session | `state::threshold_key_lifecycle_certificate_tests::oversized_upgrade_requires_the_exact_frozen_session` |
 | HC816 | Kura accepts a visible marker after publication error without confirming durability | `kura::tests::visible_marker_requires_successful_directory_sync_before_acknowledgement` | A matching marker requires successful file and directory sync and a matching reread before acknowledgement. A repeated sync failure leaves publication indeterminate. |
 | HC889 | Redraw unavailable seats immediately after a cancelled preparation | `sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats` | With credentials, a missing seat proof requires fresh consent bound to the certified cancellation. Without credentials, defer nonincumbent targets for one draw. The incumbent quorum and all-seat activation checks are unchanged. |
 | HC842 | Publish a challenge without a subsequent response block | `state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block` | The same certified DKG and target owner can publish at B−2. At B−1 a first publication is rejected and leaves progress untouched. |
@@ -5418,9 +5478,9 @@ candidate results are recorded by `scripts/sumeragi_mutation_gate.py`.
 | HC825 | Lock-superseded release judges a body by its first signed view instead of the maximum | `sumeragi::driver::custody::tests::release_keeps_bodies_signed_above_the_lock` | A body signed below a later lock and again at or above it (a re-proposal) is kept: only the maximum view at which this node signed it is compared with the durable lock |
 | HC826 | Lock-superseded release is queued with its record instead of after it is durable | `sumeragi::driver::tests::kernel::release_follows_its_lock_record` | A release is queued only when the record carrying its lock is durable; a record superseded before it was written decides nothing, so a crash never leaves this node a signer above its durable lock without the body |
 | HC827 | Autoscale opens elastic lanes beyond the global execution ceiling | `sumeragi::lanes::step::tests::scale_out_stops_at_the_global_execution_ceiling` | Scale-out never makes lane 0 and the open elastic lanes target more transactions per second than the global chain's input slots per block cadence (`specs/sumeragi_lanes.md` §6.2); the ceiling never blocks scale-in. |
-| HC1004 | Lane reconcile keeps an incarnation whose id the successor policy lists under another role | `sumeragi::lanes::merge::tests::opening_retirement::signed_reclassification_cannot_turn_a_fixed_committee_into_a_default_shard` | A signed policy that moves a fixed lane id into the elastic range, or the reverse, closes the original incarnation at the applying height `h`. The successor routes nothing to it from `h + 1`, and the original committee and staking custody never serve the new role. |
-| HC1005 | Lane load sample counts lanes admitted at the carrier's own height instead of its routing anchor | `sumeragi::lanes::step::sample_owner_tests::sample_finalizer_borrowed_lane_selection_preserves_boundaries_and_saturation` | A sample counts lane 0 and the parent policy's elastic lanes that admit anchor `h − 1`, the routing block `h` used, including a lane whose closing height is `h`. |
-| HC1006 | Live lane admission ignores a closing height committed after the worker started | `sumeragi::lanes::executor::native_decode_tests::live_and_recovered_lane_admission_agree_at_committed_closing_anchor` | A worker started before closure reads the applied record of its own incarnation and rejects a body anchored at `c`, exactly as a restarted worker does. A retired or foreign incarnation gives no verdict. |
+| HC1010 | Lane reconcile keeps an incarnation whose id the successor policy lists under another role | `sumeragi::lanes::merge::tests::opening_retirement::signed_reclassification_cannot_turn_a_fixed_committee_into_a_default_shard` | A signed policy that moves a fixed lane id into the elastic range, or the reverse, closes the original incarnation at the applying height `h`. The successor routes nothing to it from `h + 1`, and the original committee and staking custody never serve the new role. |
+| HC1011 | Lane load sample counts lanes admitted at the carrier's own height instead of its routing anchor | `sumeragi::lanes::step::sample_owner_tests::sample_finalizer_borrowed_lane_selection_preserves_boundaries_and_saturation` | A sample counts lane 0 and the parent policy's elastic lanes that admit anchor `h − 1`, the routing block `h` used, including a lane whose closing height is `h`. |
+| HC1012 | Live lane admission ignores a closing height committed after the worker started | `sumeragi::lanes::executor::native_decode_tests::live_and_recovered_lane_admission_agree_at_committed_closing_anchor` | A worker started before closure reads the applied record of its own incarnation and rejects a body anchored at `c`, exactly as a restarted worker does. A retired or foreign incarnation gives no verdict. |
 | HC1037 | Reuse a cached lane result without rechecking the original applied anchor | `sumeragi::lanes::executor::native_decode_tests::cached_lane_verdict_requires_its_original_anchor_before_execution_or_preparation` | A cache hit requires the same applied hash and live incarnation. A refusal retains the original charged admission. |
 | HC1038 | Create lanes beyond the authenticated restore limit during retirement | `sumeragi::lanes::step::tests::pending_retirement_consumes_a_record_until_the_last_hold_releases` | Closing and held incarnations occupy record slots until removal. Fixed and elastic creation share the remaining slots. |
 | HC828 | Skip notification to readers of a released body file | `sumeragi::bodies::tests::release_cancels_only_readers_of_the_original_file_after_republication`, `sumeragi::driver::payload_worker_tests::lock_superseded_release_preserves_pending_serve_and_fetch` | Only the interrupted read of the removed file reports absence, even after republication. Sibling and fresh reads remain valid. Serve and Fetch check committed storage before responding or requesting the body from peers. |

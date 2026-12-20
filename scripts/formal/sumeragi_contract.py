@@ -542,6 +542,31 @@ MODELS = {
             "fn timeout_at(&self, level:",
         ),
     },
+    # The model takes authenticated offers, binding cells, degree-bounded
+    # interpolation and eventual honest delivery as explicit hypotheses.
+    "Sumeragi.PqBeacon": {
+        "crates/iroha_model_base/src/topology.rs": (
+            "const MIN_VALIDATORS_PER_HEIGHT:", "const MAX_FAULTS_PER_HEIGHT:",
+            "const MAX_VALIDATORS_PER_HEIGHT:", "fn is_valid_committee_size(",
+        ),
+        "crates/iroha_data_model/src/sumeragi_finality/pq_beacon.rs": (
+            "fn new(instance:", "fn threshold(", "fn quorum(", "fn key(",
+            "fn dealer_domain(", "fn deal_message(", "fn verify_signature(",
+            "fn check_row(", "fn receipt_message(", "fn receipt_challenge(",
+            "fn verify_deal(", "fn validate_freeze(", "fn freeze(",
+            "fn check_custody(", "fn verify_opening(",
+        ),
+        "crates/iroha_data_model/src/sumeragi_finality/pq_beacon/sharing.rs": (
+            "fn width(", "fn triangle(", "fn index(", "fn mul(", "fn inverse(",
+            "fn horner_step(", "fn tag(", "fn check(", "fn reconstruct(",
+        ),
+        "crates/iroha_core/src/sumeragi/pq_beacon/ceremony.rs": (
+            "fn checked_custody(", "fn receive(", "fn restore(", "fn release(",
+        ),
+        "crates/iroha_core/src/sumeragi/pq_beacon.rs": (
+            "fn from_parent(", "fn accept(", "fn outcome(",
+        ),
+    },
     "Sumeragi.Durability": {
         "safety": (
             "const BLS_SIGNATURE_SUITE:", "const ML_DSA_SIGNATURE_SUITE:", "fn signature_suite(",

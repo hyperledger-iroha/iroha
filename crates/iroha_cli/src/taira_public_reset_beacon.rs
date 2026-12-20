@@ -633,8 +633,24 @@ fn require_new_ceremony(root: &Path, next: usize) -> Result<()> {
 }
 
 fn read_public<T: JsonDeserialize>(path: &Path, label: &str) -> Result<(T, Vec<u8>)> {
+    read_public_bounded(path, label, PUBLIC_LIMIT)
+}
+
+fn read_ceremony_json<T: JsonDeserialize>(path: &Path, label: &str) -> Result<(T, Vec<u8>)> {
+    read_public_bounded(
+        path,
+        label,
+        iroha_core::beacon::ceremony::MAX_GLOBAL_BEACON_CEREMONY_JSON_BYTES_V1 as u64,
+    )
+}
+
+fn read_public_bounded<T: JsonDeserialize>(
+    path: &Path,
+    label: &str,
+    limit: u64,
+) -> Result<(T, Vec<u8>)> {
     let (file, snapshot) = open_pinned_regular(path, label)?;
-    let bytes = read_pinned_bytes(path, label, file, &snapshot, PUBLIC_LIMIT)?;
+    let bytes = read_pinned_bytes(path, label, file, &snapshot, limit)?;
     Ok((
         json::from_slice(&bytes).wrap_err_with(|| format!("{label} is not exact native JSON"))?,
         bytes,
@@ -1082,7 +1098,7 @@ impl<R: ProcessRunner> OpenSshTransport<'_, R> {
             ceremony.join("public-bundle.json").into_os_string(),
         ]);
         self.run_beacon_native(assemble_args, Vec::new(), deadline)?;
-        let (bundle, bytes) = read_public::<PublicBundleV1>(
+        let (bundle, bytes) = read_ceremony_json::<PublicBundleV1>(
             &root.join("ceremony/public-bundle.json"),
             "beacon public bundle",
         )?;
@@ -1176,8 +1192,10 @@ fn validate_completed_ceremony(
 ) -> Result<PublicBundleV1> {
     let (completed, _) =
         read_public::<CompletedV1>(&root.join("complete.json"), "beacon completion")?;
-    let (bundle, bytes) =
-        read_public::<PublicBundleV1>(&root.join("ceremony/public-bundle.json"), "beacon bundle")?;
+    let (bundle, bytes) = read_ceremony_json::<PublicBundleV1>(
+        &root.join("ceremony/public-bundle.json"),
+        "beacon bundle",
+    )?;
     if completed.schema != "iroha.taira.public-reset.beacon-completed.v1"
         || completed.authorization_sha256 != authorization
         || completed.bundle_sha256 != sha256_hex(&bytes)
@@ -1224,7 +1242,7 @@ fn verify_native_install(
 ) -> Result<VerifiedInstall> {
     let bundle = validate_completed_ceremony(inventory, authorization, root)?;
     let bundle_path = root.join("ceremony/public-bundle.json");
-    let (_, before) = read_public::<PublicBundleV1>(&bundle_path, "beacon bundle")?;
+    let (_, before) = read_ceremony_json::<PublicBundleV1>(&bundle_path, "beacon bundle")?;
     let validator = &inventory.validators[0];
     verify_regular_hash(program, &artifact(&validator.artifacts, "iroha3d")?.sha256)?;
     let temporary = private_beacon_workdir(root, "native-bundle-check-")?;
@@ -1265,7 +1283,7 @@ fn verify_native_install(
     if !result.status.success() {
         return Err(eyre!("native beacon certificate/bundle validation failed"));
     }
-    let (instructions, _) = read_public::<Vec<iroha_data_model::isi::InstructionBox>>(
+    let (instructions, _) = read_ceremony_json::<Vec<iroha_data_model::isi::InstructionBox>>(
         &output,
         "native beacon instructions",
     )?;
@@ -1286,7 +1304,7 @@ fn verify_native_install(
         &inventory.beacon_bootstrap.request.authorization_roster,
     )
     .map_err(|_| eyre!("beacon install certificate has no exact native quorum"))?;
-    let (_, after) = read_public::<PublicBundleV1>(&bundle_path, "beacon bundle")?;
+    let (_, after) = read_ceremony_json::<PublicBundleV1>(&bundle_path, "beacon bundle")?;
     if before != after {
         return Err(eyre!("beacon bundle changed during native verification"));
     }

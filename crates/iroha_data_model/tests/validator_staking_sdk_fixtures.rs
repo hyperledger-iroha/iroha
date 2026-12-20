@@ -226,6 +226,7 @@ fn all_fixture_rows() -> Vec<(&'static str, Vec<u8>)> {
         preparation,
         credentials: Some(ValidatorCommitteeCredentialsV1 { beacon: installed }),
         readiness: Vec::new(),
+        pq_readiness: Vec::new(),
         outcome: Some(activation),
     };
     let staker = AccountId::new(key(0x71, Algorithm::Ed25519).public_key().clone());

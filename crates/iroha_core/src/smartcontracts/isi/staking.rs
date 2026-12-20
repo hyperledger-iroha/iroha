@@ -37,6 +37,7 @@ use iroha_data_model::{
         PublicLaneValidatorStatus, public_lane_unbonding_commitment,
     },
     prelude::AccountId,
+    sumeragi::epoch::ValidatorEpochAuthorizationV1,
 };
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::peer::PeerId;
@@ -943,11 +944,77 @@ fn retain_staking_attempt(state: &mut StateTransaction<'_, '_>, error: Attempt<E
     }
 }
 
+// A global registration, activation or rebind follows the incumbent and any
+// explicit, still-open governance order. A candidate cannot choose the suite.
+// Exits need the interval but admit no new key.
+fn authenticated_staking_epoch(
+    state: &impl crate::state::StateReadOnly,
+    execution_height: u64,
+    admission_peer: Option<&PeerId>,
+) -> Result<ValidatorEpochAuthorizationV1, Attempt<Error>> {
+    let fail = |message: String| Error::InvariantViolation(message.into());
+    let (generation, current) = crate::state::validator_committee::current_authority(state)
+        .map_err(|error| error.map_rejection(fail))?;
+    current
+        .validate_against_generation(&generation)
+        .map_err(|error| fail(error.to_string()))?;
+    if execution_height < current.first_height || execution_height > current.last_height {
+        return Err(fail(
+            "validator scheduling height lies outside the authenticated current interval".into(),
+        )
+        .into());
+    }
+    if let Some(peer) = admission_peer {
+        // The generation commitment above verifies a nonempty, single-suite
+        // roster in canonical order, including the exact key widths.
+        let suite = generation
+            .validators
+            .first()
+            .and_then(|validator| validator.public_key().try_algorithm().ok())
+            .ok_or_else(|| fail("authenticated validator signing suite is missing".into()))?;
+        let candidate = peer
+            .public_key()
+            .try_algorithm()
+            .map_err(|error| fail(error.to_string()))?;
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1001"))
+            && candidate != suite
+            && !crate::state::validator_committee::voting_upgrade(state.world())
+                .map_err(|error| error.map_rejection(fail))?
+                .is_some_and(|plan| {
+                    plan.admits_candidate(current.network_id, current.epoch, suite, candidate)
+                })
+        {
+            return Err(fail(
+                "global validator peer must use the authenticated incumbent signing suite or a scheduled upgrade".into(),
+            )
+            .into());
+        }
+    }
+    Ok(current)
+}
+
+fn ensure_staking_peer_suite(
+    state: &mut StateTransaction<'_, '_>,
+    lane_id: LaneId,
+    peer: &PeerId,
+) -> Result<(), Error> {
+    // Participant lanes have a separate Committee role. Original genesis
+    // establishes the first global generation and has no predecessor.
+    if lane_id == LaneId::SINGLE
+        && !(state._curr_block.is_genesis() && state.block_hashes.is_empty())
+    {
+        authenticated_staking_epoch(state, state.block_height(), Some(peer))
+            .map_err(|error| retain_staking_attempt(state, error))?;
+    }
+    Ok(())
+}
+
 fn validator_eligibility_height(
     state: &impl crate::state::StateReadOnly,
     lane_id: LaneId,
     execution_height: u64,
     key_ready_height: u64,
+    admission_peer: Option<&PeerId>,
 ) -> Result<u64, Attempt<Error>> {
     let fail = |message: String| Error::InvariantViolation(message.into());
     let parameters = state
@@ -962,15 +1029,8 @@ fn validator_eligibility_height(
     if lane_id != LaneId::SINGLE {
         return next_unfrozen_election_height(key_ready_height, length).map_err(Attempt::Rejected);
     }
-    let (generation, current) = crate::state::validator_committee::current_authority(state)
-        .map_err(|error| error.map_rejection(fail))?;
-    current
-        .validate_against_generation(&generation)
-        .map_err(|error| fail(error.to_string()))?;
-    if execution_height < current.first_height
-        || execution_height > current.last_height
-        || key_ready_height < execution_height
-    {
+    let current = authenticated_staking_epoch(state, execution_height, admission_peer)?;
+    if key_ready_height < execution_height {
         return Err(fail(
             "validator scheduling height lies outside the authenticated current interval".into(),
         )
@@ -1044,12 +1104,20 @@ fn validator_eligibility_height(
 fn scheduled_validator_eligibility_height(
     state_transaction: &StateTransaction<'_, '_>,
     lane_id: LaneId,
+    key_ready_height: u64,
+    admission_peer: Option<&PeerId>,
 ) -> Result<u64, Attempt<Error>> {
     let block_height = state_transaction.block_height();
     if state_transaction._curr_block.is_genesis() && state_transaction.block_hashes.is_empty() {
         return Ok(block_height);
     }
-    validator_eligibility_height(state_transaction, lane_id, block_height, block_height)
+    validator_eligibility_height(
+        state_transaction,
+        lane_id,
+        block_height,
+        key_ready_height,
+        admission_peer,
+    )
 }
 
 fn scheduled_validator_deactivation_height(
@@ -1060,7 +1128,7 @@ fn scheduled_validator_deactivation_height(
     // initial validator. It must not shorten an exit or pending unbond's
     // already-frozen voting and slashing obligation to the genesis height.
     let height = state_transaction.block_height();
-    validator_eligibility_height(state_transaction, lane_id, height, height)
+    validator_eligibility_height(state_transaction, lane_id, height, height, None)
 }
 
 fn schedule_validator_deactivation(
@@ -1147,6 +1215,67 @@ pub(crate) fn validator_election_eligible_at_height(
         && record.election_exit_height.is_none_or(|end| height < end)
 }
 
+/// Preserve the B−2 election cut during the one block where the PQ draw is
+/// public but the elected peers have not yet entered the boundary guard.
+/// Mandatory consensus penalties have a separate, parent-determined path.
+fn ensure_pq_opening_preserved(
+    world: &impl WorldReadOnly,
+    height: u64,
+    existing: &PublicLaneValidatorRecord,
+    replacement: &PublicLaneValidatorRecord,
+) -> Result<(), Error> {
+    use iroha_data_model::sumeragi::epoch::BeaconEpochBindingV1;
+
+    if existing.lane_id != LaneId::SINGLE {
+        return Ok(());
+    }
+    let Ok(scheduled) = world.consensus_schedule().ready(height) else {
+        // Genesis has no preceding schedule. Ordinary admission checks the
+        // authenticated scheduling interval before making any staking edit.
+        return Ok(());
+    };
+    let current = &scheduled.epoch.authorization;
+    if current.beacon != BeaconEpochBindingV1::PqV1
+        || height.checked_add(1) != Some(current.last_height)
+    {
+        return Ok(());
+    }
+    // A pending candidate may have been selected for E+2 at the cut. Do
+    // not let a peer rebind invalidate that selection before it is published.
+    if existing.deactivation_height.is_none()
+        && (existing.peer_id != replacement.peer_id
+            || existing.activation_height != replacement.activation_height
+            || existing.deactivation_height != replacement.deactivation_height)
+    {
+        return Err(Error::InvariantViolation(
+            "global validator binding is frozen during the PQ opening".into(),
+        ));
+    }
+    let Some(target) = current
+        .epoch
+        .checked_add(1)
+        .and_then(|epoch| world.validator_committee_transitions().get(&epoch))
+    else {
+        return Ok(());
+    };
+    // The existing E+1 attempt uses its own original floor, even after a
+    // policy update. Prevent both voluntary withdrawal below that floor and
+    // a discretionary top-up reversing an opening-block consensus penalty.
+    let floor = &target.preparation.eligibility.min_self_bond;
+    if (&existing.self_stake >= floor) != (&replacement.self_stake >= floor)
+        && target
+            .preparation
+            .committee
+            .iter()
+            .any(|seat| seat.validator == existing.peer_id)
+    {
+        return Err(Error::InvariantViolation(
+            "prepared seat self-bond floor is frozen during the PQ opening".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Preserve current and frozen peer bindings while allowing future candidate elections.
 fn ensure_frozen_validator_binding_preserved(
     state_transaction: &StateTransaction<'_, '_>,
@@ -1160,6 +1289,12 @@ fn ensure_frozen_validator_binding_preserved(
     else {
         return Ok(());
     };
+    ensure_pq_opening_preserved(
+        &state_transaction.world,
+        state_transaction.block_height(),
+        existing,
+        replacement,
+    )?;
     let immutable_binding_changed = replacement.peer_id != existing.peer_id
         || replacement.activation_height != existing.activation_height;
     if (has_global_committee_obligation(state_transaction, existing)
@@ -1421,19 +1556,13 @@ impl Execute for RegisterPublicLaneCandidate {
         };
         // Consent names one exact future tenure. It cannot authorize admission
         // after that election boundary, including after exit and custody release.
-        let activation_height = if state_transaction._curr_block.is_genesis()
-            && state_transaction.block_hashes.is_empty()
-        {
-            block_height
-        } else {
-            validator_eligibility_height(
-                state_transaction,
-                registration.lane_id,
-                block_height,
-                key_activation_height,
-            )
-            .map_err(|error| retain_staking_attempt(state_transaction, error))?
-        };
+        let activation_height = scheduled_validator_eligibility_height(
+            state_transaction,
+            registration.lane_id,
+            key_activation_height,
+            Some(&registration.peer_id),
+        )
+        .map_err(|error| retain_staking_attempt(state_transaction, error))?;
         if self.activation_height != activation_height {
             return Err(Error::InvariantViolation(
                 format!(
@@ -1443,13 +1572,13 @@ impl Execute for RegisterPublicLaneCandidate {
                 .into(),
             ));
         }
-        iroha_crypto::bls_normal_pop_verify(
+        iroha_crypto::consensus_pop_verify(
             registration.peer_id.public_key(),
             &self.proof_of_possession,
         )
         .map_err(|_| {
             Error::InvariantViolation(
-                "candidate has an invalid BLS-normal proof of possession".into(),
+                "candidate has an invalid consensus proof of possession".into(),
             )
         })?;
         let authorization = PublicLaneCandidateAuthorization::new(
@@ -1567,8 +1696,13 @@ fn register_public_lane_validator(
     // key that remains live from this boundary onward.
     let activation_height = match &candidate_admission {
         Some(candidate) => candidate.activation_height,
-        None => scheduled_validator_eligibility_height(state_transaction, registration.lane_id)
-            .map_err(|error| retain_staking_attempt(state_transaction, error))?,
+        None => scheduled_validator_eligibility_height(
+            state_transaction,
+            registration.lane_id,
+            state_transaction.block_height(),
+            Some(&registration.peer_id),
+        )
+        .map_err(|error| retain_staking_attempt(state_transaction, error))?,
     };
     if let Some(prepared) = candidate_admission
         .as_ref()
@@ -1867,6 +2001,7 @@ impl Execute for ActivatePublicLaneValidator {
         ensure_public_lane_validator_record_matches_key(&validator_key, validator_record)?;
         let validator_peer = validator_record.peer_id.clone();
         let activation_height = validator_record.activation_height;
+        ensure_staking_peer_suite(state_transaction, self.lane_id, &validator_peer)?;
         ensure_validator_peer_registered(
             state_transaction,
             self.lane_id,
@@ -1970,6 +2105,7 @@ impl Execute for RebindPublicLaneValidatorPeer {
             .cloned()
             .ok_or_else(|| Error::InvariantViolation("validator not registered".into()))?;
         ensure_public_lane_validator_record_matches_key(&validator_key, &record)?;
+        ensure_staking_peer_suite(state_transaction, self.lane_id, &self.peer_id)?;
         if record.peer_id == self.peer_id {
             verify_rebind_peer_consent(&self, state_transaction, &record)?;
             if matches!(
@@ -4173,6 +4309,16 @@ fn apply_slash_to_validator_inner(
     let obligated = validator_snapshot.lane_id == LaneId::SINGLE;
     schedule_validator_deactivation(&mut validator_update, deactivation_height, obligated)?;
     validator_update.status = slashed_status;
+    if monetary_plan.is_some() {
+        // A submitted slash can be timed by its author. Native consensus
+        // slashes are replayed from the parent even in the opening block.
+        ensure_pq_opening_preserved(
+            &state_transaction.world,
+            state_transaction.block_height(),
+            &validator_snapshot,
+            &validator_update,
+        )?;
+    }
     let movement = VerifiedStakingSlashDebit::new(
         lane_id,
         validator.clone(),
@@ -4954,6 +5100,14 @@ pub(crate) mod tests {
             Error::InvalidParameter(InvalidParameterError::SmartContract(msg))
                 if msg.contains("admin-managed")
         ));
+        // Activate all four members under the same mixed-lane genesis
+        // policy. A synthetic committed block cannot authorize H2 staking.
+        ActivatePublicLaneValidator {
+            lane_id: stake_lane,
+            validator: validator.clone(),
+        }
+        .execute(&validator, &mut stx)
+        .expect("stake-elected lane should allow activation");
         complete_staking_committee(&mut stx, stake_lane);
         stx.apply();
         assert_eq!(
@@ -4962,17 +5116,6 @@ pub(crate) mod tests {
             "first block height must start at 1 for snapshot"
         );
         state_block.commit_empty_block_for_testing().unwrap();
-        let block = new_block_with_height(2);
-        let mut activation_block = state.block(block.as_ref().header());
-        let mut activation_tx = activation_block.transaction_for_callback_testing();
-        ActivatePublicLaneValidator {
-            lane_id: stake_lane,
-            validator: validator.clone(),
-        }
-        .execute(&validator, &mut activation_tx)
-        .unwrap();
-        activation_tx.apply();
-        activation_block.commit_empty_block_for_testing().unwrap();
         let view = state.view();
         let roster = view
             .epoch_validator_peer_ids_for_testing(0)

@@ -64,19 +64,17 @@ fn stake_index_demand_compares_validator_totals_without_quantity_clones() {
 
 #[test]
 fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
-    // The configured capacity floor includes fixed headroom. Runtime admission
-    // accounts for the actual layouts retained by the selected rows.
     assert_eq!(
         std::mem::size_of::<PublicLaneStakeShareKey>()
             + std::mem::size_of::<IndexedValidatorStake>()
-            + 3 * (33 + std::mem::size_of::<AllocationCharge>())
             + 4 * std::mem::size_of::<AllocationCharge>()
             + 3 * std::mem::size_of::<usize>(),
         iroha_config::parameters::defaults::nexus::storage::CONSENSUS_STAKE_INDEX_MIN_BYTES,
-        "the configured stake-index capacity floor must remain unchanged"
+        "configured minimum must cover inline accounts and exact quantity magnitudes"
     );
     let first = stake_index_demand_account(0x11);
-    let second = stake_index_demand_account(0x22);
+    let pq = KeyPair::try_from_seed(vec![0x22; 32], Algorithm::MlDsa).unwrap();
+    let second = iroha_test_samples::sample_account_of(pq.public_key());
     let delegator = stake_index_demand_account(0x33);
     let mut rows = [
         stake_index_demand_row(LaneId::new(2), &first, &first),
@@ -89,8 +87,8 @@ fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
             .expect("canonical rows fit both groups");
     assert_eq!(demand.share_rows, 3);
     assert_eq!(demand.validator_groups, 2);
-    // Two inline AccountIds per key and one per group are already paid for
-    // by the three key slots and two group slots.
+    // Both account types occupy the same inline ID, already paid for by the
+    // key and group slots. Cloning one for admission allocates nothing.
     let allocations = crate::test_allocations::allocations_during(|| {
         for account in [&first, &second, &delegator] {
             let cloned = account.try_clone_for_admission().unwrap();

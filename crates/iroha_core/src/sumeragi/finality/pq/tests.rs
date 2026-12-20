@@ -47,6 +47,27 @@ pub(super) fn initialized(chain: &CertifiedTestChain, keys: &[KeyPair]) -> Sumer
 }
 
 #[test]
+fn suffix_receipt_uses_the_local_execution_decision_and_exact_height() {
+    let mut chain = fixture();
+    let genesis = initialized(&chain, &roster());
+    chain.commit(Vec::new());
+    chain.commit(Vec::new());
+    let view = chain.state().view();
+    let height = NonZeroUsize::new(2).unwrap();
+    let original = original_proof(&view, height, 2, &|| true).unwrap();
+    let receipt = execution_proof(&view, height, 2, &|| true).unwrap();
+    assert_eq!(receipt, original);
+    assert_eq!(
+        current_proof(&view, &genesis, height, 2, &|| true).unwrap(),
+        original
+    );
+    assert!(genesis.challenge(&receipt, None).is_ok());
+    assert!(execution_proof(&view, height, 3, &|| true).is_err());
+    assert!(execution_proof(&view, NonZeroUsize::MIN, 1, &|| true).is_err());
+    assert!(execution_proof(&view, height, 2, &|| false).is_err());
+}
+
+#[test]
 fn local_quorum_matches_the_original_execution_and_refuses_regression_after_restart() {
     let root = tempfile::tempdir().unwrap();
     let mut chain = fixture();

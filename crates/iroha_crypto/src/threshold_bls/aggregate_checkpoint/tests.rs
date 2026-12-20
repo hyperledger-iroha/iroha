@@ -92,6 +92,55 @@ fn erased(bank: &PreparedDkgAggregateCheckpointV1<BeaconPurpose>) {
     }
 }
 
+#[cfg(feature = "pqc")]
+#[test]
+fn mldsa_lifecycle_binds_aggregate_checkpoint_and_restores_without_allocations() {
+    let fixture = fixture(4);
+    let identity = KeyPair::try_from_seed(vec![0xa3; 32], Algorithm::MlDsa).unwrap();
+    let mut binding = fixture.binding;
+    binding.lifecycle_key_hash =
+        DkgCheckpointBindingV1::lifecycle_key_digest(identity.public_key()).unwrap();
+    let pool = AllocationBudget::new(2 * 1024 * 1024);
+    let mut bank = PreparedDkgAggregateCheckpointV1::new(&fixture.parameters, 4, &pool).unwrap();
+    let mut recovery =
+        PreparedDkgAggregateCheckpointV1::new(&fixture.parameters, 4, &pool).unwrap();
+    warm_nonce();
+    pool.set_limit_bytes(0);
+    without_allocations(|| {
+        bank.produce_original(&binding, &identity, &fixture.transcript, || {
+            AdaptiveThresholdBlsSecretShare::from_dealer_shares(
+                &fixture.transcript,
+                &fixture.shares,
+            )
+        })
+        .unwrap();
+        assert!(matches!(
+            bank.encrypted_record_for(&binding, &fixture.signer, &fixture.transcript),
+            Err(DkgCheckpointErrorV1::Binding)
+        ));
+        let encrypted = bank
+            .encrypted_record_for(&binding, &identity, &fixture.transcript)
+            .unwrap();
+        recovery
+            .restore(
+                encrypted,
+                &binding,
+                &identity,
+                &fixture.transcript,
+                norito::canonical_decode_limits(encrypted.len()),
+            )
+            .unwrap();
+        let expected = bank.take_original_aggregate().unwrap();
+        let actual = recovery.take_original_aggregate().unwrap();
+        assert_eq!(
+            expected.components_for_runtime_custody(),
+            actual.components_for_runtime_custody()
+        );
+    });
+    erased(&bank);
+    erased(&recovery);
+}
+
 #[test]
 fn original_aggregate_file_restart_preserves_exact_scalar_and_cipher_at_four_and_thirty_one() {
     for n in [4, 31] {

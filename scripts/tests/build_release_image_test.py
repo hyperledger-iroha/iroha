@@ -74,6 +74,8 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, str, Path, str, Path]:
     for name in (
         "iroha3d",
         "iroha3d_taira",
+        "iroha3d_pq",
+        "iroha-stock",
         "sorafs_governance_dag",
         "iroha",
         "kagami",
@@ -99,6 +101,10 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, str, Path, str, Path]:
         "    raise SystemExit(0)\n"
         "if args[:2] != ['buildx', 'build']:\n"
         "    raise SystemExit(91)\n"
+        "names = next(arg for arg in args if arg.startswith('BINARIES=')).split('=', 1)[1].split()\n"
+        "staged = pathlib.Path(args[-1]) / 'dist' / 'docker-bin'\n"
+        "assert sorted(path.name for path in staged.iterdir()) == sorted(names)\n"
+        "assert all(os.access(staged / name, os.X_OK) for name in names)\n"
         "output = args[args.index('--output') + 1]\n"
         "fields = dict(item.split('=', 1) for item in output.split(','))\n"
         "root = pathlib.Path(fields['dest'])\n"
@@ -135,9 +141,14 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path, str, Path, str, Path]:
 
 
 def _authenticated_prebuilt(
-    binaries: Path, *, destination: Path, commit: str, source_root: Path
+    binaries: Path,
+    *,
+    destination: Path,
+    commit: str,
+    source_root: Path,
+    inventory: dict[str, str] | None = None,
 ) -> tuple[Path, str]:
-    package_by_binary = {
+    package_by_binary = inventory if inventory is not None else {
         "iroha3d": "irohad",
         "iroha3d_taira": "irohad",
         "sorafs_governance_dag": "irohad",
@@ -209,6 +220,7 @@ def _run(
     buildx_version: str = BUILDX_VERSION,
     builder_inspect_sha256: str = BUILDER_INSPECT_SHA256,
     extra_env: dict[str, str] | None = None,
+    inventory: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     output.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
@@ -231,10 +243,12 @@ def _run(
         destination=output.with_name(f".{output.name}-prebuilt"),
         commit=commit,
         source_root=source_root,
+        inventory=inventory,
     )
     return subprocess.run(
         [
             str(source_root / "scripts/build_release_image.sh"),
+            *(["--binaries", " ".join(inventory)] if inventory is not None else []),
             "--source-commit",
             commit,
             "--source-date-epoch",
@@ -385,6 +399,41 @@ def test_image_replay_is_byte_identical_and_oci_archive_is_normalized(
             "BINARIES=iroha3d iroha3d_taira sorafs_governance_dag iroha kagami "
             "attachment_sanitizer sorafs_external_software_signer"
         ) in call
+
+
+@pytest.mark.parametrize("wrong_package", [None, "iroha3d_pq", "iroha-stock"])
+def test_optional_stock_inventory_requires_exact_prebuilt_packages(
+    tmp_path: Path, wrong_package: str | None
+) -> None:
+    inventory = {
+        "iroha3d": "irohad",
+        "sorafs_external_software_signer": "irohad",
+        "iroha3d_pq": "irohad",
+        "iroha-stock": "iroha_cli",
+    }
+    if wrong_package:
+        inventory[wrong_package] = (
+            "iroha_cli" if wrong_package == "iroha3d_pq" else "irohad"
+        )
+    output = tmp_path / "out"
+    binaries, docker, docker_digest, buildx, buildx_digest, log = _fixture(tmp_path)
+    result = _run(
+        output, binaries, docker, docker_digest, buildx, buildx_digest, log,
+        inventory=inventory,
+    )
+    files = _outputs(output)
+    if wrong_package:
+        assert result.returncode != 0
+        assert f"package does not match binary {wrong_package}" in result.stderr
+        assert not files["archive"].exists()
+        return
+    assert result.returncode == 0, result.stderr
+    manifest = json.loads(files["manifest"].read_text(encoding="utf-8"))
+    assert manifest["binaries"] == list(inventory)
+    calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    builds = [args for args in calls if args[:2] == ["buildx", "build"]]
+    assert len(builds) == 1
+    assert "BINARIES=" + " ".join(inventory) in builds[0]
 
 
 @pytest.mark.parametrize("dockerfile", ["Dockerfile", "Dockerfile.cross"])
@@ -658,6 +707,7 @@ def _dockerfile_build_inventory(config_profile: str, binaries: str) -> subproces
     (
         ("single", "iroha kagami", "iroha3d iroha kagami"),
         ("nexus", "iroha", "iroha3d iroha"),
+        ("nexus", "iroha3d iroha3d_pq iroha-stock", "iroha3d iroha3d_pq iroha-stock"),
         ("taira", "iroha kagami", "iroha3d_taira iroha kagami"),
         ("single", "iroha3d_taira iroha iroha", "iroha3d iroha3d_taira iroha"),
         ("taira", "iroha3d iroha3d_taira", "iroha3d_taira iroha3d"),

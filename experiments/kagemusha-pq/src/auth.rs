@@ -23,23 +23,35 @@ pub enum Domain {
     Credit,
     /// Holder requests redemption.
     Redemption,
-    /// Sign one recursively committed state head.
-    Head,
+    /// Approve an owner’s complete ordered prefix of recursively committed heads.
+    OwnerPrefix,
+    /// Authorize a wallet tree for recursive event intents only.
+    Delegation,
 }
 
 /// Hash the suite and role labels, then the field count and length-prefixed fields.
 /// All counts and byte lengths are unsigned 64-bit big-endian integers.
-fn digest(domain: Domain, parts: &[&[u8]]) -> [u8; 48] {
+pub(crate) fn digest(domain: Domain, parts: &[&[u8]]) -> [u8; 48] {
+    transcript(b"IROHA-KAGEMUSHA-PQ-MLDSA65-SHA384-V1\0", domain, parts)
+}
+
+/// Hash every unsigned field including the active prefix and exact proof.
+pub(crate) fn binding(domain: Domain, fields: &[&[u8]]) -> [u8; 48] {
+    transcript(b"IROHA-KAGEMUSHA-PQ-FRAME-SHA384-V1\0", domain, fields)
+}
+
+fn transcript(label: &[u8], domain: Domain, parts: &[&[u8]]) -> [u8; 48] {
     let role: &[u8] = match domain {
         Domain::Grant => b"GRANT\0",
         Domain::Request => b"REQUEST\0",
         Domain::Payment => b"PAYMENT\0",
         Domain::Credit => b"CREDIT\0",
         Domain::Redemption => b"REDEMPTION\0",
-        Domain::Head => b"HEAD\0",
+        Domain::OwnerPrefix => b"OWNER-PREFIX\0",
+        Domain::Delegation => b"OWNER-EVENT-INTENT-TREE\0",
     };
     let mut hash = Sha384::new();
-    hash.update(b"IROHA-KAGEMUSHA-PQ-MLDSA65-SHA384-V1\0");
+    hash.update(label);
     hash.update(role);
     hash.update((parts.len() as u64).to_be_bytes());
     for part in parts {
@@ -74,6 +86,20 @@ impl Key {
             .map_err(|_| anyhow!("ML-DSA signing failed"))?;
         Ok(signature.encode().to_vec())
     }
+}
+
+/// Authorize the exact frame and its active owner prefix in one
+/// signature. The complete body is hashed before appending the signature.
+pub(crate) fn sign_bound(key: &Key, domain: Domain, fields: &[&[u8]]) -> Result<Vec<u8>> {
+    let count = match domain {
+        Domain::Payment | Domain::Credit => 3,
+        Domain::Redemption => 4,
+        _ => anyhow::bail!("unexpected bound role"),
+    };
+    ensure!(fields.len() == count, "wrong bound field count");
+    let prefix = fields[count - 1];
+    ensure!(prefix.len() == 48, "wrong prefix commitment length");
+    key.sign(domain, &[prefix, &binding(domain, fields)])
 }
 
 /// Verify one signature against an independently selected public key and exact fields.
@@ -114,6 +140,32 @@ mod tests {
     }
 
     #[test]
+    fn bound_signature_authenticates_both_projections() -> Result<()> {
+        let key = Key::generate()?;
+        let public = key.public_key();
+        let mut blob = [7; 48];
+        let domain = Domain::Payment;
+        let fields: &[&[u8]] = &[&[5; 48], b"proof", &blob];
+        let bound = binding(domain, fields);
+        assert_ne!(bound, digest(domain, fields));
+        assert_ne!(bound, binding(Domain::Credit, fields));
+        assert_ne!(bound, binding(domain, &[&[5; 48], b"pro", b"of", &blob]));
+        let sig = sign_bound(&key, domain, fields)?;
+        verify(&public, domain, &[&blob[..48], &bound], &sig)?;
+        assert!(verify(&public, domain, fields, &sig).is_err());
+        assert!(verify(&public, domain, &[&[0; 48], &bound], &sig).is_err());
+        assert!(sign_bound(&key, Domain::Request, fields).is_err());
+        assert!(sign_bound(&key, Domain::Delegation, fields).is_err());
+        assert!(sign_bound(&key, Domain::Redemption, fields).is_err());
+        assert!(sign_bound(&key, domain, &[&[5; 48], b"proof", &blob[..47]]).is_err());
+        assert!(sign_bound(&key, domain, &[&[5; 48], b"proof", &[7; 49]]).is_err());
+        blob[47] ^= 1;
+        let changed = binding(domain, &[&[5; 48], b"proof", &blob]);
+        assert!(verify(&public, domain, &[&blob[..48], &changed], &sig).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn each_operation_authenticates_only_its_own_role() -> Result<()> {
         let key = Key::generate()?;
         let public = key.public_key();
@@ -123,7 +175,8 @@ mod tests {
             Domain::Payment,
             Domain::Credit,
             Domain::Redemption,
-            Domain::Head,
+            Domain::OwnerPrefix,
+            Domain::Delegation,
         ];
         let fields: &[&[u8]] = &[b"serial", b"balance"];
         for role in roles {

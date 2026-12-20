@@ -194,6 +194,13 @@ explicit local-unit manifest can be loaded. Loading rechecks current consumed
 inputs and code before making an immutable native snapshot. No test is skipped
 when source, receipt, native or export checks fail.
 
+On an overloaded development host, set `NODE_ENV=test` and
+`IROHA_JS_LOCAL_UNIT_SLOW_VERIFY=1` for an individual test invocation to
+allow up to 900 seconds for the first local-unit verification instead of
+180 seconds. The same verifier must complete and authenticate every input.
+This setting has no effect on installed packages, transaction freshness,
+signing deadlines or the release verifier.
+
 This artifact has only host Debug local-unit scope. Package publication,
 `prepack`, Release/deploy and installed native qualification retain the strict
 V4 provenance path below and do not admit its local-unit manifest.
@@ -1366,12 +1373,21 @@ Other typed frame APIs continue to enforce their current-layout contracts.
 
 Bare transfer payloads have no header: pass `{ layout: "dense" }` explicitly as
 the final options argument to `buildBrowserTransferPayload`,
-`browserTransactionPayloadHashHex` and `validateBrowserTransferSignable` (after
+`browserTransactionPayloadHashHex`, `browserTransactionIntentHashHex` and
+`validateBrowserTransferSignable` (after
 its constraints argument). Pass `{ layout: "dense", format: "bare" }` to
 `finalizeBrowserSignedTransaction` and `browserSignedTransactionHashHex` for an
 offline bare signed archive. Sign the dense payload's hash. Dense has no governed
 versioned submission mapping; these archives must not be submitted as current
 version-1 transactions. Omitting options preserves the current versioned output.
+
+Use `browserTransactionIntentHashHex(payloadBytes, networkPrefix)` to bind an
+unsigned, locally reviewed account payload to the external transaction ID
+expected in a receipt. This includes the external entrypoint encoding. Sign
+only the digest from `browserTransactionPayloadHashHex`. Neither hash function
+validates the fields, proves that a signature was made or establishes that a
+block executed the transaction. Check the exact payload against the review
+and verify the execution receipt independently.
 
 Transfer serialization, validation and hashing are JavaScript; account/address
 admission still requires the verified native owner. Native instruction codecs and
@@ -6393,7 +6409,49 @@ const approved = await approveStockSettlementV1(payloadBytes, walletPins, {
 });
 ```
 
-Use `verifyNativeStockFinalityV1` in the wallet's read method. Supply
+For a live mirror, create a native history from wallet pins. The mirror
+provides only bounded pages and observations. Use an isolated reader for
+each operation. For example, a wallet handling a settlement can use
+
+```js
+import { createNativeStockHistoryV1 } from "@iroha/iroha-js/stock-settlement";
+
+const history = createNativeStockHistoryV1({ policyBytes, networkId, networkPrefix, previous });
+async function catchUp(reader, through) {
+  // The transport checks the decimal height, response bounds, deadline and page budget.
+  while (BigInt(reader.height) < BigInt(through)) {
+    const first = String(BigInt(reader.height) + 1n);
+    const pageBytes = await mirror.history(first, through);
+    reader.advance({ pageBytes, through });
+  }
+  if (reader.height !== through) throw new Error("Inconsistent Stock history");
+}
+
+const row = await mirror.observation(sessionId);
+await catchUp(history, row.height);
+const source = history.review({ observationBytes: row.bytes, sessionId });
+await wallet.requireFreshAndPersist(source);
+// Keep history private to this pending approval. After signing and submission,
+// obtain the hash from the signed local transaction.
+const execution = history.fork();
+const result = await mirror.execution(sessionId, transactionHashHex);
+await catchUp(execution, result.height);
+const receipt = execution.receipt({
+  observationBytes: result.bytes, sessionId, transactionHashHex, opening: false,
+});
+await wallet.persistExecution(receipt);
+```
+
+The wallet and mirror objects above represent application adapters. Only
+expose a review after checking freshness and persisting the position under
+unchanged pins. A fresh Open transaction has no prior review. Use
+`opening: true` on a reader without a pending approval. To reuse a prefix,
+fork it, call `clearReview()` on the fork, and scope it to the exact policy,
+network and saved position. A restart requires replay from pinned genesis.
+The native handle cannot be serialized. See the
+[frame and HTTP contract](../../docs/source/stock_replay.md#public-history-and-wallet-receipts).
+
+For a bounded archive use `verifyNativeStockFinalityV1`. Supply
 wallet-provisioned `policyBytes`, the selected `networkId`, `networkPrefix`,
 `sessionId`, and the wallet's last authenticated `previous` position.
 Only `evidenceBytes` can come from a mirror. Enforce a local freshness

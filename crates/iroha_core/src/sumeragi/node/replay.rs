@@ -11,6 +11,7 @@ use crate::{
     execution_attempt::ExecutionAttemptError as Attempt,
     kura::Kura,
     state::{IsolatedReplayStateError, LaneLifecycleError, World, WorldConstructionError},
+    sumeragi::pq_beacon::ReplaySources,
 };
 use iroha_config::parameters::actual as config;
 use iroha_data_model::Registrable as _;
@@ -29,6 +30,9 @@ pub enum NativeReplaySeedError {
     /// A restored-State seed requires a State restored at a positive height.
     #[error("restored replay seed requires a State restored from a snapshot")]
     NotRestored,
+    /// Original public evidence directory ownership changed during startup.
+    #[error("cannot retain public PQ beacon sources: {0}")]
+    BeaconSource(#[from] io::Error),
 }
 
 /// Original pre-genesis input identity and public policy snapshots.
@@ -37,6 +41,7 @@ pub enum NativeReplaySeedError {
 /// are retained. Live source Kura is used only by canonical readers.
 pub struct NativeReplaySeed {
     source: Arc<Kura>,
+    beacon: Option<ReplaySources>,
     budget: iroha_allocation::AllocationBudget,
     chain: iroha_model_base::chain::ChainId,
     network: iroha_data_model::NetworkId,
@@ -60,7 +65,7 @@ impl NativeReplaySeed {
     /// this exact configured security identity. No current World is copied.
     ///
     /// # Errors
-    /// A nonempty/restored State or original State-view refusal.
+    /// A nonempty/restored State, original State-view refusal or stale public beacon source.
     pub fn capture(
         state: &State,
         kura_config: config::Kura,
@@ -75,7 +80,7 @@ impl NativeReplaySeed {
             return Err(NativeReplaySeedError::NotEmpty);
         }
         drop(view);
-        Ok(Self::from_state(
+        Self::from_state(
             state,
             kura_config,
             genesis_account,
@@ -83,7 +88,7 @@ impl NativeReplaySeed {
             state.nexus_snapshot(),
             state.lane_manifests.read().clone(),
             state.lane_compliance_engine(),
-        ))
+        )
     }
 
     /// Capture the original pre-genesis inputs for a State restored from a snapshot (E56).
@@ -94,7 +99,8 @@ impl NativeReplaySeed {
     /// State installs before genesis, which the isolated replay starts from again.
     ///
     /// # Errors
-    /// A State not restored at a positive height, or an original State-view refusal.
+    /// A State not restored at a positive height, original State-view refusal or stale
+    /// public beacon source.
     pub fn capture_restored(
         state: &State,
         kura_config: config::Kura,
@@ -109,7 +115,7 @@ impl NativeReplaySeed {
             return Err(NativeReplaySeedError::NotRestored);
         }
         drop(view);
-        Ok(Self::from_state(
+        Self::from_state(
             state,
             kura_config,
             genesis_account,
@@ -117,7 +123,7 @@ impl NativeReplaySeed {
             nexus,
             manifests,
             compliance,
-        ))
+        )
     }
 
     fn from_state(
@@ -128,9 +134,10 @@ impl NativeReplaySeed {
         nexus: config::Nexus,
         manifests: crate::governance::manifest::LaneManifestRegistryHandle,
         compliance: Option<Arc<crate::compliance::LaneComplianceEngine>>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, NativeReplaySeedError> {
+        Ok(Self {
             source: state.kura_handle(),
+            beacon: ReplaySources::capture(state)?,
             budget: state.ivm_execution_budget(),
             chain: state.chain_id_ref().clone(),
             network: *state.network_id_ref(),
@@ -147,7 +154,7 @@ impl NativeReplaySeed {
             content: state.content.clone(),
             manifests,
             compliance,
-        }
+        })
     }
 
     pub(crate) fn belongs_to(&self, state: &State) -> bool {
@@ -335,14 +342,17 @@ impl NativeReplaySeed {
         state.prepare_configured_primary_geometry_anchor(&self.nexus.configured_lane_catalog)?;
         state.restore_kura_lane_segments_before_startup_replay()?;
         state.set_nexus_from_config(self.nexus.clone())?;
+        if let Some(beacon) = &self.beacon {
+            beacon.attach(&state).map_err(Attempt::Rejected)?;
+        }
         // Canonical H0 geometry must be authenticated and provisioned while this
         // temporary destination still has no durable blocks. A stored H1 makes
         // missing physical geometry a corruption error, just as on ordinary startup.
         // Only now does the canonical store retain the exact pinned signed genesis;
         // no original source destination is ever opened for writing.
         state.kura().store_block(genesis.clone())?;
-        // The new State's tiered backend is disabled and has no configured external
-        // paths; no live tiered directory, signer, runtime or query route is attached.
+        // The public beacon sources are read-only. No live tiered directory,
+        // signer, runtime or query route is attached.
         Ok(Arc::new(state))
     }
 }

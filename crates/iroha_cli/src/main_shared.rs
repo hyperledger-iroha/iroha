@@ -38,6 +38,8 @@ mod sccp;
 mod soracloud;
 mod space_directory;
 mod staking;
+/// Stock validator and public mirror operations.
+pub mod stock_operator;
 mod subscriptions;
 mod sumeragi;
 mod taira;
@@ -1299,7 +1301,7 @@ mod tools {
         /// Account address helpers (canonical I105 conversions)
         #[command(subcommand)]
         Address(crate::address::Command),
-        /// Cryptography helpers (SM2/SM3/SM4)
+        /// Account signing policy and SM2/SM3/SM4 helpers
         #[command(subcommand)]
         Crypto(crate::crypto::Command),
         /// IVM/ABI helpers (e.g., compute ABI hash)

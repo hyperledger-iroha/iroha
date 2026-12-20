@@ -33,28 +33,39 @@ use super::{
 pub const GLOBAL_BEACON_PARTIAL_SIGNER_SLOT_WIRE_ID_V1: u16 = 59;
 /// Sole first-release consensus-threshold credential and inventory version.
 pub const CONSENSUS_THRESHOLD_CREDENTIAL_VERSION_V1: u16 = 1;
-/// Maximum canonical byte length of one consensus-threshold credential.
-pub const MAX_CONSENSUS_THRESHOLD_CREDENTIAL_BYTES_V1: usize = 16 * 1024 * 1024;
+/// Bound one canonical inventory, including an active and a pending full
+/// ML-DSA-authenticated transcript. The session-count limit applies as well.
+pub const MAX_CONSENSUS_THRESHOLD_CREDENTIAL_BYTES_V1: usize =
+    2 * crate::state::THRESHOLD_KEY_LIFECYCLE_PUBLIC_STATE_MAX_BYTES_V1;
 /// Maximum number of key sessions carried by one consensus-threshold credential.
 pub const MAX_CONSENSUS_THRESHOLD_CREDENTIAL_SESSIONS_V1: usize = 64;
 /// Bounded decode limits for one consensus-threshold credential of `len` encoded bytes.
 ///
-/// Sequence length and nesting depth are fixed by the credential layout. Total
-/// elements and allocation follow Norito's canonical per-length bounds: a
-/// signed all-edge DKG transcript decodes to far more than it encodes (two
-/// 31-seat sessions encode to 3.8 MB and allocate 48–64 MiB and 2–4 million
-/// elements), so a fixed budget rejects valid large committees, while a
-/// per-length budget keeps a small input from reserving a large one.
+/// Sequence length and nesting depth are fixed by the credential layout.
+/// Two 31-seat BLS-authenticated transcripts encode to 3.8 MB and allocate
+/// 48–64 MiB. Preserve the same 16x headroom for bounded larger inventories
+/// once the canonical extra-allocation ceiling is reached. An enclosing
+/// decoder or allocation scope can still refuse the request.
 /// [`decode_consensus_threshold_credential_v1`] rejects credentials above
 /// [`MAX_CONSENSUS_THRESHOLD_CREDENTIAL_BYTES_V1`] before decoding.
 #[must_use]
 pub const fn consensus_threshold_credential_decode_limits_v1(len: usize) -> DecodeLimits {
+    let len = if len > MAX_CONSENSUS_THRESHOLD_CREDENTIAL_BYTES_V1 {
+        MAX_CONSENSUS_THRESHOLD_CREDENTIAL_BYTES_V1
+    } else {
+        len
+    };
     let canonical = norito::canonical_decode_limits(len);
+    let inventory = len * 16;
     DecodeLimits::new(
         16_384,
         canonical.max_field_bytes(),
         canonical.max_total_elements(),
-        canonical.max_total_allocated_bytes(),
+        if inventory > canonical.max_total_allocated_bytes() {
+            inventory
+        } else {
+            canonical.max_total_allocated_bytes()
+        },
         64,
     )
 }

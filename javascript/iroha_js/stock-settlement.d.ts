@@ -235,39 +235,6 @@ export function verifyNativeStockFinalityV1(input: {
   readonly sessionRecordBytes: Uint8Array;
 };
 
-/** Page-by-page verification from the wallet's pinned policy. Heights are decimal strings. */
-export interface NativeStockHistoryV1 {
-  /** Starts at "0" even when the wallet requires a previous position. */
-  readonly height: string;
-  /** Create an independent reader for tentative progress. */
-  fork(): NativeStockHistoryV1;
-  clearReview(): void;
-  advance(input: { readonly pageBytes: Uint8Array; readonly through: string }): string;
-  review(input: {
-    readonly observationBytes: Uint8Array;
-    readonly sessionId: string;
-  }): ReturnType<typeof verifyNativeStockFinalityV1>;
-  receipt(input: {
-    readonly observationBytes: Uint8Array;
-    readonly sessionId: string;
-    readonly transactionHashHex: string;
-    readonly opening: boolean;
-  }): ReturnType<typeof verifyNativeStockFinalityV1>;
-}
-
-/** Start a native reader. A retained position sets a lower bound on acceptable observations. */
-export function createNativeStockHistoryV1(input: Pick<
-  Parameters<typeof verifyNativeStockFinalityV1>[0],
-  "networkId" | "networkPrefix" | "policyBytes" | "previous"
->): NativeStockHistoryV1;
-
-/** Split an archive into unverified transport frames with 1 to 256 decisions per page. */
-export function splitNativeStockEvidenceV1(evidenceBytes: Uint8Array, maxDecisions: number): {
-  readonly height: string;
-  readonly pages: readonly Uint8Array[];
-  readonly observationBytes: Uint8Array;
-};
-
 /** The evidence must end at the signed transaction's execution height.
  * Retain both the approval evidence and the locally calculated transaction hash.
  */
@@ -284,11 +251,49 @@ export function verifyNativeStockOpenReceiptV1(input:
   Parameters<typeof verifyNativeStockFinalityV1>[0] & { readonly transactionHashHex: string }
 ): ReturnType<typeof verifyNativeStockFinalityV1>;
 
+/** Process-local verification state. An empty reader or genesis alone cannot authorize a review. */
+export interface StockHistoryReaderV1 {
+  /** Inclusive local witness interval, independent of current replay progress. */
+  readonly firstHeight: string;
+  readonly lastHeight: string;
+  readonly height: string;
+  /** Accept 1–256 contiguous decisions in a bounded frame, never beyond through. */
+  advance(input: { readonly pageBytes: Uint8Array; readonly through: string }): string;
+  review(input: {
+    readonly observationBytes: Uint8Array;
+    readonly sessionId: string;
+  }): ReturnType<typeof verifyNativeStockFinalityV1>;
+  receipt(input: {
+    readonly observationBytes: Uint8Array;
+    readonly sessionId: string;
+    readonly transactionHashHex: string;
+    readonly opening: boolean;
+  }): ReturnType<typeof verifyNativeStockFinalityV1>;
+  /** Isolate speculative reads, including any pending review. */
+  fork(): StockHistoryReaderV1;
+  clearReview(): void;
+}
+
+/** Start at pinned genesis. A supplied position must be reproduced by the verified history. */
+export function createNativeStockHistoryV1(input: {
+  readonly policyBytes: Uint8Array;
+  readonly networkId: NetworkId;
+  readonly networkPrefix: number;
+  readonly previous?: StockPositionV1;
+}): StockHistoryReaderV1;
+
+/** Repack a bounded offline archive. All returned frames still require verification. */
+export function splitNativeStockEvidenceV1(evidenceBytes: Uint8Array, maxDecisions: number): {
+  readonly pages: readonly Uint8Array[];
+  readonly observationBytes: Uint8Array;
+  readonly height: string;
+};
+
 /** Decode a single fee-bound entry instruction. Wallet policy must approve all returned terms. */
 export function inspectStockEntryPayloadV1(
   signable: import("./transaction-codec.js").ValidatedBrowserTransactionSignable,
   assetDefinitionId: string, maxAmount: string,
-  operation: "OpenGameSessionV1" | "JoinGameSessionV1" | "StartGameSessionV1" | "CommitGameCheckpointV1",
+  operation: "OpenGameSessionV1" | "JoinGameSessionV1" | "StartGameSessionV1" | "CommitGameCheckpointV1" | StockRecoveryOperationV1,
 ): { body: unknown; creationTimeMs: bigint; ttlMs: bigint | null };
 
 /** Validate and project a paid public lobby or initial playing state. Does not establish finality. */
@@ -309,3 +314,18 @@ export function inspectNativeStockLobbyV1(sessionRecordBytes: Uint8Array, networ
 export function verifyNativeStockCheckpointV1(
   sessionRecordBytes: Uint8Array, checkpointBytes: Uint8Array, networkPrefix: number,
 ): { readonly terminalTick: number; readonly winnerSlots: readonly number[] };
+
+
+export type StockRecoveryOperationV1 = "ChallengeGameSessionV1" | "ExpireGameSessionV1"
+  | "CommitGameInputsV1" | "RevealGameInputsV1" | "AdvanceGameDeadlineV1";
+
+/** Verify an exact recovery instruction against the authenticated source and height. */
+export function inspectNativeStockRecoveryV1(
+  sessionRecordBytes: Uint8Array, operation: StockRecoveryOperationV1, instructionBytes: Uint8Array,
+  height: string, networkPrefix: number,
+): Omit<ReturnType<typeof inspectNativeStockLobbyV1>, "phase"> & {
+  readonly phase: "lobby" | "playing" | "selecting_checkpoint" | "forced_commit" | "forced_reveal";
+  readonly epoch: string;
+  readonly nextTick: number;
+  readonly missingSlots: readonly number[];
+};

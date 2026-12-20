@@ -484,7 +484,7 @@
   },
   "ParliamentUpgrade.SnapshotCutsSource": {
     "crates/iroha_core/src/state.rs::pub fn try_block_and_revert(": "10e7b3c8ee8adf3f334f62dd06966630bb66b06b05a7aead83dfffa21802d271",
-    "crates/iroha_core/src/state/deserialize_world.rs::fn build_state(": "34e84bda45da6cabf376744bdc35b0705aac51d94e9e2f95e96b35c6efddb9a9",
+    "crates/iroha_core/src/state/deserialize_world.rs::fn build_state(": "0b4aeba4397e334ada013b7652ca7af21d74f0dc7f9dc0ff6db63043ad57421e",
     "crates/iroha_core/src/state/deserialize_world.rs::pub(crate) fn validate_parliament_anonymous_tables(": "66e436cb916002d4353f2628fcac81397f4c4ee7ccfabd78077e110aa76b0b6b",
     "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(super) fn validate_runtime_enactment_blocks(": "21b07c6204e6e91f7adc4dedbf52742d06a6db2177b1ab1b83dab89bc808c2c3",
     "crates/iroha_data_model/src/governance/anonymous_ballot/runtime_enactment.rs::pub fn validate_ordered(": "24b1798c124b976c377fae76e3e8ac1fb07fbf1c8fd008462d29032aa956257d"

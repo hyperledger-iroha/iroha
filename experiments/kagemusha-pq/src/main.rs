@@ -1,10 +1,10 @@
 //! Local proof runner. All keys are generated in RAM. Only public records leave the process.
 use anyhow::{Context, Result, bail, ensure};
 use kagemusha_pq_recursive::{
-    Engine, Identity, Key, Settlement, Wallet,
+    Engine, Identity, Key, MAX_SETUP, Settlement, Verifier, Wallet,
     grant::{self, AuthoritySet, Grant},
 };
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 use std::{
     env,
     fs::{self, File},
@@ -86,14 +86,26 @@ fn run(engine: &Engine, dir: Option<&Path>) -> Result<()> {
     ];
     let public = keys.each_ref().map(Key::public_key);
     let pins = AuthoritySet::new(public)?;
-    let [alice, bob, c, d] = [
+    let [mut alice, mut bob, mut c, mut d] = [
         Identity::generate()?,
         Identity::generate()?,
         Identity::generate()?,
         Identity::generate()?,
     ];
-    let entries = [alice.entry(100), bob.entry(0), c.entry(0), d.entry(0)];
     let bytes = timed("issue", || {
+        let pin = engine.key_id();
+        let roster = [
+            alice.enrollment(100),
+            bob.enrollment(0),
+            c.enrollment(0),
+            d.enrollment(0),
+        ];
+        let entries = [
+            alice.entry(&pins, scope(), pin, 0, &roster)?,
+            bob.entry(&pins, scope(), pin, 1, &roster)?,
+            c.entry(&pins, scope(), pin, 2, &roster)?,
+            d.entry(&pins, scope(), pin, 3, &roster)?,
+        ];
         grant::issue(
             &pins,
             scope(),
@@ -107,9 +119,11 @@ fn run(engine: &Engine, dir: Option<&Path>) -> Result<()> {
         Grant::verify(&pins, scope(), engine.key_id(), 100, &bytes)
     })?;
     let mut a = timed("bootstrap_0", || {
-        Wallet::bootstrap(engine, &grant, 0, alice)
+        Wallet::bootstrap(engine, &grant, 0, &mut Some(alice))
     })?;
-    let mut b = timed("bootstrap_1", || Wallet::bootstrap(engine, &grant, 1, bob))?;
+    let mut b = timed("bootstrap_1", || {
+        Wallet::bootstrap(engine, &grant, 1, &mut Some(bob))
+    })?;
     timed("load", || a.load())?;
     ensure!((a.balance(), b.balance()) == (100, 0));
     let first = timed("leg_1", || transfer(&mut a, &mut b, 0, 1, 10, 0))?;
@@ -141,7 +155,7 @@ fn run(engine: &Engine, dir: Option<&Path>) -> Result<()> {
 }
 
 fn reconcile<'a>(
-    engine: &'a Engine,
+    engine: &'a Verifier,
     g: &'a Grant,
     exit0: &[u8],
     exit1: &[u8],
@@ -165,7 +179,7 @@ fn read(dir: &Path, name: &str) -> Result<Vec<u8>> {
 
 // Recheck the exported test session, whose public roster is supplied by the test.
 // An application must get its trust anchors independently.
-fn audit(engine: &Engine, dir: &Path) -> Result<()> {
+fn audit(engine: &Verifier, dir: &Path) -> Result<()> {
     let bytes = read(dir, "pins")?;
     let (public, rest) = bytes.as_chunks::<1952>();
     ensure!(rest.is_empty());
@@ -185,9 +199,32 @@ fn audit(engine: &Engine, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn execute() -> Result<()> {
-    let args = env::args().skip(1).collect::<Vec<_>>();
-    let (engine, counts) = timed("compile", Engine::compile_with_stats)?;
+fn parse_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
+    ensure!(
+        value.len() == 2 * N
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
+        "expected lowercase hexadecimal pin"
+    );
+    let mut out = [0; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&value[2 * i..2 * i + 2], 16)?;
+    }
+    Ok(out)
+}
+
+fn approved(file: &str, sha384: &str, pin: &str) -> Result<Verifier> {
+    timed("open_setup", || {
+        let mut bytes = Vec::new();
+        File::open(file)?
+            .take((MAX_SETUP + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        Verifier::from_approved(&bytes, parse_hex(sha384)?, parse_hex(pin)?)
+    })
+}
+
+fn report(engine: &Verifier, counts: &[usize]) {
     let pin = engine.key_id().map(|x| format!("{x:02x}")).concat();
     println!(
         "pin={pin} rows={} proof_bytes={} workers={} gates={counts:?}",
@@ -195,15 +232,81 @@ fn execute() -> Result<()> {
         engine.proof_bytes(),
         rayon::current_num_threads()
     );
-    match args
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .as_slice()
-    {
+}
+
+fn execute() -> Result<()> {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let arguments = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let (engine, counts) = match arguments.as_slice() {
+        ["columns", pin, file, hash, output] => {
+            let verifier = approved(file, hash, pin)?;
+            let columns = timed("export_columns", || {
+                verifier.export_public_columns(parse_hex(hash)?)
+            })?;
+            let digest: [u8; 48] = Sha384::digest(&columns).into();
+            let mut out = File::create_new(output)?;
+            out.write_all(&columns)?;
+            out.sync_all()?;
+            println!(
+                "columns_sha384={} columns_bytes={}",
+                digest.map(|x| format!("{x:02x}")).concat(),
+                columns.len()
+            );
+            return Ok(());
+        }
+        ["verify", pin, path, file, hash, columns, checksum] => {
+            let verifier = approved(file, hash, pin)?;
+            timed("install_columns", || {
+                let mut bytes = Vec::new();
+                File::open(columns)?
+                    .take((Verifier::MAX_PUBLIC_COLUMNS + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                verifier.install_public_columns(&bytes, parse_hex(checksum)?, parse_hex(hash)?)
+            })?;
+            report(&verifier, &[]);
+            return timed("verify_public", || audit(&verifier, Path::new(path)));
+        }
+        ["verify", pin, path, file, hash] => {
+            let verifier = approved(file, hash, pin)?;
+            report(&verifier, &[]);
+            return timed("verify_public", || audit(&verifier, Path::new(path)));
+        }
+        ["run", pin, _, _, file, hash] => {
+            let verifier = approved(file, hash, pin)?;
+            (
+                timed("build_prover", || Engine::from_verifier(verifier))?,
+                Vec::new(),
+            )
+        }
+        [] | ["pin"] | ["prepare", _, _] | ["run", _, _, _] | ["verify", _, _] => {
+            timed("compile", Engine::compile_with_stats)?
+        }
+        _ => bail!(
+            "expected pin, prepare PIN FILE, run PIN ROUNDS NEW_DIR [SETUP SHA384], columns PIN SETUP SHA384 OUTPUT, verify PIN DIR [SETUP SHA384 [COLUMNS SHA384]], or no arguments"
+        ),
+    };
+    report(&engine, &counts);
+    if let Some(expected) = arguments.get(1) {
+        ensure!(
+            parse_hex::<32>(expected)? == engine.key_id(),
+            "unexpected circuit"
+        );
+    }
+    match arguments.as_slice() {
         ["pin"] => Ok(()),
-        ["run", expected, rounds, path] => {
-            ensure!(*expected == pin, "unexpected circuit");
+        ["prepare", _, file] => {
+            let bytes = engine.public_setup()?;
+            let digest: [u8; 48] = Sha384::digest(&bytes).into();
+            Verifier::from_approved(&bytes, digest, engine.key_id())?;
+            File::create_new(file)?.write_all(&bytes)?;
+            println!(
+                "setup_sha384={} setup_bytes={}",
+                digest.map(|x| format!("{x:02x}")).concat(),
+                bytes.len()
+            );
+            Ok(())
+        }
+        ["run", _, rounds, path, ..] => {
             let n = rounds.parse::<usize>()?;
             ensure!((1..=10).contains(&n));
             let dir = Path::new(path);
@@ -214,12 +317,9 @@ fn execute() -> Result<()> {
             }
             Ok(())
         }
-        ["verify", expected, path] => {
-            ensure!(*expected == pin, "unexpected circuit");
-            timed("verify_public", || audit(&engine, Path::new(path)))
-        }
+        ["verify", _, path] => timed("verify_public", || audit(&engine, Path::new(path))),
         [] => timed("round", || run(&engine, None)),
-        _ => bail!("expected pin, run PIN ROUNDS NEW_DIR, verify PIN DIR, or no arguments"),
+        _ => bail!("unexpected command"),
     }
 }
 
@@ -229,4 +329,17 @@ fn main() -> Result<()> {
         .spawn(execute)?
         .join()
         .map_err(|_| anyhow::anyhow!("worker failed"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installation_pins_are_full_length_and_canonical() {
+        assert_eq!(parse_hex::<2>("01af").unwrap(), [1, 175]);
+        for invalid in ["1af", "0001af", "01Ag", "01AF", " 1af", "00é"] {
+            assert!(parse_hex::<2>(invalid).is_err());
+        }
+    }
 }

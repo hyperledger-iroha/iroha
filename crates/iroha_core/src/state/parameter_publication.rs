@@ -257,6 +257,60 @@ impl StateTransaction<'_, '_> {
             }
         }
         if let Parameter::Custom(custom) = next {
+            use iroha_data_model::sumeragi::epoch::ValidatorVotingUpgradeV1;
+            // The authenticated genesis reader selects the only allowed value.
+            // Never publish an instruction that appears to switch this policy.
+            if custom.id().name().as_ref() == "sumeragi_pq_beacon"
+                && (!self._curr_block.is_genesis() || custom.payload().get() != r#""v1""#)
+            {
+                return Err(ParameterChangeError::Invalid(
+                    "the PQ epoch beacon can only be selected by signed genesis",
+                ));
+            }
+            if custom.id().name().as_ref() == ValidatorVotingUpgradeV1::PARAMETER_ID_STR {
+                use super::WorldReadOnly as _;
+                use crate::execution_attempt::ExecutionAttemptError;
+                if self._curr_block.is_genesis() {
+                    return Err(ParameterChangeError::Invalid(
+                        "voting upgrades require an existing NPoS chain",
+                    ));
+                }
+                let invalid = || {
+                    ParameterChangeError::Invalid(
+                        "invalid, late or overlapping NPoS voting upgrade",
+                    )
+                };
+                let classify = |error| match error {
+                    ExecutionAttemptError::Deferred(reason) => {
+                        ParameterChangeError::Deferred(reason)
+                    }
+                    ExecutionAttemptError::Rejected(_) => invalid(),
+                };
+                let plan = norito::core::classify_decode_attempt(|| {
+                    ValidatorVotingUpgradeV1::from_custom_parameter(custom)
+                })
+                .map_err(|error| {
+                    classify(crate::execution_attempt::canonical_decode_attempt_error(
+                        error,
+                        |error| error.into_error().to_string(),
+                    ))
+                })?;
+                let previous = if cfg!(all(test, sumeragi_core_mutation = "HC1004")) {
+                    None
+                } else {
+                    super::validator_committee::voting_upgrade(&*self.world).map_err(classify)?
+                };
+                let scheduled = self
+                    .world
+                    .consensus_schedule()
+                    .ready(self.block_height())
+                    .map_err(|_| invalid())?;
+                if scheduled.epoch.network_id != *self.network_id() {
+                    return Err(invalid());
+                }
+                plan.validate_publication(&scheduled.epoch, previous)
+                    .map_err(|_| invalid())?;
+            }
             if custom.id().name().as_ref()
                 == iroha_data_model::zk_validity_policy::ZkValidityPolicyV1::PARAMETER_ID_STR
             {

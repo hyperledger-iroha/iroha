@@ -856,7 +856,7 @@ mod tests {
         use iroha_core::sumeragi::{
             finality::pq::{
                 publisher::{PqFinalityPublisherV1, PqPublisherStepV1},
-                service::PqFinalityRuntimeV1,
+                service::{PqFinalityRuntimeV1, RecoveredGenesisV1},
             },
             node::NodeIdentity,
         };
@@ -866,7 +866,7 @@ mod tests {
         impl PqFinalityRuntimeV1 for Unrequested {
             fn open(
                 &self,
-                _: NetworkId,
+                _: &RecoveredGenesisV1,
                 _: &NodeIdentity,
             ) -> std::io::Result<PqFinalityPublisherV1> {
                 panic!("registry resolution must never open PQ custody")

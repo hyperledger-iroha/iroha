@@ -11332,11 +11332,17 @@ pub mod isi {
                         "threshold-key lifecycle certificate authentication failed",
                     )
                 })?;
-            crate::state::verify_threshold_key_lifecycle_certificate_v1(
+            let upgrade = crate::state::FrozenLifecycleTarget::from_world(
+                &state_transaction.world,
+                current_height,
+                &certificate,
+            );
+            crate::state::verify_lifecycle_certificate_with_target_v1(
                 &certificate,
                 &state_transaction.network_id,
                 current_height,
                 &ordered_roster,
+                upgrade,
             )
             .map_err(|_| {
                 threshold_key_lifecycle_error_v1(

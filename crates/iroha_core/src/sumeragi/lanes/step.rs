@@ -223,8 +223,8 @@ fn record_sample(
     };
     // The carrier routed against its parent. Its own publication may activate a lane,
     // close one or replace the policy, none of which changes the work it just executed.
-    // SPEC: §13.4 HC1005 — count the lanes admitted at the parent anchor (§5.1, §6.1).
-    let anchor = if cfg!(all(test, sumeragi_core_mutation = "HC1005")) {
+    // SPEC: §13.4 HC1011 — count the lanes admitted at the parent anchor (§5.1, §6.1).
+    let anchor = if cfg!(all(test, sumeragi_core_mutation = "HC1011")) {
         height
     } else {
         height.saturating_sub(1)
@@ -318,9 +318,9 @@ fn reconcile(
         // The successor first routes against anchor h. It cannot assign this ID to
         // another role or owner while the original incarnation is still draining.
         // Even equal committees pin different staking obligations across roles.
-        // SPEC: §13.4 HC1004 — a role or owner change closes at h, not h + 1 (§2.2).
+        // SPEC: §13.4 HC1010 — a role or owner change closes at h, not h + 1 (§2.2).
         let reclassified = input.was_elastic(record.lane) != elastic
-            && !cfg!(all(test, sumeragi_core_mutation = "HC1004"));
+            && !cfg!(all(test, sumeragi_core_mutation = "HC1010"));
         if listed && (reclassified || !same_owner) {
             record.closing = Some(height);
             continue;

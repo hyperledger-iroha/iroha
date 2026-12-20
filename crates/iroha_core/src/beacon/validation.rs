@@ -281,13 +281,20 @@ impl DkgSnapshotRef<'_> {
         let edges = seats
             .checked_mul(seats)
             .ok_or(GlobalThresholdBeaconError::InvalidDkgSession)?;
-        let signature_bytes = Algorithm::BlsNormal.signature_payload_len();
+        // Bound the complete borrowed graph before any encoding or cryptographic
+        // work. An empty graph has no signer, so it cannot carry any signed rows.
+        let suite = self
+            .recipient_keys
+            .first()
+            .and_then(|first| dkg_identity_algorithm(first.validator.public_key()));
+        let signature_bytes = suite.map(Algorithm::signature_payload_len);
         let kem = soranet_pq::MlKemSuite::MlKem768;
         if self.recipient_keys.len() > seats
             || self.recipient_keys.iter().any(|key| {
-                key.validator.public_key().algorithm() != Algorithm::BlsNormal
+                suite.is_none()
+                    || dkg_identity_algorithm(key.validator.public_key()) != suite
                     || key.mlkem768_public_key.len() != kem.public_key_len()
-                    || key.signature.payload().len() != signature_bytes
+                    || Some(key.signature.payload().len()) != signature_bytes
             })
         {
             return Err(GlobalThresholdBeaconError::InvalidDkgRecipientKey);
@@ -295,7 +302,7 @@ impl DkgSnapshotRef<'_> {
         if self.dealer_commitments.len() > seats
             || self.dealer_commitments.iter().any(|dealer| {
                 dealer.coefficient_commitments.len() != usize::from(self.session.threshold)
-                    || dealer.signature.payload().len() != signature_bytes
+                    || Some(dealer.signature.payload().len()) != signature_bytes
             })
         {
             return Err(GlobalThresholdBeaconError::DealerCommitmentEquivocation);
@@ -304,7 +311,7 @@ impl DkgSnapshotRef<'_> {
             || self.encrypted_shares.iter().any(|edge| {
                 edge.mlkem768_ciphertext.len() != kem.ciphertext_len()
                     || edge.encrypted_share.len() != 12 + 96 + 16
-                    || edge.signature.payload().len() != signature_bytes
+                    || Some(edge.signature.payload().len()) != signature_bytes
             })
         {
             return Err(GlobalThresholdBeaconError::InvalidDkgEncryptedShare);
@@ -313,7 +320,7 @@ impl DkgSnapshotRef<'_> {
             || self
                 .share_acceptances
                 .iter()
-                .any(|acceptance| acceptance.signature.payload().len() != signature_bytes)
+                .any(|acceptance| Some(acceptance.signature.payload().len()) != signature_bytes)
         {
             return Err(GlobalThresholdBeaconError::InvalidDkgShareAcceptance);
         }

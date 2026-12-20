@@ -327,6 +327,7 @@ fn resolve_routing_plan_for_queue_admission(
     policy_route::resolve_plan_for_admission(plan, nexus, committed_height)
 }
 
+#[cfg(test)]
 fn state_height_for_routing(state: &State) -> u64 {
     u64::try_from(state.committed_height()).unwrap_or(u64::MAX)
 }
@@ -4126,9 +4127,10 @@ impl Queue {
     }
     /// Gossip from one applied State and exact locally pending identity.
     pub fn gossip_batch_with_state(&self, n: u32, state: &State) -> Vec<GossipBatchEntry> {
-        let _lifecycle = state.lock_lane_lifecycle_work_admission();
-        let view = state.view();
-        self.gossip_batch(n, &view)
+        // A keyed publisher may hold the transaction index writer while
+        // waiting for lane admission to retire the block's fee holds. Give
+        // up the fence on a busy read before trying the view again.
+        state.with_lane_admission_view(|view| self.gossip_batch(n, view))
     }
     /// Sample up to `n` gossip entries from the backlog.
     ///
@@ -4255,22 +4257,6 @@ impl Queue {
         } else {
             Err(RoutingResolveError::StaleRoutingPlan)
         }
-    }
-    fn sync_nexus_routing_with_state(
-        &self,
-        state: &State,
-        retired: &mut QueuePrivacyRetirements,
-    ) -> Result<Nexus, crate::execution_attempt::ExecutionDeferred> {
-        let nexus = state.nexus_snapshot();
-        if !self.nexus_routing_matches(&nexus) {
-            self.reconfigure_nexus_with_state_retaining_privacy(
-                &nexus,
-                state,
-                self.lane_compliance_engine(),
-                retired,
-            )?;
-        }
-        Ok(nexus)
     }
     fn sync_nexus_routing_with_view(
         &self,
@@ -4411,34 +4397,31 @@ impl Queue {
         tx: &AcceptedTransaction<'_>,
         state: &State,
     ) -> Result<RoutingPlan, RoutingResolveError> {
-        let mut retired_state = QueuePrivacyRetirements::default();
-        let mut retired_view = QueuePrivacyRetirements::default();
+        let mut retired = QueuePrivacyRetirements::default();
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                let _lifecycle_guard = state.lock_lane_lifecycle_work_admission();
-                let state_view =
-                    self.synced_routing_view(state, &mut retired_state, &mut retired_view)?;
-                self.local_routing_plan_in_view(tx, &state_view)
-                    .map(|local| local.plan)
+                self.with_synced_routing_view(state, &mut retired, |view| {
+                    self.local_routing_plan_in_view(tx, view)
+                        .map(|local| local.plan)
+                })
             })
     }
-    /// Align routing with `state`, then acquire one committed view and align routing with it.
-    ///
-    /// Callers hold the lane-lifecycle admission fence for as long as they use the view.
-    fn synced_routing_view<'state>(
+    /// Align routing with the committed view used by the operation.
+    /// A busy view releases the admission fence before retrying. Nothing
+    /// mutates the queue until the entire view has been acquired.
+    fn with_synced_routing_view<T>(
         &self,
-        state: &'state State,
-        retired_state: &mut QueuePrivacyRetirements,
-        retired_view: &mut QueuePrivacyRetirements,
-    ) -> Result<StateView<'state>, RoutingResolveError> {
-        self.sync_nexus_routing_with_state(state, retired_state)?;
-        let state_view = state.view();
-        self.sync_nexus_routing_with_view(&state_view, retired_view)?;
-        Ok(state_view)
+        state: &State,
+        retired: &mut QueuePrivacyRetirements,
+        admit: impl FnOnce(&StateView<'_>) -> Result<T, RoutingResolveError>,
+    ) -> Result<T, RoutingResolveError> {
+        state.with_lane_admission_view(|view| {
+            self.sync_nexus_routing_with_view(view, retired)?;
+            admit(view)
+        })
     }
-    /// Derive the resolved local plan of `tx` from a view that routing was aligned with.
-    ///
+
     /// A resident input keeps its queued route. Callers hold the lane-lifecycle admission fence.
     fn local_routing_plan_in_view(
         &self,
@@ -4513,33 +4496,26 @@ impl Queue {
         state: &State,
         advertised: &RoutingPlan,
     ) -> GossipAdmission {
-        let mut retired_state = QueuePrivacyRetirements::default();
-        let mut retired_view = QueuePrivacyRetirements::default();
+        let mut alignment = QueuePrivacyRetirements::default();
         let mut retired = QueuePrivacyRetirements::default();
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                let _lifecycle = state.lock_lane_lifecycle_work_admission();
-                let view =
-                    match self.synced_routing_view(state, &mut retired_state, &mut retired_view) {
-                        Ok(view) => view,
-                        Err(error) => return GossipAdmission::Unrouted(error),
-                    };
-                let local = match self.local_routing_plan_in_view(&tx, &view) {
-                    Ok(local) => local,
-                    Err(error) => return GossipAdmission::Unrouted(error),
-                };
-                if local.plan != *advertised {
-                    return GossipAdmission::PlanMismatch(local.plan);
-                }
-                GossipAdmission::Pushed(self.push_in_fenced_view(
-                    tx,
-                    &view,
-                    Some(local),
-                    &mut retired,
-                    SubmissionOrigin::Remote,
-                    TeuBacklogPublication::AfterBatch,
-                ))
+                self.with_synced_routing_view(state, &mut alignment, |view| {
+                    let local = self.local_routing_plan_in_view(&tx, view)?;
+                    if local.plan != *advertised {
+                        return Ok(GossipAdmission::PlanMismatch(local.plan));
+                    }
+                    Ok(GossipAdmission::Pushed(self.push_in_fenced_view(
+                        tx,
+                        view,
+                        Some(local),
+                        &mut retired,
+                        SubmissionOrigin::Remote,
+                        TeuBacklogPublication::AfterBatch,
+                    )))
+                })
+                .unwrap_or_else(GossipAdmission::Unrouted)
             })
     }
     /// Resolve the complete routing plan for an exact unsigned payload.
@@ -4555,21 +4531,22 @@ impl Queue {
         payload: &TransactionPayload,
         state: &State,
     ) -> Result<RoutingPlan, RoutingResolveError> {
-        let mut retired_state = QueuePrivacyRetirements::default();
+        let mut retired = QueuePrivacyRetirements::default();
         state
             .ivm_execution_budget()
             .with_deferred_refund_notifications(|_| {
-                let _lifecycle_guard = state.lock_lane_lifecycle_work_admission();
-                let nexus = self.sync_nexus_routing_with_state(state, &mut retired_state)?;
-                let plan = self
-                    .router
-                    .read()
-                    .try_route_plan_with_state(payload, state)?;
-                resolve_routing_plan_for_queue_admission(
-                    plan,
-                    &nexus,
-                    state_height_for_routing(state),
-                )
+                self.with_synced_routing_view(state, &mut retired, |view| {
+                    let router = Arc::clone(&*self.router.read());
+                    let plan = match router.try_route_plan_without_state(payload)? {
+                        Some(plan) => plan,
+                        None => router.try_route_plan_with_view(payload, view)?,
+                    };
+                    resolve_routing_plan_for_queue_admission(
+                        plan,
+                        view.nexus(),
+                        state_view_height_for_routing(view),
+                    )
+                })
             })
     }
     /// Returns whether the queue currently tracks the entrypoint hash.
@@ -4634,12 +4611,12 @@ impl Queue {
         !admissions.is_empty()
             && admissions.iter().all(|(hash, incarnation)| {
                 self.txs.get(hash).is_some_and(|tx| {
-                    (cfg!(all(test, sumeragi_core_mutation = "HC1001"))
+                    (cfg!(all(test, sumeragi_core_mutation = "HC1007"))
                         || tx.incarnation() == *incarnation)
                         && !self.is_expired_at(tx.as_accepted(), now)
                 })
             })
-            && (cfg!(all(test, sumeragi_core_mutation = "HC1000"))
+            && (cfg!(all(test, sumeragi_core_mutation = "HC1006"))
                 || crate::state::is_stable_state_view_generation(
                     generation,
                     state.state_view_generation(),

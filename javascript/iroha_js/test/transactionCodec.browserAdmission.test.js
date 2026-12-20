@@ -8,6 +8,7 @@ import { AccountAddress } from "../src/address.js";
 import { NetworkId } from "../src/networkId.js";
 import {
   browserSignedTransactionHashHex,
+  browserTransactionIntentHashHex,
   browserTransactionPayloadHashHex,
   buildBrowserTransferPayload,
   finalizeBrowserSignedTransaction,
@@ -46,7 +47,7 @@ function signedTransfer() {
   });
   const payloadHashHex = browserTransactionPayloadHashHex(payload, 753);
   const signature = Buffer.from(ed25519.sign(Buffer.from(payloadHashHex, "hex"), PRIVATE_KEY));
-  return finalizeBrowserSignedTransaction(
+  const finalized = finalizeBrowserSignedTransaction(
     {
       networkPrefix: 753,
       networkId: NETWORK_ID,
@@ -59,6 +60,15 @@ function signedTransfer() {
     { algorithm: "ed25519", signature },
     PUBLIC_KEY,
   );
+  assert.equal(browserTransactionIntentHashHex(payload, 753), finalized.hashHex);
+  assert.notEqual(browserTransactionIntentHashHex(payload, 753), payloadHashHex);
+  const changed = Buffer.from(payload);
+  changed[changed.length - 1] ^= 1;
+  assert.notEqual(browserTransactionIntentHashHex(changed, 753), finalized.hashHex);
+  assert.throws(() => browserTransactionIntentHashHex(Buffer.alloc(0), 753));
+  assert.throws(() => browserTransactionIntentHashHex(payload, -1));
+  assert.throws(() => browserTransactionIntentHashHex(new ArrayBuffer(1024 * 1024 + 1), 753));
+  return finalized;
 }
 
 // Resolve the SDK's own `native.js` to `native.browser.js`, exactly as a browser bundle

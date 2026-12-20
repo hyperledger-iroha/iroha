@@ -111,6 +111,11 @@ name = "iroha-verify-iso-native-payment"
 path = "src/bin/iroha-verify-iso-native-payment.rs"
 required-features = ["iso-native-payment-verifier"]
 
+[[bin]]
+name = "iroha-taira-connect"
+path = "src/bin/iroha-taira-connect.rs"
+required-features = ["connect"]
+
 [dependencies]
 zeroize = { workspace = true }
 iroha_allocation = { workspace = true }

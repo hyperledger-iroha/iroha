@@ -284,9 +284,9 @@ pub fn generate_localnet_with_chain<T: Write>(
 }
 
 /// Generate a developer bundle with one selected native Sumeragi validator suite.
-/// For fixed Global committees, ML-DSA-65 also selects independent genesis and
-/// funded client signing keys of that suite. The threshold beacon used by NPoS
-/// requires BLS validators.
+/// ML-DSA-65 also selects independent genesis and funded client keys of
+/// that suite. In NPoS the validator identity authenticates DKG messages.
+/// The threshold beacon itself still uses BLS.
 ///
 /// # Errors
 /// Rejects an unsupported suite or consensus mode before creating any output.
@@ -309,18 +309,11 @@ pub fn generate_localnet_with_validators<T: Write>(
     bundle::write_summary(writer, &request, &generated)
 }
 
-/// Check the native validator suite against the historical authority used by this mode.
-pub(crate) fn validate_validator_suite(
-    algorithm: Algorithm,
-    mode: SumeragiConsensusMode,
-) -> Result<()> {
+/// Check the native signing algorithm independently of the epoch selection policy.
+pub(crate) fn validate_validator_suite(algorithm: Algorithm) -> Result<()> {
     ensure!(
         matches!(algorithm, Algorithm::BlsNormal | Algorithm::MlDsa),
         "validator keys must use bls_normal or ml-dsa"
-    );
-    ensure!(
-        algorithm == Algorithm::BlsNormal || mode == SumeragiConsensusMode::Permissioned,
-        "ML-DSA validators require a fixed permissioned committee. The NPoS threshold beacon requires bls_normal validators"
     );
     Ok(())
 }
@@ -496,7 +489,7 @@ impl<'a> Request<'a> {
         mode: Mode<'a>,
         validator_algorithm: Algorithm,
     ) -> Result<Self> {
-        validate_validator_suite(validator_algorithm, opts.consensus_mode)?;
+        validate_validator_suite(validator_algorithm)?;
         let chain_id = resolve_localnet_chain_id(chain_id)?;
         validate_asset_specs(&opts.assets)?;
         let peers = opts.peers.get();
@@ -826,7 +819,7 @@ fn generate_validator_key_pair(
     Ok((public_key, ExposedPrivateKey(private_key), pop))
 }
 
-fn signer_key_pair(
+pub(crate) fn signer_key_pair(
     algorithm: Algorithm,
     seed: Option<&[u8]>,
     domain: &[u8],

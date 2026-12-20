@@ -5296,6 +5296,11 @@ impl StateBlock<'_> {
         }
         debug!(tx=%tx.hash_as_entrypoint(), "Validating transaction");
         Self::validate_transaction_with_runtime_executor(signed, state_transaction, ivm_cache)?;
+        if let Some(original) = genesis {
+            original
+                .schedule_keyed_state(signed.transaction(), state_transaction)
+                .map_err(|error| error.map_rejection(reject_not_permitted))?;
+        }
         let trigger_sequence = if allow_unregistered_authority {
             debug!(
                 authority = %authority,

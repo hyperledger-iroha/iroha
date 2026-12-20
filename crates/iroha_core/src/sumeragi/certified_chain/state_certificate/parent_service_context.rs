@@ -126,7 +126,7 @@ pub(super) fn verify_service_boundary(
             core_hash: predecessor.core_hash(),
             result: predecessor.result(),
             root_scope: predecessor.root_scope(),
-            beacon: predecessor.commitment().beacon,
+            beacon: ParentBeacon::from_checked(predecessor.commitment(), predecessor.header()),
         },
         authority,
     )

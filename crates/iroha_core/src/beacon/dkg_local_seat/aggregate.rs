@@ -133,20 +133,11 @@ impl PreparedGlobalBeaconAggregateRestoreV1 {
         ),
         LocalGlobalThresholdBeaconDkgErrorV1,
     > {
-        super::super::validate_dkg_session(&session)?;
-        if usize::from(session.committee_size) != roster.len()
-            || seat == 0
-            || seat > session.committee_size
-            || roster[usize::from(seat - 1)].public_key() != lifecycle.public_key()
-            || lifecycle.public_key().algorithm() != iroha_crypto::Algorithm::BlsNormal
-            || global_threshold_beacon_roster_hash_v1(roster) != session.roster_hash
-        {
-            return Err(GlobalThresholdBeaconError::InvalidDkgSession.into());
-        }
+        let algorithm = local_identity_algorithm(&session, roster, seat, lifecycle)?;
         let recipient = PendingRow::recipient(seat, lifecycle.public_key(), budget)?;
-        let dealer = PendingRow::dealer(seat, session.threshold, budget)?;
-        let edge = PendingRow::edge(seat, 1, budget)?;
-        let acceptance = PendingRow::acceptance(1, seat, budget)?;
+        let dealer = PendingRow::dealer(seat, session.threshold, algorithm, budget)?;
+        let edge = PendingRow::edge(seat, 1, algorithm, budget)?;
+        let acceptance = PendingRow::acceptance(1, seat, algorithm, budget)?;
         let max_message = DkgSignaturePreimage::RecipientKey(&session, recipient.record())
             .encoded_len()
             .max(DkgSignaturePreimage::DealerCommitment(&session, dealer.record()).encoded_len())

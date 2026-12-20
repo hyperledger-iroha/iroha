@@ -32,6 +32,23 @@ with implementation refinement proofs, the sections below identify the source or
 compiler translation, observable behavior and trusted interfaces. Cryptographic
 and compiler correctness remain assumptions.
 
+## Validator admission and readiness
+
+The [voting order](Iroha/Isi/VotingUpgrade.lean) links parameter publication to
+Global staking. Governance publishes before the selecting epoch E. A candidate
+may register a target-suite key through E. An earlier order reserves its election
+and preparation through E+1. The proofs assume canonical decoding and an
+authenticated schedule. They check network identity, the BLS to ML-DSA transition,
+and room for activation at E+2.
+
+The [committee model](Iroha/Isi/Runtime/ParameterCommittee.lean) uses the signed
+beacon protocol to select the readiness evidence. A PQ seat needs its exact
+owner and must be recorded at least two heights before the boundary. During
+the opening block, staking preserves live peer bindings and eligibility at
+the original prepared self-bond floor. The [opening examples](Iroha/Isi/Witness/StakingOpening.lean)
+exercise both directions of that threshold, a submitted slash and renewal
+after a cancelled attempt. Signature and seat proof verification are inputs.
+
 ## Private settlement capsule padding
 
 The [padding model](Iroha/Isi/Privacy/SettlementPadding.lean) covers the two
@@ -999,7 +1016,14 @@ authenticated State image skips its existing prefix and replays the missing
 strict Kura suffix. A second restart recovers the same logical prefix and a
 stale application notice is rejected at the recovered watermark. The proof
 assumes a consistent image, confirmed stable marker and faithful historical
-reads. `CrashFeedback.beforeMarker`, `acrossDurable` and `visiblePending`
+reads. The restart source checks cover both the signed-genesis identity
+and the original Taira testnet adoption identity in `node.rs`. For Taira,
+`anchorOk` assumes that the historical and current decisions, adoption
+checkpoint, snapshot root and original tip have already been authenticated.
+That restore path needs a certified successor to the snapshot. The replay
+theorem establishes neither this prerequisite nor its availability.
+
+`CrashFeedback.beforeMarker`, `acrossDurable` and `visiblePending`
 tie the cuts to the actual worker append or archive refusal. `notified` ties
 stale refusal to the specific event the driver selected. Replay may repeat
 physical execution or notifications.
@@ -1383,6 +1407,7 @@ cargo test --locked -p fastpq_prover --lib -- backend::compact_transfer_air::tes
 | `RelayExpiry.scan_sound`, `RelayExpiry.discovers_first_decision`, `RelayExpiry.bounded_serviced_scan` | The Global expiry relay recovers the first authenticated decision when captured views cover its height. A Ready result certifies absence from the Begin through its captured end. With recurring successful service of outstanding height reads the scan terminates. With service at every modeled poll it needs at most `deadline + 2 − Begin height` polls. |
 | `RelayDelivery.recover_terminal_iff`, `RelayDelivery.recovery_controls` | Given the reopened authenticated checkpoint for a selected carrier, a terminal result requires matching V1 identity words and the exact certified execution at its target. Either execution result survives a missing status locator. Incomplete progress and a target without this input still allow a corrected locator. |
 | `RelayDelivery.search_advances`, `RelayDelivery.pruned_locator_requires_walk`, `RelayDelivery.unavailable_locator_discovers_tip`, `RelayDelivery.interrupted_search_controls` | After a completed walk, a pending or failed locator still permits a search through a higher independently observed applied tip. A miss on that path cannot authorize a retry. Canonical absence requires inspecting any unexamined suffix through the applied tip before retransmitting the same bytes. Each proof read and the first matching input still require independent authentication. |
+| `RelayDelivery.extend_matches_verifier`, `RelayDelivery.rewind_clears_election` | A lower target restarts the proof walk under the original genesis trust. The restart clears the contiguous decisions and any older retained election evidence. |
 | `RelayDelivery.earlier_execution_survives`, `RelayRestart.propose_checkpoint`, `RelayRestart.early_checkpoint_reopens` | When the walk finds the carrier before the locator's hint, the checkpoint records the actual height. This effective target is an admissible advance of the same identity. The restart and publication histories use the effective target for each advance. Their fixed-target progress results require that target to stabilize. |
 | `RelayDelivery.custody_invariant`, `RelayDelivery.unique_application`, `RelayDelivery.prepare_requires_consent`, `RelayDelivery.fair_funded_replacement`, `RelayDelivery.exhausted_stays_unpaid` | For ordinary funded delivery, every superseded carrier has a certified rejection. Under consistent destination finality, at most one selected identity can have applied. A fresh Prepare requires consent. A durably selected replacement with certified execution is eventually recorded delivered when its locator stabilizes and reads and persistence succeed repeatedly. A certified rejection at the third ordinal leaves delivery unfulfilled permanently. |
 | `RelayRestart.restart_selects_named`, `RelayRestart.interrupted_retry`, `RelayRestart.fair_restart_recovery` | Reopening a previously durable Unix custody slot selects the authenticated original or its authorized replacement. Partial staging writes and stale comparisons cannot advance its cursor. After a rename and before directory sync, system recovery can retain either complete version. Once enough verified publications survive and the locator stays correct, the restarted relay reaches the original carrier's certified execution. |

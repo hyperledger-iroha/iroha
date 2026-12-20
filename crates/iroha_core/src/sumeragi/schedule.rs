@@ -40,7 +40,8 @@ mod execution;
 #[cfg(test)]
 pub(crate) use execution::authenticate_successor_context;
 pub(crate) use execution::{
-    compare_portable_successor_context, compare_successor_context, require_successor_cut,
+    boundary_capture_attempt_error, compare_portable_successor_context, compare_successor_context,
+    require_successor_cut,
 };
 mod retained;
 #[cfg(any(test, feature = "iroha-core-tests"))]

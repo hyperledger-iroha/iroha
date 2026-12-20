@@ -7136,7 +7136,7 @@ pub(crate) fn localnet_ephemeral_identity(
     )
 }
 
-fn localnet_identity_with_algorithm(
+pub(crate) fn localnet_identity_with_algorithm(
     base_seed: Option<&[u8]>,
     identity_label: &[u8],
     algorithm: iroha_crypto::Algorithm,

@@ -663,9 +663,39 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Finalized ledger-state observations are retained under each peer's
   `game-finality-evidence/`.
   Run with `IROHA_TEST_REQUIRE_NETWORK=1 cargo iroha-fast -- test -p integration_tests --test core_api native_game_sessions::generic_game_pending_inputs_forfeit_and_restart_four_validators -- --exact --ignored --nocapture`.
+- To check paid Stock racing at 1 XOR per seat, build the test-only
+  `stock_pq_validator` example and set `TEST_NETWORK_BIN_IROHAD` to its
+  absolute path. Use a private temporary directory outside the checkout.
+  Run `IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked -p integration_tests --test core_api native_game_sessions::stock_gate::ml_dsa_stock_one_xor_four_validators -- --exact --ignored --nocapture --test-threads=1`.
+  This disposable network commits a reduced root fee schedule with 0.0001
+  test XOR per instruction and 0.000000005 per gas unit. It checks six paid
+  game transactions, a validator restart, a separate bystander log fee and
+  the winner's net gain of at least 0.95 XOR against certified balances.
+  The desktop wallet can launch `desktop_wallet_enters_one_xor_four_validators`
+  with the same schedule and a private approval exchange. The direct 3 XOR
+  fixture keeps standard fees. Desktop deferred-delivery fixtures use the
+  lower rates so the original 6 XOR award fits the wallet's claim fee cap.
   A skipped sandbox is an error in this gate. Successful execution is still
   required; source presence does not qualify authenticated state-root
   convergence or proof-backed payouts.
+- To exercise a post-genesis fee change and exact rollback, use the same
+  disposable `stock_pq_validator` setup with the following test.
+
+  ```sh
+  IROHA_TEST_REQUIRE_NETWORK=1 cargo test --locked --offline -p integration_tests \
+    --test core_api native_game_sessions::stock_gate::custody::rollout::ml_dsa_stock_post_genesis_tariff_and_rollback \
+    -- --exact --ignored --nocapture --test-threads=1
+  ```
+
+  Four permissioned ML-DSA validators start with the standard Global fee
+  policy. A separate test authority changes only the instruction and gas
+  rates at height 4, then restores the exact original parameter at height
+  12. Both writes pay the predecessor tariff. The gate checks a 1 XOR
+  Stock race, its 2 XOR payout, an untouched observer balance and an
+  unrelated fee-paying transaction. The unrelated transaction also becomes
+  cheaper. Every Global user shares this schedule. The test never changes
+  a deployed network, proves no historical migration and grants no authority
+  to lower a public tariff.
 
 ### Parliament availability-isolation corridor
 

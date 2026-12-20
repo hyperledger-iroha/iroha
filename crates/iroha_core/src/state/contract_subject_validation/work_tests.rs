@@ -136,6 +136,7 @@ fn fixed_account_and_lifecycle_geometry_are_complete_without_new_validity() {
         (ALICE_ID.clone(), BOB_ID.clone()),
         (ALICE_ID.clone(), owner.clone()),
         (owner.clone(), owner.clone()),
+        (test_support::address().subject_id(), owner.clone()),
         (protocol.clone(), protocol),
         (unassigned, ALICE_ID.clone()),
     ] {

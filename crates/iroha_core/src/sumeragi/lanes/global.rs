@@ -172,11 +172,11 @@ impl AnchorSource for GlobalAnchors {
             .ok()
             .and_then(|height| height.checked_sub(1))
             .and_then(|index| view.block_hashes().hash_at(index).copied());
-        // SPEC: §13.4 HC1006 — the closing boundary may postdate worker startup.
+        // SPEC: §13.4 HC1012 — the closing boundary may postdate worker startup.
         Ok(applied.map(|hash| {
             hash == expected
                 && (current.admits_anchor(height)
-                    || cfg!(all(test, sumeragi_core_mutation = "HC1006")))
+                    || cfg!(all(test, sumeragi_core_mutation = "HC1012")))
         }))
     }
 

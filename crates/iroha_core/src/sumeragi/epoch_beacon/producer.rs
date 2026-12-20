@@ -45,9 +45,12 @@ pub enum NativeBeaconError {
     /// The local applied source has not reached the exact requested context.
     #[error("native beacon source is unavailable or inconsistent: {0}")]
     Source(String),
-    /// A required exact pulse is still waiting for actual valid threshold shares.
+    /// A required control is waiting for authenticated shares or a PQ frame.
     #[error("native beacon at height {height} is waiting for authenticated shares")]
     AwaitingShares { height: u64 },
+    /// The PQ boundary needs an election reconstructed at this exact parent.
+    #[error("native PQ election at height {height} is not staged")]
+    AwaitingElection { height: u64 },
     /// The custody provider could not produce the exact local share on this attempt.
     #[error("native beacon local share custody is unavailable")]
     LocalSigning,
@@ -82,16 +85,20 @@ impl NativeBeaconError {
             Self::Source(_) | Self::Codec(_) | Self::Beacon(_) => {
                 NativeControlFailure::RecoveryRequired
             }
-            Self::AwaitingShares { .. } | Self::LocalSigning | Self::Sender | Self::Context => {
-                NativeControlFailure::Retryable
-            }
+            Self::AwaitingShares { .. }
+            | Self::AwaitingElection { .. }
+            | Self::LocalSigning
+            | Self::Sender
+            | Self::Context => NativeControlFailure::Retryable,
         }
     }
     /// Classification after authenticated peer ingress; bad remote data is simply rejected.
     pub(crate) fn ingress_classification(&self) -> NativeControlFailure {
         match self {
             Self::Source(_) => NativeControlFailure::RecoveryRequired,
-            Self::AwaitingShares { .. } | Self::LocalSigning => NativeControlFailure::Retryable,
+            Self::AwaitingShares { .. } | Self::AwaitingElection { .. } | Self::LocalSigning => {
+                NativeControlFailure::Retryable
+            }
             Self::Sender | Self::Context | Self::Beacon(_) | Self::Codec(_) => {
                 NativeControlFailure::Rejected
             }
@@ -115,6 +122,12 @@ struct ActiveRound {
     finalized: Option<Pulse>,
 }
 
+#[derive(Clone, Copy)]
+enum PqDuty {
+    PublicFrame,
+    Election,
+}
+
 /// Process-lifetime owner retained by the sole `StateExecutor` Worker. Its signer is runtime
 /// custody, never exported into World, configuration, canonical control bytes or diagnostics.
 pub struct NativeBeaconProducer {
@@ -123,6 +136,9 @@ pub struct NativeBeaconProducer {
     signer: Option<Arc<dyn GlobalThresholdBeaconPartialSignerV1>>,
     prepared: Option<ApplicationControlContext>,
     active: Option<ActiveRound>,
+    pq_duty: Option<PqDuty>,
+    pq_control: Option<(ApplicationControlContext, ControlWitness)>,
+    pq_election: Option<ApplicationControlContext>,
     readiness: Option<NativeBeaconReadiness>,
 }
 impl NativeBeaconProducer {
@@ -138,8 +154,45 @@ impl NativeBeaconProducer {
             signer,
             prepared: None,
             active: None,
+            pq_duty: None,
+            pq_control: None,
+            pq_election: None,
             readiness: None,
         }
+    }
+
+    /// Observe only the exact current State parent. No private custody or
+    /// plaintext is read by the native control broadcaster.
+    pub(crate) fn observe_staging(
+        &mut self,
+        state: &crate::state::State,
+        view: &impl StateReadOnly,
+        context: &ApplicationControlContext,
+        generation: u64,
+    ) {
+        let tip = view.native_execution_tip().filter(|tip| {
+            context.instance == self.instance
+                && tip.height().checked_add(1) == Some(context.height)
+                && tip.core_hash() == context.parent_hash
+                && tip.result() == context.parent_result
+                && crate::state::is_stable_state_view_generation(
+                    generation,
+                    state.state_view_generation(),
+                )
+        });
+        if let Some(tip) = tip {
+            state.pq_beacon_staging.retire_before(tip.height());
+            state.drive_pq_inbox(context.instance.0, context.height, None);
+        }
+        self.pq_control = tip.and_then(|tip| {
+            state
+                .pq_beacon_staging
+                .candidate(tip, context.instance.0)
+                .map(|entry| (*context, entry.control()))
+        });
+        self.pq_election = tip
+            .filter(|tip| state.pq_beacon_staging.has_election(*tip, generation))
+            .map(|_| *context);
     }
 
     /// Every validator calls this at applied-parent advancement and bounded retry ticks.
@@ -211,8 +264,8 @@ impl NativeBeaconProducer {
         })
     }
 
-    /// Build only for an already checked exact source. No-demand is explicit, while demanded
-    /// missing work returns `AwaitingShares` even for EMPTY or a later view.
+    /// Build only for a checked source. A PQ boundary signs an empty witness
+    /// only once the local election is available for that exact predecessor.
     pub(crate) fn build(
         &self,
         context: &ControlWitnessContext,
@@ -226,6 +279,19 @@ impl NativeBeaconProducer {
         };
         if self.prepared.as_ref() != Some(&source) {
             return Err(NativeBeaconError::Context);
+        }
+        if let Some(duty) = self.pq_duty {
+            let height = context.height;
+            return match duty {
+                PqDuty::PublicFrame => self
+                    .pq_control
+                    .as_ref()
+                    .filter(|(original, _)| *original == source)
+                    .map(|(_, control)| *control)
+                    .ok_or(NativeBeaconError::AwaitingShares { height }),
+                PqDuty::Election if self.pq_election == Some(source) => Ok(ControlWitness::empty()),
+                PqDuty::Election => Err(NativeBeaconError::AwaitingElection { height }),
+            };
         }
         let pulse = match &self.active {
             None => None,
@@ -305,7 +371,14 @@ impl NativeBeaconProducer {
         if self.prepared.as_ref() == Some(context) {
             return Ok(());
         }
-        let active = if required {
+        let pq_duty = match current.authorization.beacon {
+            BeaconEpochBindingV1::PqV1 if required => Some(PqDuty::PublicFrame),
+            BeaconEpochBindingV1::PqV1 if context.height == current.authorization.last_height => {
+                Some(PqDuty::Election)
+            }
+            _ => None,
+        };
+        let active = if required && pq_duty.is_none() {
             super::validate_pending_slot(state.world(), current, context.height)
                 .map_err(NativeBeaconError::Source)?;
             Some(ActiveRound::open(
@@ -323,6 +396,7 @@ impl NativeBeaconProducer {
             None
         };
         self.active = active;
+        self.pq_duty = pq_duty;
         self.prepared = Some(*context);
         Ok(())
     }

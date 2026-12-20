@@ -721,8 +721,13 @@ def test_anonymous_ballot_mutations_have_their_source_owners_and_exact_controls(
     (895, "sumeragi/runtime_availability/history.rs"),
     (896, "queue/pending_order.rs"),
     (997, "queue/pending_order.rs"),
-    (1000, "queue.rs"),
-    (1001, "queue.rs"),
+    (1006, "queue.rs"),
+    (1007, "queue.rs"),
+    (1008, "queue/pending_order.rs"),
+    (1009, "queue/pending_order.rs"),
+    (1010, "sumeragi/lanes/step.rs"),
+    (1011, "sumeragi/lanes/step.rs"),
+    (1012, "sumeragi/lanes/global.rs"),
     (890, "sumeragi/net.rs"),
     (843, "gossiper.rs"),
     (844, "gossiper.rs"),
@@ -801,6 +806,19 @@ def test_core_custody_mutations_have_distinct_source_owners():
         "HC995": {"sumeragi/evidence.rs"},
         "HC998": {"sumeragi/evidence.rs"},
         "HC999": {"sumeragi/evidence/admission.rs"},
+        "HC1000": {"sumeragi/epoch_election.rs"},
+        "HC1001": {"smartcontracts/isi/staking.rs"},
+        "HC1002": {"beacon.rs"},
+        "HC1003": {"state.rs"},
+        "HC1004": {"state/parameter_publication.rs"},
+        "HC1005": {"state.rs"},
+        "HC1006": {"queue.rs"},
+        "HC1007": {"queue.rs"},
+        "HC1008": {"queue/pending_order.rs"},
+        "HC1009": {"queue/pending_order.rs"},
+        "HC1010": {"sumeragi/lanes/step.rs"},
+        "HC1011": {"sumeragi/lanes/step.rs"},
+        "HC1012": {"sumeragi/lanes/global.rs"},
     }
     registered = gate.index_mutations(gate.CORE_MUTATIONS)
     source = gate.REPO / "crates/iroha_core/src"
@@ -2440,7 +2458,11 @@ def test_committee_boundary_mutations_use_their_exact_production_source_owners()
         assert not gate.has_switch(identifier)
         assert not gate.has_switch(identifier, daemon=True)
     plan = (gate.REPO / "crates/iroha_core/src/sumeragi/epoch_election/plan.rs").read_text()
-    assert "let ready = prepared_committee_ready(&source, transition);" in plan
+    ready = re.sub(r"\s+", "", plan.split("let ready = ", 1)[1].split(";", 1)[0])
+    assert ready == (
+        "prepared_committee_ready(&source,transition)&&(draw.is_none()"
+        "||prepared_committee_ready(&CheckedElectionView::new(world,policy,original_budget)?,transition,))"
+    )
     assert 'cfg!(all(test, sumeragi_core_mutation = "HC102"))' in plan
     assert '#[cfg(all(test, sumeragi_core_mutation = "HC101"))]' in plan
     assert '#[cfg(all(test, sumeragi_core_mutation = "HC103"))]' in plan
@@ -3315,6 +3337,10 @@ MODEL_NAMES = {
     "DM60": "account::commitment::tests::i105_allocation_failure_preserves_the_refused_layout_and_exact_retry",
     "DM61": "sumeragi_amx::tests::sumeragi_amx_full_prepare_reclaims_only_obsolete_rows_after_host_success",
     "DM62": "sumeragi_amx::tests::sumeragi_amx_tracker_hands_off_epoch_by_epoch",
+    "DM63": "sumeragi::epoch::tests::activation_preserves_the_genesis_voting_suite",
+    "DM64": "sumeragi::epoch::tests::frozen_preparation_preserves_the_genesis_voting_suite",
+    "DM65": "sumeragi::epoch::tests::voting_upgrade_is_bound_to_the_network_and_a_single_election",
+    "DM66": "sumeragi_finality::preparation::tests::activation_and_cancellation_settle_the_exact_frozen_election",
 }
 MODEL_ALLOCATION_OBSERVER = "amx_prepare_streaming_allocations::observer_counts_all_three_allocation_routes_and_resets_after_unwind"
 
@@ -3604,6 +3630,10 @@ def model_build_script(tmp_path_factory):
     (True, "DM60", "", True, True), (False, "DM60", "", True, False),
     (True, "DM61", "", True, True), (False, "DM61", "", True, False),
     (True, "DM62", "", True, True), (False, "DM62", "", True, False),
+    (True, "DM63", "", True, True), (False, "DM63", "", True, False),
+    (True, "DM64", "", True, True), (False, "DM64", "", True, False),
+    (True, "DM65", "", True, True), (False, "DM65", "", True, False),
+    (True, "DM66", "", True, True), (False, "DM66", "", True, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM41"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM42"', False, False),
     (False, None, '--cfg\x1fsumeragi_model_mutation="DM43"', False, False),
@@ -4811,7 +4841,8 @@ def test_detached_native_amx_source_has_exact_transfer_mutation_and_control():
     assert "source.bytes = None;" in transfer
     assert transfer.index("source.acquire_bytes()?") < transfer.index("self.source.take()")
     proof_tests = (source / "sumeragi/amx/proof_tests.rs").read_text()
-    body = proof_tests.split("fn " + name + "(", 1)[1].split("#[test]", 1)[0]
+    body = named_rust_function(proof_tests, name)
+    assert body.index("challenge_pinned_archive(") < body.index("owned.complete().unwrap().unwrap()") < body.index("restore();")
     # The original name is challenged while the detached source holds the file:
     # Unix replaces it under the open descriptor, Windows refuses both mutations.
     challenge = re.sub(r"\s+", "", named_rust_function(proof_tests, "challenge_pinned_archive"))
@@ -4834,7 +4865,7 @@ def test_detached_native_amx_source_has_exact_transfer_mutation_and_control():
                        "AllocationRefusal::Capacity", "budget.try_reserve_bytes(*requested_bytes)",
                        "owned.acquired_frame().unwrap().as_ptr()", "proof.belongs_to(&budget)",
                        "!proof.belongs_to(&foreign)",
-                       "let restore = challenge_pinned_archive(&archive, &original_file,", "restore();",
+                       "let restore = challenge_pinned_archive(&archive, &original_file,",
                        "let tracker = AmxForeignInstanceV1::new(chain.instance().0,"
                        "authenticated_genesis(chain.genesis()).map(|genesis| genesis.into_parts().0).unwrap(),"
                        "iroha_data_model::sumeragi_finality::CertifiedResultScope::TairaGlobal,).unwrap();",
@@ -6024,7 +6055,7 @@ def test_committee_borrowed_generation_mutations_keep_public_transcript_work_and
     assert 'let identity = ValidatorGenerationV1::generation_id_from_committee(' in context
     assert context.index("let credentials = self.validated_credentials()?") < context.index("target validator seat is out of range") < context.index("transition_id: self.preparation.transition_id()?") < context.index("let identity")
     activation = source.split("ValidatorEpochDecisionV1::Activate => {", 1)[1].split("ValidatorEpochDecisionV1::RetainAndCancel", 1)[0]
-    assert activation.index("self.readiness.len() != preparation.committee.len()") < activation.index("outcome.beacon !=") < activation.index("|| {") < activation.index("let relation")
+    assert activation.index("self.pq_readiness.len()") < activation.index("outcome.beacon !=") < activation.index("self.readiness.len()") < activation.index("count != preparation.committee.len()") < activation.index("|| {") < activation.index("let relation")
     assert 'outcome.validate_against_generation(&preparation.generation());' in activation
     assert 'let relation = outcome.validate_against_committee(' in activation
     assert 'relation.is_err()' in activation
@@ -7166,7 +7197,7 @@ def assert_decoder_fragment(function, fragment):
 
 
 def assert_original_native_decoder(acquisition):
-    """Both delivery paths retain the original charged source across decode and reuse."""
+    """Every delivery path retains the original charged source across decode and reuse."""
     assert "decode_framed_signed_block(" not in acquisition
     ordinary = named_rust_function(acquisition, "decode_original_body")
     measured = named_rust_function(acquisition, "complete_measured")
@@ -7174,6 +7205,18 @@ def assert_original_native_decoder(acquisition):
         self.decoded = Some(self.decode_into(None, |checked, shell| {
             shell.initialize(checked.into_block())
         })?);
+    """)
+    assert_decoder_fragment(named_rust_function(acquisition, "complete_query"), """
+        if self.index.get() == 1 || self.decoded.is_some() || scope.is_none() {
+            return self.complete().map(QueryBlockWire::from);
+        }
+        let budget = self.budget.clone();
+        budget.with_deferred_refund_notifications(|_| {
+            self.read_original()?;
+            let body = self.decode_into(None, |checked, shell| checked.into_query(shell, scope))?;
+            self.delivered = true;
+            Ok(body)
+        })
     """)
     assert rust_index.mask(measured).strip().endswith("self.complete_measured_with_parent(None)\n    }")
     delivery = named_rust_function(acquisition, "complete_measured_with_parent")
@@ -7393,6 +7436,8 @@ def assert_native_parent_witness(wire, parent, signatures):
 
 @pytest.mark.parametrize("link", [
     "shell.initialize(checked.into_block())",
+    "self.complete().map(QueryBlockWire::from)",
+    "checked.into_query(shell, scope)",
     "self.complete_measured_with_parent(None)",
     "let initial_read = self.source.is_none()",
     "parent.filter(|_| initial_read)",
@@ -7401,6 +7446,7 @@ def assert_native_parent_witness(wire, parent, signatures):
     "body.header().height().get() == self.index.get() as u64",
     "body.belongs_to(&self.budget)",
     "Some((kura, Some(resident))) = &fresh_parent",
+    "kura.parent_frames.reuse_prepared(",
     "resident.clone()",
     "self.decode_into(fresh_parent,",
     ".decode_prepared(height, decoder, source, resident.as_ref())",
@@ -7570,12 +7616,12 @@ def test_native_cursor_output_retention_has_original_owner_and_causal_control():
     assert "ProofError::Deferred(_)" in mutation and "self.projecting = None;" in mutation
     compact = re.sub(r"\s+", "", source)
     for obligation in (
-        "projecting: Option<OutputRead>", "original.finish_output(view, budget, deadline, current, typed)?",
+        "projecting: Option<OutputRead>", "original.finish_output(view, budget, deadline, current, observation)?",
         "if original.native_height == target", "drop(completed)",
         "checkpoint: Option<SumeragiFinalityCheckpoint>", "carrier: Option<Carrier>",
         "admit_verification_slot(budget).map_err(ProofError::from)?",
-        "if !typed { return coherent_height(view).map(Cut::Continue); }",
-        "let cut = captured_cut(view, typed)?;",
+        "if matches!(observation, Observation::Current | Observation::Historical(_)) { return coherent_height(view).map(Cut::Continue); }",
+        "let cut = captured_cut(view, observation)?;",
         "let captured = match cut { Cut::Continue(count) => count, Cut::Break(cut) => cut.height, };",
         "if captured != current", "authenticated.block().hash() != *hash",
         "Ok(match cut { Cut::Continue(_) => None, Cut::Break(cut) => Some(cut), })",
