@@ -1,7 +1,7 @@
 //! Controls for the real removed-source daemon's test-owned inputs and observations.
 
 use super::*;
-use std::io::{Seek as _, Write as _};
+use std::io::Write as _;
 
 fn event(message: &str, field: &str, value: Value) -> String {
     let mut fields = norito::json::Map::new();
