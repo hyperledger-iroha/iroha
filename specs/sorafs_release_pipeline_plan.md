@@ -66,8 +66,9 @@ summary: Current SF-6 release automation and QA surfaces.
   `iroha` with its checked FFI header and deterministic manifest,
   generates an SPDX JSON dependency SBOM, fails on known high/critical
   vulnerabilities, rebuilds the whole platform archive for byte-identical
-  replay, and executes all three binaries from each clean extraction. For an
-  exact `sorafs-cli-v<version>` tag or reviewed manual dispatch, it builds the
+  replay, and executes all three binaries from each clean extraction. Linux
+  and macOS also run the signer and its broker alias. For an exact
+  `sorafs-cli-v<version>` tag or reviewed manual dispatch, it builds the
   canonical manifest for the exact five candidate trees twice and uploads the
   byte-identical unsigned manifest for an operator to sign outside GitHub with
   the independently administered external Ed25519 signer. The
@@ -157,7 +158,10 @@ summary: Current SF-6 release automation and QA surfaces.
   mutable inputs, missing or unexpected changelog/license/runbook/reference-
   validator inventory, an embedded `version-map.toml` whose top-level release
   version differs from the candidate label, overlapping output paths,
-  unsupported targets, and failed clean-consumer smoke runs. The downstream
+  unsupported targets, and failed clean-consumer smoke runs. It stages the
+  archive, manifest and checksums privately, installs the archive last and
+  refuses existing output names. If publication fails, it rolls back files
+  it can still identify as its own. The downstream
   aggregate-manifest builder repeats that exact embedded-map version binding
   before the candidate inventory can enter the externally signed manifest.
   The workflow invokes it twice per native

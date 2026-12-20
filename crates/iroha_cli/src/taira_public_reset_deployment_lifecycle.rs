@@ -28,16 +28,17 @@ fn owner(admitted: &HostAdmission) -> ResetOwnerV1 {
 }
 
 fn local_targets(admitted: &HostAdmission) -> Vec<HostTarget> {
-    let identity = &admitted.target.endpoint().host_identity_sha256;
     admitted
         .inventory
         .validators
         .iter()
-        .filter(|validator| &validator.endpoint.host_identity_sha256 == identity)
+        .filter(|validator| admitted.target.shares_custodian(&validator.endpoint))
         .cloned()
         .map(|value| HostTarget::Validator(Box::new(value)))
         .chain(
-            (&admitted.inventory.edge.endpoint.host_identity_sha256 == identity)
+            admitted
+                .target
+                .shares_custodian(&admitted.inventory.edge.endpoint)
                 .then(|| HostTarget::Edge(Box::new(admitted.inventory.edge.clone()))),
         )
         .collect()
@@ -712,7 +713,12 @@ mod tests {
             Some(Terminal::Restored)
         );
         let mut separate = admitted.clone();
-        separate.inventory.edge.endpoint.host_identity_sha256 = "b".repeat(64);
+        assert_eq!(
+            separate.inventory.edge.endpoint.host_identity_sha256,
+            separate.inventory.validators[0]
+                .endpoint
+                .host_identity_sha256,
+        );
         separate.target = HostTarget::Edge(Box::new(separate.inventory.edge.clone()));
         assert!(!owns_validator(&separate));
         assert_eq!(local_targets(&separate).len(), 1);

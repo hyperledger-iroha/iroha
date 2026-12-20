@@ -105,12 +105,12 @@ mod variable_output;
 use binding::numeric_lookup_event_v1;
 /// Stable identity of the native RFC adapter integrated only through MAIN.
 #[cfg(test)]
-pub const ZK_X509_RFC5280_STARK_DESCRIPTOR_V1: &[u8] = b"zk-x509-rfc5280-stark-v1-incompatible:native-log19:base285:aux280:fixed148:constraints2179:degree4:source-node-root-kind-active-gated-helper-fixed-eight-equality-and-fifteen-embedded-endpoint-slots-complete-nonempty-original-node-spans-live-prefix-count-typed-copy-domains103-104-affine-one-plus-tuple-for-shared-domains90-98-99-102-103-104-affine-one-plus-tuple-for-shared-profile-domains96-97-optional-slot-canonical-zero-exact-extension-oid-ordinal-ku-document-and-critical-cardinality-eku-canonical-profile-uuid-oids:output-metadata-six-verifier-fixed-equations-certificate-slot-output-producer-and-consumer-fixed-selector-equals-global-activity:five-key-and-five-complete-spki-outputs-der-node-byte-lookups-key-length66-offset1-spki-content89-total91-offset0-nine-variable-tbs-crl-signature-byte-and-canonical-u16-in-eight-byte-big-endian-length-pairs-live-prefix-count-node-continuity-source-start-helper:projection-leaf-serial-magnitude-sign-octet-nonzero-first-byte-big-endian-length-selected-original-subject-oid-value-provenance-with-complete-name-oid-census-three-original-classes-disjoint-document-stride12-keys1through48-six-bit-positive-gaps-uniqueness-nonempty-bounded-rdns-and-complete-original-value-census-country-printable-utf8-dfa:max-private-active-rows246969:fixed-public-nonpadding-rows292502:four-copy-lanes:zero-sized-public-shape:constant-registration-transcript:no-private-depth-length-count-or-family-boundary-disclosure:committed-family-active-prefixes-except-verifier-fixed-temporal-basic-constraints-and-complete-copy-slot-census:inactive-rows-canonical-zero:four-fixed-top-document-slots:top-document-max4096:optional-certificate-slot2-boolean-provenance-bound:depth2-slot2-zero-byte-zero-node-dummy:certificate-slot-active-output-channel:source-byte-and-node-private-joined-der-endpoints:canonical-parent-child-tag-ordinal-grammar:closed-leaf-five-ca-four-extension-cardinality-and-ordinal-bound-critical-positions:no-host-role-labels:extension-embedded-exact-copy:algorithm-and-profile-fixed-byte-rows-address-equals-start-plus-offset:strict-der-signature-value-four-fixed74-row-groups-node-anchored-header-bytes-minimal-positive-integers-length-one-plus-zero-flag-plus-u5-32-byte-left-padded-r-s-windows-joined-to-p256-sinks:decimal-calendar-to-unix-arithmetic:gregorian-euclidean-year-quotients-and-exact-leap-bit:utc1970-2049-generalized2050-9999-actual-der-tag-and-raw-year-bound:fixed72-authenticated-document-role-instance-time-slots:complete-der-time-node-census:fixed15-decimal-byte-rows-including-z-and-zero-utc-padding:fixed73-two-phase-relations-with-verifier-public-operands-and-only-next-update-strict:entry-count-equals64-boolean-entry-census-and-weighted-serial-comparison-census:38-bit-nonwrapping-timestamp-and-slack:range-byte-before-after-transition-bound:four-lane-affine-one-plus-tuple-logarithmic-lookup-domains100-101:singular-inverse-zero-and-exact-singular-count:bounded-public-presentation-window:private-certificate-validity-covers-window:private-crl-interval-covers-window:basic-constraints-fixed-three-slots-twelve-rows-original-signed-extension-ordinal3-complete-bytes-eight-canonical-u32-integer-variants-32bit-pathlen-and-nonwrapping-slack-at-least-subordinate-count:ku-eku-bc:serial-positive-max20:complete-crl-max64:fixed-two-phase-serial-comparator-layout:fixed-seven-phase-calendar-copy-layout:max-serial-comparisons127:max-serial-comparator-logical-rows2667:max-serial-comparator-physical-rows5334:max-serial-source-rows5334:leaf-vs-every-entry-nonmembership-forced-by-entry-census:adjacent-revoked-serial-strict-increasing-unsigned-magnitude:length-then-byte-lexicographic:active-prefix-count-and-zero-padding:first-magnitude-byte-nonzero:first-difference-range-checked:der-integer-optional-sign-octet-bound:serial-source-node-and-byte-zero-safe-log-lookups-with-singular-count-equality:serial-decimal-relation-to-comparator-calendar-range-four-lane-grand-product:one-compressed-factor-per-physical-row:zero-product-factors-total-no-prover-abort:full-input-affine-degree-audit:issuer-name-and-aki-ski-byte-equality:fixed-five-document-sha-call-sources:fixed-three-certificate-signature-key-slots:depth2-third-tbs-signature-key-canonical-dummy:full-signed-crl-commitment-and-tbs-p256-message-distinct:producer-and-consumer-terminals-enumerated:thirty-nine-relation-four-lane-union-bound-at-least170-bits:canonical-base-fixed-aux-column-provider:eighteen-verifier-fixed-output-role-endpoint-selectors:nine-independent-normalized-producer-and-nine-actual-consumer-four-lane-products:governed-root-spki-and-certificate-slot-active-products-air-bound:four-private-governed-root-consumer-to-original-CA-polynomial-links:private-normalized-producer-to-consumer36-final-equalities:16-native-constant-private-sha-bridge-columns:16-sha-quartic-endpoint-plus4-rfc-quartic-union-main-joins:endpoint-map6,2,2,2,3,3,2,4,3:direction0:instance0:typed-family-role-endpoint-lane-addresses:no-der-public-claim-slots:der-rfc8-private-linear-quotients:verifier-original-polynomial-private-link-replay:no-public-terminal-products:sha-terminal-ca-call-family-lane-addresses-fixed:compact-ca-call-role-and-order-fixed:verifier-committed-sha-terminal-replay:five-p256-witnesses-native-rust-fixed-certificate-crl-wallet-order:p256348-private-products-no-public-codec:p256184-private-linear-links:four-certificate-or-crl-then-wallet-role-order:p256-bus-cross-start-terminal-and-sink-addresses-fixed:canonical-goldilocks-big-endian:verifier-authenticated-p256-private-oods-link-equations:compact-ca-subproof-dedicated-x5c1-x5c2-complete:ca-claim-free-frame10bytes-main-frame1162-joint132-Fp4-openings4224:ca-single-log12-trace4096-base695-aux128-fixed80-constraints1363-degree3-4chunks:ca-local-lde-log16-mask2100-deep52800-fri136-rounds6-terminal1024-degree143-grinding20:shared-x5b1-single-joined-main-base-root-plus-ca-base-root-challenge-schedule:ca-public-profile-and-root-bound:ca-prover-self-verifies-independent-verifier-and-resource-gates:integration=complete-via-main-aggregate:standalone-activation=not-applicable";
+pub const ZK_X509_RFC5280_STARK_DESCRIPTOR_V1: &[u8] = b"zk-x509-rfc5280-stark-v1-incompatible:native-log19:base285:aux280:fixed148:constraints2179:degree4:source-node-root-kind-active-gated-helper-fixed-eight-equality-and-fifteen-embedded-endpoint-slots-complete-nonempty-original-node-spans-live-prefix-count-typed-copy-domains103-104-affine-one-plus-tuple-for-shared-domains90-98-99-102-103-104-affine-one-plus-tuple-for-shared-profile-domains96-97-optional-slot-canonical-zero-domain93-crl-entry-multiplicity-equals-census-omit-empty-list-domain95-child-start-content-end-contiguous-sibling-order-exact-extension-oid-ordinal-ku-document-and-critical-cardinality-eku-canonical-profile-uuid-oids:output-metadata-six-verifier-fixed-equations-certificate-slot-output-producer-and-consumer-fixed-selector-equals-global-activity:five-key-and-five-complete-spki-outputs-der-node-byte-lookups-key-length66-offset1-spki-content89-total91-offset0-nine-variable-tbs-crl-signature-byte-and-canonical-u16-in-eight-byte-big-endian-length-pairs-live-prefix-count-node-continuity-source-start-helper:projection-leaf-serial-magnitude-sign-octet-nonzero-first-byte-big-endian-length-selected-original-subject-oid-value-provenance-with-complete-name-oid-census-three-original-classes-disjoint-document-stride12-keys1through48-six-bit-positive-gaps-uniqueness-nonempty-bounded-rdns-and-complete-original-value-census-country-printable-utf8-dfa:max-private-active-rows246969:fixed-public-nonpadding-rows292502:four-copy-lanes:zero-sized-public-shape:constant-registration-transcript:no-private-depth-length-count-or-family-boundary-disclosure:committed-family-active-prefixes-except-verifier-fixed-temporal-basic-constraints-and-complete-copy-slot-census:inactive-rows-canonical-zero:four-fixed-top-document-slots:top-document-max4096:optional-certificate-slot2-boolean-provenance-bound:depth2-slot2-zero-byte-zero-node-dummy:certificate-slot-active-output-channel:source-byte-and-node-private-joined-der-endpoints:canonical-parent-child-tag-ordinal-grammar:closed-leaf-five-ca-four-extension-cardinality-and-ordinal-bound-critical-positions:no-host-role-labels:extension-embedded-exact-copy:algorithm-and-profile-fixed-byte-rows-address-equals-start-plus-offset:strict-der-signature-value-four-fixed74-row-groups-node-anchored-header-bytes-minimal-positive-integers-length-one-plus-zero-flag-plus-u5-32-byte-left-padded-r-s-windows-joined-to-p256-sinks:decimal-calendar-to-unix-arithmetic:gregorian-euclidean-year-quotients-and-exact-leap-bit:utc1970-2049-generalized2050-9999-actual-der-tag-and-raw-year-bound:fixed72-authenticated-document-role-instance-time-slots:complete-der-time-node-census:fixed15-decimal-byte-rows-including-z-and-zero-utc-padding:fixed73-two-phase-relations-with-verifier-public-operands-and-only-next-update-strict:entry-count-equals64-boolean-entry-census-and-weighted-serial-comparison-census:38-bit-nonwrapping-timestamp-and-slack:range-byte-before-after-transition-bound:four-lane-affine-one-plus-tuple-logarithmic-lookup-domains100-101:singular-inverse-zero-and-exact-singular-count:bounded-public-presentation-window:private-certificate-validity-covers-window:private-crl-interval-covers-window:basic-constraints-fixed-three-slots-twelve-rows-original-signed-extension-ordinal3-complete-bytes-eight-canonical-u32-integer-variants-32bit-pathlen-and-nonwrapping-slack-at-least-subordinate-count:ku-eku-bc:serial-positive-max20:complete-crl-max64:fixed-two-phase-serial-comparator-layout:fixed-seven-phase-calendar-copy-layout:max-serial-comparisons127:max-serial-comparator-logical-rows2667:max-serial-comparator-physical-rows5334:max-serial-source-rows5334:leaf-vs-every-entry-nonmembership-forced-by-entry-census:adjacent-revoked-serial-strict-increasing-unsigned-magnitude:length-then-byte-lexicographic:active-prefix-count-and-zero-padding:first-magnitude-byte-nonzero:first-difference-range-checked:der-integer-optional-sign-octet-bound:serial-source-node-and-byte-zero-safe-log-lookups-with-singular-count-equality:serial-decimal-relation-to-comparator-calendar-range-four-lane-grand-product:one-compressed-factor-per-physical-row:zero-product-factors-total-no-prover-abort:full-input-affine-degree-audit:issuer-name-and-aki-ski-byte-equality:fixed-five-document-sha-call-sources:fixed-three-certificate-signature-key-slots:depth2-third-tbs-signature-key-canonical-dummy:full-signed-crl-commitment-and-tbs-p256-message-distinct:producer-and-consumer-terminals-enumerated:thirty-nine-relation-four-lane-union-bound-at-least170-bits:canonical-base-fixed-aux-column-provider:eighteen-verifier-fixed-output-role-endpoint-selectors:nine-independent-normalized-producer-and-nine-actual-consumer-four-lane-products:governed-root-spki-and-certificate-slot-active-products-air-bound:four-private-governed-root-consumer-to-original-CA-polynomial-links:private-normalized-producer-to-consumer36-final-equalities:16-native-constant-private-sha-bridge-columns:16-sha-quartic-endpoint-plus4-rfc-quartic-union-main-joins:endpoint-map6,2,2,2,3,3,2,4,3:direction0:instance0:typed-family-role-endpoint-lane-addresses:no-der-public-claim-slots:der-rfc8-private-linear-quotients:verifier-original-polynomial-private-link-replay:no-public-terminal-products:sha-terminal-ca-call-family-lane-addresses-fixed:compact-ca-call-role-and-order-fixed:verifier-committed-sha-terminal-replay:five-p256-witnesses-native-rust-fixed-certificate-crl-wallet-order:p256348-private-products-no-public-codec:p256184-private-linear-links:four-certificate-or-crl-then-wallet-role-order:p256-bus-cross-start-terminal-and-sink-addresses-fixed:canonical-goldilocks-big-endian:verifier-authenticated-p256-private-oods-link-equations:compact-ca-subproof-dedicated-x5c1-x5c2-complete:ca-claim-free-frame10bytes-main-frame1162-joint132-Fp4-openings4224:ca-single-log12-trace4096-base695-aux128-fixed80-constraints1363-degree3-4chunks:ca-local-lde-log16-mask2100-deep52800-fri136-rounds6-terminal1024-degree143-grinding20:shared-x5b1-single-joined-main-base-root-plus-ca-base-root-challenge-schedule:ca-public-profile-and-root-bound:ca-prover-self-verifies-independent-verifier-and-resource-gates:integration=complete-via-main-aggregate:standalone-activation=not-applicable";
 /// SHA-256 of [`ZK_X509_RFC5280_STARK_DESCRIPTOR_V1`].
 #[cfg(test)]
 pub const ZK_X509_RFC5280_STARK_DESCRIPTOR_SHA256_V1: [u8; 32] = [
-    0x0d, 0x74, 0x77, 0x8e, 0xa4, 0x88, 0xd6, 0xb6, 0xea, 0x20, 0x32, 0x15, 0xc4, 0xb3, 0x96, 0x67,
-    0x0f, 0x41, 0xa4, 0x82, 0x22, 0xf6, 0x54, 0xeb, 0x8b, 0xfd, 0xf3, 0xaa, 0x6d, 0x48, 0x83, 0xad,
+    0xcf, 0x86, 0xc1, 0xda, 0x0e, 0x95, 0x49, 0x9e, 0x5f, 0x55, 0x7e, 0xf6, 0xb6, 0x7c, 0x77, 0x95,
+    0x94, 0x18, 0xca, 0x87, 0x64, 0x40, 0xe4, 0x14, 0xda, 0x88, 0x75, 0x79, 0x96, 0xfb, 0xf4, 0x2e,
 ];
 /// Native trace logarithm after the 4 KiB X.509 admission cap.
 pub const ZK_X509_RFC5280_STARK_TRACE_LOG2_V1: u8 = 19;
@@ -1279,6 +1279,14 @@ fn grammar_ordinal_pack_v1<A: PolynomialAirFieldV1>(exact: A, last: A, parameter
 }
 fn grammar_count_pack_v1<A: PolynomialAirFieldV1>(exact: A, parameter: A) -> A {
     exact.add(parameter.mul(A::from_base(F(2))))
+}
+/// Zero on CrlEntry, and on CrlEntries with zero entries. Roles fit u16
+/// and the entry census lies in 0..=64, so these values cannot wrap.
+fn crl_entries_rule_key_v1<A: PolynomialAirFieldV1>(role: A, entries: A) -> A {
+    let list = A::from_base(F(ZkX509Rfc5280GrammarRoleV1::CrlEntries as u64));
+    let entry = A::from_base(F(ZkX509Rfc5280GrammarRoleV1::CrlEntry as u64));
+    role.sub(entry)
+        .mul(role.add(entries.mul_base(F(1 << 16))).sub(list))
 }
 fn grammar_rule_expected_cells_v1(rule: ZkX509Rfc5280GrammarRuleV1) -> [F; 10] {
     [
@@ -5106,12 +5114,7 @@ pub fn evaluate_zk_x509_p256_terminal_claim_residues_v1(
     }))
 }
 fn pack_bits_v1<A: PolynomialAirFieldV1>(bits: &[A]) -> A {
-    bits.iter()
-        .copied()
-        .enumerate()
-        .fold(A::ZERO, |sum, (bit, value)| {
-            sum.add(value.mul(A::from_base(F(1_u64 << bit))))
-        })
+    A::pack_bits_v1(bits)
 }
 fn push_boolean_v1<A: PolynomialAirFieldV1>(residues: &mut Vec<A>, gate: A, value: A) {
     residues.push(gate.mul(value).mul(value.sub(A::ONE)));
@@ -5695,9 +5698,7 @@ fn grammar_parent_query_factor_v1<A: PolynomialAirFieldV1>(
     )
 }
 fn grammar_ordinal_factor_v1<A: PolynomialAirFieldV1>(
-    document: A,
-    parent: A,
-    child: A,
+    row: &ZkX509Rfc5280StarkBaseRowV1<A>,
     child_count: A,
     lane: usize,
     challenges: &ZkX509Rfc5280StarkChallengesV1,
@@ -5705,12 +5706,12 @@ fn grammar_ordinal_factor_v1<A: PolynomialAirFieldV1>(
     compress_tuple_v1(
         [
             A::from_base(F(95)),
-            document,
-            parent,
-            child,
+            row[BASE_DOCUMENT],
+            row[BASE_PARENT],
+            row[BASE_CHILD],
             child_count,
-            A::ZERO,
-            A::ZERO,
+            row[BASE_START],
+            row[BASE_CONTENT_END],
             A::ZERO,
             A::ZERO,
             A::ZERO,
@@ -6544,17 +6545,25 @@ pub fn build_zk_x509_rfc5280_stark_base_material_v1(
         }
     }
     let grammar_family = ZkX509Rfc5280StarkFamilyV1::Grammar as usize;
-    for multiplicity in grammar_rule_multiplicities {
+    for (rule, multiplicity) in ZK_X509_RFC5280_GRAMMAR_RULES_V1
+        .iter()
+        .zip(grammar_rule_multiplicities)
+    {
         let mut row = active_zero_row_v1();
         row[BASE_A] = F(u64::from(multiplicity));
+        let entries = F(u64::from(private_shape.crl_entries));
+        let key = crl_entries_rule_key_v1(F(u64::from(rule.child_role)), entries);
+        row[BASE_B] = row[BASE_A]
+            .sub(entries)
+            .mul(key.inverse_or_zero_canonical_v1());
         push_family_row_v1(&mut family_rows[grammar_family], row)?;
     }
     let mut ordinal_entries = PrivateTableV1::new(Vec::new(), |rows| {
-        for (document, parent, child, count) in rows {
+        for (document, parent, child, node) in rows {
             zeroize_words_v1(core::slice::from_mut(document));
             zeroize_words_v1(core::slice::from_mut(parent));
             zeroize_words_v1(core::slice::from_mut(child));
-            zeroize_words_v1(core::slice::from_mut(count));
+            zeroize_words_v1(core::slice::from_mut(node));
         }
     });
     ordinal_entries
@@ -6562,37 +6571,30 @@ pub fn build_zk_x509_rfc5280_stark_base_material_v1(
         .map_err(|_| ZkX509Rfc5280StarkErrorV1::Resource)?;
     for provenance in &trace.semantic_provenance {
         for node in provenance.nodes.iter().skip(1) {
-            let parent = provenance
-                .nodes
-                .get(usize::from(node.parent_node))
-                .ok_or(ZkX509Rfc5280StarkErrorV1::Grammar)?;
-            let parent_child_count = u16::try_from(
-                provenance
-                    .nodes
-                    .iter()
-                    .filter(|candidate| candidate.parent_node == parent.node)
-                    .count(),
-            )
-            .map_err(|_| ZkX509Rfc5280StarkErrorV1::Resource)?;
             ordinal_entries.push((
                 node.document,
                 node.parent_node,
                 node.child_ordinal,
-                parent_child_count,
+                node.node,
             ));
         }
     }
     ordinal_entries.sort_unstable();
-    for (index, (document, parent, child, child_count)) in
-        ordinal_entries.iter().copied().enumerate()
-    {
+    for (index, (document, parent, child, node)) in ordinal_entries.iter().copied().enumerate() {
         let key = u64::from(document)
             .checked_mul(2_048)
             .and_then(|value| value.checked_add(u64::from(parent)))
             .ok_or(ZkX509Rfc5280StarkErrorV1::Resource)?;
+        // Reuse the parent count and full TLV interval of this exact SourceNode.
+        // The private sort key keeps its original width.
+        let source = family_rows[source_node_family]
+            .get(usize::from(document) * 2_048 + usize::from(node))
+            .ok_or(ZkX509Rfc5280StarkErrorV1::Grammar)?;
         let mut row = active_zero_row_v1();
         row[BASE_A] = F(key);
-        row[BASE_D] = F(u64::from(child_count));
+        row[BASE_D] = source[BASE_G];
+        row[BASE_START] = source[BASE_START];
+        row[BASE_CONTENT_END] = source[BASE_CONTENT_END];
         row[BASE_DOCUMENT] = F(u64::from(document));
         row[BASE_PARENT] = F(u64::from(parent));
         row[BASE_CHILD] = F(u64::from(child));
@@ -8152,19 +8154,35 @@ fn evaluate_rfc5280_relation_with_context_v1<A: PolynomialAirFieldV1>(
             .mul(ordinal_next_active.sub(current[BASE_ORDINAL_EQUAL_CONTINUE]))
             .mul(next[BASE_CHILD]),
     );
+    // The fixed rule and ordinal selectors are disjoint on every native row.
+    // Every fixed rule row is required active. At a zero key its domain-93
+    // multiplicity must equal the entry census. Count all CrlEntry nodes,
+    // including any without a time, and require absence of an empty list.
+    let rule_key = crl_entries_rule_key_v1(fixed[FIX_EXPECTED + 1], current[BASE_ENTRY_COUNT]);
+    let entries_rule = fixed[FIX_GRAMMAR_RULE_TABLE].mul(
+        rule_key
+            .mul(current[BASE_B])
+            .sub(current[BASE_A])
+            .add(current[BASE_ENTRY_COUNT]),
+    );
+    // Exact domain 95 matches transfer every child's byte span. Siblings
+    // follow DER order iff each next TLV starts at its predecessor's end.
     residues.push(
         grammar_ordinal_table
-            .mul(ordinal_next_active.sub(current[BASE_ORDINAL_EQUAL_CONTINUE]))
-            .mul(current[BASE_CHILD].add(A::ONE).sub(current[BASE_D])),
+            .mul(current[BASE_ORDINAL_EQUAL_CONTINUE])
+            .mul(next[BASE_START].sub(current[BASE_CONTENT_END]))
+            .add(entries_rule),
     );
     residues.push(
         grammar_ordinal_table
             .mul(ordinal_next_active.sub(current[BASE_ORDINAL_EQUAL_CONTINUE]))
             .mul(current[BASE_B].sub(A::ONE).sub(current[BASE_C])),
     );
+    // E = next_active * same_parent. Thus 1-E is the disjoint union
+    // of a key change and the end of the active prefix.
     residues.push(
         grammar_ordinal_table
-            .mul(A::ONE.sub(ordinal_next_active))
+            .mul(A::ONE.sub(current[BASE_ORDINAL_EQUAL_CONTINUE]))
             .mul(current[BASE_CHILD].add(A::ONE).sub(current[BASE_D])),
     );
     residues.push(
@@ -8888,22 +8906,10 @@ fn evaluate_rfc5280_relation_with_context_v1<A: PolynomialAirFieldV1>(
                 RFC5280_RESIDUE_SECTIONS_V1[15].1 / ZK_X509_RFC5280_STARK_BUS_LANES_V1,
             ),
         );
-        let grammar_ordinal_source_factor = grammar_ordinal_factor_v1(
-            current[BASE_DOCUMENT],
-            current[BASE_PARENT],
-            current[BASE_CHILD],
-            current[BASE_G],
-            lane,
-            challenges,
-        );
-        let grammar_ordinal_table_factor = grammar_ordinal_factor_v1(
-            current[BASE_DOCUMENT],
-            current[BASE_PARENT],
-            current[BASE_CHILD],
-            current[BASE_D],
-            lane,
-            challenges,
-        );
+        let grammar_ordinal_source_factor =
+            grammar_ordinal_factor_v1(current, current[BASE_G], lane, challenges);
+        let grammar_ordinal_table_factor =
+            grammar_ordinal_factor_v1(current, current[BASE_D], lane, challenges);
         for (before, after, gate, factor) in [
             (
                 AUX_GRAMMAR_ORDINAL_SOURCE_BEFORE + lane,
@@ -11772,6 +11778,245 @@ mod tests {
             );
             assert_eq!(row, expected, "difference {difference}");
         }
+    }
+
+    #[test]
+    fn empty_crl_requires_absent_entries_even_with_arbitrary_rule_helper() {
+        let material = build_zk_x509_rfc5280_stark_base_material_v1(&canonical_trace_v1()).unwrap();
+        let start = material.schedule.starts[ZkX509Rfc5280StarkFamilyV1::Grammar as usize];
+        let mut entries_rules = 0;
+        let mut entry_rules = 0;
+        for (i, rule) in ZK_X509_RFC5280_GRAMMAR_RULES_V1.iter().enumerate() {
+            let fixed = material.fixed_row(start + i).unwrap();
+            let mut row = material.base_row(start + i).unwrap();
+            let next = material.base_row(start + i + 1).unwrap();
+            assert_eq!(fixed[FIX_GRAMMAR_RULE_TABLE], F::ONE);
+            assert_eq!(fixed[FIX_GRAMMAR_ORDINAL_TABLE], F::ZERO);
+            let role = fixed[FIX_EXPECTED + 1];
+            assert_eq!(role, F(u64::from(rule.child_role)));
+            let is_entries = role == F(ZkX509Rfc5280GrammarRoleV1::CrlEntries as u64);
+            let is_entry = role == F(ZkX509Rfc5280GrammarRoleV1::CrlEntry as u64);
+            assert_eq!(fixed[FIX_REQUIRED_ACTIVE], F::ONE);
+            for n in 0..=ZK_X509_MAX_CRL_ENTRIES_V1 {
+                let key = crl_entries_rule_key_v1(role, F(n as u64));
+                assert_eq!(key == F::ZERO, is_entry || (is_entries && n == 0));
+            }
+            let accepts_grammar = |r: &ZkX509Rfc5280StarkBaseRowV1| {
+                let values = evaluate_zk_x509_rfc5280_stark_residues_v1(
+                    r,
+                    &next,
+                    &neutral_aux_v1(),
+                    &neutral_aux_v1(),
+                    &fixed,
+                    &der_challenges_v1(),
+                    &challenges_v1(),
+                    terminal_claims_v1(),
+                )
+                .unwrap();
+                let offset: usize = RFC5280_RESIDUE_SECTIONS_V1[..4]
+                    .iter()
+                    .map(|(_, n)| n)
+                    .sum();
+                values[offset..offset + 34].iter().all(|&v| v == F::ZERO)
+            };
+            assert!(accepts_grammar(&row));
+            if is_entry {
+                entry_rules += 1;
+                for count in [0, 1, 2, 64] {
+                    row[BASE_ENTRY_COUNT] = F(count);
+                    row[BASE_B] = F(97);
+                    row[BASE_A] = F(count);
+                    assert!(accepts_grammar(&row));
+                    for delta in [F::ONE, F::ZERO.sub(F::ONE)] {
+                        row[BASE_A] = F(count).add(delta);
+                        assert!(!accepts_grammar(&row));
+                    }
+                }
+            }
+            if !is_entries {
+                continue;
+            }
+            entries_rules += 1;
+            row[BASE_ENTRY_COUNT] = F::ZERO;
+            for helper in [F::ZERO, F::ONE, F(17), F::ZERO.sub(F::ONE)] {
+                row[BASE_B] = helper;
+                row[BASE_A] = F::ZERO;
+                assert!(accepts_grammar(&row));
+                row[BASE_A] = F::ONE;
+                assert!(!accepts_grammar(&row));
+            }
+            for count in [1, 2, 64] {
+                row[BASE_ENTRY_COUNT] = F(count);
+                // Role 32 minus role 33 contributes a factor of -1.
+                row[BASE_B] = F(count - 1).mul(F(count << 16).inv().unwrap());
+                assert!(accepts_grammar(&row));
+                row[BASE_B] = row[BASE_B].add(F::ONE);
+                assert!(!accepts_grammar(&row));
+            }
+        }
+        assert_eq!(entries_rules, 1);
+        assert_eq!(entry_rules, 1);
+    }
+
+    #[test]
+    fn ordinal_product_binds_both_endpoints_and_rejects_coordinated_sibling_swap() {
+        let trace = canonical_trace_v1();
+        let material = build_zk_x509_rfc5280_stark_base_material_v1(&trace).unwrap();
+        let first = material.schedule.starts[ZkX509Rfc5280StarkFamilyV1::Grammar as usize]
+            + ZK_X509_RFC5280_GRAMMAR_RULE_COUNT_V1;
+        let source = material.schedule.starts[ZkX509Rfc5280StarkFamilyV1::SourceNode as usize];
+        let challenges = challenges_v1();
+        let mut matched = 0;
+        let mut swapped = false;
+        for i in first.. {
+            let mut row = material.base_row(i).unwrap();
+            if row[BASE_ACTIVE] == F::ZERO {
+                break;
+            }
+            let node_at = |r: &ZkX509Rfc5280StarkBaseRowV1| {
+                let doc = r[BASE_DOCUMENT].0 as usize;
+                let node = trace
+                    .semantic_provenance
+                    .iter()
+                    .flat_map(|p| &p.nodes)
+                    .find(|n| {
+                        usize::from(n.document) == doc && F(u64::from(n.start)) == r[BASE_START]
+                    })
+                    .expect("unique original TLV");
+                material
+                    .base_row(source + doc * 2048 + usize::from(node.node))
+                    .unwrap()
+            };
+            let mut left = node_at(&row);
+            let mut next = material.base_row(i + 1).unwrap();
+            for lane in 0..4 {
+                let factor = |r: &ZkX509Rfc5280StarkBaseRowV1, column: usize| {
+                    grammar_ordinal_factor_v1(r, r[column], lane, &challenges)
+                };
+                let expected = factor(&left, BASE_G);
+                assert_eq!(factor(&row, BASE_D), expected);
+                for (column, slot) in [(BASE_START, 5), (BASE_CONTENT_END, 6)] {
+                    let mut changed = row;
+                    changed[column] = changed[column].add(F::ONE);
+                    assert_eq!(
+                        factor(&changed, BASE_D).sub(expected),
+                        challenges.tuple[lane][slot]
+                    );
+                }
+            }
+            matched += 1;
+            if swapped || row[BASE_ORDINAL_EQUAL_CONTINUE] != F::ONE {
+                continue;
+            }
+            let mut right = node_at(&next);
+            if [BASE_TAG_CLASS, BASE_CONSTRUCTED, BASE_TAG_NUMBER]
+                .iter()
+                .any(|&c| left[c] != right[c])
+            {
+                continue;
+            }
+            let fixed = material.fixed_row(i).unwrap();
+            let evaluate = |r: &ZkX509Rfc5280StarkBaseRowV1, n: &ZkX509Rfc5280StarkBaseRowV1| {
+                let residues = evaluate_zk_x509_rfc5280_stark_residues_v1(
+                    r,
+                    n,
+                    &neutral_aux_v1(),
+                    &neutral_aux_v1(),
+                    &fixed,
+                    &der_challenges_v1(),
+                    &challenges,
+                    terminal_claims_v1(),
+                )
+                .unwrap();
+                let end: usize = RFC5280_RESIDUE_SECTIONS_V1[..5]
+                    .iter()
+                    .map(|(_, n)| n)
+                    .sum();
+                residues[..end].iter().filter(|&&v| v != F::ZERO).count()
+            };
+            assert_eq!(evaluate(&row, &next), 0);
+            // Exchange ordinals on the source side and both TLV spans on
+            // the sorted side. Even exact product equality then survives.
+            core::mem::swap(&mut left[BASE_CHILD], &mut right[BASE_CHILD]);
+            for column in [BASE_START, BASE_CONTENT_END] {
+                core::mem::swap(&mut row[column], &mut next[column]);
+            }
+            for lane in 0..4 {
+                let pair =
+                    |a: &ZkX509Rfc5280StarkBaseRowV1, b: &ZkX509Rfc5280StarkBaseRowV1, c: usize| {
+                        grammar_ordinal_factor_v1(a, a[c], lane, &challenges)
+                            .mul(grammar_ordinal_factor_v1(b, b[c], lane, &challenges))
+                    };
+                assert_eq!(pair(&left, &right, BASE_G), pair(&row, &next, BASE_D));
+            }
+            assert_eq!(evaluate(&row, &next), 1);
+            swapped = true;
+        }
+        assert!(swapped);
+        assert_eq!(
+            matched,
+            trace
+                .semantic_provenance
+                .iter()
+                .map(|p| p.nodes.len() - 1)
+                .sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn ordinal_group_end_checks_count_at_key_change_prefix_end_and_physical_boundary() {
+        let material = build_zk_x509_rfc5280_stark_base_material_v1(&canonical_trace_v1()).unwrap();
+        let start = material.schedule.starts[ZkX509Rfc5280StarkFamilyV1::Grammar as usize]
+            + ZK_X509_RFC5280_GRAMMAR_RULE_COUNT_V1;
+        let mut cases = [false; 3];
+        for i in start.. {
+            let row = material.base_row(i).unwrap();
+            if row[BASE_ACTIVE] == F::ZERO {
+                break;
+            }
+            if row[BASE_ORDINAL_EQUAL_CONTINUE] == F::ONE {
+                continue;
+            }
+            let mut next = material.base_row(i + 1).unwrap();
+            let mut fixed = material.fixed_row(i).unwrap();
+            let mut check = |next: &ZkX509Rfc5280StarkBaseRowV1,
+                             fixed: &ZkX509Rfc5280StarkFixedRowV1,
+                             kind: usize| {
+                let evaluate = |r| {
+                    let values = evaluate_zk_x509_rfc5280_stark_residues_v1(
+                        r,
+                        next,
+                        &neutral_aux_v1(),
+                        &neutral_aux_v1(),
+                        fixed,
+                        &der_challenges_v1(),
+                        &challenges_v1(),
+                        terminal_claims_v1(),
+                    )
+                    .unwrap();
+                    let offset: usize = RFC5280_RESIDUE_SECTIONS_V1[..4]
+                        .iter()
+                        .map(|(_, n)| n)
+                        .sum();
+                    values[offset..offset + 34].iter().all(|&v| v == F::ZERO)
+                };
+                assert!(evaluate(&row));
+                let mut changed = row;
+                changed[BASE_D] = changed[BASE_D].add(F::ONE);
+                assert!(!evaluate(&changed));
+                cases[kind] = true;
+            };
+            if row[BASE_ORDINAL_NEXT_ACTIVE] == F::ONE {
+                check(&next, &fixed, 0);
+            } else {
+                check(&next, &fixed, 1);
+                // A full physical family borders another active family.
+                fixed[FIX_ACTIVATION_CONTINUE] = F::ZERO;
+                next[BASE_ACTIVE] = F::ONE;
+                check(&next, &fixed, 2);
+            }
+        }
+        assert_eq!(cases, [true; 3]);
     }
 
     #[test]

@@ -8,10 +8,10 @@ the reviewed guest controller. --prepare-artifacts creates those exact binaries
 via native cat/SSH before the reviewed update. No secret files are read. Failed attempts are never overwritten.
 An explicit --failed-start-chain authenticates every failed startup since the
 completed deployment. Unchanged binaries can be retried in a fresh operation.
-Both pinned guest and Mac backing routes are required. Storage admission runs
+The OVH validator and unprivileged edge accounts must pin the same host. Storage admission runs
 before transfers and again before apply; no cleanup or alternate route is inferred.
---bind-backing-storage authors a fresh local deployment record from an explicit
-pinned Mac SSH route and VM backing directory; it contacts no host.
+--bind-edge-route authors a new local deployment record from an explicit
+pinned service account route on that host; it contacts no host.
 --observe-installation captures a v2 initial cohort without stopping validators.
 --installed-observation binds that actual capture for the first preserved-state
 update; it makes no claim that an earlier update or checkpoint receipt exists.
@@ -25,7 +25,8 @@ import fcntl
 from urllib.parse import urlsplit
 import taira_retry as retry
 from taira_update_guest import (COHORT_MAX_TIMEOUT_SECONDS, MAX_FAILED_START_ATTEMPTS,
-                                reject_retired_worker_plan, validate_update_plan_shape)
+                                reject_retired_worker_plan, validate_update_plan_shape,
+                                OVH_TARGET, require_ovh_elf)
 import base64
 import hashlib
 import importlib.util
@@ -33,7 +34,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import stat
 import subprocess
 import sys
@@ -107,18 +107,19 @@ def module(path, name):
 def validate_deployment(value):
     """Admit one explicit owner-public first-release Taira installation."""
     modern = value.get('schema') == 'taira.runtime-deployment.v2'
-    need(set(value) == {'schema', 'guest_ssh', 'backing_ssh', 'backing_path',
+    need(set(value) == {'schema', 'provider', 'guest_ssh', 'edge_ssh',
          'runtime_root', 'state_root', 'config_root',
          'config_release', 'genesis_manifest', 'network_id', 'public_origin', 'roles',
          'ports', 'replay_floor', 'renderer_sha256', 'current'}
          | ({'config_filename', 'kura_hash_journal'} if modern else set()), 'deployment fields differ')
     need(modern or value['schema'] == 'taira.runtime-deployment.v1', 'deployment schema differs')
+    need(value['provider'] == 'ovh', 'OVH deployment required')
     if modern:
         need(value['config_filename'] in ('config.toml', 'beacon.toml'), 'unsupported retained config name')
         need(value['kura_hash_journal'] in ('storage/blocks/canonical/blocks.hashes',
                                            'storage/kura/blocks/canonical/blocks.hashes'),
              'explicit canonical Kura hash journal required')
-    for key in ('runtime_root', 'state_root', 'config_root', 'genesis_manifest', 'backing_path'):
+    for key in ('runtime_root', 'state_root', 'config_root', 'genesis_manifest'):
         raw = value[key]
         need(isinstance(raw, str) and raw.startswith('/') and str(Path(os.path.normpath(raw))) == raw
              and not re.search(r'[\x00-\x1f\x7f]', raw), 'invalid public runtime path')
@@ -150,7 +151,7 @@ def validate_deployment(value):
                  and type(row['size']) is int and 1_000_000 < row['size'] < 1024**3,
                  'observed per-role daemon identity differs')
         need(re.fullmatch('[0-9a-f]{64}', value['renderer_sha256']), 'renderer digest missing')
-        retry.validate_ssh(value['guest_ssh']); retry.validate_ssh(value['backing_ssh'])
+        retry.validate_ovh_routes(value['guest_ssh'], value['edge_ssh'])
         return value
     if modern:
         need(current.get('kind') == 'completed-update', 'v2 requires an explicit predecessor kind')
@@ -169,20 +170,18 @@ def validate_deployment(value):
              'explicit retained receipt schema required')
     for digest in (value['renderer_sha256'], current['local_plan_sha256']):
         need(re.fullmatch('[0-9a-f]{64}', digest) is not None, 'public evidence digest missing')
-    retry.validate_ssh(value['guest_ssh'])
-    retry.validate_ssh(value['backing_ssh'])
+    retry.validate_ovh_routes(value['guest_ssh'], value['edge_ssh'])
     return value
 
 
 
-def bind_backing_storage(args):
-    """Author the required backing binding locally without altering its source record."""
+def bind_edge_route(args):
+    """Author the OVH edge binding locally without altering its source record."""
     raw = read_public(args.deployment)
     value = retry.decode(raw)
-    need(isinstance(value, dict) and 'backing_ssh' not in value and 'backing_path' not in value,
-         'backing authoring requires an unbound source; partial or existing bindings are refused')
-    value.update(backing_ssh=retry.decode(read_public(args.backing_route)),
-                 backing_path=args.backing_path)
+    need(isinstance(value, dict) and 'edge_ssh' not in value and value.get('provider') == 'ovh',
+         'edge authoring requires an unbound OVH deployment')
+    value['edge_ssh'] = retry.decode(read_public(args.edge_route))
     validate_deployment(value)
     parent = args.output.parent
     info = parent.lstat()
@@ -198,7 +197,7 @@ def bind_backing_storage(args):
 def validate_build(build, commit):
     need(re.fullmatch('[0-9a-f]{40}', commit) is not None and commit != '0' * 40,
          'exact approved source commit required')
-    need(build.get('commit') == commit and build.get('target') == 'aarch64-unknown-linux-gnu'
+    need(build.get('commit') == commit and build.get('target') == OVH_TARGET
          and build.get('profile') == 'release' and build.get('jobs') == 6
          and build.get('source_unchanged') is True and build.get('toolchain_unchanged') is True
          and build.get('deployed') is False and build.get('release_qualified') is False
@@ -329,9 +328,10 @@ def transfer_code(name, create_release, plan, admission):
     # stdin is inherited directly from the local artifact descriptor. Python
     # controls descriptors/paths only; /bin/cat owns the binary stream.
     return f'''
-import os,stat,fcntl,base64,hashlib
+import os,stat,fcntl,base64,hashlib,platform
 from pathlib import Path
 base=Path({plan['deployment']['runtime_root']!r})
+assert platform.system()=='Linux' and platform.machine()=='x86_64' and {plan['deployment']['provider']!r}=='ovh'
 assert os.geteuid()==0 and base.resolve()==base
 for ancestor in [base,*base.parents]:
  s=ancestor.lstat();assert stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022
@@ -371,9 +371,10 @@ os.execv('/bin/cat',['/bin/cat'])
 '''
 
 
-def artifact_transfer_argv(approved, remote_transfer):
-    need(approved[0] == '/usr/bin/ssh', 'qualified SSH executable differs')
-    return [approved[0], '-C', *approved[1:-1], remote_transfer]
+def artifact_transfer_argv(approved, source):
+    need(approved[0] == '/usr/bin/ssh' and approved[-1] == retry.OVH_VALIDATOR_COMMAND,
+         'qualified SSH validator launcher differs')
+    return [approved[0], '-C', *approved[1:-1], retry.ovh_validator_command(source)]
 
 
 def retained_artifacts(artifacts):
@@ -385,6 +386,8 @@ def retained_artifacts(artifacts):
         need(path.resolve() == path and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
              and info.st_nlink == 1 and not info.st_mode & 0o222 and info.st_size == artifact['size'],
              'candidate must be the retained read-only build artifact')
+        with path.open('rb') as stream:
+            require_ovh_elf(stream.fileno())
         digest = subprocess.check_output(['/usr/bin/shasum', '-a', '256', str(path)], text=True).split()[0]
         need(digest == artifact['sha256'], 'retained candidate artifact differs')
         retained.append((artifact, path))
@@ -414,7 +417,7 @@ def capacity_source(plan):
 
 def storage_remote(route, payload, output, name):
     """Retain bounded, metadata-only capacity observations on the exact pinned route."""
-    argv = retry.validate_ssh(route)
+    argv = retry.validate_ovh_guest(route)
     with (output / (name + '.stdout.json')).open('xb') as out, \
          (output / (name + '.stderr')).open('xb') as err:
         result = subprocess.run(argv, input=payload, stdout=out, stderr=err, timeout=60)
@@ -423,29 +426,11 @@ def storage_remote(route, payload, output, name):
 
 
 def admit_storage(plan, phase, output):
-    """Check the Mac first, then charge the guest's actual filesystem allocation plan."""
+    """Charge each filesystem on the single pinned OVH host, including its reserve."""
     source = capacity_source(plan)
     deployment = plan['deployment']
     guest = module(HERE / 'taira_update_guest.py', 'update_storage_admission')
     sizes = sum(row[3] for row in guest.artifact_identity(plan['artifacts'])) if phase == 'prepare' else 0
-    def backing(required, name):
-        allocation = {'schema': 'taira.disk-capacity.plan.v1', 'allocations': [
-            {'path': deployment['backing_path'], 'label': 'guest allocation including reserve',
-             'bytes': required, 'inodes': 1},
-            {'path': deployment['backing_path'], 'label': 'Mac physical backing headroom',
-             'bytes': 2 * 1024**3, 'inodes': 1024}]}
-        payload = retry.remote_payload(source, 'evaluate', allocation, print_result=True)
-        payload = (b'import sys,os,stat\nassert sys.platform == "darwin", "backing capacity requires the approved Mac host"\n'
-                   + ('assert stat.S_ISDIR(os.lstat(' + repr(deployment['backing_path'])
-                      + ').st_mode), "explicit Mac backing directory is absent or not a directory"\n').encode()
-                   + payload)
-        result = storage_remote(deployment['backing_ssh'], payload, output, name)
-        need(result.get('schema') == 'taira.disk-capacity.result.v1'
-             and result.get('passed') is True and result.get('errors') == [],
-             'insufficient Mac physical backing capacity before ' + phase)
-    # This preliminary floor is deliberately not the full admission. It reports
-    # a full Mac even when its sparse guest can no longer complete an SSH handshake.
-    backing(sizes + 64 * 1024**2 + 2 * 1024**3, 'backing-capacity-before-' + phase)
     guest_source = read_public(HERE / 'taira_update_guest.py')
     need(sha(guest_source) == plan['guest_sha256'], 'reviewed guest controller changed')
     request = dict(plan=plan, phase=phase, capacity_source=base64.b64encode(source).decode())
@@ -454,14 +439,14 @@ def admit_storage(plan, phase, output):
     need(admission.get('schema') == 'taira.update-storage-admission.v1'
          and admission.get('operation') == plan['operation'] and admission.get('commit') == plan['commit']
          and admission.get('phase') == phase and admission.get('capacity_sha256') == plan['capacity_sha256']
-         and admission.get('guest_capacity', {}).get('passed') is True,
+         and admission.get('guest_capacity', {}).get('passed') is True
+         and admission['guest_capacity'].get('errors') == [],
          'guest storage admission differs from the exact update')
     # The checker owns grouping by actual filesystem, including one reserve per
     # device. Existing files are already charged; only new allocation is added.
     required = sum(row['bytes'] for row in admission['guest_plan']['allocations'])
     need(type(required) is int and required >= sizes + 64 * 1024**2 + 2 * 1024**3,
          'guest storage admission omitted required allocation')
-    backing(required, 'backing-capacity-' + phase)
     return admission
 
 
@@ -480,12 +465,12 @@ def prepare_artifacts(args, deployment, build_raw):
         'capacity_sha256': sha(read_public(HERE / 'taira_disk_capacity.py')),
         'guest_sha256': sha(read_public(HERE / 'taira_update_guest.py'))}
     retained = retained_artifacts(artifacts)
-    argv = retry.validate_ssh(deployment['guest_ssh'])
+    argv = retry.validate_ovh_guest(deployment['guest_ssh'])
     args.output.mkdir(mode=0o700)
     write_new(args.output / 'artifact-preparation.json', (json.dumps(plan, sort_keys=True) + '\n').encode())
     admission = admit_storage(plan, 'prepare', args.output)
     for index, (artifact, path) in enumerate(retained):
-        remote = shlex.join(['/usr/bin/python3', '-I', '-c', transfer_code(artifact['name'], index == 0, plan, admission)])
+        remote = transfer_code(artifact['name'], index == 0, plan, admission)
         with path.open('rb') as source, (args.output / (artifact['name'] + '-transfer.stderr')).open('xb') as error:
             result = subprocess.run(artifact_transfer_argv(argv, remote), stdin=source,
                 stdout=subprocess.DEVNULL, stderr=error, timeout=300)
@@ -526,7 +511,7 @@ def apply_plan(args):
              'failed-start recovery plan differs from its public inputs')
     need(args.output.is_absolute() and args.output.parent.resolve() == args.output.parent
          and not args.output.exists(), 'fresh absolute local output required')
-    argv = retry.validate_ssh(plan['deployment']['guest_ssh'])
+    argv = retry.validate_ovh_guest(plan['deployment']['guest_ssh'])
     artifacts = plan['artifacts']
     need([row['name'] for row in artifacts] == ['iroha3d_taira', 'iroha', 'kagami'],
          'exact same-release daemon, CLI and Kagami required')
@@ -601,37 +586,36 @@ def main():
                         help='actual maintained first-adoption observation; never a prior update receipt')
     parser.add_argument('--failed-start-chain', type=Path,
                         help='ordered digest-bound failed attempts since the last completed deployment')
-    parser.add_argument('--bind-backing-storage', action='store_true',
-                        help='author a fresh local deployment record with the explicit Mac binding; no SSH')
-    parser.add_argument('--backing-route', type=Path,
-                        help='owner-public JSON containing the approved Mac SSH argv and exact host-key pins')
-    parser.add_argument('--backing-path', help='canonical absolute Mac VM backing directory')
+    parser.add_argument('--bind-edge-route', action='store_true',
+                        help='author a fresh local deployment record with the pinned OVH edge route; no SSH')
+    parser.add_argument('--edge-route', type=Path,
+                        help='owner-public JSON containing the approved edge SSH argv and exact host-key pins')
     args = parser.parse_args()
-    if args.bind_backing_storage:
-        need(args.backing_route is not None and args.backing_path is not None
+    if args.bind_edge_route:
+        need(args.edge_route is not None
              and args.prepared_result is None and args.operation is None
              and not args.prepare_artifacts
              and not args.observe_installation and args.installed_observation is None
              and not args.plan_only and args.failed_start_chain is None and args.retained_renderer is None,
-             'backing authoring requires only deployment, backing-route, backing-path and fresh output')
+             'edge authoring requires only deployment, edge-route and fresh output')
     elif args.observe_installation:
         need(args.prepared_result is None and args.operation is None and not args.prepare_artifacts
              and not args.plan_only and args.failed_start_chain is None
-             and args.installed_observation is None and args.backing_route is None and args.backing_path is None
+             and args.installed_observation is None and args.edge_route is None
              and args.retained_renderer is None,
              'initial observation is a separate read-only command')
     else:
-        need(args.backing_route is None and args.backing_path is None
+        need(args.edge_route is None
              and args.prepared_result is not None and args.operation is not None,
-             'update requires prepared-result and operation; backing authoring is a separate local command')
+             'update requires prepared-result and operation; edge authoring is a separate local command')
     need(not args.prepare_artifacts or (not args.plan_only and args.failed_start_chain is None
                                        and args.retained_renderer is None),
          'prepare-artifacts is separate from plan-only and failed-start recovery')
     os.umask(0o077)
     need(subprocess.check_output(['git', 'branch', '--show-current'], cwd=ROOT, text=True).strip()
          == 'optimizations', 'only optimizations is allowed')
-    if args.bind_backing_storage:
-        bind_backing_storage(args)
+    if args.bind_edge_route:
+        bind_edge_route(args)
         return
     deployment = validate_deployment(retry.decode(read_public(args.deployment)))
     parent = args.output.parent

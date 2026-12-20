@@ -12,7 +12,6 @@ use iroha_data_model::runtime::{
     },
     definition::DefinitionDescriptorV1,
 };
-use std::alloc::Layout;
 
 struct BorrowedRow<'a> {
     table: &'a str,
@@ -22,45 +21,6 @@ struct BorrowedRow<'a> {
 
 #[cfg(test)]
 mod tests;
-
-struct FundedKey {
-    key: StateKeyV1,
-    _reservation: iroha_allocation::AllocationReservation,
-}
-
-impl BorrowedRow<'_> {
-    fn owned_key(&self, budget: &AllocationBudget) -> Result<FundedKey, KeyedCaptureError> {
-        let table_layout = Layout::array::<u8>(self.table.len()).map_err(|_| {
-            KeyedCaptureError::SourceMismatch("unrepresentable carrier table".into())
-        })?;
-        let key_layout = Layout::array::<u8>(self.key.len())
-            .map_err(|_| KeyedCaptureError::SourceMismatch("unrepresentable carrier key".into()))?;
-        let reservation = budget
-            .try_reserve_layouts([table_layout, key_layout])
-            .map_err(|original| KeyedCaptureError::Deferred(original.into()))?;
-        let mut table = String::new();
-        table
-            .try_reserve_exact(self.table.len())
-            .map_err(|original| {
-                KeyedCaptureError::Deferred(
-                    iroha_allocation::AllocatorRefusal::from_vec_reserve(original, table_layout)
-                        .into(),
-                )
-            })?;
-        table.push_str(self.table);
-        let mut key = Vec::new();
-        key.try_reserve_exact(self.key.len()).map_err(|original| {
-            KeyedCaptureError::Deferred(
-                iroha_allocation::AllocatorRefusal::from_vec_reserve(original, key_layout).into(),
-            )
-        })?;
-        key.extend_from_slice(self.key);
-        Ok(FundedKey {
-            key: StateKeyV1 { table, key },
-            _reservation: reservation,
-        })
-    }
-}
 
 fn project<'a>(
     physical: &'a Row,
@@ -185,7 +145,7 @@ impl Collector {
             .sort_unstable_by(|a, b| (a.table.as_bytes(), a.key).cmp(&(b.table.as_bytes(), b.key)));
         let mut builder = KeyedStateBuilderV1::new(schema.digest, storage_budget);
         for row in rows.as_slice() {
-            let key = row.owned_key(self.budget())?;
+            let key = FundedKey::new(row.table, row.key, self.budget())?;
             builder.push(&key.key, row.value.expect("complete original value"))?;
         }
         Ok(builder.finish()?)
@@ -239,7 +199,7 @@ impl Collector {
                 if before.table != after.table || before.key != after.key {
                     return Err(KeyedCaptureError::SourceMismatch(field.id.into()));
                 }
-                let key = before.owned_key(self.budget())?;
+                let key = FundedKey::new(before.table, before.key, self.budget())?;
                 if predecessor.get(&key.key) != before.value {
                     return Err(KeyedCaptureError::SourceMismatch(before.table.into()));
                 }

@@ -3,6 +3,59 @@
 use super::*;
 
 #[test]
+fn committee_restore_rejects_invented_target_service_even_after_retirement() {
+    let mut fixture = fixture(7);
+    let session_id = fixture.transition.preparation.beacon_session_id().unwrap();
+    let pending = fixture
+        .world
+        .global_beacon_key_sessions
+        .view()
+        .get(&session_id)
+        .unwrap()
+        .clone();
+    let mut retired = pending.clone();
+    retired.activate(21).unwrap();
+    retired.retire(31).unwrap();
+    let mut cancelled = fixture.transition.clone();
+    cancelled.readiness.pop();
+    cancelled.outcome = Some(outcome(&fixture, false));
+    let mut uncredentialed = cancelled.clone();
+    uncredentialed.credentials = None;
+    uncredentialed.readiness.clear();
+    for transition in [fixture.transition.clone(), cancelled, uncredentialed] {
+        fixture
+            .world
+            .validator_committee_transitions
+            .insert(2, transition);
+        fixture
+            .world
+            .global_beacon_key_sessions
+            .insert(session_id, pending.clone());
+        validate_persisted_progress(&fixture.world.view()).unwrap();
+        fixture
+            .world
+            .global_beacon_key_sessions
+            .insert(session_id, retired.clone());
+        assert!(
+            validate_persisted_progress(&fixture.world.view()).is_err(),
+            "a pending or cancelled target cannot have served under a retired beacon"
+        );
+    }
+    fixture.transition.outcome = Some(outcome(&fixture, true));
+    fixture
+        .world
+        .validator_committee_transitions
+        .insert(2, fixture.transition);
+    validate_persisted_progress(&fixture.world.view()).unwrap();
+    retired.activated_at_height = Some(22);
+    fixture
+        .world
+        .global_beacon_key_sessions
+        .insert(session_id, retired);
+    assert!(validate_persisted_progress(&fixture.world.view()).is_err());
+}
+
+#[test]
 fn committee_restore_beacon_matches_both_sides_of_activation_cut() {
     let mut fixture = fixture(7);
     validate_current_beacon(

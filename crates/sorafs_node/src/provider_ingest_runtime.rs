@@ -1003,7 +1003,10 @@ pub trait ProviderIngestFinalizedLedgerV1: ProviderIngestFinalizedAnchorRetainer
     ///
     /// `at_finalized_cursor` is `None` only for the first page of a scan. Every
     /// continuation supplies the exact immutable cursor returned by that first
-    /// page, including continuations resumed in a later runtime tick.
+    /// page, including continuations resumed in a later runtime tick. Return
+    /// every assignment in the covered interval. A successful final page
+    /// certifies absence through the end of the provider projection. A missing
+    /// archive or partial query must return an error, never an empty page.
     fn read_assignment_page<'a>(
         &'a self,
         claim_factory: ProviderIngestFinalizedClaimFactoryV1,
@@ -1126,13 +1129,41 @@ impl ProviderIngestMusubiArchiveFetchBindingV1 {
     }
 }
 /// Exact fetch request containing no source credentials or lease material.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Equality covers the canonical authorization, identities and archive binding.
+/// Local scheduling order is never part of a grant or its wire representation.
+#[derive(Debug, Clone, Eq)]
 pub struct ProviderIngestSourceRequestV1 {
     authorization: FinalizedProviderIngestAuthorizationV1,
     source_provider_ids: Vec<[u8; 32]>,
+    // Local scheduling only. Never changes the canonical list or its evidence.
+    first_source: usize,
     musubi_archive: Option<ProviderIngestMusubiArchiveFetchBindingV1>,
 }
+impl PartialEq for ProviderIngestSourceRequestV1 {
+    fn eq(&self, other: &Self) -> bool {
+        self.authorization == other.authorization
+            && self.source_provider_ids == other.source_provider_ids
+            && self.musubi_archive == other.musubi_archive
+    }
+}
 impl ProviderIngestSourceRequestV1 {
+    // Only narrow an already validated inventory. A malformed tail must not
+    // be hidden by the per-fetch ceiling. A new claim tries the next page
+    // even after a restart or a deferral that did not consume a retry.
+    fn schedule_sources(&mut self, limit: usize, generation: u64) {
+        let ids = &mut self.source_provider_ids;
+        // The request constructor and policy guarantee nonempty, bounded
+        // inventories and nonzero page sizes. Claims start at generation one.
+        let pages = ids.len().div_ceil(limit) as u64;
+        let attempt = generation - 1;
+        let start = (attempt % pages) as usize * limit;
+        ids.drain(..start);
+        ids.truncate(limit);
+        // A metadata commitment may fail only after the last verified chunk.
+        // On the next visit to this page, prefer a different metadata peer.
+        self.first_source = ((attempt / pages) % ids.len() as u64) as usize;
+    }
+
     /// Construct one canonical request for an authenticated provider source.
     ///
     /// The optional Musubi value is informational transport data, not finalized evidence. It must
@@ -1167,6 +1198,7 @@ impl ProviderIngestSourceRequestV1 {
         Ok(Self {
             authorization,
             source_provider_ids,
+            first_source: 0,
             musubi_archive,
         })
     }
@@ -1179,6 +1211,12 @@ impl ProviderIngestSourceRequestV1 {
     #[must_use]
     pub fn source_provider_ids(&self) -> &[[u8; 32]] {
         &self.source_provider_ids
+    }
+    /// Visit each selected source once, rotating the first peer on
+    /// successive claims. Authority checks use the canonical provider list.
+    pub fn sources_in_attempt_order(&self) -> impl Iterator<Item = &[u8; 32]> {
+        let (before, after) = self.source_provider_ids.split_at(self.first_source);
+        after.iter().chain(before)
     }
     /// Informational Musubi commitment derived from the opaque finalized claim.
     #[must_use]
@@ -1308,6 +1346,15 @@ impl ProviderIngestAuthenticatedSourceBindingV1 {
 pub trait ProviderIngestAuthenticatedSourceFetchV1: Send + Sync + 'static {
     /// Verified material passed directly to local storage.
     type Fetched: Send + 'static;
+    /// Discover completed peers for a one-copy recovery using its original
+    /// assignment and failed ticket. A transport lacking current native evidence
+    /// returns no candidates. Every fetch must still authorize both peers.
+    fn recovery_sources(
+        &self,
+        _authorization: FinalizedProviderIngestAuthorizationV1,
+    ) -> ProviderIngestFutureV1<'_, Vec<[u8; 32]>> {
+        Box::pin(async { Vec::new() })
+    }
     /// Fetch and verify exact material from an authenticated governed source.
     fn fetch<'a>(
         &'a self,
@@ -1637,7 +1684,7 @@ impl<Fetched: Send + 'static> ProviderIngestAuthenticatedSourceFetchV1
         Box::pin(async move {
             self.validate_request(&request)?;
             let mut content_rejected = false;
-            for provider_id in request.source_provider_ids() {
+            for provider_id in request.sources_in_attempt_order() {
                 let source = self
                     .sources
                     .get(provider_id)
@@ -1976,6 +2023,8 @@ impl ProviderIngestLocalStoredV1 {
 /// Exact local storage boundary.
 pub trait ProviderIngestLocalStorageV1<Fetched>: Send + Sync + 'static {
     /// Verify whether exact authorized material is already durable locally.
+    /// A staged publisher source may be committed here. Any blocking writer
+    /// must remain joined to this operation through cancellation.
     ///
     /// A Musubi claim requires the complete semantic bundle verifier and a matching receipt.
     fn verify_existing<'a>(
@@ -2595,7 +2644,45 @@ where
                 recovered_interrupted_signing = true;
             }
             let finalized_block_time_ms = page.finalized_block_time_ms;
-            for row in page.rows {
+            // Validate the whole leased interval before treating a missing
+            // assignment as withdrawn, including the trailing empty interval.
+            let mut validated = Vec::with_capacity(page.rows.len());
+            let mut present = BTreeMap::new();
+            let mut terminal_rows = 0;
+            for row in &page.rows {
+                let assignment = validate_assignment(
+                    row,
+                    cursor,
+                    self.provider_id,
+                    &self.network_id,
+                    self.policy,
+                )?;
+                present.insert(
+                    assignment.authorization.order_id(),
+                    assignment.authorization.job_id(),
+                );
+                if !matches!(row.order.status, ReplicationOrderStatus::Pending)
+                    || row
+                        .order
+                        .provider_completion(ProviderId::new(self.provider_id))
+                        .is_some()
+                {
+                    terminal_rows += 1;
+                }
+                validated.push(assignment);
+            }
+            outcome.jobs_cancelled =
+                outcome
+                    .jobs_cancelled
+                    .saturating_add(self.outbox.reconcile_assignment_interval(
+                        cursor,
+                        self.provider_id,
+                        after,
+                        page.next_after_order_id,
+                        &present,
+                        terminal_rows,
+                    )?);
+            for (row, assignment) in page.rows.into_iter().zip(validated) {
                 if shutdown_requested
                     .is_some_and(|requested| requested.load(std::sync::atomic::Ordering::Acquire))
                 {
@@ -2603,7 +2690,7 @@ where
                 }
                 outcome.rows_scanned = outcome.rows_scanned.saturating_add(1);
                 self.process_row(
-                    row,
+                    (row, assignment),
                     cursor,
                     finalized_block_time_ms,
                     &mut source_budget,
@@ -2625,7 +2712,7 @@ where
     #[allow(clippy::too_many_lines)]
     async fn process_row(
         &self,
-        row: ProviderIngestFinalizedAssignmentV1,
+        (row, assignment): (ProviderIngestFinalizedAssignmentV1, ValidatedAssignmentV1),
         cursor: ProviderIngestFinalizedCursorV1,
         finalized_block_time_ms: u64,
         source_budget: &mut usize,
@@ -2634,14 +2721,9 @@ where
         let ValidatedAssignmentV1 {
             authorization,
             source_provider_ids,
+            is_recovery,
             musubi_archive,
-        } = validate_assignment(
-            &row,
-            cursor,
-            self.provider_id,
-            &self.network_id,
-            self.policy,
-        )?;
+        } = assignment;
         let job_id = authorization.job_id();
         let provider_id = ProviderId::new(self.provider_id);
         if let Some(completion) = row.order.provider_completion(provider_id) {
@@ -2710,16 +2792,32 @@ where
             | ProviderIngestDeliveryStateV1::SourceClaimed { .. }
                 if *source_budget != 0 =>
             {
-                if self
+                let attempted = match self
                     .process_source(
                         authorization.clone(),
                         source_provider_ids,
+                        is_recovery,
                         musubi_archive.clone(),
                         cursor,
                         outcome,
                     )
-                    .await?
+                    .await
                 {
+                    Ok(attempted) => attempted,
+                    Err(ProviderIngestRuntimeErrorV1::Outbox(
+                        ProviderIngestOutboxError::SourceClaimExpired,
+                    )) => {
+                        // Discard the stale result. Only the next bounded claim may
+                        // charge this expiry and verify any bytes already published.
+                        *source_budget -= 1;
+                        iroha_logger::warn!(
+                            "SoraFS ingest source lease expired during work, leaving the job for revalidation"
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                if attempted {
                     *source_budget -= 1;
                     if let Ok(status) = self.outbox.status(job_id)
                         && let ProviderIngestDeliveryStateV1::LocalStored {
@@ -2783,6 +2881,7 @@ where
         &self,
         authorization: FinalizedProviderIngestAuthorizationV1,
         source_provider_ids: Vec<[u8; 32]>,
+        is_recovery: bool,
         musubi_archive: Option<ProviderIngestFinalizedMusubiArchiveClaimV1>,
         cursor: ProviderIngestFinalizedCursorV1,
         outcome: &mut ProviderIngestTickOutcomeV1,
@@ -2810,9 +2909,13 @@ where
         let verify = self
             .storage
             .verify_existing(authorization.clone(), musubi_archive.clone());
-        let (claim, existing) = self.await_with_lease(claim, cursor, verify).await?;
+        // A local hit can commit a staged upload. Hold the claim until the
+        // physical operation settles, even if its soft deadline passes.
+        let (claim, existing) = self
+            .await_mutating_storage_with_lease(claim, cursor, verify)
+            .await?;
         match existing {
-            LeaseOperationOutcomeV1::Completed(Ok(Some(stored))) => {
+            Ok(Some(stored)) => {
                 if !local_stored_matches(&stored, &authorization, musubi_archive.as_ref()) {
                     self.outbox.dead_letter_source(
                         &claim,
@@ -2844,21 +2947,25 @@ where
                 outcome.manifests_stored = outcome.manifests_stored.saturating_add(1);
                 return Ok(true);
             }
-            LeaseOperationOutcomeV1::Completed(Ok(None)) => {}
-            LeaseOperationOutcomeV1::Completed(Err(error)) => {
+            // An incomplete staged upload is a clean miss even after a slow scan.
+            // Give the assigned peers their independent fetch budget.
+            Ok(None) => {}
+            Err(error) => {
                 self.handle_storage_failure(claim, cursor, error)?;
                 return Ok(true);
             }
-            LeaseOperationOutcomeV1::TimedOut => {
-                self.outbox.schedule_source_retry(
-                    &claim,
-                    self.clock.now_ms(),
-                    cursor,
-                    ProviderIngestFailureClassV1::StorageRejected,
-                )?;
-                return Ok(true);
-            }
         }
+        let (claim, source_provider_ids) = if is_recovery && source_provider_ids.is_empty() {
+            let resolve = self.fetch.recovery_sources(authorization.clone());
+            let (claim, result) = self.await_with_lease(claim, cursor, resolve).await?;
+            let sources = match result {
+                LeaseOperationOutcomeV1::Completed(ids) => ids,
+                LeaseOperationOutcomeV1::TimedOut => Vec::new(),
+            };
+            (claim, sources)
+        } else {
+            (claim, source_provider_ids)
+        };
         if source_provider_ids.is_empty() {
             // No admitted source exists yet: wait for staging or an assigned provider's
             // completion without consuming the bounded retry budget.
@@ -2866,7 +2973,7 @@ where
                 .defer_source_unavailable(&claim, self.clock.now_ms(), cursor)?;
             return Ok(true);
         }
-        let request = match ProviderIngestSourceRequestV1::new(
+        let mut request = match ProviderIngestSourceRequestV1::new(
             authorization.clone(),
             source_provider_ids,
             musubi_archive
@@ -2884,6 +2991,9 @@ where
                 return Err(ProviderIngestRuntimeErrorV1::SourceProtocolViolation);
             }
         };
+        // Oversized ordinary assignments were rejected at validation. Only
+        // recovery can span pages, but both kinds rotate the first peer.
+        request.schedule_sources(self.policy.max_source_providers, claim.generation());
         let fetch = self.fetch.fetch(request);
         let (claim, fetched) = self.await_with_lease(claim, cursor, fetch).await?;
         let fetched = match fetched {
@@ -2934,10 +3044,6 @@ where
         let (claim, stored) = self
             .await_mutating_storage_with_lease(claim, cursor, store)
             .await?;
-        let stored = match stored {
-            MutatingStorageOutcomeV1::Completed(output)
-            | MutatingStorageOutcomeV1::CompletedAfterSoftTimeout(output) => output,
-        };
         match stored {
             Ok(stored) => {
                 if !local_stored_matches(&stored, &authorization, musubi_archive.as_ref()) {
@@ -3056,10 +3162,7 @@ where
         mut claim: ProviderIngestSourceClaimV1,
         cursor: ProviderIngestFinalizedCursorV1,
         future: Fut,
-    ) -> Result<
-        (ProviderIngestSourceClaimV1, MutatingStorageOutcomeV1<T>),
-        ProviderIngestRuntimeErrorV1,
-    >
+    ) -> Result<(ProviderIngestSourceClaimV1, T), ProviderIngestRuntimeErrorV1>
     where
         Fut: Future<Output = T> + Send,
     {
@@ -3085,15 +3188,14 @@ where
                     )?;
                 }
                 output = &mut future => {
-                    let outcome = if exceeded_soft_timeout {
-                        MutatingStorageOutcomeV1::CompletedAfterSoftTimeout(output)
-                    } else {
-                        MutatingStorageOutcomeV1::Completed(output)
-                    };
-                    return Ok((claim, outcome));
+                    return Ok((claim, output));
                 }
                 _ = &mut soft_timeout, if !exceeded_soft_timeout => {
                     exceeded_soft_timeout = true;
+                    iroha_logger::warn!(
+                        timeout_ms = self.policy.source_operation_timeout_ms,
+                        "SoraFS ingest storage exceeded its soft deadline, awaiting the active writer"
+                    );
                 }
             }
         }
@@ -3248,7 +3350,7 @@ where
                                 if signer_authority == expected_authority {
                                     submission_authority = Some(signer_authority.clone());
                                 }
-                                ProviderIngestCompletionAuthorityObservationV1::Active(
+                                ProviderIngestCompletionAuthorityObservationV1::active(
                                     signer_authority,
                                 )
                             }
@@ -3734,7 +3836,7 @@ where
             self.outbox.invalidate_stale_completion_authority(
                 job_id,
                 Some(provider_owner),
-                &ProviderIngestCompletionAuthorityObservationV1::Active(signer_authority.clone()),
+                &ProviderIngestCompletionAuthorityObservationV1::active(signer_authority.clone()),
                 self.clock.now_ms(),
                 cursor,
             )?;
@@ -3743,7 +3845,7 @@ where
         self.outbox.invalidate_stale_completion_authority(
             job_id,
             Some(provider_owner),
-            &ProviderIngestCompletionAuthorityObservationV1::Active(signer_authority.clone()),
+            &ProviderIngestCompletionAuthorityObservationV1::active(signer_authority.clone()),
             self.clock.now_ms(),
             cursor,
         )?;
@@ -3875,6 +3977,7 @@ where
 struct ValidatedAssignmentV1 {
     authorization: FinalizedProviderIngestAuthorizationV1,
     source_provider_ids: Vec<[u8; 32]>,
+    is_recovery: bool,
     musubi_archive: Option<ProviderIngestFinalizedMusubiArchiveClaimV1>,
 }
 fn local_stored_matches(
@@ -4109,7 +4212,9 @@ fn validate_assignment_with_source_bound(
             || completion.completion_epoch > row.order.deadline_epoch
             || previous_completion_epoch
                 .is_some_and(|previous| completion.completion_epoch < previous)
-            || completion.assignment_revision != row.order.assignment_revision
+            || !row
+                .order
+                .accepts_retained_revision(completion.assignment_revision)
             || !completion.completion_authority.is_valid()
             || completion.completion_authority.completion_signer != completion.completed_by
             || !completion.finalized_anchor.is_valid()
@@ -4176,6 +4281,10 @@ fn validate_assignment_with_source_bound(
     if !pin_order_lifecycle_is_valid {
         return Err(ProviderIngestRuntimeErrorV1::InvalidFinalizedBinding);
     }
+    let is_recovery = order.target_replicas < row.pin.manifest.policy.min_replicas
+        && row.musubi_archive.is_none()
+        && row.order.assignment_revision == 1
+        && order.recovery_ticket().is_some();
     let authorization = if let Some(claim) = row.musubi_archive.as_ref() {
         FinalizedProviderIngestAuthorizationV1::from_finalized_musubi_state(
             cursor.height,
@@ -4207,6 +4316,7 @@ fn validate_assignment_with_source_bound(
     Ok(ValidatedAssignmentV1 {
         authorization,
         source_provider_ids,
+        is_recovery,
         musubi_archive: row.musubi_archive.clone(),
     })
 }
@@ -4252,10 +4362,6 @@ fn authorization_from_status_and_row(
 enum LeaseOperationOutcomeV1<T> {
     Completed(T),
     TimedOut,
-}
-enum MutatingStorageOutcomeV1<T> {
-    Completed(T),
-    CompletedAfterSoftTimeout(T),
 }
 /// Fatal supervised-runtime failure.
 #[allow(clippy::large_enum_variant, variant_size_differences)]

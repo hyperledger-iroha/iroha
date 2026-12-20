@@ -8,7 +8,6 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.security.MessageDigest
-import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.Signature
 import java.util.Base64
@@ -18,6 +17,7 @@ import java.util.concurrent.CompletionException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import kotlin.test.Test
 import kotlin.test.assertNotEquals
@@ -31,11 +31,14 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
+import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
 import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.alias.*
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.core.model.FeeChargeKind
 import org.hyperledger.iroha.sdk.core.model.FeeChargeLimit
@@ -242,7 +245,12 @@ class HttpClientTransportTest {
         for (input in listOf("", "x".repeat(513), "\uD800")) {
             assertFailsWith<IllegalArgumentException> { RamLfeExecuteRequest.ownerInput(input, "12".repeat(32)) }
         }
-        assertEquals("prepare", sampleHkdfOwnerPolicy().prepareRequest("private@example.org", "12".repeat(32)).phase)
+        val policy = sampleIdentifierVerifierPolicy(currentOwnerExecuteFixture()["resolver_public_key"] as String)
+        assertEquals("prepare", policy.prepareRequest("private@example.org", "12".repeat(32)).phase)
+        val classicalKey = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x41))
+        assertFailsWith<IllegalArgumentException> {
+            sampleIdentifierVerifierPolicy(classicalKey).prepareRequest("private@example.org", "12".repeat(32))
+        }
         assertFailsWith<IllegalArgumentException> { sampleBfvPolicy(sampleBfvParameters()).prepareRequest("private@example.org", "12".repeat(32)) }
         assertFailsWith<IllegalArgumentException> { IdentifierResolveRequest.claim("phone#retail", "+819012345678", "12".repeat(32), sampleOpening()) }
     }
@@ -250,6 +258,12 @@ class HttpClientTransportTest {
     @Test
     fun identifierReceiptVerifierRejectsAdversarialReceipts() {
         val payload = sampleIdentifierResolutionPayload()
+        // Rust RamLfeAttestationPayload with a full-sized synthetic inner opening.
+        // Compare the encoding digest independently of the pure ML-DSA signature.
+        assertEquals(
+            "EAE5D13734A49BE29B90550E65522F7FDF8937C4BF2C885E6645B9F017948C7A",
+            sha256Hex(IdentifierReceiptVerifier.resolutionMessage(payload)),
+        )
         val fixture = signedIdentifierReceiptFixture(payload)
         val policy = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey)
         val receipt = IdentifierResolutionReceipt(
@@ -263,6 +277,32 @@ class HttpClientTransportTest {
             IdentifierReceiptAttestation("signed", fixture.signatureHex.uppercase(), null, null),
         ).verifyResolverAttestation(policy, verifyingKeyNetworkId))
         assertFailsWith<IllegalArgumentException> { receipt.verifyResolverAttestation(policy, otherNetworkId) }
+        val inactive = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey, active = false)
+        assertFalse(receipt.verifyResolverAttestation(inactive, verifyingKeyNetworkId))
+        val wrongResolver = sampleIdentifierVerifierPolicy(currentOwnerExecuteFixture()["resolver_public_key"] as String)
+        assertNotEquals(fixture.resolverPublicKey, wrongResolver.resolverPublicKey)
+        assertFalse(receipt.verifyResolverAttestation(wrongResolver, verifyingKeyNetworkId))
+        val classicalKey = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x41))
+        val weakOpener = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey, openingKey = classicalKey)
+        assertFalse(receipt.verifyResolverAttestation(weakOpener, verifyingKeyNetworkId))
+        val extraneousPhoneKey = sampleIdentifierVerifierPolicy(fixture.resolverPublicKey, phoneAttestor = classicalKey)
+        assertFalse(receipt.verifyResolverAttestation(extraneousPhoneKey, verifyingKeyNetworkId))
+        val bare = IdentifierReceiptCanonicalEncoder.encodePayload(payload)
+        for (message in listOf(
+            bare,
+            IrohaHash.prehash(bare),
+            "iroha.ram_lfe.execution.v1\u0000".toByteArray(StandardCharsets.US_ASCII) + bare,
+        )) {
+            val otherSignature = signedIdentifierReceiptFixture(payload, message = message)
+            val other = IdentifierResolutionReceipt(payload, IdentifierReceiptAttestation("signed", otherSignature.signatureHex, null, null))
+            assertFalse(other.verifyResolverAttestation(policy, verifyingKeyNetworkId))
+        }
+        val mlDsa65 = signedIdentifierReceiptFixture(payload, algorithm = SigningAlgorithm.ML_DSA)
+        val weakResolver = sampleIdentifierVerifierPolicy(mlDsa65.resolverPublicKey)
+        assertFalse(IdentifierResolutionReceipt(
+            payload,
+            IdentifierReceiptAttestation("signed", mlDsa65.signatureHex, null, null),
+        ).verifyResolverAttestation(weakResolver, verifyingKeyNetworkId))
 
         val tamperedReceipt = IdentifierResolutionReceipt(
             sampleIdentifierResolutionPayload(outputCiphertextHash = "67".repeat(32)),
@@ -645,7 +685,14 @@ class HttpClientTransportTest {
             string(fixture, "canonical_payload_sha256"),
             sha256Hex(IdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload)),
         )
-        assertTrue(receipt.verifyResolverAttestation(policy, intendedNetworkId))
+        // The diagnostic BFV vector still tests exact wire bytes and raw Ed25519 signing.
+        val prehash = IrohaHash.prehash(IdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload))
+        val key = requireNotNull(decodePublicKeyLiteral(policy.resolverPublicKey))
+        val verifier = Ed25519Signer()
+        verifier.init(false, Ed25519PublicKeyParameters(key.keyBytes, 0))
+        verifier.update(prehash, 0, prehash.size)
+        assertTrue(verifier.verifySignature(hexToBytes(requireNotNull(receipt.attestation.signature))))
+        assertFalse(receipt.verifyResolverAttestation(policy, intendedNetworkId))
 
         for (policyId in listOf(" phone#retail", "phone#retail ", "phone #retail", "phone# retail")) {
             val mutatedReceipt = identifierReceiptFromFixture(
@@ -4586,14 +4633,10 @@ class HttpClientTransportTest {
     }
 
     @Test
-    fun submitTransactionPrefersAuthoritativeReceiptHashHeaderForPolling() {
+    fun submitTransactionPollsTheLocallySignedHashAfterMatchingAcknowledgement() {
         val transaction = sampleTransaction(0x11)
         val localHash = SignedTransactionHasher.hashHex(transaction)
-        val authoritativeHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        val executor = TrackingExecutor(
-            expectedHash = authoritativeHash,
-            submitHeaderHash = authoritativeHash,
-        )
+        val executor = TrackingExecutor(localHash, localHash)
         val transport = HttpClientTransport(
             executor = executor,
             config = ClientConfig.builder()
@@ -4603,8 +4646,7 @@ class HttpClientTransportTest {
 
         val response = transport.submitTransaction(transaction).join()
 
-        assertFalse(localHash == response.hashHex())
-        assertEquals(authoritativeHash, response.hashHex())
+        assertEquals(localHash, response.hashHex())
 
         val payload = transport
             .waitForTransactionStatus(response.hashHex()!!, PipelineStatusOptions(intervalMillis = 0L))
@@ -4613,6 +4655,29 @@ class HttpClientTransportTest {
         assertEquals("Applied", PipelineStatusExtractor.extractStatusKind(payload).orElse(null))
         assertTrue(executor.observedExpectedHash)
         assertTrue(executor.observedCommittedAsPending)
+    }
+
+    @Test
+    fun submitTransactionReconcilesOnlyTheLocalHashAfterAnUnrelatedAcknowledgement() {
+        val transaction = sampleTransaction(0x11)
+        val localHash = SignedTransactionHasher.hashHex(transaction)
+        val unrelated = "0123456789abcdef".repeat(4)
+        assertNotEquals(localHash, unrelated)
+        val executor = TrackingExecutor(localHash, unrelated, unrelated)
+        val transport = HttpClientTransport(
+            executor = executor,
+            config = ClientConfig.builder().setBaseUri(URI.create("https://torii.example/api")).build(),
+        )
+
+        val error = assertFailsWith<CompletionException> { transport.submitTransaction(transaction).join() }
+        val uncertain = assertIs<AmbiguousTransactionSubmissionException>(error.cause)
+        assertEquals(202, uncertain.statusCode)
+        assertEquals(localHash, uncertain.hashHex)
+        assertFalse(executor.observedExpectedHash)
+        val payload = uncertain.reconcileWith(transport, PipelineStatusOptions(intervalMillis = 0L)).join()
+        assertEquals("Applied", PipelineStatusExtractor.extractStatusKind(payload).orElse(null))
+        assertTrue(executor.observedExpectedHash)
+        assertEquals(1, executor.submissions)
     }
 
     @Test
@@ -4639,7 +4704,9 @@ class HttpClientTransportTest {
             val error = assertFailsWith<CompletionException>(header) {
                 transport.submitTransaction(transaction).join()
             }
-            assertIs<IllegalStateException>(error.cause)
+            val uncertain = assertIs<AmbiguousTransactionSubmissionException>(error.cause)
+            assertEquals(localHash, uncertain.hashHex)
+            assertIs<IllegalStateException>(uncertain.cause)
         }
     }
 
@@ -4669,6 +4736,7 @@ class HttpClientTransportTest {
             val hash = "ab".repeat(32)
             val executor = StubResponseExecutor(
                 statusCode = 200,
+                contentType = "application/json",
                 body = """{"hash":"$hash","status":{"kind":"$kind"},"scope":"global","resolved_from":"state"}"""
                     .toByteArray(StandardCharsets.UTF_8),
             )
@@ -4700,6 +4768,7 @@ class HttpClientTransportTest {
                 val hash = "ab".repeat(32)
                 val executor = StubResponseExecutor(
                     statusCode = 200,
+                    contentType = "application/json",
                     body =
                         """{"hash":"$hash","status":{"kind":"$kind"$statusFields},"scope":"global","resolved_from":"$source"}"""
                             .toByteArray(StandardCharsets.UTF_8),
@@ -4750,6 +4819,99 @@ class HttpClientTransportTest {
             }
             assertIs<TransactionStatusHttpException>(error.cause)
             assertEquals(statusCode, (error.cause as TransactionStatusHttpException).status)
+        }
+    }
+
+    @Test
+    fun waitForTransactionStatusReconcilesPastQueueAndCacheWithoutResubmitting() {
+        val hash = "ab".repeat(32)
+        fun applied(source: String) =
+            """{"hash":"$hash","status":{"kind":"Applied","block_height":7},"scope":"global","resolved_from":"$source"}"""
+        val backend = QueueResponseExecutor(listOf(
+            200 to """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}""",
+            200 to applied("cache"),
+            200 to applied("state"),
+        ))
+        val ambiguous = AmbiguousTransactionSubmissionException(hash, 202, null, null, null)
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val options = PipelineStatusOptions(intervalMillis = 1, maxAttempts = 3)
+            val result = ambiguous.reconcileWith(client, options).get(5, TimeUnit.SECONDS)
+            TransactionFinality.requireApplied(result, hash)
+            assertEquals(3, backend.requests.size)
+            assertTrue(backend.requests.all { it.method == "GET" && it.uri.query == "hash=$hash&scope=global" })
+        }
+    }
+
+    @Test
+    fun publicPipelineStatusRejectsStateResolvedAppliedWithoutHeight() {
+        val hash = "ab".repeat(32)
+        for (scope in listOf("local", "global")) {
+            val payload = mapOf(
+                "hash" to hash,
+                "status" to mapOf("kind" to "Applied"),
+                "scope" to scope,
+                "resolved_from" to "state",
+            )
+            val error = assertFailsWith<IllegalStateException> {
+                PipelineStatusExtractor.normalizePublicStatus(payload)
+            }
+            assertContains(error.message.orEmpty(), "height")
+        }
+        val body = """{"hash":"$hash","status":{"kind":"Applied"},"scope":"global","resolved_from":"state"}"""
+        val backend = StubResponseExecutor(statusCode = 200, body = body.toByteArray(), contentType = "application/json")
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val error = assertFailsWith<CompletionException> {
+                client.waitForTransactionStatus(hash, PipelineStatusOptions(maxAttempts = 1)).join()
+            }
+            assertIs<IllegalStateException>(error.cause)
+        }
+    }
+
+    @Test
+    fun waitForTransactionStatusContinuesPastQueueAndCacheAppliedWithoutHeight() {
+        val hash = "ab".repeat(32)
+        val backend = QueueResponseExecutor(listOf(
+            200 to """{"hash":"$hash","status":{"kind":"Applied"},"scope":"global","resolved_from":"queue"}""",
+            200 to """{"hash":"$hash","status":{"kind":"Applied"},"scope":"global","resolved_from":"cache"}""",
+            200 to """{"hash":"$hash","status":{"kind":"Applied","block_height":9},"scope":"global","resolved_from":"state"}""",
+        ))
+        val observations = mutableListOf<Map<String, Any>>()
+        val options = PipelineStatusOptions(intervalMillis = 0, maxAttempts = 3, observer = { _, payload, _ ->
+            observations.add(payload)
+        })
+        HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+            val outcome = client.waitForTransactionStatus(hash, options).get(5, TimeUnit.SECONDS)
+            TransactionFinality.requireApplied(outcome, hash)
+            assertEquals(listOf("queue", "cache", "state"), observations.map { it["resolved_from"] })
+            for (pending in observations.take(2)) {
+                assertEquals(mapOf("kind" to "Applied"), pending["status"])
+                assertFailsWith<IllegalStateException> { TransactionFinality.requireApplied(pending, hash) }
+            }
+            assertEquals(3, backend.requests.size)
+        }
+    }
+
+    @Test
+    fun publicPipelineStatusRequiresExactPositiveU64BlockHeights() {
+        val hash = "ab".repeat(32)
+        fun observe(height: String, source: String = "state"): Map<String, Any> {
+            val body = """{"hash":"$hash","status":{"kind":"Applied","block_height":$height},"scope":"global","resolved_from":"$source"}"""
+            val backend = StubResponseExecutor(statusCode = 200, body = body.toByteArray(), contentType = "application/json")
+            return HttpClientTransport(backend, ClientConfig.builder().build()).use { client ->
+                client.waitForTransactionStatus(hash, PipelineStatusOptions(maxAttempts = 1)).join()
+            }
+        }
+
+        for (height in listOf("1", "18446744073709551615")) {
+            val payload = observe(height)
+            TransactionFinality.requireApplied(payload, hash)
+            assertEquals(height, (payload["status"] as Map<*, *>)["block_height"].toString())
+        }
+        for (source in listOf("state", "cache", "queue")) {
+            for (height in listOf("null", "0", "-1", "1.0", "1e2", "1.0000000000000001", "18446744073709551616")) {
+                val error = assertFailsWith<CompletionException>("$source $height") { observe(height, source) }
+                assertIs<IllegalStateException>(error.cause)
+            }
         }
     }
 
@@ -4878,6 +5040,7 @@ class HttpClientTransportTest {
         val hash = "fd".repeat(32)
         val executor = StubResponseExecutor(
             statusCode = 200,
+            contentType = "application/json",
             body = """{"hash":"$hash","status":{"kind":"Queued"},"scope":"global","resolved_from":"queue"}"""
                 .toByteArray(StandardCharsets.UTF_8),
         )
@@ -5445,24 +5608,22 @@ class HttpClientTransportTest {
         val signatureHex: String,
     )
 
-    private fun signedIdentifierReceiptFixture(payload: IdentifierResolutionPayload): IdentifierReceiptFixture {
-        val generator = KeyPairGenerator.getInstance("Ed25519")
-        val keyPair = generator.generateKeyPair()
-        val rawPublicKey = rawEd25519PublicKey(keyPair)
-        val payloadBytes = IdentifierReceiptCanonicalEncoder.encodePayload(payload)
-        val message = IrohaHash.prehash(payloadBytes)
-        val signer = Signature.getInstance("Ed25519")
-        signer.initSign(keyPair.private)
-        signer.update(message)
-        return IdentifierReceiptFixture(
-            resolverPublicKey = "ed25519:" + encodePublicKeyMultihash(0x01, rawPublicKey),
-            signatureHex = hex(signer.sign()).lowercase(),
-        )
-    }
-
-    private fun rawEd25519PublicKey(keyPair: KeyPair): ByteArray {
-        val encoded = keyPair.public.encoded
-        return encoded.copyOfRange(encoded.size - 32, encoded.size)
+    private fun signedIdentifierReceiptFixture(
+        payload: IdentifierResolutionPayload,
+        message: ByteArray = "iroha.identifier.resolution.v1\u0000".toByteArray(StandardCharsets.US_ASCII) +
+            IdentifierReceiptCanonicalEncoder.encodePayload(payload),
+        algorithm: SigningAlgorithm = SigningAlgorithm.ML_DSA_87,
+    ): IdentifierReceiptFixture {
+        val (privateKey, publicKey) = NativeSignerBridge.keypairFromSeed(algorithm, ByteArray(32) { 0x42 })
+        try {
+            val curve = if (algorithm == SigningAlgorithm.ML_DSA_87) 0x10 else 0x02
+            return IdentifierReceiptFixture(
+                resolverPublicKey = encodePublicKeyMultihash(curve, publicKey),
+                signatureHex = hex(NativeSignerBridge.signDetached(algorithm, privateKey, message)).lowercase(),
+            )
+        } finally {
+            privateKey.fill(0)
+        }
     }
 
     private fun sampleIdentifierResolutionPayload(
@@ -5485,7 +5646,7 @@ class HttpClientTransportTest {
                 executedAtMs = 42L,
                 expiresAtMs = 142L,
             ),
-            opening = sampleOpening(),
+            opening = RamLfeOutputOpening(sampleOpening().payload, "aa".repeat(SignatureAdmission.ML_DSA_87_SIGNATURE_LENGTH)),
             opaqueId = "opaque:" + "11".repeat(32),
             receiptHash = "22".repeat(31) + "23",
             uaid = "uaid:" + "33".repeat(31) + "35",
@@ -5495,20 +5656,24 @@ class HttpClientTransportTest {
     private fun sampleIdentifierVerifierPolicy(
         resolverPublicKey: String,
         policyId: String = "email#retail",
+        active: Boolean = true,
+        openingKey: String = resolverPublicKey,
+        phoneAttestor: String? = null,
     ): IdentifierPolicySummary =
         IdentifierPolicySummary(
             policyId = policyId,
-            programId = policyId,
+            programId = "identifier_lookup_retail",
             owner = "owner",
-            active = true,
-            normalization = IdentifierNormalization.PHONE_E164,
+            active = active,
+            normalization = IdentifierNormalization.EMAIL_ADDRESS,
             resolverPublicKey = resolverPublicKey,
             backend = "hkdf-sha3-512-prf-v1",
-            inputEncryption = "bfv-v1",
+            inputEncryption = null,
             inputEncryptionPublicParameters = null,
             inputEncryptionPublicParametersDecoded = null,
             note = null,
-            outputOpeningPublicKey = resolverPublicKey,
+            outputOpeningPublicKey = openingKey,
+            phoneRetailAttestorPublicKey = phoneAttestor,
         )
 
     private fun hex(bytes: ByteArray): String =
@@ -6171,21 +6336,6 @@ class HttpClientTransportTest {
             note = null,
             outputOpeningPublicKey = "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
         )
-    private fun sampleHkdfOwnerPolicy(): IdentifierPolicySummary =
-        IdentifierPolicySummary(
-            policyId = "string#retail",
-            programId = "string-retail-fixture",
-            owner = "owner",
-            active = true,
-            normalization = IdentifierNormalization.EXACT,
-            resolverPublicKey = "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
-            backend = "hkdf-sha3-512-prf-v1",
-            inputEncryption = null,
-            inputEncryptionPublicParameters = null,
-            inputEncryptionPublicParametersDecoded = null,
-            note = null,
-            outputOpeningPublicKey = "ed25519:ed01203B6A27BCCEB6A42D62A3A8D02A6F0D73653215771DE243A63AC048A18B59DA29",
-        )
     private fun sampleBfvParameters(): IdentifierBfvPublicParameters =
         IdentifierBfvPublicParameters(
             IdentifierBfvPublicParameters.Parameters(8L, 257L, 16_842_752L, 12),
@@ -6245,6 +6395,7 @@ class HttpClientTransportTest {
             return CompletableFuture.completedFuture(
                 TransportResponse.builder()
                     .setStatusCode(statusCode)
+                    .apply { if (body.isNotEmpty()) addHeader("Content-Type", "application/json") }
                     .setBody(body.toByteArray(StandardCharsets.UTF_8))
                     .build(),
             )
@@ -6253,8 +6404,11 @@ class HttpClientTransportTest {
 
     private class TrackingExecutor(
         private val expectedHash: String,
-        private val submitHeaderHash: String?,
+        private val submitHeaderHash: String,
+        private val signedHeaderHash: String = expectedHash,
     ) : HttpTransportExecutor {
+        var submissions = 0
+            private set
         var observedExpectedHash = false
             private set
         var observedCommittedAsPending = false
@@ -6266,12 +6420,12 @@ class HttpClientTransportTest {
                 return CompletableFuture.completedFuture(compatibleCapabilitiesResponse())
             }
             if (request.method == "POST") {
+                submissions++
                 val builder = TransportResponse.builder()
                     .setStatusCode(202)
                     .setBody(byteArrayOf())
-                if (submitHeaderHash != null) {
-                    builder.addHeader("x-iroha-entrypoint-hash", submitHeaderHash)
-                }
+                    .addHeader("x-iroha-entrypoint-hash", submitHeaderHash)
+                    .addHeader("x-iroha-signed-transaction-hash", signedHeaderHash)
                 return CompletableFuture.completedFuture(builder.build())
             }
             if (request.method == "GET") {
@@ -6286,6 +6440,7 @@ class HttpClientTransportTest {
                 return CompletableFuture.completedFuture(
                     TransportResponse.builder()
                         .setStatusCode(200)
+                        .addHeader("Content-Type", "application/json")
                         .setBody(
                             """{"hash":"$expectedHash","status":{"kind":"$kind"${if (kind == "Applied") ",\"block_height\":7" else ""}},"scope":"global","resolved_from":"${if (kind == "Applied") "state" else "cache"}"}"""
                                 .toByteArray(StandardCharsets.UTF_8),

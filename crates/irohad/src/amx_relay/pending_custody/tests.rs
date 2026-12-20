@@ -802,6 +802,76 @@ fn pending_staging_recovery_is_bounded_and_preserves_original_records() {
 }
 
 #[test]
+fn unsigned_prepare_yields_only_its_unused_ordinary_slot_across_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("pending");
+    let native = NativeFinalityFixture::new();
+    let owner = open(&path, &native, 1);
+    let prepare = carrier(84);
+    let settle = carrier(85);
+    let pair = handoff_group(86, Hash::new(b"independent handoff"));
+    owner.reserve_group(&pair).unwrap();
+    let lease = owner
+        .acquire_observation(prepare.source_plan, prepare.instruction, None)
+        .unwrap();
+    let digest = owner.reserve(&prepare).unwrap();
+    assert!(matches!(
+        owner.reserve(&settle),
+        Err(CustodyError::Capacity)
+    ));
+    let saved = owner
+        .load(&Slot::Pending(prepare.clone()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.digest, digest);
+    assert!(prepare.can_defer_unsigned_prepare(&saved.progress));
+    for key in &pair {
+        assert!(!key.can_defer_unsigned_prepare(&Progress::Reserved));
+    }
+    for progress in [
+        Progress::SignedCarrier {
+            identity: identity(),
+        },
+        Progress::Carrier {
+            identity: identity(),
+            target_height: 2,
+        },
+        Progress::Handoff {
+            inspected_height: 2,
+            captured_tip: 3,
+        },
+        Progress::LiveApproval,
+    ] {
+        assert!(!prepare.can_defer_unsigned_prepare(&progress));
+    }
+    owner
+        .retire_after_durable_route_result(&prepare, &digest)
+        .unwrap();
+    drop(lease);
+    drop(owner);
+
+    let owner = open(&path, &native, 1);
+    assert!(!owner.contains(&Slot::Pending(prepare.clone())).unwrap());
+    for key in pair {
+        assert!(owner.contains(&Slot::Pending(key)).unwrap());
+    }
+    let reserved = owner.reserve(&settle).unwrap();
+    let signed = owner
+        .bind_signed_identity(&settle, &reserved, identity())
+        .unwrap();
+    assert!(matches!(
+        owner.retire_after_durable_route_result(&settle, &reserved),
+        Err(CustodyError::Conflict)
+    ));
+    assert_eq!(owner.reserve(&settle).unwrap(), signed);
+    assert!(matches!(
+        owner.reserve(&prepare),
+        Err(CustodyError::Capacity)
+    ));
+    assert_eq!(owner.maximum_payload_bytes(), 5 * MAX_PENDING_RECORD_BYTES);
+}
+
+#[test]
 fn reservation_precedes_identity_and_full_capacity_preserves_the_original_slot() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("pending");

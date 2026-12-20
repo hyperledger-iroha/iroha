@@ -2,20 +2,21 @@
 //!
 //! The global chain `G` keeps its AMX state in the World cell `sumeragi_amx`
 //! ([`iroha_data_model::sumeragi_amx::SumeragiAmxState`]) and changes it only through the pure, deterministic transitions of that
-//! state. The executor requires the authenticated global root for all four coordinator
+//! state. The executor requires the authenticated global root for all five coordinator
 //! instructions, including genesis; a private dataspace bootstrap cannot install this role:
 //!
 //! - `RegisterAmxDataspaceV1` registers a participant dataspace with a foreign-committee tracker
 //!   anchored at an authenticated epoch context of its consensus instance (in genesis, or by an
 //!   authority holding `CanSetParameters`);
-//! - `BeginAmxV1` records `Begin{x, participants, d}` (a second `Begin` for `x` is rejected);
+//! - `BeginAmxV1` records the transaction, participants, height deadline and signed time expiry.
 //! - `RelayAmxPreparedV1` verifies a participant's `Prepared` record proof with its tracker; the
-//!   first `No` decides `Abort`, the `Yes` that completes the votes at a height `≤ d` decides
-//!   `Commit`, and later proofs are ignored;
+//!   first `No` decides `Abort`. Completing the `Yes` votes at height `≤ d` and strictly before
+//!   expiry decides `Commit`. Later proofs are ignored.
+//! - `ExpireAmxV1` lets a funded carrier obtain an Abort for a due, unresolved obligation.
 //! - `RelayAmxHandoffV1` advances a participant's tracker by one epoch;
 //! - after every block's transactions, `StateBlock::advance_sumeragi_amx` (the output seal's
-//!   finalizer) aborts every transaction whose deadline passed undecided — in the first block
-//!   with a height `> d` — and drops the transactions whose deadline passed.
+//!   finalizer) aborts pending obligations and prunes due entries at the first height `> d`
+//!   or ledger time at or above the signed expiry.
 //!
 //! Every record (`Begin`, `Decision`) is also written into the block's execution witness under
 //! its reserved key (`crate::exec_witness::record_write_amx_record`), so the ordinary-write root

@@ -11,3 +11,13 @@ export const ISO_PAYMENT_INTENT = Object.freeze({
     assetDefinitionId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
   }),
 });
+
+/** One directly routed payment with the IBAN and agent fields Torii requires. */
+export const ISO_SUBMISSION_FIELDS = Object.freeze({
+  ...ISO_PAYMENT_INTENT,
+  settlementDate: "2026-02-02",
+  debtorAccount: { iban: "GB82WEST12345698765432" },
+  creditorAccount: { iban: "GB33BUKB20201555555555" },
+  debtorAgent: { bic: "DEUTDEFF" },
+  creditorAgent: { bic: "MARKDEFF" },
+});

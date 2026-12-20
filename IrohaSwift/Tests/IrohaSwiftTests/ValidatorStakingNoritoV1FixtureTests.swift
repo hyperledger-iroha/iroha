@@ -204,6 +204,7 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
     func testAssetScopeRequiresCanonicalDataSpaceId() throws {
         let plan = try fields(fixtureRows()["monetary_plan"]!)
         let source = try fields(plan[2])
+        let destination = try fields(plan[3])
         let tag = uint(1, bytes: 4)
         for id in [UInt64(0), 42, UInt64.max] {
             let scope = tag + record([record([uint(id)])])
@@ -217,6 +218,11 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
             XCTAssertEqual(asset.noritoPayload, payload)
             XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(
                 noritoPayload: replacing(plan, index: 2, value: payload)))
+            var bothScoped = plan
+            bothScoped[2] = payload
+            bothScoped[3] = replacing(destination, index: 2, value: scope)
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(
+                noritoPayload: record(bothScoped)))
         }
         for body in [uint(42), record([uint(42, bytes: 7)]), record([uint(42) + Data([0])]),
                      record([uint(42), Data()])] {
@@ -547,6 +553,28 @@ final class ValidatorStakingNoritoV1FixtureTests: XCTestCase {
         XCTAssertEqual(decoded.validUntilHeight, UInt64.max)
         XCTAssertEqual(decoded.feeClaim.noritoPayload, plan[2])
         XCTAssertEqual(decoded.noritoPayload, record(high))
+    }
+
+    func testStakingTransfersAndFeeClaimsRequireWholeXorMinorUnits() throws {
+        let rows = try fixtureRows()
+        let minor = quantity([1], scale: 9)
+        let subMinor = quantity([1], scale: 10)
+        XCTAssertEqual(try ValidatorStakingNoritoV1.Quantity(noritoPayload: subMinor).scale, 10)
+        for name in ["monetary_plan", "monetary_bond_plan", "monetary_unbond_plan", "monetary_slash_plan"] {
+            let plan = try fields(rows[name]!)
+            let valid = replacing(plan, index: 4, value: minor)
+            XCTAssertEqual(try ValidatorStakingNoritoV1.MonetaryPlan(noritoPayload: valid).noritoPayload, valid)
+            XCTAssertThrowsError(try ValidatorStakingNoritoV1.MonetaryPlan(
+                noritoPayload: replacing(plan, index: 4, value: subMinor)))
+        }
+        let reward = try fields(rows["fee_reward_claim_plan"]!)
+        let fee = try fields(reward[2])
+        let validFee = replacing(fee, index: 5, value: minor)
+        let invalidFee = replacing(fee, index: 5, value: subMinor)
+        let valid = replacing(reward, index: 2, value: validFee)
+        XCTAssertEqual(try ValidatorStakingNoritoV1.RewardClaimPlan(noritoPayload: valid).noritoPayload, valid)
+        XCTAssertThrowsError(try ValidatorStakingNoritoV1.RewardClaimPlan(
+            noritoPayload: replacing(reward, index: 2, value: invalidFee)))
     }
 
     func testFeeRewardClaimRejectsChangedCustodyAndZeroAmount() throws {

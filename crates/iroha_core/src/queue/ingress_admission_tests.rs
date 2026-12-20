@@ -79,7 +79,18 @@ fn ingress_admission_routes_and_pushes_exactly_like_separate_operations() {
             separate.queue.routing_plan_hint(&hash)
         );
     }
-    let order = |queue: &Queue| std::iter::from_fn(|| queue.tx_gossip.pop()).collect::<Vec<_>>();
+    let order = |queue: &Queue| {
+        let mut index = queue.pending_order.lock();
+        let mut slots = vec![0; index.len()];
+        let window = index.gossip_window(&mut slots);
+        assert_eq!(window.len(), index.len(), "each admission is due once");
+        let hashes = window
+            .iter()
+            .map(|&id| index.pop_gossip(id).expect("sampled gossip head"))
+            .collect::<Vec<_>>();
+        assert_eq!(index.gossip_len(), 0);
+        hashes
+    };
     assert_eq!(order(&shared.queue), order(&separate.queue));
 }
 

@@ -12,7 +12,17 @@ pub(super) const PHASE: Duration = Duration::from_secs(120);
 
 #[test]
 fn observer_recovers_on_the_last_required_signed_row() -> Result<()> {
-    with_network(CASE, |network, rt, runs| {
+    run_with_last_row(4)
+}
+
+#[test]
+#[ignore = "one larger committee per process on the signed-row qualification runner"]
+fn production_committee_recovers_on_the_last_required_signed_row() -> Result<()> {
+    run_with_last_row(rs16_validator_loss::qualification_committee()?)
+}
+
+fn run_with_last_row(n: usize) -> Result<()> {
+    with_network(CASE, n, |network, rt, runs| {
         let observer = &network.observers()[0];
         let signer = &network.validators()[0];
         let initial = rs16_threshold_evidence::process_run(network, observer, rt)?;
@@ -20,9 +30,14 @@ fn observer_recovers_on_the_last_required_signed_row() -> Result<()> {
         rt.block_on(observer.shutdown());
         ensure!(!observer.is_running());
         let (account, target) = certify_registration(network, 3, Metadata::default())?;
+        let committee = &target.committed().commitment().schedule.current.committee;
+        let qc = target
+            .commit_qc()
+            .ok_or_else(|| eyre!("missing CommitQC"))?;
+        ensure!(committee.len() == n && qc.signers.count_ones() == n - (n - 1) / 3);
         let rows = rs16_row_source::Rows::from_certified(&baseline, &target)?;
         eprintln!(
-            "RS16_LAST_ROW certified height={} block={} k={} width={} stripes={}",
+            "RS16_LAST_ROW certified committee={n} height={} block={} k={} width={} stripes={}",
             target.committed().height(),
             target.committed().core_hash(),
             rows.k,
@@ -60,10 +75,11 @@ fn observer_recovers_on_the_last_required_signed_row() -> Result<()> {
 
 pub(super) fn with_network(
     case: &str,
-    scenario: impl FnOnce(&Network, &Runtime, &mut [usize; 5]) -> Result<()>,
+    n: usize,
+    scenario: impl FnOnce(&Network, &Runtime, &mut [usize]) -> Result<()>,
 ) -> Result<()> {
     init_instruction_registry();
-    let recipe = builder_with_fee(4, BOB_ID.clone(), "1")
+    let recipe = builder_with_fee(n, BOB_ID.clone(), "1")
         .with_base_seed(case)
         .with_observer_p2p_bootstrap(ObserverP2pBootstrap::new(1)?)?
         .with_config_layer(|layer| {
@@ -76,9 +92,12 @@ pub(super) fn with_network(
         .all_peers()
         .map(NetworkPeer::events)
         .collect::<Vec<_>>();
-    let mut runs = [1; 5];
-    ensure!(network.validators().len() == 4 && network.observers().len() == 1);
-    let result = scenario(&network, &rt, &mut runs);
+    let mut runs = vec![1; n + 1];
+    let result = if network.validators().len() == n && network.observers().len() == 1 {
+        scenario(&network, &rt, &mut runs)
+    } else {
+        Err(eyre!("unexpected last-row validator or observer count"))
+    };
     rt.block_on(network.shutdown());
     let closure = rs16_hold::clean_exits(&network, &rt, &mut exits, &runs);
     result.and(closure)
@@ -170,7 +189,7 @@ pub(super) fn restart_observer(
     network: &Network,
     rt: &Runtime,
     initial: (u32, usize),
-    runs: &mut [usize; 5],
+    runs: &mut [usize],
 ) -> Result<(u32, usize)> {
     let observer = &network.observers()[0];
     rt.block_on(network.shutdown());
@@ -183,7 +202,7 @@ pub(super) fn restart_observer(
         )
         .await
     })??;
-    runs[4] += 1;
+    runs[network.validators().len()] += 1;
     let original = rs16_threshold_evidence::process_run(network, observer, rt)?;
     ensure!(original.1 == initial.1 + 1);
     rs16_hold::wait_applied_on(network, &[observer], 2, Instant::now() + PHASE)?;

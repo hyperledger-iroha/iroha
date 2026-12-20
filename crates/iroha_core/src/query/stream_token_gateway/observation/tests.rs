@@ -787,11 +787,20 @@ fn reputation_delivery_reverifies_the_same_signed_check_after_pending_poll_publi
     let mut fixture = Fixture::ready();
     let request = fixture.request("reputation-foreground");
     let record = fixture.admit(&request);
-    let pending = fixture.bind(fixture.prepare(Selector::Admission(request)));
+    let selector = Selector::Admission(request);
+    let pending = fixture.bind(fixture.prepare(selector.clone()));
     let signed = pending.signed_transaction().encode_wire_v1().unwrap();
     let deadline = pending.deadline();
     fixture.publish(&pending);
     let proof = pending.verify_finalized(|| Ok(fixture.clock())).unwrap();
+    let mut expected = fixture.expected(selector);
+    assert!(proof.matches_source(fixture.chain.state(), &expected));
+    assert!(!proof.matches_source(
+        fixture.chain.state(),
+        &fixture.expected(Selector::Qualification)
+    ));
+    expected.observer = account(4);
+    assert!(!proof.matches_source(fixture.chain.state(), &expected));
 
     // A background poll observes the same pending record while its foreground consumer runs.
     let poll = fixture.verify(Selector::Pending { max_items: 4 });
@@ -1247,4 +1256,36 @@ fn gateway_original_refund_callbacks_wait_for_view_and_publication_retirement() 
             .unwrap()
     });
     assert_eq!(captured, record);
+}
+
+#[test]
+fn gateway_expiry_scheduling_hint_is_bounded_inclusive_and_read_only() {
+    let mut fixture = Fixture::ready();
+    let qualification = fixture.policy.qualification;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    assert_eq!(
+        stream_token_gateway_expiry_due_v1(
+            fixture.chain.state(),
+            qualification,
+            u64::MAX,
+            deadline
+        ),
+        Ok(false)
+    );
+    let request = fixture.request("expiry-maintenance");
+    let expiry = fixture.admit(&request).lease_expires_at_unix_ms.unwrap();
+    let height = fixture.chain.height();
+    let due = |through, qualification, deadline| {
+        stream_token_gateway_expiry_due_v1(fixture.chain.state(), qualification, through, deadline)
+    };
+    assert_eq!(due(expiry - 1, qualification, deadline), Ok(false));
+    assert_eq!(due(expiry, qualification, deadline), Ok(true));
+    assert_eq!(
+        due(expiry, qualification, Instant::now()),
+        Err(Error::Expired)
+    );
+    let mut stale = qualification;
+    stale.policy_digest[0] ^= 1;
+    assert_eq!(due(expiry, stale, deadline), Err(Error::Authority));
+    assert_eq!(fixture.chain.height(), height);
 }

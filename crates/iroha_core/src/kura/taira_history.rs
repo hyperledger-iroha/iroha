@@ -11,7 +11,9 @@ use iroha_data_model::{
     sumeragi_finality::{
         SumeragiFinalityProof,
         pq::{TAIRA_CHAIN_ID_V1, TAIRA_NETWORK_ID_V1},
-        taira_history::{TairaHistoryV1, TairaOriginV1, same_archived_execution},
+        taira_history::{
+            TairaEncodingBoundaryV1, TairaHistoryV1, TairaOriginV1, same_archived_execution,
+        },
     },
 };
 use iroha_fs::PrivateDirectory;
@@ -22,41 +24,82 @@ use crate::{
     sumeragi::finality::pq::archive::PqArchivedDecisionV1,
 };
 
-/// Independently configured Taira origin and predecessor adoption boundary.
+const ENCODING_PINS: &str = "taira-encoding.norito";
+
+/// Independent Taira origin, foundation checkpoint F and archive boundary A.
 /// Only a strict journal audit followed by certified snapshot restoration
 /// can admit this history. This owner grants no runtime or signing authority.
 pub struct TairaArchiveV1 {
     origin: TairaOriginV1,
     directory: PrivateDirectory,
     pub(super) checkpoint: UpgradeCheckpointV1,
+    pub(super) boundary: TairaEncodingBoundaryV1,
 }
 
 impl core::fmt::Debug for TairaArchiveV1 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TairaArchiveV1")
             .field("checkpoint", &self.checkpoint)
+            .field("last_archived", &self.boundary.last_archived)
             .finish_non_exhaustive()
     }
 }
 
 impl TairaArchiveV1 {
+    /// Read the operator's explicit encoding pins from private commissioning
+    /// storage, separately from the untrusted predecessor proof directory.
+    /// These pins alone authorize neither an upgrade nor any ledger state.
+    ///
+    /// # Errors
+    /// Refuses missing, oversized, noncanonical or structurally invalid pins.
+    pub fn read_boundary(root: &PrivateDirectory) -> Result<TairaEncodingBoundaryV1, String> {
+        let bytes = root
+            .read(ENCODING_PINS, 1024)
+            .map_err(|e| format!("missing or unreadable Taira encoding pins: {e}"))?;
+        let pins: TairaEncodingBoundaryV1 = norito::decode_canonical_with_limits(
+            &bytes,
+            norito::canonical_decode_limits(bytes.len()),
+        )
+        .map_err(|e| format!("invalid Taira encoding pins: {e}"))?;
+        pins.validate(pins.network, pins.foundation_height, pins.foundation_block)
+            .map_err(|e| e.to_string())?;
+        Ok(pins)
+    }
+
     /// Authenticate the original proposal, signature, result and electorate.
+    /// The supplied directory is the private `pq-finality` root.
     ///
     /// # Errors
     /// Rejects foreign networks, authority substitutions, absent original
-    /// proofs or an adoption boundary without a certified successor to H1.
+    /// proofs, incomplete exports or substituted foundation checkpoints.
     pub fn open(
         network: NetworkId,
         chain: &str,
         authority: &PublicKey,
         checkpoint: UpgradeCheckpointV1,
-        directory: PrivateDirectory,
+        root: &PrivateDirectory,
     ) -> Result<Self, String> {
         if network.as_bytes() != &TAIRA_NETWORK_ID_V1
             || chain != TAIRA_CHAIN_ID_V1
             || checkpoint.height < 2
         {
-            return Err("Taira adoption requires the original network and checkpoint".into());
+            return Err(
+                "Taira recovery requires the original network and foundation checkpoint".into(),
+            );
+        }
+        let boundary = Self::read_boundary(root)?;
+        boundary
+            .validate(network, checkpoint.height, checkpoint.block_hash)
+            .map_err(|e| e.to_string())?;
+        let directory = root
+            .open_child("taira-history")
+            .map_err(|e| e.to_string())?;
+        if directory
+            .read_optional("INCOMPLETE", 1)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Err("Taira history export is incomplete".into());
         }
         let first =
             PqArchivedDecisionV1::read_staged_taira(&directory, 1).map_err(|e| e.to_string())?;
@@ -70,6 +113,7 @@ impl TairaArchiveV1 {
             origin,
             directory,
             checkpoint,
+            boundary,
         })
     }
 
@@ -83,16 +127,15 @@ impl TairaArchiveV1 {
         &self,
         hashes: &[HashOf<BlockHeader>],
     ) -> Result<TairaHistoryV1, String> {
-        let cut = usize::try_from(self.checkpoint.height).map_err(|e| e.to_string())?;
+        self.boundary
+            .check_prefix(hashes)
+            .map_err(|e| e.to_string())?;
+        let cut = usize::try_from(self.boundary.last_archived).map_err(|e| e.to_string())?;
         if cut
             .checked_add(2)
             .is_none_or(|minimum| minimum > hashes.len())
-            || hashes.get(cut - 1) != Some(&self.checkpoint.block_hash)
-            || hashes.first() != Some(&self.origin.header().hash())
         {
-            return Err(
-                "Taira requires the original checkpoint, snapshot and certified successor".into(),
-            );
+            return Err("Taira requires a current snapshot and its certified successor".into());
         }
         Ok(self.origin.clone().into_history())
     }
@@ -103,6 +146,9 @@ impl TairaArchiveV1 {
         hash: HashOf<BlockHeader>,
         wire: &[u8],
     ) -> Result<SumeragiFinalityProof, String> {
+        if height > self.boundary.last_archived {
+            return Err("current Taira block cannot be read as an archive proof".into());
+        }
         let proof = PqArchivedDecisionV1::read_staged_taira(&self.directory, height)
             .map_err(|e| e.to_string())?;
         if proof.block_header.hash() != hash {
@@ -141,11 +187,19 @@ impl Kura {
     }
 
     /// Original authenticated Taira authority, only with its exact configured
-    /// checkpoint installed on this same Kura owner.
+    /// foundation checkpoint F installed on this same Kura owner.
     #[must_use]
     pub fn taira_origin(&self) -> Option<&TairaOriginV1> {
         let selected = self.taira_history.as_ref()?;
         (self.upgrade_checkpoint()? == &selected.checkpoint).then_some(&selected.origin)
+    }
+
+    /// The commissioned encoding pins of this journal, available only with
+    /// the immutable foundation checkpoint installed on this owner.
+    #[must_use]
+    pub fn taira_encoding_boundary(&self) -> Option<&TairaEncodingBoundaryV1> {
+        self.taira_origin()?;
+        self.taira_history.as_ref().map(|history| &history.boundary)
     }
 
     // A staged proof has no authority until the contiguous history verifies it.
@@ -158,8 +212,8 @@ impl Kura {
             .taira_history
             .as_ref()
             .ok_or("Taira history unavailable")?;
-        if self.taira_origin().is_none() || height > selected.checkpoint.height {
-            return Err("staged Taira proof outside adoption prefix".into());
+        if self.taira_origin().is_none() || height > selected.boundary.last_archived {
+            return Err("staged Taira proof outside archived prefix".into());
         }
         let index = NonZeroUsize::new(usize::try_from(height).map_err(|e| e.to_string())?)
             .ok_or("height zero")?;
@@ -188,8 +242,8 @@ mod tests {
     fn authority_and_archive_must_match_the_original_testnet_slots() {
         let home = tempfile::tempdir().unwrap();
         let root = OwnerDirectory::open(home.path()).unwrap();
-        let staged = root.create_private_child("taira-history").unwrap();
-        let reopen = || root.open_private_child("taira-history").unwrap();
+        let public = root.create_private_child("pq-finality").unwrap();
+        let staged = public.create_child("taira-history").unwrap();
         let first = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/1.norito");
         let second = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/2.norito");
         staged
@@ -206,8 +260,46 @@ mod tests {
             height: 2,
             block_hash: second.block_header.hash(),
         };
+        let third = include_bytes!("../../../../fixtures/sumeragi/taira-adoption/3.norito");
+        staged
+            .write_atomic("3.norito", third, PublishMode::CreateNew)
+            .unwrap();
+        let third = PqArchivedDecisionV1::read_staged_taira(&staged, 3).unwrap();
+        let mut authenticated = origin.clone().into_history();
+        authenticated.advance(&second).unwrap();
+        authenticated.advance(&third).unwrap();
+        let pins = TairaEncodingBoundaryV1 {
+            network,
+            foundation_height: checkpoint.height,
+            foundation_block: checkpoint.block_hash,
+            last_archived: 3,
+            archived_block: third.block_header.hash(),
+            archived_result: authenticated.tip().2,
+            current_block: HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"current")),
+            current_result: [4; 32],
+        };
+        let open = || {
+            TairaArchiveV1::open(
+                network,
+                TAIRA_CHAIN_ID_V1,
+                origin.authority(),
+                checkpoint,
+                &public,
+            )
+        };
+        assert!(open().is_err());
+        let bytes = norito::encode_canonical(&pins).unwrap();
+        public
+            .write_atomic(ENCODING_PINS, &bytes, PublishMode::CreateNew)
+            .unwrap();
+        assert_eq!(TairaArchiveV1::read_boundary(&public).unwrap(), pins);
+        staged
+            .write_atomic("INCOMPLETE", b"x", PublishMode::CreateNew)
+            .unwrap();
+        assert!(open().is_err());
+        assert!(staged.remove_private("INCOMPLETE").unwrap());
         assert!(
-            TairaArchiveV1::open(network, "other", origin.authority(), checkpoint, reopen())
+            TairaArchiveV1::open(network, "other", origin.authority(), checkpoint, &public)
                 .is_err()
         );
         assert!(
@@ -216,18 +308,22 @@ mod tests {
                 TAIRA_CHAIN_ID_V1,
                 &first.committee[0].public_key,
                 checkpoint,
-                reopen()
+                &public
             )
             .is_err()
         );
-        let archive = TairaArchiveV1::open(
-            network,
-            TAIRA_CHAIN_ID_V1,
-            origin.authority(),
-            checkpoint,
-            staged,
-        )
-        .unwrap();
+        let archive = open().unwrap();
+        let hashes = [
+            first.block_header.hash(),
+            checkpoint.block_hash,
+            pins.archived_block,
+            pins.current_block,
+            HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(b"successor")),
+        ];
+        assert!(archive.start_walk(&hashes).is_ok());
+        assert!(archive.start_walk(&hashes[..4]).is_err());
+        assert!(archive.match_slot(3, hashes[2], &third.block_wire).is_ok());
+        assert!(archive.match_slot(4, hashes[3], &third.block_wire).is_err());
         assert!(
             archive
                 .start_walk(&[first.block_header.hash(), second.block_header.hash()])

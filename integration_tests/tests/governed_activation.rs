@@ -1,23 +1,22 @@
 //! Governed activation of release additions on four real validators (roadmap N14).
 //!
-//! The harness (`support/governed_activation.rs`) drives the public path of
-//! `specs/runtime_upgrades.md`: every validator drafts the change set, a proposer submits the
-//! baseline proposal the node drafts, a Parliament manager opens the baseline attempt, Parliament
-//! enacts it, every validator's node attests, and block start activates it.
+//! The baseline controls prove that neither an unapproved Parliament attempt nor a
+//! candidate-testing policy alone can schedule or activate a runtime addition.
 //!
-//! `governed_activation_reaches_parliament_and_schedules_nothing_without_it` runs every step
-//! this release offers on an `NPoS` network and checks that nothing schedules without Parliament:
-//! each node refuses to attest and the selection never moves. The complete path,
-//! `four_validators_activate_the_anonymous_ballot_family_through_parliament`, stays ignored
-//! because Parliament cannot enact a runtime change set on this release (the harness's
-//! `ParliamentApprovalUnavailable`).
+//! A separate disposable network grants its original four validators one unanimous
+//! candidate activation in signed genesis. Each node drafts and attests the exact
+//! addition before activation at block start. The subsequent anonymous vote and its
+//! independent replay exercise candidate testing only. Production remains unavailable.
 
 use std::{collections::BTreeMap, time::Duration};
 
 use eyre::{Result, ensure, eyre};
 use integration_tests::sandbox;
-use iroha_data_model::governance::types::{
-    GovernanceAttemptStatusV1, GovernanceStageV1, ParliamentBody,
+use iroha_data_model::governance::{
+    anonymous_ballot::{
+        RUNTIME_ENACTMENT_RESULT_SERVICE_CLOSURE_V1, RUNTIME_ENACTMENT_RESULT_SERVICE_V1,
+    },
+    types::{GovernanceAttemptStatusV1, GovernanceStageV1, ParliamentBody},
 };
 use iroha_data_model::ivm_c10::{RegisterSmartContractCodeC10V1, RegisterTriggerC10V1};
 use iroha_test_network::NetworkBuilder;
@@ -29,8 +28,7 @@ pub(crate) mod harness;
 #[path = "support/anonymous_ballot_corridor.rs"]
 mod anonymous_ballot;
 
-/// Blocks between the tip at drafting and the effective height: room for the proposal and the
-/// attempt, which each take one carrier block.
+/// Room after drafting for scheduling and relaying the four individual attestations.
 const LEAD_BLOCKS: u64 = 24;
 
 /// Four `NPoS` validators with the governed-activation genesis. `NPoS` gives the native cadence a
@@ -174,6 +172,41 @@ fn governed_activation_reaches_parliament_and_schedules_nothing_without_it() -> 
         effective_height,
         [0x52; 32],
     )?;
+    // The agreed draft must provide the G3 service and all of its World tables. Neither
+    // the proposal nor opening its baseline attempt gives the nodes this successor.
+    let parliament = drafted
+        .change_set
+        .apply(&catalog.baseline, &published)?
+        .selection;
+    let closure = iroha_crypto::Hash::new(RUNTIME_ENACTMENT_RESULT_SERVICE_CLOSURE_V1).into();
+    ensure!(
+        founded.selection_id_hex == catalog.baseline_id.to_string()
+            && !catalog.service_enabled(
+                catalog.baseline.services_profile,
+                RUNTIME_ENACTMENT_RESULT_SERVICE_V1,
+                closure,
+            )?
+            && catalog.service_enabled(
+                parliament.services_profile,
+                RUNTIME_ENACTMENT_RESULT_SERVICE_V1,
+                closure,
+            )?,
+        "only the drafted Parliament successor should select the G3 result service"
+    );
+    for member in [
+        "world.parliament_anonymous_attempts",
+        "world.parliament_anonymous_registrations",
+        "world.parliament_anonymous_boards",
+        "world.parliament_anonymous_due",
+        "world.parliament_anonymous_runtime_enactments",
+    ] {
+        let table = catalog.world_storage[member];
+        ensure!(
+            !catalog.baseline.installed_storage.contains(&table)
+                && parliament.installed_storage.contains(&table),
+            "the Parliament draft must install {member} from the dormant baseline"
+        );
+    }
     let proposed = harness::propose(&network, &client, drafted)?;
     let attempt = harness::open_parliament_attempt(&network, &client, proposed)?;
     let read = client.client().get_parliament_attempt(attempt.attempt_id)?;
@@ -194,7 +227,7 @@ fn governed_activation_reaches_parliament_and_schedules_nothing_without_it() -> 
     );
     let blocked = harness::await_parliament_schedule(&network, &attempt)
         .err()
-        .ok_or_else(|| eyre!("this release cannot schedule a change set"))?;
+        .ok_or_else(|| eyre!("baseline attempt scheduled a change set without approval"))?;
     ensure!(
         blocked
             .downcast_ref::<harness::ParliamentApprovalUnavailable>()
@@ -242,29 +275,222 @@ fn governed_activation_reaches_parliament_and_schedules_nothing_without_it() -> 
     Ok(())
 }
 
+/// The change set binds the exact executable exercised by the disposable validators.
+/// This digest has no role in the production ballot qualification record.
+fn candidate_daemon_digest(mut source: impl std::io::Read) -> Result<[u8; 32]> {
+    use sha2::{Digest as _, Sha256};
+
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0; 128 * 1024];
+    let first = source.read(&mut buffer)?;
+    ensure!(first > 0, "the candidate daemon is empty");
+    digest.update(&buffer[..first]);
+    loop {
+        let bytes = source.read(&mut buffer)?;
+        if bytes == 0 {
+            return Ok(digest.finalize().into());
+        }
+        digest.update(&buffer[..bytes]);
+    }
+}
+
 #[test]
-#[ignore = "Parliament cannot enact a runtime change set on this release: the baseline Policy Jury ballot is the retired timed-OVN ballot and the anonymous ballot family enacts nothing (support/governed_activation.rs, ParliamentApprovalUnavailable)"]
-fn four_validators_activate_the_anonymous_ballot_family_through_parliament() -> Result<()> {
-    let context = "governed_activation_anonymous_family";
-    let (network, runtime) = sandbox::start_network_blocking_or_skip(
-        anonymous_ballot::genesis(builder(context)?)?,
-        context,
-    )?
-    .ok_or_else(|| eyre!("governed activation requires real localhost sockets"))?;
-    runtime.block_on(network.ensure_blocks(1))?;
-    let activated = harness::activate_addition(
-        &network,
+fn candidate_digest_covers_the_whole_executable() -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+
+    let bytes = vec![0x58; 256 * 1024 + 1];
+    let expected: [u8; 32] = Sha256::digest(&bytes).into();
+    assert_eq!(candidate_daemon_digest(bytes.as_slice())?, expected);
+    assert!(candidate_daemon_digest(std::io::empty()).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires four disposable validators, native DKG workers and the three ballot examples"]
+fn four_validators_activate_the_anonymous_ballot_candidate_and_replay() -> Result<()> {
+    use iroha_crypto::Signature;
+    use iroha_data_model::{
+        governance::anonymous_ballot::parliament_ballot_qualified_v1,
+        isi::{
+            SetParameter, parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
+        },
+        parameter::Parameter,
+        runtime::{
+            lifecycle::ChangeSetStatusV1,
+            parliament_candidate_activation::{
+                ParliamentCandidateActivationCertificateV1, ParliamentCandidateActivationPlanV1,
+                parliament_candidate_activation_grant_v1,
+            },
+        },
+    };
+
+    ensure!(
+        !parliament_ballot_qualified_v1(),
+        "requires an unqualified candidate"
+    );
+    let context = "governed_activation_anonymous_candidate";
+    let builder = builder(context)?.with_genesis_instruction(SetParameter::new(Parameter::Custom(
+        parliament_candidate_activation_grant_v1(),
+    )));
+    // The network drops before its runtime and beacon owners on every error path.
+    let provisioned = anonymous_ballot::start_provisioned(builder, context)?;
+    let (network, runtime, _) = &provisioned;
+    let daemon = std::env::var_os("TEST_NETWORK_BIN_IROHAD")
+        .ok_or_else(|| eyre!("the matching daemon is required"))?;
+    let digest = candidate_daemon_digest(std::fs::File::open(daemon)?)?;
+    let client = network.client();
+    let tip = harness::tip(&client)?;
+    let effective_height = tip
+        .checked_add(LEAD_BLOCKS)
+        .ok_or_else(|| eyre!("height overflow"))?;
+    let draft = harness::draft_on_every_validator(
+        network,
         harness::PARLIAMENT_ANONYMOUS,
-        LEAD_BLOCKS,
-        [0x53; 32],
+        effective_height,
+        digest,
     )?;
-    anonymous_ballot::exercise(&network, &runtime)?;
+    let founded = harness::runtime_view(&network.peers()[0])?;
+    for peer in network.validators() {
+        let view = harness::runtime_view(peer)?;
+        ensure!(
+            view.records.is_empty()
+                && view.selection_id_hex == founded.selection_id_hex
+                && view.committee == founded.committee,
+            "the four validators must agree on their fresh foundation and ordered committee"
+        );
+    }
+    let plan = ParliamentCandidateActivationPlanV1 {
+        chain_id: network.chain_id(),
+        network_id: network.network_id(),
+        change_set: draft.change_set.clone(),
+        notice: harness::NOTICE,
+        committee: founded
+            .committee
+            .try_into()
+            .map_err(|_| eyre!("expected four validators"))?,
+        expires_at_unix_ms: harness::block_time_ms(network, &client, tip)?
+            .checked_add(300_000)
+            .ok_or_else(|| eyre!("consent expiry overflow"))?,
+    };
+    let bytes = plan.signing_bytes()?;
+    let signatures = plan
+        .committee
+        .iter()
+        .map(|key| {
+            let signer = network
+                .peers()
+                .iter()
+                .filter_map(|peer| peer.bls_key_pair())
+                .find(|pair| pair.public_key() == key)
+                .ok_or_else(|| eyre!("committee member is not a disposable validator"))?;
+            Ok(Signature::try_new(signer.private_key(), &bytes)?)
+        })
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| eyre!("expected four signatures"))?;
+    let certificate = ParliamentCandidateActivationCertificateV1 { plan, signatures };
+    certificate.verify()?;
+    eprintln!("BALLOT_STAGE stage=activation_consent signatures=4");
+    let height = harness::submit_applied(
+        &client,
+        ScheduleParliamentCandidateActivationV1 { certificate }.into(),
+    )?;
+    harness::await_height_on_every_peer(network, height)?;
+    for peer in network.validators() {
+        let view = harness::runtime_view(peer)?;
+        ensure!(
+            view.selection_id_hex == founded.selection_id_hex
+                && view.records.len() == 1
+                && view.record(draft.id).is_some_and(|record| {
+                    record.status == ChangeSetStatusV1::Scheduled
+                        && record.change_set == draft.change_set
+                        && record.notice == harness::NOTICE
+                        && record.approved_height == height
+                        && record.attestations.is_empty()
+                }),
+            "a validator failed to schedule exactly the authorized un-attested candidate"
+        );
+    }
+    eprintln!("BALLOT_STAGE stage=candidate_scheduled height={height}");
+    let scheduled = harness::ScheduledChangeSet {
+        id: draft.id,
+        change_set: draft.change_set,
+    };
+    harness::attest_on_every_validator(network, &client, &scheduled)?;
+    eprintln!("BALLOT_STAGE stage=candidate_attested validators=4");
+    let activated = harness::await_activation(network, &client, scheduled)?;
+    eprintln!("BALLOT_STAGE stage=candidate_activated height={effective_height}");
+    anonymous_ballot::exercise(network, runtime, digest)?;
+    let (network, runtime, _beacon) = provisioned;
+    runtime.block_on(network.shutdown_and_release());
     eprintln!(
         "GOVERNED_ACTIVATION_COMPLETE validators=4 addition={} change_set={} height={}",
         harness::PARLIAMENT_ANONYMOUS,
         hex::encode(activated.id.0),
         activated.change_set.effective_height,
     );
+    Ok(())
+}
+
+/// The queue reports a stable code and deliberately omits the instruction detail.
+/// Bind the wire to the single local instruction before submission and check both
+/// the admission metadata and the canonical response, never diagnostic text.
+fn require_inactive_creator(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> Result<()> {
+    const REJECTION: &str = "PRTRY:RUNTIME_REJECTED";
+    ensure!(
+        status == reqwest::StatusCode::BAD_REQUEST
+            && headers
+                .get_all("x-iroha-reject-code")
+                .iter()
+                .map(|v| v.as_bytes())
+                .eq([REJECTION.as_bytes()]),
+        "expected one runtime rejection at HTTP admission"
+    );
+    let refusal: iroha_torii_shared::ErrorEnvelope = norito::decode_canonical(body)?;
+    ensure!(
+        refusal.code() == "definition_inactive"
+            && refusal
+                .details
+                .as_ref()
+                .and_then(|d| d.reject_code.as_deref())
+                == Some(REJECTION),
+        "the selected runtime refused the creator for a different reason"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_inactive_creator_needs_the_exact_queue_verdict() -> Result<()> {
+    use iroha_torii_shared::{ErrorDetails, ErrorEnvelope};
+    use reqwest::{StatusCode, header::HeaderMap};
+    let mut headers = HeaderMap::new();
+    headers.insert("x-iroha-reject-code", "PRTRY:RUNTIME_REJECTED".parse()?);
+    let envelope = |code: &str, reason: &str| {
+        norito::encode_canonical(
+            &ErrorEnvelope::new(code, "definition_inactive").with_details(ErrorDetails {
+                reject_code: Some(reason.to_owned()),
+                ..Default::default()
+            }),
+        )
+    };
+    let valid = envelope("definition_inactive", "PRTRY:RUNTIME_REJECTED")?;
+    let status = StatusCode::BAD_REQUEST;
+    require_inactive_creator(status, &headers, &valid)?;
+    for bad in [
+        envelope("definition_restricted", "PRTRY:RUNTIME_REJECTED")?,
+        envelope("definition_inactive", "PRTRY:ADMISSION_DEFERRED")?,
+        vec![],
+    ] {
+        assert!(require_inactive_creator(status, &headers, &bad).is_err());
+    }
+    assert!(require_inactive_creator(StatusCode::SERVICE_UNAVAILABLE, &headers, &valid).is_err());
+    assert!(require_inactive_creator(status, &HeaderMap::new(), &valid).is_err());
+    headers.append("x-iroha-reject-code", "PRTRY:RUNTIME_REJECTED".parse()?);
+    assert!(require_inactive_creator(status, &headers, &valid).is_err());
     Ok(())
 }
 
@@ -276,15 +502,20 @@ fn candidate_genesis_alone_cannot_admit_a_runtime_vote_or_schedule_an_addition()
             AnonymousRuntimeUpgradeRequestV1, CreateAnonymousRuntimeUpgradeAttemptV1,
             ParliamentCandidateTestingPolicyV1, authenticate_parliament_candidate_genesis_v1,
         },
+        isi::SetParameter,
+        parameter::Parameter,
         runtime::lifecycle::RuntimeUpgradeActionV1,
     };
 
     let context = "parliament_candidate_only_t4";
-    let (network, runtime) = sandbox::start_network_blocking_or_skip(
-        anonymous_ballot::genesis(builder(context)?)?,
-        context,
-    )?
-    .ok_or_else(|| eyre!("candidate-only control requires real localhost sockets"))?;
+    // Change just the candidate policy on the same baseline as the activation prefix.
+    // The positive voting fixture also shortens the native epoch and needs a provisioned
+    // beacon session before that boundary. Neither is part of this admission control.
+    let policy = ParliamentCandidateTestingPolicyV1::CANDIDATE_V1.to_custom_parameter()?;
+    let control =
+        builder(context)?.with_genesis_instruction(SetParameter::new(Parameter::Custom(policy)));
+    let (network, runtime) = sandbox::start_network_blocking_or_skip(control, context)?
+        .ok_or_else(|| eyre!("candidate-only control requires real localhost sockets"))?;
     runtime.block_on(network.ensure_blocks(1))?;
     ensure!(network.validators().len() == 4, "four validators required");
     let (_, original) =
@@ -307,25 +538,62 @@ fn candidate_genesis_alone_cannot_admit_a_runtime_vote_or_schedule_an_addition()
 
     // Submit the genuine source-bound creator against the release's own draft. A diagnostic
     // about funding, signing, notice or proposal policy would prove nothing about installation.
-    let refusal = harness::submit_applied(
-        &client,
-        CreateAnonymousRuntimeUpgradeAttemptV1 {
+    let instruction =
+        iroha_data_model::isi::InstructionBox::from(CreateAnonymousRuntimeUpgradeAttemptV1 {
             request: AnonymousRuntimeUpgradeRequestV1::Initial {
                 action: RuntimeUpgradeActionV1::Schedule(draft.change_set),
                 provenance: Vec::new(),
             },
-        }
-        .into(),
-    )
-    .expect_err("a candidate genesis cannot authorize an unbound instruction");
-    let reason = format!("{refusal:?}");
+        });
     ensure!(
-        reason.contains(CreateAnonymousRuntimeUpgradeAttemptV1::WIRE_ID)
-            && (reason.contains("definition_inactive")
-                || reason.contains("DefinitionInactive")
-                || reason.contains("No active interface answers wire ID")),
-        "unexpected refusal for the unselected candidate creator: {reason}"
+        iroha_data_model::isi::instruction_wire_id(&instruction)
+            == Some(CreateAnonymousRuntimeUpgradeAttemptV1::WIRE_ID),
+        "unexpected runtime creator wire"
     );
+    runtime.block_on(async {
+        use iroha::client::{AccountTransactionDraft, FeeQuoteRequest};
+        use iroha_data_model::transaction::FeePaymentIntent;
+        let account = client.account_client();
+        let mut payload = account.prepare_transaction(AccountTransactionDraft::new(
+            [instruction],
+            FeePaymentIntent::authority(Vec::new(), None),
+            Default::default(),
+        ))?;
+        let quote = account
+            .quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })
+            .await?;
+        ensure!(
+            payload
+                .fee_payment
+                .has_same_payer_and_gas_bound(&quote.intent),
+            "fee quote changed the payer or gas bound"
+        );
+        payload.fee_payment = quote.intent;
+        let signed = account.sign_transaction(payload)?;
+        let endpoint = client
+            .client()
+            .endpoint()
+            .join(iroha_torii_shared::route_catalog::pipeline::TRANSACTION.path())?;
+        let mut response = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(120))
+            .build()?
+            .post(endpoint)
+            .header("Content-Type", "application/x-norito")
+            .header("Accept", "application/x-norito")
+            .body(signed.encode_wire_v1()?)
+            .send()
+            .await?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                body.len().saturating_add(chunk.len()) <= 64 * 1024,
+                "oversized transaction response"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        require_inactive_creator(response.status(), response.headers(), &body)
+    })?;
     harness::carry_to_height(
         &network,
         &client,

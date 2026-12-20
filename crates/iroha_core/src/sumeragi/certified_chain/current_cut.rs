@@ -169,9 +169,9 @@ pub fn read_current_certified_cut(
         Ok(())
     };
     // Retained uncharged metadata is at most two checked result schedules and
-    // the reverse walk's two validated epoch generations. The existing workspace
-    // prepays five complete intrinsic result envelopes, so these fit even while
-    // the next stage decodes. Header, certificate, payload and verifier authority
+    // the reverse walk's two validated epoch generations. The workspace prepays
+    // their committee backing separately from the next stage's decoder.
+    // Header, certificate, payload and verifier authority
     // custody is separate in `frames`; no complete transaction graph escapes.
     let owner = NativeFinalityProofBudget::new(
         frames.clone(),

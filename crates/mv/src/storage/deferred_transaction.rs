@@ -97,7 +97,11 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
     }
 
     /// Value before any mutation in the enclosing block.
-    pub fn get_before_block(&self, key: &K) -> Option<&V> {
+    pub fn get_before_block<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
         match &self.journal {
             Some(child) => child.get_before_block(key),
             None => self.parent().get_before_block(key),
@@ -158,7 +162,7 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
         self.journal_mut().get_mut(key)
     }
 
-    /// Apply the child once to the original block. A never-accessed slot has
+    /// Apply the child once to the original block. An unopened slot has
     /// no edits or rollback owners, but still counts as one applied child.
     #[inline(always)]
     pub fn apply(self) {
@@ -171,6 +175,10 @@ impl<'block, 'store, K: Key, V: Value> DeferredTransaction<'block, 'store, K, V>
     }
 
     #[inline(never)]
+    #[expect(
+        clippy::boxed_local,
+        reason = "move the journal out of its box here to keep it off the inlined World caller's stack"
+    )]
     fn apply_initialized(journal: Box<Transaction<'_, K, V>>) {
         journal.apply();
     }
@@ -383,6 +391,19 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_key_sees_the_block_preimage_before_and_after_opening_the_journal() {
+        let storage = Storage::from_iter([(String::from("payer"), 10_u64)]);
+        let mut block = storage.block();
+        block.insert(String::from("payer"), 11);
+        let mut child = block.deferred_transaction();
+        assert_eq!(child.get_before_block("payer"), Some(&10));
+        assert!(child.journal.is_none());
+        child.insert(String::from("payer"), 12);
+        assert_eq!(child.get("payer"), Some(&12));
+        assert_eq!(child.get_before_block("payer"), Some(&10));
+    }
+
+    #[test]
     fn first_write_without_read_rolls_back_on_unwind() {
         let storage = Storage::from_iter([(String::from("payer"), 10_u64)]);
         let mut block = storage.block();
@@ -399,6 +420,21 @@ mod tests {
         assert_eq!(block.write_observation(), (false, 0));
         assert_eq!(block.get("payer"), Some(&10));
         assert!(block.revert_map().is_empty());
+    }
+
+    #[test]
+    fn initialized_read_only_apply_poisons_the_block_on_counter_exhaustion() {
+        let storage = Storage::from_iter([(1_u64, 10_u64)]);
+        let mut block = storage.block();
+        block.applied_transactions = u64::MAX;
+        let mut child = block.deferred_transaction();
+        // A shared read alone keeps the journal unopened.
+        assert_eq!(child.journal_mut().get(&1), Some(&10));
+        assert!(catch_unwind(AssertUnwindSafe(|| child.apply())).is_err());
+        assert!(block.failed);
+        assert_eq!(block.applied_transactions, u64::MAX);
+        drop(block);
+        assert_eq!(storage.view().get(&1), Some(&10));
     }
 
     #[test]

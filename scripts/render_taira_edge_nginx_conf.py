@@ -9,6 +9,10 @@ the serving host's native nginx before activation.
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import http.client
+import time
 import ipaddress
 import re
 from dataclasses import dataclass
@@ -1034,10 +1038,139 @@ def _require_canonical_render_inputs(
         seen_alias_upstream_names.add(route.upstream_name)
 
 
+def _sorafs_site_identity(cid: str, sha256: str, suffix: str) -> str:
+    """Only the canonical CIDv1 DagCBOR BLAKE3-256 layout is routable."""
+    if not re.fullmatch(r"b[a-z2-7]{58}", cid):
+        raise ValueError("SoraFS site requires a canonical CID")
+    raw = base64.b32decode(cid[1:].upper() + "======")
+    if raw[:4] != bytes([1, 0x71, 0x1F, 32]) or (
+        "b" + base64.b32encode(raw).decode().rstrip("=").lower() != cid
+    ):
+        raise ValueError("SoraFS site requires a canonical CID")
+    if not re.fullmatch("[0-9a-f]{64}", sha256):
+        raise ValueError("SoraFS site requires the expected index.html SHA-256")
+    return _require_canonical_dns_name(f"{cid}.{suffix}", "SoraFS site hostname")
+
+
+def probe_sorafs_site(
+    cid: str, sha256: str, suffix: str, *, validator: EdgeValidator | None = None,
+) -> bool:
+    """Read a browser entry document without credentials, proxies or redirects.
+
+    A direct probe may exclude an explicit local miss or unreachable origin.
+    Denied or unverifiable responses abort selection. The public check uses
+    normal HTTPS certificate validation and never contacts another origin.
+    """
+    host = _sorafs_site_identity(cid, sha256, suffix)
+    connection = (
+        http.client.HTTPConnection(validator.upstream_address, timeout=3)
+        if validator else http.client.HTTPSConnection(host, timeout=5)
+    )
+    try:
+        connection.request("GET", "/", headers={"Host": host, "Accept": "text/html"})
+        with connection.getresponse() as response:
+            if (
+                validator and response.status == 503
+                and response.getheader("X-SoraFS-Origin-Availability") == "missing"
+            ):
+                return False
+            if response.status != 200:
+                raise ValueError(f"SoraFS probe for {host} refused HTTP {response.status}")
+            if response.getheader("Sora-Content-Cid") != cid:
+                raise ValueError(f"SoraFS probe for {host} received a different CID")
+            size = response.getheader("Content-Length", "")
+            if not re.fullmatch("[1-9][0-9]{0,6}", size) or int(size) > 8 * 1024 * 1024:
+                raise ValueError(f"SoraFS probe for {host} requires a bounded document")
+            if response.getheader("Transfer-Encoding") or response.getheader("Content-Encoding"):
+                raise ValueError(f"SoraFS probe for {host} requires identity encoding")
+            body = response.read(int(size) + 1)
+            if len(body) != int(size) or hashlib.sha256(body).hexdigest() != sha256:
+                raise ValueError(f"SoraFS probe for {host} failed document verification")
+            return True
+    except (OSError, http.client.HTTPException) as error:
+        if validator:
+            return False
+        raise ValueError(f"SoraFS public GET for {host} failed") from error
+    finally:
+        connection.close()
+
+
+def _render_sorafs_origins(
+    specs: list[str], validators: list[EdgeValidator], suffix: str, keepalive: int,
+) -> list[str]:
+    if not specs:
+        return []
+    if len(specs) > 32:
+        raise ValueError("at most 32 SoraFS sites can be probed per render")
+    by_slug = {validator.slug: validator for validator in validators}
+    sites = {}
+    for spec in specs:
+        identity, _, targets = spec.partition("=")
+        cid, _, sha256 = identity.partition(":")
+        host = _sorafs_site_identity(cid, sha256, suffix)
+        slugs = targets.split(",")
+        if cid in sites or len(slugs) != len(set(slugs)) or not set(slugs) <= by_slug.keys():
+            raise ValueError("SoraFS site requires unique CIDs and exact, unique roster slugs")
+        sites[cid] = host, sha256, [by_slug[slug] for slug in slugs]
+    lines = []
+    host_map = ["map $host $taira_cid_host_origin {", "  default taira_public_edge_upstream;"]
+    path_map = ["map $uri $taira_cid_path_origin {", "  default taira_public_edge_upstream;"]
+    for index, (cid, (host, sha256, candidates)) in enumerate(sites.items()):
+        ready = [
+            gateway for gateway in candidates
+            if probe_sorafs_site(cid, sha256, suffix, validator=gateway)
+        ]
+        if not ready:
+            raise ValueError(f"no verified SoraFS origin serves {host}")
+        name = f"taira_cid_read_{index}"
+        lines.extend(_render_upstream(name, [
+            f"  server {gateway.upstream_address} max_fails=1 fail_timeout=5s;"
+            for gateway in ready
+        ], keepalive))
+        lines.append("")
+        # Use regex keys to avoid nginx's short default map hash bucket size.
+        host_map.append(f"  ~^{re.escape(host)}$ {name};")
+        path_map.append(f"  ~^/(?:v1/)?sorafs/cid/{cid}(?:/|$) {name};")
+    return [*lines, *host_map, "}", "", *path_map, "}", ""]
+
+
+def _render_cid_read_location(path: str, origin: str) -> list[str]:
+    # Only anonymous retrieval traffic may leave the pinned public validator.
+    # Preserve range, origin isolation and browser request context. Never retry
+    # a policy refusal, quota denial, generic 503 or any other HTTP response.
+    return [
+        f"  location ^~ {path} {{",
+        "    if ($request_method !~ ^(GET|HEAD)$) { return 405; }",
+        '    if ($http_x_sorafs_stream_token != "") { return 400; }',
+        '    if ($http_x_sorafs_token_id != "") { return 400; }',
+        f"    proxy_pass http://{origin};",
+        "    proxy_http_version 1.1;",
+        "    proxy_pass_request_headers off;",
+        "    proxy_pass_request_body off;",
+        '    proxy_set_header Content-Length "";',
+        '    proxy_set_header Connection "";',
+        "    proxy_ignore_headers X-Accel-Redirect;",
+        *_render_proxy_headers("$host", forwarded_host_expr="$host"),
+        *[
+            f"    proxy_set_header {header} $http_{header.lower().replace('-', '_')};"
+            for header in ("Accept", "Range", "If-Range", "Origin", "Sec-Fetch-Dest",
+                           "Sec-Fetch-Mode", "Sec-Fetch-Site", "Sec-Fetch-User")
+        ],
+        "    proxy_next_upstream error timeout;",
+        f"    proxy_next_upstream_tries {TAIRA_VALIDATOR_COUNT};",
+        "    proxy_next_upstream_timeout 12s;",
+        "    proxy_connect_timeout 2s;",
+        "    proxy_read_timeout 5s;",
+        "    proxy_buffering off;",
+        "  }",
+    ]
+
+
 def render_edge_nginx_conf(
     validators: list[EdgeValidator],
     *,
     soracloud_alias_routes: list[SoracloudAliasRoute] | None = None,
+    sorafs_sites: list[str] | None = None,
     public_host: str = DEFAULT_PUBLIC_HOST,
     public_upstream_validator: str | None = None,
     taira_mlkem_loopback_port: int | None = None,
@@ -1147,6 +1280,8 @@ def render_edge_nginx_conf(
         )
         lines.append("")
 
+    lines.extend(_render_sorafs_origins(sorafs_sites or [], validators, cid_host_suffix, upstream_keepalive))
+
     # A public request must observe one coherent validator state. Passive nginx
     # health checks only detect transport failure; they cannot detect a live
     # validator that is hundreds of blocks behind. Keep the public convenience
@@ -1213,6 +1348,10 @@ def render_edge_nginx_conf(
         )
     )
     for path in ("/v1/app-api/", "/v1/sorafs/storage/", "/v1/sorafs/pin/", "/v1/sorafs/cid/", "/sorafs/cid/"):
+        if sorafs_sites and path.endswith("/sorafs/cid/"):
+            lines.extend(_render_cid_read_location(path, "$taira_cid_path_origin"))
+            lines.append("")
+            continue
         lines.extend(
             _render_prefix_proxy_location(
                 path,
@@ -1323,13 +1462,20 @@ def render_edge_nginx_conf(
             "",
         ]
     )
-    lines.extend(
-        _render_prefix_proxy_location(
-            "/",
-            "taira_public_edge_upstream",
-            host_expr="$host",
+    if sorafs_sites:
+        # API routes take precedence over the CID host fallback inside Torii.
+        # Keep the convenience pin for these paths on wildcard hosts, too.
+        for path in ("/v1/", "/sorafs/"):
+            lines.extend(_render_prefix_proxy_location(path, "taira_public_edge_upstream", host_expr="$host"))
+        lines.extend(_render_cid_read_location("/", "$taira_cid_host_origin"))
+    else:
+        lines.extend(
+            _render_prefix_proxy_location(
+                "/",
+                "taira_public_edge_upstream",
+                host_expr="$host",
+            )
         )
-    )
     lines.extend(["}", ""])
 
     for validator in validators:
@@ -1376,8 +1522,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Render the shared-edge Taira nginx config from a validator roster."
     )
-    parser.add_argument("--roster", required=True, help="validator roster TOML")
-    parser.add_argument("--output", required=True, help="nginx config output path")
+    parser.add_argument("--roster", help="validator roster TOML (required for rendering)")
+    parser.add_argument("--output", help="nginx config output path (required for rendering)")
+    parser.add_argument("--sorafs-site", action="append", default=[], metavar="CID:SHA256=SLUG[,SLUG...]",
+                        help="Probe selected roster origins and route anonymous reads for this CID")
+    parser.add_argument("--verify-sorafs-site", metavar="CID:SHA256",
+                        help="Verify a public HTTPS site entry document instead of rendering")
     scopes = parser.add_mutually_exclusive_group()
     scopes.add_argument(
         "--validator-listeners-only", action="store_true",
@@ -1434,6 +1584,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        limited_scope = (args.validator_listeners_only or args.validator_verification_listeners_only
+                         or args.private_backend_listeners_only)
+        if args.verify_sorafs_site is not None:
+            if args.output or args.roster or args.sorafs_site or limited_scope:
+                raise ValueError("public SoraFS verification does not render routes")
+            cid, _, sha256 = args.verify_sorafs_site.partition(":")
+            started = time.monotonic()
+            probe_sorafs_site(cid, sha256, args.cid_host_suffix)
+            print(f"verified {cid}.{args.cid_host_suffix} GET / in {(time.monotonic()-started)*1000:.1f} ms")
+            return 0
+        if limited_scope and args.sorafs_site:
+            raise ValueError("SoraFS sites require the shared public edge")
+        if not args.roster or not args.output:
+            raise ValueError("rendering requires --roster and --output")
         validators = load_edge_validators(Path(args.roster))
         soracloud_alias_route_specs = [
             *load_soracloud_alias_route_specs(Path(args.roster)),
@@ -1490,6 +1654,7 @@ def main(argv: list[str] | None = None) -> int:
             rendered = render_edge_nginx_conf(
                 validators,
                 soracloud_alias_routes=soracloud_alias_routes,
+                sorafs_sites=args.sorafs_site,
                 public_host=args.public_host,
                 public_upstream_validator=args.public_upstream_validator,
                 taira_mlkem_loopback_port=args.taira_mlkem_loopback_port,

@@ -24,5 +24,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "test-fixtures"] }
-iroha_crypto = { workspace = true, default-features = false, features = ["rand"] }
 norito = { workspace = true, default-features = false, features = ["json"] }

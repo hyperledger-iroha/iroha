@@ -375,9 +375,33 @@ storage_map! {
     /// Finalized source checkpoints by `(network, source_height)` (§4.13.1).
     light_client_checkpoints => sccp_light_client_checkpoints: (SccpNetworkV1, u64) => SccpLcCheckpointV1
 }
+/// The local domain has no source checkpoints. Its keys in the stride index track the
+/// exclusive upper bound of each source's descending set (even) or checkpoint (odd) scan.
+/// Domain ids are protocol constants. Absence starts a new scan at the tip.
+pub(crate) fn prune_cursor_key(network: SccpNetworkV1, checkpoints: bool) -> (SccpNetworkV1, u64) {
+    (
+        SccpNetworkV1::SoraTaira,
+        2 * u64::from(network.domain_id()) + u64::from(checkpoints),
+    )
+}
+
+/// A verified replacement's exclusive activation deadline. Zero means its cleanup
+/// completed too late and a fresh Parliament bootstrap is required. Absent otherwise.
+pub(crate) fn recovery_key(network: SccpNetworkV1) -> (SccpNetworkV1, u64) {
+    (
+        SccpNetworkV1::SoraTaira,
+        0x1_0000 + u64::from(network.domain_id()),
+    )
+}
+
 storage_map! {
-    /// Lowest checkpoint height per `(network, stride bucket)`, kept permanently (§4.13.1).
-    light_client_stride_index => sccp_light_client_stride_index: (SccpNetworkV1, u64) => u64
+    /// Lowest checkpoint per external `(network, stride bucket)`, local pruning cursors
+    /// and frozen-replacement deadlines (§4.13.1).
+    light_client_stride_index => sccp_light_client_stride_index: (SccpNetworkV1, u64) => u64,
+    valid(key, value) => key.0.is_external() ||
+        iroha_sccp::light_client::profile::SCCP_LC_PROFILE_NETWORKS_V1.into_iter()
+            .any(|network| *key == recovery_key(network)
+                || (*value != 0 && *key == prune_cursor_key(network, key.1 % 2 != 0)))
 }
 storage_map! {
     /// Parliament-activated light-client profile versions by `(network, version)` (§4.13.2):

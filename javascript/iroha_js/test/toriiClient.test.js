@@ -1,6 +1,6 @@
 import { accountQrResponse } from "./fixtures/explorerAccountQr.js";
 import { computeDaIngestSigningDigest } from "../src/dataAvailability.js";
-import { ISO_PAYMENT_INTENT } from "./fixtures/isoNativePayment.js";
+import { ISO_SUBMISSION_FIELDS } from "./fixtures/isoNativePayment.js";
 import { withArtifactResponseIdentity } from "./contractArtifactReadTestHelpers.js";
 import { buildRegisterSmartContractCodeInstruction } from "../src/instructionBuilders.js";
 import { canonicalHashLiteral } from "../src/instructionBuilderPrimitives.js";
@@ -222,8 +222,21 @@ function assertRequestSignal(actual, caller, label = "request signal") {
   assert.equal(actual.aborted, caller.aborted, `${label} preserves caller state`);
 }
 
+const submissionVector = JSON.parse(readFileSync(
+  new URL("../../../fixtures/sdk/transaction_submission_receipt_v1.json", import.meta.url),
+  "utf8",
+));
+const receiptHeaders = {
+  "x-iroha-entrypoint-hash": submissionVector.signed_transaction_hash_hex,
+  "x-iroha-signed-transaction-hash": submissionVector.signed_transaction_hash_hex,
+};
+function fixtureTransactionHash() {
+  return Buffer.from(submissionVector.signed_transaction_hash_hex, "hex");
+}
+
 function canonicalTransactionCodecNative(overrides = {}) {
   return {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (payload) => {
       const bytes = Buffer.from(payload);
       if (bytes.length === 0 || bytes[0] !== 1) {
@@ -1250,6 +1263,8 @@ function createIsoSubmissionPayload(overrides = {}) {
     pinned_profile_id: "generic-iso20022",
     pinned_signature_policy: "record_only",
     status_history: [],
+    native_payment: null,
+    reported_return: null,
     hold_reason_code: null,
     change_reason_codes: [],
     rejection_reason_code: null,
@@ -2168,7 +2183,7 @@ test("getIsoMessageStatus rejects unknown ISO status values and pacs002 codes", 
   });
   await assert.rejects(
     () => badStatusClient.getIsoMessageStatus("iso-bad-status"),
-    /must be one of Pending, Accepted, Rejected, Committed/,
+    /must be one of Pending, Accepted, Rejected$/,
   );
 
   const badPacsClient = new ToriiClient(BASE_URL, {
@@ -6441,14 +6456,28 @@ nativeTest("submitDaBlob builds ingest payload and normalizes response", async (
   returnedOwner = AccountAddress.fromI105(SEED_11_OWNER).toI105(369);
   await assert.rejects(client.submitDaBlob(submission), /differs from the original signed request/u);
   returnedOwner = SEED_11_OWNER;
-  returnedStatus = "accepted";
+  returnedStatus = "published";
   await assert.rejects(client.submitDaBlob(submission), /acknowledgement status/u);
   returnedDuplicate = true;
-  assert.equal((await client.submitDaBlob(submission)).status, "accepted");
+  assert.equal((await client.submitDaBlob(submission)).status, "published");
+  returnedDuplicate = false;
   const authorized = { ...submission, pinScopeSignatureHex: "31".repeat(64) };
-  assert.equal((await client.submitDaBlob(authorized)).status, "accepted");
+  assert.equal((await client.submitDaBlob(authorized)).status, "published");
+  returnedOwner = AccountAddress.fromI105(SEED_11_OWNER).toI105(369);
+  await assert.rejects(client.submitDaBlob(authorized), /differs from the original signed request/u);
+  returnedOwner = SEED_11_OWNER;
+  const sidecar = { ...submission, blobClass: "NexusLaneSidecar" };
+  const authorizedSidecar = { ...sidecar, pinScopeSignatureHex: authorized.pinScopeSignatureHex };
+  await assert.rejects(client.submitDaBlob(authorizedSidecar), /acknowledgement status/u);
+  returnedStatus = "accepted";
+  await assert.rejects(client.submitDaBlob(authorized), /acknowledgement status/u);
+  await assert.rejects(client.submitDaBlob(sidecar), /acknowledgement status/u);
+  assert.equal((await client.submitDaBlob(authorizedSidecar)).status, "accepted");
+  returnedDuplicate = true;
+  assert.equal((await client.submitDaBlob(sidecar)).status, "accepted");
   returnedStatus = "pending_pin_authorization";
   await assert.rejects(client.submitDaBlob(authorized), /acknowledgement status/u);
+  await assert.rejects(client.submitDaBlob(authorizedSidecar), /acknowledgement status/u);
 });
 
 nativeTest("submitDaBlob writes artefacts when artifactDir is set", async () => {
@@ -7147,6 +7176,40 @@ test("submitIsoPacs009 posts XML payload", async () => {
   assert.deepEqual(response, payload);
 });
 
+test("structured ISO submissions bind acknowledgements to the exact group-header identifier", async () => {
+  for (const kind of ["pacs.008", "pacs.009"]) {
+    const fields = {
+      ...ISO_SUBMISSION_FIELDS,
+      creationDateTime: "2026-02-01T00:00:00Z",
+      instructionId: "instr",
+      ...(kind === "pacs.008" ? { messageId: " transfer " } : {}),
+      amount: { currency: "USD", value: "1.50" },
+      instigatingAgent: { bic: "DEUTDEFF" },
+      instructedAgent: { bic: "MARKDEFF" },
+    };
+    const expected = kind === "pacs.008" ? "transfer" : "instr";
+    let id = "other";
+    let reads = 0;
+    const client = new ToriiClient(BASE_URL, {
+      fetchImpl: async (_url, { method, body }) => {
+        if (method === "GET") reads += 1;
+        else assert.ok(body.toString().includes(`<MsgId>${expected}</MsgId>`));
+        return createResponse({
+          status: method === "GET" ? 200 : 202,
+          jsonData: { message_id: id, status: "Accepted", pacs002_code: "ACSC" },
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    for (const wait of [undefined, { maxAttempts: 1 }]) {
+      await assert.rejects(client.submitIsoMessage(fields, { kind, wait }), /message_id.*match/u);
+    }
+    assert.equal(reads, 0);
+    id = expected;
+    assert.equal((await client.submitIsoMessage(fields, { kind })).message_id, id);
+  }
+});
+
 test("submitIsoMessage builds pacs.008 XML and posts with defaults", async () => {
   const calls = [];
   const payload = createIsoSubmissionPayload({ message_id: "built-iso" });
@@ -7160,7 +7223,7 @@ test("submitIsoMessage builds pacs.008 XML and posts with defaults", async () =>
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
   const response = await client.submitIsoMessage({
-    ...ISO_PAYMENT_INTENT,
+    ...ISO_SUBMISSION_FIELDS,
     messageId: "built-iso",
     instructionId: "instr-iso",
     creationDateTime: "2026-02-01T00:00:00Z",
@@ -7194,7 +7257,7 @@ test("submitIsoMessage requires explicit creationDateTime", async () => {
   await assert.rejects(
     () =>
       client.submitIsoMessage({
-        ...ISO_PAYMENT_INTENT,
+        ...ISO_SUBMISSION_FIELDS,
         messageId: "built-iso",
         instructionId: "instr-iso",
         amount: { currency: "EUR", value: "5.00" },
@@ -7216,7 +7279,7 @@ test("submitIsoMessage rejects unsupported option fields", async () => {
     () =>
       client.submitIsoMessage(
         {
-          ...ISO_PAYMENT_INTENT,
+          ...ISO_SUBMISSION_FIELDS,
           messageId: "built-iso",
           instructionId: "instr-iso",
           amount: { currency: "EUR", value: "5.00" },
@@ -7245,7 +7308,7 @@ test("submitIsoMessage rejects mismatched kind aliases", async () => {
     () =>
       client.submitIsoMessage(
         {
-          ...ISO_PAYMENT_INTENT,
+          ...ISO_SUBMISSION_FIELDS,
           messageId: "iso-mismatch",
           instructionId: "instr-iso",
           amount: { currency: "EUR", value: "5.00" },
@@ -7273,7 +7336,7 @@ test("submitIsoMessage rejects unsupported ISO message kinds", async () => {
     },
   });
   const messageFields = {
-    ...ISO_PAYMENT_INTENT,
+    ...ISO_SUBMISSION_FIELDS,
     messageId: "iso-invalid-kind",
     instructionId: "instr-invalid-kind",
     amount: { currency: "EUR", value: "1.23" },
@@ -7325,6 +7388,7 @@ test("submitIsoMessage supports pacs.009 wait flow and reuses signals", async ()
         jsonData: createIsoStatusPayload({
           message_id: "flow-009",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "h-1",
         }),
         headers: { "content-type": "application/json" },
@@ -7334,7 +7398,7 @@ test("submitIsoMessage supports pacs.009 wait flow and reuses signals", async ()
   };
   const status = await client.submitIsoMessage(
     {
-      ...ISO_PAYMENT_INTENT,
+      ...ISO_SUBMISSION_FIELDS,
       instructionId: "flow-009",
       amount: { currency: "USD", value: "12.5" },
       instigatingAgent: { bic: "BOFAUS3N" },
@@ -7393,7 +7457,7 @@ test("submitIsoMessage resolves accepted status without transaction hash when re
 
   const status = await client.submitIsoMessage(
     {
-      ...ISO_PAYMENT_INTENT,
+      ...ISO_SUBMISSION_FIELDS,
       messageId: "accept-no-tx",
       instructionId: "instr-accept-no-tx",
       creationDateTime: "2026-02-01T00:00:00Z",
@@ -7441,6 +7505,7 @@ test("submitIsoPacs008AndWait reuses signal and retryProfile for polling", async
         jsonData: createIsoStatusPayload({
           message_id: "reuse-008",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "0xiso008",
         }),
         headers: { "content-type": "application/json" },
@@ -7491,7 +7556,8 @@ test("getIsoMessageStatus fetches status payload", async () => {
 test("getIsoMessageStatus preserves schema-V3 settlement and plan provenance", async () => {
   const payload = createIsoStatusPayload({
     message_id: "msg-v3",
-    status: "Committed",
+    status: "Accepted",
+    pacs002_code: "ACSC",
     settlement_amount: "1250.00",
     settlement_currency: "USD",
     settlement_date: "2026-09-02",
@@ -7537,7 +7603,8 @@ test("getIsoMessageStatus forwards retryProfile to _request", async () => {
       status: 200,
       jsonData: createIsoStatusPayload({
         message_id: "rp",
-        status: "Committed",
+        status: "Accepted",
+        pacs002_code: "ACSC",
         transaction_hash: "0xabc",
       }),
       headers: { "content-type": "application/json" },
@@ -7571,13 +7638,14 @@ test("getIsoMessageStatus rejects invalid retryProfile overrides", async () => {
   );
 });
 
-test("waitForIsoMessageStatus polls until a transaction hash arrives", async () => {
+test("waitForIsoMessageStatus polls until Torii reports settlement", async () => {
   const responses = [
     createIsoStatusPayload({ message_id: "msg-2", status: "Pending", transaction_hash: null }),
-    createIsoStatusPayload({ message_id: "msg-2", status: "Accepted", transaction_hash: null }),
+    createIsoStatusPayload({ message_id: "msg-2", status: "Accepted", transaction_hash: "HASH-1" }),
     createIsoStatusPayload({
       message_id: "msg-2",
       status: "Accepted",
+      pacs002_code: "ACSC",
       transaction_hash: "HASH-1",
       detail: "settled",
     }),
@@ -7693,7 +7761,8 @@ test("waitForIsoMessageStatus forwards retryProfile to status polls", async () =
           })
         : createIsoStatusPayload({
             message_id: "msg-retry",
-            status: "Committed",
+            status: "Accepted",
+            pacs002_code: "ACSC",
             transaction_hash: "HASH-2",
           });
     return createResponse({
@@ -7707,7 +7776,8 @@ test("waitForIsoMessageStatus forwards retryProfile to status polls", async () =
     maxAttempts: 2,
     retryProfile: "iso-wait",
   });
-  assert.equal(status.status, "Committed");
+  assert.equal(status.status, "Accepted");
+  assert.equal(status.pacs002_code, "ACSC");
   assert.deepEqual(retryProfiles, ["iso-wait", "iso-wait"]);
 });
 
@@ -7859,6 +7929,7 @@ test("waitForIsoMessageStatus forwards AbortSignal to status fetches", async () 
       jsonData: createIsoStatusPayload({
         message_id: "msg-forward",
         status: "Accepted",
+        pacs002_code: "ACSC",
         transaction_hash: "tx-1",
       }),
       headers: { "content-type": "application/json" },
@@ -7892,6 +7963,7 @@ test("submitIsoPacs008AndWait submits payload then waits for completion", async 
         jsonData: {
           message_id: "msg-submit",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "hash-final",
         },
         headers: { "content-type": "application/json" },
@@ -7988,8 +8060,9 @@ test("submitIsoPacs009AndWait submits payload then waits for completion", async 
         jsonData: {
           message_id: "msg-pacs009",
           status: "Accepted",
+          pacs002_code: "ACSC",
           transaction_hash: "hash-009",
-          detail: "queued",
+          detail: "settled",
         },
         headers: { "content-type": "application/json" },
       });
@@ -8052,16 +8125,7 @@ test("submitIsoPacs009AndWait rejects when submission omits message_id", async (
 
 test("submitTransaction posts norito payload and decodes receipt response", async () => {
   const payload = new Uint8Array([0x01, 0xde, 0xad]);
-  const receiptJson = JSON.stringify({
-    payload: {
-      entrypoint_hash: "aa".repeat(32),
-      signed_transaction_hash: "aa".repeat(32),
-      submitted_at_ms: 1,
-      submitted_at_height: 2,
-      signer: "ed0120" + "bb".repeat(32),
-    },
-    signature: "ed25519:" + "cc".repeat(64),
-  });
+  const receiptJson = JSON.stringify(submissionVector.receipt);
   const fetchImpl = async (url, init) => {
     if (url === `${BASE_URL}/v1/node/capabilities`) {
       return createResponse({
@@ -8100,19 +8164,37 @@ test("submitTransaction posts norito payload and decodes receipt response", asyn
     assert.deepEqual([...init.body.values()], [0x01, 0xde, 0xad]);
     return createResponse({
       status: 202,
-      arrayData: new Uint8Array([0x01, 0x02, 0x03]),
-      headers: { "content-type": "application/x-norito" },
+      arrayData: Buffer.from(submissionVector.receipt_norito_base64, "base64"),
+      headers: { ...receiptHeaders, "content-type": "application/x-norito" },
     });
   };
   const nativeBinding = canonicalTransactionCodecNative({
     decodeTransactionReceiptJson: (buffer) => {
       assert.ok(Buffer.isBuffer(buffer));
+      assert.equal(buffer.toString("base64"), submissionVector.receipt_norito_base64);
       return receiptJson;
     },
   });
   const client = new ToriiClient(BASE_URL, { fetchImpl, [TORII_TEST_NATIVE_BINDING]: nativeBinding });
   const result = await client.submitTransaction(payload);
   assert.deepEqual(result, JSON.parse(receiptJson));
+});
+
+nativeTest("native submission binds the Rust receipt to its witnessed transaction", async () => {
+  const signed = Buffer.from(submissionVector.signed_transaction_versioned_hex, "hex");
+  const client = new SourceToriiClient(BASE_URL, {
+    fetchImpl: async (url, init) => {
+      if (url === `${BASE_URL}/v1/node/capabilities`) return createBatchCapabilitiesResponse();
+      assert.equal(url, `${BASE_URL}/v1/pipeline/transactions`);
+      assert.equal(init.method, "POST");
+      assert.deepEqual(init.body, signed);
+      return new Response(Buffer.from(submissionVector.receipt_norito_base64, "base64"), {
+        status: 202,
+        headers: { ...receiptHeaders, "content-type": "application/x-norito" },
+      });
+    },
+  });
+  assert.deepEqual(await client.submitTransaction(signed), submissionVector.receipt);
 });
 
 test("non-empty Norito transaction receipts fail closed", async (t) => {
@@ -8220,6 +8302,7 @@ test("submitTransactionBatch posts a Norito transaction payload vector", async (
     assert.equal(offset, body.length);
     return createResponse({
       status: 202,
+      textBody: "",
       headers: {
         "x-iroha-transactions-accepted": "2",
         "x-iroha-route-lane-id": "7",
@@ -8295,6 +8378,7 @@ test("submitTransactionBatch uses native framed Norito batch encoder when availa
     assert.deepEqual(Buffer.from(init.body), framedBody);
     return createResponse({
       status: 202,
+      textBody: "",
       headers: {
         "x-iroha-transactions-accepted": "2",
       },
@@ -8763,6 +8847,7 @@ test("submitTransaction rejects unavailable pipeline submit", async () => {
   const seenUrls = [];
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -8822,6 +8907,7 @@ test("submitTransaction posts unchanged canonical VersionedSignedTransaction V1 
   const controller = new AbortController();
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -8866,15 +8952,15 @@ test("submitTransaction posts unchanged canonical VersionedSignedTransaction V1 
     assert.deepEqual([...Buffer.from(init.body).values()], [...payload]);
     return createResponse({
       status: 202,
-      jsonData: { ok: true },
-      headers: { "content-type": "application/json" },
+      jsonData: submissionVector.receipt,
+      headers: { ...receiptHeaders, "content-type": "application/json" },
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl, [TORII_TEST_NATIVE_BINDING]: nativeBinding });
   const response = await client.submitTransaction(payload, {
     signal: controller.signal,
   });
-  assert.deepEqual(response, { ok: true });
+  assert.deepEqual(response, submissionVector.receipt);
   assert.equal(nativeEncodeCalls, 1);
 });
 
@@ -8901,6 +8987,7 @@ test("submitTransaction rejects an aborted signal before any fetch", async () =>
 test("submitTransaction rejects a native encoder result that changes the input", async () => {
   const payload = new Uint8Array([0x01, 0x8a, 0x01, 0x88, 0x01]);
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       assert.ok(Buffer.isBuffer(buffer));
       assert.deepEqual([...buffer.values()], [...payload]);
@@ -8924,6 +9011,7 @@ test("submitTransaction validates canonical versioned transaction payload exactl
   const payload = new Uint8Array([0x01, 0xba, 0xdc]);
   let versionedEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       versionedEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -8966,13 +9054,13 @@ test("submitTransaction validates canonical versioned transaction payload exactl
     assert.deepEqual([...Buffer.from(init.body).values()], [0x01, 0xba, 0xdc]);
     return createResponse({
       status: 202,
-      jsonData: { ok: true },
-      headers: { "content-type": "application/json" },
+      jsonData: submissionVector.receipt,
+      headers: { ...receiptHeaders, "content-type": "application/json" },
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl, [TORII_TEST_NATIVE_BINDING]: nativeBinding });
   const response = await client.submitTransaction(payload);
-  assert.deepEqual(response, { ok: true });
+  assert.deepEqual(response, submissionVector.receipt);
   assert.equal(versionedEncodeCalls, 1);
 });
 
@@ -8980,6 +9068,7 @@ test("submitTransaction propagates canonical encoder rejection before any reques
   const payload = new Uint8Array([0x01, 0xf0, 0x0d]);
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -9003,6 +9092,7 @@ test("submitTransaction does not fall back to removed public submit route", asyn
   const seenUrls = [];
   let nativeEncodeCalls = 0;
   const nativeBinding = {
+    hashSignedTransaction: fixtureTransactionHash,
     encodeSignedTransactionVersioned: (buffer) => {
       nativeEncodeCalls += 1;
       assert.ok(Buffer.isBuffer(buffer));
@@ -9219,6 +9309,33 @@ test("pipeline status APIs require exact lowercase full transaction hashes", asy
   assert.equal(fetchCalls, 0);
 });
 
+test("getTransactionStatus binds finality to the requested pipeline URL", async () => {
+  const hash = "59".repeat(32);
+  const payload = {
+    hash,
+    status: { kind: "Applied", block_height: 1 },
+    scope: "global",
+    resolved_from: "state",
+  };
+  for (const [metadata, expected] of [
+    [{ redirected: true }, /redirected/u],
+    [{ url: `${BASE_URL}/different` }, /status URL/u],
+    [{}, null],
+  ]) {
+    let redirect;
+    const client = new ToriiClient(`${BASE_URL}/gateway`, {
+      fetchImpl: async (url, init) => {
+        redirect = init.redirect;
+        return { ...createResponse({ status: 200, jsonData: payload }), url, ...metadata };
+      },
+    });
+    const result = client.waitForTransactionStatus(hash, { maxAttempts: 1 });
+    if (expected) await assert.rejects(result, expected);
+    else assert.deepEqual(await result, payload);
+    assert.equal(redirect, "error");
+  }
+});
+
 test("getTransactionStatus rejects a noncanonical response hash", async () => {
   const requestedHash = "cd".repeat(32);
   const client = new ToriiClient(BASE_URL, {
@@ -9367,13 +9484,21 @@ test("getTransactionStatus preserves Torii status provenance", async () => {
   assert.equal(payload?.resolved_from, "cache");
 });
 
+function missingPipelineStatus(hash, scope = "global") {
+  const code = "pipeline_transaction_status_not_found";
+  return createResponse({
+    status: 404,
+    jsonData: { code, message: "No status", details: { [code]: { hash, scope } } },
+  });
+}
+
 test("getTransactionStatus supports raw local reads", async () => {
   const hashHex = "01".repeat(32);
   const seenUrls = [];
   const fetchImpl = async (url) => {
     seenUrls.push(url);
     if (url === `${BASE_URL}/v1/pipeline/transactions/status?hash=${hashHex}&scope=local`) {
-      return createResponse({ status: 404 });
+      return missingPipelineStatus(hashHex, "local");
     }
     throw new Error(`Unexpected URL ${url}`);
   };
@@ -9391,7 +9516,7 @@ test("getTransactionStatus forwards signal to fetch", async () => {
   let capturedSignal = null;
   const fetchImpl = async (_url, init = {}) => {
     capturedSignal = init.signal ?? null;
-    return createResponse({ status: 404 });
+    return missingPipelineStatus(hashHex);
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
   await client.getTransactionStatus(hashHex, { signal: controller.signal });
@@ -9500,14 +9625,14 @@ test("getTransactionStatus rejects an empty HTTP 200 payload", async () => {
   );
 });
 
-test("getTransactionStatus returns null when Torii responds with 404", async () => {
+test("getTransactionStatus returns null for a matching scoped 404", async () => {
   const hashHex = "ab".repeat(32);
   const fetchImpl = async (url) => {
     assert.equal(
       url,
       `${BASE_URL}/v1/pipeline/transactions/status?hash=${hashHex}&scope=global`,
     );
-    return createResponse({ status: 404 });
+    return missingPipelineStatus(hashHex);
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
   const result = await client.getTransactionStatus(hashHex);
@@ -10235,7 +10360,8 @@ test("waitForTransactionStatus keeps queue and cache Applied pending", async () 
       observed.push({ status, payload, attempt }),
   });
 
-  assert.strictEqual(result, resolved);
+  assert.deepEqual(result, resolved);
+  assert.notStrictEqual(result.status, resolved.status);
   assert.deepEqual(
     observed.map(({ status, attempt, payload }) => ({
       status,
@@ -10267,13 +10393,16 @@ test("waitForTransactionStatus retains cached Applied as timeout context", async
         intervalMs: 0,
         maxAttempts: 1,
       }),
-    (error) =>
-      error instanceof TransactionTimeoutError &&
-      error.payload === cached,
+    (error) => {
+      assert.ok(error instanceof TransactionTimeoutError);
+      assert.deepEqual(error.payload, cached);
+      assert.notStrictEqual(error.payload.status, cached.status);
+      return true;
+    },
   );
 });
 
-test("waitForTransactionStatus treats Rejected and Expired as fixed failures", async () => {
+test("waitForTransactionStatus requires state resolution for Rejected and Expired", async () => {
   for (const failureKind of ["Rejected", "Expired"]) {
     const requestHash = failureKind === "Rejected" ? "d9".repeat(32) : "d7".repeat(32);
     const cachedFailure = authoritativePipelineStatus(requestHash, failureKind, {
@@ -10283,7 +10412,9 @@ test("waitForTransactionStatus treats Rejected and Expired as fixed failures", a
     const client = new ToriiClient(BASE_URL, {
       fetchImpl: async () => createResponse({ status: 200 }),
     });
-    client.getTransactionStatus = async () => cachedFailure;
+    client.getTransactionStatus = async () => observed.length === 0
+      ? cachedFailure
+      : authoritativePipelineStatus(requestHash, failureKind);
 
     await assert.rejects(
       () => client.waitForTransactionStatus(requestHash, {
@@ -10303,6 +10434,7 @@ test("waitForTransactionStatus treats Rejected and Expired as fixed failures", a
       })),
       [
         { status: failureKind, resolvedFrom: "cache", attempt: 1 },
+        { status: failureKind, resolvedFrom: "state", attempt: 2 },
       ],
     );
   }
@@ -10382,7 +10514,7 @@ test("getTransactionStatus uses a fresh header bag on each retry", async () => {
       if (attempts < 3) {
         throw new TypeError("fetch failed");
       }
-      return createResponse({ status: 404 });
+      return missingPipelineStatus("ab".repeat(32));
     },
   });
 
@@ -10471,10 +10603,7 @@ test("submitTransactionAndWait delegates to submitTransaction + waitForTransacti
   const payload = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
   let submittedPayload = null;
   let waitArgs = null;
-  const expectedResult = {
-    kind: "Transaction",
-    content: { hash: finalHash, status: { kind: "Applied", content: null } },
-  };
+  const expectedResult = authoritativePipelineStatus(finalHash, "Applied");
 
   client.submitTransaction = async (body) => {
     submittedPayload = body;
@@ -10486,14 +10615,14 @@ test("submitTransactionAndWait delegates to submitTransaction + waitForTransacti
 
   const result = await client.submitTransactionAndWait(payload, { timeoutMs: 500 });
 
-  assert.strictEqual(submittedPayload, payload);
-  assert.deepEqual(waitArgs, {
-    hashHex: finalHash,
-    pollOptions: {
-      timeoutMs: 500,
-    },
-  });
-  assert.strictEqual(result, expectedResult);
+  assert.deepEqual(submittedPayload, payload);
+  assert.notStrictEqual(submittedPayload, payload);
+  assert.equal(waitArgs.hashHex, finalHash);
+  assert.equal(waitArgs.pollOptions.timeoutMs, 500);
+  assert.equal(waitArgs.pollOptions.intervalMs, 1_000);
+  assert.ok(waitArgs.pollOptions.signal instanceof AbortSignal);
+  assert.deepEqual(result, expectedResult);
+  assert.notStrictEqual(result.status, expectedResult.status);
   await client.submitTransactionAndWait(payload, { hashHex: finalHash });
   assert.equal(waitArgs.hashHex, finalHash, "an asserted hash that matches the bytes is accepted");
 });
@@ -10568,10 +10697,7 @@ test("submitTransactionAndWait treats already committed or enqueued resubmission
       hashSignedTransaction: () => Buffer.from(finalHash, "hex"),
     }),
   });
-  const applied = {
-    kind: "Transaction",
-    content: { hash: finalHash, status: { kind: "Applied", content: null } },
-  };
+  const applied = authoritativePipelineStatus(finalHash, "Applied");
   const queueRejection = (status, code, rejectCode) =>
     client._buildHttpError(
       createResponse({
@@ -10596,13 +10722,13 @@ test("submitTransactionAndWait treats already committed or enqueued resubmission
   ]) {
     rejection = await queueRejection(409, code, rejectCode);
     assert.equal(rejection.rejectCode, rejectCode);
-    assert.strictEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
+    assert.deepEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
     // A proxy that strips the details still forwards the envelope code.
     rejection = await client._buildHttpError(
       createResponse({ status: 409, jsonData: { code, message: code } }),
       [200, 201, 202, 204],
     );
-    assert.strictEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
+    assert.deepEqual(await client.submitTransactionAndWait(Buffer.from([1]), {}), applied);
   }
   assert.equal(waited, 4);
 
@@ -13578,7 +13704,7 @@ test("ToriiClient composes request timeouts with caller cancellation", async () 
         ...canonicalReadOptions(),
         signal: liveCaller.signal,
       }),
-    /AbortError|aborted/i,
+    /Torii request timed out after 10 ms/u,
   );
 
   const callerAbort = new AbortController();
@@ -13593,7 +13719,7 @@ test("ToriiClient composes request timeouts with caller cancellation", async () 
     signal: callerAbort.signal,
   });
   callerAbort.abort(callerReason);
-  await assert.rejects(pending, /AbortError|aborted/i);
+  await assert.rejects(pending, (error) => error === callerReason);
 });
 
 test("streamEvents signs the exact final path and query with the default identity", async () => {
@@ -13909,6 +14035,7 @@ test("getKaigiCall returns null on 404 and normalizes call views", async () => {
         usage_commitment_count: 0,
         status: "active",
         created_at_ms: 1699999999000,
+        expires_at_ms: 1700000002000,
         total_duration_ms: 0,
         total_billed_gas: 0,
         segments_recorded: 0,
@@ -13921,6 +14048,7 @@ test("getKaigiCall returns null on 404 and normalizes call views", async () => {
   assert.equal(requested, `${BASE_URL}/v1/kaigi/calls/${encodeURIComponent(callId)}`);
   assert.equal(call?.call_id, callId);
   assert.equal(call?.privacy_mode, "private");
+  assert.equal(call?.expires_at_ms, 1700000002000);
   assert.equal(call?.participant_count, undefined);
   assert.equal(call?.host_account_id, undefined);
   assert.equal(call?.relay_manifest?.expiryMs, 1700000001000);
@@ -14154,8 +14282,10 @@ test("getKaigiCallParticipation signs its request and returns one state's provin
           call_id: callId,
           privacy_mode: "private",
           status: "active",
+          expires_at_ms: 1700000002000,
           is_host: false,
           active: true,
+          admission_granted: false,
           original_account_id: FIXTURE_ALICE_ID,
           host_account_id: FIXTURE_ALICE_ID,
           sequence: 3,
@@ -14175,6 +14305,8 @@ test("getKaigiCallParticipation signs its request and returns one state's provin
   assert.ok(requestInit?.headers?.["X-Iroha-Signature"]);
   assert.equal(standing?.sequence, 3);
   assert.equal(standing?.active, true);
+  assert.equal(standing?.admission_granted, false);
+  assert.equal(standing?.expires_at_ms, 1700000002000);
   assert.equal(standing?.original_account_id, FIXTURE_ALICE_ID);
   assert.equal(standing?.active_commitment_hex, "11".repeat(32));
   assert.equal(standing?.segments_recorded, 2);
@@ -14193,8 +14325,10 @@ test("getKaigiCallParticipation rejects inconsistent responses and missing signe
     call_id: callId,
     privacy_mode: "private",
     status: "active",
+    expires_at_ms: 1700000002000,
     is_host: false,
     active: false,
+    admission_granted: false,
     original_account_id: FIXTURE_ALICE_ID,
     sequence: 1,
     roster_root_hex: KAIGI_HPKE_FINGERPRINT_HEX,
@@ -14207,8 +14341,17 @@ test("getKaigiCallParticipation rejects inconsistent responses and missing signe
       headers: { "content-type": "application/json" },
     }),
   });
+  const expired = await respondWith({ ...valid, status: "expired" }).getKaigiCallParticipation(callId);
+  assert.equal(expired.status, "expired");
+  assert.equal(expired.active, false);
+  assert.equal(expired.expires_at_ms, valid.expires_at_ms);
+  const { expires_at_ms: _expires, ...withoutExpiry } = valid;
   const { sequence: _sequence, ...withoutSequence } = valid;
   for (const [jsonData, message] of [
+    [withoutExpiry, /fields are not canonical/u],
+    [{ ...valid, status: "expired", active: true }, /after expiry/u],
+    [{ ...valid, status: "ended", active: true }, /after expiry or end/u],
+    [{ ...valid, status: "expired", active_commitment_hex: "11".repeat(32) }, /after expiry/u],
     [withoutSequence, /sequence must be present exactly for a private call/u],
     [{ ...valid, privacy_mode: "transparent" }, /sequence must be present exactly/u],
     [{ ...valid, call_id: "kaigi.universal:other" }, /must match the requested call/u],
@@ -14320,6 +14463,7 @@ test("listKaigiRelays normalizes summary payloads", async () => {
             domain: "kaigi",
             bandwidth_class: 255,
             hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+            lease_expires_at_ms: 3_600_042,
             status: "healthy",
             reported_at_ms: 42,
           },
@@ -14344,6 +14488,7 @@ test("listKaigiRelays rejects invalid bandwidth classes", async () => {
       relay_id: FIXTURE_ALICE_ID,
       domain: "kaigi",
       hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+      lease_expires_at_ms: 3_600_042,
     };
     if (bandwidthClass !== undefined) {
       relay.bandwidth_class = bandwidthClass;
@@ -14376,6 +14521,7 @@ test("listKaigiRelays rejects non-string health status", async () => {
               domain: "kaigi",
               bandwidth_class: 1,
               hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+              lease_expires_at_ms: 3_600_042,
               status: ["healthy"],
               reported_at_ms: 1,
             },
@@ -14396,6 +14542,7 @@ test("listKaigiRelays rejects malformed and oversized envelopes", async () => {
     domain: "kaigi",
     bandwidth_class: 1,
     hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+    lease_expires_at_ms: 3_600_042,
   };
   for (const payload of [
     { total: 0, items: false },
@@ -14455,6 +14602,7 @@ test("getKaigiRelay returns null on 404 and normalizes detail response", async (
           domain: "kaigi",
           bandwidth_class: 7,
           hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+          lease_expires_at_ms: 3_600_042,
           status: "degraded",
           reported_at_ms: 99,
         },
@@ -14504,6 +14652,7 @@ test("getKaigiRelay rejects non-string health notes", async () => {
             domain: "kaigi",
             bandwidth_class: 1,
             hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+            lease_expires_at_ms: 3_600_042,
             status: "healthy",
             reported_at_ms: 1,
           },
@@ -14530,6 +14679,7 @@ test("getKaigiRelay rejects non-string health notes", async () => {
             domain: "kaigi",
             bandwidth_class: 1,
             hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+            lease_expires_at_ms: 3_600_042,
           },
           hpke_public_key_b64: "not-base64",
         },
@@ -14556,6 +14706,7 @@ test("getKaigiRelay forwards AbortSignal", async () => {
           domain: "kaigi",
           bandwidth_class: 1,
           hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+          lease_expires_at_ms: 3_600_042,
         },
         hpke_public_key_b64: KAIGI_HPKE_PUBLIC_KEY_B64,
       },
@@ -14769,7 +14920,7 @@ test("Kaigi JSON endpoints preserve literal u64 max values", async () => {
   const responses = [
     createResponse({
       status: 200,
-      textBody: `{"call_id":"${callId}","domain":"kaigi","call_name":"full-u64","gas_rate_per_minute":${u64Max},"metadata":{},"scheduled_start_ms":${u64Max},"privacy_mode":"private","room_policy":"authenticated","relay_manifest":{"expiry_ms":${u64Max}},"roster_root_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","commitment_count":0,"nullifier_count":0,"usage_commitment_count":0,"status":"active","created_at_ms":${u64Max},"total_duration_ms":${u64Max},"total_billed_gas":${u64Max},"segments_recorded":0}`,
+      textBody: `{"call_id":"${callId}","domain":"kaigi","call_name":"full-u64","gas_rate_per_minute":${u64Max},"metadata":{},"scheduled_start_ms":${u64Max},"privacy_mode":"private","room_policy":"authenticated","relay_manifest":{"expiry_ms":${u64Max}},"roster_root_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","commitment_count":0,"nullifier_count":0,"usage_commitment_count":0,"status":"expired","created_at_ms":${u64Max},"expires_at_ms":${u64Max},"total_duration_ms":${u64Max},"total_billed_gas":${u64Max},"segments_recorded":0}`,
       headers: { "content-type": "application/json" },
     }),
     createResponse({
@@ -14779,12 +14930,12 @@ test("Kaigi JSON endpoints preserve literal u64 max values", async () => {
     }),
     createResponse({
       status: 200,
-      textBody: `{"total":1,"items":[{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","status":"healthy","reported_at_ms":${u64Max}}]}`,
+      textBody: `{"total":1,"items":[{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"lease_expires_at_ms":${u64Max},"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}","status":"healthy","reported_at_ms":${u64Max}}]}`,
       headers: { "content-type": "application/json" },
     }),
     createResponse({
       status: 200,
-      textBody: `{"relay":{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}"},"hpke_public_key_b64":"${KAIGI_HPKE_PUBLIC_KEY_B64}","metrics":{"domain":"kaigi","registrations_total":${u64Max},"manifest_updates_total":${u64Max},"failovers_total":${u64Max},"health_reports_total":${u64Max}}}`,
+      textBody: `{"relay":{"relay_id":"${FIXTURE_ALICE_ID}","domain":"kaigi","bandwidth_class":1,"lease_expires_at_ms":${u64Max},"hpke_fingerprint_hex":"${KAIGI_HPKE_FINGERPRINT_HEX}"},"hpke_public_key_b64":"${KAIGI_HPKE_PUBLIC_KEY_B64}","metrics":{"domain":"kaigi","registrations_total":${u64Max},"manifest_updates_total":${u64Max},"failovers_total":${u64Max},"health_reports_total":${u64Max}}}`,
       headers: { "content-type": "application/json" },
     }),
     createResponse({
@@ -14800,15 +14951,19 @@ test("Kaigi JSON endpoints preserve literal u64 max values", async () => {
 
   const call = await client.getKaigiCall(callId);
   assert.equal(call.gas_rate_per_minute, expected);
+  assert.equal(call.expires_at_ms, expected);
+  assert.equal(call.status, "expired");
   assert.equal(call.relay_manifest.expiry_ms, expected);
   const signals = await client.listKaigiCallSignals(callId);
   assert.equal(signals.has_more, false);
   assert.equal(signals.items[0].created_at_ms, expected);
   const relays = await client.listKaigiRelays();
   assert.equal(relays.items[0].reported_at_ms, expected);
+  assert.equal(relays.items[0].lease_expires_at_ms, expected);
   const detail = await client.getKaigiRelay(FIXTURE_ALICE_ID);
   assert.equal(detail.metrics.registrations_total, expected);
   assert.equal(detail.relay.hpke_fingerprint_hex, KAIGI_HPKE_FINGERPRINT_HEX);
+  assert.equal(detail.relay.lease_expires_at_ms, relays.items[0].lease_expires_at_ms);
   const health = await client.getKaigiRelaysHealth();
   assert.equal(health.reports_total, expected);
   assert.equal(health.domains[0].health_reports_total, expected);
@@ -14856,6 +15011,7 @@ test("Kaigi call views enforce exact variants, privacy fields, and requested ide
     usage_commitment_count: 0,
     status: "active",
     created_at_ms: 1,
+    expires_at_ms: 100,
     total_duration_ms: 0,
     total_billed_gas: 0,
     segments_recorded: 0,
@@ -14866,6 +15022,8 @@ test("Kaigi call views enforce exact variants, privacy fields, and requested ide
     [{ ...base, privacy_mode: "Private" }, /supported exact lowercase/u],
     [{ ...base, room_policy: "Authenticated" }, /supported exact lowercase/u],
     [{ ...base, status: "Active" }, /supported exact lowercase/u],
+    [{ ...base, expires_at_ms: 0 }, /must not precede created_at_ms/u],
+    [{ ...base, status: "expired", ended_at_ms: 2 }, /present exactly when status is ended/u],
     [{ ...base, ended_at_ms: 2 }, /present exactly when status is ended/u],
     [{ ...base, status: "ended" }, /present exactly when status is ended/u],
     [{ ...base, max_participants: 0 }, /max_participants must be between 1/u],
@@ -15084,6 +15242,7 @@ test("Kaigi relay lists reject noncanonical status, pairs, totals, IDs, and dupl
     domain: "kaigi",
     bandwidth_class: 1,
     hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+    lease_expires_at_ms: 3_600_042,
   };
   const cases = [
     [{ total: 1, items: [{ ...relay, status: "Healthy", reported_at_ms: 1 }] }, /exact lowercase/u],
@@ -15115,6 +15274,7 @@ test("Kaigi relay details bind the marked Blake2b-32 HPKE fingerprint and feedba
     domain: "kaigi",
     bandwidth_class: 1,
     hpke_fingerprint_hex: KAIGI_HPKE_FINGERPRINT_HEX,
+    lease_expires_at_ms: 3_600_042,
   };
   const base = {
     relay,
@@ -19801,37 +19961,41 @@ test("bounded readers close reentrant abort and hostile signal cleanup races", a
     assert.equal(releaseCalls, 1, abortPoint);
   }
 
-  const shadowedController = new AbortController();
-  const shadowedReason = new Error("intrinsic aborted state wins");
-  shadowedController.abort(shadowedReason);
-  Object.defineProperties(shadowedController.signal, {
-    aborted: { value: false },
-    reason: { value: undefined },
-    addEventListener: { value() {} },
-    removeEventListener: { value() {} },
-    throwIfAborted: { value() {} },
-  });
-  let shadowBodyCancels = 0;
-  const shadowClient = new ToriiClient(BASE_URL, {
-    fetchImpl: async () => ({
-      status: 200,
-      headers: new Headers({ "content-type": "application/json" }),
-      body: {
-        cancel() {
-          shadowBodyCancels += 1;
-        },
+  for (const beforeDispatch of [true, false]) {
+    const shadowedController = new AbortController();
+    const shadowedReason = new Error("intrinsic aborted state wins");
+    if (beforeDispatch) shadowedController.abort(shadowedReason);
+    Object.defineProperties(shadowedController.signal, {
+      aborted: { value: false },
+      reason: { value: undefined },
+      addEventListener: { value() {} },
+      removeEventListener: { value() {} },
+      throwIfAborted: { value() {} },
+    });
+    let dispatches = 0;
+    let shadowBodyCancels = 0;
+    const shadowClient = new ToriiClient(BASE_URL, {
+      fetchImpl: async () => {
+        dispatches += 1;
+        shadowedController.abort(shadowedReason);
+        return {
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          body: { cancel() { shadowBodyCancels += 1; } },
+        };
       },
-    }),
-  });
-  await assert.rejects(
-    () =>
-      shadowClient.getContractCodeBytes(
-        { dataspaceId: "0", codeHash: ARTIFACT_READ_HASH },
-        canonicalReadOptions({ signal: shadowedController.signal }),
-      ),
-    /intrinsic aborted state wins/,
-  );
-  assert.equal(shadowBodyCancels, 1);
+    });
+    await assert.rejects(
+      () =>
+        shadowClient.getContractCodeBytes(
+          { dataspaceId: "0", codeHash: ARTIFACT_READ_HASH },
+          canonicalReadOptions({ signal: shadowedController.signal }),
+        ),
+      (error) => error === shadowedReason,
+    );
+    assert.equal(dispatches, beforeDispatch ? 0 : 1);
+    assert.equal(shadowBodyCancels, dispatches);
+  }
 
   for (const mode of ["add throws", "remove throws"]) {
     let readerCancels = 0;
@@ -21106,6 +21270,7 @@ test("submitTransaction bounds JSON and Norito success receipts after one submit
           return {
             status: 202,
             headers: new Headers({
+              ...receiptHeaders,
               "content-type": contentType,
               ...(mode === "declared oversized"
                 ? { "content-length": String(1024 * 1024 + 1) }
@@ -21125,9 +21290,9 @@ test("submitTransaction bounds JSON and Norito success receipts after one submit
   }
 });
 
-test("transaction status bodies are bounded and 404 bodies are cancelled", async () => {
+test("transaction status reads cancel oversized and stalled success and absence bodies", async () => {
   const hash = "11".repeat(32);
-  for (const mode of ["not found", "declared oversized", "stalled"]) {
+  for (const mode of ["oversized absence", "declared oversized", "stalled"]) {
     let cancelCalls = 0;
     const body =
       mode === "stalled"
@@ -21152,25 +21317,20 @@ test("transaction status bodies are bounded and 404 bodies are cancelled", async
     const client = new ToriiClient(BASE_URL, {
       timeoutMs: 10,
       fetchImpl: async () => ({
-        status: mode === "not found" ? 404 : 200,
+        status: mode === "oversized absence" ? 404 : 200,
         headers: new Headers({
           "content-type": "application/json",
-          ...(mode === "declared oversized"
-            ? { "content-length": String(1024 * 1024 + 1) }
-            : {}),
+          ...(mode === "stalled"
+            ? {}
+            : { "content-length": String(mode === "oversized absence" ? 4097 : 1024 * 1024 + 1) }),
         }),
         body,
       }),
     });
-    const operation = client.getTransactionStatus(hash);
-    if (mode === "not found") {
-      assert.equal(await operation, null);
-    } else {
-      await assert.rejects(
-        operation,
-        mode === "stalled" ? /body read timed out after 10ms/ : /response limit/,
-      );
-    }
+    await assert.rejects(
+      client.getTransactionStatus(hash),
+      mode === "stalled" ? /body read timed out after 10ms/ : /response limit/,
+    );
     assert.equal(cancelCalls, 1, mode);
   }
 });

@@ -207,6 +207,10 @@ class TrackedMatrix(Base):
             "faulty_verifier_fee_sponsor_capacity_is_exact_and_identical_replay_adds_no_lock",
             "faulty_verifier_fee_sponsor_failed_batch_discards_earlier_allocation",
             "faulty_verifier_fee_sponsor_respects_current_height_and_scheduled_revision",
+            "account_ticket_redemption_tolerates_dust_sent_to_public_custody",
+            "a_genuine_apx1_swap_registers_through_the_carrier_and_moves_the_pool_head",
+            "a_priced_committee_signs_a_genuine_swap_only_after_both_proofs_and_durable_staging",
+            "priced_relayer_atomic_end_to_end",
         })
 
 
@@ -232,6 +236,15 @@ class Shape(Base):
 
 
 class Operations(Base):
+    def test_padded_pool_activation_issues_commitments_but_rotation_only_changes_policy(self) -> None:
+        activation = "private_settlement::ActivatePaddedPrivateSettlementPoolV1"
+        rotation = MATRIX["operations"]["private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1"]
+        self.assertEqual(MATRIX["operations"][activation], {"value_bearing": True, "effects": ["atomic_settlement.pool_activation"]})
+        self.assertFalse(rotation["value_bearing"])
+        self.assertEqual(rotation["reason"], "policy_only")
+        matrix = edited(lambda m: effect(m, "atomic_settlement.pool_activation")["also_operations"].remove(activation))
+        self.assert_fails(run("check_operations", matrix), f"operation {activation}: a value-bearing operation has no effect row")
+
     def test_unclassified_operation_fails(self) -> None:
         matrix = edited(lambda m: m["operations"].pop("kaigi::RecordKaigiUsage"))
         self.assert_fails(run("check_operations", matrix), "source has ['kaigi::RecordKaigiUsage'] unrecorded")
@@ -540,6 +553,12 @@ class Effects(Base):
         overrides = inserted_after(HANDLERS, PGC_ARM, "\n                execute_verified_privacy_public_balance_transfer();")
         errors = run("check_effects", overrides=overrides)
         self.assert_fails(errors, "effect anonymous_pgc.payment: invariant 2 (no_transparent_boundary): `execute_verified_` appears in")
+
+    def test_shared_pool_bootstrap_cannot_move_transparent_assets(self) -> None:
+        overrides = inserted_after(WORLD_STATE, "let incoming = governance.current_public_revision();",
+                                   "\n        withdraw_numeric_asset();")
+        errors = run("check_effects", overrides=overrides)
+        self.assert_fails(errors, "`withdraw_numeric_asset` appears in `pub(crate) fn bootstrap_padded_private_settlement_pool_v1(`")
 
     def test_absence_needs_its_scope(self) -> None:
         matrix = edited(lambda m: invariant(m, "anonymous_pgc.payment", "no_transparent_boundary").pop("absence"))
@@ -874,7 +893,16 @@ class Summary(Base):
         self.assertEqual(summary["operations"], len(MATRIX["operations"]))
         self.assertEqual(sum(summary["effects_by_class"].values()), summary["effects"])
         self.assertEqual(sum(summary["effects_by_status"].values()), summary["effects"])
-        self.assertEqual(summary["added_tests"], 9)
+        # A case can be cited both for the effect and for individual invariants.
+        added = {
+            (test["path"], test["test"])
+            for item in MATRIX["effects"]
+            for group in [item["mutation_tests"], *(inv.get("tests", []) for inv in item["invariants"])]
+            for test in group
+            if test["status"] == "added"
+        }
+        self.assertEqual(len(added), 20)
+        self.assertEqual(summary["added_tests"], len(added))
         self.assertEqual(summary["defects"], len(MATRIX["defects"]))
 
 

@@ -15,6 +15,7 @@ fn stake_index_demand_row(
             lane_id,
             validator: validator.clone(),
             staker: staker.clone(),
+            lots: [(1, Quantity::from(1_u64))].into(),
             bonded: Quantity::from(1_u64),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -86,8 +87,15 @@ fn stake_index_demand_counts_canonical_groups_and_fixed_layouts() {
             .expect("canonical rows fit both groups");
     assert_eq!(demand.share_rows, 3);
     assert_eq!(demand.validator_groups, 2);
-    // Both account types occupy the same inline ID. No controller key
-    // or second allocation is retained by a share or validator group.
+    // Both account types occupy the same inline ID, already paid for by the
+    // key and group slots. Cloning one for admission allocates nothing.
+    let allocations = crate::test_allocations::allocations_during(|| {
+        for account in [&first, &second, &delegator] {
+            let cloned = account.try_clone_for_admission().unwrap();
+            assert_eq!(std::hint::black_box(&cloned), account);
+        }
+    });
+    assert_eq!(allocations, 0);
     assert_eq!(demand.account_clone_charges, 0);
     assert_eq!(demand.account_clone_bytes, 0);
     let (_, _, charges, retained_bytes) = demand.checked_retained_layouts().unwrap();
@@ -147,6 +155,7 @@ fn stake_index_demand_refuses_noncanonical_and_over_capacity_rows() {
         request_id,
         PublicLaneUnbonding {
             request_id,
+            lots: [(1, Quantity::from(1_u64))].into(),
             amount: Quantity::from(1_u64),
             release_at_ms: 1,
             slashable_through_height: 1,
@@ -402,11 +411,13 @@ fn stake_index_quantity_state(
     let state = setup_state();
     let (key, mut share) = stake_index_demand_row(LaneId::SINGLE, validator, validator);
     share.bonded = bonded.clone();
+    share.lots = [(1, share.bonded.clone())].into();
     let request = Hash::new(b"original index pending custody");
     share.pending_unbonds.insert(
         request,
         PublicLaneUnbonding {
             request_id: request,
+            lots: [(1, pending.clone())].into(),
             amount: pending,
             release_at_ms: 1,
             slashable_through_height: 1,
@@ -442,6 +453,59 @@ fn stake_index_quantity_state(
         shares.commit();
     }
     (state, key, share)
+}
+
+#[test]
+fn slash_row_array_uses_only_live_rows_and_preserves_original_refusals() {
+    let validator = stake_index_demand_account(0x35);
+    let (state, key, share) =
+        stake_index_quantity_state(&validator, Quantity::from(1_000_u64), Quantity::from(9_u64));
+    let view = state.view();
+    let removed = (key.0, validator.clone(), stake_index_demand_account(0x36));
+    let mut indexed = [key.clone(), removed];
+    indexed.sort_unstable();
+    let layout = Layout::new::<(PublicLaneStakeShareKey, PublicLaneStakeShare)>();
+    let pool = AllocationBudget::new(layout.size());
+    let read = |keys: Option<&[PublicLaneStakeShareKey]>| {
+        validator_share_updates(view.world(), key.0, &validator, keys, &pool)
+    };
+    let held = pool.try_reserve_bytes(1).unwrap();
+    let expected = pool.try_reserve(layout).unwrap_err();
+    assert!(matches!(
+        read(Some(&[key.clone(), key.clone()])),
+        Err(Attempt::Rejected(Error::InvariantViolation(_)))
+    ));
+    for keys in [Some(indexed.as_slice()), None] {
+        assert!(
+            matches!(read(keys), Err(Attempt::Deferred(original))
+                if original.allocation_refusal() == Some(&expected)),
+            "HC924 slash rows must defer on the original execution pool"
+        );
+        assert_eq!(pool.reserved_bytes(), 1);
+    }
+    drop(held);
+    for keys in [Some(indexed.as_slice()), None] {
+        let (result, refused) =
+            crate::test_allocations::refuse_one_layout_during(layout, || read(keys));
+        assert!(refused);
+        let Err(Attempt::Deferred(original)) = result else {
+            panic!("physical refusal must leave the slash unfinished");
+        };
+        assert!(original.allocation_refusal().is_none());
+        assert!(matches!(
+            original.allocator_refusal().and_then(|cause| cause.buffer_error()),
+            Some(iroha_allocation::ChargedBufferError::Allocator { requested_bytes })
+                if *requested_bytes == layout.size()
+        ));
+        assert_eq!(pool.reserved_bytes(), 0);
+        let rows = read(keys).unwrap();
+        assert!(rows.belongs_to(&pool));
+        assert_eq!(rows.capacity(), 1);
+        assert_eq!(pool.reserved_bytes(), layout.size());
+        assert_eq!(rows.as_slice(), &[(key.clone(), share.clone())]);
+        drop(rows);
+        assert_eq!(pool.reserved_bytes(), 0);
+    }
 }
 
 #[test]
@@ -511,15 +575,18 @@ fn stake_index_exposure_preserves_bonded_and_complete_pending_grouping() {
     .unwrap();
     let bonded = max.checked_sub(&Quantity::one()).unwrap();
     let mut first = stake_index_demand_row(LaneId::SINGLE, &validator, &validator);
+    first.1.lots = [(1, bonded.clone())].into();
     first.1.bonded = bonded;
     let mut second = stake_index_demand_row(LaneId::SINGLE, &validator, &delegator);
     second.1.bonded = Quantity::zero();
+    second.1.lots.clear();
     for (ordinal, row) in [&mut first, &mut second].into_iter().enumerate() {
         let request = Hash::new(ordinal.to_le_bytes());
         row.1.pending_unbonds.insert(
             request,
             PublicLaneUnbonding {
                 request_id: request,
+                lots: [(1, "0.5".parse().unwrap())].into(),
                 amount: "0.5".parse().unwrap(),
                 release_at_ms: 1,
                 slashable_through_height: 1,
@@ -543,6 +610,35 @@ fn stake_index_exposure_preserves_bonded_and_complete_pending_grouping() {
             .try_into_quantity()
             .unwrap(),
         max
+    );
+    let record = PublicLaneValidatorRecord {
+        lane_id: LaneId::SINGLE,
+        validator: validator.clone(),
+        peer_id: validator_peer_id(&validator),
+        stake_account: validator,
+        total_stake: max.checked_sub(&Quantity::one()).unwrap(),
+        self_stake: max.checked_sub(&Quantity::one()).unwrap(),
+        metadata: Metadata::default(),
+        status: PublicLaneValidatorStatus::Active,
+        activation_height: 1,
+        election_exit_height: None,
+        deactivation_height: None,
+    };
+    // Sub-nano precision is not needed to exercise a full-width intermediate.
+    // No magnitude should be materialized for any of the four aggregates.
+    let expected = QuantityAccumulator::from_quantity(&max);
+    let allocations = crate::test_allocations::allocations_during(|| {
+        let actual = slashable_exposure_from_shares(
+            &record,
+            rows.iter().map(|(key, share)| Ok((key, share))),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+    });
+    assert_eq!(
+        allocations, 0,
+        "offence exposure must remain inline through the original cut"
     );
     assert!(
         max.checked_sub(&Quantity::one())

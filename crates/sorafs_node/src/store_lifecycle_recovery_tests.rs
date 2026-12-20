@@ -81,6 +81,13 @@ fn missing_payload_retains_metadata_and_repair_rebuilds_verified_proofs() {
     let backend = StorageBackend::new(config.clone()).unwrap();
     let damaged = backend.manifest(&damaged_id).unwrap();
     assert!(!damaged.payload_available());
+    let damaged_cid = damaged.manifest_cid().to_vec();
+    assert!(
+        !backend
+            .manifest_by_cid_prefer_site(&damaged_cid)
+            .unwrap()
+            .payload_available()
+    );
     assert!(damaged.load_manifest().is_ok());
     assert_eq!(
         backend
@@ -98,19 +105,40 @@ fn missing_payload_retains_metadata_and_repair_rebuilds_verified_proofs() {
     ));
     backend
         .with_manifest_io(&damaged_id, |manifest| {
-            assert!(backend.publish_verified_repair(manifest, &|| Ok(())).is_err());
+            assert!(
+                backend
+                    .publish_verified_repair(manifest, &|| Ok(()))
+                    .is_err()
+            );
             backend
                 .replace_chunk_for_repair(manifest, &chunk, payload)
                 .unwrap();
-            assert!(backend.publish_verified_repair(manifest, &|| Err(crate::native_repair_worker::NativeRepairExecutionErrorV1::LeaseInvalid)).is_err());
-            assert!(!backend.manifest(&damaged_id).unwrap().payload_available(), "verified bytes cannot clear quarantine after authority loss");
-            backend.publish_verified_repair(manifest, &|| Ok(())).unwrap();
+            assert!(
+                backend
+                    .publish_verified_repair(manifest, &|| Err(
+                        crate::native_repair_worker::NativeRepairExecutionErrorV1::LeaseInvalid
+                    ))
+                    .is_err()
+            );
+            assert!(
+                !backend.manifest(&damaged_id).unwrap().payload_available(),
+                "verified bytes cannot clear quarantine after authority loss"
+            );
+            backend
+                .publish_verified_repair(manifest, &|| Ok(()))
+                .unwrap();
         })
         .unwrap();
     // Previously handed-out unavailable snapshots cannot produce proofs after publication.
     assert!(damaged.por_tree_ref().is_err());
     let repaired = backend.manifest(&damaged_id).unwrap();
     assert!(repaired.payload_available());
+    assert!(
+        backend
+            .manifest_by_cid_prefer_site(&damaged_cid)
+            .unwrap()
+            .payload_available()
+    );
     assert_eq!(
         backend.read_chunk(&damaged_id, &chunk.digest).unwrap(),
         payload
@@ -120,6 +148,12 @@ fn missing_payload_retains_metadata_and_repair_rebuilds_verified_proofs() {
     drop(backend);
     let reopened = StorageBackend::new(config).unwrap();
     assert!(reopened.manifest(&damaged_id).unwrap().payload_available());
+    assert!(
+        reopened
+            .manifest_by_cid_prefer_site(&damaged_cid)
+            .unwrap()
+            .payload_available()
+    );
     assert_eq!(
         reopened.read_chunk(&damaged_id, &chunk.digest).unwrap(),
         payload

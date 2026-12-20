@@ -51,8 +51,8 @@ mod onboarding;
 pub mod parliament_seating;
 use iroha_wallet::faucet_pow::{solve_account_faucet_claim, validate_puzzle_identity};
 const DEFAULT_PUBLIC_ROOT: &str = "https://taira.sora.org";
-const DEFAULT_CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
-const DEFAULT_CHAIN_DISCRIMINANT: u16 = 369;
+const DEFAULT_CHAIN_ID: &str = iroha_torii_shared::TAIRA_CHAIN_ID;
+const DEFAULT_CHAIN_DISCRIMINANT: u16 = iroha_torii_shared::TAIRA_CHAIN_DISCRIMINANT;
 /// Canonical first-release Taira fee/faucet asset definition.
 pub const DEFAULT_GAS_ASSET_ID: &str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw";
 const CANARY_ALIAS_PREFIX: &str = "tairarolloutcanary";
@@ -179,6 +179,8 @@ pub enum Command {
     Account(onboarding::AccountCommand),
     /// Check Taira read-side health and MCP route posture.
     Doctor(Doctor),
+    /// Run a public RAM-LFE affine test on Taira and check its result locally.
+    RamLfeAffine(RamLfeAffine),
     /// Seat the SORA Parliament in a freshly generated Kagami Taira network: genesis citizens
     /// and the recommended `[gov]` profile (`specs/sccp.md` §4.14.5).
     SeatParliament(parliament_seating::SeatParliament),
@@ -201,7 +203,7 @@ pub enum Command {
     ParliamentBootstrap(crate::taira_parliament_bootstrap::ParliamentBootstrap),
     /// Prepare, submit, or recover exactly one authorized public-reset child.
     WriteCanary(WriteCanary),
-    /// Generate the canonical deploy-mode Inrou canary workspace from `AArch64` guest assets.
+    /// Generate the canonical deploy-mode Inrou canary workspace from `x86_64` guest assets.
     InrouWorkspace(InrouWorkspace),
     /// Build and bind the canonical offline artifact stage through the Unix host coordinator.
     InrouStage(InrouStage),
@@ -215,6 +217,7 @@ impl Run for Command {
         match self {
             Self::Account(cmd) => cmd.run(context),
             Self::Doctor(cmd) => cmd.run(context),
+            Self::RamLfeAffine(cmd) => cmd.run(context),
             Self::SeatParliament(cmd) => cmd.run(context),
             #[cfg(unix)]
             Self::PublicReset(_) => eyre::bail!(
@@ -248,6 +251,40 @@ impl Run for Command {
         }
     }
 }
+/// Test a public challenge using the configured Taira account and pinned genesis.
+#[derive(clap::Args, Debug)]
+pub struct RamLfeAffine {
+    /// Public test input as exactly 64 lowercase hexadecimal characters. Never send secrets.
+    #[arg(long, value_name = "HEX", value_parser = parse_affine_challenge)]
+    challenge: [u8; 32],
+    /// Emit the checked response as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+fn parse_affine_challenge(value: &str) -> Result<[u8; 32], String> {
+    let hex = validate_lower_hex_argument(value, "challenge", 64)?;
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(hex, &mut bytes).map_err(|err| err.to_string())?;
+    Ok(bytes)
+}
+
+impl Run for RamLfeAffine {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let result = context
+            .client_from_config()?
+            .post_taira_ram_lfe_affine(self.challenge)?;
+        if self.json || context.output_format() == CliOutputFormat::Json {
+            return context.print_data(&result);
+        }
+        context.println_data(format!(
+            "Taira RAM-LFE public test passed on {}\nChallenge {}\nBGV profile {}\nOutput {:?}\nOutput level {} with {} Galois applications\nThis profile has no production qualification.",
+            result.network_id, result.challenge, result.profile_identity, result.output,
+            result.output_level, result.galois_applications,
+        ))
+    }
+}
+
 /// Read-only Taira public endpoint diagnostics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum DoctorScope {
@@ -1028,13 +1065,13 @@ fn write_canary_child_idempotency_key(
 /// Canonical deploy-mode Taira Inrou canary workspace generator.
 #[derive(clap::Args, Debug)]
 pub struct InrouWorkspace {
-    /// Direct regular `AArch64` kernel image prepared for `PortableVM`.
+    /// Direct regular `x86_64` kernel image prepared for `PortableVM`.
     #[arg(long, value_name = "PATH")]
     pub kernel: PathBuf,
-    /// Direct regular `AArch64` ext4 root filesystem image prepared for `PortableVM`.
+    /// Direct regular `x86_64` ext4 root filesystem image prepared for `PortableVM`.
     #[arg(long, value_name = "PATH")]
     pub rootfs: PathBuf,
-    /// Direct regular `AArch64` initrd image prepared for `PortableVM`.
+    /// Direct regular `x86_64` initrd image prepared for `PortableVM`.
     #[arg(long, value_name = "PATH")]
     pub initrd: PathBuf,
     /// Fresh owner-only directory to create with the exact canonical workspace layout.
@@ -1213,7 +1250,7 @@ const PREPARED_INROU_OPERATION_SCHEMA_V1: &str = "iroha.taira.prepared-soracloud
 pub enum InrouCanaryOperation {
     /// Register the canonical service-bundle manifest.
     BundlePin,
-    /// Register the canonical `AArch64` guest-image manifest.
+    /// Register the canonical `x86_64` guest-image manifest.
     GuestPin,
     /// Register the canonical public-discovery manifest.
     DiscoveryPin,
@@ -3191,7 +3228,7 @@ fn exact_inrou_local_placement(
         "runtime manager snapshot is missing the retained canary revision".to_owned()
     })?;
     let inrou = plan.inrou.as_ref().ok_or_else(|| {
-        "runtime manager is missing the exact AArch64 Inrou canary plan".to_owned()
+        "runtime manager is missing the exact x86_64 Inrou canary plan".to_owned()
     })?;
     if plan.service_name != deployment.service_name
         || plan.service_version != deployment.service_version
@@ -3209,14 +3246,14 @@ fn exact_inrou_local_placement(
         || plan.health_status != iroha::data_model::soracloud::SoraServiceHealthStatusV1::Healthy
         || plan.local_replicas.len() != 1
         || plan.rollout_handle.is_some()
-        || inrou.selected_guest_isa != iroha::data_model::soracloud::SoraInrouGuestIsaV1::Aarch64
-        || inrou.kernel_image_path != "/inrou/aarch64/vmlinux"
-        || inrou.rootfs_image_path != "/inrou/aarch64/rootfs.ext4"
-        || inrou.initrd_image_path.as_deref() != Some("/inrou/aarch64/initrd.img")
+        || inrou.selected_guest_isa != iroha::data_model::soracloud::SoraInrouGuestIsaV1::X8664
+        || inrou.kernel_image_path != "/inrou/x86_64/vmlinux"
+        || inrou.rootfs_image_path != "/inrou/x86_64/rootfs.ext4"
+        || inrou.initrd_image_path.as_deref() != Some("/inrou/x86_64/initrd.img")
         || inrou.root_volume_name != "root_disk"
     {
         return Err(
-            "runtime manager does not expose the exact retained healthy AArch64 Inrou canary revision"
+            "runtime manager does not expose the exact retained healthy x86_64 Inrou canary revision"
                 .to_owned(),
         );
     }
@@ -3352,6 +3389,16 @@ fn validate_exact_inrou_canary_status(
         != Some(deployment.service_version.as_str())
     {
         return Err("authoritative canary version does not match the retained stage".to_owned());
+    }
+    if service
+        .pointer("/inrou_readiness/ready")
+        .and_then(Value::as_bool)
+        != Some(true)
+    {
+        return Err(
+            "committed Inrou canary is missing healthy runtime reports for its exact revision"
+                .to_owned(),
+        );
     }
     if service.get("config_entry_count").and_then(Value::as_u64) != Some(2)
         || service
@@ -7575,7 +7622,20 @@ fn validate_soracloud_service(value: &Value, index: usize) -> Result<(), String>
         "last_rollout",
     ];
     let context = format!("/v1/soracloud/status.control_plane.services[{index}]");
-    let object = exact_soracloud_status_object(value, &context, FIELDS)?;
+    let mut fields = FIELDS.to_vec();
+    if value
+        .pointer("/latest_revision/runtime/runtime")
+        .and_then(Value::as_str)
+        == Some("Inrou")
+    {
+        fields.push("inrou_readiness");
+        for field in ["inrou_placement", "inrou_requirements"] {
+            if value.get(field).is_some() {
+                fields.push(field);
+            }
+        }
+    }
+    let object = exact_soracloud_status_object(value, &context, &fields)?;
     soracloud_status_string(object, "service_name", &context)?;
     soracloud_status_string(object, "current_version", &context)?;
     for field in [
@@ -7608,6 +7668,8 @@ fn validate_soracloud_service(value: &Value, index: usize) -> Result<(), String>
             validate_soracloud_rollout(rollout, &format!("{context}.{field}"))?;
         }
     }
+    crate::soracloud::readiness::validate_projection(value)
+        .map_err(|error| format!("{context} has invalid readiness: {error:#}"))?;
     Ok(())
 }
 fn validate_soracloud_control_plane(value: &Value) -> Result<(), String> {
@@ -7615,6 +7677,7 @@ fn validate_soracloud_control_plane(value: &Value) -> Result<(), String> {
         "schema_version",
         "service_count",
         "audit_event_count",
+        "active_inrou_hosts",
         "services",
         "recent_audit_events",
     ];
@@ -7622,6 +7685,19 @@ fn validate_soracloud_control_plane(value: &Value) -> Result<(), String> {
     let object = exact_soracloud_status_object(value, context, FIELDS)?;
     if soracloud_status_u64(object, "schema_version", context)? != 1 {
         return Err(format!("{context}.schema_version must equal 1"));
+    }
+    let hosts = json::from_value::<
+        Vec<iroha::data_model::soracloud::SoraInrouHostCapabilityRecordV1>,
+    >(soracloud_status_field(object, "active_inrou_hosts", context)?.clone())
+    .map_err(|error| format!("{context}.active_inrou_hosts is invalid: {error}"))?;
+    if hosts
+        .windows(2)
+        .any(|pair| pair[0].validator_account_id >= pair[1].validator_account_id)
+        || hosts.iter().any(|host| host.validate().is_err())
+    {
+        return Err(format!(
+            "{context}.active_inrou_hosts must contain valid records in strict validator order"
+        ));
     }
     let services = soracloud_status_field(object, "services", context)?
         .as_array()
@@ -7746,7 +7822,11 @@ fn validate_soracloud_status(status: Option<&Value>) -> Result<(), String> {
         else {
             return false;
         };
-        revision.get("replicas").and_then(Value::as_u64) == Some(4)
+        service
+            .pointer("/inrou_readiness/ready")
+            .and_then(Value::as_bool)
+            == Some(true)
+            && revision.get("replicas").and_then(Value::as_u64) == Some(4)
             && revision
                 .get("runtime")
                 .and_then(|runtime| tagged_enum_name(runtime, "runtime"))
@@ -7756,6 +7836,7 @@ fn validate_soracloud_status(status: Option<&Value>) -> Result<(), String> {
                 .and_then(|plane| tagged_enum_name(plane, "execution_plane"))
                 == Some("HttpService")
             && revision.get("route_host").and_then(Value::as_str).is_some()
+            && revision.get("route_visibility").and_then(Value::as_str) == Some("Public")
             && revision
                 .get("route_path_prefix")
                 .and_then(Value::as_str)
@@ -7763,7 +7844,7 @@ fn validate_soracloud_status(status: Option<&Value>) -> Result<(), String> {
     });
     if !has_four_replica_public_inrou_route {
         return Err(
-            "/v1/soracloud/status has no canonical four-replica public HttpService/Inrou route"
+            "/v1/soracloud/status has no canonical four-replica public HttpService/Inrou route with all healthy runtime reports"
                 .to_owned(),
         );
     }
@@ -8269,6 +8350,64 @@ mod tests {
     struct TestTairaCli {
         #[command(subcommand)]
         command: Command,
+    }
+
+    #[test]
+    fn taira_affine_requires_a_canonical_public_challenge() {
+        let args = ["taira-test", "ram-lfe-affine", "--challenge"];
+        assert!(TestTairaCli::try_parse_from(args).is_err());
+        for input in [
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "AB".repeat(32),
+            "zz".repeat(32),
+        ] {
+            assert!(
+                TestTairaCli::try_parse_from(args.into_iter().chain([input.as_str()])).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn taira_affine_prints_only_locally_checked_results_in_text_and_json() {
+        let _chain = ChainDiscriminantGuard::enter(DEFAULT_CHAIN_DISCRIMINANT);
+        let challenge = "ab".repeat(32);
+        let expected = iroha_crypto::ram_lfe::expected_taira_affine(&[0xab; 32]);
+        let response = iroha::client::TairaAffineResponse {
+            network_id: crate::fallback_config().network_id,
+            challenge: challenge.clone(),
+            profile_identity: hex::encode(expected.profile_identity),
+            output: expected.output.to_vec(),
+            output_level: expected.output_level,
+            galois_applications: expected.galois_applications,
+            production_qualified: false,
+        };
+        let body = json::to_value(&response).unwrap();
+        let server = spawn_mock_http(2, move |_| MockResponse::json(200, &body));
+        for as_json in [false, true] {
+            let mut args = vec!["taira-test", "ram-lfe-affine", "--challenge", &challenge];
+            if as_json {
+                args.push("--json");
+            }
+            let command = TestTairaCli::try_parse_from(args).unwrap().command;
+            let mut context = crate::tests::test_context(CliOutputFormat::Text);
+            context.config.chain = DEFAULT_CHAIN_ID.into();
+            context.config.account_chain_discriminant = DEFAULT_CHAIN_DISCRIMINANT;
+            context.config.torii_api_url = Url::parse(&server.base_url).unwrap();
+            command.run(&mut context).unwrap();
+            if as_json {
+                assert_eq!(
+                    json::from_slice::<iroha::client::TairaAffineResponse>(&context.write).unwrap(),
+                    response,
+                );
+            } else {
+                let text = String::from_utf8(context.write).unwrap();
+                assert!(text.contains("Taira RAM-LFE public test passed"));
+                assert!(text.contains(&response.profile_identity));
+                assert!(text.contains("no production qualification"));
+            }
+        }
+        assert_eq!(finish_mock(server).len(), 2);
     }
 
     #[test]
@@ -10957,9 +11096,9 @@ mod tests {
         let kernel = temp.path().join("kernel.source");
         let rootfs = temp.path().join("rootfs.source");
         let initrd = temp.path().join("initrd.source");
-        fs::write(&kernel, b"aarch64-kernel").expect("write kernel fixture");
-        fs::write(&rootfs, b"aarch64-rootfs").expect("write rootfs fixture");
-        fs::write(&initrd, b"aarch64-initrd").expect("write initrd fixture");
+        fs::write(&kernel, b"x86_64-kernel").expect("write kernel fixture");
+        fs::write(&rootfs, b"x86_64-rootfs").expect("write rootfs fixture");
+        fs::write(&initrd, b"x86_64-initrd").expect("write initrd fixture");
         let workspace = temp.path().join("workspace");
         crate::soracloud::create_taira_inrou_canary_workspace(
             &kernel, &rootfs, &initrd, &workspace,
@@ -11057,10 +11196,10 @@ mod tests {
             bundle_path: "/app/server.py".to_owned(),
             entrypoint: "/app/server.py".to_owned(),
             inrou: Some(SoracloudRuntimeInrouPlan {
-                selected_guest_isa: SoraInrouGuestIsaV1::Aarch64,
-                kernel_image_path: "/inrou/aarch64/vmlinux".to_owned(),
-                rootfs_image_path: "/inrou/aarch64/rootfs.ext4".to_owned(),
-                initrd_image_path: Some("/inrou/aarch64/initrd.img".to_owned()),
+                selected_guest_isa: SoraInrouGuestIsaV1::X8664,
+                kernel_image_path: "/inrou/x86_64/vmlinux".to_owned(),
+                rootfs_image_path: "/inrou/x86_64/rootfs.ext4".to_owned(),
+                initrd_image_path: Some("/inrou/x86_64/initrd.img".to_owned()),
                 root_volume_name: "root_disk".to_owned(),
             }),
             bundle_cache_path: "/runtime/cache/taira-inrou".to_owned(),
@@ -11119,17 +11258,54 @@ mod tests {
         })
         .expect("serialize exact local Inrou runtime snapshot")
     }
-    fn exact_service_lease_snapshot(service_version: &str) -> Value {
+    fn exact_inrou_placement(
+        version: &str,
+    ) -> iroha::data_model::soracloud::SoraInrouServicePlacementRecordV1 {
+        use iroha::data_model::soracloud::{
+            SORA_INROU_SERVICE_PLACEMENT_RECORD_VERSION_V1, SoraInrouGuestIsaV1,
+            SoraInrouReplicaHostAvailabilityV1, SoraInrouReplicaPlacementV1,
+            SoraInrouServicePlacementRecordV1, SoraServiceLeaseClockV1,
+        };
+        SoraInrouServicePlacementRecordV1 {
+            schema_version: SORA_INROU_SERVICE_PLACEMENT_RECORD_VERSION_V1,
+            service_name: "taira_inrou_canary".parse().unwrap(),
+            service_version: version.to_owned(),
+            desired_replica_count: 4,
+            eligible_validator_count: 4,
+            reconciled_at_ms: 1,
+            last_error: None,
+            placements: (1_u16..=4)
+                .zip([0x90, 0x91, 0x92, 0x93])
+                .map(|(replica_slot, seed)| {
+                    let key = fixture_key_pair(seed);
+                    SoraInrouReplicaPlacementV1 {
+                        replica_slot,
+                        economic_clock: SoraServiceLeaseClockV1::CanonicalBlockHeight,
+                        lease_started_height: 1,
+                        placement_incarnation: if replica_slot == 2 {
+                            Hash::new(b"taira-test-placement")
+                        } else {
+                            Hash::new(replica_slot.to_be_bytes())
+                        },
+                        host_availability: SoraInrouReplicaHostAvailabilityV1::Available,
+                        validator_account_id: AccountId::new(key.public_key().clone()),
+                        peer_id: key.public_key().to_string(),
+                        selected_guest_isa: SoraInrouGuestIsaV1::X8664,
+                    }
+                })
+                .collect(),
+        }
+    }
+    fn exact_service_lease_snapshot(
+        placement: &iroha::data_model::soracloud::SoraInrouServicePlacementRecordV1,
+    ) -> Value {
         use iroha::data_model::soracloud::{
             SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1, SORA_SERVICE_LEASE_STATE_VERSION_V1,
-            SoraInrouGuestIsaV1, SoraInrouReplicaHostAvailabilityV1, SoraInrouReplicaPlacementV1,
             SoraServiceLeaseClockV1, SoraServiceLeaseEgressCheckpointV1,
             SoraServiceLeaseReporterAssignmentV1, SoraServiceLeaseStateV1,
             SoraServiceLeaseStatusV1,
         };
 
-        let validator_key_pair = fixture_key_pair(0x96);
-        let validator_account_id = AccountId::new(validator_key_pair.public_key().clone());
         let lease = SoraServiceLeaseStateV1 {
             schema_version: SORA_SERVICE_LEASE_STATE_VERSION_V1,
             economic_clock: SoraServiceLeaseClockV1::CanonicalBlockHeight,
@@ -11149,17 +11325,8 @@ mod tests {
                 reporting_epoch: 1,
                 assignment: SoraServiceLeaseReporterAssignmentV1 {
                     schema_version: SORA_SERVICE_LEASE_REPORTER_ASSIGNMENT_VERSION_V1,
-                    service_version: service_version.to_owned(),
-                    placement: SoraInrouReplicaPlacementV1 {
-                        replica_slot: 2,
-                        economic_clock: SoraServiceLeaseClockV1::CanonicalBlockHeight,
-                        lease_started_height: 1,
-                        placement_incarnation: Hash::new(b"taira-status-lease-placement"),
-                        host_availability: SoraInrouReplicaHostAvailabilityV1::Available,
-                        validator_account_id,
-                        peer_id: validator_key_pair.public_key().to_string(),
-                        selected_guest_isa: SoraInrouGuestIsaV1::Aarch64,
-                    },
+                    service_version: placement.service_version.clone(),
+                    placement: placement.placements[1].clone(),
                     placement_reconciled_at_ms: 1,
                 },
                 accounted_egress_bytes: 256,
@@ -11181,6 +11348,7 @@ mod tests {
         })
     }
     fn exact_inrou_status(version: &str, action: &str, revision_count: u64) -> Value {
+        let placement = exact_inrou_placement(version);
         let observed_block_hash = Hash::new(b"taira-test-observed-block").to_string();
         let validator_signer = fixture_key_pair(0x96).public_key().to_string();
         let discovery = inrou_canary_deployment("deploy", version);
@@ -11281,6 +11449,7 @@ mod tests {
                 "schema_version": 1,
                 "service_count": 1,
                 "audit_event_count": 1,
+                "active_inrou_hosts": [],
                 "services": [{
                     "service_name": "taira_inrou_canary",
                     "current_version": version,
@@ -11289,7 +11458,17 @@ mod tests {
                     "secret_generation": 0,
                     "config_entry_count": 2,
                     "secret_entry_count": 0,
-                    "service_lease": (exact_service_lease_snapshot(version)),
+                    "service_lease": (exact_service_lease_snapshot(&placement)),
+                    "inrou_placement": (json::to_value(&placement).unwrap()),
+                    "inrou_readiness": {
+                        "service_version": version,
+                        "container_manifest_hash": (Hash::new(b"taira-test-container-manifest")),
+                        "service_manifest_hash": (Hash::new(b"taira-test-service-manifest")),
+                        "process_generation": revision_count,
+                        "desired_replicas": 4,
+                        "healthy_replicas": 4,
+                        "ready": true
+                    },
                     "public_discovery_content_cid": (discovery.discovery_content_cid.clone()),
                     "public_discovery_url": (discovery.public_discovery_url.clone()),
                     "public_discovery_cid_host_url": (discovery.public_discovery_cid_host_url.clone()),
@@ -11699,14 +11878,11 @@ mod tests {
         for (field, value) in [
             (
                 "selected_guest_isa",
-                json::to_value(&iroha::data_model::soracloud::SoraInrouGuestIsaV1::X8664)
+                json::to_value(&iroha::data_model::soracloud::SoraInrouGuestIsaV1::Aarch64)
                     .expect("serialize substituted guest ISA"),
             ),
-            ("kernel_image_path", Value::from("/inrou/aarch64/other")),
-            (
-                "rootfs_image_path",
-                Value::from("/inrou/aarch64/other.ext4"),
-            ),
+            ("kernel_image_path", Value::from("/inrou/x86_64/other")),
+            ("rootfs_image_path", Value::from("/inrou/x86_64/other.ext4")),
             ("initrd_image_path", Value::Null),
             ("root_volume_name", Value::from("retired_root")),
         ] {
@@ -11716,7 +11892,7 @@ mod tests {
                 .expect("snapshot Inrou plan contains bound field") = value;
             assert!(
                 validate_exact_inrou_canary_status(&substituted, &deployment).is_err(),
-                "substituted AArch64 Inrou plan field {field} must fail closed"
+                "substituted x86_64 Inrou plan field {field} must fail closed"
             );
         }
 
@@ -11774,6 +11950,37 @@ mod tests {
         );
     }
     #[test]
+    fn doctor_soracloud_requires_exact_inrou_readiness() {
+        let canonical = exact_inrou_status(&inrou_canary_artifact_version(0x34), "Deploy", 1);
+        validate_soracloud_status(Some(&canonical)).unwrap();
+        let mut missing = canonical.clone();
+        missing
+            .pointer_mut("/control_plane/services/0/inrou_placement/placements")
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .pop();
+        let error = validate_soracloud_status(Some(&missing)).unwrap_err();
+        assert!(error.contains("available slots"), "{error}");
+        let mut internal = canonical.clone();
+        *internal
+            .pointer_mut("/control_plane/services/0/latest_revision/route_visibility")
+            .unwrap() = Value::from("Internal");
+        validate_soracloud_status(Some(&internal))
+            .expect_err("an internal route cannot satisfy the public Inrou check");
+        let mut pending = canonical.clone();
+        let report = pending
+            .pointer_mut("/control_plane/services/0/inrou_readiness")
+            .unwrap();
+        *report.pointer_mut("/healthy_replicas").unwrap() = Value::from(3_u64);
+        *report.pointer_mut("/ready").unwrap() = Value::from(false);
+        assert!(validate_soracloud_status(Some(&pending)).is_err());
+        let mut stale = canonical;
+        *stale
+            .pointer_mut("/control_plane/services/0/inrou_readiness/process_generation")
+            .unwrap() = Value::from(2_u64);
+        assert!(validate_soracloud_status(Some(&stale)).is_err());
+    }
+    #[test]
     fn doctor_soracloud_status_accepts_only_nested_service_lease_v1() {
         let canonical = exact_inrou_status(&inrou_canary_artifact_version(0x34), "Deploy", 1);
         validate_soracloud_status(Some(&canonical)).expect("exact nested V1 service lease");
@@ -11821,7 +12028,20 @@ mod tests {
             .pointer_mut("/control_plane/services/0/service_lease")
             .expect("status fixture has a service lease") = Value::Null;
         validate_soracloud_status(Some(&no_lease))
-            .expect("the nested service_lease field is explicitly nullable");
+            .expect_err("healthy Inrou replicas require an active hosted-service lease");
+        let service = no_lease.pointer_mut("/control_plane/services/0").unwrap();
+        *service.pointer_mut("/latest_revision/runtime").unwrap() =
+            json::to_value(&iroha::data_model::soracloud::SoraContainerRuntimeV1::Ivm).unwrap();
+        *service
+            .pointer_mut("/latest_revision/execution_plane")
+            .unwrap() = json::to_value(
+            &iroha::data_model::soracloud::SoraServiceExecutionPlaneV1::DeterministicService,
+        )
+        .unwrap();
+        service.as_object_mut().unwrap().remove("inrou_readiness");
+        service.as_object_mut().unwrap().remove("inrou_placement");
+        validate_soracloud_service(service, 0)
+            .expect("the nested service_lease field is nullable for deterministic services");
 
         for field in [
             "authoritative_state",
@@ -11969,6 +12189,11 @@ mod tests {
             norito::json!({"action": "LeaseUsage", "value": null}),
         );
         event.insert("from_version".to_owned(), Value::from(version));
+        // Slot two reports its own usage. The deploy signer cannot attest to it.
+        event.insert(
+            "signed_by".to_owned(),
+            Value::from(fixture_key_pair(0x91).public_key().to_string()),
+        );
         event.insert(
             "lease_usage".to_owned(),
             norito::json!({
@@ -11992,8 +12217,12 @@ mod tests {
             .pointer_mut("/control_plane/recent_audit_events/0/signed_by")
             .expect("lease usage has a signer") =
             Value::from(fixture_key_pair(0x97).public_key().to_string());
-        validate_soracloud_status(Some(&wrong_reporter))
+        let error = validate_soracloud_status(Some(&wrong_reporter))
             .expect_err("lease-usage reporter and audit signer must be identical");
+        assert!(
+            error.contains("reporter must match the audit signer"),
+            "{error}"
+        );
 
         let mut lease_fields_on_deploy = lease_usage.clone();
         *lease_fields_on_deploy

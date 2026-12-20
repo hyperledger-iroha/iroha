@@ -382,7 +382,7 @@ impl AmxParticipantStateV1 {
     /// # Errors
     /// The proof is not a verified `Begin` of this transaction naming this participant, the
     /// transaction was already prepared (a second inclusion), its deadline is behind a verified
-    /// global block, the state is full, or the host refused escrow without changing state.
+    /// global block, the retained entries fill the table, or the host refused escrow.
     pub fn prepare<E: AmxEscrow>(
         &mut self,
         escrow: &mut E,
@@ -408,17 +408,16 @@ impl AmxParticipantStateV1 {
         {
             return Err(rejected("the deadline is not within the admitted window").into());
         }
-        let Err(index) = self
-            .prepared
-            .binary_search_by(|entry| entry.tx.cmp(&record.tx))
-        else {
+        if self.entry(&record.tx).is_some() {
             return Err(rejected("the transaction was already prepared").into());
-        };
+        }
         let global_height = self.global_height.max(verified.height);
         if record.deadline < global_height {
             return Err(rejected("the transaction is past its deadline").into());
         }
-        if self.prepared.len() >= MAX_AMX_PENDING {
+        if !fits_after_pruning(&self.prepared, |entry| {
+            entry.deadline >= global_height || unresolved_yes(entry)
+        }) {
             return Err(rejected("too many prepared transactions").into());
         }
         let held = self
@@ -434,8 +433,11 @@ impl AmxParticipantStateV1 {
                 .map_or(AmxVoteV1::No, AmxVoteV1::Yes)
         };
         let held = held.map(|slot| self.held.remove(slot));
-        // TODO(S6): native participant installation must prepay this bounded state's graph
-        // before calling the escrow host; ordinary Vec allocation is not original-pool custody.
+        // Only a successful host call may publish the authenticated height and reclaim
+        // rows. The new Begin uses a live epoch, never an evicted decision context.
+        // Prune before insertion so even a full prepaid table needs no extra slot.
+        self.observe(global_height);
+        let index = self.prepared.partition_point(|entry| entry.tx < record.tx);
         self.prepared.insert(
             index,
             AmxPreparedEntryV1 {
@@ -448,7 +450,6 @@ impl AmxParticipantStateV1 {
                 settled: held.map(|held| held.decision.outcome),
             },
         );
-        self.observe(global_height);
         Ok(AmxRecordV1::Prepared(AmxPreparedV1 {
             tx: record.tx,
             participant: self.dataspace,
@@ -540,14 +541,24 @@ impl AmxParticipantStateV1 {
 
     /// Hold the decision of a transaction not prepared here, recorded at global `height`.
     fn hold(&mut self, decision: AmxDecisionV1, height: u64) -> Result<AmxSettleOutcome, AmxError> {
-        let Err(slot) = self
+        let Err(mut slot) = self
             .held
             .binary_search_by(|held| held.decision.tx.cmp(&decision.tx))
         else {
             return Err(rejected("the decision is already held"));
         };
         if self.held.len() >= MAX_AMX_PENDING {
-            return Err(rejected("too many held decisions"));
+            let global_height = self.global_height.max(height);
+            let keep = |held: &AmxHeldDecisionV1| {
+                held.height.saturating_add(MAX_AMX_DEADLINE_WINDOW) >= global_height
+            };
+            if !fits_after_pruning(&self.held, keep) {
+                return Err(rejected("too many held decisions"));
+            }
+            self.held.retain(keep);
+            slot = self
+                .held
+                .partition_point(|held| held.decision.tx < decision.tx);
         }
         self.held
             .insert(slot, AmxHeldDecisionV1 { decision, height });
@@ -577,14 +588,21 @@ impl AmxParticipantStateV1 {
     fn observe(&mut self, height: u64) {
         self.global_height = self.global_height.max(height);
         let global_height = self.global_height;
-        self.prepared.retain(|entry| {
-            entry.deadline >= global_height
-                || (entry.settled.is_none() && matches!(entry.vote, AmxVoteV1::Yes(_)))
-        });
+        self.prepared
+            .retain(|entry| entry.deadline >= global_height || unresolved_yes(entry));
         self.held
             .retain(|held| held.height.saturating_add(MAX_AMX_DEADLINE_WINDOW) >= global_height);
         self.prune_decision_contexts();
     }
+}
+
+// At the cap, the incoming proof must itself make space. Refuse malformed oversized
+// tables and never mutate a row until proof validation and any host work succeed.
+fn fits_after_pruning<T>(rows: &[T], keep: impl Fn(&T) -> bool) -> bool {
+    rows.len() < MAX_AMX_PENDING
+        || (rows.len() == MAX_AMX_PENDING
+            && !cfg!(all(test, sumeragi_model_mutation = "DM61"))
+            && rows.iter().any(|row| !keep(row)))
 }
 
 fn unresolved_yes(entry: &AmxPreparedEntryV1) -> bool {

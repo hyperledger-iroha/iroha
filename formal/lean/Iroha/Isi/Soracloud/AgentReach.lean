@@ -175,7 +175,7 @@ theorem Step.good {w w' : W} (h : Step w w') (hg : Good w.fam) :
       (Request.ok ..).1 h
     refine same_good hg hr hn rfl ?_ ?_ ?_ ?_ ?_ ?_ ?_ <;> (unfold Request.row; split <;> rfl)
   | approve h =>
-    obtain ⟨_, _, _, n, hn, r, hr, _, _, q, _, _, _, _, l, _, _, t, _, _, _, rfl⟩ := (Approve.ok ..).1 h
+    obtain ⟨_, _, _, n, hn, r, hr, _, _, q, _, _, _, _, l, _, _, _, t, _, _, _, rfl⟩ := (Approve.ok ..).1 h
     exact same_good hg hr hn rfl rfl rfl rfl rfl rfl rfl rfl
   | enqueue h => exact enqueue_good h hg
   | ack h => exact ack_good h hg

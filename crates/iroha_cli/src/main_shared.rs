@@ -1237,11 +1237,14 @@ mod app {
     fn taikai_allows_fallback_config(command: &crate::commands::taikai::Command) -> bool {
         use crate::commands::taikai::{Command as TaikaiCommand, IngestCommand};
         match command {
+            TaikaiCommand::OpenStream(_) => false,
             TaikaiCommand::Bundle(_)
             | TaikaiCommand::CekRotate(_)
             | TaikaiCommand::RptAttest(_)
             | TaikaiCommand::Ingest(IngestCommand::Edge(_)) => true,
-            TaikaiCommand::Ingest(IngestCommand::Watch(args)) => !args.publish_da,
+            TaikaiCommand::Ingest(IngestCommand::Watch(args)) => {
+                !args.publish_da && args.stream_transaction_hash.is_none()
+            }
         }
     }
     fn sorafs_allows_fallback_config(command: &crate::commands::sorafs::Command) -> bool {
@@ -1254,22 +1257,25 @@ mod app {
                 ReserveCommand::Quote(_) | ReserveCommand::Ledger(_) | ReserveCommand::Lifecycle(_),
             )
             | SorafsCommand::Incentives(
-                IncentivesCommand::Compute(_)
+                IncentivesCommand::BudgetDigest(_)
+                | IncentivesCommand::Compute(_)
                 | IncentivesCommand::OpenDispute(_)
                 | IncentivesCommand::Dashboard(_),
             ) => true,
             SorafsCommand::Incentives(IncentivesCommand::Service(command)) => match command {
                 IncentivesServiceCommand::Process(args) => !args.submit_transfer,
+                IncentivesServiceCommand::Record(args) => !args.submit_transfer,
                 IncentivesServiceCommand::Init(_)
-                | IncentivesServiceCommand::Record(_)
                 | IncentivesServiceCommand::Dispute(_)
                 | IncentivesServiceCommand::Dashboard(_)
                 | IncentivesServiceCommand::Audit(_)
                 | IncentivesServiceCommand::ShadowRun(_)
                 | IncentivesServiceCommand::Reconcile(_)
+                | IncentivesServiceCommand::SubmissionStatus(_)
                 | IncentivesServiceCommand::Daemon(_) => true,
             },
-            SorafsCommand::Pin(_)
+            SorafsCommand::Incentives(IncentivesCommand::Finalize(_))
+            | SorafsCommand::Pin(_)
             | SorafsCommand::Alias(_)
             | SorafsCommand::Replication(_)
             | SorafsCommand::Storage(_)

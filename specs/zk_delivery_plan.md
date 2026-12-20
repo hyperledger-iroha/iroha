@@ -300,6 +300,36 @@ maximum envelope, including signatures/context/framing. No payload can evade adm
 through a hash-only proof reference. Redesign an oversized envelope or explicitly
 document a parameter change rather than silently relaxing a limit.
 
+For a direct transaction-authority submission, each effective policy must reserve
+`max_action_bytes + 10,205 + 11,884 × max_signatures` transaction bytes. The
+X.509 request and raw proof count toward the action. Its signed attachment and
+executable add 317 bytes to the fixed context. Private settlement uses its own
+projected continuation frame and the same signer allowance. Actual frames and
+decompressed attachments remain subject to their separate limits. An explicit
+account binding that repeats the transaction authority consumes additional
+frame space outside this minimum reservation.
+
+The X.509 ownership projection hashes the fixed-width wallet account commitment.
+The transaction witness carries the multisig policy. The signed transport tests
+cover the largest supported signer encoding with proof-sized bytes.
+For an offline native proof with the maximum certificate, CRL and disclosure
+shape and sixteen ML-DSA-87 signers, run
+`cargo test --locked --release -p iroha_core_privacy --lib native_maximum_proof_roundtrips_with_sixteen_mldsa87_signers -- --ignored --nocapture`.
+It derives the ordered intent before proving and verifies the decoded attachment
+against that intent. Consensus activation, resource qualification and network
+finality have separate gates. The four-validator policy test funds the local
+HTTP read of full transaction details with the same finite 24 MiB query phase
+as the X.509 network test. This leaves the signed byte limits unchanged.
+
+At the default action cap and 16 signers the transaction cap must be at least
+9,900,189 bytes. Check current,
+pending and snapshot undo policies at their original heights. A previously
+rejected proposal can also change its committed error message. Before adopting
+the change on a running root, follow the [governed upgrade rules](live_runtime_upgrades.md)
+and [check replay](../crates/irohad/README.md) from a certified point covering
+the affected history, including rejected results. A snapshot after those blocks
+cannot establish that replay matches.
+
 All proof bytes travel in the canonical signed transaction and `SignedBlockWire`
 availability path. X.4 exercises maximum proofs via direct/prepared and Kotodama
 attachment-backed routes to finality, cold restart and independent exact-byte replay.
@@ -584,10 +614,11 @@ Deliverable: Implement and cost the genuine exact modular RNS-BGV starting candi
 
 Acceptance: Compare F257 sparse-slot representation with a measured alternative/batching modulus, including equality exponentiation, broadcasts/key switching, scalar-subalgebra input proof, masking and unused-output zeroing. Use independent arithmetic/decryption vectors. No depth-16/+10 heuristic, exact-lift BFV, plaintext fallback or unmeasured flooding constants establish security. Verify secret erasure on success, error and unwind. Derive and measure physical noise/work bounds for the proved normalizing lowering under one fixed public schedule per class profile padded to the class maximum; logical rank bounds ciphertext multiplication depth, not physical noise, and instruction-by-instruction evaluation of the existing candidates does not hold the maximum shape.
 
-The C.3 production parameter screen requires 128 classical bits under both
-BDGL16 and ADPS16 across the ciphertext and switching-key exposures. Review
-the exact parameters against MATZOV as well. The q4 affine proposal, coverage
-limits and construction assumptions are recorded in the
+The C.3 production parameter screen requires 128 bits under BDGL16 classical,
+ADPS16 classical and ADPS16 quantum across all ciphertext and switching-key
+exposures. Missing costs prevent selection. Review the exact parameters
+against MATZOV as well. The larger rings, coverage limits and construction
+assumptions are recorded in the
 [parameter decision](ram_lfe_encryption_replacement.md#rns-bgv-starting-candidate).
 
 ### C.4 Threshold key and share protocol

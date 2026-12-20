@@ -3,6 +3,16 @@ import { NetworkId } from "./index.js";
 import type { NativeAccountIdentity } from "./index.js";
 
 export { NetworkId };
+export {
+  ConnectDirection,
+  ConnectJournalError,
+  ConnectJournalRecord,
+  ConnectQueueJournal,
+  type ConnectJournalRecordInit,
+  type ConnectQueueJournalAppendOptions,
+  type ConnectQueueJournalOptions,
+  type ConnectQueueJournalReadOptions,
+} from "./index.js";
 
 /** Wallet policy domain for exact Torii canonical-request message bytes. */
 export const TORII_CANONICAL_REQUEST_DOMAIN_TAG: "iroha:torii:canonical-request:v1";
@@ -274,6 +284,16 @@ export function openConnectWebSocket(options: BrowserConnectSocketOptions & {
 export function createConnectAppSession(
   options: BrowserConnectAppSessionOptions,
 ): BrowserConnectAppSession;
+/** Empty-permission proof of control only. Does not inspect ledger state or grant signing access. */
+export function createConnectPairingSession(
+  options: Pick<BrowserConnectAppSessionOptions,
+    "baseUrl" | "preview" | "session" | "webSocketImpl" | "protocols" | "appMeta"> & {
+    readonly networkPrefix: number;
+  },
+): Readonly<{
+  waitForApproval(): Promise<Omit<BrowserConnectApproval, "nativeIdentity">>;
+  close(reason?: string): Promise<void>;
+}>;
 export function createConnectCanonicalRequestAuth(
   session: Pick<BrowserConnectAppSession, "waitForApproval" | "signRaw" | "accountSigningKey">,
 ): Promise<BrowserConnectCanonicalRequestAuth>;

@@ -165,7 +165,8 @@ theorem published_immutable {defs prev xs} (hc : checkPublications defs prev xs 
 
 /-- Results supplied for this change applied to this exact store. `resolved` is the identity of
 the successor after ordered transitions and closure checking. `otherChecks` includes capacity,
-transition support and migration readiness. `releaseChecks` models the release-specific filters:
+transition support, migration readiness and preservation of SCCP verifier profiles.
+`releaseChecks` models the release-specific filters, including SCCP accounting.
 `none` is an incomplete check or a locally missing definition. Both stop this node before
 the row writes. `some false` is a completed native rejection. -/
 structure Checks where

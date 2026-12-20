@@ -7,12 +7,46 @@ policy checks on the custody transfer are explicit inputs to progress. -/
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn prepare<E: AmxEscrow>(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle<E: AmxEscrow>(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn settle_prepared<E: AmxEscrow>(
+-- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn fits_after_pruning<T>(
 -- Rust: crates/iroha_data_model/src/sumeragi_amx/participant.rs::fn hold(
 -- Rust: crates/iroha_core/src/sumeragi/amx/native.rs::fn execute_settle_original(
 -- Rust: crates/iroha_core/src/smartcontracts/isi/asset.rs::fn execute_verified_amx_movement(
 
 namespace Amx
 open Iroha Iroha.Isi.Amx
+
+/-- The prospective size test is equivalent to the native short circuit. A full table
+needs one reclaimable row. Even a reclaimable row cannot excuse a pre-existing overflow. -/
+theorem fits_after_pruning {α : Type} (rows : List α) (keep : α → Bool) :
+    (rows.length ≤ maxPending ∧ (rows.filter keep).length < maxPending) ↔
+      rows.length < maxPending ∨
+        (rows.length = maxPending ∧ ∃ row ∈ rows, keep row = false) := by
+  have le := List.length_filter_le keep rows
+  have same : (rows.filter keep).length = rows.length ↔
+      ¬ ∃ row ∈ rows, keep row = false := by
+    rw [List.length_filter_eq_length_iff]
+    simp
+  have drops : (∃ row ∈ rows, keep row = false) ↔ (rows.filter keep).length ≠ rows.length := by
+    rw [Ne, same, Classical.not_not]
+  rw [drops]
+  omega
+
+/-- A full Prepare table may admit a new vote exactly when the authenticated watermark
+passes a deadline of an entry with no open Yes. Equality still retains the entry. -/
+theorem prepare_space_iff (p : Participant) (height : Nat) :
+    prepareSpace p height = true ↔ p.prepared.length < maxPending ∨
+      (p.prepared.length = maxPending ∧ ∃ e ∈ p.prepared,
+        e.deadline < max p.globalHeight height ∧ e.open = false) := by
+  simpa [prepareSpace, Participant.observe, Nat.not_le] using
+    fits_after_pruning p.prepared (fun e => decide (max p.globalHeight height ≤ e.deadline) || e.open)
+
+/-- A held decision stays protected throughout the last possible Prepare height. -/
+theorem hold_space_iff (p : Participant) (height : Nat) :
+    holdSpace p height = true ↔ p.held.length < maxPending ∨
+      (p.held.length = maxPending ∧ ∃ e ∈ p.held,
+        e.height + maxWindow < max p.globalHeight height) := by
+  simpa [holdSpace, Participant.observe, Nat.not_le] using
+    fits_after_pruning p.held (fun e => decide (max p.globalHeight height ≤ e.height + maxWindow))
 
 /-- The leg on this root has received its final custody disposition. -/
 def Closed {A : Type} (S : Sys A) (root : Nat) (d : Decision) : Prop :=

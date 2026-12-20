@@ -8,6 +8,8 @@
 //! signature decoder is available here. Only the tagged Taira policy can
 //! continue this prefix into ordinary, fully decoded current decisions.
 
+mod boundary;
+pub use boundary::TairaEncodingBoundaryV1;
 mod lanes;
 mod origin;
 #[cfg(test)]

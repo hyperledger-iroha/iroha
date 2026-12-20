@@ -37,6 +37,9 @@ pub use deployment::{StockDeploymentPolicyV1, TairaStockFinalityPolicyV1};
 #[path = "stock_entry.rs"]
 mod entry;
 pub use entry::{stock_checkpoint_result_v1, validate_stock_lobby_v1};
+#[path = "stock_recovery.rs"]
+mod recovery;
+pub use recovery::{StockRecoveryV1, validate_stock_refund_v1};
 #[path = "stock_evidence.rs"]
 mod evidence;
 pub use evidence::{
@@ -278,6 +281,24 @@ impl StockTrustV1 {
         let settlement = if matches!(session.phase, GamePhaseV1::Lobby | GamePhaseV1::Playing) {
             validate_stock_lobby_v1(session)?;
             None
+        } else if session.phase == GamePhaseV1::Cancelled {
+            ensure!(
+                session
+                    .terminal_at_height
+                    .is_some_and(|h| h <= block.height()),
+                "future Stock refund"
+            );
+            validate_stock_refund_v1(session)?;
+            None
+        } else if matches!(
+            session.phase,
+            GamePhaseV1::SelectingCheckpoint
+                | GamePhaseV1::ForcedCommit
+                | GamePhaseV1::ForcedReveal
+        ) && execution_proofs::derive_stock_settlement_v1(session).is_err()
+        {
+            recovery::validate_dispute(session)?;
+            None
         } else if session.phase == GamePhaseV1::Settled {
             ensure!(
                 session
@@ -385,9 +406,11 @@ impl VerifiedStockReadV1<'_> {
 
     fn require_claim_source(&self) -> Result<()> {
         ensure!(
-            self.session.phase == GamePhaseV1::Settled
+            ((self.session.phase == GamePhaseV1::Settled
                 && self.session.result.is_some()
-                && self.session.verification_id.is_some()
+                && self.session.verification_id.is_some())
+                || (self.session.phase == GamePhaseV1::Cancelled
+                    && validate_stock_refund_v1(self.session).is_ok()))
                 && self
                     .session
                     .terminal_at_height
@@ -519,7 +542,10 @@ fn verify_claim_transition(
 ) -> Result<()> {
     let count = old.participants.len();
     ensure!(
-        (2..=8).contains(&count)
+        ((2..=8).contains(&count)
+            || (count == 1
+                && old.phase == GamePhaseV1::Cancelled
+                && validate_stock_refund_v1(old).is_ok()))
             && old.manifest.payout_policy == GamePayoutPolicyV1::EqualWinnersOrRefund
             && old.stake.scale() <= old.payout_scale
             && !old.stake.is_zero()
@@ -537,14 +563,11 @@ fn verify_claim_transition(
             && owner.account.single_key_algorithm() == Ok(Algorithm::MlDsa),
         "Stock payment must go to the original ML-DSA owner"
     );
-    let outcome = old
-        .result
-        .as_ref()
-        .ok_or_else(|| eyre!("missing Stock result"))?;
-    let slots = if outcome.winner_slots.is_empty() {
-        (0..count as u8).collect()
-    } else {
-        outcome.winner_slots.clone()
+    let slots = match &old.result {
+        Some(outcome) if !outcome.winner_slots.is_empty() => outcome.winner_slots.clone(),
+        Some(_) => (0..count as u8).collect(),
+        None if old.phase == GamePhaseV1::Cancelled => vec![0],
+        None => return Err(eyre!("missing Stock result")),
     };
     ensure!(
         slots.len() == old.payout_claims.len()

@@ -103,6 +103,7 @@ use super::{
     lanes,
     network_topology::Topology,
     payload::{self, Assembly},
+    proposal_admission::ProposalInputs,
     schedule::{self, CompletedExecution, CompletedResult},
 };
 use crate::{
@@ -176,8 +177,9 @@ pub struct ExecutorContext {
 
 /// Configured `SoraFS` archives captured from the exact committed State before apply completes.
 ///
-/// The executor is their single capture producer. A failed capture keeps the committed decision
-/// pending, so the driver cannot acknowledge it or advance to another height before recovery.
+/// The executor owns live capture. A provider-local capacity or I/O failure transfers
+/// insertion to the certified recovery worker and fences assignment readers. Native
+/// execution, finality and reputation refusals keep their original retry ownership.
 #[derive(Clone, Default)]
 pub struct FinalizedArchives {
     /// Finalized provider assignments and completions.
@@ -199,7 +201,7 @@ impl FinalizedArchives {
         };
         if let Some(archive) = &self.provider_ingest {
             archive
-                .capture_certified_view(view, view.kura())
+                .capture_for_executor(view)
                 .map_err(|error| match error {
                     ProviderError::Deferred(original) => {
                         archive_publication_deferral(original.into())
@@ -240,27 +242,39 @@ fn archive_publication_deferral(original: PublicationDeferral) -> PublicationErr
     }
 }
 
+/// One admitted backing follows the same certified inputs through both Queue operations.
+type PublicationHashes =
+    iroha_allocation::ChargedBuffer<iroha_crypto::HashOf<TransactionEntrypoint>>;
+
 /// One State publication awaiting durable archive capture and its remaining notifications.
 struct PendingCommit {
     event_block: iroha_data_model::block::SharedSignedBlock,
     telemetry_origin: CommitTelemetryOrigin,
     native_contexts: PreparedNativeContext,
-    header: iroha_sumeragi::message::BlockHeader,
-    availability: AvailabilityFrame,
-    source: iroha_sumeragi::availability::AvailabilitySource,
-    qc: Qc,
     state_hash: iroha_crypto::HashOf<IrohaHeader>,
-    next: AppliedConfig,
-    hashes: Vec<iroha_crypto::HashOf<TransactionEntrypoint>>,
+    queue: Option<Arc<Queue>>,
+    hashes: PublicationHashes,
     events: Vec<EventBox>,
+    state_events: Vec<EventBox>,
 }
 
 impl PendingCommit {
-    fn matches(&self, block: &AvailableBody, qc: &Qc) -> bool {
-        self.header == *block.header()
-            && self.availability == *block.availability()
-            && self.source == *block.source()
-            && self.qc == *qc
+    // Publication pins Live through archive completion. Keep one original header,
+    // signed availability source, configuration and QC even across a refused write.
+    fn matches(&self, live: Option<&Live<'_>>, block: &AvailableBody, qc: &Qc) -> bool {
+        live.is_some_and(|live| {
+            live.header == *block.header()
+                && live.availability == *block.availability()
+                && live.source == *block.source()
+                && matches!(&live.phase, PublicationPhase::Published { staged, qc: original, .. }
+                    if original == qc && iroha_data_model::block::SharedSignedBlock::ptr_eq(
+                        &self.event_block, &staged.executed))
+        })
+    }
+
+    #[cfg(test)]
+    fn event_count(&self) -> usize {
+        self.events.len() + self.state_events.len()
     }
 }
 
@@ -428,7 +442,7 @@ enum Request {
         >,
     },
     Reject(u64, u64, Hash32),
-    AttachQueue(Arc<Queue>),
+    AttachQueue(Arc<Queue>, mpsc::SyncSender<Result<(), &'static str>>),
     AttachFinalizedArchives(FinalizedArchives, mpsc::SyncSender<Result<(), String>>),
 }
 
@@ -628,11 +642,14 @@ impl StateExecutor {
 }
 
 impl StateExecutor {
-    /// Attach the transaction queue: the builder reads it and applied blocks clean it.
-    pub fn attach_queue(&self, queue: Arc<Queue>) {
-        if let Some(requests) = &self.requests {
-            let _ = requests.send(Request::AttachQueue(queue));
-        }
+    /// Bind the Queue used for proposal admission, fee release and applied input cleanup.
+    /// Reattaching the same owner invalidates cached proposals.
+    ///
+    /// # Errors
+    /// The worker has stopped or already belongs to a different Queue.
+    pub fn attach_queue(&self, queue: Arc<Queue>) -> Result<(), &'static str> {
+        self.call(|reply| Request::AttachQueue(queue, reply))
+            .ok_or("executor stopped before Queue attachment")?
     }
 
     /// Attach the configured archives once, after replay and before starting the driver.
@@ -922,6 +939,8 @@ struct Finishing<'s> {
 
 /// The executed overlay of one block.
 struct Live<'s> {
+    // Publication debits and retires the same Queue across physical and archive refusals.
+    publication_queue: Option<Arc<Queue>>,
     signature_decode: SignatureDecodeAttempt,
     admission: iroha_allocation::ChargedShared<prepare_admission::NativePrepareAdmission>,
     telemetry_origin: Option<CommitTelemetryOrigin>,
@@ -975,12 +994,13 @@ enum PublicationPhase {
     /// All four original byte allocations await shared-control admission.
     Certifying {
         valid: WitnessedBlock,
+        hashes: Option<PublicationHashes>,
         parts: Option<iroha_data_model::block::ChargedCertificateParts>,
         qc: Qc,
         refusal: Option<iroha_data_model::block::CertificateAdmissionError>,
     },
     Prepared {
-        hashes: Vec<iroha_crypto::HashOf<TransactionEntrypoint>>,
+        hashes: PublicationHashes,
         committed: CommittedBlock,
         staged: StagedBlock,
         prepared_wire: PreparedWireIdentity,
@@ -1024,7 +1044,7 @@ use payload_owner::{CompletedPayload, OriginalPayloadScope};
 
 struct GlobalPayloadSource {
     block: SignedBlock,
-    pending_inputs: Option<crate::queue::PendingPayloadLease>,
+    pending_inputs: Option<ProposalInputs>,
 }
 
 impl super::driver::payload_build::PayloadSourcePreparation for GlobalPayloadSource {
@@ -1073,8 +1093,7 @@ struct SignatureDecodeAttempt {
     /// State-pool credits this job's refused attempt kept from its own refunds, its
     /// rollback included. The job's next attempt spends them first; dropping them
     /// returns them to the pool.
-    /// TODO: an attempt's refunds made on other threads, such as deferred
-    /// reclamation, still return to the shared pool and can wake its refusal.
+    /// Keep this owner even before the first deferred reclamation returns.
     rollback_credits: Option<iroha_allocation::RetainedAttemptCredits>,
     parent_service: super::certified_chain::ParentServicePreparation,
     /// Original parent receipt and signed genesis survive pristine overlay retries.
@@ -1123,7 +1142,7 @@ impl SignatureDecodeAttempt {
         }
         let decoder = &mut self.decoder;
         let decoded = &mut self.decoded;
-        // One immutable borrow of the original input: the decode and the three custody
+        // One immutable borrow of the original input: the decode and all custody
         // checks share one whole-input digest; each still checks pool, address and span.
         iroha_data_model::block::PreparedSignedBlockSignaturesDecode::with_input_borrow(
             source,
@@ -1156,6 +1175,16 @@ impl SignatureDecodeAttempt {
                 if !cfg!(all(test, sumeragi_core_mutation = "HC458")) && !original_actions {
                     return Err(payload::PayloadError::SignatureCustodyInvariant(
                         "completed proposal lost its original penalty-action custody".into(),
+                    ));
+                }
+                let original_evidence = decoder
+                    .retains_npos_evidence_custody(source, original)
+                    .map_err(|error| {
+                        payload::PayloadError::SignatureCustodyInvariant(error.to_string())
+                    })?;
+                if !cfg!(all(test, sumeragi_core_mutation = "HC919")) && !original_evidence {
+                    return Err(payload::PayloadError::SignatureCustodyInvariant(
+                        "completed proposal lost its original evidence custody".into(),
                     ));
                 }
                 let original_parent = decoder
@@ -1237,6 +1266,17 @@ impl SignatureDecodeAttempt {
                 if matches!(original_actions, Ok(true))
                     || cfg!(all(test, sumeragi_core_mutation = "HC458"))
                 {
+                    if !cfg!(all(test, sumeragi_core_mutation = "HC919"))
+                        && !matches!(
+                            self.decoder.retains_npos_evidence_custody(source, original),
+                            Ok(true)
+                        )
+                    {
+                        self.returned_refusal = Some(ReturnedDecodedRefusal::SourceMismatch);
+                        return Err(PublicationError::RecoveryRequired(
+                            "returned proposal lost its original evidence custody".into(),
+                        ));
+                    }
                     let original_parent = self
                         .decoder
                         .retains_parent_service_custody(source, original);
@@ -1518,10 +1558,22 @@ impl<'s> Worker<'s> {
                 let _ = reply.send(self.attach_beacon(instance, local_validator, signer));
             }
             Request::Reject(height, view, block_hash) => self.reject(height, view, block_hash),
-            Request::AttachQueue(queue) => {
+            Request::AttachQueue(queue, reply) => {
+                // Signing, validation and result encoding may all be suspended before
+                // Live captures the fee journal. Never rebind their source on retry.
+                if self
+                    .queue
+                    .as_ref()
+                    .is_some_and(|original| !Arc::ptr_eq(original, &queue))
+                    && !cfg!(all(test, sumeragi_core_mutation = "HC885"))
+                {
+                    let _ = reply.send(Err("executor already bound to another Queue"));
+                    return;
+                }
                 self.completed_payload = None;
                 self.payload_build = None;
                 self.queue = Some(queue);
+                let _ = reply.send(Ok(()));
             }
             Request::AttachFinalizedArchives(archives, reply) => {
                 let _ = reply.send(self.bind_finalized_archives(archives));
@@ -1800,8 +1852,8 @@ impl<'s> Worker<'s> {
     /// The callback receives the sole completed original, before any proof scratch allocation.
     ///
     /// Superseded owners retire first and return their credits to the pool. The attempt
-    /// then runs in one block-start credit scope of the State pool: the worker thread's
-    /// refunds to that pool stay with the attempt and pay for its later reservations. A
+    /// then runs in one block-start credit scope of the State pool. Each reservation
+    /// retains this job's refund owner through reclamation on any thread. A
     /// refusal that waits on that pool keeps them with its job, and the job's next attempt
     /// starts from them, so its own rollback cannot satisfy the refusal's release wait;
     /// only another owner's release can. Other outcomes return them to the pool.
@@ -1829,13 +1881,32 @@ impl<'s> Worker<'s> {
         {
             self.retire_superseded_execution(block_hash);
         }
+        // The two signature controls are one atomic reservation. Install the job
+        // before admitting the refund owner, so even the first capacity refusal
+        // either changed nothing or has a custodian through the next dispatch.
+        if self.finishing.is_none() {
+            self.prepare_execution_decode(block, block_hash)?;
+        }
         let pool = self.state.ivm_execution_budget();
         let retained = self
             .job_decode(block_hash)
             .and_then(|attempt| attempt.rollback_credits.take());
-        let (outcome, credits) = pool.with_attempt_credits(retained, || {
-            self.run_attempt_with_finisher(block, block_hash, certified, finish)
-        });
+        let (outcome, credits) = pool
+            .try_with_attempt_credits(retained, || {
+                self.run_attempt_with_finisher(block, block_hash, certified, finish)
+            })
+            .map_err(|error| {
+                use iroha_allocation::AttemptCreditError;
+                let reason = match error {
+                    AttemptCreditError::Admission(original) => {
+                        crate::execution_attempt::ExecutionDeferred::from(original)
+                    }
+                    AttemptCreditError::Allocator(original) => {
+                        crate::execution_attempt::ExecutionDeferred::from(original)
+                    }
+                };
+                PublicationError::Deferred(reason.into())
+            })?;
         if let Err(PublicationError::Deferred(reason)) = &outcome
             && reason
                 .release_wait()
@@ -1845,7 +1916,7 @@ impl<'s> Worker<'s> {
             && !cfg!(all(test, sumeragi_core_mutation = "HC983"))
             && let Some(attempt) = self.job_decode(block_hash)
         {
-            attempt.rollback_credits = credits;
+            attempt.rollback_credits = Some(credits);
         }
         // Other outcomes return the attempt's credits to the pool here.
         outcome
@@ -1889,34 +1960,13 @@ impl<'s> Worker<'s> {
 
     #[expect(
         clippy::result_large_err,
-        reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
+        reason = "The original signature admission refusal stays inline."
     )]
-    fn run_attempt_with_finisher(
+    fn prepare_execution_decode(
         &mut self,
         block: &AvailableBody,
         block_hash: Hash32,
-        certified: bool,
-        finish: impl FnOnce(&mut Self) -> Result<Option<Hash32>, PublicationError>,
-    ) -> Result<Option<Hash32>, PublicationError> {
-        // `run_execution_with_finisher` already retired every superseded owner.
-        if let Some(original) = &self.finishing
-            && original.block_hash == block_hash
-        {
-            if original.header != *block.header()
-                || original.availability != *block.availability()
-                || original.source != *block.source()
-            {
-                return {
-                    invalid_attempt(
-                        block.header().height,
-                        &"result retry changes its original header",
-                    );
-                    Ok(None)
-                };
-            }
-            return finish(self);
-        }
-        let height = block.header().height;
+    ) -> Result<(), PublicationError> {
         let budget = self.state.ivm_execution_budget();
         if self.signature_decode.is_none() {
             // Recovery already paid for this exact graph. Transfer its custody, then
@@ -1966,6 +2016,40 @@ impl<'s> Worker<'s> {
                 parent_service: super::certified_chain::ParentServicePreparation::default(),
             });
         }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Resource refusals retain their original typed cause and custody without allocating an error box."
+    )]
+    fn run_attempt_with_finisher(
+        &mut self,
+        block: &AvailableBody,
+        block_hash: Hash32,
+        certified: bool,
+        finish: impl FnOnce(&mut Self) -> Result<Option<Hash32>, PublicationError>,
+    ) -> Result<Option<Hash32>, PublicationError> {
+        // `run_execution_with_finisher` already retired every superseded owner.
+        if let Some(original) = &self.finishing
+            && original.block_hash == block_hash
+        {
+            if original.header != *block.header()
+                || original.availability != *block.availability()
+                || original.source != *block.source()
+            {
+                return {
+                    invalid_attempt(
+                        block.header().height,
+                        &"result retry changes its original header",
+                    );
+                    Ok(None)
+                };
+            }
+            return finish(self);
+        }
+        let height = block.header().height;
+        let budget = self.state.ivm_execution_budget();
         let attempt = self
             .signature_decode
             .as_mut()
@@ -2846,6 +2930,7 @@ impl<'s> Worker<'s> {
             unreachable!("encoded original result")
         };
         self.live = Some(Live {
+            publication_queue: self.queue.clone(),
             signature_decode: original.signature_decode,
             admission: original
                 .admission
@@ -3204,8 +3289,10 @@ impl<'s> Worker<'s> {
         ) -> Result<Option<Hash32>, PublicationError>,
     ) -> Result<Option<Hash32>, PublicationError> {
         if let Some(pending) = &self.pending_commit {
-            return if pending.matches(block, qc) && pending.telemetry_origin == origin {
-                Ok(Some(pending.qc.result))
+            return if pending.matches(self.live.as_ref(), block, qc)
+                && pending.telemetry_origin == origin
+            {
+                Ok(Some(qc.result))
             } else {
                 Err(PublicationError::Retryable(
                     "another committed decision is awaiting archive capture".into(),
@@ -3407,6 +3494,7 @@ impl<'s> Worker<'s> {
             };
             live.phase = PublicationPhase::Certifying {
                 valid,
+                hashes: None,
                 parts: Some(iroha_data_model::block::ChargedCertificateParts {
                     consensus_header: header_wire.expect("retained original header"),
                     commit_qc: qc_wire.expect("retained original QC"),
@@ -3417,9 +3505,23 @@ impl<'s> Worker<'s> {
                 refusal: None,
             };
         }
-        let PublicationPhase::Certifying { parts, refusal, .. } = &mut live.phase else {
+        let PublicationPhase::Certifying {
+            valid,
+            hashes,
+            parts,
+            refusal,
+            ..
+        } = &mut live.phase
+        else {
             unreachable!("original charged certificate parts")
         };
+        // Acquire the actual fee-release journal before consuming the witness or certificate.
+        // Later shell/control refusals keep this same backing, including its original charge.
+        if hashes.is_none() {
+            *hashes = Some(valid.publication_hashes(&budget).map_err(|error| {
+                PublicationError::Deferred(preparation::buffer_refusal(&error).into())
+            })?);
+        }
         // Reserve the physical block control before either original graph or certificate
         // owner is consumed. A refusal leaves the complete Certifying phase retryable.
         let shell = iroha_data_model::block::SharedSignedBlock::reserve(&budget)
@@ -3440,8 +3542,12 @@ impl<'s> Worker<'s> {
                 return Err(failure);
             }
         };
-        let PublicationPhase::Certifying { valid, .. } =
-            std::mem::replace(&mut live.phase, PublicationPhase::Consuming)
+        let PublicationPhase::Certifying {
+            valid,
+            hashes: Some(hashes),
+            qc,
+            ..
+        } = std::mem::replace(&mut live.phase, PublicationPhase::Consuming)
         else {
             unreachable!("original certificate phase")
         };
@@ -3453,18 +3559,12 @@ impl<'s> Worker<'s> {
             block_hash,
             executed: committed.shared().clone(),
         };
-        let hashes: Vec<_> = committed
-            .as_ref()
-            .external_entrypoints_slice()
-            .iter()
-            .map(TransactionEntrypoint::hash)
-            .collect();
         live.phase = PublicationPhase::Prepared {
             hashes,
             committed,
             staged: staged.clone(),
             prepared_wire: prepared_wire.clone(),
-            qc: qc.clone(),
+            qc,
             state_events: None,
         };
         self.context.staging.stage_prepared(staged, &prepared_wire);
@@ -3535,7 +3635,7 @@ impl<'s> Worker<'s> {
         ) -> crate::state::StatePublicationOutcome,
     ) -> Result<AppliedConfig, PublicationError> {
         if let Some(pending) = &self.pending_commit {
-            if !pending.matches(block, qc) {
+            if !pending.matches(self.live.as_ref(), block, qc) {
                 return Err("another committed decision is awaiting archive capture".into());
             }
             return self.finish_commit();
@@ -3592,6 +3692,13 @@ impl<'s> Worker<'s> {
             .overlay
             .as_mut()
             .ok_or("prepared publication lost its original overlay")?;
+        // A startup execution may predate Queue attachment. Capture its first attached
+        // owner before metadata finalization and retain it until archive completion.
+        if (state_events.is_none() && live.publication_queue.is_none())
+            || cfg!(all(test, sumeragi_core_mutation = "HC871"))
+        {
+            live.publication_queue.clone_from(&self.queue);
+        }
         if state_events.is_none() {
             // A normal authorization refusal retains the same original and can retry
             // after append. Metadata finalization itself is one-shot and may unwind.
@@ -3637,8 +3744,8 @@ impl<'s> Worker<'s> {
             );
         }
         self.recovery = Some("publishing original State; recovery required on failure".into());
-        let fees = self
-            .queue
+        let fees = live
+            .publication_queue
             .as_deref()
             .map(|queue| (queue, hashes.as_slice()));
         match publish(overlay, fees) {
@@ -3680,17 +3787,11 @@ impl<'s> Worker<'s> {
                 .native_contexts
                 .take()
                 .expect("original preapply context projection"),
-            header: live.header.clone(),
-            availability: live.availability.clone(),
-            source: live.source.clone(),
-            qc: qc.clone(),
             state_hash: committed.as_ref().hash(),
-            next: live.applied_config.clone(),
+            queue: live.publication_queue.take(),
             hashes,
-            events: std::mem::take(&mut live.events)
-                .into_iter()
-                .chain(state_events)
-                .collect(),
+            events: std::mem::take(&mut live.events),
+            state_events,
         });
         live.phase = PublicationPhase::Published {
             staged,
@@ -3711,12 +3812,16 @@ impl<'s> Worker<'s> {
             .pending_commit
             .as_ref()
             .ok_or_else(|| "no committed decision is awaiting completion".to_owned())?;
+        let live = self
+            .live
+            .as_ref()
+            .expect("published execution pinned by pending commit");
+        let height = live.height;
+        let block_hash = live.block_hash;
         let capture = (|| -> Result<(), PublicationError> {
             let view = self.state.view();
-            let height = u64::try_from(view.height()).map_err(|_| "State height exceeds u64")?;
-            if height != pending.header.height
-                || view.latest_block_hash() != Some(pending.state_hash)
-            {
+            let current = u64::try_from(view.height()).map_err(|_| "State height exceeds u64")?;
+            if current != height || view.latest_block_hash() != Some(pending.state_hash) {
                 return Err("State changed while committed archive capture was pending".into());
             }
             // The context precedes the proof transport that refers to it; one flush then makes
@@ -3793,13 +3898,13 @@ impl<'s> Worker<'s> {
             Ok(())
         })();
         capture?;
+        let next = live.applied_config.clone();
         let pending = self
             .pending_commit
             .take()
             .ok_or_else(|| "committed completion disappeared".to_owned())?;
-        let height = pending.header.height;
         self.completed_replay = None;
-        self.applied = (height, pending.qc.block_hash);
+        self.applied = (height, block_hash);
         self.cancel_proposal_reads();
         self.proposal_decode = None;
         self.assembly_parent_service = None;
@@ -3808,16 +3913,19 @@ impl<'s> Worker<'s> {
             .publish(height, pending.state_hash);
         self.results
             .retain(|_, (source, _)| source.height() > height);
-        if let Some(queue) = &self.queue {
-            queue.remove_committed_hashes_with_state(pending.hashes, &self.state);
+        if let Some(queue) = &pending.queue {
+            queue.remove_committed_hashes_with_state(
+                pending.hashes.as_slice().iter().copied(),
+                self.state,
+            );
         }
         self.admit_scheduled(height.saturating_add(1));
         self.admit_scheduled(height.saturating_add(2));
         self.state.publish_c10_event_block(pending.event_block);
-        for event in pending.events {
+        for event in pending.events.into_iter().chain(pending.state_events) {
             let _ = self.context.events.send(event);
         }
-        Ok(pending.next)
+        Ok(next)
     }
 
     /// Build a payload for `(height, view)` over the applied tip (§6.10).
@@ -4159,9 +4267,19 @@ impl<'s> Worker<'s> {
                         &selected,
                         &self.state.ivm_execution_budget(),
                     )
-                    .map_err(payload_owner::lease_admission_error)?,
+                    .map_err(payload_owner::lease_admission_error)?
+                    .map(|lease| {
+                        ProposalInputs::retain(queue, lease, &self.state.ivm_execution_budget())
+                    })
+                    .transpose()?,
                 None => None,
             };
+            if !selected.is_empty() && pending_inputs.is_none() {
+                // A mandatory lane range cannot authorize withdrawn direct inputs.
+                return Err(PublicationError::Retryable(
+                    "original Queue selection changed before payload assembly".into(),
+                ));
+            }
             let block = match payload::assemble_with_parent_service(
                 self.state,
                 assembly,

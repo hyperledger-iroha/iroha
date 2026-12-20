@@ -11,7 +11,6 @@ import io
 import json
 import os
 from pathlib import Path, PurePath, PurePosixPath
-import re
 import stat
 import subprocess
 import sys
@@ -28,6 +27,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from check_sorafs_release_version_map import is_release_version  # noqa: E402
 from sorafs_path_identity import resolve_path_identity  # noqa: E402
 
 if os.name == "nt":
@@ -49,11 +49,6 @@ MAX_TOTAL_BYTES = 8 * 1024 * 1024 * 1024
 MAX_VERSION_MAP_BYTES = 64 * 1024
 SMOKE_TIMEOUT_SECONDS = 30
 MAX_SMOKE_OUTPUT_BYTES = 1024 * 1024
-VERSION_RE = re.compile(
-    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
-)
 SIGNER_BINARY = "sorafs_external_software_signer"
 BROKER_ALIAS = "libexec/iroha-runtime-provider-broker-v1"
 WINDOWS_SIGNER_POLICY = "WINDOWS-UNSUPPORTED-EXTERNAL-SOFTWARE-SIGNER.md"
@@ -648,7 +643,8 @@ def _safe_extract_and_smoke(
     records: list[FileRecord],
     manifest_bytes: bytes,
     work_dir: Path,
-) -> None:
+) -> int:
+    """Verify the extracted inventory and count successful executable checks."""
     expected_files = {
         f"{package_name}/{record.relative}": (record.sha256, record.size, record.mode)
         for record in records
@@ -745,7 +741,7 @@ def _safe_extract_and_smoke(
                         stderr=subprocess.STDOUT,
                         timeout=SMOKE_TIMEOUT_SECONDS,
                     )
-                    output_size = smoke_output.tell()
+                    output_size = os.fstat(smoke_output.fileno()).st_size
             except (OSError, subprocess.TimeoutExpired) as error:
                 _fail(f"clean-consumer smoke failed for `{binary_name}`: {error}")
             if (
@@ -757,6 +753,7 @@ def _safe_extract_and_smoke(
                     f"clean-consumer smoke failed for `{binary_name}` "
                     f"with exit code {completed.returncode} or invalid bounded output"
                 )
+        return len(smoke_binaries)
 
 
 def _sha256(path: Path) -> str:
@@ -793,6 +790,63 @@ def _write_exclusive(path: Path, payload: bytes) -> None:
         os.close(descriptor)
 
 
+def _own_output(path: Path, original: os.stat_result) -> os.stat_result | None:
+    """Inspect the published name without following a replacement link."""
+    try:
+        current = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (
+        os.path.samestat(original, current)
+        and current.st_mode == original.st_mode
+        and current.st_size == original.st_size
+        and current.st_mtime_ns == original.st_mtime_ns
+        and not _linked(current)
+    ):
+        return current
+    return None
+
+
+def _remove_own_output(path: Path, original: os.stat_result) -> None:
+    """Rollback only a file that is still identifiable as ours."""
+    if not original.st_ino or _own_output(path, original) is None:
+        return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _publish_candidate(staging: Path, outputs: tuple[Path, ...]) -> None:
+    """Install complete files without replacement, rolling back on failure."""
+    published: dict[Path, os.stat_result] = {}
+    with ExitStack() as rollback:
+        for destination in outputs:
+            source = staging / destination.name
+            original = source.lstat()
+            if (
+                not stat.S_ISREG(original.st_mode)
+                or original.st_nlink != 1
+                or _linked(original)
+            ):
+                _fail(f"invalid staged output `{source.name}`")
+            # Windows rename and POSIX link both refuse an existing destination.
+            if os.name == "nt":
+                os.rename(source, destination)
+            else:
+                os.link(source, destination)
+            rollback.callback(_remove_own_output, destination, original)
+            if os.name != "nt":
+                # The manifest verifier accepts only single-link payloads.
+                source.unlink()
+            published[destination] = original
+        for path, identity in published.items():
+            current = _own_output(path, identity)
+            if current is None or current.st_nlink != 1:
+                _fail(f"candidate output changed during publication: `{path.name}`")
+        rollback.pop_all()
+
+
 def package_candidate(
     *,
     input_dir: Path,
@@ -813,8 +867,8 @@ def package_candidate(
 def _package_candidate(
     *, input_dir: Path, output_dir: Path, version: str, target: str, originals: ExitStack
 ) -> dict[str, object]:
-    if not VERSION_RE.fullmatch(version):
-        _fail("release version must be canonical SemVer")
+    if not is_release_version(version):
+        _fail("release version must be canonical SemVer of at most 128 bytes")
     if target not in TARGET_SUFFIXES:
         _fail(f"unsupported release target `{target}`")
 
@@ -844,15 +898,17 @@ def _package_candidate(
     manifest_path = output_dir / f"{package_name}.manifest.json"
     archive_sha_path = output_dir / f"{package_name}.tar.gz.sha256"
     manifest_sha_path = output_dir / f"{package_name}.manifest.json.sha256"
-    outputs = (archive_path, manifest_path, archive_sha_path, manifest_sha_path)
+    # The archive appears only after its manifest and both checksums are in place.
+    outputs = (manifest_path, archive_sha_path, manifest_sha_path, archive_path)
     existing = [str(path) for path in outputs if path.exists() or path.is_symlink()]
     if existing:
         _fail("candidate output files already exist: " + ", ".join(existing))
 
-    temporary_archive = output_dir / f".{package_name}.{os.getpid()}.tmp"
-    if temporary_archive.exists() or temporary_archive.is_symlink():
-        _fail(f"temporary candidate archive `{temporary_archive}` already exists")
-    try:
+    # Each invocation owns its cleanup, including simultaneous packagers in
+    # one process. Keep staging on the destination filesystem for publication.
+    with tempfile.TemporaryDirectory(prefix=".sorafs-package-", dir=output_dir) as directory:
+        staging = Path(directory)
+        temporary_archive = staging / archive_path.name
         _write_archive(
             temporary_archive,
             input_dir=input_dir,
@@ -860,7 +916,7 @@ def _package_candidate(
             records=records,
             manifest_bytes=manifest_bytes,
         )
-        _safe_extract_and_smoke(
+        smoke_count = _safe_extract_and_smoke(
             temporary_archive,
             package_name=package_name,
             target=target,
@@ -869,27 +925,18 @@ def _package_candidate(
             work_dir=output_dir,
         )
         archive_digest = _sha256(temporary_archive)
-        if os.name == "nt":
-            # Windows rename refuses a destination created during verification.
-            os.rename(temporary_archive, archive_path)
-        else:
-            os.replace(temporary_archive, archive_path)
-        archive_path.chmod(0o644)
-        _write_exclusive(manifest_path, manifest_bytes)
+        temporary_archive.chmod(0o644)
+        manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+        _write_exclusive(staging / manifest_path.name, manifest_bytes)
         _write_exclusive(
-            archive_sha_path,
+            staging / archive_sha_path.name,
             f"{archive_digest}  {archive_path.name}\n".encode("ascii"),
         )
-        manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
         _write_exclusive(
-            manifest_sha_path,
+            staging / manifest_sha_path.name,
             f"{manifest_digest}  {manifest_path.name}\n".encode("ascii"),
         )
-    finally:
-        try:
-            temporary_archive.unlink()
-        except FileNotFoundError:
-            pass
+        _publish_candidate(staging, outputs)
 
     summary: dict[str, object] = {
         "schema": SCHEMA,
@@ -901,9 +948,7 @@ def _package_candidate(
         "manifest": manifest_path.name,
         "manifest_sha256": manifest_digest,
         "payload_file_count": len(records),
-        "clean_smoke_binary_count": 3
-        if target.endswith("windows-msvc")
-        else 5,
+        "clean_smoke_binary_count": smoke_count,
     }
     return summary
 

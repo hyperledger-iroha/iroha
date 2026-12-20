@@ -507,6 +507,58 @@ fn taira_migration_bootstraps_only_at_the_cut_and_requires_the_first_execution_q
 }
 
 #[test]
+fn taira_current_body_precedes_voting_activation_and_preserves_the_previous_tip_on_error() {
+    let (fixture, proofs) = NativeFinalityFixture::short_npos_voting_upgrade_chain();
+    let native = fixture.verifier();
+    let result = |i: usize| {
+        native
+            .verify_retained_decision(&proofs[i])
+            .unwrap()
+            .result()
+            .0
+    };
+    let mut reader = fixture_migration(&fixture, 9, result(8), public(&signers(151, 4))).unwrap();
+    reader.verify_genesis(&proofs[0]).unwrap();
+    for proof in &proofs[1..7] {
+        reader.verify(proof, None, &[]).unwrap();
+    }
+    // Isolate the current side of the crossing using certified fixture decisions.
+    // The public constructor accepts only Taira's independently pinned origin.
+    let encoding = TairaEncodingBoundaryV1 {
+        network: fixture.network_id(),
+        foundation_height: 2,
+        foundation_block: proofs[1].block_header.hash(),
+        last_archived: 7,
+        archived_block: proofs[6].block_header.hash(),
+        archived_result: result(6),
+        current_block: proofs[7].block_header.hash(),
+        current_result: result(7),
+    };
+    for change_result in [false, true] {
+        let mut wrong = encoding;
+        if change_result {
+            wrong.current_result[0] ^= 1;
+        } else {
+            wrong.current_block = proofs[8].block_header.hash();
+        }
+        reader.migration.as_mut().unwrap().encoding = Some(wrong);
+        assert!(reader.verify(&proofs[7], None, &[]).is_err());
+        assert_eq!(reader.authenticated_height(), Some(7));
+        assert!(reader.tip_digest().is_none());
+    }
+    reader.migration.as_mut().unwrap().encoding = Some(encoding);
+    assert!(reader.verify_taira_archive_step(&proofs[7]).is_err());
+    reader.verify(&proofs[7], None, &[]).unwrap();
+    assert_eq!(reader.authenticated_height(), Some(8));
+    assert!(reader.taira_archive_decision().is_none());
+    assert!(reader.require_taira_mldsa_execution().is_err());
+    assert!(reader.tip_digest().is_none());
+    reader.verify(&proofs[8], None, &[]).unwrap();
+    assert!(reader.tip_digest().is_some());
+    assert!(reader.require_taira_mldsa_execution().is_err());
+}
+
+#[test]
 fn taira_migration_rejects_wrong_cut_or_pairing_without_advancing() {
     let (fixture, proofs) = NativeFinalityFixture::short_npos_voting_upgrade_chain();
     let result = fixture

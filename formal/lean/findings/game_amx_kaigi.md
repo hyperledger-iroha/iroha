@@ -1,67 +1,27 @@
 # Game, AMX and Kaigi findings
 
-The theorems named here are about the Lean models. The Kaigi findings were confirmed by reading the
-Rust handlers and the restore routine; no failing node start was reproduced.
+The theorems named here concern the Lean models.
 
-## A relay of an expired route can retire or rotate its key, and the state no longer restores
+## Kaigi relay and call restoration
 
-**Reproduced** on 2026-12-01 at 87642c4f2a, with this and the next two findings: the handlers accept the
-instructions and the restore decoder then refuses the state ("has no registered descriptor at
-restore"; "is later than its finalized end"; "has no registered relay descriptor"). Creating a call
-needs rights in its domain; an ordinary account gets them by leasing a domain of its own. The
-instructions of the second finding were also accepted on a four-validator network. The restore path is the limit on severity. A four-validator network ran the instructions, stopped and
-started again without trouble: a node without certified complete-State authority never loads a
-snapshot, it replays its blocks (`NativeExecutionReplayRequired`). The refusal bites where blocks are
-not replayed, that is below a runtime history boundary (`snapshot.upgrade_checkpoint`,
-`crates/irohad/src/startup_preparation.rs`), where a refused snapshot stops the start.
+The three former counterexamples are covered by
+[Kaigi.Restore](../Iroha/Isi/Kaigi/Restore.lean) and the Core
+[relay lifecycle](../../../crates/iroha_core/src/smartcontracts/isi/kaigi/relay_lifecycle_guard_v1.rs)
+and [restore](../../../crates/iroha_core/src/smartcontracts/isi/kaigi/relay_restore_key_tests.rs) tests.
 
-`RegisterKaigiRelay` and `UnregisterKaigiRelay` are blocked by an active call only while its
-manifest is unexpired (`kaigi/relay_lifecycle_guard_v1.rs:49`). The call stays active with that
-manifest. Every state load rebuilds the Kaigi indexes
-(`crates/iroha_core/src/state.rs:20769`, `:28998`, `state/deserialize_world.rs:10113`), and
-`collect_kaigi_account_dependencies_from_domains` refuses any active call whose manifest names a
-relay without a registered descriptor, or with another key, whatever the expiry
-(`smartcontracts/isi/kaigi.rs:2611-2640`).
+- An expired route is historical. The validator checks registered keys and operator leases
+  for a live route at each projection's authenticated block time. Snapshot decoding stages
+  these checks until both current and undo clocks are available. Without evidence of expiry
+  the final check still requires pinned keys.
+- Host end uses the block time. Permissionless expiry uses the fixed deadline. An earlier
+  report accepted before that deadline and at or before the ending block remains ordered
+  even after replacement of its manifest.
+- A new health report requires an unexpired route with registered descriptors. Retirement
+  removes the descriptor, lease and feedback together. A historical route cannot recreate
+  that feedback.
 
-State: an active call whose manifest expired at 100 names relays A, B and C; at block time 200 A
-submits `UnregisterKaigiRelay`. The instruction succeeds. Any node that then loads a snapshot of
-this state fails with "has no registered descriptor at restore". One relay operator can do this
-alone as soon as any host leaves an expired route on an active call.
-`Kaigi.Restore.retire_expired_route_counterexample` proves admission and the failed restore
-condition.
-
-Apply the same expiry rule on both sides. Because restore has no block time for the World
-constructors, the simplest consistent rule is to drop the route check from restore (the manifest
-carries its own keys) or to clear the expired manifest of every referencing call when the relay
-changes.
-
-## A host can end a call before its latest health report, and the state no longer restores
-
-`EndKaigi` accepts any `ended_at_ms` between the creation and the current block time
-(`smartcontracts/isi/kaigi.rs:352-381`) and does not look at retained relay feedback.
-`ReportKaigiRelayHealth` accepts any report time up to the current block time (`:924-932`). Restore
-refuses feedback later than the recorded end of its call (`:2748-2760`).
-
-State: a call created at 0 has feedback for relay A reported at 150; at block time 200 the host ends
-the call with `ended_at_ms = 50`. Both instructions succeed, and every later state load fails with
-"is later than its finalized end". A single host account with a route over three registered relays
-is enough. `Kaigi.Restore.end_before_report_counterexample` proves it.
-
-Reject an end time earlier than any retained report of the call, or store the block time as the end
-and drop the caller's value; or remove the ordering check from restore.
-
-## Health of a retired relay can be reported, which orphans its feedback
-
-`ReportKaigiRelayHealth` checks that the call's manifest names the relay but neither the manifest's
-expiry nor the relay's registration (`smartcontracts/isi/kaigi.rs:907-963`). After the relay of an
-expired route has retired, the host can report it again: new feedback and a dependency of the relay
-account are stored without a descriptor. Restore refuses feedback without a registered relay
-(`:2664-2690`). Until the relay registers again, its account cannot be unregistered and its home
-domain is pinned (`ensure_kaigi_account_can_unregister`, `ensure_kaigi_relay_home_change_allowed`);
-an allowlist change can make that impossible. `Kaigi.Restore.report_retired_relay_counterexample`
-proves it.
-
-Require the relay's current registration (and an unexpired manifest) before storing feedback.
+The proofs cover the time and descriptor conditions in the model. They assume ordered
+block times and do not verify snapshot I/O or native startup.
 
 ## A certified AMX Commit can be refused by the destination's transfer policy
 

@@ -56,20 +56,63 @@ fn native_key(root: &str, components: &[Hex]) -> StatePath {
         .parse()
         .expect("fixed native key is valid")
 }
-pub fn uid_binding_native(def: &AssetDefinitionId, account: &AccountId) -> StatePath {
-    native_key(
-        super::asset_uid::BINDING_ROOT,
-        &[
-            definition(def).expect("fixed definition fits"),
-            account_id(account),
-        ],
+/// Fixed-size lookup spelling borrowed directly by the State table.
+pub(super) struct UidKey(std::io::Cursor<[u8; 384]>);
+impl AsRef<str> for UidKey {
+    fn as_ref(&self) -> &str {
+        spelling(&self.0)
+    }
+}
+pub(super) fn uid_definition_text(root: &str, def: &AssetDefinitionId) -> UidKey {
+    UidKey(
+        key_text(root, &[definition(def).expect("fixed definition fits")])
+            .expect("fixed native key fits"),
     )
 }
-pub fn uid_policy_native(def: &AssetDefinitionId, uid: &[u8; 32]) -> StatePath {
-    native_key(
-        super::asset_uid::POLICY_ROOT,
+pub(super) fn uid_account_text(root: &str, def: &AssetDefinitionId, account: &AccountId) -> UidKey {
+    UidKey(
+        key_text(
+            root,
+            &[
+                definition(def).expect("fixed definition fits"),
+                account_id(account),
+            ],
+        )
+        .expect("fixed native key fits"),
+    )
+}
+pub(super) fn uid_binding_text(def: &AssetDefinitionId, account: &AccountId) -> UidKey {
+    uid_account_text(super::asset_uid::BINDING_ROOT, def, account)
+}
+pub(super) fn uid_policy_text(def: &AssetDefinitionId, uid: &[u8; 32]) -> UidKey {
+    UidKey(
+        key_text(
+            super::asset_uid::POLICY_ROOT,
+            &[definition(def).expect("fixed definition fits"), hex(uid)],
+        )
+        .expect("fixed native key fits"),
+    )
+}
+pub(super) fn uid_usage_text(def: &AssetDefinitionId, uid: &[u8; 32], day: u64) -> UidKey {
+    let mut text = key_text(
+        super::asset_uid::USAGE_ROOT,
         &[definition(def).expect("fixed definition fits"), hex(uid)],
     )
+    .expect("fixed native key fits");
+    write!(&mut text, "/{day}").expect("decimal u64 fits remaining key space");
+    UidKey(text)
+}
+pub fn uid_binding_native(def: &AssetDefinitionId, account: &AccountId) -> StatePath {
+    uid_binding_text(def, account)
+        .as_ref()
+        .parse()
+        .expect("fixed native key is valid")
+}
+pub fn uid_policy_native(def: &AssetDefinitionId, uid: &[u8; 32]) -> StatePath {
+    uid_policy_text(def, uid)
+        .as_ref()
+        .parse()
+        .expect("fixed native key is valid")
 }
 pub fn fi_native(def: &AssetDefinitionId, fi_text: &str) -> StatePath {
     native_key(

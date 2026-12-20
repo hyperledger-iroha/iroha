@@ -6,7 +6,8 @@
 //! unregistration of it (the guards live in `asset.rs` and `domain.rs` and call
 //! [`is_escrow`]), and `balance(escrow(route)) = Σ_r liability(r) + stranded(route)`.
 //!
-//! Only three movements touch an escrow: [`lock`] (credit by `RecordSccpMessage`), [`release`]
+//! Only three movements touch an escrow: [`lock`] (credit by an outbound record or voluntary
+//! reconciliation contribution), [`release`]
 //! (debit by an inbound release, an outbound refund or a Parliament-enacted
 //! `ReleaseStranded`) and [`strand`], which keeps the amount in the escrow and books it as
 //! `stranded(route)`. Liability bookkeeping belongs to the callers. [`precheck_release`] runs
@@ -109,8 +110,8 @@ fn escrow_asset(
     ))
 }
 
-/// Lock `amount` Taira units of XOR from `from` into `network`'s route escrow for the outbound
-/// message `message_id`.
+/// Lock `amount` Taira units of XOR from `from` into `network`'s route escrow for an
+/// outbound message or a domain-separated reconciliation contribution.
 ///
 /// `from` must be the transaction authority: only its own balance can be locked.
 ///
@@ -122,7 +123,7 @@ pub fn lock(
     network: SccpNetworkV1,
     from: &AccountId,
     amount: u128,
-    message_id: [u8; 32],
+    binding: [u8; 32],
 ) -> Result<(), Error> {
     let escrow = escrow_asset(&*state_transaction.world, network)?;
     let source = AssetId::of(escrow.definition().clone(), from.clone());
@@ -132,7 +133,7 @@ pub fn lock(
         source,
         escrow,
         xor_quantity(amount)?,
-        message_id,
+        binding,
     )
 }
 
@@ -347,6 +348,7 @@ mod tests {
                 stx.world.account(&escrow).is_ok(),
                 "{network:?} escrow registered"
             );
+            assert!(stx.world.account_controller(&escrow).is_none());
             assert!(is_escrow(&*stx.world, &escrow));
             let route = store::routes::get(&*stx.world, &network).expect("route");
             assert_eq!(route.escrow, escrow);
@@ -356,6 +358,33 @@ mod tests {
         assert!(!is_escrow(&*stx.world, &authority(1)));
         let error = create_route_escrows(&mut stx).expect_err("second creation");
         assert!(error.to_string().contains("already exists"), "{error}");
+    }
+
+    #[test]
+    fn missing_route_accounts_cannot_be_created_after_genesis() {
+        use iroha_data_model::isi::error::AccountAdmissionError;
+
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        assert!(matches!(
+            create_route_escrows(&mut stx),
+            Err(Error::AccountAdmission(
+                AccountAdmissionError::ProtocolAccountRegistration
+            ))
+        ));
+        for network in SCCP_ROUTE_NETWORKS_V1 {
+            let escrow = escrow_account(stx.network_id(), network).expect("route");
+            assert!(matches!(
+                Register::account(Account::new(escrow.clone())).execute(&authority(1), &mut stx),
+                Err(Error::AccountAdmission(
+                    AccountAdmissionError::ProtocolAccountRegistration
+                ))
+            ));
+            assert!(stx.world.account(&escrow).is_err());
+            assert!(stx.world.account_controller(&escrow).is_none());
+            assert!(!store::routes::contains(&*stx.world, &network));
+        }
     }
 
     #[test]

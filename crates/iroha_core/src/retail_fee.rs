@@ -118,8 +118,27 @@ pub(crate) fn is_reserved_state_key(key: &StatePath) -> bool {
         || key.as_ref().starts_with("retail_fee_sequence_v1/")
         || key.as_ref().starts_with("retail_fee_head_tree_v1/")
 }
+/// Borrow a complete State key without allocating text or an owned StatePath.
+/// The longest prefix is `retail_fee_control_v1/lineage/`, followed by 64 hex digits.
+fn account_lookup(account: &AccountId, control: Option<&str>) -> arrayvec::ArrayString<96> {
+    use std::fmt::Write as _;
+    let mut path = arrayvec::ArrayString::new();
+    if let Some(purpose) = control {
+        write!(&mut path, "retail_fee_control_v1/{purpose}/").expect("fixed control prefix fits");
+    } else {
+        path.push_str(STATE_PREFIX);
+    }
+    let mut digest = [0; 64];
+    hex::encode_to_slice(
+        crate::state::canonical_text_digest::account(account).as_ref(),
+        &mut digest,
+    )
+    .expect("exact hash width");
+    path.push_str(std::str::from_utf8(&digest).expect("hex digits are ASCII"));
+    path
+}
 fn key(account: &AccountId) -> StatePath {
-    format!("{STATE_PREFIX}{}", account_text_digest(account))
+    account_lookup(account, None)
         .parse()
         .expect("canonical retail fee state key")
 }
@@ -128,12 +147,9 @@ fn account_text_digest(account: &AccountId) -> String {
     hex::encode(crate::state::canonical_text_digest::account(account).as_ref())
 }
 fn rekey_path(account: &AccountId, purpose: &str) -> StatePath {
-    format!(
-        "retail_fee_control_v1/{purpose}/{}",
-        account_text_digest(account)
-    )
-    .parse()
-    .expect("canonical retail rekey key")
+    account_lookup(account, Some(purpose))
+        .parse()
+        .expect("canonical retail rekey key")
 }
 /// Reject reusing a retired recovery identity to acquire another retail allowance.
 pub(crate) fn ensure_not_rekeyed(
@@ -142,7 +158,7 @@ pub(crate) fn ensure_not_rekeyed(
 ) -> Result<(), InstructionExecutionError> {
     if world
         .smart_contract_state()
-        .get(&rekey_path(account, "retired"))
+        .get(account_lookup(account, Some("retired")).as_str())
         .is_some()
     {
         return Err(invalid(
@@ -157,7 +173,7 @@ fn predecessors(
 ) -> Result<Vec<AccountId>, FeeReadError> {
     world
         .smart_contract_state()
-        .get(&rekey_path(account, "lineage"))
+        .get(account_lookup(account, Some("lineage")).as_str())
         .map(|bytes| {
             norito::decode_from_bytes(bytes)
                 .map_err(|e| norito_decode_attempt_error(e, |e| e.to_string()))
@@ -258,7 +274,7 @@ pub fn account_state(
     account: &AccountId,
 ) -> Result<Option<RetailFeeAccountStateV1>, FeeReadError> {
     crate::state::canonical_text_digest::lookup(world.smart_contract_state(), STATE_PREFIX, || {
-        key(account)
+        account_lookup(account, None)
     })
     .map(|(_, bytes)| {
         norito::core::classify_decode_attempt(|| norito::decode_from_bytes(bytes)).map_err(
@@ -297,15 +313,13 @@ pub fn write_account(
 fn registry(
     world: &impl WorldReadOnly,
 ) -> Result<Option<ValidationFeePolicyRegistryV1>, FeeReadError> {
-    let id = &*crate::validation_fee::POLICY_REGISTRY_ID;
-    let Some(parameter) = world.parameters().custom().get(id) else {
+    let parameters = world.parameters();
+    let Some(parameter) = parameters
+        .custom()
+        .get_by_name(ValidationFeePolicyRegistryV1::PARAMETER_ID_STR)
+    else {
         return Ok(None);
     };
-    if parameter.id() != id {
-        return Err(ExecutionAttemptError::Rejected(
-            "malformed protected fee registry identity".into(),
-        ));
-    }
     let registry = norito::core::classify_decode_attempt(|| {
         norito::json::from_str(parameter.payload().get())
             .map_err(norito::json::Error::into_core_error)
@@ -1598,7 +1612,7 @@ pub fn receipt_wallet_id(
 ) -> Result<AccountId, FeeReadError> {
     world
         .smart_contract_state()
-        .get(&rekey_path(account, "wallet"))
+        .get(account_lookup(account, Some("wallet")).as_str())
         .map(|bytes| {
             norito::decode_from_bytes(bytes)
                 .map_err(|e| norito_decode_attempt_error(e, |e| e.to_string()))
@@ -1915,6 +1929,46 @@ pub fn receipt_page(
     let page = RetailFeeReceiptPageV1 { receipts };
     page.verify(cursor)?;
     Ok(page)
+}
+
+#[cfg(test)]
+#[test]
+fn sccp_retail_registration_and_balance_reads_use_the_original_key_without_allocating() {
+    use crate::smartcontracts::isi::sccp::test_support::{authority, blank_state, header};
+    let state = blank_state();
+    let mut block = state.block(header(2));
+    let mut tx = block.transaction();
+    let account = authority(3);
+    let digest = hex::encode(Hash::new(account.to_string()).as_ref());
+    for purpose in ["lineage", "retired", "wallet"] {
+        let path = format!("retail_fee_control_v1/{purpose}/{digest}");
+        assert_eq!(account_lookup(&account, Some(purpose)).as_str(), path);
+        assert_eq!(
+            rekey_path(&account, purpose),
+            path.parse::<StatePath>().unwrap()
+        );
+    }
+    let path = format!("{STATE_PREFIX}{digest}");
+    assert_eq!(account_lookup(&account, None).as_str(), path);
+    assert_eq!(key(&account), path.parse::<StatePath>().unwrap());
+    let allocations = crate::test_allocations::allocations_during(|| {
+        assert!(registry(tx.world()).unwrap().is_none());
+        assert!(ensure_not_rekeyed(tx.world(), &account).is_ok());
+        assert!(account_state(tx.world(), &account).unwrap().is_none());
+        assert!(predecessors(tx.world(), &account).unwrap().is_empty());
+        assert_eq!(receipt_wallet_id(tx.world(), &account).unwrap(), account);
+    });
+    assert_eq!(allocations, 0);
+    tx.world
+        .smart_contract_state
+        .insert(rekey_path(&account, "retired"), vec![1]);
+    assert!(ensure_not_rekeyed(tx.world(), &account).is_err());
+    let record =
+        RetailFeeAccountStateV1::enroll(account.clone(), 1_793_451_600_000, 1_000).unwrap();
+    tx.world
+        .smart_contract_state
+        .insert(key(&account), norito::to_bytes(&record).unwrap());
+    assert_eq!(account_state(tx.world(), &account).unwrap(), Some(record));
 }
 
 #[cfg(test)]

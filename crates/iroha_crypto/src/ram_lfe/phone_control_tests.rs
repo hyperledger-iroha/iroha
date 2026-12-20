@@ -41,8 +41,8 @@ fn ed25519(seed: u8) -> KeyPair {
 }
 
 #[cfg(feature = "pqc")]
-fn mldsa(seed: u8) -> KeyPair {
-    KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa).unwrap()
+fn mldsa87(seed: u8) -> KeyPair {
+    KeyPair::try_from_seed(vec![seed; 32], Algorithm::MlDsa87).unwrap()
 }
 
 fn roundtrip<T>(value: &T)
@@ -596,53 +596,49 @@ struct OwnedProviderKeyInput {
     public_key: Vec<u8>,
 }
 
-fn owned_key_identity(algorithm: Algorithm, public_key: &[u8]) -> Hash {
+#[cfg(feature = "pqc")]
+fn owned_key_identity(algorithm: Algorithm, public_key: &[u8]) -> [u8; 48] {
+    use sha3::{Digest as _, Sha3_384};
     let frame = norito::encode_canonical(&OwnedProviderKeyInput {
         algorithm,
         public_key: public_key.to_vec(),
     })
     .unwrap();
-    Hash::new(
+    Sha3_384::digest(
         [
             b"iroha.ram_lfe.v1.phone_control.provider_key".as_slice(),
             &frame,
         ]
         .concat(),
     )
+    .into()
 }
 
+#[cfg(feature = "pqc")]
 #[test]
 fn provider_key_identity_is_the_documented_framing_and_tags_the_algorithm() {
-    for pair in [
-        ed25519(1),
-        #[cfg(feature = "pqc")]
-        mldsa(1),
-    ] {
-        let (algorithm, bytes) = pair.public_key().try_to_bytes().unwrap();
-        let id = PhoneControlProviderKeyIdV1::commit(pair.public_key()).unwrap();
-        assert_eq!(id.as_hash(), &owned_key_identity(algorithm, bytes));
-        // The same bytes under the other algorithm tag are another identity.
-        let other = if algorithm == Algorithm::Ed25519 {
-            Algorithm::MlDsa
-        } else {
-            Algorithm::Ed25519
-        };
-        assert_ne!(id.as_hash(), &owned_key_identity(other, bytes));
-        roundtrip(&id);
-    }
+    let pair = mldsa87(1);
+    let (algorithm, bytes) = pair.public_key().try_to_bytes().unwrap();
+    let id = PhoneControlProviderKeyIdV1::commit(pair.public_key()).unwrap();
+    assert_eq!(id.as_hash(), &owned_key_identity(algorithm, bytes));
+    assert_ne!(id.as_hash(), &owned_key_identity(Algorithm::MlDsa, bytes));
+    roundtrip(&id);
     assert_ne!(
-        PhoneControlProviderKeyIdV1::commit(ed25519(1).public_key()).unwrap(),
-        PhoneControlProviderKeyIdV1::commit(ed25519(2).public_key()).unwrap()
+        id,
+        PhoneControlProviderKeyIdV1::commit(mldsa87(2).public_key()).unwrap()
     );
     assert_eq!(
-        PhoneControlProviderKeyIdV1::commit(ed25519(1).public_key()).unwrap(),
-        PhoneControlProviderKeyIdV1::commit(ed25519(1).public_key()).unwrap()
+        id,
+        PhoneControlProviderKeyIdV1::commit(mldsa87(1).public_key()).unwrap()
     );
 }
 
-/// One key pair of every algorithm this build offers besides the two admitted.
+/// Representative rejected suites, including the two previously used for provider keys.
 fn unsupported_keys() -> Vec<KeyPair> {
     vec![
+        ed25519(1),
+        #[cfg(feature = "pqc")]
+        KeyPair::try_from_seed(vec![1; 32], Algorithm::MlDsa).unwrap(),
         KeyPair::try_from_seed(vec![9; 32], Algorithm::Secp256k1).unwrap(),
         #[cfg(feature = "bls")]
         KeyPair::try_from_seed(vec![10; 32], Algorithm::BlsNormal).unwrap(),
@@ -652,17 +648,9 @@ fn unsupported_keys() -> Vec<KeyPair> {
 }
 
 #[test]
-fn provider_keys_are_ed25519_or_mldsa65_only() {
+fn provider_keys_are_mldsa87_only() {
     let message = b"provider message";
-    for pair in [
-        ed25519(1),
-        #[cfg(feature = "pqc")]
-        mldsa(1),
-    ] {
-        let signature = phone_control_provider_sign(pair.private_key(), message).unwrap();
-        phone_control_provider_verify(pair.public_key(), message, &signature).unwrap();
-    }
-    let accepted = phone_control_provider_sign(ed25519(1).private_key(), message).unwrap();
+    let other = Signature::from_bytes(&[]);
     for pair in unsupported_keys() {
         assert_eq!(
             PhoneControlProviderKeyIdV1::commit(pair.public_key()).unwrap_err(),
@@ -676,7 +664,7 @@ fn provider_keys_are_ed25519_or_mldsa65_only() {
         // so is any other signature presented with that key.
         let own = Signature::try_new(pair.private_key(), message).unwrap();
         own.verify(pair.public_key(), message).unwrap();
-        for signature in [&own, &accepted] {
+        for signature in [&own, &other] {
             assert_eq!(
                 phone_control_provider_verify(pair.public_key(), message, signature),
                 Err(PhoneControlError::UnsupportedProviderKeyAlgorithm)
@@ -685,174 +673,69 @@ fn provider_keys_are_ed25519_or_mldsa65_only() {
     }
 }
 
+#[cfg(feature = "pqc")]
 #[test]
 fn provider_signature_binds_the_key_and_every_message_byte() {
     let message = b"iroha.ram_lfe.v1.phone_control.credential/frame".to_vec();
-    for (pair, other) in [
-        (ed25519(1), ed25519(2)),
-        #[cfg(feature = "pqc")]
-        (mldsa(1), mldsa(2)),
-    ] {
-        let signature = phone_control_provider_sign(pair.private_key(), &message).unwrap();
-        phone_control_provider_verify(pair.public_key(), &message, &signature).unwrap();
-        let rejected = |public_key: &PublicKey, message: &[u8], signature: &Signature| {
-            assert_eq!(
-                phone_control_provider_verify(public_key, message, signature),
-                Err(PhoneControlError::BadProviderSignature)
-            );
-        };
-        // Another key of the same algorithm.
-        rejected(other.public_key(), &message, &signature);
-        // Every byte of the message, a shorter and a longer message.
-        for position in 0..message.len() {
-            let mut altered = message.clone();
-            altered[position] ^= 1;
-            rejected(pair.public_key(), &altered, &signature);
-        }
-        rejected(pair.public_key(), &message[..message.len() - 1], &signature);
-        rejected(
-            pair.public_key(),
-            &[&message[..], b"0"].concat(),
-            &signature,
-        );
-        // A truncated, an extended, an empty and an all-zero signature.
-        let bytes = signature.payload();
-        rejected(
-            pair.public_key(),
-            &message,
-            &Signature::from_bytes(&bytes[..bytes.len() - 1]),
-        );
-        rejected(
-            pair.public_key(),
-            &message,
-            &Signature::from_bytes(&[bytes, &[0]].concat()),
-        );
-        rejected(pair.public_key(), &message, &Signature::from_bytes(&[]));
-        rejected(
-            pair.public_key(),
-            &message,
-            &Signature::from_bytes(&vec![0; bytes.len()]),
-        );
-        // One flipped bit of the signature.
-        let mut flipped = bytes.to_vec();
-        flipped[bytes.len() / 2] ^= 1;
-        rejected(
-            pair.public_key(),
-            &message,
-            &Signature::from_bytes(&flipped),
-        );
-    }
-    #[cfg(feature = "pqc")]
-    {
-        // A signature of one algorithm never verifies under a key of the other.
-        let (first, second) = (ed25519(1), mldsa(1));
-        let by_first = phone_control_provider_sign(first.private_key(), &message).unwrap();
-        let by_second = phone_control_provider_sign(second.private_key(), &message).unwrap();
+    let (pair, other) = (mldsa87(1), mldsa87(2));
+    let signature = phone_control_provider_sign(pair.private_key(), &message).unwrap();
+    phone_control_provider_verify(pair.public_key(), &message, &signature).unwrap();
+    let rejected = |public_key: &PublicKey, message: &[u8], signature: &Signature| {
         assert_eq!(
-            phone_control_provider_verify(second.public_key(), &message, &by_first),
+            phone_control_provider_verify(public_key, message, signature),
             Err(PhoneControlError::BadProviderSignature)
         );
-        assert_eq!(
-            phone_control_provider_verify(first.public_key(), &message, &by_second),
-            Err(PhoneControlError::BadProviderSignature)
-        );
+    };
+    // Another key of the same algorithm.
+    rejected(other.public_key(), &message, &signature);
+    // Every byte of the message, a shorter and a longer message.
+    for position in 0..message.len() {
+        let mut altered = message.clone();
+        altered[position] ^= 1;
+        rejected(pair.public_key(), &altered, &signature);
     }
-}
-
-/// Canonical encoding of the identity of the Ed25519 group, a small-order point.
-const IDENTITY_R: [u8; 32] = [
-    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-#[test]
-fn ed25519_signatures_with_a_replaced_r_are_refused() {
-    // A provider signature whose `R` is replaced by a non-canonical encoding
-    // or by a small-order point is refused. This alone does not show that
-    // verification is strict, because these signatures satisfy no equation;
-    // the next test does.
-    const NONCANONICAL_R: [u8; 32] = [
-        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-        0xff, 0x7f,
-    ];
-    const SMALL_ORDER_R: [u8; 32] = IDENTITY_R;
-    let pair = ed25519(1);
-    let message = b"provider message";
-    let signature = phone_control_provider_sign(pair.private_key(), message).unwrap();
-    for replacement in [NONCANONICAL_R, SMALL_ORDER_R] {
-        let mut bytes = signature.payload().to_vec();
-        bytes[..32].copy_from_slice(&replacement);
-        assert_eq!(
-            phone_control_provider_verify(
-                pair.public_key(),
-                message,
-                &Signature::from_bytes(&bytes)
-            ),
-            Err(PhoneControlError::BadProviderSignature)
-        );
+    rejected(pair.public_key(), &message[..message.len() - 1], &signature);
+    rejected(
+        pair.public_key(),
+        &[&message[..], b"0"].concat(),
+        &signature,
+    );
+    // A truncated, an extended, an empty and an all-zero signature.
+    let bytes = signature.payload();
+    rejected(
+        pair.public_key(),
+        &message,
+        &Signature::from_bytes(&bytes[..bytes.len() - 1]),
+    );
+    rejected(
+        pair.public_key(),
+        &message,
+        &Signature::from_bytes(&[bytes, &[0]].concat()),
+    );
+    rejected(pair.public_key(), &message, &Signature::from_bytes(&[]));
+    rejected(
+        pair.public_key(),
+        &message,
+        &Signature::from_bytes(&vec![0; bytes.len()]),
+    );
+    // One flipped bit of the signature.
+    let mut flipped = bytes.to_vec();
+    flipped[bytes.len() / 2] ^= 1;
+    rejected(
+        pair.public_key(),
+        &message,
+        &Signature::from_bytes(&flipped),
+    );
+    for wrong in unsupported_keys() {
+        let other_suite = Signature::try_new(wrong.private_key(), &message).unwrap();
+        rejected(pair.public_key(), &message, &other_suite);
     }
-}
-
-#[test]
-fn ed25519_signature_that_only_an_unchecked_verifier_accepts_is_refused() {
-    use curve25519_dalek::{constants::ED25519_BASEPOINT_POINT, scalar::Scalar};
-    use ed25519_dalek::Verifier as _;
-    use sha2::{Digest as _, Sha512};
-
-    let pair = ed25519(1);
-    let message = b"provider message";
-    let (_, seed) = pair.private_key().to_bytes();
-    let (_, public) = pair.public_key().to_bytes();
-    let public: [u8; 32] = public.try_into().unwrap();
-
-    // The signing scalar of the key, as RFC 8032 derives it from the seed.
-    let expanded: [u8; 64] = Sha512::digest(seed).into();
-    let mut clamped = [0_u8; 32];
-    clamped.copy_from_slice(&expanded[..32]);
-    clamped[0] &= 0b1111_1000;
-    clamped[31] &= 0b0111_1111;
-    clamped[31] |= 0b0100_0000;
-    let scalar = Scalar::from_bytes_mod_order(clamped);
-    assert_eq!(
-        (ED25519_BASEPOINT_POINT * scalar).compress().to_bytes(),
-        public,
-        "the derived scalar is the scalar of the provider key"
-    );
-
-    // With `R` the identity and `S = k * a`, the verification equation
-    // `[S]B = R + [k]A` holds. Only the holder of the key can build this
-    // signature, and it is a second signature of the same message: a verifier
-    // that does not reject a small-order `R` accepts it and the regular one.
-    let challenge = Scalar::from_bytes_mod_order_wide(
-        &Sha512::new()
-            .chain_update(IDENTITY_R)
-            .chain_update(public)
-            .chain_update(message)
-            .finalize()
-            .into(),
-    );
-    let forged = [IDENTITY_R, (challenge * scalar).to_bytes()].concat();
-
-    // Control: the unchecked verifier of the backend accepts it, so the
-    // refusal below is the strict rule and not a broken signature.
-    let verifying = ed25519_dalek::VerifyingKey::from_bytes(&public).unwrap();
-    let unchecked = ed25519_dalek::Signature::from_slice(&forged).unwrap();
-    verifying.verify(message, &unchecked).unwrap();
-    assert!(verifying.verify_strict(message, &unchecked).is_err());
-
-    assert_eq!(
-        phone_control_provider_verify(pair.public_key(), message, &Signature::from_bytes(&forged)),
-        Err(PhoneControlError::BadProviderSignature)
-    );
-    // The regular signature of the same key over the same message is admitted.
-    let regular = phone_control_provider_sign(pair.private_key(), message).unwrap();
-    phone_control_provider_verify(pair.public_key(), message, &regular).unwrap();
 }
 
 #[cfg(feature = "pqc")]
 #[test]
-fn mldsa65_signatures_of_another_length_are_refused() {
-    let pair = mldsa(1);
+fn mldsa87_signatures_of_another_length_are_refused() {
+    let pair = mldsa87(1);
     let message = b"provider message";
     let signature = phone_control_provider_sign(pair.private_key(), message).unwrap();
     let bytes = signature.payload();
@@ -878,11 +761,11 @@ fn mldsa65_signatures_of_another_length_are_refused() {
 #[cfg(not(feature = "pqc"))]
 #[test]
 fn provider_mldsa_key_generation_reports_unavailable_backend() {
-    let error = KeyPair::try_from_seed(vec![1; 32], Algorithm::MlDsa).unwrap_err();
+    let error = KeyPair::try_from_seed(vec![1; 32], Algorithm::MlDsa87).unwrap_err();
     assert!(matches!(
         error,
         crate::Error::UnsupportedImplementation(crate::UnsupportedImplementation {
-            algorithm: Algorithm::MlDsa,
+            algorithm: Algorithm::MlDsa87,
             operation: crate::CryptoOperation::GenerateKeyPair
         })
     ));
@@ -908,8 +791,8 @@ fn phone_control_domains_are_distinct_and_prefix_free_with_the_v1_tables() {
         assert!(domain.starts_with(b"iroha.ram_lfe.v1.phone_control."));
         assert!(!RAM_LFE_V1_PRIVATE_CONTEXTS.contains(&std::str::from_utf8(domain).unwrap()));
     }
-    // The typed Goldilocks domain of the number commitment is not a Blake2b
-    // domain: its protocol label is a strict prefix of every Blake2b domain of
+    // The typed Goldilocks domain of the number commitment is not a SHA3-384
+    // domain: its protocol label is a strict prefix of every SHA3-384 domain of
     // this contract and equals none.
     assert!(
         all.iter()

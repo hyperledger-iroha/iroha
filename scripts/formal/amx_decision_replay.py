@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Compare the compiled AMX restore and pruning rules with Lean and a height-by-height oracle."""
+"""Compare native AMX restore, pruning and admission with Lean and independent bounds."""
 
 from __future__ import annotations
 
 from itertools import combinations
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -13,6 +14,8 @@ from isi_catalog import ROOT, rust_item
 SOURCE = "crates/iroha_data_model/src/sumeragi_amx/participant.rs"
 MAX_HEIGHT = 2**64 - 1
 NO, OPEN, SETTLED = range(3)
+PENDING = 4096
+WINDOW = 7200
 
 # Only the fields observed by the source predicates are needed. Keep height
 # arithmetic in u64 so the checked and saturating operations execute in Rust.
@@ -25,7 +28,14 @@ enum AmxVoteV1 { No, Yes(()) }
 struct AmxPreparedEntryV1 {
     begun_at: u64, deadline: u64, vote: AmxVoteV1, settled: Option<()>,
 }
+struct Verified { height: u64 }
+struct AmxDecisionV1 { tx: u64 }
+struct AmxHeldDecisionV1 { decision: AmxDecisionV1, height: u64 }
+enum AmxSettleOutcome { Held }
+type AmxError = &'static str;
+fn rejected(message: &'static str) -> AmxError { message }
 struct Participant {
+    global_height: u64, held: Vec<AmxHeldDecisionV1>,
     global: Global, prepared: Vec<AmxPreparedEntryV1>,
     decision_contexts: Vec<ValidatorEpochContextV1>,
 }
@@ -38,6 +48,26 @@ DRIVER = """
 fn main() {
     for line in io::stdin().lock().lines() {
         let line = line.unwrap();
+        if let Some(slots) = line.strip_prefix("slots ") {
+            let values: Vec<u64> = slots.split_whitespace().map(|s| s.parse().unwrap()).collect();
+            let [n, prior, incoming, deadline, at, state] = values[..] else { panic!() };
+            let global = Global { current: context(0, prior) };
+            let prepared = (0..n).map(|i| AmxPreparedEntryV1 {
+                begun_at: deadline - 1, deadline,
+                vote: if i == 0 && state == 0 { AmxVoteV1::No } else { AmxVoteV1::Yes(()) },
+                settled: (i == 0 && state == 2).then_some(()),
+            }).collect();
+            let held = (0..n).map(|tx| AmxHeldDecisionV1 {
+                decision: AmxDecisionV1 { tx }, height: if tx == 0 { at } else { prior },
+            }).collect();
+            let mut p = Participant {
+                global, global_height: prior, prepared, held, decision_contexts: vec![]
+            };
+            let can_prepare = p.prepare_space(Verified { height: incoming }).is_ok();
+            let can_hold = p.hold(AmxDecisionV1 { tx: n }, incoming).is_ok();
+            println!("{} {}", can_prepare, can_hold);
+            continue;
+        }
         let mut words = line.split_whitespace().map(|s| s.parse::<u64>().unwrap());
         let start = words.next().unwrap();
         let tip = words.next().unwrap();
@@ -55,7 +85,9 @@ fn main() {
             prepared.push(AmxPreparedEntryV1 { begun_at, deadline, vote, settled });
         }
         let global = Global { current: context(start, tip) };
-        let mut p = Participant { global, prepared, decision_contexts };
+        let mut p = Participant {
+            global, prepared, decision_contexts, global_height: tip, held: vec![]
+        };
         print!("{}", p.covers_decision_intervals(start));
         p.prune_decision_contexts();
         for e in p.decision_contexts { print!(" {}", e.authorization.first_height); }
@@ -66,15 +98,31 @@ fn main() {
 
 
 def harness() -> str:
-    """Compile the original closure and both methods, including their helper predicates."""
+    """Compile the original Prepare guard, full hold method and history predicates."""
     def item(name):
         return rust_item(f"{SOURCE}::{name}")[2]
 
     helpers = "".join(item(name) for name in (
         "fn unresolved_yes(", "fn requires_context(", "fn decision_context_filter(",
+        "fn fits_after_pruning<T>(",
     ))
     methods = item("fn covers_decision_intervals(") + item("pub fn prune_decision_contexts(")
-    return TYPES + helpers + "impl Participant {\n" + methods + "}\n" + DRIVER
+    methods += item("fn hold(")
+    # Exercise the actual admission guard and its watermark without fabricating
+    # a transaction, authorization, or host. The hold method can run unchanged.
+    prepare = item("fn prepare<E: AmxEscrow>(")
+    start = prepare.index("let global_height = ")
+    watermark = prepare[start:prepare.index(";", start) + 1]
+    guard = item("if !fits_after_pruning(&self.prepared")
+    if guard not in prepare:
+        raise ValueError("capacity check no longer belongs to Prepare")
+    methods += ("fn prepare_space(&self, verified: Verified) -> Result<(), AmxError> {\n"
+                + watermark + "\n" + guard + "Ok(())\n}\n")
+    module = (ROOT / "crates/iroha_data_model/src/sumeragi_amx.rs").read_text(encoding="utf-8")
+    constants = re.findall(r"^pub const MAX_AMX_(?:PENDING|DEADLINE_WINDOW): [^;]+;", module, re.M)
+    if len(constants) != 2:
+        raise ValueError("missing AMX table or window bound")
+    return "\n".join([TYPES, *constants, helpers, "impl Participant {", methods, "}", DRIVER])
 
 
 def cases():
@@ -122,11 +170,29 @@ def encode(start, tip, archive, entries):
     return " ".join(map(str, values))
 
 
+def capacity_cases():
+    """Only the first row can be reclaimed. Check both sources of the watermark."""
+    for n in (0, PENDING - 1, PENDING, PENDING + 1):
+        for watermark in (WINDOW + 10, MAX_HEIGHT):
+            for prior, incoming in ((watermark, watermark - 1), (watermark - 1, watermark)):
+                for offset in (-1, 0, 1):
+                    deadline = min(watermark + offset, MAX_HEIGHT)
+                    at = watermark - WINDOW + offset
+                    for vote in (NO, OPEN, SETTLED):
+                        prepare = n < PENDING or (n == PENDING and vote != OPEN and deadline < watermark)
+                        hold = n < PENDING or (n == PENDING and at + WINDOW < watermark)
+                        row = f"slots {n} {prior} {incoming} {deadline} {at} {vote}"
+                        yield row, f"{prepare} {hold}".lower(), f"{n < PENDING} {n < PENDING}".lower()
+
+
 def main():
     lean = ROOT / "formal/lean"
     corpus = list(cases())
     rows = [encode(*case) for case in corpus]
     answers = [expected(*case) for case in corpus]
+    slots, expected_slots, mutated_slots = zip(*capacity_cases())
+    rows.extend(slots)
+    answers.extend(expected_slots)
     data = "\n".join(rows) + "\n"
     subprocess.run(["lake", "build", "Amx.DecisionCoverage", "Amx.DecisionContext"], cwd=lean, check=True)
     with tempfile.TemporaryDirectory(prefix="amx-decision-") as directory:
@@ -144,7 +210,14 @@ def main():
             for row, want, got in zip(rows, answers, output, strict=True):
                 if want != got:
                     raise ValueError(f"{name} decision replay {row}: expected {want!r}, got {got!r}")
-    print(f"Rust and Lean matched coverage and retained epochs on {len(rows)} AMX histories.")
+        subprocess.run(["rustc", "--edition=2024", "--cfg", "test", "--cfg",
+                        'sumeragi_model_mutation="DM61"', str(source), "-o", str(binary)],
+                       cwd=ROOT, check=True)
+        mutant = subprocess.check_output([binary], input="\n".join(slots) + "\n", text=True).splitlines()
+        if tuple(mutant) != mutated_slots or mutated_slots == expected_slots:
+            raise ValueError("DM61 did not reproduce the original full-table refusal")
+    print(f"Rust and Lean matched coverage and retained epochs on {len(corpus)} AMX histories.")
+    print(f"Matched Prepare and hold on {len(slots)} capacity cases and detected DM61.")
 
 
 if __name__ == "__main__":

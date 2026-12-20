@@ -11,6 +11,184 @@ fn chain() -> CertifiedTestChain {
 }
 
 #[test]
+fn certified_capture_keeps_alias_rebindings_and_manual_revision_endpoints_after_restart() {
+    use crate::smartcontracts::{Execute as _, isi::sorafs::alias_binding_for_root};
+    use iroha_data_model::{
+        isi::sorafs::{BindManifestAlias, ReviseReplicationOrderAssignments},
+        permission::Permission,
+    };
+    use iroha_primitives::json::Json;
+
+    let directory = physical_tempdir().unwrap();
+    let root = archive_root(&directory);
+    let archive = ProviderIngestFinalizedArchiveV1::try_open(&root, bounds()).unwrap();
+    let mut chain = chain();
+    let issuer = chain.genesis_account().clone();
+    let mut row = archived_order(0x22, &[PROVIDER_A]);
+    row.pin_manifest.policy.min_replicas = 1;
+    let digest = row.pin_manifest.digest;
+    let cid = row.pin_manifest.root_cid;
+    let order = row.order_id();
+    chain.setup_world_at(2_000, |tx| {
+        tx.world.pin_manifests.insert(digest, row.pin_manifest);
+        tx.world
+            .replication_orders
+            .insert(order, row.replication_order);
+        tx.world.provider_owners.insert(PROVIDER_A, account(0x11));
+        tx.world
+            .provider_ingest_completion_authorities
+            .insert(PROVIDER_A, completion_authority(0x11, policy(0xA1, 1)));
+        for name in ["CanBindSorafsAlias", "CanIssueSorafsReplicationOrder"] {
+            tx.world
+                .add_account_permission(&issuer, Permission::new(name.into(), Json::new(())));
+        }
+    });
+    chain.commit_at(2_000, Vec::new());
+    archive
+        .capture_certified_view(&chain.state().view(), chain.kura())
+        .unwrap();
+    let mut expected = Vec::new();
+    for (time, revision, slices, name) in [(3_000, 1, [2, 1], "docs"), (4_000, 3, [2, 3], "manual")]
+    {
+        let alias = alias_binding_for_root(cid, "sora", name, time / 1_000, 100);
+        // Execute the actual handlers in a test overlay. Each certified view
+        // captures the resulting endpoint, never the intermediate assignments.
+        chain.setup_world_at(time, |tx| {
+            BindManifestAlias::new(digest, alias.clone(), time / 1_000, 100)
+                .execute(&issuer, tx)
+                .unwrap();
+            for (before, slice_gib) in [revision, revision + 1].into_iter().zip(slices) {
+                ReviseReplicationOrderAssignments::new(
+                    order,
+                    before,
+                    before + 1,
+                    vec![ReplicationAssignmentV1 {
+                        provider_id: *PROVIDER_A.as_bytes(),
+                        slice_gib,
+                        lane: None,
+                    }],
+                )
+                .execute(&issuer, tx)
+                .unwrap();
+            }
+        });
+        chain.commit_at(time, Vec::new());
+        let view = chain.state().view();
+        archive.capture_certified_view(&view, chain.kura()).unwrap();
+        expected.push((
+            authenticate_capture_view(&view, chain.kura()).unwrap(),
+            revision + 2,
+            alias,
+        ));
+    }
+    drop(archive);
+    let archive = ProviderIngestFinalizedArchiveV1::try_open(&root, bounds()).unwrap();
+    let qualification = archive
+        .qualify_against_certified_tip(&chain.state().view(), chain.kura(), 0)
+        .unwrap();
+    assert_eq!(qualification.lag_blocks(), 0);
+    for (key, revision, alias) in expected {
+        let assignment = archive
+            .read_provider_assignment(&key, PROVIDER_A, order)
+            .unwrap()
+            .assignment
+            .unwrap();
+        assert_eq!(assignment.expected_assignment_revision, revision);
+        assert_eq!(assignment.pin_manifest.alias, Some(alias));
+    }
+}
+
+#[test]
+fn changed_alias_must_match_the_approved_pin_and_cannot_disappear_or_mutate_after_retirement() {
+    use crate::smartcontracts::isi::sorafs::alias_binding_for_root;
+
+    let mut previous = archived_order(0x22, &[PROVIDER_A]);
+    previous.pin_manifest.approve(2, None);
+    set_order_window(&mut previous, 2, 1_000, 10);
+    let cid = previous.pin_manifest.root_cid;
+    let other = archived_order(0x23, &[PROVIDER_A]).pin_manifest.root_cid;
+    let valid = alias_binding_for_root(cid, "sora", "docs", 3, 100);
+    let mut renamed = valid.clone();
+    renamed.name = "other".into();
+    let mut corrupt = valid.clone();
+    *corrupt.proof.last_mut().unwrap() ^= 1;
+    for alias in [
+        renamed,
+        corrupt,
+        alias_binding_for_root(other, "sora", "docs", 3, 100),
+        alias_binding_for_root(cid, "sora", "docs", 1, 100),
+        alias_binding_for_root(cid, "sora", "docs", 3, 1_001),
+    ] {
+        let mut next = previous.clone();
+        next.pin_manifest.alias = Some(alias);
+        assert!(matches!(
+            validate_order_transition(&previous, &next),
+            Err(ProviderIngestFinalizedArchiveErrorV1::OrderSubstitution { .. })
+        ));
+    }
+    let mut next = previous.clone();
+    next.pin_manifest.alias = Some(valid);
+    validate_order_transition(&previous, &next).unwrap();
+    let mut substituted = next.clone();
+    substituted.pin_manifest.content_length += 1;
+    assert!(validate_order_transition(&previous, &substituted).is_err());
+    assert!(validate_order_transition(&next, &previous).is_err());
+    next.pin_manifest.retire(4, None);
+    next.replication_order.status = ReplicationOrderStatus::Cancelled(4);
+    validate_order_transition(&previous, &next).unwrap();
+    let mut changed = next.clone();
+    changed.pin_manifest.alias = Some(alias_binding_for_root(cid, "sora", "manual", 3, 100));
+    assert!(validate_order_transition(&next, &changed).is_err());
+}
+
+#[test]
+fn multiple_revisions_do_not_authorize_automatic_gaps_or_manual_substitutions() {
+    let previous = archived_order(0x22, &[PROVIDER_A]);
+    let mut next = previous.clone();
+    next.replication_order.assignment_revision = 2;
+    assert!(matches!(
+        validate_order_transition(&previous, &next),
+        Err(ProviderIngestFinalizedArchiveErrorV1::AssignmentRollback { .. })
+    ));
+    next.replication_order.assignment_revision = 3;
+    validate_order_transition(&previous, &next).unwrap();
+    assert!(validate_order_transition(&next, &previous).is_err());
+    let mut payload =
+        validated_replication_order_from_record(&next.order_id(), &next.replication_order).unwrap();
+    payload.assignments[0].slice_gib = 2;
+    payload.sla.ingest_deadline_secs += 1;
+    next.replication_order.canonical_order = norito::to_bytes(&payload).unwrap();
+    assert!(matches!(
+        validate_order_transition(&previous, &next),
+        Err(ProviderIngestFinalizedArchiveErrorV1::OrderSubstitution { .. })
+    ));
+
+    let automatic = archived_order(0xA2, &[PROVIDER_A]);
+    let mut skipped = automatic.clone();
+    skipped.replication_order.assignment_revision = 3;
+    assert!(matches!(
+        validate_order_transition(&automatic, &skipped),
+        Err(ProviderIngestFinalizedArchiveErrorV1::AssignmentRollback { .. })
+    ));
+
+    payload.metadata = vec![CapacityMetadataEntry {
+        key: "sorafs.repair_ticket".into(),
+        value: "REP-LOST-1".into(),
+    }];
+    payload.order_id = ReplicationOrderV1::recovery_id(&payload.manifest_digest, "REP-LOST-1");
+    let mut supplemental = previous;
+    supplemental.pin_manifest.policy.min_replicas = 2;
+    supplemental.replication_order.order_id = ReplicationOrderId::new(payload.order_id);
+    supplemental.replication_order.canonical_order = norito::to_bytes(&payload).unwrap();
+    let mut replacement = supplemental.clone();
+    replacement.replication_order.assignment_revision = 3;
+    assert!(matches!(
+        validate_order_transition(&supplemental, &replacement),
+        Err(ProviderIngestFinalizedArchiveErrorV1::OrderSubstitution { .. })
+    ));
+}
+
+#[test]
 fn certified_capture_replays_exactly_and_recovers_one_crash_successor() {
     let directory = physical_tempdir().unwrap();
     let root = archive_root(&directory);
@@ -82,6 +260,89 @@ fn certified_capture_never_manufactures_a_missing_committed_prefix() {
 }
 
 #[test]
+fn provider_recovery_restores_each_missing_certified_height_after_restart() {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let directory = physical_tempdir().unwrap();
+            let root = archive_root(&directory);
+            let (mut chain, mut seeds, _) =
+                crate::sumeragi::node::isolated_replay_source_fixture_for_test(1);
+            let archive = ProviderIngestFinalizedArchiveV1::try_open(&root, bounds()).unwrap();
+            archive.capture_for_executor(&chain.state().view()).unwrap();
+            let floor = chain.height();
+            drop(archive);
+            chain.commit_at(1_200, Vec::new());
+            chain.commit_at(1_300, Vec::new());
+            let archive = ProviderIngestFinalizedArchiveV1::try_open(&root, bounds()).unwrap();
+            let view = chain.state().view();
+            let refusal = archive
+                .reconcile_certified_state_tip(&view, chain.kura())
+                .unwrap_err();
+            assert!(matches!(
+                refusal,
+                ProviderIngestFinalizedArchiveErrorV1::ArchiveCoverageGap { .. }
+            ));
+            archive
+                .suspend_incomplete_capture(&view, chain.kura(), refusal)
+                .unwrap();
+            drop(view);
+            assert!(archive.capture_suspended());
+            assert!(
+                ProviderIngestArchiveRecoveryV1::default()
+                    .retry(&archive, chain.state())
+                    .is_err()
+            );
+            let mut recovery = ProviderIngestArchiveRecoveryV1::new(seeds.pop().unwrap());
+            // A fresh decision arrives after startup but before the worker catches up.
+            chain.commit_at(1_400, Vec::new());
+            archive.capture_for_executor(&chain.state().view()).unwrap();
+            for _ in 0..12 {
+                recovery.retry(&archive, chain.state()).unwrap();
+                if !archive.capture_suspended() {
+                    break;
+                }
+            }
+            assert!(!archive.capture_suspended());
+            drop(archive);
+            let archive = ProviderIngestFinalizedArchiveV1::try_open(&root, bounds()).unwrap();
+            let qualification = archive
+                .qualify_against_certified_tip(&chain.state().view(), chain.kura(), 0)
+                .unwrap();
+            assert_eq!(qualification.activation_floor().height, floor);
+            for height in floor..=chain.height() {
+                let block_hash = *chain.committed(height).block_hash().as_ref();
+                let key = archive
+                    .resolve_exact_key(&chain.network_id(), height, block_hash)
+                    .unwrap();
+                assert_eq!(key.height, height);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn provider_projection_charges_all_assignments_and_rejects_overflow() {
+    let maximum = bounds().max_record_bytes();
+    let row_bytes = 1024;
+    let assignments = 86 * 3;
+    let used = charge_projected_order(0, row_bytes, assignments, bounds()).unwrap();
+    assert_eq!(used, 258 * row_bytes);
+    assert_eq!(
+        charge_projected_order(used, maximum - used, 1, bounds()).unwrap(),
+        maximum
+    );
+    for (used, bytes, count) in [(used, maximum, 1), (0, u64::MAX, 2), (1, u64::MAX, 1)] {
+        assert!(matches!(
+            charge_projected_order(used, bytes, count, bounds()),
+            Err(ProviderIngestFinalizedArchiveErrorV1::RecordTooLarge { .. })
+        ));
+    }
+}
+
+#[test]
 fn certified_capture_refuses_bad_certificate_and_timestamp_substitution() {
     let directory = physical_tempdir().unwrap();
     let mut chain = chain();
@@ -98,6 +359,8 @@ fn certified_capture_refuses_bad_certificate_and_timestamp_substitution() {
             .capture_certified_view(&chain.state().view(), chain.kura())
             .is_err()
     );
+    assert!(archive.capture_for_executor(&chain.state().view()).is_err());
+    assert!(!archive.capture_suspended());
     assert_eq!(archive.health_generation().unwrap(), before);
 
     let view = chain.state().view();

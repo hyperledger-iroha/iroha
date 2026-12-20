@@ -662,7 +662,6 @@ impl ProxyCarBridge {
 struct ProxyKaigiBridge {
     spool_dir: PathBuf,
     extension: Option<String>,
-    room_policy: ProxyKaigiRoomPolicy,
 }
 #[cfg(feature = "local-quic-proxy")]
 impl ProxyKaigiBridge {
@@ -676,14 +675,15 @@ impl ProxyKaigiBridge {
             .as_deref()
             .map(sanitize_extension)
             .transpose()?;
-        let room_policy = match cfg.room_policy.as_deref() {
-            Some(label) => ProxyKaigiRoomPolicy::from_str(label)?,
-            None => ProxyKaigiRoomPolicy::Public,
-        };
+        // The per-start proxy capability authenticates a local client only.
+        // TODO: Require a current, call-bound viewer grant before opening
+        // any authenticated payload. No route label can confer membership.
+        if cfg.room_policy.as_deref() != Some("public") {
+            return Err("Kaigi file delivery requires explicit public room policy".into());
+        }
         Ok(Self {
             spool_dir: canonical_bridge_root(Path::new(spool_dir))?,
             extension,
-            room_policy,
         })
     }
     fn resolve_target(&self, target: &str) -> Result<PathBuf, String> {
@@ -696,9 +696,6 @@ impl ProxyKaigiBridge {
             resolved.set_extension(ext);
         }
         Ok(resolved)
-    }
-    fn room_policy(&self) -> ProxyKaigiRoomPolicy {
-        self.room_policy
     }
 }
 #[cfg(feature = "local-quic-proxy")]
@@ -810,31 +807,6 @@ fn sanitize_relative_target(target: &str) -> Result<PathBuf, String> {
         return Err("target must not be empty".to_string());
     }
     Ok(sanitized)
-}
-#[cfg(feature = "local-quic-proxy")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProxyKaigiRoomPolicy {
-    Public,
-    Authenticated,
-}
-#[cfg(feature = "local-quic-proxy")]
-impl ProxyKaigiRoomPolicy {
-    fn from_str(value: &str) -> Result<Self, String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "" => Ok(Self::Public),
-            "public" => Ok(Self::Public),
-            "authenticated" => Ok(Self::Authenticated),
-            other => Err(format!(
-                "kaigi room policy must be `public` or `authenticated` (got `{other}`)"
-            )),
-        }
-    }
-    fn as_label(&self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Authenticated => "authenticated",
-        }
-    }
 }
 impl LocalQuicProxyConfig {
     fn parsed_bind_addr(&self) -> Result<SocketAddr, ProxyError> {
@@ -1064,16 +1036,16 @@ fn build_manifest_template(
         privacy: Some(ProxyTelemetryPrivacy::new_default()),
     };
     let mut route_hints = Vec::new();
-    if let Some(kaigi_bridge) = config.kaigi_bridge.as_ref() {
-        let policy_label = kaigi_bridge
-            .room_policy
-            .as_deref()
-            .unwrap_or("public")
-            .to_string();
+    if config
+        .kaigi_bridge
+        .as_ref()
+        .and_then(|bridge| bridge.room_policy.as_deref())
+        == Some("public")
+    {
         route_hints.push(ProxyRouteHint {
             policy_id: Some("kaigi-room-policy".into()),
             exit_country: None,
-            categories: vec!["kaigi".into(), format!("kaigi.room_policy.{policy_label}")],
+            categories: vec!["kaigi".into(), "kaigi.room_policy.public".into()],
         });
     }
     let manifest = BrowserExtensionManifest {
@@ -2718,13 +2690,12 @@ async fn handle_kaigi_stream(
             .await;
         }
     };
-    let room_policy = bridge.room_policy().as_label().to_string();
     let cache_tag = session.cache_tag_for(ProxyStreamService::Kaigi, &open_frame);
     let ack = ProxyStreamAckV1 {
         version: PROXY_STREAM_VERSION,
         code: STREAM_ACK_OK,
         accepted: true,
-        message: Some(format!("room-policy={room_policy}")),
+        message: Some("room-policy=public".into()),
         cache_tag_hex: cache_tag,
     };
     write_frame(&mut send_stream, &ack)
@@ -3893,6 +3864,22 @@ mod tests {
         endpoint.wait_idle().await;
         proxy.shutdown().await;
     }
+    #[test]
+    fn kaigi_bridge_requires_explicit_public_policy_before_opening_a_spool() {
+        let spool = TempDir::new().unwrap();
+        let mut config = ProxyKaigiBridgeConfig {
+            spool_dir: spool.path().to_string_lossy().into_owned(),
+            extension: Some("norito".into()),
+            room_policy: None,
+        };
+        for label in [None, Some("authenticated"), Some(""), Some("unknown")] {
+            config.room_policy = label.map(str::to_owned);
+            assert!(ProxyKaigiBridge::from_config(&config).is_err());
+        }
+        config.room_policy = Some("public".into());
+        assert!(ProxyKaigiBridge::from_config(&config).is_ok());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn kaigi_bridge_streams_spool_payload_with_policy() {
         let spool_dir = TempDir::new().expect("tempdir");
@@ -3912,7 +3899,7 @@ mod tests {
         config.kaigi_bridge = Some(ProxyKaigiBridgeConfig {
             spool_dir: spool_dir.path().to_string_lossy().into_owned(),
             extension: Some("norito".into()),
-            room_policy: Some("authenticated".into()),
+            room_policy: Some("public".into()),
         });
         let Some(proxy) = spawn_proxy_or_skip(config) else {
             return;
@@ -3934,10 +3921,7 @@ mod tests {
             open_proxy_stream(&connection, &open_frame).await;
         assert!(stream_ack.accepted);
         assert_eq!(stream_ack.code, STREAM_ACK_OK);
-        assert_eq!(
-            stream_ack.message.as_deref(),
-            Some("room-policy=authenticated")
-        );
+        assert_eq!(stream_ack.message.as_deref(), Some("room-policy=public"));
         let cache_tag = stream_ack
             .cache_tag_hex
             .as_ref()

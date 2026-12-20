@@ -65,7 +65,7 @@ internal object ParliamentProposalValidatorV1 {
             "committee_heartbeat_ms" to 3_600_000L..JSON_SAFE_MAX,
             "forgery_evidence_grace_ms" to 86_400_000L..2_592_000_000L,
             "destination_progress_cap_ms" to 0L..2_592_000_000L,
-            "outbound_ttl_ms" to 86_400_000L..7_776_000_000L,
+            "outbound_ttl_ms" to 86_400_000L..2_502_000_000L,
             "max_exempt_transactions_per_block" to 8L..1024L,
             "fast_pause_panel_seats" to 5L..9L,
             "fast_pause_panel_term_ms" to 3_600_000L..JSON_SAFE_MAX,
@@ -455,6 +455,10 @@ internal object ParliamentProposalValidatorV1 {
         require(parsed.getValue("fast_pause_panel_seats") in setOf(5L, 7L, 9L)) { "$label.fast_pause_panel_seats must be 5, 7 or 9" }
         // Every input is at most 2^53-1, so these sums and doubles fit exactly in Long.
         val floor = parsed.getValue("fast_pause_hold_ms") + 2 * parsed.getValue("committee_heartbeat_ms") + 86_400_000
+        val sendHorizon = parsed.getValue("outbound_ttl_ms") + parsed.getValue("committee_heartbeat_ms") + 86_400_000
+        require(parsed.getValue("committee_validity_ms") >= sendHorizon) {
+            "$label.outbound_ttl_ms must leave one heartbeat and the pin margin"
+        }
         require(parsed.getValue("committee_validity_ms") >= floor) {
             "$label.committee_validity_ms is below the hold, heartbeat and pin margin"
         }

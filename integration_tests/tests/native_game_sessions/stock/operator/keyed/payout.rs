@@ -31,7 +31,7 @@ fn read(client: &Client, asset: AssetId) -> Result<Option<Quantity>> {
 
 /// All fees after checkpoint are paid by unrelated accounts. Neither driver's
 /// balance can change except for the full payment to the original slot zero.
-pub(super) struct Audit {
+pub(in super::super) struct Audit {
     accounts: [AssetId; 3],
     before: Balances,
 }
@@ -50,7 +50,7 @@ async fn balances(peer: &NetworkPeer, accounts: &[AssetId; 3]) -> Result<Balance
 }
 
 impl Audit {
-    pub(super) async fn at_checkpoint(
+    pub(in super::super) async fn at_checkpoint(
         network: &Network,
         row: &GameSessionRecordV1,
     ) -> Result<Self> {
@@ -74,7 +74,7 @@ impl Audit {
         Ok(audit)
     }
 
-    pub(super) async fn verify(&self, network: &Network, paid: bool) -> Result<()> {
+    pub(in super::super) async fn verify(&self, network: &Network, paid: bool) -> Result<()> {
         let expected = if paid {
             Balances {
                 winner: self
@@ -88,7 +88,7 @@ impl Audit {
             self.before.clone()
         };
         ensure!(network.peers().len() == 4, "expected four Stock replicas");
-        for peer in network.peers() {
+        for peer in network.peers().iter().chain(network.committee_validators()) {
             ensure!(
                 balances(peer, &self.accounts).await? == expected,
                 "Stock driver credit or reserve differs from the expected payment"

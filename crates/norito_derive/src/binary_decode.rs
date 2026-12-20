@@ -42,24 +42,14 @@ fn sequential_deserialize_value(
                 Ok(value)
             })()
         }
-    } else if let Some(length) = u8_array_len(ty) {
-        quote! {
-            norito::core::decode_context_framed_byte_array::<{ #length }>(__archived, &mut offset)
-        }
     } else {
-        add_bound(generics, ty, || {
-            quote!(for<'__d> norito::core::DeserializePayload<'__d>)
-        });
-        add_bound(generics, ty, || quote!(norito::core::SerializePayload));
-        quote! {
-            norito::core::decode_context_field_canonical::<#ty>(__archived, &mut offset)
-        }
+        return Some(decode_framed_field(generics, ty));
     };
     Some(quote! { (#decode)? })
 }
 
-/// Decode one enum-variant field from its length-prefixed frame.
-fn enum_field_decode(generics: &mut Generics, ty: &syn::Type) -> TokenStream2 {
+/// Decode a struct or enum field from its length-prefixed frame.
+fn decode_framed_field(generics: &mut Generics, ty: &syn::Type) -> TokenStream2 {
     if let Some(length) = u8_array_len(ty) {
         return quote! {
             norito::core::decode_context_framed_byte_array::<{ #length }>(__archived, &mut offset)?
@@ -239,89 +229,41 @@ pub(super) fn derive_enum_deserialize(
     };
 
     for (variant, disc) in data.variants.iter().zip(discriminants) {
-        let v_ident = &variant.ident;
-        match &variant.fields {
-            Fields::Unit => arms.push(quote! {
+        let (bindings, constructor) = enum_variant_bindings(variant);
+        if matches!(variant.fields, Fields::Unit) {
+            arms.push(quote! {
                 #disc => {
                     let offset = __norito_tag_len;
                     norito::core::finish_context_fields(__archived, offset)?;
-                    Self::#v_ident
+                    #constructor
                 }
-            }),
-            Fields::Unnamed(fields) => {
-                let deser_stmts: Vec<TokenStream2> = fields
-                    .unnamed
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        let attrs = FieldAttr::parse_validated(&f.attrs);
-                        let ty = &f.ty;
-                        let idx_var = format_ident!("field{}", i);
-                        if attrs.skip {
-                            add_bound(&mut r#gen, ty, || quote!(Default));
-                            quote! {
-                                let #idx_var = Default::default();
-                            }
-                        } else {
-                            let decode = enum_field_decode(&mut r#gen, ty);
-                            quote! {
-                                let #idx_var = #decode;
-                            }
-                        }
-                    })
-                    .collect();
-                let vars: Vec<_> = (0..fields.unnamed.len())
-                    .map(|i| format_ident!("field{}", i))
-                    .collect();
-                arms.push(quote! {
-                    #disc => {
-                        let mut offset = __norito_tag_len;
-                        #(#deser_stmts)*
-                        let __value = Self::#v_ident(#(#vars),*);
-                        norito::core::finish_context_fields(__archived, offset)?;
-                        __value
-                    }
-                });
-            }
-            Fields::Named(fields) => {
-                let deser_stmts: Vec<TokenStream2> = fields
-                    .named
-                    .iter()
-                    .map(|f| {
-                        let attrs = FieldAttr::parse_validated(&f.attrs);
-                        let name = f.ident.as_ref().unwrap();
-                        let ty = &f.ty;
-                        if attrs.skip {
-                            add_bound(&mut r#gen, ty, || quote!(Default));
-                            quote! {
-                                let #name = Default::default();
-                            }
-                        } else {
-                            let decode = enum_field_decode(&mut r#gen, ty);
-                            quote! {
-                                let #name = #decode;
-                            }
-                        }
-                    })
-                    .collect();
-                let names: Vec<_> = fields
-                    .named
-                    .iter()
-                    .map(|f| f.ident.as_ref().unwrap())
-                    .collect();
-                arms.push(quote! {
-                    #disc => {
-                        let mut offset = __norito_tag_len;
-
-                        #(#deser_stmts)*
-
-                        let __value = Self::#v_ident { #(#names),* };
-                        norito::core::finish_context_fields(__archived, offset)?;
-                        __value
-                    }
-                });
-            }
+            });
+            continue;
         }
+
+        let deser_stmts = variant
+            .fields
+            .iter()
+            .zip(&bindings)
+            .map(|(field, binding)| {
+                let ty = &field.ty;
+                let value = if FieldAttr::parse_validated(&field.attrs).skip {
+                    add_bound(&mut r#gen, ty, || quote!(Default));
+                    quote! { Default::default() }
+                } else {
+                    decode_framed_field(&mut r#gen, ty)
+                };
+                quote! { let #binding = #value; }
+            });
+        arms.push(quote! {
+            #disc => {
+                let mut offset = __norito_tag_len;
+                #(#deser_stmts)*
+                let __value = #constructor;
+                norito::core::finish_context_fields(__archived, offset)?;
+                __value
+            }
+        });
     }
 
     let mut impl_gen = r#gen.clone();

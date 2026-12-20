@@ -276,11 +276,24 @@ fn rehearse(mode: ConsensusMode) -> Result<()> {
         if let Some(reviewed) = prior {
             args.extend(["--prior".to_owned(), format!("{reviewed}")]);
         }
-        run(Options::try_parse_from(args)?.command)
+        run(Options::try_parse_from(args.clone())?.command)
             .wrap_err_with(|| format!("receipt {height}"))?;
 
         // An independent wallet reader uses only the staged public files.
         let public = mirror.open_child(hex::encode(network.as_bytes()))?;
+        let review = format!("review-{id}-{hash}.stock");
+        ensure!(public.read_optional(&review, FRAME_LIMIT + 8)?.is_none());
+        args.push("--publish-review".into());
+        if let Some(at) = prior {
+            run(Options::try_parse_from(args)?.command)?;
+            ensure!(
+                public.read(&review, FRAME_LIMIT + 8)?
+                    == public.read(format!("observation-{id}-{at}.stock"), FRAME_LIMIT + 8)?,
+                "published review changed the verified observation"
+            );
+        } else {
+            ensure!(Options::try_parse_from(args).is_err());
+        }
         while reader.height() < height {
             let h = reader.height() + 1;
             let page = public.read(format!("history-{h}.stock"), FRAME_LIMIT + 8)?;

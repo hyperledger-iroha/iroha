@@ -3297,6 +3297,10 @@ fn retail_fee_assessment_marker_v1(input: &[u8]) -> BridgeResult<Vec<u8>> {
         norito::json::from_slice(input).map_err(|_| BridgeError::RetailFeeAssessment)?;
     retail_fee_validate_assessment(&value)?;
     let bytes = norito::encode_canonical(&value).map_err(|_| BridgeError::RetailFeeAssessment)?;
+    retail_fee_marker_from_bytes(&bytes)
+}
+
+fn retail_fee_marker_from_bytes(bytes: &[u8]) -> BridgeResult<Vec<u8>> {
     // Every emitted marker must fit the same bound accepted by the decoder.
     if bytes.is_empty()
         || bytes.len() > (RETAIL_FEE_MARKER_MAX_BYTES - RETAIL_FEE_MARKER_PREFIX.len()) / 2
@@ -8593,9 +8597,9 @@ mod accel_tests {
         };
         let key = fixture_key_pair(81);
         let (_, ed25519) = key.public_key().to_bytes();
-        assert_eq!(admit(0x01, &ed25519), (0, None));
+        assert_eq!(admit(0x01, ed25519), (0, None));
         assert_eq!(
-            admit(0xFF, &ed25519),
+            admit(0xFF, ed25519),
             (ERR_ACCOUNT_ADDRESS, Some("ERR_UNKNOWN_CURVE".to_owned()))
         );
         assert_eq!(
@@ -14018,9 +14022,12 @@ mod tests {
     #[test]
     fn parse_identifier_receipt_accepts_mldsa_signed_attestation() {
         let payload = sample_identifier_receipt_payload();
-        let signer = KeyPair::try_from_seed(b"identifier-receipt-mldsa".to_vec(), Algorithm::MlDsa)
-            .expect("derive ML-DSA identifier receipt attestation signer");
-        let signature = SignatureOf::try_new(signer.private_key(), &payload)
+        let signer =
+            KeyPair::try_from_seed(b"identifier-receipt-mldsa".to_vec(), Algorithm::MlDsa87)
+                .expect("derive ML-DSA identifier receipt attestation signer");
+        use iroha_data_model::ram_lfe::RamLfeAttestationPayload as _;
+        let signature = payload
+            .sign_attestation(signer.private_key())
             .expect("sign ML-DSA identifier receipt fixture payload");
         let signature_hex = hex::encode(signature.payload());
         let receipt = parse_identifier_receipt_value(sample_identifier_receipt_json(
@@ -14045,10 +14052,12 @@ mod tests {
         let payload = sample_identifier_receipt_payload();
         let signer = KeyPair::try_from_seed(
             b"identifier-receipt-mldsa-length".to_vec(),
-            Algorithm::MlDsa,
+            Algorithm::MlDsa87,
         )
         .expect("derive ML-DSA identifier receipt attestation signer");
-        let signature = SignatureOf::try_new(signer.private_key(), &payload)
+        use iroha_data_model::ram_lfe::RamLfeAttestationPayload as _;
+        let signature = payload
+            .sign_attestation(signer.private_key())
             .expect("sign ML-DSA identifier receipt fixture payload");
         for label in ["short", "overlong"] {
             let mut signature_bytes = signature.payload().to_vec();

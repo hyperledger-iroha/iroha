@@ -867,6 +867,55 @@ fn native_amx_certified_abort_returns_yes_escrow_and_held_decision_never_debits(
 }
 
 #[test]
+fn native_amx_full_tables_reuse_the_exact_original_graph_budget() {
+    use iroha_data_model::sumeragi_amx::{
+        AmxDecisionV1, AmxHeldDecisionV1, AmxPreparedEntryV1, MAX_AMX_PENDING,
+    };
+
+    let _retirement_pin = crossbeam_epoch::pin();
+    let roots = Roots::new();
+    let mut source = native(&roots.participants[0]);
+    let budget = roots.participants[0].state().ivm_execution_budget();
+    let limit = budget.limit_bytes();
+    let retained = budget.reserved_bytes();
+    source.participant.global_height = 3;
+    for index in 0..MAX_AMX_PENDING {
+        let mut tx = [0; 32];
+        tx[1..5].copy_from_slice(&u32::try_from(index).unwrap().to_be_bytes());
+        source.participant.prepared.push(AmxPreparedEntryV1 {
+            tx,
+            begun_at: 2,
+            begun_time_ms: 1,
+            deadline: 3,
+            expires_at_ms: 2,
+            vote: AmxVoteV1::No,
+            settled: None,
+        });
+        tx[0] = 1;
+        source.participant.held.push(AmxHeldDecisionV1 {
+            decision: AmxDecisionV1 {
+                tx,
+                outcome: AmxOutcomeV1::Abort,
+            },
+            height: 3,
+        });
+    }
+    let original = Candidate::copy(&source, &budget, 0, 0, None, None).unwrap();
+    let full = budget.reserved_bytes();
+    drop(original);
+    assert_eq!(budget.reserved_bytes(), retained);
+    budget.set_limit_bytes(full);
+    for (prepare, hold) in [(1, 0), (0, 1)] {
+        let next = Candidate::copy(&source, &budget, prepare, hold, None, None).unwrap();
+        assert_eq!(next.value.as_ref(), Some(&source));
+        assert_eq!(budget.reserved_bytes(), full);
+        drop(next);
+        assert_eq!(budget.reserved_bytes(), retained);
+    }
+    budget.set_limit_bytes(limit);
+}
+
+#[test]
 fn native_amx_original_graph_refusal_preserves_committed_owner_and_exact_retry_capacity() {
     // Keep fixture State generations in the exact pool baseline; unrelated epoch
     // reclamation must not appear to refund this operation's original custody.
@@ -1498,7 +1547,7 @@ fn native_amx_global_handoff_requires_real_boundary_and_preserves_original_sourc
         &payer(),
         [RelayGlobalAmxHandoffV1 {
             dataspace: FIRST,
-            proof: early,
+            proof: early.clone(),
         }
         .into()],
         1_999,
@@ -1564,24 +1613,26 @@ fn native_amx_global_handoff_requires_real_boundary_and_preserves_original_sourc
     assert_eq!(next.global_genesis, original.global_genesis);
     assert_eq!(next.global_successor, original.global_successor);
     assert_eq!(next.global_chain_label, original.global_chain_label);
-    let signed_payload = participant.sign(
-        &payer(),
-        [RelayGlobalAmxHandoffV1 {
-            dataspace: FIRST,
-            proof: boundary,
-        }
-        .into()],
-        3_099,
-    );
-    assert_eq!(
-        participant.commit_at(3_100, vec![signed_payload]),
-        vec![true]
-    );
-    assert_eq!(
-        native(&participant),
-        next,
-        "a valid old-epoch handoff is stale"
-    );
+    // Both blocks still verify under the previous committee. Only H10
+    // certified the installed successor. Sign fresh carriers to exercise
+    // handoff verification even for the previously rejected H9 proof.
+    for (time, proof, accepted) in [(3_100, early, false), (3_200, boundary, true)] {
+        let signed_payload = participant.sign(
+            &payer(),
+            [RelayGlobalAmxHandoffV1 {
+                dataspace: FIRST,
+                proof,
+            }
+            .into()],
+            time - 1,
+        );
+        assert_eq!(
+            participant.commit_at(time, vec![signed_payload]),
+            vec![accepted],
+            "only the certified boundary may succeed as a stale handoff"
+        );
+        assert_eq!(native(&participant), next);
+    }
     let mut restored = CertifiedTestChain::start(private_config(&global, FIRST)).unwrap();
     restored.replay_from(&participant).unwrap();
     assert_eq!(native(&restored), next);
@@ -1816,6 +1867,8 @@ fn original_authenticated_native_amx_mv_cell_refusal_keeps_original_cut_graph_an
     assert_eq!(budget.reserved_bytes(), retained_bytes);
 }
 
+#[path = "tests/delayed_decisions.rs"]
+mod delayed_decisions;
 #[path = "tests/paid_borrowed_custody.rs"]
 mod paid_borrowed_custody;
 
@@ -1834,12 +1887,11 @@ fn native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_
     };
     let bytes = norito::encode_canonical(&transfer).unwrap();
     let source = (bytes.as_ptr(), bytes.len());
-    let first_layout = first.public_key().retained_allocation_layout();
     let controls = norito::core::PreparedDecodeWorkspace::allocation_layouts();
     let control_bytes = controls.iter().map(std::alloc::Layout::size).sum::<usize>();
-    let destination_layout = second.public_key().retained_allocation_layout();
-    let amount_layout = transfer.amount.admission_clone_layout().unwrap();
-    let exact_retained = first_layout.size() + destination_layout.size() + amount_layout.size();
+    // Both AccountIds are inline commitments. Only the quantity's digits
+    // remain charged after the decoder releases its workspace.
+    let exact_retained = transfer.amount.admission_clone_layout().unwrap().size();
     let budget = AllocationBudget::new(control_bytes);
     let blocker = iroha_allocation::ChargedBuffer::<u8>::new(control_bytes, &budget).unwrap();
     let expected = budget.try_reserve_layouts(controls).unwrap_err();
@@ -1863,7 +1915,7 @@ fn native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_
     assert_eq!(actual, expected, "includes the original release generation");
     assert_eq!(
         allocations, 0,
-        "no key, alignment, quantity or graph copy may precede original pool refusal"
+        "no alignment, quantity or graph copy may precede original pool refusal"
     );
     assert_eq!(budget.reserved_bytes(), control_bytes);
     assert_eq!((bytes.as_ptr(), bytes.len()), source);
@@ -1871,10 +1923,12 @@ fn native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_
     assert_eq!(budget.reserved_bytes(), 0);
     budget.set_limit_bytes(exact_retained + control_bytes);
     let retry = decode_leg(&bytes, &budget).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(retry.canonical(), &transfer);
+    assert_eq!(retry.allocation_bytes(), Some(exact_retained));
     assert_eq!(
         budget.reserved_bytes(),
         exact_retained,
-        "both real compact keys and native digits stay physically funded"
+        "the native digits remain funded by the original pool"
     );
     assert_eq!((bytes.as_ptr(), bytes.len()), source);
     budget.set_limit_bytes(0);

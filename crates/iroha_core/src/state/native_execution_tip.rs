@@ -247,10 +247,12 @@ impl NativeExecutionTipSnapshot {
         let height = u64::try_from(hashes.len()).map_err(|error| error.to_string())?;
         if kura.taira_origin().is_some()
             && kura
-                .upgrade_checkpoint()
-                .is_none_or(|cut| height <= cut.height)
+                .taira_encoding_boundary()
+                .is_none_or(|cut| height <= cut.last_archived)
         {
-            return Err("Taira recovery requires a current snapshot above adoption".into());
+            return Err(
+                "Taira recovery requires a current snapshot above the archived prefix".into(),
+            );
         }
         if height == 0 {
             if self.blocks.is_some() || self.revert.is_some() {
@@ -267,7 +269,9 @@ impl NativeExecutionTipSnapshot {
             // A decoded H1 result never authorizes World or bypasses original replay.
             return Err(TipRestoreError::GenesisReplayRequired);
         }
-        let successor = height + 1;
+        let successor = height
+            .checked_add(1)
+            .ok_or(TipRestoreError::SuccessorRequired { height })?;
         let successor_hash = usize::try_from(successor)
             .ok()
             .and_then(core::num::NonZeroUsize::new)
@@ -276,9 +280,6 @@ impl NativeExecutionTipSnapshot {
         if kura.taira_origin().is_some() {
             return self.restore_taira(budget, chain_id, network, hashes, kura, observe);
         }
-        let mut pinned = Vec::with_capacity(hashes.len() + 1);
-        pinned.extend_from_slice(hashes);
-        pinned.push(successor_hash);
         let mut observer_error = None;
         let portable =
             kura.walk_checkpoint_prefix(chain_id, *network, hashes, &mut |block| match observe(
@@ -298,8 +299,9 @@ impl NativeExecutionTipSnapshot {
             return Err(original);
         }
         let portable = portable.map_err(portable_history_error)?;
-        let chain = CertifiedChain::from_pinned(chain_id, network, &pinned, kura, budget)
-            .map_err(TipRestoreError::from)?;
+        let chain =
+            CertifiedChain::for_snapshot(chain_id, network, &hashes, successor_hash, kura, budget)
+                .map_err(TipRestoreError::from)?;
         // One verified walk over the native prefix authenticates the tip and its
         // predecessor and records history checkpoints for off-chain readers.
         let checkpoints = kura.history_checkpoints();

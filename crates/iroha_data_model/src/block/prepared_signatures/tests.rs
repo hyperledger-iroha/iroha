@@ -801,6 +801,8 @@ fn shared_input_borrow_keeps_every_custody_verdict_and_source_refusal() {
     drop(decoder);
 }
 
+mod evidence_admission_tests;
+
 mod penalty_action_tests;
 
 mod parent_service_tests;

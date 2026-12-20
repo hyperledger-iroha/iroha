@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import ton_sccp_builder as ton
+from sccp_reference.common import MAX_VALIDITY_MS, U64_MAX, h_iroha
 from sccp_reference.finality import (
     FinalityHeader,
     checkpoint_id,
@@ -117,14 +118,17 @@ def decode_bundle(source: dict[str, Any]) -> Bundle:
     until_ms = uint(pin["deadline_ms"], "initial deadline")
     require(generation > 0 and start > 0, "generation and start must be positive")
     if "certificate" in source:
-        require("certificates" not in source, "ambiguous certificate sequences")
+        require(not {"certificates", "certificate_roles", "generations", "transition", "heartbeat", "idle", "destination_latch"}.intersection(source),
+                "ambiguous certificate sequences")
         rows, roles = [source["certificate"]], ("normal",)
     else:
-        rows, roles = source.get("certificates"), tuple(source.get("certificate_roles", ()))
+        require(isinstance(source.get("certificate_roles"), list), "named certificate sequence required")
+        rows, roles = source.get("certificates"), tuple(source["certificate_roles"])
         require(isinstance(rows, list) and len(rows) == 3 and roles in (ROLES, KEY_CHANGE_ROLES), "named normal/heartbeat/successor or normal/key_change/successor sequence required")
     successor_keys = ()
     transition = None
     if roles == KEY_CHANGE_ROLES:
+        require("heartbeat" not in source and "idle" not in source, "ambiguous heartbeat and key-change metadata")
         transition = source.get("transition")
         require(isinstance(transition, dict), "key-change transition metadata required")
         old_keys = tuple(raw_bytes(key, 48, "ordered old key") for key in transition["ordered_old_committee"])
@@ -150,7 +154,7 @@ def decode_bundle(source: dict[str, Any]) -> Bundle:
         parsed = parse_header(header)
         require(parsed.network_id == network and parsed.active, "certificate network/active mismatch")
         require(parsed.height == uint(row["height"], "certificate height"), "certificate height mismatch")
-        require(parsed.height > previous_height and parsed.timestamp_ms >= previous_time, "certificates must be ordered by increasing height and nondecreasing time")
+        require(parsed.height > previous_height and (not certificates or parsed.timestamp_ms > previous_time), "certificates must have increasing height and time")
         require(parsed.generation == current_generation and parsed.committee_root == root, "certificate does not name the current original-key generation")
         require(((parsed.timestamp_ms + 999) // 1000) * 1000 <= current_deadline, "generation must be live at replay time")
         require(parsed.rotation == (role in ("heartbeat", "key_change")), "only the named heartbeat or key change may rotate")
@@ -166,23 +170,27 @@ def decode_bundle(source: dict[str, Any]) -> Bundle:
             current_keys = next_keys
         if parsed.rotation:
             current_generation += 1
-            current_deadline = min((1 << 64) - 1, parsed.timestamp_ms + parsed.validity_ms)
+            current_deadline = min(U64_MAX, parsed.timestamp_ms + parsed.validity_ms)
         if role == "successor":
             require(parsed.height == previous_height + 1, "successor must be the first height after the rotation")
             if transition is not None:
                 require(parsed.height == uint(transition["successor_height"], "transition successor height"), "transition successor height mismatch")
         certificates.append(Certificate(role, raw_bytes(row["aggregate_signature"], 96, "original signature"), qc, header, parsed, certificate_keys, next_keys))
         previous_height, previous_time = parsed.height, parsed.timestamp_ms
-    if transition is not None:
-        records = source.get("generations")
-        require(isinstance(records, list) and len(records) == 2, "original ended and successor generation records required")
-        ended, successor = records
-        boundary = certificates[1].parsed
-        require(uint(ended["generation"], "ended generation") == generation, "ended generation mismatch")
-        require(tuple(raw_bytes(key, 48, "ended key") for key in ended["keys"]) == keys and raw_bytes(ended["committee_root"], 32, "ended root") == ton.committee_root(keys).to_bytes(32, "big"), "ended generation keys/root mismatch")
-        require(uint(successor["generation"], "successor generation") == current_generation, "successor generation mismatch")
-        require(tuple(raw_bytes(key, 48, "successor key") for key in successor["keys"]) == current_keys and raw_bytes(successor["committee_root"], 32, "successor root") == root, "successor generation keys/root mismatch")
-        require(uint(successor["start_height"], "successor start") == boundary.height + 1 and uint(successor["deadline_ms"], "successor deadline") == current_deadline, "successor generation start/deadline mismatch")
+    # Sumeragi §1.8. The Global kind and index are five zero bytes. The
+    # compiled minter verifies the QC under the resulting instance.
+    require(instance == h_iroha(b"sumeragi/instance", network, source["chain_id"].encode("utf-8"), bytes(5)),
+            "wrong Global consensus instance for this chain and network")
+    # The same initial trust window applies to a standalone checkpoint and to
+    # the predecessor of a handoff. A supplied deadline alone is not a pin.
+    require("end" in pin and pin["end"] is None, "the original pin must precede generation closure")
+    causes = ("genesis",) if generation == 1 else ("heartbeat", "key_change", "resync")
+    require(any(pin.get("cause") == {"cause": cause, "detail": None} for cause in causes)
+            and (generation == 1) == (start == 1), "invalid initial generation cause or start")
+    start_time = uint(pin.get("start_timestamp_ms"), "initial start timestamp")
+    validity = uint(pin.get("validity_ms"), "initial validity")
+    require(start_time <= certificates[0].parsed.timestamp_ms and 1 <= validity <= MAX_VALIDITY_MS, "invalid initial generation time or validity")
+    require(until_ms == min(U64_MAX, start_time + validity), "initial deadline differs from its start and validity")
     latch = None
     if roles == ROLES:
         require("destination_latch" in source, "heartbeat export requires explicit destination latch certificate")
@@ -206,6 +214,34 @@ def decode_bundle(source: dict[str, Any]) -> Bundle:
         require(((parsed.timestamp_ms + 999) // 1000) * 1000 <= until_ms, "conflict replay must remain within original deadline")
         require(checkpoint_id(header) != checkpoint_id(normal.header), "conflicting checkpoint id must differ")
         latch = Certificate("malicious_test_v1", raw_bytes(row["aggregate_signature"], 96, "malicious test signature"), qc, header, parsed, committee)
+    if len(certificates) == 3:
+        # Both native exporters include the last block before the handoff,
+        # the outgoing generation's end and the original successor record.
+        records = source.get("generations")
+        require(isinstance(records, list) and len(records) == 2, "original ended and successor generation records required")
+        ended, successor = records
+        require(isinstance(ended, dict) and isinstance(successor, dict), "generation records required")
+        require(ended.get("cause") == pin["cause"], "ended generation cause differs from the pin")
+        require(successor.get("cause") == {"cause": roles[1], "detail": None}, "successor cause differs from the certified transition")
+        require(uint(ended.get("start_timestamp_ms"), "ended start timestamp") == start_time and uint(ended.get("validity_ms"), "ended validity") == validity, "ended generation time or validity mismatch")
+        boundary = certificates[1].parsed
+        require(boundary.height == certificates[0].parsed.height + 1, "missing predecessor before handoff")
+        if roles == ROLES:
+            beat = source.get("heartbeat")
+            require("transition" not in source and isinstance(beat, dict), "heartbeat metadata required")
+            require(uint(beat.get("height"), "heartbeat height") == boundary.height, "heartbeat height mismatch")
+            require(bool(raw_bytes(beat.get("signed_block_wire"), None, "heartbeat block")), "original heartbeat block required")
+        require(uint(ended["generation"], "ended generation") == generation, "ended generation mismatch")
+        require(uint(ended["start_height"], "ended start") == start and uint(ended["deadline_ms"], "ended deadline") == until_ms, "ended generation pin mismatch")
+        require(tuple(raw_bytes(key, 48, "ended key") for key in ended["keys"]) == keys and raw_bytes(ended["committee_root"], 32, "ended root") == ton.committee_root(keys).to_bytes(32, "big"), "ended generation keys/root mismatch")
+        end = ended.get("end")
+        require(isinstance(end, dict) and "end" in successor and successor["end"] is None, "one closed generation followed by one open successor required")
+        require(uint(end.get("end_height"), "end height") == boundary.height and uint(end.get("end_timestamp_ms"), "end time") == boundary.timestamp_ms, "generation end mismatch")
+        require(raw_bytes(end.get("next_committee_root"), 32, "handoff root") == root and uint(end.get("successor_validity_ms"), "handoff validity") == boundary.validity_ms, "handoff root or validity mismatch")
+        require(uint(successor["generation"], "successor generation") == current_generation, "successor generation mismatch")
+        require(tuple(raw_bytes(key, 48, "successor key") for key in successor["keys"]) == current_keys and raw_bytes(successor["committee_root"], 32, "successor root") == root, "successor generation keys/root mismatch")
+        require(uint(successor["start_height"], "successor start") == boundary.height + 1 and uint(successor["deadline_ms"], "successor deadline") == current_deadline, "successor generation start/deadline mismatch")
+        require(uint(successor.get("start_timestamp_ms"), "successor timestamp") == boundary.timestamp_ms and uint(successor.get("validity_ms"), "successor validity") == boundary.validity_ms, "successor generation time or validity mismatch")
     return Bundle(network, instance, keys, generation, start, until_ms, tuple(certificates), latch)
 
 
@@ -281,7 +317,7 @@ get fun `test {TEST_NAME}`() {{
     val storage = canonicalStorage({int.from_bytes(bundle.network, 'big')}, {int.from_bytes(bundle.instance, 'big')}, 1, TEST_MAX_SUPPLY, pin, keys);
     val (minter, deployed) = deployWithInit(storage, deployer, REPLAY_VALUE);
     expect(deployed).toHaveSuccessfulDeploy({{ to: minter.address }});
-    val env: Env = {{ minter, deployer, networkId: {int.from_bytes(bundle.network, 'big')}, instance: {int.from_bytes(bundle.instance, 'big')}, generation: {bundle.generation}, committee: {{ keys, secrets: [] }} }};
+    val env: Env = {{ minter, deployer, networkId: {int.from_bytes(bundle.network, 'big')}, instance: {int.from_bytes(bundle.instance, 'big')}, generation: {bundle.generation}, committee: {{ keys, secrets: [] }}, profile: mainnetProfile() }};
     expect(minter.address).toEqual(SccpTairaXorMinter.fromStorage(storage).address);
     liveNoMonetaryEffect(env, false);
     expect(minter.getSccpState().initialRoot).toEqual({root});
@@ -383,7 +419,7 @@ get fun `test {LATCH_TEST_NAME}`() {{
     val storage = canonicalStorage({int.from_bytes(bundle.network, 'big')}, {int.from_bytes(bundle.instance, 'big')}, 1, TEST_MAX_SUPPLY, pin, keys);
     val (minter, deployed) = deployWithInit(storage, deployer, REPLAY_VALUE);
     expect(deployed).toHaveSuccessfulDeploy({{ to: minter.address }});
-    val env: Env = {{ minter, deployer, networkId: {int.from_bytes(bundle.network, 'big')}, instance: {int.from_bytes(bundle.instance, 'big')}, generation: {bundle.generation}, committee: {{ keys, secrets: [] }} }};
+    val env: Env = {{ minter, deployer, networkId: {int.from_bytes(bundle.network, 'big')}, instance: {int.from_bytes(bundle.instance, 'big')}, generation: {bundle.generation}, committee: {{ keys, secrets: [] }}, profile: mainnetProfile() }};
     expect(minter.address).toEqual(SccpTairaXorMinter.fromStorage(storage).address);
     val original = {certificate_expression(normal)};
     val accepted = sendCheckpoint(env, deployer, original, null, REPLAY_VALUE);

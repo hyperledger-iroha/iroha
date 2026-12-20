@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(parent.beacon, ParentBeacon::Pq(seeds));
         let certificate = original.block().commit_certificate().unwrap().clone();
         let (projected, header) =
-            CheckedFrameProjection::from_original_certificate(original, certificate);
+            CheckedFrameProjection::from_original_certificate(original, certificate).unwrap();
         drop(header);
         assert_eq!(projected.borrowed(None).parent, parent);
         let [boundary, successor] = chain.certify_pq_boundary(&draw, Some(4));
@@ -444,7 +444,7 @@ impl CheckedFrameProjection {
             ));
         }
         let certificate = certificate.clone();
-        Ok(Self::from_original_certificate(original, certificate).0)
+        Self::from_original_certificate(original, certificate).map(|(frame, _)| frame)
     }
 
     /// Move a State-authenticated original into the same closed query projection.
@@ -481,13 +481,13 @@ impl CheckedFrameProjection {
                     }
                 })
             })?;
-        Ok(Self::from_original_certificate(original, certificate))
+        Self::from_original_certificate(original, certificate)
     }
 
     fn from_original_certificate(
         original: CommittedBlock,
         certificate: CommitCertificate,
-    ) -> (Self, Option<PrefixHeader>) {
+    ) -> Result<(Self, Option<PrefixHeader>), ExecutionAttemptError<ChainReadError>> {
         let source_header = original.block.header();
         let iroha_hash = original.block_hash();
         // Both readers must project the exact control before moving the header.
@@ -514,6 +514,7 @@ impl CheckedFrameProjection {
         // The common successor/signature predicates need none of these full-body fields.
         // Their source-bound C1-C5 relations already ran before this private conversion.
         drop((block, execution, native_lanes));
+        query_reader::check_schedule_backing(&schedule)?;
         let frame = Self {
             source_header,
             iroha_hash,
@@ -528,7 +529,7 @@ impl CheckedFrameProjection {
             beacon,
             certificate,
         };
-        (frame, header)
+        Ok((frame, header))
     }
 
     pub(super) fn borrowed<'a>(&'a self, header: Option<&'a PrefixHeader>) -> CheckedFrameRef<'a> {

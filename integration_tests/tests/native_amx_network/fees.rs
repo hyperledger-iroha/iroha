@@ -1,13 +1,15 @@
 //! Reconcile every paid carrier with authenticated fee-account balances and burned supply.
 
 use super::*;
-use iroha::client::{
-    canonical_network_request_signature_message, canonical_request_account_header_value,
-    canonical_request_signature_header_value,
-};
+use iroha::query::QueryError;
 use iroha_data_model::{
-    asset::AssetValue, block::consensus::NexusFeeSettlementV1, nexus::FeeDebitSource,
-    query::asset::FindAssetDefinitionById,
+    asset::AssetValue,
+    block::consensus::NexusFeeSettlementV1,
+    isi::sumeragi_amx::PrepareAmxV1,
+    nexus::FeeDebitSource,
+    query::{asset::FindAssetDefinitionById, error::QueryExecutionFail},
+    sumeragi_amx::AmxRecordV1,
+    transaction::Executable,
 };
 use iroha_torii_shared::resource_names_state::{
     NATIVE_RESOURCE_NAMES_STATE_MAX_BYTES_V1, NATIVE_RESOURCE_NAMES_STATE_ROUTE_PREFIX_V1,
@@ -26,26 +28,62 @@ pub enum FeeCut {
     Advanced { observed: u64 },
 }
 
+// Singular QueryError::Http retains the validated envelope, but no HTTP headers.
+// Match the SDK's native payment reader and Torii's one-second capacity backoff.
+// Each invocation signs a fresh query nonce. The enclosing audit bounds all I/O.
+async fn read_definition_until<T, F, Fut>(deadline: tokio::time::Instant, mut read: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = iroha::client::QueryResult<T>>,
+{
+    loop {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "fee definition read deadline elapsed"
+        );
+        match read().await {
+            Err(error)
+                if matches!(
+                    &error,
+                    QueryError::Http { status, code, message }
+                        if *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                            && code == "query_validation_failed"
+                            && *message == QueryExecutionFail::CapacityLimit.to_string()
+                ) =>
+            {
+                let wake = tokio::time::Instant::now() + Duration::from_secs(1);
+                if wake >= deadline {
+                    return Err(error.into());
+                }
+                tokio::time::sleep_until(wake).await;
+            }
+            result => return Ok(result?),
+        }
+    }
+}
+
 pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> Result<FeeCut> {
     ensure!(
         (2..=128).contains(&height),
         "fee audit exceeded the fixture's finite history bound"
     );
     Box::pin(tokio::time::timeout_at(deadline, async {
-        // The ordinary query supplies only an original value. It becomes evidence only
-        // after its exact canonical preimage matches the independently authenticated cut.
-        let definition = root
-            .client(&genesis_key(root.index))
-            .account_client()
-            .query_single(FindAssetDefinitionById::new(fee_asset()))
-            .await?;
-        let cut = world_cut(root).await?;
+        let cut = world_cut(root, height).await?;
         let observed = cut.attestation.body.finality_proof.block_header.height().get();
         ensure!(
             observed >= height && observed <= 128,
             "fee audit root {} requires the exact quiescent certified tip: expected {height}, observed {observed}",
             root.index
         );
+        // Acquire the preimage next to its cut, after waiting for applied State
+        // and before the potentially long finality walk. Only an exact match
+        // against the independently authenticated World is evidence.
+        let reader = root
+            .client(&genesis_key(root.index))
+            .with_request_deadline(deadline.into_std())?;
+        let definition = read_definition_until(deadline, || {
+            reader.account_client().query_single(FindAssetDefinitionById::new(fee_asset()))
+        }).await?;
         let mut verifier = root.verifier()?;
         let mut balances = BTreeMap::from([
             (
@@ -68,6 +106,8 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
         };
         let mut burned = Quantity::zero();
         let mut tip = None;
+        let mut prepared = None;
+        let mut settled = None;
         for next in verifier.authenticated_height().unwrap_or(0) + 1..=observed {
             let proof = if next == observed {
                 cut.attestation.body.finality_proof.clone()
@@ -77,6 +117,8 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
             };
             let block = verifier.verify(&proof)?;
             if next > 1 {
+                ensure!(block.block().network_entrypoints().next().is_some(),
+                    "unexpected empty block in the paid exchange");
                 for (index, input) in block.block().network_entrypoints().enumerate() {
                     let TransactionEntrypoint::External(signed) = input else {
                         return Err(eyre!(
@@ -89,6 +131,25 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
                     );
                     let original = proofs::evidence(block.block(), index.try_into()?)?;
                     block.verify_transaction_execution(&root.network.network_id(), &original)?;
+                    // A late carrier may arrive between the first observed settlement
+                    // and this final cut. Count only executed phases, but charge every
+                    // carrier's fee below, including any rejected retry.
+                    if root.index != 0 && original.output.result().is_ok()
+                        && let Executable::Instructions(instructions) = signed.instructions()
+                    {
+                        for instruction in instructions {
+                            if let Some(prepare) = instruction.as_any().downcast_ref::<PrepareAmxV1>() {
+                                ensure!(prepared.is_none(), "duplicate successful bank Prepare");
+                                prepared = Some(prepare.transaction.id()?);
+                            } else if let Some(settle) = instruction.as_any().downcast_ref::<SettleAmxV1>() {
+                                ensure!(settled.is_none(), "duplicate successful bank Settle");
+                                let AmxRecordV1::Decision(decision) = &settle.decision.record else {
+                                    return Err(eyre!("bank settlement has no Decision"));
+                                };
+                                settled = Some((decision.tx, decision.outcome));
+                            }
+                        }
+                    }
                     let fee = original
                         .output
                         .result()
@@ -102,6 +163,8 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
                         fee.fee_asset_id == fee_asset()
                             && fee.dataspace_id == root.scope.dataspace_id()
                             && fee.settlement == NexusFeeSettlementV1::Burn
+                            && !fee.fee_amount.is_zero()
+                            && fee.debit_source == FeeDebitSource::Account(signed.authority().clone())
                     );
                     let FeeDebitSource::Account(owner) = &fee.debit_source else {
                         return Err(eyre!("fixture unexpectedly charged a sponsor vault"));
@@ -127,8 +190,7 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
         );
         if observed > height {
             // This verified successor may have consumed an already-authorized relay
-            // carrier after status polling selected the prior cut. The definition
-            // query may precede that cut, so it is not used as a monetary preimage.
+            // carrier after status polling selected the prior cut.
             // A later exact audit rechecks the entire history, supply and balances.
             return Ok(FeeCut::Advanced { observed });
         }
@@ -142,6 +204,7 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
         } else {
             AssetBalanceScope::Dataspace(DATASPACES[root.index - 1])
         };
+        let mut accounts = Vec::new();
         for (owner, amount) in balances {
             let asset = AssetId::with_scope(fee_asset(), owner, scope);
             if amount.is_zero() {
@@ -149,7 +212,35 @@ pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> 
             } else {
                 world.verify_table_value("world.assets", &asset, &AssetValue::new(amount))?;
             }
+            accounts.push(asset);
         }
+        if let Some(bank) = root.index.checked_sub(1) {
+            let principal = read_definition_until(deadline, || {
+                reader.account_client().query_single(FindAssetDefinitionById::new(currency(bank)))
+            }).await?;
+            world.verify_table_value("world.asset_definitions", &currency(bank), &principal)?;
+            ensure!(principal.total_quantity() == &Quantity::from(PRINCIPAL),
+                "bank principal supply changed during settlement");
+            // A silent participant can hold Abort before Prepare. The read-role
+            // fixture has neither phase. Commit always needs its exact Prepare.
+            let moved = match (prepared, settled) {
+                (None, None) => 0,
+                (p, Some((tx, AmxOutcomeV1::Abort))) if p.is_none_or(|id| id == tx) => 0,
+                (Some(id), Some((tx, AmxOutcomeV1::Commit))) if id == tx => LEG_AMOUNTS[bank],
+                _ => return Err(eyre!("bank phases do not close the same obligation")),
+            };
+            for (owner, units) in [(payer(bank), PRINCIPAL - moved), (payer(1 - bank), moved)] {
+                let asset = AssetId::with_scope(currency(bank), account(&owner), scope);
+                if units == 0 {
+                    world.verify_asset_absent(&asset)?;
+                } else {
+                    world.verify_table_value("world.assets", &asset, &AssetValue::new(Quantity::from(units)))?;
+                }
+                accounts.push(asset);
+            }
+        }
+        // No residual custody or extra holder may accompany the authenticated balances.
+        world.verify_table_keys_within("world.assets", &accounts)?;
         Ok(FeeCut::Exact)
     }))
     .await
@@ -173,19 +264,53 @@ const WORLD_CUT_READ_BOUND: Duration = Duration::from_secs(60);
 // refused, inside one finite bound. Every attempt is a fresh signed request
 // with its own nonce and challenge, and every cut is verified independently of
 // the peer that served it.
-pub async fn world_cut(root: &Root) -> Result<NativeResourceNamesStateV1> {
-    let deadline = tokio::time::Instant::now() + WORLD_CUT_READ_BOUND;
+/// Read a challenged World cut at or beyond the requested height.
+/// Callers independently authenticate the selected cut against signed genesis.
+pub async fn world_cut(root: &Root, minimum_height: u64) -> Result<NativeResourceNamesStateV1> {
     let validators = root
         .network
         .validators()
         .iter()
         .chain(root.network.committee_validators())
         .collect::<Vec<_>>();
-    ensure!(!validators.is_empty(), "fee World cut needs a validator");
+    let cut = read_world_cut(validators.len(), minimum_height, |index| {
+        world_cut_once(root, validators[index])
+    })
+    .await?;
+    Ok(*cut)
+}
+
+// Committed block status can lead applied State publication on any peer. A
+// lower attested height only schedules a fresh read. Callers must independently
+// verify the selected cut and decide whether a newer height is admissible.
+async fn read_world_cut<T, F, Fut>(validators: usize, minimum_height: u64, mut read: F) -> Result<T>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<WorldCutReadV1<T>>>,
+{
+    use tokio::time::{Instant, timeout_at};
+    ensure!(validators != 0, "fee World cut needs a validator");
+    let deadline = Instant::now() + WORLD_CUT_READ_BOUND;
+    let unavailable = |reason: &str| {
+        eyre!(
+            "fee World cut unavailable at or above height {minimum_height} within {WORLD_CUT_READ_BOUND:?}: {reason}"
+        )
+    };
     let mut next = 0_usize;
+    let mut last = "no completed read".to_owned();
     loop {
-        let (refusal, retry_after) = match world_cut_once(root, validators[next]).await {
-            Ok(WorldCutReadV1::Cut(cut)) => return Ok(*cut),
+        ensure!(Instant::now() < deadline, unavailable(&last));
+        let result = timeout_at(deadline, read(next))
+            .await
+            .map_err(|_| unavailable(&last))?;
+        let (reason, retry_after) = match result {
+            Ok(WorldCutReadV1::Cut { height, value }) => {
+                if height >= minimum_height {
+                    ensure!(Instant::now() < deadline, unavailable("late World cut"));
+                    return Ok(value);
+                }
+                (format!("applied State at height {height}"), None)
+            }
             Ok(WorldCutReadV1::Busy {
                 status,
                 retry_after,
@@ -200,7 +325,8 @@ pub async fn world_cut(root: &Root) -> Result<NativeResourceNamesStateV1> {
             }
             Err(error) => return Err(error),
         };
-        next = (next + 1) % validators.len();
+        last = reason;
+        next = (next + 1) % validators;
         let wait = if next == 0 {
             retry_after
                 .unwrap_or(Duration::from_secs(1))
@@ -208,16 +334,16 @@ pub async fn world_cut(root: &Root) -> Result<NativeResourceNamesStateV1> {
         } else {
             Duration::ZERO
         };
-        ensure!(
-            tokio::time::Instant::now() + wait < deadline,
-            "fee World cut unavailable: {refusal} from every validator until the end of {WORLD_CUT_READ_BOUND:?}"
-        );
+        ensure!(Instant::now() + wait < deadline, unavailable(&last));
         tokio::time::sleep(wait).await;
     }
 }
 
-enum WorldCutReadV1 {
-    Cut(Box<NativeResourceNamesStateV1>),
+enum WorldCutReadV1<T> {
+    Cut {
+        height: u64,
+        value: T,
+    },
     /// A transient capacity or cut-capture refusal, with its `Retry-After` hint.
     Busy {
         status: reqwest::StatusCode,
@@ -228,7 +354,7 @@ enum WorldCutReadV1 {
 async fn world_cut_once(
     root: &Root,
     peer: &iroha_test_network::NetworkPeer,
-) -> Result<WorldCutReadV1> {
+) -> Result<WorldCutReadV1<Box<NativeResourceNamesStateV1>>> {
     static NONCE: AtomicU64 = AtomicU64::new(0);
     let nonce = format!("amx-fee-audit-{}", NONCE.fetch_add(1, Ordering::Relaxed));
     let challenge: [u8; 32] = Sha256::digest(nonce.as_bytes()).into();
@@ -238,36 +364,17 @@ async fn world_cut_once(
         peer.torii_url().trim_end_matches('/')
     )
     .parse()?;
-    let timestamp = now_ms()?;
-    let key = genesis_key(root.index);
-    let message = canonical_network_request_signature_message(
+    let request = fixture::signed_proof_request(
         &root.network.network_id(),
-        &reqwest::Method::GET,
-        &url,
-        &[],
-        timestamp,
+        &genesis_key(root.index),
+        reqwest::Method::GET,
+        url,
+        Vec::new(),
         &nonce,
     )?;
-    let signature = iroha_crypto::Signature::new(key.private_key(), &message);
     let mut response = root
-        .authenticate_http(
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?
-                .get(url),
-        )
-        .header("Accept", "application/x-norito")
+        .authenticate_http(request)
         .header("X-Iroha-Finality-Challenge", challenge_hex)
-        .header(
-            "x-iroha-account",
-            canonical_request_account_header_value(&account(&key))?,
-        )
-        .header(
-            "x-iroha-signature",
-            canonical_request_signature_header_value(&signature)?,
-        )
-        .header("x-iroha-timestamp-ms", timestamp.to_string())
-        .header("x-iroha-nonce", nonce)
         .timeout(Duration::from_secs(30))
         .send()
         .await?;
@@ -314,5 +421,172 @@ async fn world_cut_once(
             && cut.attestation.body.network_id == root.network.network_id()
     );
     cut.attestation.verify(root.scope.into())?;
-    Ok(WorldCutReadV1::Cut(Box::new(cut)))
+    Ok(WorldCutReadV1::Cut {
+        height: cut
+            .attestation
+            .body
+            .finality_proof
+            .block_header
+            .height()
+            .get(),
+        value: Box::new(cut),
+    })
+}
+
+#[cfg(test)]
+mod definition_tests {
+    use super::*;
+    use reqwest::StatusCode;
+    use std::future::ready;
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn world_cut_skips_lagging_state_and_preserves_exact_or_newer_height() {
+        for height in [4, 5] {
+            let mut peers = Vec::new();
+            let selected = read_world_cut(3, 4, |peer| {
+                peers.push(peer);
+                ready(Ok(match peer {
+                    0 => WorldCutReadV1::Cut {
+                        height: 3,
+                        value: 3,
+                    },
+                    1 => WorldCutReadV1::Busy {
+                        status: StatusCode::TOO_MANY_REQUESTS,
+                        retry_after: Some(Duration::from_secs(5)),
+                    },
+                    _ => WorldCutReadV1::Cut {
+                        height,
+                        value: height,
+                    },
+                }))
+            })
+            .await
+            .unwrap();
+            assert_eq!(peers, [0, 1, 2]);
+            assert_eq!(selected, height);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn world_cut_lag_cannot_renew_the_deadline_for_an_inflight_read() {
+        let start = Instant::now();
+        let mut reads = 0;
+        let error = read_world_cut(1, 4, |_| {
+            reads += 1;
+            let first = reads == 1;
+            async move {
+                if !first {
+                    tokio::time::sleep(WORLD_CUT_READ_BOUND).await;
+                }
+                Ok(WorldCutReadV1::Cut {
+                    height: if first { 3 } else { 4 },
+                    value: (),
+                })
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("applied State at height 3"));
+        assert_eq!(reads, 2);
+        assert_eq!(start.elapsed(), WORLD_CUT_READ_BOUND);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn world_cut_refuses_late_success_and_propagates_invalid_attestation() {
+        let start = Instant::now();
+        let late = read_world_cut(1, 4, |_| async {
+            tokio::time::sleep_until(start + WORLD_CUT_READ_BOUND).await;
+            Ok(WorldCutReadV1::Cut {
+                height: 4,
+                value: (),
+            })
+        })
+        .await;
+        assert!(late.is_err());
+        let mut once = Some(eyre!("invalid attestation"));
+        let error = read_world_cut(2, 4, |_| {
+            ready(Err::<WorldCutReadV1<()>, _>(
+                once.take().expect("retried an invalid cut"),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "invalid attestation");
+    }
+
+    fn capacity() -> QueryError {
+        QueryError::Http {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "query_validation_failed".into(),
+            message: QueryExecutionFail::CapacityLimit.to_string(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exact_capacity_retries_only_the_value_read() {
+        let start = Instant::now();
+        let mut reads = [Err(capacity()), Ok(17_u32)].into_iter();
+        let value = read_definition_until(start + Duration::from_secs(2), || {
+            ready(reads.next().expect("unexpected extra read"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(value, 17);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn capacity_cannot_renew_the_fee_audit_deadline() {
+        let start = Instant::now();
+        let mut reads = 0;
+        let error = read_definition_until(start + Duration::from_secs(2), || {
+            reads += 1;
+            assert!(reads <= 2);
+            ready(Err::<(), _>(capacity()))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<QueryError>(),
+            Some(QueryError::Http { .. })
+        ));
+        assert_eq!(reads, 2);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_refusals_and_untyped_capacity_text_are_terminal() {
+        let busy = QueryExecutionFail::CapacityLimit.to_string();
+        for error in [
+            QueryError::Http {
+                status: StatusCode::FORBIDDEN,
+                code: "query_validation_failed".into(),
+                message: busy.clone(),
+            },
+            QueryError::Http {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "proof_rate_limited".into(),
+                message: busy,
+            },
+            QueryError::Http {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "query_validation_failed".into(),
+                message: "permanent validation failure".into(),
+            },
+            QueryError::Other(eyre!(capacity().to_string())),
+        ] {
+            let start = Instant::now();
+            let mut once = Some(error);
+            let result = read_definition_until(start + Duration::from_secs(2), || {
+                ready(Err::<(), _>(
+                    once.take().expect("terminal refusal was retried"),
+                ))
+            })
+            .await;
+            assert!(result.is_err());
+            assert!(once.is_none());
+            assert_eq!(start.elapsed(), Duration::ZERO);
+        }
+    }
 }

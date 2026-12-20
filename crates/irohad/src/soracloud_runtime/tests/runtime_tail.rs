@@ -2,7 +2,7 @@ use ivm::error::VmErrorRef;
 const INROU_HEALTH_SERVER_PY: &str = include_str!("fixtures/inrou_health_server.py");
 
 #[test]
-fn probe_hosted_http_health_accepts_paths_without_a_leading_slash() -> Result<()> {
+fn probe_hosted_http_health_requires_the_admitted_absolute_path() -> Result<()> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
     let handle = std::thread::spawn(move || {
@@ -28,7 +28,13 @@ fn probe_hosted_http_health_accepts_paths_without_a_leading_slash() -> Result<()
             let _ = std::io::Write::write_all(&mut stream, body);
         }
     });
-    probe_hosted_http_health(&format!("http://{address}"), Some("healthz"))?;
+    let origin = format!("http://{address}");
+    assert_report_contains(
+        &probe_hosted_http_health(&origin, Some("healthz"))
+            .expect_err("a relative health path cannot be admitted"),
+        "absolute healthcheck path",
+    );
+    probe_hosted_http_health(&origin, Some("/healthz"))?;
     handle.join().expect("fixture thread should complete");
     Ok(())
 }

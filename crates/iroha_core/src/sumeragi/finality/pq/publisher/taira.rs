@@ -39,6 +39,7 @@ impl TairaSeats {
             return Err(PqPublisherErrorV1::Transition);
         }
         let binding = norito::encode_canonical(&(
+            verifier.taira_encoding_boundary().copied(),
             cut,
             result,
             keys.to_vec(),

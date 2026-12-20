@@ -107,7 +107,7 @@ where
                         profiles
                             .ton_for(network)
                             .ok_or(SccpLcError::UnsupportedNetwork(network))?,
-                        view,
+                        view.consensus_set(network, installed.head.latest_set_id),
                         &installed,
                         memory,
                     )? <= now
@@ -123,6 +123,9 @@ where
     };
     let mut result = bootstrap_into(profiles, network, params, decoded, now, memory, output)?;
     if let Some(installed) = aged {
+        if installed.params.checkpoint_stride != params.checkpoint_stride {
+            return Err(SccpLcError::CheckpointStrideChangeRequiresFreeze.into());
+        }
         result.purge = SccpLcPurgeV1::KeepStored;
         let supersession = match network {
             SccpNetworkV1::EthereumMainnet => {
@@ -143,9 +146,14 @@ where
     for checkpoint in output.checkpoints() {
         let height = checkpoint.data.source_height;
         if let Some(stored) = view.checkpoint(network, height) {
-            let survives = result.purge == SccpLcPurgeV1::KeepStored
-                || stored.origin == SccpLcCheckpointOriginV1::Parliament;
-            if survives && !state::same_checkpoint_block(&stored.data, &checkpoint.data) {
+            // A permanent pin includes the presence or absence of its optional root.
+            let conflict = if stored.origin == SccpLcCheckpointOriginV1::Parliament {
+                stored.data != checkpoint.data
+            } else {
+                result.purge == SccpLcPurgeV1::KeepStored
+                    && !state::same_checkpoint_block(&stored.data, &checkpoint.data)
+            };
+            if conflict {
                 return Err(
                     SccpLcError::ConflictsWithStoredData(SccpLcConflictV1::Checkpoint {
                         source_height: height,

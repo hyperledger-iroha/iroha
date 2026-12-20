@@ -78,34 +78,35 @@ fn baseline_host_profile_is_the_frozen_engine_descriptor() {
 }
 
 #[test]
-fn baseline_parameter_identity_is_independent_of_current_validator_key_defaults() {
+fn baseline_parameter_identity_survives_fresh_consensus_key_defaults() {
     use iroha_crypto::Algorithm;
     use iroha_data_model::parameter::system::Parameters;
 
-    let catalog = release_catalog().expect("release catalog");
-    let initial = catalog
+    let catalog = release_catalog().expect("catalog");
+    let (id, parameter) = catalog
         .baseline_definitions
         .iter()
         .find_map(|id| match &catalog.definitions[id] {
             DefinitionDescriptorV1::Parameter(parameter)
                 if parameter.name == "iroha.parameters.v1" =>
             {
-                Some(&parameter.initial)
+                Some((id, parameter))
             }
             _ => None,
         })
-        .expect("foundation parameter definition");
-    let frozen: Parameters = norito::decode_canonical(initial).expect("canonical parameters");
+        .expect("the baseline owns the chain parameters");
     assert_eq!(
-        frozen.sumeragi.key_allowed_algorithms,
+        id.to_string(),
+        "5799e910327dea79fc74719e5a193d4aa5ca223ccbe534fb149c0a730d789fbf"
+    );
+    let initial: Parameters = norito::decode_canonical(&parameter.initial).unwrap();
+    assert_eq!(
+        initial.sumeragi.key_allowed_algorithms,
         [Algorithm::BlsNormal]
     );
-    let current = Parameters::default();
-    assert!(
-        current
-            .sumeragi
-            .key_allowed_algorithms
-            .contains(&Algorithm::MlDsa)
+    assert_eq!(
+        Parameters::default().sumeragi.key_allowed_algorithms,
+        [Algorithm::BlsNormal, Algorithm::MlDsa]
     );
 }
 
@@ -653,7 +654,16 @@ mod addition_tests {
             expected.extend([composition.host, composition.registry]);
             expected.extend(composition.addition.definitions());
         }
-        // Every native bundle that answers `iroha.custom` has one multisig registration successor.
+        // Include each successor compiled against the native bundles in this release.
+        for composition in catalog.sorafs_reliability_compositions.values() {
+            expected.extend(composition.definitions());
+        }
+        for composition in catalog.sccp_risk_compositions.values() {
+            expected.extend(composition.definitions());
+        }
+        for composition in catalog.padding_compositions.values() {
+            expected.extend(composition.definitions());
+        }
         for composition in catalog.multisig_registration_compositions.values() {
             expected.extend(composition.definitions());
         }
@@ -665,6 +675,7 @@ mod addition_tests {
         }
         // The typed committed parameters are published, never part of a founded selection.
         expected.extend(catalog.parameter_definitions());
+        expected.extend(catalog.sccp_verifiers().map(|(_, _, id)| id));
         // The keyed State profile publishes storage for the State-level owners it adopts, its
         // adoption kernel, its commitment profile and the State-row permission; a governed
         // change set selects them.
@@ -677,6 +688,11 @@ mod addition_tests {
         ] {
             expected.insert(descriptor.id().expect("keyed State identity"));
         }
+        expected.insert(
+            crate::runtime::soracloud_service_permission::descriptor()
+                .id()
+                .expect("Soracloud service permission identity"),
+        );
         // The content-publishing permission is published alone; a governed change set selects it.
         expected.insert(
             crate::runtime::content_publish_permission::descriptor()

@@ -483,6 +483,127 @@ fn a_carried_pulse_draws_its_generation_once_and_a_missing_pulse_is_not_due() {
 }
 
 #[test]
+fn sccp_rank_three_uses_the_exact_budget_and_positions_left_after_a_draw() {
+    use crate::smartcontracts::isi::sccp::{
+        governance_clock::SccpPassOwnerV1, keepalive, reconciliation_store,
+    };
+    use iroha_data_model::{
+        bridge::SccpNetworkV1,
+        parameter::{CustomParameter, GovernanceClockParametersV1},
+        sccp::reconciliation::SccpReconciliationStateV1,
+    };
+
+    #[derive(Default)]
+    struct Observed {
+        owner: SccpPassOwnerV1<()>,
+        positions: Vec<u32>,
+    }
+    impl ForeignPassOwnerV1 for Observed {
+        type Error = crate::state::StateBlockStartError<()>;
+        fn has_due_work(&self, state: &StateBlock<'_>) -> bool {
+            self.owner.has_due_work(state)
+        }
+        fn g2a_items(
+            &mut self,
+            state: &StateBlock<'_>,
+            limit: usize,
+        ) -> Result<Vec<GovernancePassItemV1>, Self::Error> {
+            assert_eq!(limit, 43 - 32);
+            self.owner.g2a_items(state, limit)
+        }
+        fn g3_items(
+            &mut self,
+            _: &StateBlock<'_>,
+        ) -> Result<Vec<GovernancePassItemV1>, Self::Error> {
+            panic!("the original budget was exhausted")
+        }
+        fn is_live(
+            &self,
+            state: &StateBlock<'_>,
+            item: GovernancePassItemV1,
+        ) -> Result<bool, Self::Error> {
+            self.owner.is_live(state, item)
+        }
+        fn apply(
+            &mut self,
+            state: &mut StateBlock<'_>,
+            item: GovernancePassItemV1,
+            at: GovernanceAnchorV1,
+        ) -> Result<(), Self::Error> {
+            self.owner.apply(state, item, at)?;
+            self.positions.push(at.position);
+            Ok(())
+        }
+    }
+    let mut driver = Driver::new(RiskTierV1::Standard, 40);
+    driver.qualify();
+    driver.register_initial();
+    let slot = driver.state.awaiting_slots()[0];
+    let now = driver.now_ms + 1_000;
+    let state = Rows::of(&driver, &Vec::new()).state_on_global_root();
+    crate::runtime::activate_additions_for_testing(&state.world, "iroha.sccp.risk.v1").unwrap();
+    let mut block = state.block(header(slot, now));
+    let clock = GovernanceClockParametersV1 {
+        governance_block_start_work_units: 43,
+        ..Default::default()
+    };
+    block
+        .world
+        .set_parameter_for_testing(Parameter::Custom(CustomParameter::new(
+            GovernanceClockParametersV1::parameter_id().clone(),
+            iroha_primitives::json::Json::try_new(&clock).unwrap(),
+        )))
+        .unwrap();
+    assert_eq!(keepalive::clock_parameters(&block.world), Ok(clock));
+    let network = SccpNetworkV1::EthereumMainnet;
+    let mut tx = block.transaction();
+    for revision in 1..=12 {
+        reconciliation_store::put(
+            &mut tx,
+            (network, revision),
+            SccpReconciliationStateV1 {
+                opened_at_ms: 1,
+                closes_at_ms: now,
+                forged_supply: 0,
+                settled_face: 0,
+                rho: None,
+            },
+        )
+        .unwrap();
+    }
+    tx.apply();
+    let mut foreign = Observed::default();
+    let mut unpositioned = 0;
+    let report = run_governance_pass(
+        &mut block,
+        Some(ParliamentPassInputsV1 {
+            pulse_at: |wanted| (wanted == slot).then(|| pulse(slot)),
+            parent_time_ms: None,
+        }),
+        &mut foreign,
+        |_| {
+            unpositioned += 1;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(unpositioned, 1);
+    assert_eq!(report.processed, 12);
+    assert_eq!(foreign.positions, (1..=11).collect::<Vec<_>>());
+    assert_eq!(pass_anchor(&report.receipts()[0]).position, 0);
+    // Without source finality each reached close reschedules. The next deadline is
+    // still due at its original time and is the only occurrence left for this block.
+    assert_eq!(
+        foreign.owner.g2a_items(&block, 11).unwrap(),
+        vec![GovernancePassItemV1::Reconciliation {
+            due_ms: now,
+            network,
+            revision: 12
+        }]
+    );
+}
+
+#[test]
 fn a_jury_ballot_runs_from_reflection_to_its_closure_in_world() {
     let (mut rows, mut height) = jury_in_deliberation();
     let id = rows.attempts[0].0;

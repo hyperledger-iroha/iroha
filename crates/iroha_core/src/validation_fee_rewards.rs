@@ -174,6 +174,14 @@ fn pending_key(
 ) -> Result<StatePath, Error> {
     state_key(binding, &format!("Pending/{period:020}"))
 }
+/// A closed calendar month without recorded service has no authorized payees.
+/// Its original proceeds remain reserved, outside the ordered conversion queue.
+fn unserved_key(
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    period: u64,
+) -> Result<StatePath, Error> {
+    state_key(binding, &format!("Unserved/{period:020}"))
+}
 fn service_key(
     binding: &ValidationFeeTreasuryPayoutBindingV1,
     period: u64,
@@ -232,6 +240,9 @@ fn first_pending(
         .ok_or_else(|| fail("malformed pending key"))?
         .parse::<u64>()
         .map_err(|_| fail("malformed pending period"))?;
+    if *key != pending_key(binding, period)? || earning_month(period)? != period {
+        return Err(fail("noncanonical pending reward key"));
+    }
     let amount: u64 = norito::decode_canonical(bytes)
         .map_err(|error| norito_decode_attempt_error(error, |error| fail(error.to_string())))
         .map_err(|error| stx.world.attempt_error_to_instruction_error(error))?;
@@ -239,6 +250,32 @@ fn first_pending(
         return Err(fail("zero pending credit must be pruned"));
     }
     Ok(Some((period, amount)))
+}
+
+/// Move at most one month per block, after the complete parent service capture.
+/// A later month can then convert without reading any older unserved records.
+fn retain_unserved_month(
+    stx: &mut StateTransaction<'_, '_>,
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+) -> Result<(), Error> {
+    let Some((period, amount)) = first_pending(stx, binding)? else {
+        return Ok(());
+    };
+    if period >= earning_month(stx.block_unix_timestamp_ms())?
+        || read_state(stx, binding)?.service_height != stx.block_height().saturating_sub(1)
+        || !service_weights(stx, binding, period)?.is_empty()
+    {
+        return Ok(());
+    }
+    let key = unserved_key(binding, period)?;
+    if stx.world.smart_contract_state.get(&key).is_some() {
+        return Err(fail("unserved reward month is duplicated"));
+    }
+    write(stx, key, &amount)?;
+    stx.world
+        .smart_contract_state
+        .remove(pending_key(binding, period)?);
+    Ok(())
 }
 fn active_bindings_at_height(
     stx: &StateTransaction<'_, '_>,
@@ -686,9 +723,10 @@ pub(crate) fn capture_fee_evidence(
 pub(crate) fn earning_month(timestamp_ms: u64) -> Result<u64, Error> {
     let utc = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp_ms) * 1_000_000)
         .map_err(|_| fail("block timestamp is outside calendar range"))?;
-    let local = utc.to_offset(
-        time::UtcOffset::from_hms(11, 0, 0).map_err(|_| fail("invalid Honiara offset"))?,
-    );
+    let offset = time::UtcOffset::from_hms(11, 0, 0).map_err(|_| fail("invalid Honiara offset"))?;
+    let local = utc
+        .checked_to_offset(offset)
+        .ok_or_else(|| fail("timestamp is outside the Honiara calendar range"))?;
     let start = time::Date::from_calendar_date(local.year(), local.month(), 1)
         .map_err(|_| fail("invalid billing month"))?
         .midnight()
@@ -706,6 +744,13 @@ pub(crate) fn credit_collected_fee(
 ) -> Result<(), TransactionRejectionReason> {
     if collected_minor == 0 {
         return Ok(());
+    }
+    if earning_month(earning_period_start_ms).map_err(|error| rejection(&error))?
+        != earning_period_start_ms
+    {
+        return Err(rejection(&fail(
+            "fee credit has a noncanonical earning month",
+        )));
     }
     crate::retail_fee::ensure_reward_history_open(&stx.world, earning_period_start_ms)
         .map_err(|error| string_attempt_instruction_error(stx, error))
@@ -728,7 +773,14 @@ pub(crate) fn credit_collected_fee(
     let binding = &binding;
     let result = (|| {
         let mut state = read_state(stx, binding)?;
-        let key = pending_key(binding, earning_period_start_ms)?;
+        // Idle-wallet catch-up can add more credits after a month has been
+        // classified. Keep the entire original month in one custody row.
+        let unserved = unserved_key(binding, earning_period_start_ms)?;
+        let key = if stx.world.smart_contract_state.get(&unserved).is_some() {
+            unserved
+        } else {
+            pending_key(binding, earning_period_start_ms)?
+        };
         let credit = read::<u64>(stx, &key)?
             .unwrap_or(0)
             .checked_add(collected_minor)
@@ -1059,18 +1111,55 @@ pub(crate) fn reserved_fee_custody(
     quantity(reserved, scale).map_err(Into::into)
 }
 
-/// Reconcile historical reward and retail frontier sources only during restoration.
+/// A committed block folds its authenticated parent, including an empty service
+/// roster. Select the parent's payout revision, since a new enactment becomes
+/// effective one block later and cannot price service retroactively. Check
+/// receipt retirement against the restored block itself, including undo.
+pub(crate) fn validate_service_height_at_cut(
+    world: &impl WorldReadOnly,
+    height: u64,
+) -> Result<(), ExecutionAttemptError<Error>> {
+    let parent = height.saturating_sub(1);
+    let active = crate::validation_fee::active_payout_binding_in_world_at_height(world, parent)
+        .map_err(|error| error.map_rejection(|error| fail(error.to_string())))?;
+    let (binding, expected) = match active {
+        Some(binding) => (binding, if parent > 1 { parent } else { 0 }),
+        None => {
+            // Compaction retains the parent's effective revision. Without one,
+            // the first enacted binding has not yet priced any service.
+            let Some(binding) = crate::validation_fee::retained_payout_custody_binding(world)
+                .map_err(|error| error.map_rejection(fail))?
+            else {
+                return Ok(());
+            };
+            (binding, 0)
+        }
+    };
+    let service =
+        read_from_world::<ValidationFeeRewardsState>(world, &state_key(&binding, "State")?)?
+            .unwrap_or_default()
+            .service_height;
+    if service != expected {
+        return Err(fail(format!(
+            "restored parent {parent} requires reward service height {expected}, got {service}"
+        ))
+        .into());
+    }
+    history::validate_cut(world, &binding, height)
+}
+
+/// Reconcile reward and retail history and report the latest retained right's height.
 pub(crate) fn validate_fee_reward_history(
     world: &impl WorldReadOnly,
-) -> Result<(), ExecutionAttemptError<Error>> {
+) -> Result<u64, ExecutionAttemptError<Error>> {
     crate::retail_fee::validate_reward_history_frontier(world)
         .map_err(|error| error.map_rejection(fail))?;
     if let Some(binding) = crate::validation_fee::retained_payout_custody_binding(world)
         .map_err(|error| error.map_rejection(fail))?
     {
-        reconciliation::validate(world, &binding)?;
+        return reconciliation::validate(world, &binding);
     }
-    Ok(())
+    Ok(0)
 }
 
 /// Check the two current custody balances against their additive indexed reserves.
@@ -1144,12 +1233,60 @@ pub(crate) fn ensure_reward_custody_debit(
     )
     .map_err(|error| stx.world.attempt_error_to_instruction_error(error))
 }
+/// Replay protection follows the original beneficiary through account recovery.
+/// Only the compacted count survives in the absence of hot claim receipts.
+#[derive(Debug, Clone, norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_core::validation_fee_rewards::BeneficiaryClaimSequence")]
+struct BeneficiaryClaimSequence {
+    beneficiary_id: AccountId,
+    next: u64,
+    compacted: u64,
+}
+
+fn claim_sequence_key(
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    original: &AccountId,
+) -> Result<StatePath, Error> {
+    state_key(
+        binding,
+        &format!(
+            "ClaimSequence/{}",
+            hex::encode(Hash::new(original.to_string().as_bytes()).as_ref())
+        ),
+    )
+}
+
+fn claim_sequence(
+    world: &impl WorldReadOnly,
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    original: &AccountId,
+) -> Result<BeneficiaryClaimSequence, ExecutionAttemptError<Error>> {
+    let key = claim_sequence_key(binding, original)?;
+    match read_from_world::<BeneficiaryClaimSequence>(world, &key)? {
+        None => Ok(BeneficiaryClaimSequence {
+            beneficiary_id: original.clone(),
+            next: 0,
+            compacted: 0,
+        }),
+        Some(sequence)
+            if sequence.beneficiary_id == *original
+                && sequence.next > 0
+                && sequence.compacted <= sequence.next =>
+        {
+            Ok(sequence)
+        }
+        Some(_) => Err(fail("noncanonical beneficiary claim sequence").into()),
+    }
+}
+
 /// One exact fee payment preflighted before any reward claim mutation.
 pub(crate) struct PreparedFeeRewardClaim {
     binding: ValidationFeeTreasuryPayoutBindingV1,
     plan: PublicLaneFeeRewardClaimV1,
     credit_key: StatePath,
     receipt_key: StatePath,
+    receipt_sequence: u64,
+    beneficiary_after: BeneficiaryClaimSequence,
     state_after: ValidationFeeRewardsState,
     amount_minor: u128,
 }
@@ -1211,6 +1348,7 @@ fn observed_fee_reward_claim(
         &source_asset,
         &quantity(balance, 9)?,
     )?;
+    let mut beneficiary_after = claim_sequence(world, &binding, &original)?;
     let plan = PublicLaneFeeRewardClaimV1 {
         lifecycle_seal: binding
             .lifecycle_seal()
@@ -1220,12 +1358,13 @@ fn observed_fee_reward_claim(
         source_asset,
         destination_asset: AssetId::new(binding.xor_asset_id.clone(), account.clone()),
         amount: quantity(amount_minor, 9)?,
-        expected_claim_sequence: state_after.next_claim,
+        expected_claim_sequence: beneficiary_after.next,
     };
     if !plan.has_canonical_shape(account) {
         return Err(fail("fee reward claim does not name canonical custody assets").into());
     }
-    let receipt_key = state_key(&binding, &format!("Claim/{}", state_after.next_claim))?;
+    let receipt_sequence = state_after.next_claim;
+    let receipt_key = state_key(&binding, &format!("Claim/{receipt_sequence}"))?;
     if world.smart_contract_state().get(&receipt_key).is_some() {
         return Err(fail("duplicate reward claim receipt").into());
     }
@@ -1237,11 +1376,17 @@ fn observed_fee_reward_claim(
         .next_claim
         .checked_add(1)
         .ok_or_else(|| fail("claim sequence exhausted"))?;
+    beneficiary_after.next = beneficiary_after
+        .next
+        .checked_add(1)
+        .ok_or_else(|| fail("beneficiary claim sequence exhausted"))?;
     Ok(Some(PreparedFeeRewardClaim {
         binding,
         plan,
         credit_key,
         receipt_key,
+        receipt_sequence,
+        beneficiary_after,
         state_after,
         amount_minor,
     }))
@@ -1275,13 +1420,15 @@ pub(crate) fn claim_fee_rewards(
         plan,
         credit_key,
         receipt_key,
+        receipt_sequence,
+        beneficiary_after,
         state_after,
         amount_minor,
     } = claim;
     let receipt = ValidationFeeRewardClaim {
         beneficiary_id: plan.beneficiary_id,
         beneficiary_revision: plan.beneficiary_revision,
-        sequence: plan.expected_claim_sequence,
+        sequence: receipt_sequence,
         account_id: plan.destination_asset.account().clone(),
         xor_minor: amount_minor,
         claimed_at_height: stx.block_height(),
@@ -1290,7 +1437,9 @@ pub(crate) fn claim_fee_rewards(
     };
     // All credit, sequence, custody and owner checks completed before the public
     // claim's first mutation. Failure here rejects the whole enclosing transaction.
+    let sequence_key = claim_sequence_key(&binding, &beneficiary_after.beneficiary_id)?;
     write(stx, receipt_key, &receipt)?;
+    write(stx, sequence_key, &beneficiary_after)?;
     stx.world.smart_contract_state.remove(credit_key);
     save_state(stx, &binding, &state_after)?;
     Transfer::<Asset, Quantity, iroha_data_model::account::Account>::asset_quantity(
@@ -1360,6 +1509,27 @@ pub(crate) fn process_finalized_service(
             "validation fee reward exposure capture failed: {error}"
         ))
     })?;
+    // Use the same parent cut as the stake weights. Later exits, account
+    // recovery and new tenures cannot reprice already authenticated service.
+    let mut commissions = BTreeMap::new();
+    for (lane, accounts) in &serviced_validators {
+        for account in accounts {
+            let key = (*lane, account.clone());
+            let record = block
+                .world
+                .public_lane_validators
+                .get_before_block(&key)
+                .ok_or_else(|| {
+                    crate::state::ExecutionOutputAttemptError::Owner(
+                        "missing serviced validator".into(),
+                    )
+                })?;
+            let terms = iroha_data_model::nexus::DelegationTerms::read(&record.metadata).map_err(
+                |reason| crate::state::ExecutionOutputAttemptError::Owner(reason.into()),
+            )?;
+            commissions.insert(key, terms.map_or(0, |terms| terms.commission_bps));
+        }
+    }
     let mut stx = block.try_transaction()?;
     let result = (|| -> Result<(), Error> {
         let period = earning_month(parent.timestamp_ms())?;
@@ -1385,12 +1555,18 @@ pub(crate) fn process_finalized_service(
             let accounts = serviced_validators.get(&owner_lane).into_iter().flatten();
             let mut snapshot = service_snapshot(&stx, &binding, period)?;
             for account in accounts {
-                let stakes = prior_stakes
+                let mut stakes = prior_stakes
                     .get(&(owner_lane, account.clone()))
                     .cloned()
                     .unwrap_or_default();
                 let original = beneficiary::root(&stx, &binding, account)?;
-                exposure::record_service(&mut stx, &binding, period, &original, stakes)?;
+                exposure::operator_stake_identity(&mut stakes, account, &original)?;
+                let rate = commissions
+                    .get(&(owner_lane, account.clone()))
+                    .ok_or_else(|| fail("missing authenticated validator commission"))?;
+                exposure::record_priced_service(
+                    &mut stx, &binding, period, &original, stakes, *rate,
+                )?;
                 let count = snapshot.service_blocks.entry(original).or_default();
                 *count = count
                     .checked_add(1)
@@ -1573,6 +1749,67 @@ mod tests {
         smart_contract::ContractAddress,
     };
     use iroha_model_base::{domain::DomainId, name::Name, topology::DataSpaceId};
+
+    #[test]
+    fn reward_restore_binds_journal_and_checkpoint_to_their_block() {
+        crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, policy| {
+            let (_, binding) = network_xor_claim_fixture(stx, policy);
+            let height = stx.block_height();
+            history::validate_cut(&stx.world, &binding, 0).unwrap();
+            seed_claim_credit(stx, &binding, &account(2), 200, 200);
+            signed_claim_all(stx, &binding, &account(2));
+            history::validate_cut(&stx.world, &binding, height).unwrap();
+            for other in [height - 1, height + 1] {
+                let err = history::validate_cut(&stx.world, &binding, other).unwrap_err();
+                assert!(err.to_string().contains("another block"), "{err}");
+            }
+            let key = state_key(&binding, "HistoryCheckpoint").unwrap();
+            for compacted in [height - 1, height, height + 1] {
+                let checkpoint = history::Checkpoint {
+                    height: compacted,
+                    archive_chain: (compacted > 0).then(|| Hash::new(b"previous reward archive")),
+                    ..Default::default()
+                };
+                write(stx, key.clone(), &checkpoint).unwrap();
+                assert_eq!(
+                    history::validate_cut(&stx.world, &binding, height).is_ok(),
+                    compacted < height,
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn service_clock_uses_parent_activation_and_rejects_skipped_or_stale_service() {
+        crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, _| {
+            let binding = active_bindings(stx).unwrap().remove(0);
+            // The fixture enacts at 20. Block 21 first uses the binding for
+            // conversions, while block 22 first folds service under it.
+            for height in [0, 1, 2, 20, 21] {
+                validate_service_height_at_cut(&stx.world, height).unwrap();
+            }
+            assert!(validate_service_height_at_cut(&stx.world, 22).is_err());
+            let mut state = read_state(stx, &binding).unwrap();
+            for (service, cut) in [(1, 2), (20, 22), (22, 22), (u64::MAX, 22)] {
+                state.service_height = service;
+                save_state(stx, &binding, &state).unwrap();
+                assert!(validate_service_height_at_cut(&stx.world, cut).is_err());
+            }
+            // Even an earlier height cannot represent service before activation.
+            state.service_height = 19;
+            save_state(stx, &binding, &state).unwrap();
+            assert!(validate_service_height_at_cut(&stx.world, 21).is_err());
+            assert!(validate_service_height_at_cut(&stx.world, 22).is_err());
+            state.service_height = 21;
+            save_state(stx, &binding, &state).unwrap();
+            assert!(validate_service_height_at_cut(&stx.world, 21).is_err());
+            validate_service_height_at_cut(&stx.world, 22).unwrap();
+            assert!(validate_service_height_at_cut(&stx.world, 23).is_err());
+            // A component reader without a ledger clock cannot infer that gap.
+            validate_fee_reward_history(&stx.world).unwrap();
+        });
+    }
+
     #[test]
     fn conversion_projection_keys_match_compiler_declared_map_storage() {
         let artifact = kotodama_lang::compiler::Compiler::new().compile_source(
@@ -1773,6 +2010,9 @@ mod tests {
         let october = 1_790_773_200_000;
         assert_eq!(earning_month(october).expect("month"), october);
         assert!(earning_month(october - 1).expect("previous") < october);
+        // Still representable in UTC, beyond the local calendar after +11.
+        let end = time::Date::MAX.with_hms(23, 59, 59).unwrap().assume_utc();
+        assert!(earning_month(u64::try_from(end.unix_timestamp()).unwrap() * 1_000).is_err());
     }
     #[test]
     fn conversion_reserves_once_preserves_earning_month_and_obeys_caps() {

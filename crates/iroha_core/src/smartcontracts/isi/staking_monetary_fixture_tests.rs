@@ -218,17 +218,17 @@ pub fn fixture_slash_plan(
             key.0 == lane && &key.1 == validator && public_lane_stake_share_matches_key(key, share)
         })
     {
-        exposure = exposure
-            .checked_add(&share.bonded)
-            .expect("fixture bonded exposure");
+        for (_, lot) in share.lots.range(..=offence_height) {
+            exposure = exposure.checked_add(lot).expect("fixture bonded exposure");
+        }
         for pending in share
             .pending_unbonds
             .values()
             .filter(|pending| offence_height <= pending.slashable_through_height)
         {
-            exposure = exposure
-                .checked_add(&pending.amount)
-                .expect("fixture pending exposure");
+            for (_, lot) in pending.lots.range(..=offence_height) {
+                exposure = exposure.checked_add(lot).expect("fixture pending exposure");
+            }
         }
     }
     fixture_transfer_plan(

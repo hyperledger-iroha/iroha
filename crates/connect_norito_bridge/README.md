@@ -320,6 +320,14 @@ Both C output buffers use `iroha_privacy_free_buffer`; failure publishes neither
 This signing preparation does not authenticate governance State or provide
 proving, paired-host transport, transaction submission, or release qualification.
 
+### Retail fee assessment markers
+
+The assessment carries a 50-byte account ID commitment. Multisig members
+stay in the controller, so adding members does not enlarge the encoded
+assessment. The bridge bounds the input JSON and the complete marker at
+4,096 bytes each. The 31-byte prefix leaves room for 2,032 canonical Norito
+bytes in lowercase hexadecimal. A refused C call clears both output fields.
+
 ## Native payments
 
 The C `connect_norito_native_payment_*_v1` functions and Kotlin/JVM

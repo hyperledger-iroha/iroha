@@ -28,6 +28,22 @@ def test_manual_workflow_runs_every_consumer_group():
     assert "matrix.group == 'network'" in job and "run: *prepare-local-data" in job
 
 
+def test_windows_packaging_tracks_the_candidate_and_its_imports():
+    workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
+    paths = workflow.split("\n  pull_request:\n    paths:\n", 1)[1].split("\n  workflow_dispatch:", 1)[0]
+    for module in (
+        "package_sorafs_cli_candidate",
+        "check_sorafs_release_version_map",
+        "sorafs_path_identity",
+        "sorafs_evidence_sensitivity",
+        "workspace_source_keeper_windows",
+        "tests/package_sorafs_cli_candidate_test",
+    ):
+        assert paths.splitlines().count(f'      - "scripts/{module}.py"') == 1
+    native = workflow.split("\n  native:", 1)[1].split("\n  workflow-storage:", 1)[0]
+    assert "scripts/tests/package_sorafs_cli_candidate_test.py" in native
+
+
 def test_every_native_job_checks_link_creation_and_the_git_entry_before_building():
     workflow = (runner.ROOT / ".github/workflows/platform_native.yml").read_text(encoding="utf-8")
     assert f'- "{runner.SWIFT_LINK}"' in workflow.split("  workflow_dispatch:", 1)[0]
@@ -448,6 +464,10 @@ def test_native_persistence_and_removal_groups_require_every_windows_case():
     assert "noncanonical_publication_fails_before_any_path_mutation" in core.filters
     assert "native_artifact_publication_syncs_parent_and_preserves_exact_retry" in torii.filters
     assert "makoto_keyed_cut::makoto_reader_seed_is_private_and_never_replaced" in torii.filters
+    handlers = runner.ROOT / "crates/iroha_torii/src/tests/lib_runtime_handlers"
+    owner = (handlers / "ledger_state_rows_http.rs").read_text(encoding="utf-8")
+    assert "mod makoto_keyed_cut {" in owner
+    assert not re.search(r"#\[cfg\(unix\)\]\s*mod makoto_keyed_cut\b", owner)
     cli, = runner.GROUPS["cli"]
     assert "commands::taikai::tests::policy_" in cli.filters
     assert "native_windows_cli_does_not_offer_unix_host_reset_commands" in cli.filters

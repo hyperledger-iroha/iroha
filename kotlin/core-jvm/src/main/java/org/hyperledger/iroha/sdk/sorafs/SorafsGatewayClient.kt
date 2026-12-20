@@ -62,12 +62,23 @@ class SorafsGatewayClient(
 
     /**
      * Executes a SoraFS gateway fetch request.
+     * This direct HTTP client cannot establish a SoraNet circuit. Strict requests
+     * fail before encoding the request or dispatching the manifest and tokens.
      *
      * @param request structured request built via `GatewayFetchRequest`.
      * @return future resolving to the HTTP response.
      * @throws SorafsStorageException when the gateway rejects the request or the transport fails.
      */
     fun fetch(request: GatewayFetchRequest): CompletableFuture<ClientResponse> {
+        if (request.options.transportPolicy == TransportPolicy.SORANET_STRICT ||
+            request.options.writeModeHint == WriteModeHint.UPLOAD_PQ_ONLY
+        ) {
+            return CompletableFuture<ClientResponse>().apply {
+                completeExceptionally(
+                    SorafsStorageException("soranet-strict requires an established SoraNet route"),
+                )
+            }
+        }
         val httpRequest = buildRequest(request)
         notifyRequest(httpRequest)
         val result = CompletableFuture<ClientResponse>()

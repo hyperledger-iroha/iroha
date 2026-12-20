@@ -2674,6 +2674,7 @@ pub struct Network {
     peer_startup_timeout_override: Option<Duration>,
     consensus_profile: ConsensusBootstrapProfile,
     genesis_key_pair: Option<KeyPair>,
+    genesis_creation_time_base_ms: Option<u64>,
     genesis_isi: Vec<Vec<InstructionBox>>,
     genesis_post_topology_isi: Vec<Vec<InstructionBox>>,
     // Exact complete authored policy shared by generated preview and final genesis.
@@ -3032,6 +3033,51 @@ impl Network {
     where
         I: IntoIterator<Item = usize>,
     {
+        self.start_with_layers(genesis_submitters, None).await
+    }
+
+    /// Restart a stopped network with one node-local service on the first validator.
+    ///
+    /// The service opens its durable state on the first replay. The other validators
+    /// never receive its extra configuration. Every peer reuses its retained signed
+    /// genesis and must report current-run HTTP readiness under the usual watchdogs.
+    ///
+    /// # Errors
+    /// Returns an error for a running or uninitialized network or failed startup.
+    pub async fn restart_with_first_validator_layer(&self, layer: &Table) -> Result<&Self> {
+        if self.peers.is_empty()
+            || self
+                .all_peers()
+                .any(|peer| peer.is_running() || peer.restart_genesis_file(false).is_none())
+        {
+            return Err(eyre!(
+                "restart requires stopped peers with retained genesis"
+            ));
+        }
+        self.start_with_layers([0], Some(layer)).await
+    }
+
+    // Only initial bootstrap needs a fresh wire. On service restart all peers
+    // must use the retained artifacts checked above, with the original expected
+    // hash. A fresh wire would also enable the Kura-only bootstrap fallback.
+    async fn prepare_start_genesis(
+        &self,
+        first_validator_layer: Option<&Table>,
+    ) -> Result<Option<PreparedPeerGenesis>> {
+        match first_validator_layer {
+            Some(_) => Ok(None),
+            None => PreparedPeerGenesis::prepare(self.genesis()).await.map(Some),
+        }
+    }
+
+    async fn start_with_layers<I>(
+        &self,
+        genesis_submitters: I,
+        first_validator_layer: Option<&Table>,
+    ) -> Result<&Self>
+    where
+        I: IntoIterator<Item = usize>,
+    {
         if self.all_peers().all(NetworkPeer::should_run_bind_preflight) {
             let preflight = preflight_bind_addresses(
                 self.all_peers()
@@ -3072,9 +3118,7 @@ impl Network {
                 self.peers.len()
             ));
         }
-        // Canonical encoding can be expensive in debug integration builds. Finish
-        // it once, off the async worker, before any validator starts its clock.
-        let prepared_genesis = PreparedPeerGenesis::prepare(self.genesis()).await?;
+        let prepared_genesis = self.prepare_start_genesis(first_validator_layer).await?;
         // Bind every published observer endpoint before validators start. The
         // relay retains accepted sockets and retries the private upstream until
         // the validators-first bootstrap reaches the observer stage.
@@ -3118,7 +3162,9 @@ impl Network {
                     "replica"
                 };
                 info!(index, %mnemonic, role, "starting peer bootstrap");
-                if let Some(stage_idx) = stage {
+                if prepared_genesis.is_none() {
+                    info!(index, %mnemonic, role, "restarting with retained signed genesis");
+                } else if let Some(stage_idx) = stage {
                     info!(
                         index,
                         %mnemonic,
@@ -3155,8 +3201,14 @@ impl Network {
                         tokio::time::sleep(delay).await;
                     }
                 }
-                peer.start_checked_prepared(self.config_layers(), Some(&prepared_genesis))
-                    .await?;
+                let service = first_validator_layer
+                    .filter(|_| index == 0)
+                    .map(Cow::Borrowed);
+                peer.start_checked_prepared(
+                    self.config_layers_for_peer(peer).chain(service),
+                    prepared_genesis.as_ref(),
+                )
+                .await?;
                 info!(
                     index,
                     %mnemonic,
@@ -3199,7 +3251,7 @@ impl Network {
                         );
                         peer.start_checked_prepared(
                             self.config_layers_for_peer(peer),
-                            Some(&prepared_genesis),
+                            prepared_genesis.as_ref(),
                         )
                         .await?;
                         Self::wait_for_block_1_with_watchdog(
@@ -3249,7 +3301,7 @@ impl Network {
                             peer.start_checked_prepared(
                                 self.config_layers()
                                     .chain(iter::once(Cow::Owned(observer_role))),
-                                Some(&prepared_genesis),
+                                prepared_genesis.as_ref(),
                             )
                             .await?;
                             Self::wait_for_block_1_with_watchdog(
@@ -3815,6 +3867,7 @@ impl Network {
                     consensus_mode_override: None,
                     confidential_policy_hash,
                     preview_cadence_ms: None,
+                    creation_time_base_ms: self.genesis_creation_time_base_ms,
                 },
             );
         let validated = ValidatedNetworkGenesis::new(
@@ -5292,6 +5345,7 @@ pub struct NetworkBuilder {
     retained_genesis: Option<RetainedNetworkGenesis>,
     seed: Option<String>,
     genesis_key_pair: KeyPair,
+    genesis_creation_time_base_ms: Option<u64>,
     block_sync_gossip_period: Duration,
     consensus_mode: ConsensusMode,
     auto_populate_trusted_peer_pops: bool,
@@ -6217,6 +6271,7 @@ impl NetworkBuilder {
             retained_genesis: None,
             seed: None,
             genesis_key_pair: SAMPLE_GENESIS_ACCOUNT_KEYPAIR.clone(),
+            genesis_creation_time_base_ms: None,
             block_sync_gossip_period: DEFAULT_BLOCK_SYNC,
             consensus_mode: ConsensusMode::Permissioned,
             auto_populate_trusted_peer_pops: true,
@@ -6692,6 +6747,17 @@ impl NetworkBuilder {
         self.npos_genesis_bootstrap_stake = None;
         self
     }
+    /// Set the first generated genesis transaction's Unix time in milliseconds.
+    ///
+    /// The ordinary signer timestamps successive transactions one millisecond
+    /// apart and signs the block one millisecond later. This permits real
+    /// expiry tests from historical genesis without changing any peer clock.
+    /// Custom and retained genesis already own their signed timestamps.
+    pub fn with_genesis_creation_time_base_ms(mut self, base_ms: u64) -> Self {
+        self.genesis_creation_time_base_ms = Some(base_ms);
+        self
+    }
+
     /// Override the genesis signing key pair used to sign the manifest.
     pub fn with_genesis_keypair(mut self, key_pair: KeyPair) -> Self {
         self.genesis_key_pair = key_pair;
@@ -7005,6 +7071,7 @@ impl NetworkBuilder {
             retained_genesis: _,
             seed,
             genesis_key_pair,
+            genesis_creation_time_base_ms,
             block_sync_gossip_period,
             consensus_mode,
             auto_populate_trusted_peer_pops,
@@ -7208,6 +7275,10 @@ impl NetworkBuilder {
             .iter()
             .map(NetworkPeer::id)
             .collect::<Vec<_>>();
+        assert!(
+            custom_genesis.is_none() || genesis_creation_time_base_ms.is_none(),
+            "a custom signed genesis owns its timestamps"
+        );
         let custom_genesis_block = custom_genesis.as_ref().map(|builder_fn| {
             builder_fn(
                 peer_ids.clone(),
@@ -7696,6 +7767,7 @@ impl NetworkBuilder {
                                 ConsensusMode::Npos => SumeragiConsensusMode::Npos,
                             }),
                             confidential_policy_hash,
+                            creation_time_base_ms: genesis_creation_time_base_ms,
                             preview_cadence_ms: Some(
                                 std::num::NonZeroU64::new(
                                     u64::try_from(block_cadence.as_millis())
@@ -7881,6 +7953,7 @@ impl NetworkBuilder {
             peer_startup_timeout_override: peer_startup_timeout,
             consensus_profile,
             genesis_key_pair: Some(genesis_key_pair),
+            genesis_creation_time_base_ms,
             genesis_isi,
             genesis_post_topology_isi,
             generated_staking_policy,
@@ -8160,6 +8233,19 @@ pub struct NetworkPeer {
     port_p2p: Arc<AllocatedPort>,
     port_api: Arc<AllocatedPort>,
 }
+// A publication cut belongs to one disposable child. The recovering
+// validator must use its normal startup path on the original ports.
+struct AmxPublicationCut<'a> {
+    journal: &'a Path,
+    destination: NetworkId,
+    index: u8,
+}
+
+struct DevelopmentRestart<'a> {
+    daemon: &'a Path,
+    cut: Option<AmxPublicationCut<'a>>,
+}
+
 impl NetworkPeer {
     fn should_run_bind_preflight(&self) -> bool {
         should_run_bind_preflight_for_runs_started(self.runs_count.load(Ordering::Relaxed))
@@ -8228,13 +8314,12 @@ impl NetworkPeer {
     ///
     /// Passed configuration must contain network topology in the `trusted_peers` parameter.
     ///
-    /// This function waits for peer server to start working,
-    /// in particular it waits for `/status` response and connects to event stream.
-    /// However it doesn't wait for genesis block to be committed.
+    /// Use [`Self::start_checked`] to wait for startup readiness.
     /// See [`Self::events`]/[`Self::once`]/[`Self::once_block`] to monitor peer's lifecycle.
     ///
-    /// # Panics
-    /// If peer was not started.
+    /// # Errors
+    /// Returns an error if an earlier run still needs [`Self::shutdown_if_started`]
+    /// or the child cannot be configured or launched.
     pub async fn start<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
@@ -8249,38 +8334,83 @@ impl NetworkPeer {
     /// The ordinary peer, provider broker and local consensus-custody startup rules still apply.
     ///
     /// # Errors
-    /// A release invocation, fresh or running seat, invalid executable or process startup fails.
+    /// Refuses a release invocation, a fresh seat, an uncleared run, an invalid executable
+    /// or a failed launch. Call [`Self::shutdown_if_started`] even after a child exits.
     pub async fn restart_with_development_daemon<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
         daemon: &Path,
     ) -> Result<()> {
-        if self.is_running() || self.runs_count.load(Ordering::Relaxed) == 0 {
-            return Err(eyre!(
-                "a comparison daemon requires a stopped, previously started seat"
-            ));
-        }
-        let program = resolve_development_binary(daemon)?;
-        self.start_prepared(config_layers, None, Some(program))
-            .await
+        self.start_prepared(
+            config_layers,
+            None,
+            Some(DevelopmentRestart { daemon, cut: None }),
+        )
+        .await
+    }
+
+    /// Restart one stopped development seat with the disposable AMX publication probe.
+    /// Subscribe to [`Self::events`] before launching to observe its exact exit status.
+    ///
+    /// # Errors
+    /// Refuses a release invocation, a fresh seat, an uncleared run, an invalid executable
+    /// or a failed launch. Call [`Self::shutdown_if_started`] even after a child exits.
+    pub async fn restart_with_amx_crash_daemon<T: AsRef<Table>>(
+        &self,
+        config_layers: impl Iterator<Item = T>,
+        daemon: &Path,
+        journal: &Path,
+        destination: NetworkId,
+        index: u8,
+    ) -> Result<()> {
+        let cut = AmxPublicationCut {
+            journal,
+            destination,
+            index,
+        };
+        self.start_prepared(
+            config_layers,
+            None,
+            Some(DevelopmentRestart {
+                daemon,
+                cut: Some(cut),
+            }),
+        )
+        .await
     }
 
     async fn start_prepared<T: AsRef<Table>>(
         &self,
         config_layers: impl Iterator<Item = T>,
         genesis: Option<&PreparedPeerGenesis>,
-        comparison: Option<ResolvedProgram>,
+        comparison: Option<DevelopmentRestart<'_>>,
     ) -> Result<()> {
         let storage_layers: Vec<Table> =
             config_layers.map(|layer| layer.as_ref().clone()).collect();
+        // A child can exit while its monitor and optional broker still belong
+        // to the previous run. Only explicit shutdown releases that slot.
+        let mut run_guard = self.run.lock().await;
+        if run_guard.is_some() {
+            return Err(eyre!(
+                "previous peer run still requires cleanup with shutdown_if_started"
+            ));
+        }
+        let comparison = if let Some(restart) = comparison {
+            if self.is_running() || self.runs_count.load(Ordering::Relaxed) == 0 {
+                return Err(eyre!(
+                    "a comparison daemon requires a stopped, previously started seat"
+                ));
+            }
+            Some((resolve_development_binary(restart.daemon)?, restart.cut))
+        } else {
+            None
+        };
         if self.should_run_bind_preflight() {
             let preflight = preflight_bind_addresses([self.p2p_address(), self.api_address()]);
             if let Err(err) = preflight {
                 return Err(err).wrap_err("preflight bind failed for peer");
             }
         }
-        let mut run_guard = self.run.lock().await;
-        assert!(run_guard.is_none(), "already running");
         let run_num = self.runs_count.fetch_add(1, Ordering::Relaxed) + 1;
         let span = info_span!(parent: &self.span, "peer_run", run_num);
         let has_genesis = genesis.is_some();
@@ -8339,12 +8469,15 @@ impl NetworkPeer {
             });
         }
         let explicit_comparison = comparison.is_some();
-        let irohad = if let Some(program) = comparison {
-            program
+        let (irohad, cut) = if let Some(launch) = comparison {
+            launch
         } else {
             let program = self.program.resolve_async().await?;
-            revalidate_release_prebuilt_binary(self.program.release_prebuilt_binary(), &program)?
-                .unwrap_or(program)
+            let verified = revalidate_release_prebuilt_binary(
+                self.program.release_prebuilt_binary(),
+                &program,
+            )?;
+            (verified.unwrap_or(program), None)
         };
         #[cfg(unix)]
         let broker_child = self
@@ -8382,6 +8515,18 @@ impl NetworkPeer {
                 cmd.arg("--sumeragi-assert-fresh-key");
             }
             cmd.env("KURA_STORE_DIR", storage_dir.as_os_str());
+            for name in [
+                "IROHA_TEST_AMX_CRASH_CUT",
+                "IROHA_TEST_AMX_CRASH_JOURNAL",
+                "IROHA_TEST_AMX_CRASH_NETWORK",
+            ] {
+                cmd.env_remove(name);
+            }
+            if let Some(cut) = &cut {
+                cmd.env("IROHA_TEST_AMX_CRASH_CUT", cut.index.to_string())
+                    .env("IROHA_TEST_AMX_CRASH_JOURNAL", cut.journal)
+                    .env("IROHA_TEST_AMX_CRASH_NETWORK", cut.destination.to_string());
+            }
             cmd.env_remove(private_settlement_route_control::CONTROL_DIR_ENV);
             if let Some(control) = &self.private_settlement_route_control {
                 cmd.env(
@@ -11188,6 +11333,89 @@ mod tests {
         assert!(!should_run_bind_preflight_for_runs_started(1));
         assert!(!should_run_bind_preflight_for_runs_started(2));
     }
+
+    #[tokio::test]
+    async fn development_restarts_reject_fresh_and_running_seats_before_binary_resolution() {
+        let root = tempdir().unwrap();
+        let peer = NetworkPeer::builder().build(&Environment {
+            dir: root.path().to_path_buf(),
+        });
+        let destination = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+            CryptoHash::prehashed([0xA5; CryptoHash::LENGTH]),
+        ));
+        let missing = root.path().join("absent");
+        for running in [false, true] {
+            peer.runs_count
+                .store(usize::from(running), Ordering::Relaxed);
+            peer.is_running.store(running, Ordering::Relaxed);
+            let layers = || std::iter::empty::<std::borrow::Cow<'static, Table>>();
+            let ordinary = peer
+                .restart_with_development_daemon(layers(), &missing)
+                .await;
+            let probe = peer
+                .restart_with_amx_crash_daemon(layers(), &missing, root.path(), destination, 0)
+                .await;
+            for result in [ordinary, probe] {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("stopped, previously started seat")
+                );
+            }
+        }
+        peer.is_running.store(false, Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn development_restarts_preserve_exited_run_until_explicit_cleanup() {
+        let root = tempdir().unwrap();
+        let peer = NetworkPeer::builder().build(&Environment {
+            dir: root.path().to_path_buf(),
+        });
+        // The child exited on its own. Its remaining tasks and shutdown
+        // channels still belong to the original run.
+        peer.runs_count.store(1, Ordering::Relaxed);
+        let (shutdown, mut shutdown_rx) = oneshot::channel();
+        let (fatal_tx, fatal_rx) = watch::channel(false);
+        *peer.run.lock().await = Some(PeerRun {
+            tasks: JoinSet::new(),
+            shutdown,
+            fatal_tx,
+            pid: None,
+            #[cfg(unix)]
+            broker_child: None,
+            #[cfg(unix)]
+            broker_shutdown: None,
+        });
+        assert!(!peer.is_running());
+        let destination = NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+            CryptoHash::prehashed([0xA5; CryptoHash::LENGTH]),
+        ));
+        let missing = root.path().join("absent");
+        let layers = || std::iter::empty::<std::borrow::Cow<'static, Table>>();
+        for result in [
+            peer.restart_with_development_daemon(layers(), &missing)
+                .await,
+            peer.restart_with_amx_crash_daemon(layers(), &missing, root.path(), destination, 0)
+                .await,
+            peer.start(layers(), None).await,
+        ] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("shutdown_if_started"));
+        }
+        assert_eq!(peer.runs_count.load(Ordering::Relaxed), 1);
+        assert!(!*fatal_rx.borrow());
+        assert!(matches!(
+            shutdown_rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(peer.shutdown_if_started().await);
+        shutdown_rx.try_recv().unwrap();
+        assert!(*fatal_rx.borrow());
+        assert!(peer.run.lock().await.is_none());
+    }
+
     #[test]
     fn startup_warn_gate_waits_for_grace() {
         let grace = Duration::from_millis(25);
@@ -14231,6 +14459,26 @@ mod tests {
         );
     }
     #[test]
+    fn generated_genesis_keeps_the_requested_creation_time_through_policy_binding() {
+        init_instruction_registry();
+        let base_ms = 1_760_000_000_000;
+        let network = build_with_isolated_permit(
+            NetworkBuilder::new()
+                .with_peers(4)
+                .with_genesis_creation_time_base_ms(base_ms),
+        );
+        let genesis = network.genesis();
+        let mut next = u128::from(base_ms);
+        for tx in genesis.0.external_transactions() {
+            assert_eq!(tx.creation_time().as_millis(), next);
+            next += 1;
+        }
+        assert!(next > u128::from(base_ms));
+        assert_eq!(genesis.0.header().creation_time().as_millis(), next);
+        assert_network_config_binds_exact_signed_genesis_hash(&network);
+    }
+
+    #[test]
     fn network_config_layers_bind_default_and_custom_signed_genesis_expected_hashes() {
         init_instruction_registry();
         {
@@ -16935,6 +17183,33 @@ mod tests {
             assert_eq!(wire, expected);
         }
         assert_eq!(preparations.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_restart_requires_every_retained_genesis_and_prepares_no_fresh_copy()
+    -> Result<()> {
+        let network = NetworkBuilder::new().with_peers(4).build();
+        let initial = network
+            .prepare_start_genesis(None)
+            .await?
+            .expect("first launch");
+        let layer = Table::new();
+        for peer in network.all_peers() {
+            assert!(
+                network
+                    .restart_with_first_validator_layer(&layer)
+                    .await
+                    .is_err()
+            );
+            fs::write(peer.dir.join("run-1-genesis.nrt"), initial.bytes.as_ref())?;
+        }
+        assert!(network.prepare_start_genesis(Some(&layer)).await?.is_none());
+        for peer in network.all_peers() {
+            let retained = peer.restart_genesis_file(false).expect("retained genesis");
+            assert_eq!(fs::read(retained)?, initial.bytes.as_ref());
+            assert!(!peer.is_running());
+        }
         Ok(())
     }
 

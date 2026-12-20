@@ -434,11 +434,25 @@ pub fn with_validation_fee_payout_block_at_time(
     timestamp_ms: u64,
     test: impl FnOnce(&mut crate::state::StateBlock<'_>, &AccountId, &[u8], Hash),
 ) {
+    with_validation_fee_payout_block_and_module(height, timestamp_ms, None, test);
+}
+
+/// Select an independent governed addition before opening the signed-root component block.
+pub fn with_validation_fee_payout_block_and_module(
+    height: u64,
+    timestamp_ms: u64,
+    module: Option<&str>,
+    test: impl FnOnce(&mut crate::state::StateBlock<'_>, &AccountId, &[u8], Hash),
+) {
     // Contract reads require immutable scope authenticated by the actual root.
     // The later header remains an isolated component fixture, not certified history.
     let (chain, deployer, code, code_hash) =
         signed_original_fixtures::signed_fee_registry_root_fixture();
     let state = chain.state();
+    if let Some(module) = module {
+        crate::runtime::activate_additions_for_testing(&state.world, module)
+            .expect("selected component module");
+    }
     let header = BlockHeader::new(
         std::num::NonZeroU64::new(height).expect("test height is non-zero"),
         state.view().latest_block_hash(),

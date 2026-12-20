@@ -178,7 +178,7 @@ use iroha_primitives::{
 use iroha_schema::Ident;
 use iroha_service_model::{
     sorafs,
-    soranet::{AnonymityPolicy, RolloutPhase, TransportPolicy},
+    soranet::{AnonymityPolicy, RolloutPhase, TransportPolicy, WriteModeHint},
 };
 use iroha_torii_shared::{
     connect::{
@@ -2918,6 +2918,14 @@ const MAX_GATEWAY_PROVIDER_NAME_BYTES: usize = 128;
 const MAX_GATEWAY_URL_BYTES: usize = 2_048;
 const MAX_GATEWAY_TOKEN_BASE64_BYTES: usize = 90 * 1_024;
 const MAX_GATEWAY_TOKEN_BYTES: usize = 64 * 1_024;
+fn canonical_gateway_manifest_cid(value: &str) -> PyResult<String> {
+    sorafs_car::gateway::validate_gateway_manifest_cid_hex(value).map_err(|_| {
+        PyValueError::new_err(
+            "manifest_cid_hex must be a canonical 36-byte CIDv1 dag-cbor/BLAKE3-256 lowercase hex string",
+        )
+    })?;
+    Ok(value.to_owned())
+}
 fn canonical_gateway_hex32(value: &str, field: &str) -> PyResult<String> {
     if value.len() != 64
         || !value
@@ -3074,6 +3082,10 @@ struct PyGatewayFetchOptions {
     retry_budget: Option<usize>,
     transport_policy: Option<String>,
     anonymity_policy: Option<String>,
+    #[pyo3(default)]
+    write_mode: Option<String>,
+    #[pyo3(default)]
+    policy_override: Option<HashMap<String, String>>,
     local_proxy: Option<PyLocalProxyOptions>,
 }
 #[derive(Clone, Default, FromPyObject)]
@@ -3750,6 +3762,39 @@ fn sorafs_gateway_fetch_py(
     providers: Vec<PyGatewayProviderSpec>,
     options: Option<PyGatewayFetchOptions>,
 ) -> PyResult<Py<PyDict>> {
+    let options = options.unwrap_or_default();
+    let mut orchestrator_config = OrchestratorConfig::default();
+    if let Some(raw) = &options.transport_policy {
+        orchestrator_config.transport_policy = parse_gateway_transport_policy_v1(raw)?;
+    }
+    if let Some(raw) = &options.write_mode {
+        orchestrator_config.write_mode = WriteModeHint::parse(raw).ok_or_else(|| {
+            PyValueError::new_err("write_mode must be 'read-only' or 'upload-pq-only'")
+        })?;
+    }
+    if let Some(overrides) = &options.policy_override {
+        if overrides
+            .keys()
+            .any(|key| !matches!(key.as_str(), "transport_policy" | "anonymity_policy"))
+        {
+            return Err(PyValueError::new_err(
+                "unsupported field in policy_override",
+            ));
+        }
+        orchestrator_config.policy_override.transport_policy = overrides
+            .get("transport_policy")
+            .map(|raw| parse_gateway_transport_policy_v1(raw))
+            .transpose()?;
+        orchestrator_config.policy_override.anonymity_policy = overrides
+            .get("anonymity_policy")
+            .map(|raw| parse_gateway_anonymity_policy_v1(raw))
+            .transpose()?;
+    }
+    if orchestrator_config.requires_established_route() {
+        return Err(PyValueError::new_err(
+            "soranet-strict requires an established SoraNet route",
+        ));
+    }
     if providers.is_empty() {
         return Err(PyValueError::new_err(
             "providers list must contain at least one entry",
@@ -3761,7 +3806,6 @@ fn sorafs_gateway_fetch_py(
             "manifest_id_hex must be a 32-byte hex string",
         ));
     }
-    let options = options.unwrap_or_default();
     let scoreboard_telemetry_label = options
         .scoreboard_telemetry_label
         .as_ref()
@@ -3826,24 +3870,17 @@ fn sorafs_gateway_fetch_py(
             size: content_length,
         }],
     };
-    let manifest_envelope_b64 = options
-        .manifest_envelope_b64
-        .as_ref()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
+    let manifest_envelope_b64 = options.manifest_envelope_b64;
+    if let Some(encoded) = &manifest_envelope_b64 {
+        sorafs_car::gateway::decode_manifest_approval_base64(encoded)
+            .map_err(|reason| PyValueError::new_err(format!("manifest_envelope_b64: {reason}")))?;
+    }
     let manifest_envelope_present = manifest_envelope_b64.is_some();
     let manifest_cid_hex = options
         .manifest_cid_hex
-        .as_ref()
-        .map(|cid| cid.trim().to_ascii_lowercase());
-    if let Some(cid) = &manifest_cid_hex
-        && (cid.len() != 64 || !cid.chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        return Err(PyValueError::new_err(
-            "manifest_cid_hex must be a 32-byte hex string",
-        ));
-    }
+        .as_deref()
+        .map(canonical_gateway_manifest_cid)
+        .transpose()?;
     let expected_cache_version = options
         .expected_cache_version
         .as_ref()
@@ -3880,7 +3917,6 @@ fn sorafs_gateway_fetch_py(
             "sorafs_gateway_fetch requires at least two unique gateway providers",
         ));
     }
-    let mut orchestrator_config = OrchestratorConfig::default();
     if let Some(region) = telemetry_region.as_ref() {
         orchestrator_config = orchestrator_config.with_telemetry_region(region.clone());
     }
@@ -3896,9 +3932,6 @@ fn sorafs_gateway_fetch_py(
                 .global_parallel_limit
                 .map_or(limit, |existing| existing.min(limit)),
         );
-    }
-    if let Some(raw) = options.transport_policy.as_ref() {
-        orchestrator_config.transport_policy = parse_gateway_transport_policy_v1(raw)?;
     }
     if let Some(raw) = options.rollout_phase.as_ref() {
         orchestrator_config =
@@ -3981,19 +4014,11 @@ fn sorafs_gateway_fetch_py(
                     "local_proxy.kaigi_bridge.spool_dir must not be empty when provided",
                 ));
             }
-            let room_policy = if let Some(policy) = kaigi_cfg.room_policy.as_ref() {
-                let normalized = policy.trim().to_ascii_lowercase();
-                match normalized.as_str() {
-                    "public" | "authenticated" => Some(normalized),
-                    _ => {
-                        return Err(PyValueError::new_err(
-                            "local_proxy.kaigi_bridge.room_policy must be 'public' or 'authenticated'",
-                        ));
-                    }
-                }
-            } else {
-                None
-            };
+            if kaigi_cfg.room_policy.as_deref() != Some("public") {
+                return Err(PyValueError::new_err(
+                    "local_proxy.kaigi_bridge.room_policy must be 'public' for file delivery",
+                ));
+            }
             proxy_cfg.kaigi_bridge = Some(ProxyKaigiBridgeConfig {
                 spool_dir: trimmed.to_string(),
                 extension: kaigi_cfg
@@ -4001,20 +4026,13 @@ fn sorafs_gateway_fetch_py(
                     .as_ref()
                     .map(|ext| ext.trim().to_string())
                     .filter(|ext| !ext.is_empty()),
-                room_policy,
+                room_policy: Some("public".into()),
             });
         }
         if matches!(proxy_cfg.proxy_mode, ProxyMode::Bridge) && proxy_cfg.norito_bridge.is_none() {
             proxy_cfg.norito_bridge = Some(ProxyNoritoBridgeConfig {
                 spool_dir: DEFAULT_LOCAL_PROXY_BRIDGE_SPOOL_DIR.to_string(),
                 extension: Some("norito".to_string()),
-            });
-        }
-        if matches!(proxy_cfg.proxy_mode, ProxyMode::Bridge) && proxy_cfg.kaigi_bridge.is_none() {
-            proxy_cfg.kaigi_bridge = Some(ProxyKaigiBridgeConfig {
-                spool_dir: DEFAULT_LOCAL_PROXY_BRIDGE_SPOOL_DIR.to_string(),
-                extension: Some("norito".to_string()),
-                room_policy: Some("public".to_string()),
             });
         }
         orchestrator_config.local_proxy = Some(proxy_cfg);
@@ -7339,6 +7357,101 @@ mod tests {
                 Some("AE")
             );
             assert_eq!(remove_box.key.to_string(), "grade");
+        });
+    }
+    #[test]
+    fn sorafs_gateway_fetch_py_validates_canonical_manifest_root_cid() {
+        ensure_python();
+        let cid = hex::encode(sorafs_manifest::canonical_manifest_root_cid([0xab; 32]));
+        let plan = CarBuildPlan::single_file_with_profile(&[0x41; 128], ChunkProfile::DEFAULT)
+            .expect("plan");
+        let plan_json =
+            sorafs_car::fetch_plan::chunk_fetch_plan_to_string(&plan).expect("serialise plan");
+        Python::attach(|py| {
+            assert_eq!(canonical_gateway_manifest_cid(&cid).unwrap(), cid);
+            let invalid = [
+                "aa".repeat(32),
+                String::new(),
+                cid.to_ascii_uppercase(),
+                format!(" {cid}"),
+                format!("{cid} "),
+                format!("0x{cid}"),
+                format!("00711f20{}", "ab".repeat(32)),
+                format!("01551f20{}", "ab".repeat(32)),
+                format!("01711220{}", "ab".repeat(32)),
+                format!("01711f1f{}", "ab".repeat(32)),
+                format!("01711f20{}", "00".repeat(32)),
+                format!("{cid}00"),
+                format!("8100711f20{}", "ab".repeat(32)),
+            ];
+            let bad_headers = ["", " ", " YQ==", "YQ== ", "Y Q==", "YQ", "YR=="];
+            for (root, header, expected_error) in invalid
+                .into_iter()
+                .map(|root| {
+                    (
+                        root,
+                        None,
+                        "manifest_cid_hex must be a canonical 36-byte CIDv1",
+                    )
+                })
+                .chain(bad_headers.map(|value| (cid.clone(), Some(value), "manifest_envelope_b64")))
+                .chain(
+                    [None, Some("YQ==")].map(|header| {
+                        (cid.clone(), header, "at least two unique gateway providers")
+                    }),
+                )
+            {
+                let providers = vec![PyGatewayProviderSpec {
+                    name: "alpha".into(),
+                    provider_id_hex: "55".repeat(32),
+                    gateway_public_key_hex: "11".repeat(32),
+                    base_url: "https://gateway.test".into(),
+                    stream_token_b64: "dG9rZW4=".into(),
+                    privacy_events_url: None,
+                }];
+                let options = PyGatewayFetchOptions {
+                    manifest_cid_hex: Some(root),
+                    manifest_envelope_b64: header.map(str::to_owned),
+                    ..PyGatewayFetchOptions::default()
+                };
+                let result = sorafs_gateway_fetch_py(
+                    py,
+                    &"aa".repeat(32),
+                    "sorafs.sf1@1.0.0",
+                    &plan_json,
+                    providers,
+                    Some(options),
+                );
+                let error = result.expect_err("boundary refusal must precede network I/O");
+                assert!(error.to_string().contains(expected_error), "{error}");
+            }
+        });
+    }
+    #[test]
+    fn sorafs_gateway_fetch_py_refuses_strict_transport_before_provider_setup() {
+        ensure_python();
+        Python::attach(|py| {
+            for (policy, requested, mode) in [
+                ("soranet-strict", "direct-only", "read-only"),
+                ("direct-only", "soranet-strict", "read-only"),
+                ("direct-only", "direct-only", "upload-pq-only"),
+            ] {
+                let options = PyGatewayFetchOptions {
+                    transport_policy: Some(policy.into()),
+                    policy_override: Some(HashMap::from([(
+                        "transport_policy".into(),
+                        requested.into(),
+                    )])),
+                    write_mode: Some(mode.into()),
+                    ..PyGatewayFetchOptions::default()
+                };
+                let err = sorafs_gateway_fetch_py(py, "", "", "", vec![], Some(options))
+                    .expect_err("direct gateway must refuse strict requests");
+                assert!(
+                    err.to_string()
+                        .contains("requires an established SoraNet route")
+                );
+            }
         });
     }
     #[test]
@@ -10925,10 +11038,9 @@ impl Instruction {
         Ok(Self::new(Box::new(instruction).into_instruction_box()))
     }
     /// Register an inactive identifier policy under its exact owner.
-    #[classmethod]
+    #[staticmethod]
     #[pyo3(signature = (policy_id, owner, normalization, program_id, *, chain_discriminant, phone_retail_attestor_public_key=None, note=None))]
     fn register_identifier_policy(
-        _cls: &Bound<'_, PyType>,
         policy_id: &str,
         owner: &str,
         normalization: &str,

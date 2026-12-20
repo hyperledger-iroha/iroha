@@ -108,26 +108,26 @@ test("deployment polling does not treat nested Committed markers as finality", a
   );
 });
 
-test("deployment polling treats cached failures as fixed failures", async () => {
+test("deployment polling waits for state before reporting a failure", async () => {
   const hash = "23".repeat(32);
-  let requests = 0;
-  const client = new ToriiBrowserClient("https://torii.example", {
-    fetchImpl: async () => {
-      requests += 1;
-      return jsonResponse({
-        hash,
-        status: { kind: "Rejected" },
-        scope: "global",
-        resolved_from: "cache",
-      });
-    },
-  });
-
-  await assert.rejects(
-    client.waitForTransactionStatus(hash, { intervalMs: 0, maxAttempts: 2 }),
-    /fixed failure status Rejected/u,
-  );
-  assert.equal(requests, 1);
+  for (const kind of ["Rejected", "Expired"]) {
+    const sources = ["cache", "state"];
+    const client = new ToriiBrowserClient("https://torii.example", {
+      fetchImpl: async () => jsonResponse({
+        hash, status: { kind }, scope: "global", resolved_from: sources.shift(),
+      }),
+    });
+    await assert.rejects(
+      client.waitForTransactionStatus(hash, { intervalMs: 0, maxAttempts: 2 }),
+      (error) => {
+        assert.equal(error.name, "ToriiBrowserTransactionStatusError");
+        assert.equal(error.status, kind);
+        assert.equal(error.payload.resolved_from, "state");
+        return true;
+      },
+    );
+    assert.equal(sources.length, 0);
+  }
 });
 
 test("deployment polling fails closed on unknown status kinds and non-200 status reads", async () => {

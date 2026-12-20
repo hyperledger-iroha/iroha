@@ -27,6 +27,22 @@ mod kaigi_usage_v1;
 pub use kaigi_authorization_v1::{JsKaigiAuthorizationProofV1, build_kaigi_authorization_proof_v1};
 pub use kaigi_usage_v1::{JsKaigiUsageProofV1, build_kaigi_usage_proof_v1};
 mod native_payment_workflow;
+pub use native_payment_workflow::{
+    native_payment_call_cancel_v1, native_payment_call_wait_v1, native_payment_create_v1,
+    native_payment_full_return_create_v1, native_payment_full_return_verify_v1,
+    native_payment_inbox_acknowledge_v1, native_payment_inbox_credit_v1,
+    native_payment_inbox_notification_v1, native_payment_linked_return_link_json_v1,
+    native_payment_linked_return_original_v1, native_payment_linked_return_reverse_v1,
+    native_payment_outcome_carrier_json_v1, native_payment_outcome_failure_kind_v1,
+    native_payment_outcome_failure_reason_v1, native_payment_outcome_linked_return_v1,
+    native_payment_outcome_receipt_v1, native_payment_receipt_evidence_norito_v1,
+    native_payment_receipt_fee_json_v1, native_payment_receipt_settlement_json_v1,
+    native_payment_receipt_transaction_hash_v1, native_payment_receiver_outcome_failure_kind_v1,
+    native_payment_receiver_outcome_receipt_v1, native_payment_receiver_receipt_v1,
+    native_payment_receiver_verify_next_v1, native_payment_recover_v1, native_payment_resume_v1,
+    native_payment_return_terms_json_v1, native_payment_submit_v1, native_payment_workflow_id_v1,
+    open_native_payment_receipt_verifier_v1, open_native_payment_session_v1, open_payment_inbox_v1,
+};
 mod private_settlement_response;
 mod private_settlement_session;
 mod secure_private_fs;
@@ -2729,12 +2745,14 @@ pub struct JsMultiFetchProviderReport {
 /// Per-chunk execution details returned from multi-fetch.
 pub struct JsMultiFetchChunkReceipt {
     /// Chunk index within the plan.
+    #[napi(js_name = "chunk_index")]
     pub chunk_index: u32,
     /// Provider that supplied the chunk.
     pub provider: String,
     /// Total attempts required until success.
     pub attempts: u32,
     /// Latency of the successful attempt in milliseconds.
+    #[napi(js_name = "latency_ms")]
     pub latency_ms: f64,
     /// Size of the chunk payload in bytes.
     pub bytes: u32,
@@ -2999,10 +3017,15 @@ fn proof_to_js_record(report: &ProofReport) -> JsDaProofRecord {
         verified: report.verified,
     }
 }
+
+// The SoraFS wrapper translates its public camelCase API to snake_case gateway
+// descriptors in both directions. Pin multiword fields at the N-API boundary
+// (including the shared chunk receipt) to prevent automatic camelCase renaming.
 #[napi(object)]
 /// Norito bridge configuration for the local QUIC proxy.
 pub struct JsProxyNoritoBridgeConfig {
     /// Directory where Norito payloads are spooled.
+    #[napi(js_name = "spool_dir")]
     pub spool_dir: String,
     /// Optional file extension applied to spool artefacts.
     pub extension: Option<String>,
@@ -3011,85 +3034,131 @@ pub struct JsProxyNoritoBridgeConfig {
 /// CAR bridge configuration for the local QUIC proxy.
 pub struct JsProxyCarBridgeConfig {
     /// Directory where CAR archives are cached.
+    #[napi(js_name = "cache_dir")]
     pub cache_dir: String,
     /// Optional file extension applied to cached archives.
     pub extension: Option<String>,
     /// Whether `.zst` archives are permitted.
+    #[napi(js_name = "allow_zst")]
     pub allow_zst: Option<bool>,
 }
 #[napi(object)]
 /// Kaigi bridge configuration for the local QUIC proxy.
 pub struct JsProxyKaigiBridgeConfig {
     /// Directory where Kaigi spool entries are stored.
+    #[napi(js_name = "spool_dir")]
     pub spool_dir: String,
     /// Optional file extension applied to Kaigi spool files.
     pub extension: Option<String>,
-    /// Optional room policy label (`public` or `authenticated`).
+    /// Kaigi file delivery requires explicit `public` policy.
+    #[napi(js_name = "room_policy")]
     pub room_policy: Option<String>,
 }
 #[napi(object)]
 /// Optional local QUIC proxy configuration surfaced to gateway fetches.
 pub struct JsLocalProxyConfig {
     /// Bind address (e.g. `127.0.0.1:0`) for the proxy.
+    #[napi(js_name = "bind_addr")]
     pub bind_addr: Option<String>,
     /// Telemetry label attached to proxy metrics.
+    #[napi(js_name = "telemetry_label")]
     pub telemetry_label: Option<String>,
     /// Optional guard cache key rendered as hexadecimal.
+    #[napi(js_name = "guard_cache_key_hex")]
     pub guard_cache_key_hex: Option<String>,
     /// Whether to emit browser manifests in the handshake.
+    #[napi(js_name = "emit_browser_manifest")]
     pub emit_browser_manifest: Option<bool>,
     /// Proxy mode label (`bridge` or `metadata-only`).
+    #[napi(js_name = "proxy_mode")]
     pub proxy_mode: Option<String>,
     /// Whether circuits should be pre-warmed.
+    #[napi(js_name = "prewarm_circuits")]
     pub prewarm_circuits: Option<bool>,
     /// Maximum concurrent streams per circuit.
+    #[napi(js_name = "max_streams_per_circuit")]
     pub max_streams_per_circuit: Option<u32>,
     /// Suggested circuit TTL in seconds.
+    #[napi(js_name = "circuit_ttl_hint_secs")]
     pub circuit_ttl_hint_secs: Option<u32>,
     /// Optional Norito bridge configuration.
+    #[napi(js_name = "norito_bridge")]
     pub norito_bridge: Option<JsProxyNoritoBridgeConfig>,
     /// Optional CAR bridge configuration.
+    #[napi(js_name = "car_bridge")]
     pub car_bridge: Option<JsProxyCarBridgeConfig>,
     /// Optional Kaigi bridge configuration.
+    #[napi(js_name = "kaigi_bridge")]
     pub kaigi_bridge: Option<JsProxyKaigiBridgeConfig>,
+}
+#[napi(object)]
+#[derive(Default)]
+/// Explicit policy overrides supplied to the native SoraFS gateway entry point.
+pub struct JsGatewayPolicyOverride {
+    /// Additional transport requirement. A strict base policy cannot be relaxed.
+    #[napi(js_name = "transport_policy")]
+    pub transport_policy: Option<String>,
+    /// Advertised provider capability preference.
+    #[napi(js_name = "anonymity_policy")]
+    pub anonymity_policy: Option<String>,
 }
 #[napi(object)]
 #[derive(Default)]
 /// Options controlling `sorafsGatewayFetch`.
 pub struct JsGatewayFetchOptions {
     /// Base64-encoded manifest envelope forwarded to providers.
+    #[napi(js_name = "manifest_envelope_b64")]
     pub manifest_envelope_b64: Option<String>,
     /// Expected manifest CID expressed as hexadecimal.
+    #[napi(js_name = "manifest_cid_hex")]
     pub manifest_cid_hex: Option<String>,
     /// Expected cache version advertised by successful gateway responses.
+    #[napi(js_name = "cache_version")]
     pub cache_version: Option<String>,
     /// Optional client identifier forwarded via headers.
+    #[napi(js_name = "client_id")]
     pub client_id: Option<String>,
     /// Telemetry region label attached to orchestrator metrics.
+    #[napi(js_name = "telemetry_region")]
     pub telemetry_region: Option<String>,
     /// Rollout phase label controlling the default anonymity policy.
+    #[napi(js_name = "rollout_phase")]
     pub rollout_phase: Option<String>,
     /// Maximum number of providers considered for the session.
+    #[napi(js_name = "max_peers")]
     pub max_peers: Option<u32>,
     /// Retry budget applied per chunk (minimum 1).
+    #[napi(js_name = "retry_budget")]
     pub retry_budget: Option<u32>,
     /// Transport policy label (`soranet-first`, `soranet-strict`, `direct-only`).
+    #[napi(js_name = "transport_policy")]
     pub transport_policy: Option<String>,
     /// Anonymity policy label (`anon-guard-pq`, `anon-majority-pq`, `anon-strict-pq`).
+    #[napi(js_name = "anonymity_policy")]
     pub anonymity_policy: Option<String>,
     /// Write-mode hint controlling PQ enforcement (`read-only`, `upload-pq-only`).
+    #[napi(js_name = "write_mode")]
     pub write_mode: Option<String>,
+    /// Explicit transport or provider preference overrides.
+    #[napi(js_name = "policy_override")]
+    pub policy_override: Option<JsGatewayPolicyOverride>,
     /// Optional local proxy configuration for browser integrations.
+    #[napi(js_name = "local_proxy")]
     pub local_proxy: Option<JsLocalProxyConfig>,
     /// File path used to persist the computed scoreboard (mirrors `--scoreboard-out`).
+    #[napi(js_name = "scoreboard_out_path")]
     pub scoreboard_out_path: Option<String>,
     /// Override for the Unix timestamp used when evaluating adverts (`--scoreboard-now`).
+    #[napi(js_name = "scoreboard_now_unix_secs")]
     pub scoreboard_now_unix_secs: Option<JsU64>,
     /// Optional label recorded as the scoreboard `telemetry_source`.
+    #[napi(js_name = "scoreboard_telemetry_label")]
     pub scoreboard_telemetry_label: Option<String>,
     /// Whether implicit provider metadata was allowed during scoring (metadata hint).
+    #[napi(js_name = "scoreboard_allow_implicit_metadata")]
     pub scoreboard_allow_implicit_metadata: Option<bool>,
     /// Whether the caller allowed a temporary downgrade to a single provider.
+    #[napi(js_name = "allow_single_source_fallback")]
     pub allow_single_source_fallback: Option<bool>,
 }
 #[napi(object)]
@@ -3098,14 +3167,19 @@ pub struct JsGatewayProviderSpec {
     /// Human-readable provider name.
     pub name: String,
     /// Provider identifier rendered as 32-byte hexadecimal.
+    #[napi(js_name = "provider_id_hex")]
     pub provider_id_hex: String,
     /// Ed25519 key that verifies the provider's stream token, as 32-byte hex.
+    #[napi(js_name = "gateway_public_key_hex")]
     pub gateway_public_key_hex: String,
     /// Base URL for the Torii gateway.
+    #[napi(js_name = "base_url")]
     pub base_url: String,
     /// Stream token presented when fetching chunks.
+    #[napi(js_name = "stream_token_b64")]
     pub stream_token_b64: String,
     /// Optional privacy events endpoint.
+    #[napi(js_name = "privacy_events_url")]
     pub privacy_events_url: Option<String>,
 }
 #[napi(object)]
@@ -3114,102 +3188,141 @@ pub struct JsCarArchiveStats {
     /// Total CAR archive size in bytes.
     pub size: JsU64,
     /// Hex-encoded digest of the CAR payload section.
+    #[napi(js_name = "payload_digest_hex")]
     pub payload_digest_hex: String,
     /// Hex-encoded digest of the full CAR archive.
+    #[napi(js_name = "archive_digest_hex")]
     pub archive_digest_hex: String,
     /// CID rendered as hexadecimal.
+    #[napi(js_name = "cid_hex")]
     pub cid_hex: String,
     /// Root CIDs for the archive rendered as hexadecimal.
+    #[napi(js_name = "root_cids_hex")]
     pub root_cids_hex: Vec<String>,
     /// Whether verification succeeded.
     pub verified: bool,
     /// Number of `PoR` leaves observed during verification.
+    #[napi(js_name = "por_leaf_count")]
     pub por_leaf_count: JsU64,
 }
 #[napi(object)]
 /// Council signature exported from a manifest governance proof bundle.
 pub struct JsCouncilSignature {
     /// Signer identifier rendered as hexadecimal.
+    #[napi(js_name = "signer_hex")]
     pub signer_hex: String,
     /// Raw signature rendered as hexadecimal.
+    #[napi(js_name = "signature_hex")]
     pub signature_hex: String,
 }
 #[napi(object)]
 /// Governance proofs bundled with the manifest.
 pub struct JsManifestGovernance {
     /// Council signatures authorising the manifest.
+    #[napi(js_name = "council_signatures")]
     pub council_signatures: Vec<JsCouncilSignature>,
 }
 #[napi(object)]
 /// CAR verification artefacts emitted after gateway fetches.
 pub struct JsCarVerification {
     /// Hex digest of the manifest.
+    #[napi(js_name = "manifest_digest_hex")]
     pub manifest_digest_hex: String,
     /// Hex digest of the manifest payload.
+    #[napi(js_name = "manifest_payload_digest_hex")]
     pub manifest_payload_digest_hex: String,
     /// Hex digest of the CAR archive recorded in the manifest.
+    #[napi(js_name = "manifest_car_digest_hex")]
     pub manifest_car_digest_hex: String,
     /// Manifest-declared content length.
+    #[napi(js_name = "manifest_content_length")]
     pub manifest_content_length: JsU64,
     /// Manifest-declared chunk count.
+    #[napi(js_name = "manifest_chunk_count")]
     pub manifest_chunk_count: JsU64,
     /// Chunk profile handle advertised by the manifest.
+    #[napi(js_name = "manifest_chunk_profile_handle")]
     pub manifest_chunk_profile_handle: String,
     /// Governance proofs bundled with the manifest.
+    #[napi(js_name = "manifest_governance")]
     pub manifest_governance: JsManifestGovernance,
     /// CAR archive statistics.
+    #[napi(js_name = "car_archive")]
     pub car_archive: JsCarArchiveStats,
 }
 #[napi(object)]
 /// Result payload produced by `sorafsGatewayFetch`.
 pub struct JsGatewayFetchResult {
     /// Manifest identifier rendered as hexadecimal.
+    #[napi(js_name = "manifest_id_hex")]
     pub manifest_id_hex: String,
     /// Chunker handle used for the session.
+    #[napi(js_name = "chunker_handle")]
     pub chunker_handle: String,
     /// Number of chunks assembled.
+    #[napi(js_name = "chunk_count")]
     pub chunk_count: u32,
     /// Total assembled bytes.
+    #[napi(js_name = "assembled_bytes")]
     pub assembled_bytes: JsU64,
     /// Concatenated payload (`CARv2` body).
     pub payload: Buffer,
     /// Optional telemetry region label.
+    #[napi(js_name = "telemetry_region")]
     pub telemetry_region: Option<String>,
     /// Requested anonymity policy label.
+    #[napi(js_name = "anonymity_policy")]
     pub anonymity_policy: String,
     /// Resulting policy status label.
+    #[napi(js_name = "anonymity_status")]
     pub anonymity_status: String,
     /// Reason for policy fallback, if any.
+    #[napi(js_name = "anonymity_reason")]
     pub anonymity_reason: String,
     /// Number of `SoraNet` providers selected.
+    #[napi(js_name = "anonymity_soranet_selected")]
     pub anonymity_soranet_selected: u32,
     /// Number of PQ-capable providers selected.
+    #[napi(js_name = "anonymity_pq_selected")]
     pub anonymity_pq_selected: u32,
     /// Number of classical providers selected.
+    #[napi(js_name = "anonymity_classical_selected")]
     pub anonymity_classical_selected: u32,
     /// Ratio of classical providers in the selection.
+    #[napi(js_name = "anonymity_classical_ratio")]
     pub anonymity_classical_ratio: f64,
     /// Ratio of PQ-capable providers in the selection.
+    #[napi(js_name = "anonymity_pq_ratio")]
     pub anonymity_pq_ratio: f64,
     /// Ratio of PQ-capable candidates in the scoreboard.
+    #[napi(js_name = "anonymity_candidate_ratio")]
     pub anonymity_candidate_ratio: f64,
     /// PQ deficit ratio relative to the requested policy.
+    #[napi(js_name = "anonymity_deficit_ratio")]
     pub anonymity_deficit_ratio: f64,
     /// PQ supply delta between candidates and selection.
+    #[napi(js_name = "anonymity_supply_delta")]
     pub anonymity_supply_delta: f64,
     /// Whether a brownout occurred.
+    #[napi(js_name = "anonymity_brownout")]
     pub anonymity_brownout: bool,
     /// Whether the brownout should trigger operator alerts.
+    #[napi(js_name = "anonymity_brownout_effective")]
     pub anonymity_brownout_effective: bool,
     /// Whether classical providers participated.
+    #[napi(js_name = "anonymity_uses_classical")]
     pub anonymity_uses_classical: bool,
     /// Provider-level outcome reports.
+    #[napi(js_name = "provider_reports")]
     pub provider_reports: Vec<JsMultiFetchProviderReport>,
     /// Per-chunk receipts summarising fetch attempts.
+    #[napi(js_name = "chunk_receipts")]
     pub chunk_receipts: Vec<JsMultiFetchChunkReceipt>,
     /// Browser manifest rendered as JSON when a local proxy is active.
+    #[napi(js_name = "local_proxy_manifest_json")]
     pub local_proxy_manifest_json: Option<String>,
     /// Manifest/CAR verification metadata.
+    #[napi(js_name = "car_verification")]
     pub car_verification: Option<JsCarVerification>,
     /// Scoreboard metadata captured during the fetch session.
     pub metadata: JsGatewayMetadata,
@@ -3219,50 +3332,73 @@ pub struct JsGatewayFetchResult {
 /// Scoreboard metadata emitted by the gateway orchestrator.
 pub struct JsGatewayMetadata {
     /// Number of direct `SoraNet` providers participating in the session.
+    #[napi(js_name = "provider_count")]
     pub provider_count: JsU64,
     /// Number of Torii gateway providers participating in the session.
+    #[napi(js_name = "gateway_provider_count")]
     pub gateway_provider_count: JsU64,
     /// Provider-mix label derived from the direct/gateway counts.
+    #[napi(js_name = "provider_mix")]
     pub provider_mix: String,
     /// Requested transport policy label.
+    #[napi(js_name = "transport_policy")]
     pub transport_policy: String,
     /// Whether a transport-policy override was applied.
+    #[napi(js_name = "transport_policy_override")]
     pub transport_policy_override: bool,
     /// Optional label describing the override that was applied.
+    #[napi(js_name = "transport_policy_override_label")]
     pub transport_policy_override_label: Option<String>,
     /// Requested anonymity policy label.
+    #[napi(js_name = "anonymity_policy")]
     pub anonymity_policy: String,
     /// Whether an anonymity-policy override was applied.
+    #[napi(js_name = "anonymity_policy_override")]
     pub anonymity_policy_override: bool,
     /// Optional label describing the anonymity override that was applied.
+    #[napi(js_name = "anonymity_policy_override_label")]
     pub anonymity_policy_override_label: Option<String>,
     /// Write-mode hint applied during the session.
+    #[napi(js_name = "write_mode")]
     pub write_mode: String,
     /// Whether the write-mode enforces PQ-only transport.
+    #[napi(js_name = "write_mode_enforces_pq")]
     pub write_mode_enforces_pq: bool,
     /// Maximum number of parallel chunks fetched per batch.
+    #[napi(js_name = "max_parallel")]
     pub max_parallel: Option<JsU64>,
     /// Maximum number of providers considered for the session.
+    #[napi(js_name = "max_peers")]
     pub max_peers: Option<JsU64>,
     /// Retry budget enforced per chunk.
+    #[napi(js_name = "retry_budget")]
     pub retry_budget: Option<JsU64>,
     /// Provider failure threshold enforced by the orchestrator.
+    #[napi(js_name = "provider_failure_threshold")]
     pub provider_failure_threshold: JsU64,
     /// Unix timestamp used when evaluating provider adverts.
+    #[napi(js_name = "assume_now_unix")]
     pub assume_now_unix: JsU64,
     /// Telemetry label recorded for the capture.
+    #[napi(js_name = "telemetry_source_label")]
     pub telemetry_source_label: Option<String>,
     /// Telemetry region label recorded for the capture.
+    #[napi(js_name = "telemetry_region")]
     pub telemetry_region: Option<String>,
     /// Whether a signed gateway manifest envelope was supplied.
+    #[napi(js_name = "gateway_manifest_provided")]
     pub gateway_manifest_provided: bool,
     /// Optional manifest identifier recorded for the capture.
+    #[napi(js_name = "gateway_manifest_id")]
     pub gateway_manifest_id: Option<String>,
     /// Optional manifest CID recorded for the capture.
+    #[napi(js_name = "gateway_manifest_cid")]
     pub gateway_manifest_cid: Option<String>,
     /// Whether downgrades to a single provider were permitted.
+    #[napi(js_name = "allow_single_source_fallback")]
     pub allow_single_source_fallback: bool,
     /// Whether implicit provider metadata was allowed when scoring adverts.
+    #[napi(js_name = "allow_implicit_metadata")]
     pub allow_implicit_metadata: bool,
 }
 fn js_range_capability_to_input(range: JsRangeCapability) -> RangeCapabilityInput {
@@ -3537,28 +3673,20 @@ fn build_local_proxy_config(cfg: &JsLocalProxyConfig) -> napi::Result<LocalQuicP
                 "localProxy.kaigiBridge.spoolDir must not be empty when provided",
             ));
         }
-        let mut bridge = ProxyKaigiBridgeConfig {
+        if kaigi_cfg.room_policy.as_deref() != Some("public") {
+            return Err(invalid_arg(
+                "localProxy.kaigiBridge.roomPolicy must be `public` for file delivery",
+            ));
+        }
+        let bridge = ProxyKaigiBridgeConfig {
             spool_dir: trimmed.to_string(),
             extension: kaigi_cfg
                 .extension
                 .as_ref()
                 .map(|ext| ext.trim().to_string())
                 .filter(|ext| !ext.is_empty()),
-            room_policy: None,
+            room_policy: Some("public".into()),
         };
-        if let Some(policy) = kaigi_cfg.room_policy.as_ref() {
-            let normalized = policy.trim().to_ascii_lowercase();
-            match normalized.as_str() {
-                "public" | "authenticated" => {
-                    bridge.room_policy = Some(normalized);
-                }
-                _ => {
-                    return Err(invalid_arg(
-                        "localProxy.kaigiBridge.roomPolicy must be `public` or `authenticated`",
-                    ));
-                }
-            }
-        }
         proxy.kaigi_bridge = Some(bridge);
     }
     Ok(proxy)
@@ -3613,14 +3741,6 @@ fn build_gateway_provider_input(
         privacy_events_url: privacy_url,
     })
 }
-fn manifest_envelope_from_options(options: &JsGatewayFetchOptions) -> Option<String> {
-    options
-        .manifest_envelope_b64
-        .as_ref()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
 fn client_id_from_options(options: &JsGatewayFetchOptions) -> Option<String> {
     options
         .client_id
@@ -3629,35 +3749,39 @@ fn client_id_from_options(options: &JsGatewayFetchOptions) -> Option<String> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
 }
+fn canonical_gateway_manifest_cid(value: &str) -> napi::Result<String> {
+    sorafs_car::gateway::validate_gateway_manifest_cid_hex(value).map_err(|_| {
+        invalid_arg(
+            "manifestCidHex must be a canonical 36-byte CIDv1 dag-cbor/BLAKE3-256 lowercase hex string",
+        )
+    })?;
+    Ok(value.to_owned())
+}
 fn build_gateway_fetch_config(
     manifest_id_hex: &str,
     chunker_handle: &str,
     options: &JsGatewayFetchOptions,
 ) -> napi::Result<GatewayFetchConfig> {
-    let manifest_envelope_b64 = manifest_envelope_from_options(options);
+    if let Some(encoded) = &options.manifest_envelope_b64 {
+        sorafs_car::gateway::decode_manifest_approval_base64(encoded)
+            .map_err(|reason| invalid_arg(format!("manifestEnvelopeB64: {reason}")))?;
+    }
     let client_id = client_id_from_options(options);
     let expected_cid_hex = options
         .manifest_cid_hex
-        .as_ref()
-        .map(|value| value.trim().to_ascii_lowercase())
-        .filter(|value| !value.is_empty());
+        .as_deref()
+        .map(canonical_gateway_manifest_cid)
+        .transpose()?;
     let expected_cache_version = options
         .cache_version
         .as_ref()
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    if let Some(ref cid) = expected_cid_hex
-        && (cid.len() != 64 || !cid.chars().all(|c| c.is_ascii_hexdigit()))
-    {
-        return Err(invalid_arg(
-            "manifestCidHex must be a 32-byte hex string when provided",
-        ));
-    }
     Ok(GatewayFetchConfig {
         manifest_id_hex: manifest_id_hex.to_string(),
         chunker_handle: chunker_handle.to_string(),
-        manifest_envelope_b64,
+        manifest_envelope_b64: options.manifest_envelope_b64.clone(),
         client_id,
         expected_manifest_cid_hex: expected_cid_hex,
         blinded_cid_b64: None,
@@ -4027,6 +4151,20 @@ fn apply_gateway_options(
             invalid_arg("writeMode must be one of 'read-only' or 'upload-pq-only'")
         })?;
     }
+    if let Some(overrides) = &options.policy_override {
+        if let Some(policy) = &overrides.transport_policy {
+            config.policy_override.transport_policy = Some(
+                TransportPolicy::parse(policy)
+                    .ok_or_else(|| invalid_arg("invalid policyOverride.transportPolicy"))?,
+            );
+        }
+        if let Some(policy) = &overrides.anonymity_policy {
+            config.policy_override.anonymity_policy = Some(
+                AnonymityPolicy::parse(policy)
+                    .ok_or_else(|| invalid_arg("invalid policyOverride.anonymityPolicy"))?,
+            );
+        }
+    }
     if let Some(proxy_cfg) = options.local_proxy.as_ref() {
         let config_value = build_local_proxy_config(proxy_cfg)?;
         config.local_proxy = Some(config_value);
@@ -4263,6 +4401,14 @@ pub fn sorafs_gateway_fetch(
     providers: Vec<JsGatewayProviderSpec>,
     options: Option<JsGatewayFetchOptions>,
 ) -> napi::Result<JsGatewayFetchResult> {
+    let opts = options.unwrap_or_default();
+    let mut orchestrator_config = OrchestratorConfig::default();
+    let max_peers = apply_gateway_options(&mut orchestrator_config, &opts)?;
+    if orchestrator_config.requires_established_route() {
+        return Err(invalid_arg(
+            "soranet-strict requires an established SoraNet route",
+        ));
+    }
     if providers.is_empty() {
         return Err(invalid_arg(
             "providers list must contain at least one entry",
@@ -4300,8 +4446,6 @@ pub fn sorafs_gateway_fetch(
         .iter()
         .map(build_gateway_provider_input)
         .collect::<napi::Result<Vec<_>>>()?;
-    let opts = options.unwrap_or_default();
-    let mut orchestrator_config = OrchestratorConfig::default();
     let mut scoreboard_path = scoreboard_path_from_options(&opts)?;
     if let Some(now) = opts.scoreboard_now_unix_secs.as_ref().map(|value| value.0) {
         orchestrator_config.scoreboard.now_unix_secs = now;
@@ -4309,7 +4453,6 @@ pub fn sorafs_gateway_fetch(
     let telemetry_label = trimmed_string_option(opts.scoreboard_telemetry_label.as_deref());
     let allow_implicit_metadata = opts.scoreboard_allow_implicit_metadata.unwrap_or(false);
     let allow_single_source_fallback = opts.allow_single_source_fallback.unwrap_or(false);
-    let max_peers = apply_gateway_options(&mut orchestrator_config, &opts)?;
     let telemetry_region = orchestrator_config.telemetry_region.clone();
     let gateway_config = build_gateway_fetch_config(&manifest_id, chunker_handle_trimmed, &opts)?;
     let manifest_envelope_present = gateway_config.manifest_envelope_b64.is_some();
@@ -9969,7 +10112,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         }
     }
     fn make_stream_token_b64(
-        manifest_id_hex: &str,
+        manifest_cid_hex: &str,
         provider_id_hex: &str,
         profile: &str,
         max_streams: u16,
@@ -9979,7 +10122,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             .copy_from_slice(&hex::decode(provider_id_hex).expect("decode provider identifier"));
         let body = StreamTokenBodyV1 {
             token_id: "01TESTTOKEN0000000000000000".to_string(),
-            manifest_cid: hex::decode(manifest_id_hex).expect("decode manifest id"),
+            manifest_cid: hex::decode(manifest_cid_hex).expect("decode manifest root CID"),
             provider_id,
             profile_handle: profile.to_string(),
             max_streams,
@@ -10042,6 +10185,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             transport_policy: None,
             anonymity_policy: None,
             write_mode: None,
+            policy_override: None,
             local_proxy: None,
             scoreboard_out_path: None,
             scoreboard_now_unix_secs: None,
@@ -10049,6 +10193,66 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             scoreboard_allow_implicit_metadata: None,
             allow_single_source_fallback: None,
         }
+    }
+    #[test]
+    fn gateway_config_preserves_supplied_approval_or_refuses_it() {
+        let manifest = "aa".repeat(32);
+        let build = |options: &JsGatewayFetchOptions| {
+            build_gateway_fetch_config(&manifest, "sorafs.sf1@1.0.0", options)
+        };
+        let mut options = empty_gateway_options();
+        assert!(build(&options).unwrap().manifest_envelope_b64.is_none());
+        for invalid in ["", " ", " YQ==", "YQ== ", "Y Q==", "YQ", "YR=="] {
+            options.manifest_envelope_b64 = Some(invalid.to_owned());
+            assert!(build(&options).is_err());
+        }
+        options.manifest_envelope_b64 = Some("YQ==".to_owned());
+        assert_eq!(
+            build(&options).unwrap().manifest_envelope_b64,
+            options.manifest_envelope_b64
+        );
+    }
+
+    #[test]
+    fn gateway_config_accepts_only_canonical_manifest_root_cid() {
+        let cid = hex::encode(sorafs_manifest::canonical_manifest_root_cid([0xab; 32]));
+        let manifest_id = "aa".repeat(32);
+        let mut options = empty_gateway_options();
+        options.manifest_cid_hex = Some(cid.clone());
+        let config = build_gateway_fetch_config(&manifest_id, "sorafs.sf1@1.0.0", &options)
+            .expect("canonical 36-byte root CID reaches the gateway unchanged");
+        assert_eq!(config.manifest_id_hex, manifest_id);
+        assert_eq!(
+            config.expected_manifest_cid_hex.as_deref(),
+            Some(cid.as_str())
+        );
+        for invalid in [
+            "aa".repeat(32),
+            String::new(),
+            cid.to_ascii_uppercase(),
+            format!(" {cid}"),
+            format!("{cid} "),
+            format!("0x{cid}"),
+            format!("00711f20{}", "ab".repeat(32)),
+            format!("01551f20{}", "ab".repeat(32)),
+            format!("01711220{}", "ab".repeat(32)),
+            format!("01711f1f{}", "ab".repeat(32)),
+            format!("01711f20{}", "00".repeat(32)),
+            format!("{cid}00"),
+            format!("8100711f20{}", "ab".repeat(32)),
+        ] {
+            options.manifest_cid_hex = Some(invalid);
+            assert!(
+                build_gateway_fetch_config(&manifest_id, "sorafs.sf1@1.0.0", &options).is_err()
+            );
+        }
+        options.manifest_cid_hex = None;
+        assert!(
+            build_gateway_fetch_config(&manifest_id, "sorafs.sf1@1.0.0", &options)
+                .expect("absent optional root remains absent")
+                .expected_manifest_cid_hex
+                .is_none()
+        );
     }
     #[test]
     fn gateway_rollout_phase_updates_default_anonymity() {
@@ -10099,6 +10303,37 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         opts.retry_budget = Some(3);
         apply_gateway_options(&mut config, &opts).expect("apply retry budget");
         assert_eq!(config.fetch.per_chunk_retry_limit, Some(3));
+    }
+    #[test]
+    fn gateway_strict_admission_precedes_plan_and_scoreboard_access() {
+        for (policy, requested, mode) in [
+            ("soranet-strict", "direct-only", "read-only"),
+            ("direct-only", "soranet-strict", "read-only"),
+            ("direct-only", "direct-only", "upload-pq-only"),
+        ] {
+            let mut opts = empty_gateway_options();
+            opts.transport_policy = Some(policy.into());
+            opts.policy_override = Some(JsGatewayPolicyOverride {
+                transport_policy: Some(requested.into()),
+                anonymity_policy: None,
+            });
+            opts.write_mode = Some(mode.into());
+            opts.scoreboard_out_path = Some(String::new());
+            let error = sorafs_gateway_fetch(
+                String::new(),
+                String::new(),
+                String::new(),
+                vec![],
+                Some(opts),
+            )
+            .err()
+            .expect("direct native gateway must refuse strict transport");
+            assert!(
+                error
+                    .reason
+                    .contains("requires an established SoraNet route")
+            );
+        }
     }
     #[test]
     fn gateway_write_mode_parses_upload_hint() {
@@ -10939,9 +11174,10 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         let manifest_id_hex = hex::encode(manifest_digest.as_bytes());
         let manifest_governance = manifest.governance.clone();
         let manifest_digest_copy = manifest_digest;
+        let manifest_cid_hex = hex::encode(&manifest.root_cid);
         let provider_id_hex = "aa".repeat(32);
         let stream_token_b64 = make_stream_token_b64(
-            &manifest_id_hex,
+            &manifest_cid_hex,
             &provider_id_hex,
             &chunker_handle,
             u16::try_from(plan.chunks.len()).expect("chunk count fits in u16"),
@@ -10955,7 +11191,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
         fs::create_dir_all(&car_dir).expect("create car directory");
         let options = JsGatewayFetchOptions {
             manifest_envelope_b64: None,
-            manifest_cid_hex: None,
+            manifest_cid_hex: Some(manifest_cid_hex),
             cache_version: None,
             client_id: Some("ci-test".into()),
             telemetry_region: Some("ci-region".into()),
@@ -10965,6 +11201,7 @@ seiyaku Privacy { permission CanCommitPrivateInput;
             transport_policy: Some("soranet-first".into()),
             anonymity_policy: None,
             write_mode: None,
+            policy_override: None,
             local_proxy: Some(JsLocalProxyConfig {
                 bind_addr: Some("127.0.0.1:0".into()),
                 telemetry_label: Some("test-proxy".into()),

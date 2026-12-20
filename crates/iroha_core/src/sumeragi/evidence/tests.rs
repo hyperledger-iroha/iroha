@@ -116,6 +116,145 @@ fn original_native_history_authenticates_every_certificate_intersection_signer()
     );
 }
 #[test]
+fn observation_retains_the_exact_original_wire_through_pending_custody() {
+    use iroha_allocation::AllocationRefusal;
+    use std::alloc::Layout;
+
+    let chain = chain();
+    let proof = vote_pair(&chain, 2, 0);
+    let canonical = Evidence::from_native(&proof).unwrap();
+    let bytes = canonical.native_frame().len();
+    let descriptor = Layout::array::<LocalEvidence>(MAX_COMMITTED_EVIDENCE_RECORDS).unwrap();
+    let budget = AllocationBudget::new(descriptor.size() + bytes);
+    let foreign = AllocationBudget::new(budget.limit_bytes());
+    let view = chain.state().view();
+    let mut pending = NativeEvidencePool::default();
+    let wrong = Evidence::from_native_in(&proof, &foreign).unwrap();
+    assert!(
+        matches!(
+            pending.retain(view.world(), wrong, 2, None, &budget),
+            Err(EvidenceAdmissionError::Preparation(
+                EvidencePreparationError::Invariant
+            ))
+        ),
+        "HC990 a foreign frame must not enter original pending evidence custody"
+    );
+    assert!(pending.entries.is_none());
+    assert_eq!(pending.bytes, 0);
+    assert_eq!(foreign.reserved_bytes(), 0);
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    let layout = Layout::array::<u8>(bytes).unwrap();
+    let (refused, injected) = crate::test_allocations::refuse_one_layout_during(layout, || {
+        Evidence::from_native_in(&proof, &budget)
+    });
+    assert!(injected);
+    assert!(matches!(
+        EvidenceAdmissionError::from(refused.unwrap_err()),
+        EvidenceAdmissionError::Preparation(EvidencePreparationError::DecodeResource(local))
+            if local.resource_error() == (norito::core::DecodeResourceError::AllocationFailed {
+                bytes: bytes as u64
+            })
+    ));
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    // Admission of the descriptor backing can still fail after encoding the frame.
+    let occupied = budget.try_reserve_bytes(1).unwrap();
+    let frame = Evidence::from_native_in(&proof, &budget).unwrap();
+    assert_eq!(budget.reserved_bytes(), bytes + 1);
+    assert!(matches!(
+        pending.retain(view.world(), frame, 2, None, &budget),
+        Err(EvidenceAdmissionError::Preparation(EvidencePreparationError::Admission(
+            AllocationRefusal::Capacity { requested_bytes, reserved_bytes, release, .. }
+        ))) if requested_bytes == descriptor.size() && reserved_bytes == bytes + 1
+            && budget.is_source_of(&release)
+    ));
+    assert_eq!(budget.reserved_bytes(), 1);
+    assert!(pending.entries.is_none());
+    drop(occupied);
+
+    let frame = Evidence::from_native_in(&proof, &budget).unwrap();
+    let original = frame.as_slice().as_ptr();
+    assert!(
+        pending
+            .retain(view.world(), frame, 2, None, &budget)
+            .unwrap()
+    );
+    let entry = &pending.entries.as_ref().unwrap().as_slice()[0];
+    assert_eq!(entry.frame.as_slice().as_ptr(), original);
+    assert_eq!(entry.frame.as_slice(), canonical.native_frame());
+    assert_eq!(entry.key, evidence_key(&canonical));
+    assert_eq!(pending.bytes, bytes);
+    assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
+    let other = Evidence::from_native_in(&proof, &foreign).unwrap();
+    assert!(matches!(
+        pending.retain(view.world(), other, 2, None, &foreign),
+        Err(EvidenceAdmissionError::Preparation(
+            EvidencePreparationError::Invariant
+        ))
+    ));
+    assert_eq!(foreign.reserved_bytes(), 0);
+    drop(pending);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn lane_replay_removal_requires_the_exact_original_incarnation_and_frame() {
+    let chain = chain();
+    let view = chain.state().view();
+    let lane = LocalLane {
+        lane: iroha_model_base::topology::LaneId::new(7),
+        incarnation: [3; 32],
+        instance: [4; 32],
+        created_at: 1,
+    };
+    let budget = AllocationBudget::new(MAX_LOCAL_EVIDENCE_BYTES);
+    let mut pending = NativeEvidencePool::default();
+    let mut frames = Vec::new();
+    for index in 0..3 {
+        let native = vote_pair(&chain, index, 0);
+        let frame = Evidence::from_native_in(&native, &budget).unwrap();
+        let original = frame.as_slice().as_ptr();
+        let proof = Evidence::from_native(&native).unwrap();
+        frames.push((evidence_key(&proof), proof, original));
+        assert!(
+            pending
+                .retain(view.world(), frame, 2, Some(lane), &budget)
+                .unwrap()
+        );
+    }
+    frames.sort_unstable_by_key(|row| row.0);
+    let (key, proof, original) = &frames[1];
+    let retained = budget.reserved_bytes();
+    let total = pending.bytes;
+    let other = LocalLane {
+        incarnation: [5; 32],
+        ..lane
+    };
+    assert!(pending.take_lane_replay(*key, other, proof).is_none());
+    assert!(pending.take_lane_replay(*key, lane, &frames[0].1).is_none());
+    assert_eq!(pending.bytes, total);
+    let removed = pending.take_lane_replay(*key, lane, proof).unwrap();
+    assert_eq!(removed.frame.as_slice().as_ptr(), *original);
+    assert_eq!(budget.reserved_bytes(), retained);
+    assert_eq!(pending.bytes, total - proof.native_frame().len());
+    assert!(pending.take_lane_replay(*key, lane, proof).is_none());
+    drop(removed);
+    assert_eq!(
+        budget.reserved_bytes(),
+        retained - proof.native_frame().len()
+    );
+    let remaining = pending.entries.as_ref().unwrap().as_slice();
+    assert_eq!(remaining.len(), 2);
+    assert_eq!(
+        (remaining[0].key, remaining[1].key),
+        (frames[0].0, frames[2].0)
+    );
+    drop(pending);
+    assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
 fn observer_pool_is_charged_and_refusal_preserves_original_source() {
     let mut chain = chain();
     chain.commit(Vec::new());
@@ -244,6 +383,163 @@ fn observer_pool_is_charged_and_refusal_preserves_original_source() {
 }
 
 #[test]
+fn pending_evidence_refunds_wait_for_prune_and_capture_unlock() {
+    use iroha_allocation::AllocationRefusal;
+    use std::{
+        sync::{Arc, OnceLock, Weak},
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct Probe {
+        state: Weak<State>,
+        observed: OnceLock<Option<usize>>,
+    }
+    impl Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            let state = self.state.upgrade().unwrap();
+            // Try once so a callback under its own mutex fails without blocking.
+            let seen = state
+                .native_pending_evidence
+                .try_lock()
+                .map(|pool| pool.bytes);
+            self.observed.set(seen).unwrap();
+        }
+    }
+
+    let mut chain = chain();
+    chain.commit(Vec::new());
+    let proof = conflict(&chain, 2);
+    assert!(observe(chain.state(), &proof).unwrap());
+    let bytes = Evidence::from_native(&proof).unwrap().native_frame().len();
+    for committed in [false, true] {
+        if committed {
+            chain.commit(Vec::new());
+        }
+        let state = chain.state();
+        let budget = state.evidence_preparation_budget();
+        let retained = budget.reserved_bytes();
+        assert_eq!(state.native_pending_evidence.lock().bytes, bytes);
+        let mut registration = crate::unit_test_support::release_registration(budget);
+        // Before commitment only the descriptor fits. Failure to copy the frame
+        // refunds that descriptor and leaves the signed source in the queue.
+        let blocker = (!committed).then(|| {
+            let descriptor = std::mem::size_of::<ChargedBuffer<u8>>();
+            budget
+                .try_reserve_bytes(budget.limit_bytes() - budget.reserved_bytes() - descriptor)
+                .unwrap()
+        });
+        let AllocationRefusal::Capacity { release, .. } =
+            budget.try_reserve_bytes(budget.limit_bytes()).unwrap_err()
+        else {
+            panic!("the pending proof must occupy its original finite pool");
+        };
+        let probe = Arc::new(Probe {
+            state: Arc::downgrade(state),
+            observed: OnceLock::new(),
+        });
+        let waker = Waker::from(Arc::clone(&probe));
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(registration.poll_wait(&release, &mut cx), Poll::Pending);
+        let carrier = if committed { 4 } else { 3 };
+        let result = pending_evidence_admissions(state, carrier, state.state_view_generation());
+        let remaining = if committed {
+            assert!(result.unwrap().as_slice().is_empty());
+            0
+        } else {
+            assert!(matches!(
+                result,
+                Err(EvidenceAdmissionError::Preparation(EvidencePreparationError::Admission(
+                    AllocationRefusal::Capacity { requested_bytes, .. }
+                ))) if requested_bytes == bytes
+            ));
+            bytes
+        };
+        assert_eq!(
+            probe.observed.get(),
+            Some(&Some(remaining)),
+            "HC995 original evidence refunds must wait for pending unlock"
+        );
+        assert_eq!(registration.poll_wait(&release, &mut cx), Poll::Ready(()));
+        drop(registration);
+        drop(blocker);
+        assert_eq!(budget.reserved_bytes(), retained - (bytes - remaining));
+    }
+}
+
+#[test]
+fn proposal_preserves_original_evidence_backing_and_refunds_after_last_clone() {
+    use iroha_data_model::consensus::{NposConsensusEffects, NposEvidenceAdmissions};
+    use norito::codec::{DecodeAll, Encode};
+
+    let mut chain = chain();
+    chain.commit(Vec::new());
+    let native = conflict(&chain, 2);
+    let state = chain.state();
+    let budget = state.evidence_preparation_budget();
+    assert!(observe(state, &native).unwrap());
+    let held = budget.reserved_bytes();
+    let capture = || pending_evidence_admissions(state, 3, state.state_view_generation()).unwrap();
+    let selected = capture();
+    let frame = selected[0].native_frame().as_ptr();
+    let array = selected.as_slice().as_ptr();
+    let bytes = selected.0.allocation_bytes().unwrap();
+    let layout = NposEvidenceAdmissions::allocation_layout();
+    let original = NposConsensusEffects {
+        evidence_admissions: selected.into_proposal(budget).unwrap(),
+        ..Default::default()
+    };
+    assert!(
+        original.evidence_admissions.admitted_to(budget),
+        "HC918 the proposal must retain its original evidence charges"
+    );
+    assert_eq!(budget.reserved_bytes(), held + bytes + layout.size());
+    let encoded = original.encode();
+    let wire = NposConsensusEffects::decode_all(&mut encoded.as_slice()).unwrap();
+    assert_eq!(wire, original);
+    assert!(!wire.evidence_admissions.admitted_to(budget));
+    let mut shared = None;
+    assert_eq!(
+        crate::test_allocations::allocations_during(|| shared = Some(original.clone())),
+        0
+    );
+    let shared = shared.unwrap();
+    assert!(NposEvidenceAdmissions::ptr_eq(
+        &original.evidence_admissions,
+        &shared.evidence_admissions
+    ));
+    drop(original);
+    assert_eq!(shared.evidence_admissions.as_slice().as_ptr(), array);
+    assert_eq!(shared.evidence_admissions[0].native_frame().as_ptr(), frame);
+    assert_eq!(budget.reserved_bytes(), held + bytes + layout.size());
+    drop(shared);
+    assert_eq!(budget.reserved_bytes(), held);
+
+    let graph = capture();
+    let limit = budget.limit_bytes();
+    budget.set_limit_bytes(held + bytes + layout.size() - 1);
+    let refusal = graph.into_proposal(budget).unwrap_err();
+    assert!(refusal.release_wait().is_some());
+    assert_eq!(budget.reserved_bytes(), held);
+    budget.set_limit_bytes(limit);
+    let graph = capture();
+    let (result, injected) =
+        crate::test_allocations::refuse_one_layout_during(layout, || graph.into_proposal(budget));
+    assert!(injected);
+    assert_eq!(
+        result.unwrap_err(),
+        EvidencePreparationError::Allocator {
+            requested_bytes: layout.size()
+        }
+    );
+    assert_eq!(budget.reserved_bytes(), held);
+    let retry = capture().into_proposal(budget).unwrap();
+    assert_eq!(retry, wire.evidence_admissions);
+    drop(retry);
+    assert_eq!(budget.reserved_bytes(), held);
+    assert!(!observe(state, &native).unwrap());
+}
+
+#[test]
 fn captured_admission_uses_the_original_parent_even_after_successor_admission() {
     let mut chain = chain();
     chain.commit(Vec::new());
@@ -333,6 +629,49 @@ fn original_carrier_admits_then_finality_terminalizes_exact_parent_evidence() {
     drop(view);
     validate_persisted_records(chain.state()).unwrap();
 }
+#[test]
+fn committed_root_observations_release_local_frames_without_requeueing_replays() {
+    let mut chain = chain();
+    chain.commit(Vec::new());
+    let native = conflict(&chain, 2);
+    let NativeEvidence::ConflictingCertificates(first, second) = &native else {
+        unreachable!()
+    };
+    let replay = NativeEvidence::ConflictingCertificates(second.clone(), first.clone());
+    let key = evidence_key(&Evidence::from_native(&native).unwrap());
+    assert!(observe(chain.state(), &native).unwrap());
+    chain.commit(Vec::new());
+    for expected in [
+        EvidencePenaltyStatus::Pending,
+        EvidencePenaltyStatus::Applied { height: 5 },
+    ] {
+        if expected.is_terminal() {
+            chain.commit(Vec::new());
+            chain.commit(Vec::new());
+        }
+        let state = chain.state();
+        assert_eq!(
+            state
+                .view()
+                .world()
+                .consensus_evidence()
+                .get(&key)
+                .unwrap()
+                .penalty_status,
+            expected
+        );
+        assert!(!observe(state, &replay).unwrap());
+        let pending = state.native_pending_evidence.lock();
+        assert_eq!(pending.bytes, 0);
+        assert!(
+            pending
+                .entries
+                .as_ref()
+                .is_none_or(|rows| rows.as_slice().is_empty())
+        );
+    }
+}
+
 #[test]
 fn pristine_token_rejects_an_identical_foreign_state_without_any_effect() {
     let first = chain();
@@ -754,7 +1093,7 @@ fn local_lane_observations_use_inclusive_retirement_and_never_a_native_height_cl
         SumeragiLaneCustody, SumeragiLaneCustodySigners, SumeragiLaneFrontier,
     };
     use iroha_model_base::topology::LaneId;
-    // Local queue predicates only: these deliberately raw frames grant no proposal authority.
+    // Canonical syntax alone grants no proposal authority.
     let source = World::new();
     let mut world = source.block();
     world
@@ -788,10 +1127,31 @@ fn local_lane_observations_use_inclusive_retirement_and_never_a_native_height_cl
     world.sumeragi_lanes.get_mut().custody.push(row);
     let budget = AllocationBudget::new(1 << 20);
     let mut pool = NativeEvidencePool::default();
-    for (subject, byte) in [(1, 1), (u64::MAX, 2)] {
+    for subject in [1, u64::MAX] {
+        let first = Vote {
+            kind: VoteKind::Prepare,
+            instance: Hash32(lane.instance),
+            epoch: iroha_sumeragi::types::EpochId {
+                epoch: 1,
+                context: Hash32([41; 32]),
+            },
+            height: subject,
+            view: 0,
+            block_hash: Hash32([42; 32]),
+            result: Hash32([43; 32]),
+            signer: 2,
+            sig: Signature([0; iroha_sumeragi::types::SIGNATURE_LEN]),
+        };
+        let second = Vote {
+            block_hash: Hash32([44; 32]),
+            sig: first.sig.clone(),
+            ..first
+        };
+        let pair = NativeEvidence::VoteEquivocation(first, second);
         assert!(
             pool.retain(
-                &Evidence { native: vec![byte] },
+                &world,
+                Evidence::from_native_in(&pair, &budget).unwrap(),
                 subject,
                 Some(lane),
                 &budget
@@ -800,6 +1160,8 @@ fn local_lane_observations_use_inclusive_retirement_and_never_a_native_height_cl
         );
     }
     let retained = budget.reserved_bytes();
+    let frame_bytes = pool.bytes;
+    assert!(frame_bytes > 0);
     pool.prune(&world, u64::MAX).unwrap();
     assert_eq!(pool.entries.as_ref().unwrap().as_slice().len(), 2);
     assert_eq!(
@@ -819,7 +1181,7 @@ fn local_lane_observations_use_inclusive_retirement_and_never_a_native_height_cl
     assert_eq!(pool.bytes, 0);
     assert_eq!(
         budget.reserved_bytes(),
-        retained - 2,
+        retained - frame_bytes,
         "frame bytes refund exactly; descriptor backing remains owned"
     );
     world.sumeragi_lanes.get_mut().custody[0].incarnation = [99; 32];
@@ -1080,10 +1442,15 @@ fn original_root_observation_refusal_keeps_pending_bytes_and_same_state_retry() 
         usize::try_from(attempted).unwrap() - ceiling - 1
     });
     assert!(policy_bytes > 0);
-    // Observation first canonicalizes the native pair through counted output. Admit
-    // exactly that and the policy read, so the routing read is the refused operation.
+    // Admit both ordered artifacts, the final frame and the policy read, so that
+    // the routing read is the refused operation.
     let canonical_bytes = norito::with_decode_limits_scope(limits(ceiling), || {
-        assert_eq!(Evidence::from_native(&native).unwrap(), original);
+        assert_eq!(
+            Evidence::from_native_in(&native, budget)
+                .unwrap()
+                .as_slice(),
+            original.native_frame()
+        );
         let norito::Error::TotalAllocationExceeded { attempted, .. } =
             norito::core::reserve_decode_allocation(ceiling + 1).unwrap_err()
         else {
@@ -1093,7 +1460,8 @@ fn original_root_observation_refusal_keeps_pending_bytes_and_same_state_retry() 
     });
     let admitted = canonical_bytes + policy_bytes;
     let expected = norito::with_decode_limits_scope(limits(admitted), || {
-        assert_eq!(Evidence::from_native(&native).unwrap(), original);
+        let frame = Evidence::from_native_in(&native, budget).unwrap();
+        assert_eq!(frame.as_slice(), original.native_frame());
         assert!(horizon(view.world()).unwrap().is_some());
         routing::read_routing_root_scope(view.world()).unwrap_err()
     });

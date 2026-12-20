@@ -73,6 +73,54 @@ def _write_map(
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def test_native_package_release_label_bound() -> None:
+    longest = "1.0.0+" + "x" * 122
+    assert version_map.is_release_version(longest)
+    assert not version_map.is_release_version(longest + "x")
+    assert not version_map.is_release_version(None)
+
+
+@pytest.mark.parametrize("schema", ["1.0", "true", '"1"'])
+def test_schema_version_requires_an_integer(tmp_path: Path, schema: str) -> None:
+    _write_map(tmp_path, _write_package_sources(tmp_path))
+    path = tmp_path / "release/version-map.toml"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("schema_version = 1", f"schema_version = {schema}"),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="schema_version"):
+        version_map.validate_version_map(
+            tmp_path, required_package_contracts=None, release_package_ids=None
+        )
+
+
+@pytest.mark.parametrize("version", ["1.0.0-01", "1.0.0-rc.01", "1.0.0-0.00.x+01"])
+def test_numeric_prerelease_identifiers_reject_leading_zeroes(
+    tmp_path: Path, version: str
+) -> None:
+    rows = _write_package_sources(tmp_path)
+    _write_map(tmp_path, rows, release_version=version)
+    with pytest.raises(ValueError, match="canonical SemVer"):
+        version_map.validate_version_map(
+            tmp_path, required_package_contracts=None, release_package_ids=None
+        )
+    source = tmp_path / "swift/VERSION"
+    source.write_text(version, encoding="ascii")
+    with pytest.raises(ValueError, match="invalid or missing version"):
+        version_map._read_declared_version(source, "plain-semver")
+
+
+@pytest.mark.parametrize("version", ["1.0.0-0", "1.0.0-rc.10+001", "1.0.0-01alpha.0-1"])
+def test_accepts_canonical_prerelease_and_unpadded_or_padded_build_identifiers(
+    tmp_path: Path, version: str
+) -> None:
+    _write_map(tmp_path, _write_package_sources(tmp_path), release_version=version)
+    summary = version_map.validate_version_map(
+        tmp_path, required_package_contracts=None, release_package_ids=None
+    )
+    assert summary["release_version"] == version
+
+
 def test_read_bytes_no_follow_rejects_symlink_and_non_regular(tmp_path: Path) -> None:
     regular = tmp_path / "regular"
     regular.write_bytes(b"version")
@@ -98,12 +146,18 @@ def test_json_object_hook_rejects_duplicate_members() -> None:
 
 @pytest.mark.parametrize(
     "relative",
-    ["", "../outside", "/absolute", "a/./b", "a\\b", "file://source", "a%2fb"],
+    [
+        "", ".", "../outside", "/absolute", "a/./b", "a//b", "a/b/",
+        "a\\b", "file://source", "a%2fb", "C:relative", "a/b:stream",
+    ],
 )
 def test_require_regular_repo_file_rejects_ambiguous_paths(
     tmp_path: Path, relative: str
 ) -> None:
-    with pytest.raises(ValueError):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a/b").write_text("present", encoding="ascii")
+    assert version_map._require_regular_repo_file(tmp_path, "a/b") == tmp_path / "a/b"
+    with pytest.raises(ValueError, match="canonical|forbidden|non-empty"):
         version_map._require_regular_repo_file(tmp_path, relative)
 
 
@@ -201,7 +255,10 @@ def test_validate_version_map_rejects_version_drift_and_extra_fields(tmp_path: P
         )
 
 
-@pytest.mark.parametrize("mismatched_id", sorted(version_map.RELEASE_PACKAGE_IDS))
+@pytest.mark.parametrize(
+    "mismatched_id",
+    ("sorafs-car", "sorafs-chunker", "sorafs-manifest", "sorafs-orchestrator"),
+)
 def test_release_version_must_match_every_cli_release_package(
     tmp_path: Path, mismatched_id: str
 ) -> None:

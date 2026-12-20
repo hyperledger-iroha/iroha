@@ -138,7 +138,7 @@ and the [native wallet](../../crates/iroha_wallet/src/stock.rs).
 ## Paid browser entry
 
 The current profile is
-`0c1ba2b041d8c50f83d5ba02c798f7a4a1d9c198d4c3760b96c98458e9850765`.
+`e1a2d6fc425af6453a9f8c0e99b7e9375d71b13ee64ebce2f4c8743f01122f2b`.
 Every registered gameplay key must differ from every spending key in the
 room, including those belonging to other players. The browser checks
 `/v1/games/capabilities` for the Connect frame and session buffer limits
@@ -209,7 +209,10 @@ unchanged. Neither network metadata nor evidence can select an exception.
 1. Verify the original signed NPoS genesis and initial BLS-normal roster.
    Preserve the original BLS election beacon. Authenticate every native
    successor through the last BLS height H, with no execution keys or
-   votes in those history entries.
+   votes in those history entries. The testnet policy separately pins the
+   foundation checkpoint, the last archived block A and the first current
+   block A+1. Use the archive reader only through A. Verify complete current
+   bodies starting at A+1, including any remaining BLS decisions through H.
 2. Provision H, its original result digest and the ordered H+1 execution
    keys independently. The native decision at H must activate the exact
    prepared ML-DSA-65 generation. Match its ordered voting keys against
@@ -252,8 +255,15 @@ preceding height. Compare a separately obtained snapshot with
 `published_world_root` together. The successor's certified parent root
 binds that World after publication. A block's own execution root covers an
 earlier stage. To check the published World at height H, include and
-independently pin H+1. This archive tool accepts predecessor-format history
-only. Use native restore for a current-format successor.
+independently pin H+1. To pin the transition to current bodies, use
+`taira-verify-history --encoding-boundary` with the independent foundation
+checkpoint, a separate current proof directory and the block and result
+pins for A+1. The tool verifies that additional full current successor
+before writing `taira-encoding.norito`. See the
+[recovery prerequisites](sumeragi_pq_archive.md#recovery-prerequisites)
+for the complete command. Supply the resulting file to
+`iroha-stock taira-policy --encoding-boundary` for independent replay by
+validators and wallets.
 
 The last block with the predecessor encoding can be much earlier than H.
 Supply unchanged current proofs for the intervening decisions. Height H
@@ -294,7 +304,9 @@ It requires the original dealer tables, receipts and opening panels.
 The [funded PQ check](sumeragi_pq_beacon.md#funded-race-check) crosses a
 native NPoS retention boundary and verifies the six receipts in Rust
 and the JavaScript SDK. The desktop independently derives the winner
-and checks the final liability. The following installation limits
+and checks the final liability. A [four-daemon rehearsal](sumeragi_pq_beacon.md#rotation-and-recovery-checks)
+also verified two public draws, cancellation of an unready committee,
+recovery and paid settlement at H17. The following installation limits
 apply to the deployed threshold profiles.
 
 The threshold key ceremony checks signatures on recipient keys, dealer commitments,
@@ -517,6 +529,26 @@ to name this exact roster. A missing freeze or opening, a different roster,
 or a non-boundary predecessor prevents publication. Each wallet rechecks
 the same prefix when it installs and uses the new interval. Retain each
 policy for its original receipts.
+
+For an existing wallet, compare the installed and proposed policies locally.
+Use the wallet's pinned network ID and independently authenticated policy
+digests. The mirror has no authority to supply either pin.
+
+```sh
+iroha-stock verify-renewal --network-id "$NETWORK_ID" \
+  --previous "$INSTALLED_POLICY" --policy "$SUCCESSOR_POLICY"
+```
+
+The command checks both strict PQ policies, including their signed NPoS
+genesis, chain, original validator and execution keys, keyed State schema
+and adjacent witness intervals. It prints `verified` followed by the two
+SHA-256 digests in input order. Compare both to the expected bytes before
+staging. This check alone cannot establish who won the election. Replay the
+authenticated history from genesis with the saved checkpoint height and
+digest, verify the retiring committee's last decision and authenticate the
+successor committee's first observation. If a race spans the change, verify
+the terminal session again under the new policy before checking the payout
+receipt. Preserve the original approval and position for recovery.
 
 Keep the [historical Taira transition](../../specs/runtime/taira_keyed_state_v1.md)
 separate. The [account ID cutover](../../specs/account_id_commitment.md#92-owner-decision-and-taira)

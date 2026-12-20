@@ -322,6 +322,10 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
         task::{Context, Waker},
     };
 
+    // The waiters observe entire pools, including credits from genesis versions
+    // that another thread can collect while this replay owns the State writers.
+    // Pin before constructing the chain so only this operation can wake them.
+    let _state_retirement = crossbeam_epoch::pin();
     publication_tests::with_worker(move |chain, worker, blocks, events| {
         let state = Arc::clone(&worker.context.state);
         let budget = state.ivm_execution_budget();
@@ -371,6 +375,12 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
                         .is_pending()
                 );
             }
+            crate::unit_test_support::exercise_fixture_reclamation();
+            assert_eq!(
+                state.replay_retirement_sources_for_test(),
+                original_sources,
+                "a collector pass must not satisfy a replay waiter before publication"
+            );
             sources = Some(original_sources);
             assert!(matches!(
                 overlay.try_publish_with_queue_fees(fees),
@@ -424,7 +434,7 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
                 );
                 assert!(worker.recovery.is_none());
                 let pending = worker.pending_commit.as_ref().unwrap();
-                assert!(pending.matches(&block, &qc));
+                assert!(pending.matches(worker.live.as_ref(), &block, &qc));
                 assert_eq!(
                     pending.telemetry_origin,
                     CommitTelemetryOrigin::HistoricalReplay
@@ -433,7 +443,7 @@ fn check_historical_replay_retirement(case: ReplayRetirementCase) {
                     pending.native_contexts.canonical_bytes().as_ptr(),
                     original_contexts
                 );
-                let expected_events = pending.events.len();
+                let expected_events = pending.event_count();
                 assert!(expected_events > 0);
                 assert!(worker.live.as_ref().unwrap().overlay.is_none());
                 assert_eq!(

@@ -48,6 +48,109 @@ fn collect(
 }
 
 #[test]
+fn proposal_actions_share_original_graph_until_last_clone() {
+    use iroha_allocation::ChargedShared;
+    use iroha_data_model::consensus::NposPenaltyActions;
+    use norito::codec::{DecodeAll, Encode};
+
+    let (peer, validator, amount) = source();
+    let pool = AllocationBudget::new(1 << 20);
+    let foreign = AllocationBudget::new(pool.limit_bytes());
+    let graph = collect(&peer, &validator, &amount, &pool).unwrap();
+    let original = graph.as_slice().as_ptr();
+    let bytes = graph.allocation_bytes();
+    let shell = ChargedShared::<RetainedPayload<Vec<NposPenaltyAction>>>::allocation_layout();
+    let ordinary = NposConsensusEffects {
+        penalty_actions: NposPenaltyActions::from_untrusted(graph.as_slice().to_vec()),
+        ..Default::default()
+    };
+    let effects = NposConsensusEffects {
+        penalty_actions: graph.into_proposal(&pool).unwrap(),
+        ..Default::default()
+    };
+    assert!(
+        effects.penalty_actions.admitted_to(&pool),
+        "HC917 proposal actions must retain original pool custody"
+    );
+    assert!(!effects.penalty_actions.admitted_to(&foreign));
+    assert_eq!(effects.penalty_actions.as_slice().as_ptr(), original);
+    assert_eq!(pool.reserved_bytes(), bytes + shell.size());
+    let encoded = effects.encode();
+    assert_eq!(ordinary.encode(), encoded);
+    assert_eq!(
+        NposConsensusEffects::decode_all(&mut encoded.as_slice()).unwrap(),
+        effects
+    );
+    let mut shared = None;
+    assert_eq!(allocations_during(|| shared = Some(effects.clone())), 0);
+    let shared = shared.unwrap();
+    assert!(NposPenaltyActions::ptr_eq(
+        &effects.penalty_actions,
+        &shared.penalty_actions
+    ));
+    drop(effects);
+    assert_eq!(shared.penalty_actions.as_slice().as_ptr(), original);
+    assert_eq!(pool.reserved_bytes(), bytes + shell.size());
+    drop(shared);
+    assert_eq!(pool.reserved_bytes(), 0);
+}
+
+#[test]
+fn proposal_control_refuses_foreign_or_short_pool_and_preserves_typed_failure() {
+    use iroha_allocation::ChargedShared;
+    use iroha_data_model::consensus::{NposPenaltyActions, NposPenaltyActionsCustodyError};
+
+    let (peer, validator, amount) = source();
+    let pool = AllocationBudget::new(1 << 20);
+    let foreign = AllocationBudget::new(pool.limit_bytes());
+    let graph = collect(&peer, &validator, &amount, &pool).unwrap();
+    let original = graph.as_slice().as_ptr();
+    let bytes = graph.allocation_bytes();
+    let (graph, refusal) = NposPenaltyActions::try_from_retained(graph.0, &foreign).unwrap_err();
+    assert!(matches!(
+        refusal,
+        NposPenaltyActionsCustodyError::ForeignPool
+    ));
+    assert_eq!(foreign.reserved_bytes(), 0);
+    let layout = ChargedShared::<RetainedPayload<Vec<NposPenaltyAction>>>::allocation_layout();
+    let blocker = pool
+        .try_reserve_bytes(pool.limit_bytes() - bytes - layout.size() + 1)
+        .unwrap();
+    let (graph, refusal) = NposPenaltyActions::try_from_retained(graph, &pool).unwrap_err();
+    assert!(
+        matches!(refusal, NposPenaltyActionsCustodyError::ControlAdmission(
+        AllocationRefusal::Capacity { requested_bytes, .. }
+    ) if requested_bytes == layout.size())
+    );
+    assert_eq!(graph.get().as_ptr(), original);
+    drop(blocker);
+    assert_eq!(pool.reserved_bytes(), bytes);
+    let (result, refused) =
+        refuse_one_layout_during(layout, || FundedPenaltyActions(graph).into_proposal(&pool));
+    assert!(refused);
+    assert_eq!(
+        result.unwrap_err(),
+        EvidencePreparationError::Allocator {
+            requested_bytes: layout.size()
+        }
+    );
+    assert_eq!(pool.reserved_bytes(), 0);
+    let graph = collect(&peer, &validator, &amount, &pool).unwrap();
+    pool.set_limit_bytes(bytes);
+    let short = graph.into_proposal(&pool).unwrap_err();
+    assert!(short.release_wait().is_some());
+    assert_eq!(pool.reserved_bytes(), 0);
+    pool.set_limit_bytes(0);
+    assert!(
+        FundedPenaltyActions::empty(&pool)
+            .unwrap()
+            .into_proposal(&pool)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn action_graph_retains_exact_layouts_pointers_and_original_pool_through_moves() {
     let (peer, validator, amount) = source();
     let pool = AllocationBudget::new(1 << 20);
@@ -248,7 +351,7 @@ fn funded_slash_amount_matches_shared_arithmetic_and_deduplicates_without_new_gr
     let (peer, validator, amount) = source();
     let pool = AllocationBudget::new(1 << 20);
     for bps in [0, 1, 3_333, 10_000, u16::MAX] {
-        let actual = slash_amount(&amount, bps, &pool).unwrap();
+        let actual = slash_amount(QuantityAccumulator::from_quantity(&amount), bps, &pool).unwrap();
         let expected = crate::smartcontracts::isi::staking::max_slash_amount(&amount, bps).unwrap();
         assert_eq!(actual.get(), &expected);
     }

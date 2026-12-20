@@ -292,7 +292,9 @@ fn commission(
     };
     let (verifier, seats) = if migration {
         let pins = decode(&root.read(taira::PINS, PIN_LIMIT)?)?;
-        let (verifier, seats) = taira::verify(recovered, &local, pins)?;
+        let encoding = iroha_core::kura::TairaArchiveV1::read_boundary(&root)
+            .map_err(|_| refused("missing or invalid Taira encoding boundary"))?;
+        let (verifier, seats) = taira::verify(recovered, &local, pins, encoding)?;
         (verifier, Some(seats))
     } else {
         let pins: Pins = decode(&root.read("pins.norito", PIN_LIMIT)?)?;

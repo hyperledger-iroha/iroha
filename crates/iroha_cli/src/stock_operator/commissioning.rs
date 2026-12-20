@@ -16,6 +16,8 @@ use zeroize::Zeroizing;
 
 #[cfg(test)]
 mod handoff_tests;
+mod renewal;
+pub(super) use renewal::Renewal;
 
 const HOME: &str = "stock-witness";
 const ENROLLMENT_LIMIT: usize = 8192;
@@ -224,6 +226,9 @@ struct TairaMigration {
     /// Canonical original height-one proof. Its proposal must equal --genesis.
     #[arg(long)]
     genesis_proof: PathBuf,
+    /// Independently authenticated taira-encoding.norito from foundation adoption.
+    #[arg(long)]
+    encoding_boundary: PathBuf,
     /// Original BLS-normal validators from independent genesis pins, in canonical order.
     #[arg(long, required = true)]
     initial_validator: Vec<PublicKey>,
@@ -380,6 +385,7 @@ impl PolicyInputs {
         let policy = match migration {
             Some(cut) => StockDeploymentPolicyV1::Taira(TairaStockFinalityPolicyV1 {
                 pins,
+                encoding: decode(&iroha_fs::read_regular(&cut.encoding_boundary, 1024)?)?,
                 activation_height: cut.activation_height,
                 activation_result: cut.activation_result,
             }),

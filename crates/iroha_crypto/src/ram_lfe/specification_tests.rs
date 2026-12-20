@@ -379,7 +379,12 @@ fn torii_call_order_is_what_the_inventory_states() {
         position(derive, "validate_output_opening(")
             < position(derive, "identifier_hashes_from_output_hash(")
     );
-    assert!(position(derive, "is_phone_retail()") < position(derive, "attestation.verify("));
+    let attestor = method_body(&source, "identifier_attestor<'a>");
+    assert!(
+        position(attestor, "is_phone_retail()") < position(attestor, "require_attestation_key(")
+    );
+    assert!(position(derive, "identifier_attestor(") < position(derive, "self.execute_owner_prf("));
+    assert!(position(derive, "identifier_attestor(") < position(derive, "attestation.verify("));
     assert!(
         position(derive, "attestation.verify(")
             < position(derive, "identifier_hashes_from_output_hash(")
@@ -490,7 +495,7 @@ fn pinned_policy() -> RamLfePolicyV1 {
     }
 }
 
-/// Every canonical byte string of the contract the amendment must leave unchanged.
+/// Canonical byte strings pinned across all three classes.
 fn canonical_vectors() -> Vec<(&'static str, String)> {
     let frame = |value: &dyn Fn() -> Vec<u8>| hex::encode(value());
     let affine = pinned_identity(RamLfeClassV1::Affine, &PINNED_AFFINE_TAPE);
@@ -575,15 +580,11 @@ fn canonical_vectors() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Canonical byte strings recorded on 2026-10-06 from the contract as it stood
-/// before the normalizing-lowering amendment (`canonical.rs`, `class.rs`,
-/// `program.rs` and `initialization.rs` at commit `13343a33c1`). The amendment
-/// changes no canonical type, class rule, descriptor or function identity, so
-/// every string must stay byte-identical.
-const CANONICAL_VECTORS_BEFORE_THE_AMENDMENT: [(&str, &str); 16] = [
+/// Fixed class and tape bytes plus the complete SHA3-384 commitment vectors.
+const CANONICAL_V1_VECTORS: [(&str, &str); 16] = [
     (
         "plaintext semantics digest",
-        "9e9e03d525dbe2b636182afacf550dbc2b9df921d86de2334ccd5f3d6ae26cc5",
+        "f5a46f5ae5cc363fe48a458ff6d8ebaefb80f38df721626c61b03638c5fa91c0b7a08b0d830ef0b109ad50a8c349f24b",
     ),
     (
         "class frame affine.v1",
@@ -607,54 +608,54 @@ const CANONICAL_VECTORS_BEFORE_THE_AMENDMENT: [(&str, &str); 16] = [
     ),
     (
         "function commitment affine.v1",
-        "7288d7be51b502877dea8e24ada39831d7c8214c31b680eb01f990ec4f2d6698",
+        "69ef9978e313834143c499ee17e108e4ba87de9c7099de195bee846dd0409ab8825b7e806917fe73ca883b25ea2bbeff",
     ),
     (
         "initializer commitment affine.v1",
-        "48f906f760329d779c032df1b77ce76ddd8d706801ba55976725eacc13c27d23",
+        "e14bd0553aa739f640d7d01e5a1d36923df82efb8abd319120df55a8bcca1b1808e1ac75a8960a8d9281ff7e20b7a255",
     ),
     (
         "function identity frame affine.v1",
-        "4e525430000000e3f84ff411bd31f432873d0a0150ec007900000000000000c9ab825cc6e0807e020400000000209e9e03d525dbe2b636182afacf550dbc2b9df921d86de2334ccd5f3d6ae26cc521207288d7be51b502877dea8e24ada39831d7c8214c31b680eb01f990ec4f2d6698212048f906f760329d779c032df1b77ce76ddd8d706801ba55976725eacc13c27d230e08e8030000000000000403000000",
+        "4e525430000000e3f84ff411bd31f432873d0a0150ec00a900000000000000ca35f75f0722948102040000000030f5a46f5ae5cc363fe48a458ff6d8ebaefb80f38df721626c61b03638c5fa91c0b7a08b0d830ef0b109ad50a8c349f24b313069ef9978e313834143c499ee17e108e4ba87de9c7099de195bee846dd0409ab8825b7e806917fe73ca883b25ea2bbeff3130e14bd0553aa739f640d7d01e5a1d36923df82efb8abd319120df55a8bcca1b1808e1ac75a8960a8d9281ff7e20b7a2550e08e8030000000000000403000000",
     ),
     (
         "function identity affine.v1",
-        "9bd080be150e1323b545166c91e8c3856390175691ebcd953722d8b0f58ceb75",
+        "130027f50dd992863e95ee14664113401ad074f304a17374b092854291f64e9f7497e23bfbec153782e78bb6c70d7fb5",
     ),
     (
         "function identity frame bounded.v1",
-        "4e525430000000e3f84ff411bd31f432873d0a0150ec007900000000000000f736dc06b176336b020401000000209e9e03d525dbe2b636182afacf550dbc2b9df921d86de2334ccd5f3d6ae26cc521204edc456f9aa3e5b2c7dc8b73f876a5d9831d0b042050051bda5e3075f1d4f8072120732ed6f31547c3ea17bbe00c7a5d8b41895a77170cb56c9677f1cc2aefac369a0e08e8030000000000000403000000",
+        "4e525430000000e3f84ff411bd31f432873d0a0150ec00a90000000000000061d34faf97364f1f02040100000030f5a46f5ae5cc363fe48a458ff6d8ebaefb80f38df721626c61b03638c5fa91c0b7a08b0d830ef0b109ad50a8c349f24b31300d62661ee5b835903e181e55aac33b702c2e9fdb7e2db2be0c6057e9548455e2816af0401f3c819cf675419924e046bd313013dff7089f43021144c8b3d7890f25f28ba396594fafd55ce31fa7e6f07565584f95f5497d406e738c1a95cdae18cd440e08e8030000000000000403000000",
     ),
     (
         "function identity bounded.v1",
-        "6709650c273c3db74f344852d3f435bd90bbdeb1cabd42d481fa1e5be716c27d",
+        "b389c602a7b1c439430cf1349037831343c9e10cdfe3cabf3c312d00180425eb57a4c7200f5fcae47ff9ab4fa2651dd9",
     ),
     (
         "function identity frame refresh.v1",
-        "4e525430000000e3f84ff411bd31f432873d0a0150ec007900000000000000d8860f3cb686a6c5020402000000209e9e03d525dbe2b636182afacf550dbc2b9df921d86de2334ccd5f3d6ae26cc5212044a76309ef8dd72c67837939863ec769ccbfbb16f77a6f934e6a35ae9af180052120ee8f3bc4b800bf77672ec367b3b942a43ed2a10a0223459068449744fcde9ab70e08e8030000000000000403000000",
+        "4e525430000000e3f84ff411bd31f432873d0a0150ec00a900000000000000d8367acc91085feb02040200000030f5a46f5ae5cc363fe48a458ff6d8ebaefb80f38df721626c61b03638c5fa91c0b7a08b0d830ef0b109ad50a8c349f24b3130ed87f78f00475b8c53d3247a32f9bd7b51844846b4e6becaf48f6b876e84d3c451d011964fc0d668944d79ad4603029a313040159fa98e2bb932d32c25166a5ab502261fe0304c11e54c52f9cfcb4baf2c8b0543863210afc4adbcdde2743fae61fe0e08e8030000000000000403000000",
     ),
     (
         "function identity refresh.v1",
-        "bbb9254f0a6c068409cc1ee97c811e80699ccbbf014151a8f28d4e2b6f5f8fab",
+        "e0ec9b0cdbbb3cf5ea9c7f3f278473e5b91820e8ef8bbeb7f024f6126f675a27da8c9379949d8a2201852017cb86d1f6",
     ),
     (
         "policy frame",
-        "4e5254300000dd45a409050691ef018b919c78a65014004601000000000000be239823ced4e86d02790400000000209e9e03d525dbe2b636182afacf550dbc2b9df921d86de2334ccd5f3d6ae26cc521207288d7be51b502877dea8e24ada39831d7c8214c31b680eb01f990ec4f2d6698212048f906f760329d779c032df1b77ce76ddd8d706801ba55976725eacc13c27d230e08e80300000000000004030000002120fa30abb9febcce8cebdf72d0c73cfdc6139ab2ca429518405913d016fa10f06b21209147e67eaf7fa9f29204003f13518214f00027eb4cbd4346973277d37e8bc72321203b885118769b60652600e9d0be6b1a4f5967942784fd00377ef0f9c484949ebd2120ad5dc99bb001b96f8765ca9a239185069bf2d6bc5617816f5ad4d4bf5ea3cd512120af081b4c79b9bba02342fa426149c7d9f49725475b33995371da62661563634f21200e4b85332589c2a2d6be542915a33ecdd9627ce21c306ee28e4905f442da3c79",
+        "4e5254300000dd45a409050691ef018b919c78a6501400d70100000000000064435e2f253496d602a901040000000030f5a46f5ae5cc363fe48a458ff6d8ebaefb80f38df721626c61b03638c5fa91c0b7a08b0d830ef0b109ad50a8c349f24b313069ef9978e313834143c499ee17e108e4ba87de9c7099de195bee846dd0409ab8825b7e806917fe73ca883b25ea2bbeff3130e14bd0553aa739f640d7d01e5a1d36923df82efb8abd319120df55a8bcca1b1808e1ac75a8960a8d9281ff7e20b7a2550e08e8030000000000000403000000313052c712cb640b5de49611fc7fe262b883a788878fdb4decfd2c6ce8efeaec1b97a97db2b1003fe8b9bdcace29a3c4c45231306bd6824cc76eb31203cfc5cb64def5e396aadaa9398f424dd07747decf517f621ce2960beffa87a6dbe3938533363828313063ab8666e70acb5b4945318d8e7453484b0612668e0f7de9b319cbe3da21b7c6a100321479fe1921c7f5897872da4dc9313093f6121a40b73cdc4106a92c0705505b73006ee74a2d83a2e6a70b8cc5d4162e43652589dfc5855c96733fe5c8b2baa03130d57ce0ff9d6146609e1889b949d8bac3c82ecf53e5207cce2e1095a12c420ab7f2d0cbb4ec64e133d7e46bc5e4671b3f3130846446b23fec0f1b3940b1d8fe2dc2f581dbedca4fc1ec4ba303e46de23853a4f686ce4254fafe582ca568e986b9778e",
     ),
     (
         "policy commitment",
-        "411743239f4e94ce772d04de59f73f3f32e8f9f79b92f9d39eb6330c5311268f",
+        "c95d4cfb3b059202ef8ffe26533b7e82f9672203e04a5fabd12f1a537f628e4d5f8d82f89bd63a1119812d3e21d9b053",
     ),
 ];
 
 #[test]
-fn canonical_frames_and_identities_are_unchanged_by_the_lowering_amendment() {
+fn canonical_frames_and_sha3_384_identities_are_pinned() {
     let actual = canonical_vectors();
     let actual: Vec<(&str, &str)> = actual
         .iter()
         .map(|(name, value)| (*name, value.as_str()))
         .collect();
-    assert_eq!(actual, CANONICAL_VECTORS_BEFORE_THE_AMENDMENT);
+    assert_eq!(actual, CANONICAL_V1_VECTORS);
 
     // The same fixture is pinned by the commitment tests that predate the
     // amendment. Both pins name one value, so neither can be replaced alone.
@@ -665,7 +666,7 @@ fn canonical_frames_and_identities_are_unchanged_by_the_lowering_amendment() {
         "function identity affine.v1",
         "policy commitment",
     ] {
-        let (_, value) = CANONICAL_VECTORS_BEFORE_THE_AMENDMENT
+        let (_, value) = CANONICAL_V1_VECTORS
             .iter()
             .find(|(candidate, _)| *candidate == name)
             .expect("pinned vector");
@@ -675,7 +676,7 @@ fn canonical_frames_and_identities_are_unchanged_by_the_lowering_amendment() {
         );
     }
     let earlier = repository_file("crates/iroha_crypto/src/ram_lfe/class_tests.rs");
-    assert!(earlier.contains(CANONICAL_VECTORS_BEFORE_THE_AMENDMENT[0].1));
+    assert!(earlier.contains(CANONICAL_V1_VECTORS[0].1));
 
     // The class is part of the identity: the three frames and their three
     // digests are six different strings, although `bounded.v1` and

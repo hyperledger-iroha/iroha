@@ -1,5 +1,6 @@
 //! Authenticate the entire predecessor archive and current native suffix in one
-//! walk. The snapshot never selects a committee, genesis or execution decision.
+//! walk. F is the immutable foundation anchor. The archive ends at A, before
+//! the final BLS vote H. The snapshot never selects a committee or decision.
 
 use super::*;
 use iroha_data_model::{
@@ -99,6 +100,14 @@ fn current(
         block_wire: block.encode_wire().map_err(|e| e.to_string())?,
         committee,
     };
+    let boundary = kura
+        .taira_encoding_boundary()
+        .ok_or("missing Taira encoding pins")?;
+    if boundary.last_archived.checked_add(1) == Some(proof.height()) {
+        return boundary
+            .advance_first_current(walk, &proof)
+            .map_err(proof_error);
+    }
     walk.advance_current(&proof).map_err(proof_error)
 }
 
@@ -114,21 +123,23 @@ impl NativeExecutionTipSnapshot {
     ) -> Result<RestoredNativeTip, TipRestoreError> {
         let cut = kura
             .upgrade_checkpoint()
-            .ok_or("missing Taira adoption checkpoint")?;
-        let adoption = usize::try_from(cut.height).map_err(|e| e.to_string())?;
+            .ok_or("missing Taira foundation checkpoint")?;
+        let boundary = kura
+            .taira_encoding_boundary()
+            .ok_or("missing Taira encoding pins")?;
+        boundary
+            .validate(*network, cut.height, cut.block_hash)
+            .map_err(|e| e.to_string())?;
+        boundary.check_prefix(hashes).map_err(|e| e.to_string())?;
+        let archived = usize::try_from(boundary.last_archived).map_err(|e| e.to_string())?;
         let journal = kura.exact_replay_boundary().map_err(|e| e.to_string())?;
         let height = hashes.len();
         if chain_id.as_ref() != TAIRA_CHAIN_ID_V1
             || network.as_bytes() != &TAIRA_NETWORK_ID_V1
-            || adoption < 2
-            || height <= adoption
-            || hashes.get(adoption - 1) != Some(&cut.block_hash)
             || journal.hashes.get(..height) != Some(hashes)
             || journal.hashes.get(height).is_none()
         {
-            return Err(
-                "Taira snapshot does not extend the original durable adoption prefix".into(),
-            );
+            return Err("Taira snapshot does not extend the original durable archive".into());
         }
         let first = kura.staged_taira_proof(1, budget)?;
         let origin = TairaOriginV1::authenticate(&first).map_err(proof_error)?;
@@ -142,7 +153,7 @@ impl NativeExecutionTipSnapshot {
         let mut walk = origin.into_history();
         let mut previous = None;
         let mut latest = None;
-        for (slot, &hash) in hashes.iter().enumerate().take(adoption).skip(1) {
+        for (slot, &hash) in hashes.iter().enumerate().take(archived).skip(1) {
             let h = u64::try_from(slot + 1).map_err(|e| e.to_string())?;
             let proof = kura.staged_taira_proof(h, budget)?;
             if proof.block_header.hash() != hash {
@@ -156,7 +167,7 @@ impl NativeExecutionTipSnapshot {
             let (_, core_hash, result) = walk.tip();
             latest = Some(decision(&proof.block_header, core_hash, result));
         }
-        for (slot, &hash) in hashes.iter().enumerate().skip(adoption) {
+        for (slot, &hash) in hashes.iter().enumerate().skip(archived) {
             let block = current(&mut walk, kura, budget, slot + 1, hash)?;
             block
                 .verify_global_scope(*network, chain_id.as_ref())

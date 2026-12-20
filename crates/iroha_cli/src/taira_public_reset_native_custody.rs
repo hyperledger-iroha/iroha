@@ -1,4 +1,4 @@
-//! Explicit OS-operator initialization of the independently fixed native Mac custodian.
+//! Explicit OS-operator initialization of the independently fixed native Linux edge custodian.
 //!
 //! The actual account and running image select custody. Caller-selected public
 //! digests establish the bootstrap trust decision; no incoming reset inventory,
@@ -20,7 +20,7 @@ const TRUSTED_NAME: &str = "trusted-public-key.json";
 /// Bootstrap fixed host trust from the actual running native executable and an explicit public key.
 #[derive(clap::Args, Debug)]
 pub(in crate::taira_public_reset) struct InitializeNativeEdgeCustody {
-    /// Independently selected SHA-256 of the actual currently invoked Darwin image.
+    /// Independently selected SHA-256 of the actual currently invoked Linux image.
     #[arg(long, value_name = "SHA256")]
     expected_executable_sha256: String,
     /// Independently selected public `TrustedKeyV1` record, retained in owner-private custody.
@@ -473,9 +473,9 @@ pub(in crate::taira_public_reset) fn initialize_native_edge_custody(
     args: &InitializeNativeEdgeCustody,
     output: &mut impl Write,
 ) -> Result<()> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err(eyre!(
-            "native custodian initialization requires Darwin/AArch64"
+            "native custodian initialization requires Linux/x86_64"
         ));
     }
     #[cfg(unix)]

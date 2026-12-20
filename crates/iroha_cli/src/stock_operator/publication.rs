@@ -604,6 +604,9 @@ pub(super) struct Receipt {
     /// Earlier reviewed observation. Omit only for Open.
     #[arg(long)]
     prior: Option<u64>,
+    /// Explicitly publish the previously reviewed row alongside this receipt.
+    #[arg(long, requires = "prior")]
+    publish_review: bool,
 }
 
 impl Receipt {
@@ -628,6 +631,7 @@ impl Receipt {
         let tx = hex::encode(self.transaction.as_ref());
         let observation =
             |height| retained(&dir, &format!("observation-{id}-{height}.stock"), height);
+        let mut review = None;
         for h in 1..=self.height {
             let page = retained(&dir, &format!("history-{h}.stock"), h)?;
             ensure!(
@@ -635,7 +639,11 @@ impl Receipt {
                 "unexpected decision height"
             );
             if Some(h) == self.prior {
-                history.review(&observation(h)?, self.session)?;
+                let prior = observation(h)?;
+                history.review(&prior, self.session)?;
+                if self.publish_review {
+                    review = Some((h, prior));
+                }
             }
         }
         let frame = observation(self.height)?;
@@ -645,13 +653,21 @@ impl Receipt {
             HashOf::from_untyped_unchecked(self.transaction),
             self.prior.is_none(),
         )?;
-        // A receipt can only create its own transaction-addressed file.
-        // Never take the live publisher lock or touch the mutable current row.
+        // Only publish the exact bytes checked against this successful transaction.
+        // A retry can complete the optional review without replacing the receipt.
         let bytes = framed(self.height, &frame)?;
         dir.revalidate()?;
         let lock = dir.open_ownership_lock(RECEIPT_LOCK)?;
         lock.try_lock().map_err(std::io::Error::from)?;
         dir.require_same_lock(RECEIPT_LOCK, &lock)?;
-        immutable(&dir, &format!("receipt-{id}-{tx}.stock"), &bytes)
+        immutable(&dir, &format!("receipt-{id}-{tx}.stock"), &bytes)?;
+        if let Some((height, prior)) = review {
+            immutable(
+                &dir,
+                &format!("review-{id}-{tx}.stock"),
+                &framed(height, &prior)?,
+            )?;
+        }
+        Ok(())
     }
 }

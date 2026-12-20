@@ -2,7 +2,7 @@
 use super::*;
 use crate::sumeragi_finality::pq::{SumeragiPqVerifierV1, TAIRA_CHAIN_ID_V1};
 
-fn proof(height: u64) -> SumeragiFinalityProof {
+pub(super) fn proof(height: u64) -> SumeragiFinalityProof {
     let bytes: &[u8] = match height {
         1 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/1.norito"),
         2 => include_bytes!("../../../../../fixtures/sumeragi/taira-adoption/2.norito"),
@@ -69,21 +69,67 @@ fn archive_never_yields_a_stock_authorization() {
         })
         .collect();
     let network = NetworkId::from_genesis_hash(first.block_header.hash());
-    let create = |members| {
+    let second = proof(2);
+    let third = proof(3);
+    let mut history = TairaOriginV1::authenticate(&first).unwrap().into_history();
+    history.advance(&second).unwrap();
+    history.advance(&third).unwrap();
+    let encoding = TairaEncodingBoundaryV1 {
+        network,
+        foundation_height: 2,
+        foundation_block: second.block_header.hash(),
+        last_archived: 3,
+        archived_block: third.block_header.hash(),
+        archived_result: history.tip().2,
+        // Stand-in pin for the next (full-body) block, absent from this archive.
+        current_block: proof(31).block_header.hash(),
+        current_result: [4; 32],
+    };
+    let create = |members, pins| {
         SumeragiPqVerifierV1::new_taira_archive(
             &first,
             network,
             TAIRA_CHAIN_ID_V1,
             members,
-            28800,
-            [1; 32],
+            pins,
+            (28800, [1; 32]),
             keys.clone(),
         )
     };
     roster.swap(1, 2);
-    assert!(create(roster).is_err());
-    let mut verifier = create(first.committee.clone()).unwrap();
-    let second = proof(2);
+    assert!(create(roster, encoding).is_err());
+    for last_archived in [28799, 28800, 28801] {
+        assert!(
+            create(
+                first.committee.clone(),
+                TairaEncodingBoundaryV1 {
+                    last_archived,
+                    ..encoding
+                }
+            )
+            .is_err()
+        );
+    }
+    let mut wrong = encoding;
+    wrong.foundation_block = first.block_header.hash();
+    let mut other = create(first.committee.clone(), wrong).unwrap();
+    other.verify_genesis(&first).unwrap();
+    assert!(other.verify_taira_archive_step(&second).is_err());
+    assert_eq!(other.authenticated_height(), Some(1));
+    for alter in [true, false] {
+        let mut wrong = encoding;
+        if alter {
+            wrong.archived_result[0] ^= 1;
+        } else {
+            wrong.archived_block = first.block_header.hash();
+        }
+        let mut other = create(first.committee.clone(), wrong).unwrap();
+        other.verify_genesis(&first).unwrap();
+        other.verify_taira_archive_step(&second).unwrap();
+        assert!(other.verify_taira_archive_step(&third).is_err());
+        assert_eq!(other.authenticated_height(), Some(2));
+    }
+    let mut verifier = create(first.committee.clone(), encoding).unwrap();
     assert!(verifier.verify_taira_archive_step(&second).is_err());
     verifier.verify_genesis(&first).unwrap();
     assert!(verifier.verify_genesis(&first).is_err());
@@ -97,7 +143,17 @@ fn archive_never_yields_a_stock_authorization() {
     assert!(verifier.verify_retained_tip(&second).is_err());
     assert!(verifier.require_taira_mldsa_execution().is_err());
     assert!(verifier.require_native_mldsa_without_bls_beacon().is_err());
-    assert!(verifier.uses_taira_archive(28799));
+    assert_eq!(verifier.taira_encoding_boundary(), Some(&encoding));
+    assert!(verifier.uses_taira_archive(3));
+    verifier.verify_taira_archive_step(&third).unwrap();
+    assert_eq!(verifier.authenticated_height(), Some(3));
+    assert_eq!(
+        verifier.taira_archive_decision().unwrap().1,
+        encoding.archived_result
+    );
+    assert!(!verifier.uses_taira_archive(4));
+    assert!(verifier.verify_taira_archive_step(&proof(31)).is_err());
+    assert!(!verifier.uses_taira_archive(28799));
     assert!(!verifier.uses_taira_archive(28800));
 }
 

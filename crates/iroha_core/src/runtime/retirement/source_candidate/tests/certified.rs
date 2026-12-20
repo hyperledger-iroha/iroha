@@ -591,7 +591,7 @@ fn original_parent_and_registered_child_receipts_join_every_reviewed_native_alia
 }
 
 fn verify_certified_join() {
-    let (owner, aliases) = reviewed_aliases();
+    let (owner, mut aliases) = reviewed_aliases();
     let mut parent = CertifiedTestChain::start(parent_config(seed_parent_alias)).unwrap();
     let home = crate::sns::dataspace_id_for_sns_alias(ALIAS).unwrap();
     let mut config = child_fixture::config_for_root(parent.network_id(), home);
@@ -599,8 +599,46 @@ fn verify_certified_join() {
     let mut child = CertifiedTestChain::start(config).unwrap();
     activate_keyed(&mut parent, activate_parent);
     activate_keyed(&mut child, activate_child);
-    let parent_change = retirement_change(&parent, &aliases);
-    let child_change = retirement_change(&child, &aliases);
+    let mut parent_change = retirement_change(&parent, &aliases);
+    let mut child_change = retirement_change(&child, &aliases);
+    let compiled_id = *aliases.keys().next().unwrap();
+    // The child publishes a distinct, inactive descriptor of this owner. Its parent
+    // knows only the ID. Neither the parent's definitions nor this release's catalog
+    // can supply this alias to the source inventory. Both roots must exclude it.
+    let mut local = child_change
+        .publish
+        .iter()
+        .find(|value| code(value) == Some(&owner))
+        .unwrap()
+        .clone();
+    let DefinitionDescriptorV1::Implementation(implementation) = &mut local else {
+        unreachable!()
+    };
+    implementation.limits.max_gas = implementation.limits.max_gas.checked_sub(1).unwrap();
+    let local_id = local.id().unwrap();
+    assert!(
+        !crate::runtime::release_catalog()
+            .unwrap()
+            .definitions
+            .contains_key(&local_id)
+    );
+    child_change
+        .publish
+        .retain(|value| code(value) != Some(&owner));
+    child_change.publish.push(local.clone());
+    child_change
+        .publish
+        .sort_by_cached_key(|value| value.id().unwrap());
+    for change in [&mut parent_change, &mut child_change] {
+        change.transitions.extend([
+            SelectionTransitionV1::Restrict {
+                definition: local_id,
+                restriction: RestrictionKindV1::Disabled,
+            },
+            SelectionTransitionV1::Deactivate(local_id),
+        ]);
+    }
+    assert!(aliases.insert(local_id, local).is_none());
     activate_parent(&mut parent, parent_change);
     activate_child(&mut child, child_change);
     retire(&mut parent, &aliases);
@@ -692,14 +730,21 @@ fn verify_certified_join() {
     assert_eq!(visited.len(), aliases.len() * 2);
     evidence.recheck_sources().unwrap();
 
-    let missing = (*aliases.keys().next().unwrap(), child_root);
-    assert!(
-        verify_source_candidate(&sources, &parent_cut, &child_cuts, &mut |id, root| {
-            Ok(((id, root) != missing).then(|| read(id, root)).flatten())
-        })
-        .is_err(),
-        "one missing child alias must refuse the complete join"
-    );
+    assert_eq!(proofs[&local_id][0].receipt.last_required, None);
+    assert!(proofs[&local_id][1].receipt.last_required.is_some());
+    for missing in [
+        (compiled_id, child_root),
+        (local_id, parent_root),
+        (local_id, child_root),
+    ] {
+        assert!(
+            verify_source_candidate(&sources, &parent_cut, &child_cuts, &mut |id, root| {
+                Ok(((id, root) != missing).then(|| read(id, root)).flatten())
+            })
+            .is_err(),
+            "every alias needs a receipt from each root, even a child-only alias"
+        );
+    }
     assert!(
         verify_source_candidate(&sources, &parent_cut, &[], &mut |_, _| {
             panic!("missing registered root refuses before receipt lookup")

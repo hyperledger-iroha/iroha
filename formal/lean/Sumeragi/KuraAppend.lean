@@ -1318,11 +1318,13 @@ def rustRules : List (String × String) := [
                     && SharedSignedBlock::ptr_eq(&old.staged.executed, &block.executed)
             })
         });
-        *slot = Some(StagingSlot {
+        let retired = slot.replace(StagingSlot {
             staged: block,
             prepared,
             appended,
         });
+        drop(slot);
+        drop(retired);
     }"#),
   ("kuraSnapshotAppend", r#"fn get_for_append(
         &self,

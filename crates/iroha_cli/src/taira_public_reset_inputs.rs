@@ -50,7 +50,7 @@ pub(super) struct LocalInputs {
     /// Four pre-rendered FD200 units using --config-file beacon.toml, in validator order.
     #[arg(long, value_name = "PATH", num_args = 4)]
     beacon_validator_unit: Vec<PathBuf>,
-    /// Independently native-captured capability for the Mac edge owner.
+    /// Independently native-captured capability for the OVH edge owner.
     #[arg(long, value_name = "PATH")]
     native_edge_capability: PathBuf,
     /// Independently approved known-hosts; draft host pins must already match.

@@ -484,21 +484,39 @@ fn portable_vm_loopback_bridge_stop_cancels_stalled_qmp_attestation() -> Result<
     Ok(())
 }
 #[test]
-fn hosted_http_probe_without_healthcheck_requires_a_live_listener() -> Result<()> {
+fn hosted_http_readiness_requires_guest_health_even_with_a_live_listener() -> Result<()> {
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let base_url = format!("http://{}", listener.local_addr()?);
-    probe_hosted_http_health(&base_url, None)?;
-    drop(listener);
-    assert_eyre_error_contains(
-        &probe_hosted_http_health(&base_url, None)
-            .expect_err("a missing listener must not be reported as healthy"),
-        "connect to hosted-HTTP listener",
-    );
+    for path in [None, Some(""), Some("health")] {
+        assert_eyre_error_contains(
+            &probe_hosted_http_health(&base_url, path)
+                .expect_err("a supervisor listener cannot establish guest readiness"),
+            "requires an absolute healthcheck path",
+        );
+    }
     assert_eyre_error_contains(
         &probe_hosted_http_health(&format!("{base_url}/unexpected"), None)
             .expect_err("listener probes must reject URLs outside the exact origin"),
         "must be an explicit IPv4 loopback HTTP origin",
     );
+    let server = thread::spawn(move || -> io::Result<()> {
+        use std::io::BufRead as _;
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut reader = io::BufReader::new(&stream);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        assert!(line.starts_with("GET /health "));
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+    });
+    probe_hosted_http_health(&format!("{base_url}/"), Some("/health"))?;
+    server.join().expect("health responder")?;
     Ok(())
 }
 #[test]
@@ -1222,16 +1240,22 @@ fn inrou_host_command_runner_enforces_deadline() -> Result<()> {
 #[test]
 fn inrou_host_command_capture_caps_output_and_enforces_deadline() -> Result<()> {
     let temp_dir = canonical_runtime_fixture_tempdir()?;
-    let oversized = temp_dir.path().join("inrou-oversized-output");
-    fs::write(
-        &oversized,
-        "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 70000 ]; do printf x; i=$((i + 1)); done\n",
-    )?;
-    fs::set_permissions(&oversized, fs::Permissions::from_mode(0o700))?;
-    let error =
-        run_host_command_capture_stdout_bounded(&oversized, &[], Duration::from_secs(5), 64 * 1024)
-            .expect_err("oversized host-command output must be rejected");
-    assert!(error.to_string().contains("stdout limit"));
+    // Emit the boundary in one printf. Tens of thousands of one-byte writes
+    // can hit the independent execution deadline before exercising the cap.
+    let producer = temp_dir.path().join("inrou-bounded-output");
+    fs::write(&producer, "#!/bin/sh\nprintf '%65536s%s' '' \"$1\"\n")?;
+    fs::set_permissions(&producer, fs::Permissions::from_mode(0o700))?;
+    let capture = |suffix: &str| {
+        run_host_command_capture_stdout_bounded(
+            &producer,
+            &[suffix],
+            Duration::from_secs(5),
+            64 * 1024,
+        )
+    };
+    assert_eq!(capture("")?, vec![b' '; 64 * 1024]);
+    let error = capture("x").expect_err("one byte over the stdout limit must be rejected");
+    assert!(error.to_string().contains("stdout limit"), "{error:#}");
 
     let stalled = temp_dir.path().join("inrou-stalled-output");
     fs::write(&stalled, "#!/bin/sh\nwhile :; do :; done\n")?;
@@ -2222,7 +2246,7 @@ fn inrou_root_disk_binding_covers_bundle_volume_and_replica_identity() -> Result
 }
 #[cfg(unix)]
 #[test]
-fn inrou_lease_disk_binding_covers_the_admitted_revision_and_volume_contract() -> Result<()> {
+fn inrou_lease_disk_binding_follows_the_placement_and_volume_contract() -> Result<()> {
     let bundle = sample_inrou_test_bundle()?;
     let (temp_dir, replica_plan, _cache_key) = materialize_inrou_replica_plan_for_tests(&bundle)?;
     let volume = replica_plan
@@ -2234,10 +2258,29 @@ fn inrou_lease_disk_binding_covers_the_admitted_revision_and_volume_contract() -
     let original = inrou_lease_disk_binding(&replica_plan, volume, &filesystem_uuid)?;
 
     let mut replacement_plan = replica_plan.clone();
+    replacement_plan.service_version = "new-revision".to_owned();
     replacement_plan.bundle_hash = Hash::new(b"replacement-bundle").to_string();
-    assert_ne!(
+    assert_eq!(
         original,
         inrou_lease_disk_binding(&replacement_plan, volume, &filesystem_uuid)?
+    );
+    assert_eq!(
+        filesystem_uuid,
+        inrou_lease_filesystem_uuid(&replacement_plan, volume)?
+    );
+    let mut replacement_volume = volume.clone();
+    replacement_volume.authoritative_generation += 1;
+    assert_ne!(
+        original,
+        inrou_lease_disk_binding(&replica_plan, &replacement_volume, &filesystem_uuid)?
+    );
+    replacement_volume.lease_started_height += 1;
+    assert!(inrou_lease_filesystem_uuid(&replica_plan, &replacement_volume).is_err());
+    replacement_plan.local_replicas[0].lease_started_height += 1;
+    replacement_volume.authoritative_generation = volume.authoritative_generation;
+    assert_ne!(
+        original,
+        inrou_lease_disk_binding(&replacement_plan, &replacement_volume, &filesystem_uuid)?
     );
 
     let mut replacement_replica_plan = replica_plan.clone();
@@ -2274,6 +2317,25 @@ fn inrou_lease_disk_binding_covers_the_admitted_revision_and_volume_contract() -
         original,
         inrou_lease_disk_binding(&replica_plan, &replacement_volume, &filesystem_uuid)?
     );
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn inrou_lease_storage_refuses_to_shadow_revision_private_disks() -> Result<()> {
+    let temp = canonical_runtime_fixture_tempdir()?;
+    let root = secure_test_inrou_disk_directory(&temp)?;
+    ensure_inrou_lease_storage_layout(root.path())?;
+    let previous = root.path().join("revisions");
+    fs::create_dir(&previous)?;
+    let disk = previous.join("lease.raw");
+    fs::write(&disk, b"retained")?;
+    let error = ensure_inrou_lease_storage_layout(root.path())
+        .expect_err("an existing revision-private tree needs explicit recovery");
+    assert!(error.to_string().contains("operator recovery"));
+    assert_eq!(fs::read(&disk)?, b"retained");
+    fs::rename(&previous, root.path().join("archived"))?;
+    std::os::unix::fs::symlink("missing", &previous)?;
+    assert!(ensure_inrou_lease_storage_layout(root.path()).is_err());
     Ok(())
 }
 #[cfg(unix)]
@@ -2486,6 +2548,27 @@ fn portable_lease_disk_creation_never_exports_a_staging_path_to_qemu_img() -> Re
 }
 #[cfg(unix)]
 #[test]
+fn inrou_worker_reuse_ignores_only_observed_balance_changes() -> Result<()> {
+    let bundle = sample_inrou_test_bundle()?;
+    let (_temp_dir, _plan, launched) = materialize_inrou_replica_plan_for_tests(&bundle)?;
+    let mut desired = launched.clone();
+    let balance = desired
+        .effective_env
+        .get_mut("SORACLOUD_SERVICE_REMAINING_BALANCE")
+        .expect("lease balance projected for guest launch");
+    *balance = if balance.as_str() == "1" { "2" } else { "1" }.to_owned();
+    assert!(launched.can_reuse_for(&desired));
+    desired.process_generation += 1;
+    assert!(!launched.can_reuse_for(&desired));
+    desired.process_generation -= 1;
+    desired
+        .effective_env
+        .insert("APP_ENV".to_owned(), "changed".to_owned());
+    assert!(!launched.can_reuse_for(&desired));
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
 fn ensure_inrou_portable_lease_disks_create_reusable_raw_images() -> Result<()> {
     let bundle = sample_inrou_test_bundle()?;
     let (temp_dir, replica_plan, _cache_key) = materialize_inrou_replica_plan_for_tests(&bundle)?;
@@ -2561,6 +2644,85 @@ fn ensure_inrou_portable_lease_disks_create_reusable_raw_images() -> Result<()> 
         !initialized_disks[0].initialize_filesystem,
         "only a healthy guest may commit initialization and permanently disable formatting"
     );
+    let marker = &initialized_disks[0].initialized_marker_path;
+    let marker_inode = fs::metadata(marker)?.ino();
+    let confirm_reused = |disks: &[PortableVmLeaseDisk]| -> Result<()> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&disks[0].image_path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o660))?;
+        let result = mark_inrou_portable_lease_disks_initialized(
+            disks,
+            std::slice::from_ref(&file),
+            InrouDiskCustody {
+                uid: disk_metadata.uid(),
+                gid: disk_metadata.gid(),
+                mode: 0o660,
+            },
+        );
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        result?;
+        assert_eq!(fs::metadata(marker)?.ino(), marker_inode);
+        Ok(())
+    };
+    confirm_reused(&initialized_disks)?;
+    // A fresh revision of the same lease must see the current data. Rolling
+    // back its code must also preserve subsequent writes to that same disk.
+    use std::os::unix::fs::FileExt as _;
+    let state_dir = canonical_test_runtime_state_dir(&temp_dir)?;
+    let mut upgraded_bundle = bundle.clone();
+    upgraded_bundle.service.service_version = "2026.03.0".to_string();
+    upgraded_bundle.container.bundle_hash = Hash::new(b"upgraded-bundle");
+    upgraded_bundle.service.container.manifest_hash = upgraded_bundle.container_manifest_hash();
+    let mut upgraded_plan = replica_plan.clone();
+    upgraded_plan.service_version = upgraded_bundle.service.service_version.clone();
+    upgraded_plan.bundle_hash = upgraded_bundle.container.bundle_hash.to_string();
+    upgraded_plan.lease_volumes = build_lease_volume_plans(
+        &upgraded_bundle,
+        &sample_deployment_state(&upgraded_bundle),
+        &state_dir,
+        &upgraded_plan.service_name,
+        &upgraded_plan.service_version,
+    )?;
+    let upgraded_plan = project_hosted_http_replica_plan(&upgraded_plan, 1)?;
+    let root_path = |plan: &SoracloudRuntimeServicePlan| {
+        plan.lease_volumes
+            .iter()
+            .find(|volume| volume.kind.is_root_volume())
+            .expect("root volume")
+            .local_materialization_dir
+            .clone()
+    };
+    assert_ne!(root_path(&upgraded_plan), root_path(&replica_plan));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(&initialized_disks[0].image_path)?;
+    file.write_all_at(b"before", 0)?;
+    drop(file);
+    let upgraded = ensure_inrou_portable_lease_disks(&qemu_img, &upgraded_plan)?;
+    assert!(!upgraded[0].initialize_filesystem);
+    confirm_reused(&upgraded)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&upgraded[0].image_path)?;
+    let mut bytes = [0; 6];
+    file.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(&bytes, b"before");
+    file.write_all_at(b"latest", 0)?;
+    drop(file);
+    let rollback = ensure_inrou_portable_lease_disks(&qemu_img, &replica_plan)?;
+    assert!(!rollback[0].initialize_filesystem);
+    confirm_reused(&rollback)?;
+    fs::File::open(&rollback[0].image_path)?.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(&bytes, b"latest");
+    fs::remove_file(marker)?;
+    assert_eyre_error_contains(
+        &confirm_reused(&rollback).expect_err("a missing marker must not be silently recreated"),
+        "initialized marker disappeared",
+    );
+    assert!(!marker.exists());
     fs::write(
         &initialized_disks[0].binding_path,
         Hash::new(b"substituted-lease-binding").to_string(),
@@ -2572,6 +2734,147 @@ fn ensure_inrou_portable_lease_disks_create_reusable_raw_images() -> Result<()> 
     );
     Ok(())
 }
+#[cfg(unix)]
+#[test]
+fn inrou_lease_disk_format_requires_this_boot_and_the_exact_disk_uuid() -> Result<()> {
+    let bundle = sample_inrou_test_bundle()?;
+    let (temp_dir, plan, cache_key) = materialize_inrou_replica_plan_for_tests(&bundle)?;
+    let qemu_img = temp_dir.path().join("deliberately-absent-qemu-img");
+    let disks = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    let disk = &disks[0];
+    let profile = portable_vm_guest_machine_profile(SoraInrouGuestIsaV1::X8664);
+    let first_boot = portable_vm_kernel_cmdline(profile, &disks);
+    let user_data = build_inrou_user_data(
+        &cache_key,
+        8080,
+        &bundle.container.resources,
+        &build_inrou_portable_data_volume_mounts(&disks),
+        Duration::from_secs(10),
+        None,
+        None,
+    )?;
+    let read_boot = user_data.find("read -r boot_args < /proc/cmdline").unwrap();
+    assert!(read_boot < user_data.find("mkfs.ext4 -F").unwrap());
+
+    // Exercise the cached preparation script's actual guard against a synthetic
+    // procfs line. Never invoke blkid or mkfs in this test.
+    let cmdline = temp_dir.path().join("cmdline");
+    let script = INROU_LEASE_FORMAT_BOOT_GUARD.replace("/proc/cmdline", "\"$2\"");
+    let permitted = |line: &str| -> Result<bool> {
+        fs::write(&cmdline, format!("{line}\n"))?;
+        Ok(Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("set -eu\nexpected_uuid=$1\n{script}"),
+                "guard",
+            ])
+            .arg(&disk.filesystem_uuid)
+            .arg(&cmdline)
+            .output()?
+            .status
+            .success())
+    };
+    assert!(permitted(&first_boot)?);
+    assert!(!permitted(&format!("{first_boot}extra"))?);
+    assert!(!permitted(
+        &first_boot.replace("inrou.mkfs=", "other.inrou.mkfs=")
+    )?);
+    assert!(!permitted(
+        "inrou.mkfs=00000000-0000-0000-0000-000000000000"
+    )?);
+
+    let file = fs::File::open(&disk.image_path)?;
+    let metadata = file.metadata()?;
+    let custody = InrouDiskCustody {
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+        mode: metadata.mode() & 0o7777,
+    };
+    mark_inrou_portable_lease_disks_initialized(&disks, &[file], custody)?;
+    let restarted = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    let second_boot = portable_vm_kernel_cmdline(profile, &restarted);
+    assert!(!second_boot.contains("inrou.mkfs="));
+    assert!(!permitted(&second_boot)?, "cached script must fail closed");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn inrou_unmarked_lease_disks_only_format_provably_unwritten_images() -> Result<()> {
+    use std::os::unix::fs::FileExt as _;
+
+    let bundle = sample_inrou_test_bundle()?;
+    let (temp_dir, plan, cache_key) = materialize_inrou_replica_plan_for_tests(&bundle)?;
+    let qemu_img = temp_dir.path().join("deliberately-absent-qemu-img");
+    let fresh = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    assert!(fresh[0].initialize_filesystem && fresh[0].needs_initialization_marker);
+    let pending = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    let disk = &pending[0];
+    assert!(disk.initialize_filesystem && disk.needs_initialization_marker);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&disk.image_path)?;
+    let metadata = file.metadata()?;
+    let custody = InrouDiskCustody {
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+        mode: metadata.mode() & 0o7777,
+    };
+    validate_inrou_lease_disk_before_launch(disk, &file, custody)?;
+
+    // A blank superblock does not imply a blank disk. The launch descriptor
+    // must still match the format authorization computed before this write.
+    let offset = disk.exact_bytes - 4;
+    file.write_all_at(b"data", offset)?;
+    file.sync_all()?;
+    assert_eyre_error_contains(
+        &validate_inrou_lease_disk_before_launch(disk, &file, custody)
+            .expect_err("the pending format permission is stale"),
+        "not provably unwritten",
+    );
+    let recovering = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    assert!(!recovering[0].initialize_filesystem && recovering[0].needs_initialization_marker);
+    validate_inrou_lease_disk_before_launch(&recovering[0], &file, custody)?;
+    let user_data = build_inrou_user_data(
+        &cache_key,
+        8080,
+        &bundle.container.resources,
+        &build_inrou_portable_data_volume_mounts(&recovering),
+        Duration::from_secs(10),
+        None,
+        None,
+    )?;
+    assert!(!user_data.contains("mkfs.ext4"));
+    assert!(user_data.contains("actual_uuid=$(blkid"));
+    assert!(user_data.contains(disk.filesystem_uuid.as_str()));
+    assert!(!disk.initialized_marker_path.exists());
+
+    // Simulate the post-health commit after successful UUID verification.
+    let commit = |disks: &[PortableVmLeaseDisk]| {
+        mark_inrou_portable_lease_disks_initialized(disks, std::slice::from_ref(&file), custody)
+    };
+    commit(&recovering)?;
+    let marker = fs::metadata(&disk.initialized_marker_path)?.ino();
+    assert!(
+        commit(&recovering).is_err(),
+        "the first marker is exclusive"
+    );
+    let restarted = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    assert!(!restarted[0].initialize_filesystem && !restarted[0].needs_initialization_marker);
+    validate_inrou_lease_disk_before_launch(&restarted[0], &file, custody)?;
+    commit(&restarted)?;
+    assert_eq!(fs::metadata(&disk.initialized_marker_path)?.ino(), marker);
+    fs::remove_file(&disk.initialized_marker_path)?;
+    assert!(validate_inrou_lease_disk_before_launch(&restarted[0], &file, custody).is_err());
+    let missing = ensure_inrou_portable_lease_disks(&qemu_img, &plan)?;
+    assert!(!missing[0].initialize_filesystem && missing[0].needs_initialization_marker);
+    let mut bytes = [0; 4];
+    file.read_exact_at(&mut bytes, offset)?;
+    assert_eq!(&bytes, b"data");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn inrou_post_health_marker_commit_uses_the_retained_lease_directory() -> Result<()> {

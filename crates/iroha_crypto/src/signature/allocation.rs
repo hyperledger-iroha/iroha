@@ -113,6 +113,30 @@ impl Signature {
 }
 
 impl ChargedSignature {
+    /// Decode one complete signature field into its exact original allocation.
+    ///
+    /// The enclosing canonical decoder supplies the layout and logical limits.
+    /// Count, element and payload checks follow the ordinary signature decoder
+    /// once. Callers must still authenticate the signature and the enclosing row.
+    ///
+    /// # Errors
+    /// Keeps the original codec failure separate from physical admission or
+    /// allocator refusal. An invalid field retires its temporary buffer.
+    pub fn try_decode_payload(
+        bytes: &[u8],
+        budget: &AllocationBudget,
+    ) -> Result<Self, norito::core::DecodeIntoError<iroha_allocation::ChargedBufferError>> {
+        let (count, offset) = super::signature_payload_geometry(bytes)?;
+        let mut output = ChargedBuffer::new(count, budget)
+            .map_err(norito::core::DecodeIntoError::Destination)?;
+        super::visit_signature_payload_elements(bytes, offset, count, |_, byte| {
+            output.push_reserved(byte);
+        })?;
+        norito::core::note_payload_access(bytes, bytes.len());
+        super::validate_signature_payload_for_decode(output.as_slice())?;
+        Ok(Signature::bind_payload_allocation(output))
+    }
+
     /// Borrow the canonical signature without moving its payload or charge.
     #[must_use]
     pub fn get(&self) -> &Signature {

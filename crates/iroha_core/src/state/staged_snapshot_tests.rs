@@ -179,6 +179,10 @@ fn staged_sccp_snapshot_preserves_single_envelope_with_current_and_predecessor()
             .sccp_pending_refund_amount
             .try_insert_admitted(key, pending.checked_add(amount).unwrap())
             .unwrap();
+        // Each call accompanies the equally sized inbound population.
+        world
+            .sccp_pending_counts
+            .insert(key, (u64::from(seed), u64::from(seed)));
         world.sccp_outbound_messages.insert(
             [seed | 0x80; 32],
             SccpOutboundMessageRecordV1 {
@@ -206,7 +210,7 @@ fn staged_sccp_snapshot_preserves_single_envelope_with_current_and_predecessor()
     {
         // Exact SCCP component setup carries no certified chain authority.
         let mut world = state.world.block();
-        populate_every_sccp_map(&mut world, 1, &budget);
+        populate_every_sccp_map(&mut world, 1, &state.network_id, &budget);
         populate_added_fields(&mut world, 1, &budget);
         world.commit();
     }
@@ -217,7 +221,7 @@ fn staged_sccp_snapshot_preserves_single_envelope_with_current_and_predecessor()
         1,
         0,
     ));
-    populate_every_sccp_map(&mut block.world, 2, &budget);
+    populate_every_sccp_map(&mut block.world, 2, &state.network_id, &budget);
     populate_added_fields(&mut block.world, 2, &budget);
     block.finalize_axt_asset_incarnations().unwrap();
     block.finalize_axt_policy_transition_ratchets().unwrap();

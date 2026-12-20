@@ -1,5 +1,9 @@
 fn sccp_retained_challenge_fixture(finalized: bool) -> Fixture {
-    let mut fixture = Fixture::new(1);
+    let mut fixture = Fixture::new_with_genesis(
+        1,
+        &policy(),
+        crate::smartcontracts::isi::sccp::test_support::create_empty_routes,
+    );
     let challenger = account(&fixture.outsider);
     fixture
         .run(2_500, |tx| {
@@ -36,6 +40,25 @@ fn sccp_retained_challenge_fixture(finalized: bool) -> Fixture {
             .unwrap();
     }
     fixture
+}
+
+#[test]
+fn sccp_empty_moderation_bond_scan_borrows_the_challenge_prefix() {
+    use crate::smartcontracts::isi::sccp::test_support;
+    let state = test_support::blank_state();
+    let mut block = state.block(test_support::header(2));
+    let tx = block.transaction();
+    let custody = AssetId::of(
+        iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id(),
+        test_support::authority(1),
+    );
+    let allocations = crate::test_allocations::allocations_during(|| {
+        let liability =
+            unsettled_moderation_bond_liability_with_owner(tx.world(), &custody, Some(tx.world()))
+                .expect("empty moderation history");
+        assert!(liability.is_zero());
+    });
+    assert_eq!(allocations, 0);
 }
 
 #[test]

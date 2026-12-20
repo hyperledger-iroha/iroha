@@ -1,3 +1,4 @@
+//! Bare and framed codec round trips and exact payload consumption.
 #![allow(clippy::manual_div_ceil)]
 use norito::{
     Decode, Encode,
@@ -90,6 +91,7 @@ fn decode_all_rejects_trailing_bytes() {
     ));
 }
 
+#[cfg(feature = "compression")]
 #[test]
 fn framed_decoders_reject_concatenated_zstd_frame() {
     let value = vec![1_u8, 2, 3];
@@ -109,43 +111,42 @@ fn framed_decoders_reject_concatenated_zstd_frame() {
     ));
 }
 
-fn frame_with_checksummed_payload<T: norito::NoritoSerialize>(payload: &[u8]) -> Vec<u8> {
-    const LENGTH_OFFSET: usize = 23;
-    const CHECKSUM_OFFSET: usize = 31;
-    let mut frame = norito::to_bytes(&0_u8).expect("encode header template");
-    frame.truncate(norito::core::Header::SIZE);
-    frame[LENGTH_OFFSET..CHECKSUM_OFFSET].copy_from_slice(&(payload.len() as u64).to_le_bytes());
-    frame[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 8]
-        .copy_from_slice(&norito::hardware_crc64(payload).to_le_bytes());
-    frame[6..22].copy_from_slice(&norito::schema::identity::frame_hash::<T>());
-    frame.extend_from_slice(payload);
-    frame
-}
-
-fn compressed_frame_with_checksummed_payload<T: norito::NoritoSerialize>(
+// Recompute the header for the entire malformed payload so each supported
+// decoder reaches its consumption check with a valid length and checksum.
+fn checksummed_frames<T: norito::NoritoSerialize>(
     payload: &[u8],
-) -> Vec<u8> {
-    const COMPRESSION_OFFSET: usize = 22;
-    let mut frame = frame_with_checksummed_payload::<T>(payload);
-    frame.truncate(norito::core::Header::SIZE);
-    frame[COMPRESSION_OFFSET] = norito::Compression::Zstd as u8;
-    frame.extend_from_slice(
-        &zstd::stream::encode_all(payload, 1).expect("compress forged test payload"),
-    );
-    frame
+) -> impl IntoIterator<Item = Vec<u8>> {
+    let plain = norito::core::frame_bare_with_header_flags::<T>(
+        payload,
+        norito::core::default_encode_flags(),
+    )
+    .expect("frame test payload");
+    #[cfg(feature = "compression")]
+    let compressed = {
+        let mut frame = plain[..norito::core::Header::SIZE].to_vec();
+        frame[22] = norito::Compression::Zstd as u8;
+        frame.extend(zstd::encode_all(payload, 1).expect("compress test payload"));
+        frame
+    };
+    [
+        plain,
+        #[cfg(feature = "compression")]
+        compressed,
+    ]
 }
 
 #[test]
 fn framed_decoders_reject_checksummed_payload_suffix() {
-    let frame = frame_with_checksummed_payload::<u8>(&[7, 8]);
-    assert!(matches!(
-        norito::decode_from_bytes::<u8>(&frame),
-        Err(norito::Error::LengthMismatch)
-    ));
-    assert!(matches!(
-        norito::decode_from_reader::<_, u8>(frame.as_slice()),
-        Err(norito::Error::LengthMismatch)
-    ));
+    for frame in checksummed_frames::<u8>(&[7, 8]) {
+        assert!(matches!(
+            norito::decode_from_bytes::<u8>(&frame),
+            Err(norito::Error::LengthMismatch)
+        ));
+        assert!(matches!(
+            norito::decode_from_reader::<_, u8>(frame.as_slice()),
+            Err(norito::Error::LengthMismatch)
+        ));
+    }
 }
 
 #[test]
@@ -168,20 +169,21 @@ fn decoders_do_not_confuse_rust_size_with_wire_consumption() {
     assert!(string_payload.len() < size_of::<String>());
     string_payload.resize(size_of::<String>(), 0);
 
-    let string_frame = frame_with_checksummed_payload::<String>(&string_payload);
-    norito::decode_from_bytes::<String>(&string_frame)
-        .expect_err("framed string tail must be rejected");
+    for frame in checksummed_frames::<String>(&string_payload) {
+        norito::decode_from_bytes::<String>(&frame)
+            .expect_err("framed string tail must be rejected");
+    }
     norito::codec::decode_adaptive::<String>(&string_payload)
         .expect_err("bare string tail must be rejected");
 
     let mut vec_payload = norito::codec::encode_adaptive(&vec![1_u8]);
     assert!(vec_payload.len() < size_of::<Vec<u8>>());
     vec_payload.resize(size_of::<Vec<u8>>(), 0);
-    let vec_frame = compressed_frame_with_checksummed_payload::<Vec<u8>>(&vec_payload);
-    norito::decode_from_bytes::<Vec<u8>>(&vec_frame)
-        .expect_err("compressed vector tail must be rejected");
-    norito::decode_from_reader::<_, Vec<u8>>(vec_frame.as_slice())
-        .expect_err("streamed compressed vector tail must be rejected");
+    for frame in checksummed_frames::<Vec<u8>>(&vec_payload) {
+        norito::decode_from_bytes::<Vec<u8>>(&frame).expect_err("vector tail must be rejected");
+        norito::decode_from_reader::<_, Vec<u8>>(frame.as_slice())
+            .expect_err("streamed vector tail must be rejected");
+    }
 }
 
 #[test]
@@ -212,21 +214,16 @@ fn exact_decode_fallback_compares_unread_bytes() {
         Err(norito::Error::LengthMismatch)
     ));
 
-    let framed = frame_with_checksummed_payload::<PartiallyReadPair>(&forged);
-    assert!(matches!(
-        norito::decode_from_bytes::<PartiallyReadPair>(&framed),
-        Err(norito::Error::LengthMismatch)
-    ));
-
-    let compressed = compressed_frame_with_checksummed_payload::<PartiallyReadPair>(&forged);
-    assert!(matches!(
-        norito::decode_from_bytes::<PartiallyReadPair>(&compressed),
-        Err(norito::Error::LengthMismatch)
-    ));
-    assert!(matches!(
-        norito::decode_from_reader::<_, PartiallyReadPair>(compressed.as_slice()),
-        Err(norito::Error::LengthMismatch)
-    ));
+    for frame in checksummed_frames::<PartiallyReadPair>(&forged) {
+        assert!(matches!(
+            norito::decode_from_bytes::<PartiallyReadPair>(&frame),
+            Err(norito::Error::LengthMismatch)
+        ));
+        assert!(matches!(
+            norito::decode_from_reader::<_, PartiallyReadPair>(frame.as_slice()),
+            Err(norito::Error::LengthMismatch)
+        ));
+    }
 }
 #[test]
 fn string_roundtrip() {

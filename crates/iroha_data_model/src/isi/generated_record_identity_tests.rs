@@ -124,7 +124,7 @@ fn baseline_fixture_rows() -> &'static [Value] {
             );
             assert_eq!(
                 hex(&Sha256::digest(source.as_bytes())),
-                "a46abba272cc4cd95c17bb26305cb77aea56628add41717b7688a602e36b27f2",
+                "4de9b0f3cac20c446b13d9e0841cd76e14ffffbf088a0abb4c214944ecdae045",
                 "instruction record capture digest drift"
             );
             let capture: Value =

@@ -249,6 +249,14 @@ allocator pressure, a busy State publication) remains a retryable `429`.
 Connection-level pre-authentication capacity and rate gates run before
 credential validation.
 
+Public SoraCloud routes reserved for ordered mailbox writes return HTTP 501
+with `ordered_mailbox_disabled` until Core supports deterministic re-execution.
+The gateway neither runs the handler locally nor issues a success receipt.
+An overlapping hosted HTTP route cannot claim the reserved operation.
+Hosted HTTP GET and HEAD may select another connected healthy replica of the
+same active revision before dispatch. A write keeps its selected assignment,
+and an ambiguous response never triggers a second execution.
+
 Every typed `POST /v1/soracloud/*` operation has its own sealed route-local
 canonical-account boundary. Torii bounds the exact body and authenticates its
 method, path, exact runtime `NetworkId`, freshness nonce, and account signer

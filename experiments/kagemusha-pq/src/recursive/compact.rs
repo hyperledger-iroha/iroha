@@ -25,6 +25,8 @@ use plonky2::{
 };
 use rayon::prelude::*;
 
+mod quotient;
+
 #[derive(NoritoSchema, NoritoSerialize, NoritoDeserialize)]
 #[norito_schema(name = "iroha::kagemusha_pq::CompactProofV1")]
 struct CompactProofV1 {
@@ -309,6 +311,8 @@ impl CompactProofV1 {
 // first, then the all-rows salt predicate and one required zero bit.
 const POSITIONS: usize = 22;
 const DEPTH: usize = 21;
+const FOLD_ROOT_BYTES: usize = 3 * NUM_HASH_OUT_ELTS * 8;
+const FINAL_BYTES: usize = 8 * 16;
 const HINT_BYTES: usize = (POSITIONS * DEPTH + 1).div_ceil(8);
 const PAIRED: u8 = 1 << (POSITIONS * DEPTH % 8);
 
@@ -371,6 +375,19 @@ struct Layout {
     proof_end: usize,
 }
 
+impl Layout {
+    // The last PLONK claims before the fold caps are two groups of eight
+    // quotient evaluations. Retain only Q_1 through Q_7 in each group.
+    fn claims(&self) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let stride = 16 * quotient::CHUNKS;
+        let start = self.prefix - FOLD_ROOT_BYTES - quotient::GROUPS * stride;
+        std::iter::once(self.wires_start..start).chain((0..quotient::GROUPS).map(move |i| {
+            let offset = start + i * stride;
+            offset + 16..offset + stride
+        }))
+    }
+}
+
 impl Verifier {
     // Pinned backend order: caps and PLONK openings, queries, final polynomial,
     // grinding witness, PI count, statement prefix, history and verifier words.
@@ -379,11 +396,22 @@ impl Verifier {
         ensure!(
             params.config.cap_height == 0
                 && params.lde_bits() == DEPTH
+                && params.reduction_arity_bits == [4, 4, 4]
+                && params.degree_bits == 15
                 && params.config.num_query_rounds == POSITIONS
                 && params.leaf_hiding,
             "unexpected private opening profile"
         );
         let fri = &self.base.proof.opening_proof;
+        ensure!(
+            fri.commit_phase_merkle_caps.len() == 3
+                && fri
+                    .commit_phase_merkle_caps
+                    .iter()
+                    .all(|cap| cap.len() == 1)
+                && fri.final_poly.coeffs.len() == 8,
+            "unexpected FRI transcript shape"
+        );
         let mut rows = Vec::new();
         rows.write_fri_query_rounds::<F, Config, 2>(&fri.query_round_proofs)
             .map_err(anyhow::Error::msg)?;
@@ -402,7 +430,18 @@ impl Verifier {
         let caps_end =
             3 * 8 * NUM_HASH_OUT_ELTS * self.data.verifier_only.constants_sigmas_cap.len();
         let wires_start = caps_end + 16 * self.data.common.sigmas_range().end;
-        ensure!(wires_start <= prefix, "invalid local opening layout");
+        let common = &self.data.common;
+        let quotients = quotient::GROUPS * quotient::CHUNKS;
+        ensure!(
+            common.config.num_challenges == quotient::GROUPS
+                && common.quotient_degree_factor == quotient::CHUNKS
+                && common.num_lookup_polys == 0
+                && common.num_lookup_selectors == 0
+                && common.luts.is_empty()
+                && self.base.proof.openings.quotient_polys.len() == quotients
+                && wires_start + 16 * quotients + FOLD_ROOT_BYTES <= prefix,
+            "invalid local opening layout"
+        );
         Ok(Layout {
             wires_start,
             prefix,
@@ -414,15 +453,12 @@ impl Verifier {
     // qp-plonky2 draws zeta *before* observing PLONK openings. Discard all
     // subsequent challenges from this pass. Only the full restored transcript
     // may determine proof of work and query positions.
-    fn restore_public_evaluations(&self, p: &mut Proof) -> Result<()> {
+    fn restore_evaluations(&self, p: &mut Proof) -> Result<()> {
         let common = &self.data.common;
-        let zeta = p
-            .get_challenges(
-                p.get_public_inputs_hash(),
-                &self.data.verifier_only.circuit_digest,
-                common,
-            )?
-            .plonk_zeta;
+        let public_hash = p.get_public_inputs_hash();
+        let challenges =
+            p.get_challenges(public_hash, &self.data.verifier_only.circuit_digest, common)?;
+        let zeta = challenges.plonk_zeta;
         let oracle = self.public_oracle()?;
         // Share one vector [1, zeta, ...] across the columns. This avoids
         // allocating a degree-sized extension polynomial for every column.
@@ -445,7 +481,7 @@ impl Verifier {
         openings
             .plonk_sigmas
             .copy_from_slice(&values[common.sigmas_range()]);
-        Ok(())
+        quotient::complete(common, openings, &challenges, public_hash)
     }
 
     fn verifier_words(&self) -> Vec<u8> {
@@ -479,7 +515,9 @@ impl Verifier {
         let z = challenges.plonk_zeta;
         let bits = common.fri_params.lde_bits();
         ensure!(
-            z.exp_power_of_2(common.degree_bits()) != E::ONE
+            z != E::ZERO
+                && challenges.fri_challenges.fri_alpha != E::ZERO
+                && z.exp_power_of_2(common.degree_bits()) != E::ONE
                 && z.exp_power_of_2(bits)
                     != <E as FieldExtension<2>>::from_basefield(
                         F::coset_shift().exp_power_of_2(bits)
@@ -503,8 +541,15 @@ impl Verifier {
         let (indices, betas) = self.queries(p)?;
         let (paired, openings) = multiproof::encode(p, &indices, &self.data.common, &betas)?;
         let mut transcript = pack_hints(&indices, paired)?.to_vec();
-        transcript.extend_from_slice(&raw[l.wires_start..l.prefix]);
-        transcript.extend_from_slice(&raw[l.prefix + l.queries..l.proof_end]);
+        for range in l.claims() {
+            transcript.extend_from_slice(&raw[range]);
+        }
+        let skip = if multiproof::rebuild_final(&self.data.common, &indices) {
+            FINAL_BYTES
+        } else {
+            0
+        };
+        transcript.extend_from_slice(&raw[l.prefix + l.queries + skip..l.proof_end]);
         let wire = CompactProofV1::project(transcript, &p.public_inputs[..WIDTH], openings)?;
         let bytes = norito::encode_canonical(&wire)?;
         ensure!(bytes.len() <= self.length, "compact proof exceeds bound");
@@ -520,23 +565,29 @@ impl Verifier {
         let limits = DecodeLimits::new(n, n, n, 4 * n + 4096, 8);
         let wire: CompactProofV1 = norito::decode_canonical_with_limits(bytes, limits)?;
         let l = self.layout()?;
-        let omitted = l.wires_start - HINT_BYTES;
+        let (hints, body) = wire
+            .transcript
+            .split_first_chunk::<HINT_BYTES>()
+            .context("missing query positions")?;
+        let (indices, paired) = unpack_hints(hints)?;
+        let skip = if multiproof::rebuild_final(&self.data.common, &indices) {
+            FINAL_BYTES
+        } else {
+            0
+        };
+        let suffix_start = l.prefix + l.queries + skip;
+        let claims_len: usize = l.claims().map(|range| range.len()).sum();
         ensure!(
             wire.version == 1
-                && wire.transcript.len() == l.proof_end - l.queries - omitted + STATEMENT_BYTES,
+                && body.len() == claims_len + (l.proof_end - suffix_start) + STATEMENT_BYTES,
             "invalid compact transcript"
         );
         let statement = wire.statement()?;
 
-        // Trusted placeholders supply the fixed opening and query layouts.
-        // Every omitted slot is replaced before verification.
+        // The pinned template fixes every dimension before reading the
+        // sparse openings. Its placeholder roots never select any challenge.
         let mut raw = self.base.to_bytes();
-        let (prefix, suffix) =
-            wire.transcript[..wire.transcript.len() - STATEMENT_BYTES].split_at(l.prefix - omitted);
-        let (hints, values) = prefix
-            .split_first_chunk::<HINT_BYTES>()
-            .context("missing query positions")?;
-        let (indices, paired) = unpack_hints(hints)?;
+        let (mut values, suffix) = body[..body.len() - STATEMENT_BYTES].split_at(claims_len);
         let rows = &self
             .base
             .proof
@@ -560,26 +611,25 @@ impl Verifier {
                 && wire.openings.len() >= initial_bytes(&indices, row_words),
             "truncated or misaligned private openings"
         );
-        raw[l.wires_start..l.prefix].copy_from_slice(values);
-        raw[l.prefix + l.queries..l.proof_end].copy_from_slice(suffix);
+        for range in l.claims() {
+            let (part, rest) = values.split_at(range.len());
+            raw[range].copy_from_slice(part);
+            values = rest;
+        }
+        raw[suffix_start..l.proof_end].copy_from_slice(suffix);
         // Retain only the independently pinned template's public count.
         raw.truncate(l.proof_end + 8);
         raw.write_field_vec(&statement)
             .map_err(anyhow::Error::msg)?;
         raw.extend_from_slice(&self.verifier_words());
         let mut p = codec::decode(&raw, &self.data.common, &self.base)?;
-        // Only the trusted cache and shape-bounded Merkle traversal use
-        // the hints before the challenge replay. No FRI reductions yet.
+        // The hints address fixed data and a bounded sparse reconstruction.
+        // finish() must replay and compare every position before decompression.
         self.restore_fixed(&mut p, &indices)?;
         let mut input = wire.openings.as_slice();
         let compressed =
             multiproof::restore_roots(&mut p, &indices, &self.data.common, paired, &mut input)?;
-        self.restore_public_evaluations(&mut p)?;
-        let (replayed, _) = self.queries(&p)?;
-        ensure!(
-            replayed == indices,
-            "private hints disagree with Fiat-Shamir"
-        );
+        self.restore_evaluations(&mut p)?;
         multiproof::finish(
             &mut p,
             compressed,
@@ -625,8 +675,19 @@ pub(crate) fn test_transport(verifier: &Verifier, p: &Proof) -> Result<Vec<u8>> 
     let omitted = 16 * (p.proof.openings.constants.len() + p.proof.openings.plonk_sigmas.len());
     let caps_end = 3 * HEAD_BYTES;
     assert_eq!(layout.wires_start - caps_end, omitted);
+    let (indices, _) = verifier.queries(p)?;
+    let skip = if multiproof::rebuild_final(&verifier.data.common, &indices) {
+        FINAL_BYTES
+    } else {
+        0
+    };
     assert_eq!(
-        frame.transcript.len() + caps_end - HINT_BYTES + omitted + layout.queries,
+        frame.transcript.len() + caps_end - HINT_BYTES
+            + omitted
+            + 32
+            + layout.queries
+            + FOLD_ROOT_BYTES
+            + skip,
         layout.proof_end + STATEMENT_BYTES
     );
     assert_eq!(8 * (1 + WIDTH - 4 * COUNT) - STATEMENT_BYTES, 95);
@@ -634,6 +695,40 @@ pub(crate) fn test_transport(verifier: &Verifier, p: &Proof) -> Result<Vec<u8>> 
     // Reintroducing the original count and expanded statement would make
     // the same proof representable twice. Require the compact form.
     let start = frame.transcript.len() - STATEMENT_BYTES;
+    let roots_at = HINT_BYTES + layout.claims().map(|range| range.len()).sum::<usize>();
+    // Even correct Q_0(zeta) claims must never have explicit encodings.
+    // A change to a retained coefficient must fail full verification.
+    let end = layout.prefix - FOLD_ROOT_BYTES;
+    let stride = 16 * quotient::CHUNKS;
+    for i in 1..=quotient::GROUPS {
+        let at = roots_at - i * (stride - 16);
+        let original = end - i * stride;
+        let mut redundant = parse()?;
+        redundant
+            .transcript
+            .splice(at..at, raw[original..original + 16].iter().copied());
+        reject(&redundant)?;
+        let mut changed = parse()?;
+        changed.transcript[at] ^= 1;
+        reject(&changed)?;
+    }
+    let mut roots = parse()?;
+    roots.transcript.splice(
+        roots_at..roots_at,
+        raw[layout.prefix - FOLD_ROOT_BYTES..layout.prefix]
+            .iter()
+            .copied(),
+    );
+    reject(&roots)?;
+    if skip != 0 {
+        let mut coeffs = parse()?;
+        let offset = layout.prefix + layout.queries;
+        coeffs.transcript.splice(
+            roots_at..roots_at,
+            raw[offset..offset + skip].iter().copied(),
+        );
+        reject(&coeffs)?;
+    }
     let mut explicit = parse()?;
     explicit.transcript.truncate(start);
     explicit
@@ -670,7 +765,15 @@ pub(crate) fn test_transport(verifier: &Verifier, p: &Proof) -> Result<Vec<u8>> 
     let mut arbitrary = p.clone();
     arbitrary.proof.openings.constants.fill(E::ZERO);
     arbitrary.proof.openings.plonk_sigmas.fill(E::ZERO);
-    verifier.restore_public_evaluations(&mut arbitrary)?;
+    for group in arbitrary
+        .proof
+        .openings
+        .quotient_polys
+        .chunks_exact_mut(quotient::CHUNKS)
+    {
+        group[0] += E::ONE;
+    }
+    verifier.restore_evaluations(&mut arbitrary)?;
     assert_eq!(arbitrary, *p);
     let mut frame = parse()?;
     frame.occupied = 0;

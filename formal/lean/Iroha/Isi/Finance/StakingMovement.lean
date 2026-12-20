@@ -128,7 +128,7 @@ def authorizeMovement (s : State) (l : Ledger) (leg : Leg) (a : AccountId) (key 
   match leg, details with
   | .deposit, [staker] => check (src.account.id == staker)
   | .withdrawal, [staker,id] =>
-    check (a.id == staker)
+    check (a.id == staker || operatorRefund s a (key.1,key.2,⟨staker⟩))
     let pinned ← retained s l key
     check (src == pinned && dst == {pinned with account := ⟨staker⟩})
     let sh ← get (s.shares.lookup (key.1,key.2,⟨staker⟩))

@@ -363,6 +363,44 @@ fn split_extension_lde_matches_full_coset_fft() {
 }
 
 #[test]
+fn mobile_reduction_matches_integer_modulus_for_all_carry_cases() {
+    use plonky2::{
+        field::types::{Field64, PrimeField64},
+        gates::poseidon2::check_mobile_reduction,
+    };
+
+    let check = |value: u128| {
+        let expected = (value % u128::from(F::ORDER)) as u64;
+        assert_eq!(
+            check_mobile_reduction(value).to_canonical_u64(),
+            expected,
+            "incorrect reduction of {value:#034x}"
+        );
+    };
+    // Exercise both sides of every carry and borrow boundary, including
+    // cancellation in the same fold. Random products rarely hit a borrow.
+    for a in [0, 1, 2, u32::MAX - 1, u32::MAX] {
+        for b in [0, 1, 2, u32::MAX - 1, u32::MAX] {
+            let hi = u128::from(a) | (u128::from(b) << 32);
+            let carry = (u64::from(a) << 32).wrapping_neg();
+            let borrow = carry.wrapping_add(u64::from(a) + u64::from(b));
+            for pivot in [0, F::ORDER, carry, borrow] {
+                for lo in [pivot.wrapping_sub(1), pivot, pivot.wrapping_add(1)] {
+                    check((hi << 64) | u128::from(lo));
+                }
+            }
+        }
+    }
+    let mut value = 0x525d_19bc_deaf_76a2_fedc_adec_a12d_4205_u128;
+    for _ in 0..4096 {
+        value ^= value << 13;
+        value ^= value >> 7;
+        value ^= value << 17;
+        check(value);
+    }
+}
+
+#[test]
 fn mobile_poseidon2_matches_pinned_core_on_all_lanes() {
     use plonky2::{
         field::types::{Field64, PrimeField64},

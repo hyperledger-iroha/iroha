@@ -9,10 +9,31 @@ use eyre::{Result, eyre};
 use super::{
     HashOf, PipelineTransactionStatusResponse, Response, SignedTransaction, TransactionWaitOptions,
     TransactionWaitOutcome, TxConfirmationStatus, transaction_wait_outcome,
-    tx_confirmation_final_report, tx_confirmation_status_from_pipeline_response,
-    tx_confirmation_unresolved_final_report, validate_global_pipeline_status_response,
-    validate_pipeline_status_response,
+    tx_confirmation_final_report, tx_confirmation_unresolved_final_report,
+    validate_global_pipeline_status_response, validate_pipeline_status_response,
 };
+
+impl TransactionWaitOutcome {
+    /// Check a submitter's returned summary and evidence against the requested global wait.
+    pub(crate) fn validate_global_applied(&self, hash: HashOf<SignedTransaction>) -> Result<()> {
+        let response = &self.r#final;
+        let status = validate_global_pipeline_status_response(response, hash)?;
+        if status != TxConfirmationStatus::Applied || response.resolved_from != "state" {
+            return Err(eyre!("expected a global, state-resolved Applied status"));
+        }
+        if self.hash != response.hash
+            || self.terminal_kind != response.status.kind
+            || self.block_height != response.status.block_height
+            || self.scope != response.scope
+            || self.resolved_from != response.resolved_from
+        {
+            return Err(eyre!(
+                "wait summary differs from the final pipeline response"
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Exact authoritative proof that a signed transaction can no longer become `Applied`.
 ///
@@ -143,6 +164,20 @@ pub(super) struct PollState {
     delay: Duration,
 }
 
+impl TransactionWaitOptions {
+    /// Check timing before a combined submission and again when polling actually begins.
+    pub(crate) fn checked_deadline(self, started: Instant) -> Result<Instant> {
+        if self.poll_interval.is_zero() {
+            return Err(eyre!(
+                "transaction wait poll_interval must be greater than zero"
+            ));
+        }
+        started.checked_add(self.timeout).ok_or_else(|| {
+            eyre!("transaction wait timeout cannot be represented as a monotonic deadline")
+        })
+    }
+}
+
 impl PollState {
     pub(super) fn new(
         hash: HashOf<SignedTransaction>,
@@ -150,15 +185,8 @@ impl PollState {
         inherited_deadline: Option<Instant>,
         scope: Scope,
     ) -> Result<Self> {
-        if options.poll_interval.is_zero() {
-            return Err(eyre!(
-                "transaction wait poll_interval must be greater than zero"
-            ));
-        }
         let started = Instant::now();
-        let deadline = started.checked_add(options.timeout).ok_or_else(|| {
-            eyre!("transaction wait timeout cannot be represented as a monotonic deadline")
-        })?;
+        let deadline = options.checked_deadline(started)?;
         let deadline = inherited_deadline.map_or(deadline, |inherited| inherited.min(deadline));
         Ok(Self {
             hash,
@@ -202,9 +230,7 @@ impl PollState {
         };
         let kind = response.status.kind.as_str();
         self.last_status = Some(kind.to_owned());
-        validate_pipeline_status_response(&response, self.hash, self.scope.as_str())?;
-        let status = tx_confirmation_status_from_pipeline_response(&response)
-            .ok_or_else(|| eyre!("unsupported pipeline transaction status"))?;
+        let status = validate_pipeline_status_response(&response, self.hash, self.scope.as_str())?;
         // HTTP completion alone is insufficient: decoding and exact authority
         // validation also belong to this wait. Never accept a late Applied result.
         let observed = self.ensure_before_deadline()?;

@@ -350,11 +350,11 @@ fn public_fee_reward_claim_rejects_wrong_network_xor_without_writes_and_retries_
             );
             let receipt = read::<ValidationFeeRewardClaim>(
                 stx,
-                &state_key(&binding, &format!("Claim/{}", plan.expected_claim_sequence)).unwrap(),
+                &state_key(&binding, &format!("Claim/{}", original_state.next_claim)).unwrap(),
             )
             .unwrap()
             .unwrap();
-            assert_eq!(receipt.sequence, plan.expected_claim_sequence);
+            assert_eq!(receipt.sequence, original_state.next_claim);
             assert_eq!(receipt.account_id, claimant);
             assert_eq!(receipt.xor_minor, 100);
             assert!(
@@ -632,6 +632,56 @@ fn shared_fee_stake_reward_custody_is_additive() {
             stx.world.public_lane_stake_reserves.get(&source),
             Some(&quantity(150, 9).unwrap())
         );
+    });
+}
+
+#[test]
+fn beneficiary_sequence_rejects_same_amount_replay_after_new_funding() {
+    crate::retail_fee_tests::fixture(1_793_451_600_000, |stx, policy| {
+        let (_, binding) = network_xor_claim_fixture(stx, policy);
+        let claimant = account(2);
+        let lane = binding.validator_lane_id;
+        seed_claim_credit(stx, &binding, &claimant, 100, 200);
+        let plan = fee_reward_claim_plan(&stx.world, stx.block_height(), &claimant, lane)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.expected_claim_sequence, 0);
+        let first = signed_claim_instruction(stx, &claimant, lane, plan.clone());
+        first.clone().execute(&claimant, stx).unwrap();
+        seed_claim_credit(stx, &binding, &claimant, 100, 200);
+        let current = fee_reward_claim_plan(&stx.world, stx.block_height(), &claimant, lane)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current,
+            PublicLaneFeeRewardClaimV1 {
+                expected_claim_sequence: 1,
+                ..plan
+            }
+        );
+        first
+            .execute(&claimant, stx)
+            .expect_err("old signature cannot consume identical new credit");
+        let key = claim_sequence_key(&binding, &claimant).unwrap();
+        let bytes = stx.world.smart_contract_state.remove(key.clone()).unwrap();
+        assert!(reconciliation::validate(&stx.world, &binding).is_err());
+        stx.world.smart_contract_state.insert(key, bytes);
+        reconciliation::validate(&stx.world, &binding).unwrap();
+        let successor = account(3);
+        beneficiary::rekey_beneficiary(stx, &claimant, &successor).unwrap();
+        let pending = pending_fee_reward(&stx.world, stx.block_height(), &successor, lane)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.beneficiary_revision, 1);
+        assert_eq!(pending.expected_claim_sequence, 1);
+        signed_claim_all(stx, &binding, &successor);
+        assert_eq!(
+            claim_sequence(&stx.world, &binding, &claimant)
+                .unwrap()
+                .next,
+            2
+        );
+        reconciliation::validate(&stx.world, &binding).unwrap();
     });
 }
 

@@ -148,6 +148,8 @@ fn taira_policy_requires_independent_pins_and_cannot_select_another_chain() -> R
     args.extend(["--activation-result".into(), "cd".repeat(32)]);
     assert!(Options::try_parse_from(args.clone()).is_err());
     args.extend(["--genesis-proof".into(), "original-proof.norito".into()]);
+    assert!(Options::try_parse_from(args.clone()).is_err());
+    args.extend(["--encoding-boundary".into(), "taira-encoding.norito".into()]);
     assert!(matches!(
         Options::try_parse_from(args.clone())?.command,
         Command::TairaPolicy(_)

@@ -7,6 +7,46 @@ use crate::v1::{
 const TAIRA: [u8; 32] = [0x11; 32];
 
 #[test]
+fn rotation_pair_requires_exact_canonical_fields_and_the_handoff_height() {
+    let installed = SccpCommitteePinV1 {
+        generation: 7,
+        committee_root: [3; 32],
+        until_ms: 1_900_000_000_000,
+        start_height: 1001,
+    };
+    let pair = crate::test_support::ethereum::rotation_logs([4; 20], &installed, [5; 32]);
+    let decode = |logs: &[crate::ethereum_source::EthereumLogV1]| {
+        decode_rotation_logs(
+            &logs[0].topics,
+            &logs[0].data,
+            &logs[1].topics,
+            &logs[1].data,
+        )
+    };
+    assert_eq!(decode(&pair), Ok((installed, [5; 32])));
+    for mutation in 0..14 {
+        let mut changed = pair.clone();
+        match mutation {
+            0 => changed[0].topics[0][0] ^= 1,
+            1 => changed[1].topics[0][0] ^= 1,
+            2 => changed[0].topics[1] = word_u64(999),
+            3 => changed[0].topics[1] = word_u64(u64::MAX),
+            4 => changed[0].topics[1][0] = 1,
+            5 => changed[1].topics[1][0] = 1,
+            6 => changed[1].data[WORD] = 1,
+            7 => changed[1].data[2 * WORD] = 1,
+            8 => changed[0].data.push(0),
+            9 => changed[1].data.truncate(3 * WORD - 1),
+            10 => changed[1].topics.push([0; 32]),
+            11 => changed[1].topics[1] = word_u64(1),
+            12 => changed[0].data.fill(0),
+            _ => changed[1].data[..WORD].fill(0),
+        }
+        assert!(decode(&changed).is_err(), "mutation {mutation}");
+    }
+}
+
+#[test]
 fn published_certificate_logs_bind_canonical_bytes_and_indexed_identity() {
     let fixture: norito::json::Value = norito::json::from_str(include_str!(
         "../../../../../fixtures/sccp/finality_v1.json"

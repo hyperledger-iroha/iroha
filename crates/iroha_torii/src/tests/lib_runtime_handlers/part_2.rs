@@ -452,6 +452,43 @@ fn batch_entry_outcome_for_test(
     )
 }
 
+#[test]
+fn transaction_batch_entry_panic_keeps_the_failed_hash_and_stops_the_run() {
+    let first = HashOf::from_untyped_unchecked(Hash::new(b"accepted batch entry"));
+    let next = HashOf::from_untyped_unchecked(Hash::new(b"failed batch entry"));
+    let mut complete = Vec::new();
+    assert!(record_local_batch_entry(&mut complete, first, || {
+        Some(StatusCode::ACCEPTED.into_response())
+    }));
+    let suppressed = iroha_panic_hook::is_suppressed();
+    let mut guarded = false;
+    assert!(!record_local_batch_entry(&mut complete, next, || {
+        guarded = iroha_panic_hook::is_suppressed();
+        panic!("failure while settling a popped entry")
+    }));
+    assert!(guarded);
+    assert_eq!(iroha_panic_hook::is_suppressed(), suppressed);
+    assert_eq!(complete.len(), 2);
+    assert_eq!(complete[0].0, first);
+    assert_eq!(complete[0].1.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        batch_entry_outcome_for_test(complete[1].0, &complete[1].1),
+        (
+            next,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            Some("ordinary_transaction_admission_worker_failed".to_owned()),
+        )
+    );
+}
+
+#[test]
+fn transaction_batch_deferred_entry_leaves_its_response_to_the_next_dispatch() {
+    let hash = HashOf::from_untyped_unchecked(Hash::new(b"deferred batch entry"));
+    let mut complete = Vec::new();
+    assert!(!record_local_batch_entry(&mut complete, hash, || None));
+    assert!(complete.is_empty());
+}
+
 /// Decode and authenticate `transactions` exactly as the batch worker does.
 fn accepted_batch_inputs_for_test(
     app: &SharedAppState,

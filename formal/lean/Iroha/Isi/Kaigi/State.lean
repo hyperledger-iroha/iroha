@@ -117,10 +117,66 @@ def replaceDeps (deps : AccountId → List Dep) (d : Dep) (old new : List Accoun
 
 /-! ## Records -/
 
+/-- Compact JSON ban, including the separator. -/
+def banJsonBytes : Nat := 91
+
+private def firstEvictionCredit : List Nat → Nat
+  | [] => reservedBytes
+  | x :: xs => xs.foldl min x
+
+/-- `storage_reservation_v1::eviction_growth`. Each transparent seat releases its
+quoted ID. Only the smallest surplus is guaranteed when creating the host map.
+A private eviction releases the seat's entire departure reservation. -/
+def evictionGrowth (owner : Nat) (literals : List Nat) : Nat :=
+  (literals.map (fun n => banJsonBytes - n)).sum +
+    (owner - (firstEvictionCredit literals - banJsonBytes))
+
+private theorem foldMin_le (xs : List Nat) (n : Nat) : xs.foldl min n ≤ n := by
+  induction xs generalizing n with
+  | nil => exact Nat.le_refl _
+  | cons x xs ih => exact Nat.le_trans (ih (min n x)) (Nat.min_le_left _ _)
+
+/-- Removing any transparent seat pays for the first ban and leaves the other
+seats' reservations intact. The host map is present after this eviction. -/
+theorem evictionGrowth_transparent (owner quoted : Nat) (before after : List Nat) :
+    owner + banJsonBytes + evictionGrowth 0 (before ++ after) ≤
+      evictionGrowth owner (before ++ quoted :: after) + quoted := by
+  have credit : firstEvictionCredit (before ++ quoted :: after) ≤ quoted := by
+    cases before with
+    | nil => exact foldMin_le after quoted
+    | cons x xs =>
+      simp only [List.cons_append, firstEvictionCredit, List.foldl_append, List.foldl_cons]
+      exact Nat.le_trans (foldMin_le after _) (Nat.min_le_right _ _)
+  simp only [evictionGrowth, List.map_append, List.map_cons, List.sum_append, List.sum_cons,
+    Nat.zero_sub, Nat.add_zero]
+  omega
+
+/-- A private eviction releases one departure reservation even when no
+transparent account literal is removed. -/
+theorem evictionGrowth_private (owner : Nat) :
+    owner + banJsonBytes + evictionGrowth 0 [] ≤ evictionGrowth owner [] + reservedBytes := by
+  simp [evictionGrowth, firstEvictionCredit, reservedBytes, banJsonBytes]
+  omega
+
+/-- The fast path may ignore every reclaimed literal and overestimate the host key. -/
+theorem evictionGrowth_upper (owner bound : Nat) (literals : List Nat) (h : owner ≤ bound) :
+    evictionGrowth owner literals ≤ literals.length * banJsonBytes + bound := by
+  apply Nat.add_le_add _ (Nat.le_trans (Nat.sub_le _ _) h)
+  induction literals with
+  | nil => simp
+  | cons x xs ih =>
+    simp only [List.map_cons, List.sum_cons, List.length_cons, Nat.add_mul, Nat.one_mul]
+    omega
+
+def Record.evictionBytes (p : Pure) (r : Record) : Nat :=
+  if r.evictionSlots == 0 then 0 else
+    let owner := if r.noted.contains r.host || r.hostEntries != 0 then 0 else p.literalBytes r.host + 3
+    evictionGrowth owner (r.participants.map p.literalBytes)
+
 /-- `storage_reservation_v1::enforce`. -/
 def reservationOk (ctx : Ctx) (f : State) (r : Record) : Bool :=
   decide (ctx.pure_.size r +
-    (if r.isPrivate && !r.ended then (r.roster.length + 1) * reservedBytes else 0) ≤
+    (if !r.ended then (r.roster.length + 1) * reservedBytes else 0) + r.evictionBytes ctx.pure_ ≤
       min maxRecordJson f.metadataLimit)
 
 def storeGuards (ctx : Ctx) (f : State) (old : List AccountId) (r : Record) : Guards :=

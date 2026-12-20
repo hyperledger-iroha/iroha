@@ -732,47 +732,145 @@
      ]
  }
 
-@@ -220,6 +236,45 @@
+@@ -220,6 +236,143 @@
              state[i] = sbox7_base(state[i]);
          }
      }
 +}
 +
 +// The internal linear layer still needs the full 128-bit reduction.
-+// Its product plus the state sum is at most
-+// (diag[i] + SPONGE_WIDTH) * u64::MAX for any noncanonical input.
++// For any noncanonical state the product, state sum and next constant
++// total at most (diag[i] + SPONGE_WIDTH + 1) * u64::MAX. This also
++// bounds the lane-zero product with its extra diagonal unit.
 +const _: () = {
++    assert!(SPONGE_WIDTH == 12);
 +    let mut i = 0;
 +    while i < SPONGE_WIDTH {
-+        assert!(MATRIX_DIAG[i] <= u64::MAX - SPONGE_WIDTH as u64);
++        assert!(MATRIX_DIAG[i] <= u64::MAX - SPONGE_WIDTH as u64 - 1);
 +        i += 1;
 +    }
 +};
 +
++// With B = 2^32 and p = B² - B + 1, we have B² = B - 1 and
++// B³ = -1 modulo p. For a high word a + B*b, fold the product to
++// lo + B*a - (a + b). Correct its net carry in one step. A carry
++// alone leaves at most B² - B - 1, a borrow alone leaves at least
++// B² - 2*B + 2, so adding or subtracting B - 1 needs no further fold.
++// This removes the field library's rare-borrow branch on AArch64.
++#[inline(always)]
++fn mobile_reduce128(value: u128) -> GL {
++    let hi = (value >> 64) as u64;
++    let (lo, carry) = (value as u64).overflowing_add(hi << 32);
++    let (lo, borrow) = lo.overflowing_sub((hi >> 32) + u64::from(hi as u32));
++    let delta = u64::from(carry).wrapping_sub(u64::from(borrow));
++    GL(lo.wrapping_add(delta << 32).wrapping_sub(delta))
++}
++
++// Make the exact arithmetic available to the staged differential tests
++// even when they run on a host using the portable permutation.
++#[cfg(feature = "formal-export")]
++#[doc(hidden)]
++pub fn check_mobile_reduction(value: u128) -> GL {
++    mobile_reduce128(value)
++}
++
++#[inline(always)]
++fn mobile_sbox7(x: GL) -> GL {
++    if !cfg!(target_arch = "aarch64") {
++        return sbox7_base(x);
++    }
++    let mul = |a: GL, b: GL| mobile_reduce128(u128::from(a.0) * u128::from(b.0));
++    let x2 = mul(x, x);
++    mul(mul(x, x2), mul(x2, x2))
++}
++
++// The first word already includes this round's constant. Sum the
++// untouched lanes independently of its S-box. Fold the S-box output's
++// contribution to lane zero into the diagonal product, and add the next
++// constants before reduction. Only the last mix has nonzero next[1..].
++#[inline(always)]
++#[unroll_for_loops]
++fn mobile_internal_round(
++    mut state: [GL; SPONGE_WIDTH],
++    diagonal: &[u64; SPONGE_WIDTH],
++    next: &[u64; SPONGE_WIDTH],
++) -> [GL; SPONGE_WIDTH] {
++    let tail: u128 = state[1..].iter().map(|v| u128::from(v.0)).sum();
++    let x = u128::from(mobile_sbox7(state[0]).0);
++    let sum = tail + x;
++    state[0] = mobile_reduce128(x * u128::from(diagonal[0] + 1) + (tail + u128::from(next[0])));
++    for i in 1..12 {
++        let product = u128::from(state[i].0) * u128::from(diagonal[i]);
++        state[i] = mobile_reduce128(product + sum + u128::from(next[i]));
++    }
++    state
++}
++
++#[test]
++fn mobile_internal_round_handles_noncanonical_words_and_both_constant_schedules() {
++    let mut partial = [0; SPONGE_WIDTH];
++    partial[0] = INTERNAL_CONSTANTS[1];
++    for next in [partial, TERMINAL_EXTERNAL_CONSTANTS[0]] {
++        for mask in 0..(1_u16 << SPONGE_WIDTH) {
++            let mut state = core::array::from_fn(|i| {
++                if mask & (1 << i) == 0 {
++                    GL::ZERO
++                } else {
++                    GL(u64::MAX)
++                }
++            });
++            let actual = mobile_internal_round(state, &MATRIX_DIAG, &next);
++            state[0] = sbox7_base(state[0]);
++            let mixed = internal_mix_optimized(&state);
++            for i in 0..SPONGE_WIDTH {
++                assert_eq!(actual[i], mixed[i] + GL::from_canonical_u64(next[i]));
++            }
++        }
++    }
++}
++
 +pub(crate) fn permute_goldilocks(mut state: [GL; SPONGE_WIDTH]) -> [GL; SPONGE_WIDTH] {
 +    #[inline(always)]
-+    fn external_half(state: &mut [GL; SPONGE_WIDTH], remaining: &[[u64; SPONGE_WIDTH]]) {
++    fn external_half(
++        state: &mut [GL; SPONGE_WIDTH],
++        remaining: &[[u64; SPONGE_WIDTH]],
++        next: &[u64; SPONGE_WIDTH],
++    ) {
 +        // The first constants are already in the state. Each subsequent
 +        // addition folds into the MDS immediately before its S-box layer.
 +        for constants in remaining {
-+            sbox_layer_optimized(state);
++            *state = state.map(mobile_sbox7);
 +            *state = mds_light_with_constants(state, constants);
 +        }
-+        sbox_layer_optimized(state);
-+        *state = mds_light_optimized(state);
++        *state = state.map(mobile_sbox7);
++        *state = mds_light_with_constants(state, next);
 +    }
 +
 +    state = mds_light_with_constants(&state, &INITIAL_EXTERNAL_CONSTANTS[0]);
-+    external_half(&mut state, &INITIAL_EXTERNAL_CONSTANTS[1..]);
-+    for &constant in &INTERNAL_CONSTANTS {
-+        state[0] = sbox7_base(state[0] + GL::from_canonical_u64(constant));
-+        state = internal_mix_optimized(&state);
++    let zero = [0; SPONGE_WIDTH];
++    if cfg!(target_arch = "aarch64") {
++        let mut next = zero;
++        next[0] = INTERNAL_CONSTANTS[0];
++        external_half(&mut state, &INITIAL_EXTERNAL_CONSTANTS[1..], &next);
++        // Materialize the diagonal once. The Android compiler otherwise
++        // synthesizes twelve 64-bit immediates inside every internal round.
++        let diagonal = core::hint::black_box(&MATRIX_DIAG);
++        for &constant in &INTERNAL_CONSTANTS[1..] {
++            next[0] = constant;
++            state = mobile_internal_round(state, diagonal, &next);
++        }
++        state = mobile_internal_round(state, diagonal, &TERMINAL_EXTERNAL_CONSTANTS[0]);
++    } else {
++        external_half(&mut state, &INITIAL_EXTERNAL_CONSTANTS[1..], &zero);
++        for &constant in &INTERNAL_CONSTANTS {
++            state[0] = mobile_sbox7(state[0] + GL::from_canonical_u64(constant));
++            state = internal_mix_optimized(&state);
++        }
++        for (word, &constant) in state.iter_mut().zip(&TERMINAL_EXTERNAL_CONSTANTS[0]) {
++            *word += GL::from_canonical_u64(constant);
++        }
 +    }
-+    // The first terminal round follows the internal mix, not an MDS.
-+    for (word, &constant) in state.iter_mut().zip(&TERMINAL_EXTERNAL_CONSTANTS[0]) {
-+        *word += GL::from_canonical_u64(constant);
-+    }
-+    external_half(&mut state, &TERMINAL_EXTERNAL_CONSTANTS[1..]);
++    external_half(&mut state, &TERMINAL_EXTERNAL_CONSTANTS[1..], &zero);
 +    // Preserve the reference's canonical representation at the boundary.
 +    state.map(|word| word.to_canonical())
  }

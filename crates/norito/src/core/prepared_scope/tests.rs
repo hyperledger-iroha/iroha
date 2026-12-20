@@ -278,6 +278,39 @@ fn archive_cause(
 }
 
 #[test]
+fn prepared_archive_checks_padding_up_to_the_declared_alignment() {
+    #[repr(align(128))]
+    #[derive(crate::NoritoSerialize, crate::NoritoSchema)]
+    #[norito_schema(name = "norito.test.prepared.Aligned")]
+    struct Aligned {
+        byte: u8,
+    }
+
+    let value = Aligned { byte: 37 };
+    let mut frame = crate::encode_canonical(&value).unwrap();
+    let pool = AllocationBudget::new(demand());
+    let mut work = prepared(&pool);
+    let mut verify = |frame: &[u8]| {
+        work.decode_canonical_with_root::<Aligned, _, std::convert::Infallible>(
+            frame,
+            limit(4096),
+            PreparedRecordRoot::ArchiveView,
+            None,
+            |payload| {
+                compare_prepared_frame::<Aligned, _>(frame, &value, payload)
+                    .map_err(DecodeIntoError::Codec)
+            },
+        )
+    };
+    verify(&frame).unwrap();
+    frame[127] = 1;
+    assert!(matches!(
+        archive_cause(verify(&frame)).error,
+        Error::LengthMismatch
+    ));
+}
+
+#[test]
 fn prepared_checksum_matches_only_the_complete_original_slice_and_still_checks_fields() {
     let frame = archive_frame();
     let copy = frame.clone();

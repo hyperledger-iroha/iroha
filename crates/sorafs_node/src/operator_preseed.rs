@@ -1,7 +1,11 @@
 //! Durable operator-preseed qualification validation for disabled-provider Inrou stores.
 
+pub mod ingest;
+#[cfg(unix)]
+pub mod live;
+
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read as _,
     path::{Path, PathBuf},
@@ -798,6 +802,25 @@ pub fn validate_operator_preseed_store_receipts(
     local_validator_account_id: &str,
     local_peer_id: &str,
 ) -> Result<BTreeSet<[u8; 32]>, String> {
+    qualified_manifests_after_ingest(
+        backend,
+        configured_max_capacity_bytes,
+        local_validator_account_id,
+        local_peer_id,
+        &BTreeMap::new(),
+    )
+}
+
+// A live import may also complete old, partially retired qualifications. Include their
+// other members in the predicted allowlist, but require at least one already complete
+// current qualification so an unqualified host cannot bootstrap through live ingestion.
+fn qualified_manifests_after_ingest(
+    backend: &StorageBackend,
+    configured_max_capacity_bytes: u64,
+    local_validator_account_id: &str,
+    local_peer_id: &str,
+    pending: &BTreeMap<[u8; 32], ([u8; 32], u64)>,
+) -> Result<BTreeSet<[u8; 32]>, String> {
     let canonical_root = fs::canonicalize(backend.root_dir()).map_err(|error| {
         format!(
             "failed to canonicalize opened operator-preseed store {}: {error}",
@@ -814,12 +837,18 @@ pub fn validate_operator_preseed_store_receipts(
         .to_str()
         .ok_or_else(|| "operator-preseed store root must be valid UTF-8".to_owned())?;
     recover_operator_preseed_store_receipt_staging(&canonical_root)?;
-    let qualifications = read_operator_preseed_store_receipts(&canonical_root)?;
+    // Keep one decoded receipt at a time. A running validator must not retain the
+    // complete raw and decoded qualification history during every import.
+    let paths = qualification_paths(&canonical_root, false)?;
+    if paths.is_empty() {
+        return Err("operator-preseed store has no durable qualifications".to_owned());
+    }
     let mut qualified_manifest_digests = BTreeSet::new();
     let mut complete_current_receipts = 0_usize;
     let mut current_candidates = 0_usize;
     let mut candidate_errors = Vec::new();
-    for (receipt, _) in qualifications {
+    for path in paths {
+        let (receipt, _) = read_operator_preseed_store_receipt(&path)?;
         if receipt.schema_version != OPERATOR_PRESEED_SESSION_RECEIPT_VERSION_V1
             || receipt.mode != "ingest"
         {
@@ -850,6 +879,7 @@ pub fn validate_operator_preseed_store_receipts(
             continue;
         }
         current_candidates += 1;
+        let mut depends_on_ingest = false;
         let exact_artifacts =
             receipt
                 .artifacts
@@ -861,14 +891,20 @@ pub fn validate_operator_preseed_store_receipts(
                     let digest: [u8; 32] = digest.try_into().map_err(|_| {
                         "operator-preseed manifest digest is not 32 bytes".to_owned()
                     })?;
-                    let stored = backend.manifest_by_digest(&digest).ok_or_else(|| {
-                        format!(
-                            "operator-preseed store is missing receipted manifest {}",
-                            artifact.manifest_digest_blake3
-                        )
-                    })?;
-                    if hex::encode(stored.payload_digest()) != artifact.payload_digest_blake3
-                        || stored.content_length() != artifact.content_length
+                    let (payload_digest, content_length) =
+                        if let Some(stored) = backend.manifest_by_digest(&digest) {
+                            (*stored.payload_digest(), stored.content_length())
+                        } else if let Some(identity) = pending.get(&digest) {
+                            depends_on_ingest = true;
+                            *identity
+                        } else {
+                            return Err(format!(
+                                "operator-preseed store is missing receipted manifest {}",
+                                artifact.manifest_digest_blake3
+                            ));
+                        };
+                    if hex::encode(payload_digest) != artifact.payload_digest_blake3
+                        || content_length != artifact.content_length
                     {
                         return Err(format!(
                             "operator-preseed store artifact {} differs from its qualification",
@@ -880,7 +916,9 @@ pub fn validate_operator_preseed_store_receipts(
                 });
         match exact_artifacts {
             Ok(manifest_digests) => {
-                complete_current_receipts += 1;
+                if !depends_on_ingest {
+                    complete_current_receipts += 1;
+                }
                 qualified_manifest_digests.extend(manifest_digests);
             }
             Err(error) => candidate_errors.push(error),
@@ -905,6 +943,7 @@ pub fn validate_operator_preseed_store_receipts(
                 .to_owned(),
         );
     }
+    qualified_manifest_digests.extend(pending.keys().copied());
     Ok(qualified_manifest_digests)
 }
 
@@ -932,10 +971,10 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
-    const CAPACITY: u64 = 1024 * 1024;
-    const VALIDATOR: &str = "validator-a";
+    pub(super) const CAPACITY: u64 = 1024 * 1024;
+    pub(super) const VALIDATOR: &str = "validator-a";
 
-    fn test_store(temp: &tempfile::TempDir) -> StorageBackend {
+    pub(super) fn test_store(temp: &tempfile::TempDir) -> StorageBackend {
         let root = fs::canonicalize(temp.path()).expect("canonical test root");
         StorageBackend::new(
             StorageConfig::builder()
@@ -947,7 +986,7 @@ mod tests {
         .expect("open test operator-preseed store")
     }
 
-    fn ingest_fixture(store: &StorageBackend, payload: &[u8]) -> OperatorPreseedArtifactReceiptV1 {
+    pub(super) fn fixture_manifest(payload: &[u8]) -> (CarBuildPlan, sorafs_manifest::ManifestV1) {
         let plan = CarBuildPlan::single_file(payload).expect("fixture CAR plan");
         let stats = CarWriter::new(&plan, payload)
             .expect("fixture CAR writer")
@@ -969,6 +1008,14 @@ mod tests {
             })
             .build()
             .expect("fixture manifest");
+        (plan, manifest)
+    }
+
+    pub(super) fn ingest_fixture(
+        store: &StorageBackend,
+        payload: &[u8],
+    ) -> OperatorPreseedArtifactReceiptV1 {
+        let (plan, manifest) = fixture_manifest(payload);
         let mut reader = payload;
         let manifest_id = store
             .ingest_manifest(&manifest, &plan, &mut reader)
@@ -984,7 +1031,7 @@ mod tests {
         }
     }
 
-    fn receipt(
+    pub(super) fn receipt(
         store_root: &Path,
         peer: &str,
         capacity: u64,
@@ -1009,7 +1056,10 @@ mod tests {
         receipt
     }
 
-    fn retain_receipt(store_root: &Path, receipt: &OperatorPreseedSessionReceiptV1) -> Vec<u8> {
+    pub(super) fn retain_receipt(
+        store_root: &Path,
+        receipt: &OperatorPreseedSessionReceiptV1,
+    ) -> Vec<u8> {
         let directory = operator_preseed_store_receipt_dir(store_root);
         let directory_owner = iroha_fs::PrivateDirectory::open_or_create(&directory)
             .expect("create canonical private qualification directory");

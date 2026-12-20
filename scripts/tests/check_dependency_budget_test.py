@@ -147,11 +147,17 @@ def _scope(limits: dict[str, int]) -> dict[str, object]:
     }
 
 
-def _config(limits: dict[str, int], denied: list[str] | None = None) -> dict:
+def _config(
+    limits: dict[str, int],
+    denied: list[str] | None = None,
+    *,
+    fingerprint: str = "sha256:" + "00" * 32,
+) -> dict:
     return {
         "schema_version": 1,
         "measurement": {"kind": MODULE.MEASUREMENT_KIND},
         "denied_required_packages": denied or [],
+        "baseline": {"manifest_fingerprint": fingerprint},
         "scopes": {"model": _scope(limits)},
     }
 
@@ -214,13 +220,17 @@ def test_budget_is_an_exact_no_growth_ratchet(tmp_path: Path) -> None:
         include_root_dev_dependencies=False,
     )
 
-    report, violations = MODULE.build_source_report(graph, _config(metrics))
+    report, violations = MODULE.build_source_report(
+        graph, _config(metrics, fingerprint=graph.manifest_fingerprint)
+    )
     assert violations == []
     assert report["within_budget"] is True
 
     lower_limits = dict(metrics)
     lower_limits["required_external_packages"] -= 1
-    report, violations = MODULE.build_source_report(graph, _config(lower_limits))
+    report, violations = MODULE.build_source_report(
+        graph, _config(lower_limits, fingerprint=graph.manifest_fingerprint)
+    )
     assert report["within_budget"] is False
     assert violations == [
         "model: required_external_packages 4 exceeds limit 3"
@@ -239,12 +249,12 @@ def test_denied_packages_apply_to_required_not_optional_closure(
     )
 
     _report, violations = MODULE.build_source_report(
-        graph, _config(metrics, ["image"])
+        graph, _config(metrics, ["image"], fingerprint=graph.manifest_fingerprint)
     )
     assert violations == []
 
     _report, violations = MODULE.build_source_report(
-        graph, _config(metrics, ["codec"])
+        graph, _config(metrics, ["codec"], fingerprint=graph.manifest_fingerprint)
     )
     assert violations == ["model: denied package `codec` is required"]
 
@@ -295,6 +305,229 @@ def test_config_rejects_incomplete_metric_limits(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="missing"):
         MODULE.load_budget_config(config_path)
+
+
+@pytest.mark.parametrize(
+    "baseline",
+    [
+        None,
+        {},
+        {"manifest_fingerprint": None},
+        {"manifest_fingerprint": 12},
+        {"manifest_fingerprint": ""},
+        {"manifest_fingerprint": "sha256:" + "00" * 31},
+        {"manifest_fingerprint": "sha256:" + "00" * 33},
+        {"manifest_fingerprint": "sha256:" + "AB" * 32},
+        {"manifest_fingerprint": "sha256:" + "gg" * 32},
+        {"manifest_fingerprint": "SHA256:" + "00" * 32},
+        {"manifest_fingerprint": "sha256:" + "00" * 32 + "\n"},
+    ],
+)
+def test_unreviewed_fingerprint_fails_loading_reporting_and_cli(
+    tmp_path: Path, capsys, baseline
+) -> None:
+    _write_manifest_fixture(tmp_path)
+    graph = MODULE.load_manifest_graph(tmp_path / "Cargo.toml")
+    metrics, _required, _declared = MODULE.measure_scope(
+        graph,
+        roots=["model"],
+        include_root_dev_dependencies=False,
+    )
+    config = _config(metrics)
+    if baseline is None:
+        config.pop("baseline")
+    else:
+        config["baseline"] = baseline
+    path = tmp_path / "budget.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    before = path.read_bytes()
+
+    with pytest.raises(ValueError, match="baseline.manifest_fingerprint"):
+        MODULE.load_budget_config(path)
+    report, violations = MODULE.build_source_report(graph, config)
+    assert not report["within_budget"]
+    assert not report["fingerprint_matches_baseline"]
+    assert violations == [
+        "reviewed dependency baseline is missing a valid lowercase "
+        "sha256 manifest fingerprint"
+    ]
+    assert MODULE.main(
+        [
+            "--manifest-path",
+            str(tmp_path / "Cargo.toml"),
+            "--config",
+            str(path),
+        ]
+    ) == 2
+    assert "baseline.manifest_fingerprint" in capsys.readouterr().err
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("baseline", [None, {"manifest_fingerprint": "unreviewed"}])
+def test_explicit_refresh_initializes_fingerprint_and_preserves_policy(
+    tmp_path: Path, capsys, baseline
+) -> None:
+    _write_manifest_fixture(tmp_path)
+    graph = MODULE.load_manifest_graph(tmp_path / "Cargo.toml")
+    metrics, _required, _declared = MODULE.measure_scope(
+        graph,
+        roots=["model"],
+        include_root_dev_dependencies=False,
+    )
+    # Include both lower and higher limits: refresh must not keep extra headroom.
+    limits = {
+        metric: value + (1 if index % 2 else -1)
+        for index, (metric, value) in enumerate(metrics.items())
+    }
+    config = _config(limits, ["image"])
+    config["architecture"] = _boundary_policy()
+    config["scopes"]["model"]["review_note"] = "Keep the configured scope."
+    if baseline is None:
+        config.pop("baseline")
+    else:
+        config["baseline"] = baseline
+    original = copy.deepcopy(config)
+    path = tmp_path / "budget.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+
+    assert MODULE.main(
+        [
+            "--manifest-path",
+            str(tmp_path / "Cargo.toml"),
+            "--config",
+            str(path),
+            "--write-baseline",
+        ]
+    ) == 0
+    capsys.readouterr()
+    refreshed = MODULE.load_budget_config(path)
+    assert refreshed["scopes"]["model"]["limits"] == metrics
+    assert refreshed["baseline"]["manifest_fingerprint"] == graph.manifest_fingerprint
+    expected = copy.deepcopy(original)
+    expected["scopes"]["model"]["limits"] = metrics
+    expected["baseline"] = refreshed["baseline"]
+    assert refreshed == expected
+    assert config == original
+    report, violations = MODULE.build_source_report(graph, refreshed)
+    assert report["within_budget"]
+    assert report["fingerprint_matches_baseline"]
+    assert violations == []
+
+
+def test_refresh_with_denied_dependency_never_writes_config(
+    tmp_path: Path, capsys
+) -> None:
+    _write_manifest_fixture(tmp_path)
+    config = _config({metric: 0 for metric in MODULE.METRIC_KEYS}, ["codec"])
+    config.pop("baseline")
+    path = tmp_path / "budget.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    before = path.read_bytes()
+
+    assert MODULE.main(
+        [
+            "--manifest-path",
+            str(tmp_path / "Cargo.toml"),
+            "--config",
+            str(path),
+            "--write-baseline",
+        ]
+    ) == 1
+    assert (
+        "refusing to refresh a baseline with denied required packages"
+        in capsys.readouterr().err
+    )
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "addition",
+    [
+        "\n# A manifest comment still changes the reviewed input.\n",
+        "\n[features]\nnew-feature = []\n",
+    ],
+)
+def test_real_manifest_edit_with_unchanged_counts_requires_review(
+    tmp_path: Path, capsys, addition: str
+) -> None:
+    _write_manifest_fixture(tmp_path)
+    graph = MODULE.load_manifest_graph(tmp_path / "Cargo.toml")
+    metrics, _required, _declared = MODULE.measure_scope(
+        graph,
+        roots=["model"],
+        include_root_dev_dependencies=False,
+    )
+    config = _config(metrics, fingerprint=graph.manifest_fingerprint)
+    path = tmp_path / "budget.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    before = path.read_bytes()
+    manifest = tmp_path / "crates/model/Cargo.toml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8") + addition, encoding="utf-8"
+    )
+    changed = MODULE.load_manifest_graph(tmp_path / "Cargo.toml")
+    new_metrics, _required, _declared = MODULE.measure_scope(
+        changed,
+        roots=["model"],
+        include_root_dev_dependencies=False,
+    )
+    assert new_metrics == metrics
+    assert changed.manifest_fingerprint != graph.manifest_fingerprint
+
+    assert MODULE.main(
+        [
+            "--manifest-path",
+            str(tmp_path / "Cargo.toml"),
+            "--config",
+            str(path),
+        ]
+    ) == 1
+    assert (
+        "manifest fingerprint differs from the reviewed dependency baseline"
+        in capsys.readouterr().err
+    )
+    assert path.read_bytes() == before
+
+
+def test_sccp_wallet_uses_sdk_and_journal_without_node_execution() -> None:
+    repository = Path(__file__).resolve().parents[2]
+    graph = MODULE.load_manifest_graph(repository / "Cargo.toml")
+    packages = MODULE.dependency_closure(
+        graph,
+        roots=["iroha_sccp_wallet"],
+        include_optional=False,
+        include_root_dev_dependencies=False,
+    ).package_names
+    assert {"iroha", "iroha_operation_journal"} <= packages
+    assert "iroha_core_privacy" not in packages
+
+
+def test_repository_dependency_baseline_is_reviewed_and_has_no_headroom() -> None:
+    repository = Path(__file__).resolve().parents[2]
+    config = MODULE.load_budget_config(repository / "ci/dependency_budget.json")
+    graph = MODULE.load_manifest_graph(repository / "Cargo.toml")
+    report, violations = MODULE.build_source_report(graph, config)
+
+    assert violations == []
+    assert report["within_budget"]
+    assert report["fingerprint_matches_baseline"]
+    expected_scopes = {
+        "iroha-cli-shipping": (["iroha_cli"], False),
+        "iroha-data-model-shipping": (["iroha_data_model"], False),
+        "iroha-model-base-shipping": (["iroha_model_base"], False),
+        "iroha-sdk-shipping": (["iroha"], False),
+        "iroha3d-shipping": (["irohad"], False),
+        "workspace-all-targets": (["*"], True),
+    }
+    assert set(report["scopes"]) == set(expected_scopes)
+    for name, (roots, include_dev) in expected_scopes.items():
+        scope = report["scopes"][name]
+        assert scope["roots"] == roots
+        assert scope["include_root_dev_dependencies"] is include_dev
+        assert set(scope["limits"]) == set(MODULE.METRIC_KEYS)
+        assert scope["limits"] == scope["metrics"], name
+        assert not scope["over_budget"]
+        assert not scope["denied_required_packages_present"]
 
 
 def test_captured_metadata_supports_focused_and_workspace_closures() -> None:
@@ -1028,7 +1261,9 @@ def test_every_dependency_metric_still_rejects_one_unit_of_unreviewed_growth(tmp
     bounds = dict(metrics)
     assert bounds[metric] > 0
     bounds[metric] -= 1
-    report, violations = MODULE.build_source_report(graph, _config(bounds))
+    report, violations = MODULE.build_source_report(
+        graph, _config(bounds, fingerprint=graph.manifest_fingerprint)
+    )
     assert not report["within_budget"]
     assert violations == [f"model: {metric} {metrics[metric]} exceeds limit {bounds[metric]}"]
 

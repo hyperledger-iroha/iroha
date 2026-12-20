@@ -334,7 +334,7 @@ Enable the proxy through the new `local_proxy` block in the orchestrator JSON:
     "extension": "norito"
   },
   "kaigi_bridge": {
-    "spool_dir": "./storage/streaming/soranet_routes",
+    "spool_dir": "./storage/kaigi/public",
     "extension": "norito",
     "room_policy": "public"
   }
@@ -363,9 +363,8 @@ Enable the proxy through the new `local_proxy` block in the orchestrator JSON:
 - `car_bridge` (optional) points at a local CAR archive cache. The `extension`
   field controls the suffix appended when the stream target omits `*.car`; set
   `allow_zst = true` to serve pre-compressed `*.car.zst` payloads directly.
-- `kaigi_bridge` (optional) exposes spooled Kaigi routes to the proxy. The
-  `room_policy` field advertises whether the bridge operates in `public` or
-  `authenticated` mode so browser clients can preselect the correct GAR labels.
+- `kaigi_bridge` (optional) serves public files only. Set `room_policy` to
+  `public` explicitly. The bridge cannot authenticate room membership.
 - `sorafs_cli fetch` exposes `--local-proxy-mode=bridge|metadata-only` and
   `--local-proxy-norito-spool=PATH` overrides, letting operators toggle the
   runtime mode or point at alternate spools without modifying the JSON policy.

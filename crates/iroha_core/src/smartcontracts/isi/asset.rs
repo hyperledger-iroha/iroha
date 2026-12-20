@@ -835,16 +835,6 @@ pub mod isi {
         }
         Ok(())
     }
-    static ASSET_ISSUER_POLICY_KEY: LazyLock<Name> = LazyLock::new(|| {
-        ASSET_ISSUER_USAGE_POLICY_METADATA_KEY
-            .parse()
-            .expect("asset issuer usage policy metadata key must be a valid Name")
-    });
-    static DOMAIN_ASSET_POLICY_KEY: LazyLock<Name> = LazyLock::new(|| {
-        DOMAIN_ASSET_USAGE_POLICY_METADATA_KEY
-            .parse()
-            .expect("domain asset usage policy metadata key must be a valid Name")
-    });
     static ASSET_TRANSFER_CONTROL_KEY: LazyLock<Name> = LazyLock::new(|| {
         ASSET_TRANSFER_CONTROL_METADATA_KEY
             .parse()
@@ -862,7 +852,7 @@ pub mod isi {
         metadata: &Metadata,
         world: Option<&WorldTransaction<'_, '_>>,
     ) -> Result<AssetTransferControlStoreV1, Error> {
-        let Some(raw) = metadata.get(&*ASSET_TRANSFER_CONTROL_KEY) else {
+        let Some(raw) = metadata.get(ASSET_TRANSFER_CONTROL_METADATA_KEY) else {
             return Ok(AssetTransferControlStoreV1::default());
         };
         let store = decode_asset_policy::<AssetTransferControlStoreV1>(world, raw, |err| {
@@ -1032,6 +1022,22 @@ pub mod isi {
             Some(&state_transaction.world),
         )
     }
+    /// Both preflight and persistence need the writer's or canonical parser's
+    /// original refusal before formatting a deterministic control error.
+    fn encode_asset_transfer_control_store(
+        world: &WorldTransaction<'_, '_>,
+        store: &AssetTransferControlStoreV1,
+    ) -> Result<Json, Error> {
+        norito::core::classify_decode_attempt(|| Json::try_new(store)).map_err(|error| {
+            world.attempt_error_to_instruction_error(
+                crate::execution_attempt::canonical_decode_attempt_error(error, |error| {
+                    Error::InvariantViolation(
+                        format!("asset transfer control encoding failed: {error}").into(),
+                    )
+                }),
+            )
+        })
+    }
     fn persist_asset_transfer_control_store(
         state_transaction: &mut StateTransaction<'_, '_>,
         account_id: &AccountId,
@@ -1047,8 +1053,8 @@ pub mod isi {
                 )
             })?;
         }
-        let account = state_transaction.world.account_mut(account_id)?;
         if store.controls.is_empty() {
+            let account = state_transaction.world.account_mut(account_id)?;
             if let Some(value) = account.remove(&ASSET_TRANSFER_CONTROL_KEY) {
                 state_transaction
                     .world
@@ -1060,7 +1066,8 @@ pub mod isi {
             }
             return Ok(());
         }
-        let value = Json::new(store.clone());
+        let value = encode_asset_transfer_control_store(&state_transaction.world, store)?;
+        let account = state_transaction.world.account_mut(account_id)?;
         account.insert(ASSET_TRANSFER_CONTROL_KEY.clone(), value.clone());
         state_transaction
             .world
@@ -1253,19 +1260,18 @@ pub mod isi {
             )
         })
     }
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Debug, PartialEq, Eq)]
     pub(super) struct PreparedRetailDailyUsageUpdate {
-        policy: RetailDailyLimitPolicyV1,
-        pub(super) key: RetailDailyUsageKeyV1,
-        before: Option<Quantity>,
-        pub(super) after: Quantity,
+        policy: retail_state::AdmittedPolicy,
+        before: Option<iroha_primitives::numeric::QuantityAccumulator>,
+        pub(super) after: retail_state::AdmittedUsage,
     }
     /// An installed policy governs every scope of its definition. A wrong or
     /// global balance scope cannot make the policy disappear from admission.
     fn installed_retail_policy_for_source(
         state_transaction: &StateTransaction<'_, '_>,
         source: &AssetId,
-    ) -> Result<Option<RetailDailyLimitPolicyV1>, Error> {
+    ) -> Result<Option<retail_state::AdmittedPolicy>, Error> {
         let governed_definition = retail_state::has_policy_for_definition_in_transaction(
             &state_transaction.world,
             source.definition(),
@@ -1411,12 +1417,9 @@ pub mod isi {
             )?,
         };
         let before = retail_state::usage_for_exact_in_transaction(&state_transaction.world, &key)?;
-        let after = before
-            .clone()
-            .unwrap_or_else(Quantity::zero)
-            .checked_add(amount)
-            .map_err(|_| MathError::Overflow)?;
-        if after > policy.daily_cap {
+        let mut after = before.unwrap_or_default();
+        after.try_add(amount).map_err(|_| MathError::Overflow)?;
+        if after.cmp_quantity(&policy.daily_cap).is_gt() {
             return Err(InstructionExecutionError::AssetTransferAdmission(
                 AssetTransferAdmissionError::PolicyRejected(
                     "identity-wide retail DAY cap exceeded".into(),
@@ -1425,9 +1428,8 @@ pub mod isi {
         }
         Ok(Some(PreparedRetailDailyUsageUpdate {
             policy,
-            key,
             before,
-            after,
+            after: retail_state::AdmittedUsage::prepare(&state_transaction.world, key, after)?,
         }))
     }
     fn active_control_record(
@@ -1610,7 +1612,10 @@ pub mod isi {
         world: &WorldTransaction<'_, '_>,
         definition: &AssetDefinition,
     ) -> Result<AssetIssuerUsagePolicyV1, Error> {
-        let Some(raw) = definition.metadata().get(&*ASSET_ISSUER_POLICY_KEY) else {
+        let Some(raw) = definition
+            .metadata()
+            .get(ASSET_ISSUER_USAGE_POLICY_METADATA_KEY)
+        else {
             return Ok(AssetIssuerUsagePolicyV1::default());
         };
         decode_asset_policy::<AssetIssuerUsagePolicyV1>(Some(world), raw, |err| {
@@ -1628,7 +1633,10 @@ pub mod isi {
         world: &WorldTransaction<'_, '_>,
         domain: &Domain,
     ) -> Result<DomainAssetUsagePolicyV1, Error> {
-        let Some(raw) = domain.metadata().get(&*DOMAIN_ASSET_POLICY_KEY) else {
+        let Some(raw) = domain
+            .metadata()
+            .get(DOMAIN_ASSET_USAGE_POLICY_METADATA_KEY)
+        else {
             return Ok(DomainAssetUsagePolicyV1::default());
         };
         decode_asset_policy::<DomainAssetUsagePolicyV1>(Some(world), raw, |err| {
@@ -1651,12 +1659,39 @@ pub mod isi {
         if binding.allowed_domains.is_empty() {
             return Ok(());
         }
-        let mut alias_domains = BTreeSet::new();
-        for alias in state_transaction.world.bound_account_aliases(subject) {
+        // Walk the same indexed aliases and optional unindexed primary label
+        // as WorldReadOnly::bound_account_aliases, without cloning the names.
+        let world = &state_transaction.world;
+        let indexed = world.account_aliases_by_account.get(subject);
+        let primary = world
+            .accounts
+            .get(subject)
+            .and_then(|account| account.as_ref().label())
+            .filter(|alias| !indexed.is_some_and(|aliases| aliases.contains(*alias)));
+        let count = indexed
+            .map_or(0, |aliases| aliases.len())
+            .saturating_add(usize::from(primary.is_some()));
+        // Each alias can select at most one domain already owned by the binding.
+        // Finish every SNS check before consulting even a matching allow rule.
+        let mut matched = iroha_allocation::ChargedBuffer::new(
+            count,
+            world.sccp_committee_generations.allocation_budget(),
+        )
+        .map_err(|error| {
+            crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(
+                state_transaction,
+                error,
+            )
+        })?;
+        for alias in indexed
+            .into_iter()
+            .flat_map(|aliases| aliases.iter())
+            .chain(primary)
+        {
             let resolved = crate::sns::resolve_active_account_alias(
                 &state_transaction.world,
                 &state_transaction.nexus.dataspace_catalog,
-                &alias,
+                alias,
                 state_transaction.block_unix_timestamp_ms(),
             )
             .map_err(|error| {
@@ -1672,29 +1707,12 @@ pub mod isi {
                     .map_err(|error| {
                         InstructionExecutionError::InvariantViolation(error.to_string().into())
                     })?
+                && let Some(allowed) = binding.allowed_domains.get(&domain_id)
             {
-                alias_domains.insert(domain_id);
+                matched.push_reserved(allowed);
             }
         }
-        let matching_domains = binding
-            .allowed_domains
-            .iter()
-            .filter(|domain_id| alias_domains.contains(*domain_id));
-        let mut matched_any = false;
-        let mut denied_domains = Vec::new();
-        for domain_id in matching_domains {
-            matched_any = true;
-            let domain = state_transaction
-                .world
-                .domain(domain_id)
-                .map_err(Error::from)?;
-            let domain_policy = load_domain_usage_policy(&state_transaction.world, domain)?;
-            if domain_policy.allows(definition_id) {
-                return Ok(());
-            }
-            denied_domains.push(domain_id.to_string());
-        }
-        if !matched_any {
+        if matched.as_slice().is_empty() {
             return Err(InstructionExecutionError::InvariantViolation(
                 format!(
                     "asset subject binding requires account {subject} to hold an alias in at least one allowed domain for asset definition {definition_id}"
@@ -1702,13 +1720,35 @@ pub mod isi {
                 .into(),
             ));
         }
-        Err(InstructionExecutionError::InvariantViolation(
-            format!(
-                "domain policy for matched domains [{}] denies usage of asset definition {definition_id}",
-                denied_domains.join(", ")
-            )
-            .into(),
-        ))
+        // Reproduce the issuer's sorted, unique domain order, including the
+        // first policy error. Only construct a diagnostic if every match denies.
+        matched.as_mut_slice().sort_unstable();
+        let unique =
+            matched
+                .as_slice()
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(index, domain)| {
+                    (index == 0 || matched.as_slice()[index - 1] != domain).then_some(domain)
+                });
+        for domain_id in unique.clone() {
+            let domain = world.domain(domain_id).map_err(Error::from)?;
+            if load_domain_usage_policy(world, domain)?.allows(definition_id) {
+                return Ok(());
+            }
+        }
+        use std::fmt::Write as _;
+        let mut reason = String::from("domain policy for matched domains [");
+        for (index, domain) in unique.enumerate() {
+            if index != 0 {
+                reason.push_str(", ");
+            }
+            write!(reason, "{domain}").expect("writing to a string");
+        }
+        write!(reason, "] denies usage of asset definition {definition_id}")
+            .expect("writing to a string");
+        Err(InstructionExecutionError::InvariantViolation(reason.into()))
     }
     fn ensure_dataspace_binding_allows_asset(
         state_transaction: &StateTransaction<'_, '_>,
@@ -2143,18 +2183,21 @@ pub mod isi {
             .into(),
         ))
     }
-    // Every lookup still reads the current transaction's retained FX policies.
-    static FX_CORRIDOR_REGISTRY_ID: LazyLock<iroha_data_model::parameter::CustomParameterId> =
-        LazyLock::new(iroha_data_model::isi::settlement::FxCorridorPolicyRegistry::parameter_id);
-
-    fn decode_fx_corridor_registry(
+    /// Borrow the exact FX parameter by its canonical name.
+    /// Absent corridors require no owned lookup key or registry decode.
+    fn fx_corridor_registry(
         world: &WorldTransaction<'_, '_>,
-        custom: &iroha_data_model::parameter::CustomParameter,
-    ) -> Result<iroha_data_model::isi::settlement::FxCorridorPolicyRegistry, Error> {
-        norito::core::classify_decode_attempt(|| {
-            iroha_data_model::isi::settlement::FxCorridorPolicyRegistry::from_custom_parameter(
-                custom,
-            )
+    ) -> Result<Option<iroha_data_model::isi::settlement::FxCorridorPolicyRegistry>, Error> {
+        use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
+        let parameters = world.parameters.get();
+        let Some(custom) = parameters
+            .custom()
+            .get_by_name(FxCorridorPolicyRegistry::PARAMETER_ID_STR)
+        else {
+            return Ok(None);
+        };
+        let registry = norito::core::classify_decode_attempt(|| {
+            FxCorridorPolicyRegistry::from_custom_parameter(custom)
         })
         .map_err(|error| {
             world.attempt_error_to_instruction_error(
@@ -2173,6 +2216,30 @@ pub mod isi {
             InstructionExecutionError::InvariantViolation(
                 "retained FX corridor registry has the wrong parameter identity".into(),
             )
+        })?;
+        Ok(Some(registry))
+    }
+    // Consume the transient registry in its original key order. Move each
+    // embedded name, including heap-backed names, into the exact corridor.
+    fn fx_registry_references_escrow(
+        registry: iroha_data_model::isi::settlement::FxCorridorPolicyRegistry,
+        network_id: &iroha_data_model::NetworkId,
+        account: &AccountId,
+    ) -> bool {
+        use iroha_data_model::isi::settlement::{FxCorridorId, fx_corridor_escrow_account_id_v1};
+        registry.policies.into_values().any(|policy| {
+            let corridor = FxCorridorId {
+                policy_id: policy.policy_id,
+                source_dataspace: policy.source_dataspace,
+                source_asset_definition_id: policy.source_asset_definition_id,
+                destination_dataspace: policy.destination_dataspace,
+                destination_asset_definition_id: policy.destination_asset_definition_id,
+            };
+            fx_corridor_escrow_account_id_v1(
+                network_id,
+                &corridor,
+                &corridor.destination_asset_definition_id,
+            ) == *account
         })
     }
     fn fx_registry_references_escrow_asset(
@@ -2180,22 +2247,14 @@ pub mod isi {
         network_id: &iroha_data_model::NetworkId,
         asset_id: &AssetId,
     ) -> Result<bool, Error> {
-        let Some(custom) = world
-            .parameters
-            .get()
-            .custom()
-            .get(&*FX_CORRIDOR_REGISTRY_ID)
-        else {
+        let Some(registry) = fx_corridor_registry(world)? else {
             return Ok(false);
         };
-        let registry = decode_fx_corridor_registry(world, custom)?;
-        Ok(registry.policies.values().any(|policy| {
-            iroha_data_model::isi::settlement::fx_corridor_escrow_account_id_v1(
-                network_id,
-                &policy.corridor_id(),
-                &policy.destination_asset_definition_id,
-            ) == *asset_id.account()
-        }))
+        Ok(fx_registry_references_escrow(
+            registry,
+            network_id,
+            asset_id.account(),
+        ))
     }
     /// Return whether an asset balance belongs to a governed native FX reserve account.
     pub(crate) fn is_fx_corridor_escrow_asset(
@@ -2213,39 +2272,23 @@ pub mod isi {
         state_transaction: &StateTransaction<'_, '_>,
         account_id: &AccountId,
     ) -> Result<bool, Error> {
-        let Some(custom) = state_transaction
-            .world
-            .parameters
-            .get()
-            .custom()
-            .get(&*FX_CORRIDOR_REGISTRY_ID)
-        else {
+        let Some(registry) = fx_corridor_registry(&state_transaction.world)? else {
             return Ok(false);
         };
-        let registry = decode_fx_corridor_registry(&state_transaction.world, custom)?;
-        Ok(registry.policies.values().any(|policy| {
-            iroha_data_model::isi::settlement::fx_corridor_escrow_account_id_v1(
-                &state_transaction.network_id,
-                &policy.corridor_id(),
-                &policy.destination_asset_definition_id,
-            ) == *account_id
-        }))
+        Ok(fx_registry_references_escrow(
+            registry,
+            &state_transaction.network_id,
+            account_id,
+        ))
     }
     /// Return whether an asset definition is retained by a native FX corridor.
     pub(crate) fn is_fx_corridor_asset_definition(
         state_transaction: &StateTransaction<'_, '_>,
         definition_id: &AssetDefinitionId,
     ) -> Result<bool, Error> {
-        let Some(custom) = state_transaction
-            .world
-            .parameters
-            .get()
-            .custom()
-            .get(&*FX_CORRIDOR_REGISTRY_ID)
-        else {
+        let Some(registry) = fx_corridor_registry(&state_transaction.world)? else {
             return Ok(false);
         };
-        let registry = decode_fx_corridor_registry(&state_transaction.world, custom)?;
         Ok(registry.policies.values().any(|policy| {
             policy.source_asset_definition_id == *definition_id
                 || policy.destination_asset_definition_id == *definition_id
@@ -2346,14 +2389,14 @@ pub mod isi {
         }
         Ok(())
     }
-    /// Reject a credit of an SCCP route escrow outside `RecordSccpMessage` (§4.15).
+    /// Reject a credit of an SCCP route escrow outside authorized SCCP locks (§4.15).
     fn ensure_not_sccp_escrow_destination(
         state_transaction: &StateTransaction<'_, '_>,
         destination_id: &AssetId,
     ) -> Result<(), Error> {
         if is_sccp_escrow_account(state_transaction, destination_id.account()) {
             return Err(InstructionExecutionError::InvariantViolation(
-                "SCCP route escrow can only be credited by RecordSccpMessage".into(),
+                "SCCP route escrow requires RecordSccpMessage or FundSccpReconciliationV1".into(),
             ));
         }
         Ok(())
@@ -4807,7 +4850,14 @@ pub mod isi {
                 pending.amount == amount
                     && pending.release_at_ms <= state_transaction.block_unix_timestamp_ms()
             });
-        if authority != staker
+        if (authority != staker
+            && !crate::smartcontracts::isi::staking::delegation::operator_refund(
+                state_transaction,
+                lane_id,
+                validator,
+                staker,
+                authority,
+            ))
             || !crate::smartcontracts::isi::staking::is_retained_staking_unbond_movement(
                 state_transaction,
                 lane_id,
@@ -4987,7 +5037,7 @@ pub mod isi {
                     "staking slash capability has no retained validator record".into(),
                 )
             })?;
-        if slashable_exposure < amount
+        if slashable_exposure.get() < &amount
             || !crate::smartcontracts::isi::staking::is_retained_staking_slash_movement(
                 state_transaction,
                 lane_id,
@@ -5011,7 +5061,7 @@ pub mod isi {
             source: &source_id,
             destination: &destination_id,
             amount: &amount,
-            exposure: &slashable_exposure,
+            exposure: slashable_exposure.get(),
             _alignment: [],
         })?;
         drop(slashable_exposure);
@@ -5321,9 +5371,8 @@ pub mod isi {
         )
     }
     /// Lock `amount` of the submitting authority's `source_id` balance into the SCCP route
-    /// escrow `escrow_id` for the outbound message `message_id` (`specs/sccp.md` §4.15).
-    ///
-    /// Only `RecordSccpMessage` calls this; every other credit of an escrow is rejected.
+    /// escrow `escrow_id` for a signed outbound record or a signed, domain-separated
+    /// reconciliation contribution (`specs/sccp.md` §4.15).
     pub(in crate::smartcontracts::isi) fn execute_sccp_escrow_lock(
         state_transaction: &mut StateTransaction<'_, '_>,
         authority: &AccountId,
@@ -5403,104 +5452,95 @@ pub mod isi {
         escrow_id: &AssetId,
         credits: &[Option<(&AssetId, &Quantity, &Quantity)>; 2],
     ) -> Result<(), (usize, Error)> {
-        use crate::smartcontracts::isi::sccp::escrow::preflight::FundedAssetId;
-        let mut resolved: [Option<(FundedAssetId, FundedAssetId, &Quantity)>; 2] = [None, None];
+        // Asset identifiers contain only inline commitments, definitions and scopes.
+        let mut resolved: [Option<(AssetId, AssetId, &Quantity)>; 2] = [None, None];
         for (index, (destination_id, amount, cumulative_amount)) in
             credits.iter().flatten().enumerate()
         {
-            let (source_id, destination_id) =
-                (|| -> Result<(FundedAssetId, FundedAssetId), Error> {
-                    if escrow_id.definition() != destination_id.definition() {
-                        return Err(InstructionExecutionError::InvariantViolation(
-                            "SCCP escrow release must credit the escrowed asset".into(),
-                        ));
-                    }
-                    if amount.is_zero() {
-                        return Err(InstructionExecutionError::InvariantViolation(
-                            "asset transfer amount must be non-zero".into(),
-                        ));
-                    }
-                    // Every leg debits this same route escrow. Source calendar caps
-                    // consume the full prefix; recipient guards below still see only
-                    // their own leg. The read-only check never installs usage.
-                    let source_policy = NumericAssetTransferSourcePolicy::SccpEscrowRelease;
-                    ensure_global_asset_write_on_authoritative_route(
-                        state_transaction,
-                        escrow_id.definition(),
-                        "transfer",
-                    )?;
-                    let source_dataspace =
-                        transfer_source_dataspace_hint(state_transaction, escrow_id)?;
-                    let source_scope = state_transaction
-                        .world
-                        .resolve_asset_scope_for_hint(escrow_id, source_dataspace)?;
-                    let resolved_source = FundedAssetId::new(
-                        state_transaction,
-                        escrow_id.definition(),
-                        escrow_id.account(),
-                        source_scope,
-                    )?;
-                    ensure_privacy_public_reserve_source_policy(
-                        state_transaction,
-                        resolved_source.get(),
-                        source_policy,
-                    )?;
-                    // SPEC: §13.4 HC971 forgets earlier source usage only in preflight.
-                    let source_control_amount = if cfg!(all(test, sumeragi_core_mutation = "HC971"))
-                    {
-                        amount
-                    } else {
-                        cumulative_amount
-                    };
-                    precheck_outbound_asset_transfer_controls(
-                        state_transaction,
-                        escrow_id,
-                        source_control_amount,
-                    )?;
-                    state_transaction.world.account(destination_id.account())?;
-                    let destination_dataspace = transfer_destination_dataspace_for_source(
-                        state_transaction,
-                        *resolved_source.get().scope(),
-                        destination_id,
-                    )?;
-                    let destination_scope = state_transaction
-                        .world
-                        .resolve_asset_scope_for_hint(destination_id, destination_dataspace)?;
-                    let source_id = resolved_source;
-                    let destination_id = FundedAssetId::new(
-                        state_transaction,
-                        destination_id.definition(),
-                        destination_id.account(),
-                        destination_scope,
-                    )?;
-                    let spec = state_transaction
-                        .world
-                        .asset_definition(source_id.get().definition())?
-                        .spec();
-                    ensure_resolved_numeric_asset_transfer_policies(
-                        state_transaction,
-                        source_id.get(),
-                        destination_id.get(),
-                        amount,
-                        spec,
-                        source_policy,
-                    )?;
-                    prepare_retail_daily_usage_update(
-                        state_transaction,
-                        source_id.get(),
-                        destination_id.get(),
-                        amount,
-                        source_policy,
-                    )?;
-                    precheck_sccp_balances(
-                        state_transaction,
-                        source_id.get(),
-                        destination_id.get(),
-                        amount,
-                    )?;
-                    Ok((source_id, destination_id))
-                })()
-                .map_err(|error| (index, error))?;
+            let (source_id, destination_id) = (|| -> Result<(AssetId, AssetId), Error> {
+                if escrow_id.definition() != destination_id.definition() {
+                    return Err(InstructionExecutionError::InvariantViolation(
+                        "SCCP escrow release must credit the escrowed asset".into(),
+                    ));
+                }
+                if amount.is_zero() {
+                    return Err(InstructionExecutionError::InvariantViolation(
+                        "asset transfer amount must be non-zero".into(),
+                    ));
+                }
+                // Every leg debits this same route escrow. Source calendar caps
+                // consume the full prefix; recipient guards below still see only
+                // their own leg. The read-only check never installs usage.
+                let source_policy = NumericAssetTransferSourcePolicy::SccpEscrowRelease;
+                ensure_global_asset_write_on_authoritative_route(
+                    state_transaction,
+                    escrow_id.definition(),
+                    "transfer",
+                )?;
+                let source_dataspace =
+                    transfer_source_dataspace_hint(state_transaction, escrow_id)?;
+                let source_scope = state_transaction
+                    .world
+                    .resolve_asset_scope_for_hint(escrow_id, source_dataspace)?;
+                let resolved_source = AssetId::with_scope(
+                    escrow_id.definition().clone(),
+                    escrow_id.account().clone(),
+                    source_scope,
+                );
+                ensure_privacy_public_reserve_source_policy(
+                    state_transaction,
+                    &resolved_source,
+                    source_policy,
+                )?;
+                // SPEC: §13.4 HC971 forgets earlier source usage only in preflight.
+                let source_control_amount = if cfg!(all(test, sumeragi_core_mutation = "HC971")) {
+                    amount
+                } else {
+                    cumulative_amount
+                };
+                precheck_outbound_asset_transfer_controls(
+                    state_transaction,
+                    escrow_id,
+                    source_control_amount,
+                )?;
+                state_transaction.world.account(destination_id.account())?;
+                let destination_dataspace = transfer_destination_dataspace_for_source(
+                    state_transaction,
+                    *resolved_source.scope(),
+                    destination_id,
+                )?;
+                let destination_scope = state_transaction
+                    .world
+                    .resolve_asset_scope_for_hint(destination_id, destination_dataspace)?;
+                let source_id = resolved_source;
+                let destination_id = AssetId::with_scope(
+                    destination_id.definition().clone(),
+                    destination_id.account().clone(),
+                    destination_scope,
+                );
+                let spec = state_transaction
+                    .world
+                    .asset_definition(source_id.definition())?
+                    .spec();
+                ensure_resolved_numeric_asset_transfer_policies(
+                    state_transaction,
+                    &source_id,
+                    &destination_id,
+                    amount,
+                    spec,
+                    source_policy,
+                )?;
+                prepare_retail_daily_usage_update(
+                    state_transaction,
+                    &source_id,
+                    &destination_id,
+                    amount,
+                    source_policy,
+                )?;
+                precheck_sccp_balances(state_transaction, &source_id, &destination_id, amount)?;
+                Ok((source_id, destination_id))
+            })()
+            .map_err(|error| (index, error))?;
             resolved[index] = Some((source_id, destination_id, amount));
             // Both slots are inline. Only the completed prefix is passed onward;
             // the unused second reference for a one-credit prefix is never checked.
@@ -5512,14 +5552,14 @@ pub mod isi {
                 .expect("the current occupied credit was resolved");
             let movements = [
                 asset_uid::Movement {
-                    source: first_source.get(),
-                    destination: first_destination.get(),
+                    source: first_source,
+                    destination: first_destination,
                     amount: first_amount,
                     activity: NumericAssetTransferSourcePolicy::SccpEscrowRelease.uid_activity(),
                 },
                 asset_uid::Movement {
-                    source: source.get(),
-                    destination: destination.get(),
+                    source,
+                    destination,
                     amount,
                     activity: NumericAssetTransferSourcePolicy::SccpEscrowRelease.uid_activity(),
                 },
@@ -5625,11 +5665,493 @@ pub mod isi {
         use iroha_model_base::domain::DomainId;
 
         #[test]
+        fn sccp_batch_uid_and_day_scratch_refusals_leave_the_original_rows_untouched() {
+            use super::super::query::tests::{retail_cap_test_state, seed_test_retail_policy};
+            use iroha_data_model::block::BlockHeader;
+            use iroha_primitives::nonzero;
+            use iroha_test_samples::{ALICE_ID, BOB_ID};
+            use std::alloc::Layout;
+            enum Scratch {
+                Uid,
+                Moderation,
+                Controls,
+                Day,
+            }
+            let _pin = crossbeam_epoch::pin();
+            let (state, definition, source, alternate, carol) = retail_cap_test_state();
+            let space = DataSpaceId::new(7);
+            let destination = AssetId::with_scope(
+                definition.clone(),
+                BOB_ID.clone(),
+                AssetBalanceScope::Dataspace(space),
+            );
+            let mut block =
+                state.block(BlockHeader::new(nonzero!(1_u64), None, None, 86_400_000, 0));
+            let pool = block
+                .world
+                .sccp_committee_generations
+                .allocation_budget()
+                .clone();
+            block.world.policy_decode_controls =
+                Some(crate::execution_attempt::PolicyDecodeControls::try_new(&pool).unwrap());
+            let daily = Layout::array::<BatchSlot<'_, &RetailDailyUsageKeyV1>>(3).unwrap();
+            let controls =
+                Layout::array::<BatchSlot<'_, (&AccountId, &AssetDefinitionId)>>(3).unwrap();
+            let updates = Layout::array::<BatchControlUpdate>(2).unwrap();
+            let digits =
+                iroha_primitives::numeric::QuantityAccumulator::from_quantity(&Quantity::one())
+                    .admission_layout()
+                    .unwrap();
+            for (scratch, layout, prefix) in [
+                (
+                    Scratch::Uid,
+                    Layout::array::<asset_uid::Movement<'_>>(3).unwrap(),
+                    0,
+                ),
+                (
+                    Scratch::Moderation,
+                    Layout::array::<&AssetId>(3).unwrap(),
+                    0,
+                ),
+                (Scratch::Controls, controls, 0),
+                (Scratch::Controls, updates, controls.size()),
+                (Scratch::Controls, digits, controls.size() + updates.size()),
+                (Scratch::Day, daily, 0),
+                (
+                    Scratch::Day,
+                    Layout::array::<PreparedRetailDailyUsageUpdate>(2).unwrap(),
+                    daily.size(),
+                ),
+            ] {
+                for physical in [false, true] {
+                    let mut tx = block.transaction();
+                    tx.current_dataspace_id = Some(space);
+                    tx.world.current_dataspace_id = Some(space);
+                    tx.tx_call_hash = Some(Hash::prehashed([0xE5; Hash::LENGTH]));
+                    seed_test_retail_policy(
+                        &mut tx,
+                        &definition,
+                        5,
+                        &[
+                            (ALICE_ID.clone(), [0xA1; 32]),
+                            (carol.clone(), [0x81; 32]),
+                            (BOB_ID.clone(), [0xB1; 32]),
+                        ],
+                    );
+                    let plans = [&source, &alternate, &source].map(|from| {
+                        PreparedNumericTransferPlan::prepare_user(
+                            &mut tx,
+                            from.account(),
+                            from.clone(),
+                            destination.clone(),
+                            Quantity::one(),
+                        )
+                        .unwrap()
+                    });
+                    let check = || {
+                        match scratch {
+                            Scratch::Uid => {
+                                return PreparedNumericAssetMovementBatch::precheck_uid(
+                                    &tx, &plans,
+                                );
+                            }
+                            Scratch::Moderation => {
+                                let ids = PreparedNumericAssetMovementBatch::moderation_sources(
+                                    &tx, &plans,
+                                )?;
+                                assert!(ids.belongs_to(&pool));
+                                let mut expected = [&source, &alternate, &source];
+                                expected.sort_unstable();
+                                assert_eq!(ids.as_slice(), expected.as_slice());
+                                return Ok(());
+                            }
+                            Scratch::Controls => {
+                                let updates = PreparedNumericAssetMovementBatch::prepare_controls(
+                                    &tx, &plans,
+                                )?;
+                                assert!(updates.belongs_to(&pool));
+                                assert_eq!(updates.capacity(), 2);
+                                let [first, second] = updates.as_slice() else {
+                                    panic!("two distinct control keys")
+                                };
+                                assert!(first.0 < second.0);
+                                assert_eq!((&first.1, &second.1), (&definition, &definition));
+                                return Ok(());
+                            }
+                            Scratch::Day => {}
+                        }
+                        let updates =
+                            PreparedNumericAssetMovementBatch::prepare_retail(&tx, &plans)?;
+                        assert!(updates.belongs_to(&pool));
+                        assert_eq!(updates.capacity(), 2);
+                        let rows = updates.as_slice();
+                        assert_eq!(rows.len(), 2);
+                        assert_eq!(rows[0].after.key().identity.digest, [0x81; 32]);
+                        assert_eq!(rows[1].after.key().identity.digest, [0xA1; 32]);
+                        Ok(())
+                    };
+                    check().unwrap();
+                    let baseline = pool.reserved_bytes();
+                    if physical {
+                        let (result, refused) =
+                            crate::test_allocations::refuse_one_layout_during(layout, check);
+                        assert!(refused && result.is_err());
+                        assert!(
+                            tx.borrow_execution_deferral()
+                                .unwrap()
+                                .allocator_refusal()
+                                .is_some()
+                        );
+                    } else {
+                        let held = pool
+                            .try_reserve_bytes(pool.limit_bytes() - baseline - prefix)
+                            .unwrap();
+                        assert!(check().is_err());
+                        assert!(matches!(
+                            tx.borrow_execution_deferral().unwrap().allocation_refusal(),
+                            Some(iroha_allocation::AllocationRefusal::Capacity { release, requested_bytes, .. })
+                                if pool.is_source_of(release) && *requested_bytes == layout.size()
+                        ));
+                        drop(held);
+                    }
+                    assert!(tx.is_execution_deferred());
+                    assert_eq!(pool.reserved_bytes(), baseline);
+                    for id in [&source, &alternate] {
+                        assert_eq!(
+                            tx.world.assets.get(id).unwrap().as_ref(),
+                            &Quantity::from(10_u32)
+                        );
+                    }
+                    assert!(
+                        tx.world.smart_contract_state.iter().all(|(path, _)| {
+                            !path.as_ref().starts_with(retail_state::USAGE_ROOT)
+                        })
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn sccp_global_release_checks_the_physical_policy_before_rejecting_the_scope() {
+            use crate::smartcontracts::isi::sccp::test_support::authority_key;
+            let _pin = crossbeam_epoch::pin();
+            let holder = authority(1);
+            let state = funded_xor_state(&holder, 10_000_000_000);
+            let mut block = state.block(header(1));
+            let pool = block
+                .world
+                .sccp_committee_generations
+                .allocation_budget()
+                .clone();
+            block.world.policy_decode_controls =
+                Some(crate::execution_attempt::PolicyDecodeControls::try_new(&pool).unwrap());
+            let mut tx = block.transaction();
+            let definition = iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id();
+            let source = AssetId::new(definition.clone(), holder.clone());
+            let destination = AssetId::new(definition.clone(), authority(3));
+            let amount = Quantity::one();
+            let check = |tx: &StateTransaction<'_, '_>| {
+                prepare_retail_daily_usage_update(
+                    tx,
+                    &source,
+                    &destination,
+                    &amount,
+                    NumericAssetTransferSourcePolicy::SccpEscrowRelease,
+                )
+            };
+            assert!(check(&tx).unwrap().is_none());
+            // An unexpected marker on the global asset must never be treated as absence.
+            let policy = RetailDailyLimitPolicyV1 {
+                asset_definition_id: definition.clone(),
+                physical_dataspace: DataSpaceId::new(7),
+                revision: 1,
+                daily_cap: Quantity::one(),
+                identity_issuer: holder.clone(),
+                identity_issuer_public_key: authority_key(1),
+                monetary_issuer_account: holder,
+                reserve_account: authority(2),
+                institutional_exceptions: Default::default(),
+            };
+            let activation = retail_state::activation_for_policy(&policy, 1_000).unwrap();
+            tx.world.smart_contract_state.insert(
+                retail_state::activation_key(&definition),
+                norito::encode_canonical(&activation).unwrap(),
+            );
+            tx.world.smart_contract_state.insert(
+                retail_state::policy_key(&definition, policy.physical_dataspace),
+                norito::encode_canonical(&policy).unwrap(),
+            );
+            assert!(
+                matches!(check(&tx), Err(InstructionExecutionError::InvariantViolation(reason))
+                if reason.contains("exact physical dataspace"))
+            );
+            assert!(!tx.is_execution_deferred());
+            let baseline = pool.reserved_bytes();
+            let held = pool
+                .try_reserve_bytes(pool.limit_bytes() - baseline)
+                .unwrap();
+            assert!(check(&tx).is_err());
+            assert!(
+                tx.borrow_execution_deferral()
+                    .unwrap()
+                    .allocation_refusal()
+                    .is_some()
+            );
+            drop(held);
+            assert_eq!(pool.reserved_bytes(), baseline);
+        }
+
+        #[test]
+        fn sccp_missing_issuer_control_domain_and_fx_keys_do_not_allocate() {
+            let holder = authority(1);
+            let state = funded_xor_state(&holder, 10_000_000_000);
+            let mut block = state.block(header(1));
+            let tx = block.transaction();
+            let definition = iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id();
+            let asset = AssetId::new(definition.clone(), holder.clone());
+            let stored = tx.world.asset_definition(&definition).unwrap();
+            let account = tx.world.account(&holder).unwrap();
+            let domain =
+                Domain::new(DomainId::try_new("retail", "universal").unwrap()).build(&holder);
+            assert_eq!(
+                crate::test_allocations::allocations_during(|| {
+                    assert!(!is_fx_corridor_escrow_asset(&tx, &asset).unwrap());
+                    assert!(!is_fx_corridor_escrow_account(&tx, &holder).unwrap());
+                    assert!(!is_fx_corridor_asset_definition(&tx, &definition).unwrap());
+                    assert_eq!(
+                        load_issuer_usage_policy(&tx.world, &stored).unwrap(),
+                        AssetIssuerUsagePolicyV1::default()
+                    );
+                    assert_eq!(
+                        load_domain_usage_policy(&tx.world, &domain).unwrap(),
+                        DomainAssetUsagePolicyV1::default()
+                    );
+                    assert!(
+                        load_asset_transfer_control_store_with_world(
+                            &holder,
+                            account.metadata(),
+                            Some(&tx.world)
+                        )
+                        .unwrap()
+                        .controls
+                        .is_empty()
+                    );
+                }),
+                0
+            );
+        }
+
+        #[test]
+        fn sccp_issuer_domain_matches_are_sorted_unique_and_retain_original_scratch_refusals() {
+            use iroha_data_model::{
+                account::{
+                    AccountAddress,
+                    rekey::{AccountAlias, AccountRekeyRecord},
+                },
+                sns::{NameControllerV1, NameRecordV1},
+            };
+            use norito::codec::Encode as _;
+            let _pin = crossbeam_epoch::pin();
+            let holder = authority(1);
+            let state = funded_xor_state(&holder, 10_000_000_000);
+            let mut block = state.block(header(1));
+            let definition = iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id();
+            let first = DomainId::try_new("early", "universal").unwrap();
+            let last = DomainId::try_new("late", "universal").unwrap();
+            let binding = AssetSubjectBindingV1 {
+                allowed_domains: BTreeSet::from([first.clone(), last.clone()]),
+                allowed_dataspaces: BTreeSet::new(),
+            };
+            let check = |tx: &StateTransaction<'_, '_>| {
+                ensure_domain_binding_allows_asset(tx, &definition, &holder, &binding)
+            };
+            {
+                let mut tx = block.transaction();
+                for domain in [&first, &last] {
+                    let mut metadata = Metadata::default();
+                    metadata.insert(
+                        DOMAIN_ASSET_USAGE_POLICY_METADATA_KEY.parse().unwrap(),
+                        Json::new(DomainAssetUsagePolicyV1 {
+                            allowed_assets: BTreeSet::new(),
+                            denied_assets: BTreeSet::from([definition.clone()]),
+                        }),
+                    );
+                    tx.world.domains.insert(
+                        domain.clone(),
+                        Domain::new(domain.clone())
+                            .with_metadata(metadata)
+                            .build(&holder),
+                    );
+                }
+                assert!(check(&tx).is_err());
+                for (label, domain) in [("alpha", "late"), ("beta", "early"), ("gamma", "late")] {
+                    let alias = AccountAlias::new(
+                        label.parse().unwrap(),
+                        Some(domain.parse().unwrap()),
+                        DataSpaceId::UNIVERSAL,
+                    );
+                    let selector =
+                        crate::sns::selector_for_account_alias(&alias, &tx.nexus.dataspace_catalog)
+                            .unwrap();
+                    let record = NameRecordV1::new(
+                        selector.clone(),
+                        holder.clone(),
+                        vec![NameControllerV1::account(
+                            &AccountAddress::from_account_id(&holder).unwrap(),
+                        )],
+                        0,
+                        0,
+                        100_000,
+                        200_000,
+                        300_000,
+                        Metadata::default(),
+                    );
+                    tx.world
+                        .smart_contract_state
+                        .insert(crate::sns::record_storage_key(&selector), record.encode());
+                    tx.world.insert_account_alias_binding(&alias, &holder);
+                    tx.world.account_rekey_records.insert(
+                        alias.clone(),
+                        AccountRekeyRecord::new(alias, holder.clone()),
+                    );
+                }
+                assert!(
+                    matches!(check(&tx), Err(InstructionExecutionError::InvariantViolation(reason))
+                    if reason.as_ref() == format!("domain policy for matched domains [{first}, {last}] denies usage of asset definition {definition}"))
+                );
+                tx.world
+                    .domains
+                    .insert(last.clone(), Domain::new(last.clone()).build(&holder));
+                check(&tx).expect("later allowed domain");
+                tx.apply();
+            }
+            for physical in [false, true] {
+                let tx = block.transaction();
+                let pool = tx.world.sccp_committee_generations.allocation_budget();
+                let baseline = pool.reserved_bytes();
+                let layout = std::alloc::Layout::array::<&DomainId>(3).unwrap();
+                if physical {
+                    let (result, refused) =
+                        crate::test_allocations::refuse_one_layout_during(layout, || check(&tx));
+                    assert!(refused && result.is_err());
+                    assert!(
+                        tx.borrow_execution_deferral()
+                            .unwrap()
+                            .allocator_refusal()
+                            .is_some()
+                    );
+                } else {
+                    let held = pool
+                        .try_reserve_bytes(pool.limit_bytes() - baseline)
+                        .unwrap();
+                    assert!(check(&tx).is_err());
+                    let reason = tx.borrow_execution_deferral().unwrap();
+                    assert!(
+                        matches!(reason.allocation_refusal(), Some(iroha_allocation::AllocationRefusal::Capacity { requested_bytes, release, .. })
+                        if *requested_bytes == layout.size() && pool.is_source_of(release))
+                    );
+                    drop(held);
+                }
+                assert_eq!(pool.reserved_bytes(), baseline);
+                assert!(tx.is_execution_deferred());
+            }
+            check(&block.transaction()).expect("the same aliases and policy still pass");
+        }
+
+        #[test]
+        fn sccp_fx_escrow_matches_a_maximum_name_without_allocating_after_decode() {
+            use iroha_data_model::isi::settlement::{
+                FxCorridorPolicy, FxCorridorPolicyRegistry, fx_corridor_escrow_account_id_v1,
+            };
+            use norito::core::{WireLayout, WireLayoutGuard};
+
+            let holder = authority(1);
+            let state = funded_xor_state(&holder, 10_000_000_000);
+            let domain = DomainId::try_new("fx", "universal").unwrap();
+            let mut policy = FxCorridorPolicy {
+                policy_id: "a".parse().unwrap(),
+                revision: 1,
+                owner: holder.clone(),
+                source_dataspace: DataSpaceId::new(17),
+                source_asset_definition_id:
+                    iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id(),
+                destination_dataspace: DataSpaceId::new(18),
+                destination_asset_definition_id: AssetDefinitionId::derive_from_components(
+                    domain.clone(),
+                    "reserve".parse().unwrap(),
+                ),
+                allowed_destination_alias_domains: [domain].into(),
+                oracle_feed_id: "fx_feed".parse().unwrap(),
+                max_oracle_age_ms: 1_000,
+                max_source_amount_per_settlement: Quantity::one(),
+                max_destination_amount_per_settlement: Quantity::one(),
+                velocity_window_ms: 1_000,
+                max_settlements_per_window: 1,
+                max_source_amount_per_window: Quantity::one(),
+                max_destination_amount_per_window: Quantity::one(),
+                enabled: false,
+            };
+            let mut registry = FxCorridorPolicyRegistry::default();
+            registry.upsert(policy.clone());
+            policy.policy_id = "x"
+                .repeat(iroha_model_base::name::MAX_NAME_BYTES)
+                .parse()
+                .unwrap();
+            let corridor = policy.corridor_id();
+            registry.upsert(policy);
+            {
+                let mut parameters =
+                    crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+                crate::state::set_parameter_cell_for_testing(
+                    &mut parameters,
+                    iroha_data_model::parameter::Parameter::Custom(
+                        registry.into_custom_parameter(),
+                    ),
+                    state.world.sccp_committee_generations.allocation_budget(),
+                )
+                .unwrap();
+                parameters.commit();
+            }
+            let mut block = state.block(header(1));
+            let tx = block.transaction();
+            let account = fx_corridor_escrow_account_id_v1(
+                &tx.network_id,
+                &corridor,
+                &corridor.destination_asset_definition_id,
+            );
+            for (candidate, matches) in [(&account, true), (&holder, false)] {
+                let asset = AssetId::new(
+                    corridor.source_asset_definition_id.clone(),
+                    candidate.clone(),
+                );
+                assert_eq!(
+                    is_fx_corridor_escrow_account(&tx, candidate).unwrap(),
+                    matches
+                );
+                assert_eq!(is_fx_corridor_escrow_asset(&tx, &asset).unwrap(), matches);
+                for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+                    let original = fx_corridor_registry(&tx.world).unwrap().unwrap();
+                    let _layout = WireLayoutGuard::enter(layout);
+                    assert_eq!(
+                        crate::test_allocations::allocations_during(|| {
+                            assert_eq!(
+                                fx_registry_references_escrow(original, &tx.network_id, candidate),
+                                matches
+                            );
+                        }),
+                        0
+                    );
+                    assert_eq!(norito::core::effective_layout(), layout);
+                }
+            }
+        }
+
+        #[test]
         fn sccp_fx_custody_guards_preserve_decoder_refusals() {
             use iroha_data_model::isi::settlement::FxCorridorPolicyRegistry;
             assert_eq!(
-                &*FX_CORRIDOR_REGISTRY_ID,
-                &FxCorridorPolicyRegistry::parameter_id()
+                FxCorridorPolicyRegistry::PARAMETER_ID_STR,
+                FxCorridorPolicyRegistry::parameter_id().name().as_ref()
             );
             for selected in 0..3 {
                 for malformed in [false, true] {
@@ -5859,6 +6381,60 @@ pub mod isi {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn sccp_control_write_defers_writer_and_parser_before_mutating_the_account() {
+            let holder = authority(1);
+            let state = funded_xor_state(&holder, 10_000_000_000);
+            let mut block = state.block(header(1));
+            let mut record = AssetTransferControlRecord::new(
+                iroha_data_model::sccp::escrow::sccp_taira_xor_asset_definition_id(),
+            );
+            record.blacklisted = true;
+            let store = AssetTransferControlStoreV1 {
+                controls: vec![record],
+            };
+            let max = usize::MAX;
+            let meter = norito::core::DecodeBudgetContext::try_new_owned(
+                norito::DecodeLimits::new(max, max, max, max, max),
+                &iroha_allocation::AllocationBudget::new(1 << 20),
+            )
+            .unwrap();
+            meter
+                .with(|| {
+                    norito::json::to_json_bounded(&store, iroha_primitives::json::MAX_JSON_BYTES)
+                })
+                .unwrap();
+            let writer_bytes = usize::try_from(meter.consumed_allocated_bytes()).unwrap();
+            assert!(writer_bytes > 0);
+            for limit in [0, writer_bytes] {
+                let mut tx = block.transaction();
+                let result = norito::core::with_decode_limits_scope(
+                    norito::DecodeLimits::new(max, max, max, limit, max),
+                    || persist_asset_transfer_control_store(&mut tx, &holder, &store),
+                );
+                assert!(result.is_err());
+                assert!(
+                    tx.borrow_execution_deferral()
+                        .unwrap()
+                        .decode_refusal()
+                        .is_some()
+                );
+                assert!(
+                    load_asset_transfer_control_store(&tx, &holder)
+                        .unwrap()
+                        .controls
+                        .is_empty()
+                );
+            }
+            let mut tx = block.transaction();
+            persist_asset_transfer_control_store(&mut tx, &holder, &store).unwrap();
+            assert_eq!(
+                load_asset_transfer_control_store(&tx, &holder).unwrap(),
+                store
+            );
+            assert!(!tx.is_execution_deferred());
         }
 
         #[test]
@@ -7257,8 +7833,8 @@ pub mod isi {
                     &amount,
                     control_policy,
                 )?;
-            asset_uid::prepare_movements(
-                state_transaction.world(),
+            asset_uid::precheck_movements(
+                state_transaction,
                 &[asset_uid::Movement {
                     source: &source_id,
                     destination: &destination_id,
@@ -7336,10 +7912,9 @@ pub mod isi {
                 update_control_record(state_transaction, self.source_id.account(), record)?;
             }
             if let Some(update) = self.retail_usage_update {
-                retail_state::put_usage(&mut state_transaction.world, &update.key, &update.after)
-                    .map_err(|reason| {
-                        InstructionExecutionError::InvariantViolation(reason.into())
-                    })?;
+                retail_state::put_usage(&mut state_transaction.world, &update.after).map_err(
+                    |reason| InstructionExecutionError::InvariantViolation(reason.into()),
+                )?;
             }
             Ok(AppliedNumericTransfer {
                 source_id: self.event_source_id,
@@ -7459,19 +8034,190 @@ pub mod isi {
             Ok(())
         }
     }
+    type BatchSlot<'a, K> = (
+        K,
+        Option<&'a AssetId>,
+        iroha_primitives::numeric::QuantityAccumulator,
+    );
+    type BatchControlUpdate = (
+        AccountId,
+        AssetDefinitionId,
+        Option<AssetTransferControlRecord>,
+        Option<AssetTransferControlRecord>,
+    );
     struct PreparedNumericAssetMovementBatch {
         plans: Vec<PreparedNumericTransferPlan>,
         initial_balances: BTreeMap<AssetId, Quantity>,
-        control_updates: Vec<(
-            AccountId,
-            AssetDefinitionId,
-            Option<AssetTransferControlRecord>,
-            Option<AssetTransferControlRecord>,
-        )>,
-        retail_usage_updates: Vec<PreparedRetailDailyUsageUpdate>,
+        control_updates: iroha_allocation::ChargedBuffer<BatchControlUpdate>,
+        retail_usage_updates: iroha_allocation::ChargedBuffer<PreparedRetailDailyUsageUpdate>,
         authorization: NumericAssetMovementAuthorization,
     }
     impl PreparedNumericAssetMovementBatch {
+        /// Check the complete ordered prefix without encoding unused calendar writes.
+        /// The consuming movement rechecks the current row and owns the actual write.
+        fn precheck_uid(
+            tx: &StateTransaction<'_, '_>,
+            plans: &[PreparedNumericTransferPlan],
+        ) -> Result<(), Error> {
+            let mut movements = iroha_allocation::ChargedBuffer::new(
+                plans.len(),
+                tx.world.sccp_committee_generations.allocation_budget(),
+            )
+            .map_err(|error| {
+                crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(tx, error)
+            })?;
+            for plan in plans {
+                movements.push_reserved(asset_uid::Movement {
+                    source: &plan.source_id,
+                    destination: &plan.destination_id,
+                    amount: &plan.amount,
+                    activity: plan.source_policy.uid_activity(),
+                });
+            }
+            asset_uid::precheck_movements(tx, movements.as_slice(), tx.block_unix_timestamp_ms())
+        }
+
+        /// Moderation checks use one representative of each exact bucket, in key order.
+        fn moderation_sources<'a>(
+            tx: &StateTransaction<'_, '_>,
+            plans: &'a [PreparedNumericTransferPlan],
+        ) -> Result<iroha_allocation::ChargedBuffer<&'a AssetId>, Error> {
+            let mut ids = iroha_allocation::ChargedBuffer::new(
+                plans.len(),
+                tx.world.sccp_committee_generations.allocation_budget(),
+            )
+            .map_err(|error| {
+                crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(tx, error)
+            })?;
+            for plan in plans {
+                ids.push_reserved(&plan.source_id);
+            }
+            ids.as_mut_slice().sort_unstable();
+            Ok(ids)
+        }
+
+        /// Build the ordered index before folding in plan order. The first
+        /// source for each key remains its representative for the recheck.
+        fn totals<'a, K: Ord + Copy>(
+            tx: &StateTransaction<'_, '_>,
+            rows: impl Iterator<Item = (K, &'a PreparedNumericTransferPlan)> + Clone,
+        ) -> Result<iroha_allocation::ChargedBuffer<BatchSlot<'a, K>>, Error> {
+            use iroha_primitives::numeric::QuantityAccumulator;
+            let mut totals = iroha_allocation::ChargedBuffer::new(
+                rows.clone().count(),
+                tx.world.sccp_committee_generations.allocation_budget(),
+            )
+            .map_err(|error| {
+                crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(tx, error)
+            })?;
+            for (key, _) in rows.clone() {
+                totals.push_reserved((key, None::<&AssetId>, QuantityAccumulator::zero()));
+            }
+            // In-place sorting needs no allocator scratch. Duplicate keys are
+            // interchangeable here, before any amounts or sources are attached.
+            let slots = totals.as_mut_slice();
+            slots.sort_unstable_by_key(|slot| slot.0);
+            let mut distinct = 0;
+            for index in 0..slots.len() {
+                if distinct == 0 || slots[distinct - 1].0 != slots[index].0 {
+                    slots[distinct] = slots[index];
+                    distinct += 1;
+                }
+            }
+            let slots = &mut slots[..distinct];
+            for (key, plan) in rows {
+                let index = slots
+                    .binary_search_by(|slot| slot.0.cmp(&key))
+                    .expect("all batch movements were indexed");
+                slots[index].1.get_or_insert(&plan.source_id);
+                slots[index]
+                    .2
+                    .try_add(&plan.amount)
+                    .map_err(|_| MathError::Overflow)?;
+            }
+            totals.truncate(distinct);
+            Ok(totals)
+        }
+
+        /// Outbound controls group by account and definition across balance scopes.
+        fn prepare_controls(
+            tx: &StateTransaction<'_, '_>,
+            plans: &[PreparedNumericTransferPlan],
+        ) -> Result<iroha_allocation::ChargedBuffer<BatchControlUpdate>, Error> {
+            let pool = crate::execution_attempt::policy_decode_pool(&tx.world);
+            let refuse = |error| {
+                crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(tx, error)
+            };
+            let totals = Self::totals(
+                tx,
+                plans.iter().map(|plan| {
+                    (
+                        (plan.source_id.account(), plan.source_id.definition()),
+                        plan,
+                    )
+                }),
+            )?;
+            let mut updates = iroha_allocation::ChargedBuffer::new(totals.as_slice().len(), &pool)
+                .map_err(refuse)?;
+            for &((account, definition), source, amount) in totals.as_slice() {
+                let source = source.expect("each indexed control has an original movement");
+                let before = active_control_record(tx, account, definition)?;
+                let amount =
+                    iroha_primitives::numeric::ChargedQuantity::try_from_accumulator(amount, &pool)
+                        .map_err(refuse)?;
+                let after =
+                    prepare_outbound_asset_transfer_control_update(tx, source, amount.get())?;
+                updates.push_reserved((account.clone(), definition.clone(), before, after));
+            }
+            Ok(updates)
+        }
+
+        fn prepare_retail(
+            tx: &StateTransaction<'_, '_>,
+            plans: &[PreparedNumericTransferPlan],
+        ) -> Result<iroha_allocation::ChargedBuffer<PreparedRetailDailyUsageUpdate>, Error>
+        {
+            use iroha_allocation::ChargedBuffer;
+            use iroha_primitives::numeric::ChargedQuantity;
+            let pool = crate::execution_attempt::policy_decode_pool(&tx.world);
+            let refuse = |error| {
+                crate::smartcontracts::isi::sccp::escrow::preflight::buffer_error(tx, error)
+            };
+            let totals = Self::totals(
+                tx,
+                plans.iter().filter_map(|plan| {
+                    plan.retail_usage_update
+                        .as_ref()
+                        .map(|update| (update.after.key(), plan))
+                }),
+            )?;
+            let mut updates = ChargedBuffer::new(totals.as_slice().len(), &pool).map_err(refuse)?;
+            for &(expected_key, source, amount) in totals.as_slice() {
+                let source = source.expect("each indexed identity has an original movement");
+                let amount =
+                    ChargedQuantity::try_from_accumulator(amount, &pool).map_err(refuse)?;
+                let update = prepare_retail_daily_usage_update(
+                    tx,
+                    source,
+                    source,
+                    amount.get(),
+                    NumericAssetTransferSourcePolicy::User,
+                )?
+                .ok_or_else(|| {
+                    InstructionExecutionError::InvariantViolation(
+                        "retail DAY policy disappeared during batch preparation".into(),
+                    )
+                })?;
+                if update.after.key() != expected_key {
+                    return Err(InstructionExecutionError::InvariantViolation(
+                        "retail identity changed during batch aggregation".into(),
+                    ));
+                }
+                updates.push_reserved(update);
+            }
+            Ok(updates)
+        }
+
         fn prepare_user(
             state_transaction: &mut StateTransaction<'_, '_>,
             authority: &AccountId,
@@ -7534,19 +8280,7 @@ pub mod isi {
                 authorization
                     .ensure_admits_bond_units(state_transaction, plan.source_id.definition())?;
             }
-            asset_uid::prepare_movements(
-                state_transaction.world(),
-                &plans
-                    .iter()
-                    .map(|plan| asset_uid::Movement {
-                        source: &plan.source_id,
-                        destination: &plan.destination_id,
-                        amount: &plan.amount,
-                        activity: plan.source_policy.uid_activity(),
-                    })
-                    .collect::<Vec<_>>(),
-                state_transaction.block_unix_timestamp_ms(),
-            )?;
+            Self::precheck_uid(state_transaction, &plans)?;
             let mut initial_balances = BTreeMap::<AssetId, Quantity>::new();
             for plan in &plans {
                 for id in [&plan.source_id, &plan.destination_id] {
@@ -7623,19 +8357,16 @@ pub mod isi {
                 .source_policy
                 .is_moderation_challenge_settlement()
             {
-                let source_ids = plans
-                    .iter()
-                    .map(|plan| plan.source_id.clone())
-                    .collect::<BTreeSet<_>>();
-                for source_id in source_ids {
+                let source_ids = Self::moderation_sources(state_transaction, &plans)?;
+                for group in source_ids.as_slice().chunk_by(|left, right| left == right) {
+                    let source_id = group[0];
                     let balance_after = virtual_balances
-                        .get(&source_id)
-                        .cloned()
-                        .unwrap_or_else(Quantity::zero);
+                        .get(source_id)
+                        .expect("every batch source has a virtual balance");
                     crate::smartcontracts::isi::sorafs_moderation::ensure_moderation_bond_reserve_after_debit_in_transaction(
                         state_transaction.world(),
-                        &source_id,
-                        &balance_after,
+                        source_id,
+                        balance_after,
                     )?;
                 }
             }
@@ -7655,65 +8386,8 @@ pub mod isi {
                     })?;
                 }
             }
-            let mut aggregate_outbound =
-                BTreeMap::<(AccountId, AssetDefinitionId), (AssetId, Quantity)>::new();
-            for plan in &plans {
-                let key = (
-                    plan.source_id.account().clone(),
-                    plan.source_id.definition().clone(),
-                );
-                let entry = aggregate_outbound
-                    .entry(key)
-                    .or_insert_with(|| (plan.source_id.clone(), Quantity::zero()));
-                entry.1 = entry
-                    .1
-                    .checked_add(&plan.amount)
-                    .map_err(|_| MathError::Overflow)?;
-            }
-            let mut control_updates = Vec::with_capacity(aggregate_outbound.len());
-            for ((account, definition), (source, amount)) in aggregate_outbound {
-                let before = active_control_record(state_transaction, &account, &definition)?;
-                let after = prepare_outbound_asset_transfer_control_update(
-                    state_transaction,
-                    &source,
-                    &amount,
-                )?;
-                control_updates.push((account, definition, before, after));
-            }
-            let mut aggregate_retail =
-                BTreeMap::<RetailDailyUsageKeyV1, (AssetId, Quantity)>::new();
-            for plan in &plans {
-                if let Some(update) = &plan.retail_usage_update {
-                    let entry = aggregate_retail
-                        .entry(update.key.clone())
-                        .or_insert_with(|| (plan.source_id.clone(), Quantity::zero()));
-                    entry.1 = entry
-                        .1
-                        .checked_add(&plan.amount)
-                        .map_err(|_| MathError::Overflow)?;
-                }
-            }
-            let mut retail_usage_updates = Vec::with_capacity(aggregate_retail.len());
-            for (expected_key, (source, amount)) in aggregate_retail {
-                let update = prepare_retail_daily_usage_update(
-                    state_transaction,
-                    &source,
-                    &source,
-                    &amount,
-                    NumericAssetTransferSourcePolicy::User,
-                )?
-                .ok_or_else(|| {
-                    InstructionExecutionError::InvariantViolation(
-                        "retail DAY policy disappeared during batch preparation".into(),
-                    )
-                })?;
-                if update.key != expected_key {
-                    return Err(InstructionExecutionError::InvariantViolation(
-                        "retail identity changed during batch aggregation".into(),
-                    ));
-                }
-                retail_usage_updates.push(update);
-            }
+            let control_updates = Self::prepare_controls(state_transaction, &plans)?;
+            let retail_usage_updates = Self::prepare_retail(state_transaction, &plans)?;
             for plan in &mut plans {
                 plan.control_before = PreparedTransferControl::NotRequired;
                 plan.control_update = None;
@@ -7727,7 +8401,7 @@ pub mod isi {
             })
         }
         fn apply(
-            self,
+            mut self,
             state_transaction: &mut StateTransaction<'_, '_>,
         ) -> Result<Vec<AppliedNumericTransfer>, Error> {
             let bindings = self
@@ -7757,7 +8431,7 @@ pub mod isi {
                     ));
                 }
             }
-            for (account, definition, before, _) in &self.control_updates {
+            for (account, definition, before, _) in self.control_updates.as_slice() {
                 if active_control_record(state_transaction, account, definition)? != *before {
                     return Err(InstructionExecutionError::InvariantViolation(
                         format!(
@@ -7781,9 +8455,10 @@ pub mod isi {
                     ));
                 }
             }
-            for update in &self.retail_usage_updates {
-                if retail_state::usage_for_exact(state_transaction.world(), &update.key).map_err(
-                    |reason| InstructionExecutionError::InvariantViolation(reason.into()),
+            for update in self.retail_usage_updates.as_slice() {
+                if retail_state::usage_for_exact_in_transaction(
+                    &state_transaction.world,
+                    update.after.key(),
                 )? != update.before
                 {
                     return Err(InstructionExecutionError::InvariantViolation(
@@ -7791,20 +8466,7 @@ pub mod isi {
                     ));
                 }
             }
-            asset_uid::prepare_movements(
-                state_transaction.world(),
-                &self
-                    .plans
-                    .iter()
-                    .map(|plan| asset_uid::Movement {
-                        source: &plan.source_id,
-                        destination: &plan.destination_id,
-                        amount: &plan.amount,
-                        activity: plan.source_policy.uid_activity(),
-                    })
-                    .collect::<Vec<_>>(),
-                state_transaction.block_unix_timestamp_ms(),
-            )?;
+            Self::precheck_uid(state_transaction, &self.plans)?;
             // Aggregation has replaced every delta with its exact ordered virtual balance
             // transition. Prepare one whole occurrence before applying the first batch leg.
             let deltas = self
@@ -7837,15 +8499,14 @@ pub mod isi {
                             for plan in self.plans {
                                 applied.push(plan.apply_after_batch_preflight(state_transaction)?);
                             }
-                            for (account, _, _, after) in self.control_updates {
+                            for (account, _, _, after) in self.control_updates.drain_all() {
                                 if let Some(record) = after {
                                     update_control_record(state_transaction, &account, record)?;
                                 }
                             }
-                            for update in self.retail_usage_updates {
+                            for update in self.retail_usage_updates.as_slice() {
                                 retail_state::put_usage(
                                     &mut state_transaction.world,
-                                    &update.key,
                                     &update.after,
                                 )
                                 .map_err(|reason| {
@@ -7983,7 +8644,7 @@ pub mod isi {
         // balance is touched. Apply revalidates the same retained records under
         // the exclusive transaction borrow; no late account creation is allowed.
         let mut stores = BTreeMap::<AccountId, AssetTransferControlStoreV1>::new();
-        for (account, _, _, after) in &batch.control_updates {
+        for (account, _, _, after) in batch.control_updates.as_slice() {
             if let Some(record) = after {
                 let store = match stores.entry(account.clone()) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -8003,14 +8664,9 @@ pub mod isi {
                                 .into(),
                         )
                     })?;
-                    // The shared persistence owner uses Json::new. Prove its
-                    // bounded encoding is accepted before any earlier payment
-                    // can mutate state, including the combined record store.
-                    Json::try_new(store.clone()).map_err(|error| {
-                        InstructionExecutionError::InvariantViolation(
-                            format!("atomic settlement control encoding failed: {error}").into(),
-                        )
-                    })?;
+                    // Check the combined store with the same writer and refusal
+                    // ownership as persistence before any payment can mutate State.
+                    encode_asset_transfer_control_store(&state_transaction.world, store)?;
                 }
             }
         }
@@ -9544,25 +10200,23 @@ pub mod isi {
         state_transaction: &StateTransaction<'_, '_>,
         authority: &AccountId,
         asset_id: &AssetId,
-    ) -> Result<RetailDailyLimitPolicyV1, Error> {
+    ) -> Result<retail_state::AdmittedPolicy, Error> {
         let AssetBalanceScope::Dataspace(dataspace) = asset_id.scope() else {
             return Err(InstructionExecutionError::InvariantViolation(
                 "retail monetary reserve requires an exact physical balance scope".into(),
             ));
         };
-        let policy = retail_state::policy_for_exact(
+        let policy = retail_state::policy_for_exact_in_transaction(
             state_transaction.world(),
             asset_id.definition(),
             *dataspace,
-        )
-        .map_err(|reason| InstructionExecutionError::InvariantViolation(reason.into()))?
+        )?
         .ok_or_else(|| {
             InstructionExecutionError::InvariantViolation(
                 "retail monetary reserve has no exact activated policy".into(),
             )
         })?;
-        retail_state::activation_for_exact(state_transaction.world(), &policy)
-            .map_err(|reason| InstructionExecutionError::InvariantViolation(reason.into()))?;
+        retail_state::activation_for_exact_in_transaction(state_transaction.world(), &policy)?;
         if &policy.monetary_issuer_account != authority
             || &policy.reserve_account != asset_id.account()
             || state_transaction.current_dataspace_id != Some(*dataspace)
@@ -11722,7 +12376,7 @@ pub mod query {
         }
     }
     #[cfg(test)]
-    mod tests {
+    pub(super) mod tests {
         use super::*;
         use crate::{
             kura::Kura,

@@ -10,10 +10,10 @@
     "audio_layout": "stereo"
   },
   "segment": {
-    "sequence": 44,
-    "start_pts": 3604000,
-    "duration": 960000,
-    "wallclock_unix_ms": 1702560000900
+    "sequence": 42,
+    "start_pts": 3600000,
+    "duration": 2000000,
+    "wallclock_unix_ms": 1702560000000
   },
   "ingest": {
     "manifest_hash": "38d4268d5e84926c15c990c5a3212004388f5248011bdaa6c9481005bba29b63",

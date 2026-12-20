@@ -5,7 +5,11 @@ import Iroha.Isi.Governance.Movement
 
 Amounts are Taira units; one unit is `unit` ledger units of XOR (`SCCP_XOR_SCALE`). Proof
 verification against the light clients is the opaque `event` of the state: the normalized event a
-source proof authenticates now, or nothing.
+source proof authenticates now, or nothing. The model assumes consistent materialized
+pending counts and face totals, monotone liability time, selected risk accounting and
+valid stored counters. At the transaction boundary the caller supplies the current
+source cutoff, collateral and verifier support, and the release counters rotated to
+the liability day. Unavailable execution prerequisites defer before a committed step.
 -/
 
 namespace Iroha.Isi.Governance.Sccp
@@ -108,6 +112,39 @@ structure Params where
   ttl : Nat
   selfClaimFee : Nat
 
+/-- Light-client subject revision, installed status (`none` when absent), and first
+height of the newest recorded profile (zero for the genesis profile). -/
+structure ProgressClient where
+  revision : Nat
+  frozen : Option Bool
+  activationHeight : Nat
+
+/-- `light_clients::progress_revision`. The subject advances at enactment, but the
+old verifier cannot establish progress for the new profile until activation. -/
+def ProgressClient.progressRevision (c : ProgressClient) (height : Nat) : Option Nat :=
+  if c.frozen = some false ∧ c.activationHeight ≤ height ∧ 0 < c.revision then
+    some c.revision
+  else none
+
+theorem ProgressClient.current {c : ProgressClient} {height revision : Nat}
+    (h : c.progressRevision height = some revision) :
+    c.frozen = some false ∧ c.activationHeight ≤ height ∧ 0 < c.revision ∧ revision = c.revision := by
+  unfold progressRevision at h
+  split at h
+  · rename_i ready
+    exact ⟨ready.1, ready.2.1, ready.2.2, (Option.some.inj h).symm⟩
+  · contradiction
+
+/-- Authenticated source block. TON uses the registering masterchain block. -/
+structure SourcePoint where
+  height : Nat
+  hash : Nat
+  time : Nat
+  deriving DecidableEq
+
+def SourcePoint.atOrBefore (a b : SourcePoint) : Bool :=
+  decide (a = b ∨ (a.height < b.height ∧ a.time ≤ b.time))
+
 structure State (P : Type) where
   height : Nat
   now : Nat
@@ -123,6 +160,29 @@ structure State (P : Type) where
   pendingOut : Nat × Nat → Nat
   /-- Pending refund amount per revision. -/
   refunds : Nat × Nat → Nat
+  /-- Immutable backing and denominator when even the priority refund pool is short. -/
+  refundShortfall : Nat × Nat → Option (Nat × Nat)
+  /-- Admissible source height from the finalized cut or the two-clock catch-up check. -/
+  cutoff : Nat × Nat → Option Nat
+  finality : (network proof : Nat) → SourcePoint
+  pinned : Nat × Nat → Option SourcePoint
+  /-- Project the verified overlay, including bundled advances. -/
+  sourceHead : (network proof : Nat) → Option SourcePoint
+  checkpoint : (network proof height : Nat) → Option SourcePoint
+  /-- `risk::check_new_exposure` projects executable completion paths, a fresh client
+  with verifier support through the horizon and self-bond net of prior pending penalties.
+  TON freshness requires the selected profile and current signing epoch. Original
+  resource refusal defers execution outside this committed-state projection. -/
+  exposure : Nat × Nat → Bool
+  latestDeadline : Nat × Nat → Nat
+  /-- Liability clock, grace, enrollment and total released over this day and the last. -/
+  clock : Nat
+  grace : Nat
+  unlock : Nat → Option Nat
+  released : Nat × Nat → Nat
+  pendingFace : Nat × Nat → Nat
+  client : Nat → ProgressClient
+  frozenAt : Nat × Nat → Nat
   recon : Nat × Nat → Option Recon
   forgedMints : Nat × Nat × Nat → Bool
   /-- Leaves of the executing block. -/
@@ -183,6 +243,16 @@ def Rev.heldByForgery (r : Rev) : Bool := r.forged || r.quarantine
 
 def reconciled (s : State P) (n r : Nat) : Bool := (s.recon (n, r)).any (·.rate.isSome)
 
+/-- Claims close on retirement or a fixed rate. The catch-up bound and any
+pinned prefix remain binding even after the earliest local closing time. -/
+def admitsProof (s : State P) (n r proof : Nat) : Bool :=
+  !reconciled s n r && (rev s n r).any (fun x => x.activation != .retired) &&
+  (s.cutoff (n, r)).all (fun h => decide ((s.finality n proof).height ≤ h)) &&
+  (s.pinned (n, r)).all (fun cut =>
+    (s.finality n proof).atOrBefore cut &&
+    (s.sourceHead n proof).all (fun tip => cut.atOrBefore tip || tip.atOrBefore cut) &&
+    (s.checkpoint n proof cut.height).all (· == cut))
+
 /-- `hold::taira`. -/
 def tairaHold (s : State P) (n r : Nat) : Bool :=
   (rev s n r).any (fun x => !reconciled s n r && x.heldByForgery) || !enabled s ||
@@ -210,6 +280,14 @@ def strand (s : State P) (n q : Nat) : State P :=
 
 def debit (s : State P) (n r q : Nat) : State P := setRev s n r fun x => { x with liability := x.liability - q }
 def credit (s : State P) (n r q : Nat) : State P := setRev s n r fun x => { x with liability := x.liability + q }
+
+/-- Once both populations drain, move the rounding remainder to the stranded reserve.
+Only route balances change. The value guard checks the aggregate bound. -/
+def reserveResidual (s : State P) (n r : Nat) : State P :=
+  let k := (n, r)
+  let q := if reconciled s n r && s.pendingIn k == 0 && s.pendingOut k == 0 &&
+      s.pendingFace k == 0 && s.refunds k == 0 then ((rev s n r).map Rev.liability).getD 0 else 0
+  { s with routes := if q == 0 then s.routes else (debit (strand s n q) n r q).routes }
 
 /-! ## Escrow positions and the value guard -/
 

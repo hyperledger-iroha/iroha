@@ -70,9 +70,9 @@ length-tagged leaves and constrained sibling order. See [suite.rs](src/suite.rs)
 The 32,768-row circuit uses 53 wires, 40 routed wires, 22 queries, rate
 1/64, one grinding bit, three arity-16 reductions and cap height zero.
 The backend commits to three private trees and three FRI trees, each with
-one root. The wire representation recovers the three private roots from
+one root. The wire representation recovers all six roots from
 the signed openings. The first five trees need a top sibling only if every query
-lies on the same side. The projected last tree is reconstructed in full.
+lies on the same side. With at least eight distinct final leaves, the last tree is reconstructed in full.
 This circuit requires its own independently approved setup and cache.
 The backend requests 128 bits under its conjectured FRI estimate. The
 product of the query count and rate bits is 132. This arithmetic alone
@@ -110,7 +110,10 @@ The compact transcript begins with 58 bytes. Pack the 22 ordered Merkle
 positions, including duplicates, at 21 bits each, least significant bit
 first. Bit 462 records whether **all** queried product and quotient salts
 are derivable from their wire salts. Bit 463 must be zero. Private-column
-openings, FRI caps, final polynomial and grinding witness follow.
+openings and the grinding witness follow. When fewer than eight
+distinct final leaves are queried, insert the eight final coefficients
+between the openings and the grinding witness. No commitment roots
+appear in the transcript.
 The 65-byte statement suffix contains
 the grant root, a byte with slot in bits 7–6, sequence in bits 5–3 and
 operation in bits 2–0, and the operation tag. The public input count comes
@@ -133,24 +136,37 @@ The decoder then uses the positions to fetch the
 fixed rows and [rebuild three roots](src/multiproof/roots.rs) from the
 private rows and sparse siblings. Each parent consumes either a known
 subtree or exactly one sibling from the first query through that parent.
-Missing and unused siblings fail. Replacing 96 bytes of roots with 58
-bytes saves 38 bytes. The verifier restores its own key and derives the
-opening point ζ from the statement and recovered caps, before observing
-any PLONK openings.
-It discards all later challenges from that pass. It evaluates every
-public polynomial at ζ, fills those omitted extension words, then derives
-the grinding check and query positions from the restored transcript.
-Before decompressing the FRI folds the entire replayed sequence must
-equal the supplied positions in order. The original cyclic verifier still
-checks the full proof. Omitting the public evaluations saves 16 bytes per
-public polynomial.
+Missing and unused siblings fail. The verifier restores its own key,
+derives ζ from the statement and the three PLONK roots, then evaluates
+the public polynomials at ζ. It discards the later challenges of this
+pass. Each omitted public evaluation saves 16 bytes.
+
+The decoder also [restores the first quotient evaluation](src/recursive/compact/quotient.rs)
+in each of two groups of eight. For t = ζ^N and the corresponding
+vanishing value V, the missing term equals
+Q₀ = V / (t − 1) − t · (Q₁ + t Q₂ + … + t⁶ Q₇).
+The no-lookup profile uses the pinned backend's order for the initial Z,
+permutation and filtered gate terms. Both restored values enter the
+original transcript before batching. This saves another 32 bytes without
+changing the underlying proof. An explicit copy of either term is invalid.
+
+With the PLONK openings restored, the decoder derives the batching
+challenge and [combines the initial rows](src/multiproof/initial.rs).
+For each [commitment](src/multiproof/replay.rs) in order, it restores
+the first queried slot of every leaf, checks all other inferred slots,
+rebuilds the root and only then derives that fold's challenge. No
+placeholder is an input to a challenge used by the decoder. After the
+final coefficients are known, the decoder checks the grinding witness
+and every supplied index in order **before** backend decompression.
+The original cyclic verifier checks the full proof. Replacing six
+32-byte roots with 58 hint bytes saves 134 bytes.
 
 The [mobile prover](mobile/README.md) samples a fresh wire salt for each
 leaf and derives the product and quotient salts using the same index and
 distinct ChaCha20 streams. All three rows always open together. For each
 distinct position this transmits 57, 10 and 16 field words and restores
 57, 14 and 20 before hashing. With 22 distinct positions the reduction is
-1,408 bytes, or 1,446 including root reconstruction. The independent-salt
+1,408 bytes, or 1,542 including root reconstruction. The independent-salt
 stock prover transmits all three salts. The signed predicate is mandatory
 and recomputed from the restored rows. There is one canonical encoding
 per backend proof. This changes the joint distribution of the salts.
@@ -170,29 +186,36 @@ fold supply known points in bit-reversed index order. Earlier projections
 fill the remaining points from ordinary openings in ascending leaf and
 slot order. No additional witness evaluations are disclosed.
 
-The last commitment has degree bound 128 and 8,192 points. Nine distinct
-leaves select the projection. Use the actual shifted points at this level.
-Take known points first, then visit compressed positions across leaves in
-ascending leaf order, skipping known points. This spreads the samples
-across cosets. The 120-point interpolant `I` and vanishing polynomial `Z`
-leave eight unknown coefficients in `I + Z A`, where `deg A < 8`. Folding
-each block of 16 coefficients at the last challenge gives eight linear
-equations from the final polynomial already in the transcript. Solve
-the resulting eight-by-eight system. If and only if the public matrix
-is singular, take eight more samples in the same order, interpolate and
-check the fold explicitly. A failed consistency check always rejects.
+The last commitment has degree bound 128 on 8,192 shifted points.
+Eight distinct leaves of 16 points each suffice, counting inferred
+values. Take the known points first and then visit the other slots
+in ascending leaf and slot order until there are 128 distinct samples.
+Interpolate on the actual shifted domain, reconstruct the tree, absorb
+its root and fold each block of 16 coefficients at the resulting challenge.
+This gives the eight final coefficients before the grinding check.
+With fewer than eight leaves, use ordinary sparse openings and read
+the final coefficients directly. The hints determine the layout.
 
-With 22 distinct preceding outputs and full rank, the proof sends 98
-extension words (1,568 bytes) for this commitment. The transcript determines
-the exact number of additional words when positions coincide. Reconstructed
-values must match every known point and the tree must match the original
-cap. Full consumption, canonical field words, bytewise re-encoding and
-cyclic verification are mandatory. This isolated encoding requires matching
+With 22 distinct preceding outputs the final commitment takes 106
+extension words (1,696 bytes). The projected transcript is 1,330 bytes
+before the 65-byte statement suffix, or 1,458 bytes for a sparse final
+tree. Reconstructed evaluations must agree with all known points.
+Full consumption, canonical words, bytewise re-encoding and cyclic
+verification are mandatory. This isolated encoding requires matching
 peers and a matching setup.
 
 A separate [opening experiment](mobile/README.md#authenticated-opening-experiment)
 checks a sumcheck reduction with public commitments and a second FRI proof.
 It has no role in the wallet verifier or payment format.
+
+The [batched opening experiment](mobile/README.md#batched-opening-on-the-monetary-circuit)
+combines 79 local and two shifted private claims with the pinned
+public columns using a single low quotient and a short high correction.
+The terminal opening uses no FRI. A separate test wraps a batched payment
+in a proof of the complete single-parent verifier, including PLONK and
+the public oracle. Its outer proof and both wallet input proofs still use
+FRI. The batched frames stay in memory and cannot authorize a wallet
+operation.
 
 ## Authorization inside recursion
 

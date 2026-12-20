@@ -478,6 +478,46 @@ fn live_barrier_mirrors_the_stage_fault_sentinel_before_and_after_copy_completio
 }
 
 #[test]
+fn completed_copy_mirrors_inserts_beyond_the_cursor_even_for_an_empty_source() {
+    with_migration(|| {
+        let accounts = accounts();
+        for retained in [0, 2] {
+            let world = world();
+            let mut setup = world.block();
+            for key in &accounts[retained..] {
+                setup.tx_sequences.remove(key.clone());
+            }
+            setup.commit();
+            schedule_step(&world, MigrationStep::Start, 10);
+            // The final stage runs before this block's own writes. No later stage will
+            // visit this new key, so the same block's barrier must already cover it.
+            run_block(&world, 10, |block| {
+                block.tx_sequences.insert(accounts[3].clone(), 3);
+            });
+            let completed = record(&world);
+            assert_eq!(completed.status, MigrationStatusV1::Complete(10));
+            assert_eq!(completed.cursor.is_empty(), retained == 0);
+            let (old, new) = rows(&world);
+            assert_eq!(new, copied(&old));
+
+            run_block(&world, 11, |block| {
+                block.tx_sequences.remove(accounts[3].clone());
+                block.tx_sequences.insert(accounts[4].clone(), 4);
+            });
+            assert_eq!(record(&world), completed);
+            let cutover = schedule_step(&world, MigrationStep::CutOver, 12);
+            run_block(&world, 12, |_| {});
+            assert_eq!(
+                status_of(&world, &cutover),
+                ChangeSetStatusV1::Activated(12)
+            );
+            let (old, new) = rows(&world);
+            assert_eq!(new, copied(&old));
+        }
+    });
+}
+
+#[test]
 fn a_failing_stage_faults_the_migration_without_writing() {
     with_migration(|| {
         let world = world();

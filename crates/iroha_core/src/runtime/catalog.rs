@@ -19,6 +19,8 @@
 //! published and activated by a change set, and a changed World type, gas schedule or ABI is a new
 //! storage or host-profile definition. Every identity depends only on declared schemas and fixed
 //! labels, never on the build, so every build of the same source produces the same catalog.
+//! The initial bytes of `iroha.parameters.v1` bind the founding consensus key list. The
+//! signed genesis and committed policy determine which keys a network actually admits.
 //!
 //! Its second part is what the release adds after the baseline (`additions`): instructions and
 //! World fields compiled into this release but not into the baseline, each addition published as
@@ -39,10 +41,12 @@ mod native_escrow_capture;
 mod native_game_capture;
 pub(crate) mod parameters;
 pub(crate) mod parliament_runtime_enactment;
+pub(crate) mod private_settlement_padding;
 mod private_swap_foundation;
 pub(crate) use private_swap_foundation::PRIVATE_SWAP_FOUNDATION_ID;
 pub use private_swap_foundation::private_swap_genesis_parameter_v1;
 mod retirement;
+pub(crate) mod sccp;
 mod service_addition;
 
 use std::{
@@ -185,6 +189,12 @@ pub struct ReleaseCatalog {
     pub(super) restricted_read_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Native bundles that answer `iroha.custom` and their multisig registration successors.
     pub(super) multisig_registration_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Compiled predecessor bundles with all SoraFS reliability entrypoints.
+    pub(super) sorafs_reliability_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Compiled SCCP accounting owners keyed by the exact monetary predecessor bundle.
+    sccp_risk_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
+    /// Pool policy successors keyed by the exact preceding native bundle.
+    padding_compositions: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// Reviewed predecessor ledger owner to its unique compiled Spartan composition.
     pub(crate) spartan_predecessors: BTreeMap<DefinitionId, AdditionDefinitions>,
     /// The kernel lifecycle addition composed over each compiled predecessor family, by the
@@ -254,6 +264,7 @@ impl AdditionDefinitions {
 /// Whether a wire ID belongs to the immutable foundation roster.
 pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
     use iroha_data_model::isi::{
+        parliament_candidate_activation::ScheduleParliamentCandidateActivationV1,
         privacy::{
             BootstrapPrivacyIronwoodPoolV1, SchedulePrivacyIronwoodLimitsUpdateV1,
             SubmitPrivacyIronwoodProofV1,
@@ -271,6 +282,7 @@ pub(crate) fn is_baseline_instruction(wire_id: &str) -> bool {
             | ScheduleTairaTimeIronwoodV1::WIRE_ID
             | ScheduleTairaKeyedStateV1::WIRE_ID
             | ScheduleTairaReadScopeV1::WIRE_ID
+            | ScheduleParliamentCandidateActivationV1::WIRE_ID
             | ScheduleTairaParliamentBootstrapV1::WIRE_ID
     )
 }
@@ -623,6 +635,12 @@ impl ReleaseCatalog {
         additions: &[Addition],
         migrations: &[MigrationAddition],
     ) -> Result<Self, CatalogError> {
+        crate::governance::parliament_anonymous::qualification::validate_release().map_err(
+            |reason| CatalogError::Addition {
+                module: additions::PARLIAMENT_ANONYMOUS.module.into(),
+                reason: reason.into(),
+            },
+        )?;
         let claimed = Claimed::of(additions)?;
         let mut catalog = Self {
             definitions: BTreeMap::new(),
@@ -657,6 +675,9 @@ impl ReleaseCatalog {
             migrations: BTreeMap::new(),
             restricted_read_compositions: BTreeMap::new(),
             multisig_registration_compositions: BTreeMap::new(),
+            sorafs_reliability_compositions: BTreeMap::new(),
+            sccp_risk_compositions: BTreeMap::new(),
+            padding_compositions: BTreeMap::new(),
             spartan_predecessors: BTreeMap::new(),
             runtime_lifecycle_compositions: BTreeMap::new(),
             deferred_consent_compositions: BTreeMap::new(),
@@ -868,7 +889,10 @@ impl ReleaseCatalog {
                 || addition.module == additions::CHILD_ADMIN.module
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                 || addition.module == additions::MULTISIG_REGISTRATION.module
+                || addition.module == additions::SCCP_RISK.module
                 || addition.module == additions::PRIVATE_SWAP.module
+                || addition.module == additions::PRIVATE_SETTLEMENT_PADDING.module
+                || addition.module == additions::SORAFS_RELIABILITY.module
                 || addition.module == additions::CONTRACT_LIFECYCLE.module;
             let (storage_dependencies, interface_dependencies) = if addition.module
                 == additions::NATIVE_GAME_CAPTURE.module
@@ -943,6 +967,9 @@ impl ReleaseCatalog {
         super::restricted_dataspace_read::compile(&mut catalog)?;
         // Before the services additions, which compose every native implementation of a family.
         super::multisig_registration::compile(&mut catalog)?;
+        super::sorafs_reliability::compile(&mut catalog)?;
+        catalog.compile_sccp_risk()?;
+        catalog.compile_private_settlement_padding()?;
         catalog.compile_runtime_lifecycle_compositions()?;
         let mut state_fields = Vec::new();
         flatten(
@@ -965,6 +992,7 @@ impl ReleaseCatalog {
         let permission = catalog.publish(super::state_row_permission::descriptor())?;
         catalog.keyed_genesis = Some(catalog.compile_keyed_genesis(profile, permission)?);
         catalog.publish(super::state_scope_permission::descriptor())?;
+        catalog.publish(super::soracloud_service_permission::descriptor())?;
         catalog.publish(super::content_publish_permission::descriptor())?;
         catalog.compile_deferred_consent()?;
         catalog.compile_runtime_lifecycle_after_deferred()?;
@@ -982,6 +1010,7 @@ impl ReleaseCatalog {
         // Before Spartan, which composes every native ledger owner: a root that activated the
         // anonymous Parliament family can still draft the Spartan addition.
         catalog.compile_parliament_anonymous()?;
+        catalog.compose_c10_after_parliament()?;
         catalog.compile_kagemusha_spartan()?;
         catalog.compile_child_admin()?;
         // A signed child foundation must be able to add retirement after its
@@ -990,7 +1019,13 @@ impl ReleaseCatalog {
         catalog.compile_generic_carriers()?;
         // Every native bundle of the release now exists.
         super::multisig_registration::compile(&mut catalog)?;
+        super::sorafs_reliability::compile(&mut catalog)?;
+        catalog.compile_sccp_risk()?;
+        catalog.compile_private_settlement_padding()?;
         catalog.publish_migrations(migrations)?;
+        catalog.publish_sccp_profiles(
+            &iroha_sccp::light_client::profile::SccpLcProfileCatalogV1::compiled(),
+        )?;
         catalog.compile_private_swap_foundation()?;
 
         Ok(catalog)
@@ -1569,6 +1604,13 @@ impl ReleaseCatalog {
             .ok_or_else(|| fail("not an addition of this release".to_owned()))?;
         let addition = if module == additions::KAGEMUSHA_SPARTAN.module {
             self.spartan_for_selection(current)?
+        } else if module == additions::SCCP_RISK.module {
+            self.sccp_risk_for(current)?
+        } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
+            self.padding_for(current)?
+        } else if module == additions::SORAFS_RELIABILITY.module {
+            selected_addition = super::sorafs_reliability::for_selection(self, current)?;
+            &selected_addition
         } else if module == additions::RESTRICTED_DATASPACE_READ.module {
             selected_addition = super::restricted_dataspace_read::for_selection(self, current)?;
             &selected_addition
@@ -1638,6 +1680,12 @@ impl ReleaseCatalog {
 
         let predecessor_wire = if module == additions::RESTRICTED_DATASPACE_READ.module {
             Some("iroha.grant")
+        } else if module == additions::SCCP_RISK.module {
+            Some(additions::SCCP_RISK.rebinds[0])
+        } else if module == additions::PRIVATE_SETTLEMENT_PADDING.module {
+            Some(additions::PRIVATE_SETTLEMENT_PADDING.rebinds[0])
+        } else if module == additions::SORAFS_RELIABILITY.module {
+            Some(additions::SORAFS_RELIABILITY.rebinds[0])
         } else if module == additions::KAGEMUSHA_SPARTAN.module {
             Some(iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID)
         } else if module == additions::MULTISIG_REGISTRATION.module {
@@ -1820,6 +1868,27 @@ impl ReleaseCatalog {
             implementation.services_profile = services;
             let id = self.publish(DefinitionDescriptorV1::Implementation(implementation))?;
             replacements.insert(binding.implementation, id);
+        }
+        // The SCCP verifier is an active hook with no instruction binding.
+        for id in self.selected_sccp_verifiers(current) {
+            if current
+                .restrictions
+                .iter()
+                .any(|entry| entry.definition == id)
+            {
+                return Err(CatalogError::UnsupportedServices(id));
+            }
+            let Some(DefinitionDescriptorV1::Implementation(mut hook)) =
+                self.definitions.get(&id).cloned()
+            else {
+                return Err(CatalogError::UnsupportedServices(id));
+            };
+            hook.services_profile = services;
+            let replacement = DefinitionDescriptorV1::Implementation(hook).id()?;
+            if !self.definitions.contains_key(&replacement) {
+                return Err(CatalogError::UnsupportedServices(replacement));
+            }
+            replacements.insert(id, replacement);
         }
         for active in &mut successor.active {
             if let Some(replacement) = replacements.get(active) {

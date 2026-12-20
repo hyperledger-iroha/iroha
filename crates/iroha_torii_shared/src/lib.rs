@@ -53,6 +53,8 @@ pub mod private_settlement_api;
 pub mod private_swap;
 /// Shared QR Code encoder used by Torii and CLI device-handoff flows.
 pub mod qr;
+/// Wire contract for the Taira encrypted RAM-LFE exercise.
+pub mod ram_lfe;
 /// Complete native alias/SNS originals for an existing signed ledger-wide reader.
 pub mod resource_names_state;
 /// Canonical Torii route metadata and projection helpers.
@@ -712,6 +714,8 @@ pub struct NetworkProfile {
 pub const NETWORK_PROFILE_TAIRA: &str = "taira";
 /// Minamoto public network profile name.
 pub const NETWORK_PROFILE_MINAMOTO: &str = "minamoto";
+/// Public Taira chain UUID. Requests also bind the exact network genesis.
+pub use iroha_primitives::chain_id::TAIRA_CHAIN_ID;
 /// Taira public testnet I105 chain discriminant.
 pub const TAIRA_CHAIN_DISCRIMINANT: u16 = 369;
 /// Minamoto public network I105 chain discriminant.

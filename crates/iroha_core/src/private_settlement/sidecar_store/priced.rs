@@ -334,6 +334,8 @@ pub(super) fn load_priced_custody_v1(
     else {
         return Ok(());
     };
+    // Persist the namespace before resolving any interrupted inventory intent.
+    directory.sync().map_err(|_| Error::Backend)?;
     let names = directory
         .entries(PRICED_MAX_NAMES_V1)
         .map_err(|_| Error::Corrupt)?;

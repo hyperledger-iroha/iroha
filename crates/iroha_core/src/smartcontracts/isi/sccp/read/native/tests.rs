@@ -10,13 +10,10 @@ use crate::{
     state::World,
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
-use iroha_data_model::{
-    isi::sccp::InitializeSccpV1,
-    parameter::{Parameter, SumeragiParameter, system::SumeragiNposParameters},
-    sccp::{
-        outbound::{SccpOutboundMessageRecordV1, SccpOutboundStatusV1},
-        params::SccpParametersV1,
-    },
+use iroha_data_model::sccp::{
+    generation::SccpGenerationCauseV1,
+    outbound::{SccpOutboundMessageRecordV1, SccpOutboundStatusV1},
+    params::SccpParametersV1,
 };
 use iroha_sccp::v1::{
     finality::verify_certificate,
@@ -48,57 +45,7 @@ pub(super) fn active_chain() -> CertifiedTestChain {
 // A signed one-millisecond cadence admits both adjacent retention boundary tips.
 // Every existing caller retains its original signed one-second cadence.
 fn active_chain_with_cadence(cadence: NonZeroU64) -> CertifiedTestChain {
-    let mut config = TestChainConfig::new(World::new(), 1_000);
-    config.consensus_mode = iroha_data_model::parameter::system::SumeragiConsensusMode::Npos;
-    config.genesis_block_cadence_ms = cadence;
-    // Preserve SCCP's original one-hour epoch duration in both signed cadence fixtures.
-    let epoch_ms = iroha_data_model::sccp::params::SCCP_MIN_EPOCH_MS_V1;
-    let epoch_length_blocks = NonZeroU64::new(epoch_ms / cadence.get()).unwrap();
-    assert_eq!(
-        epoch_length_blocks.get().checked_mul(cadence.get()),
-        Some(epoch_ms)
-    );
-    let npos = SumeragiNposParameters {
-        epoch_length_blocks,
-        max_validators: 4,
-        ..SumeragiNposParameters::default()
-    };
-    config.genesis_parameters.extend([
-        Parameter::Sumeragi(SumeragiParameter::EpochLengthBlocks(
-            npos.epoch_length_blocks,
-        )),
-        Parameter::Custom(npos.into_custom_parameter()),
-    ]);
-    let mut staking = crate::sumeragi::test_chain::staking_fixture_policy(
-        SumeragiNposParameters::default().xor_asset_definition_id,
-    );
-    staking.unbonding_delay_ms =
-        crate::smartcontracts::isi::sccp::test_support::SCCP_UNBONDING_DELAY_MS;
-    staking.max_slash_bps = 1;
-    crate::smartcontracts::isi::sccp::forgery::tests::replace_original_staking_parameter(
-        &mut config,
-        &staking,
-    );
-    let keys = crate::smartcontracts::isi::sccp::forgery::tests::keys();
-    config.validator_keys = Some(keys.clone());
-    crate::smartcontracts::isi::sccp::forgery::tests::register_genesis_members(
-        &mut config,
-        &keys,
-        &staking,
-    );
-    config.genesis_instructions.push(
-        InitializeSccpV1 {
-            parameters: SccpParametersV1::taira_default(),
-            reset_nonce: [0x5a; 32],
-        }
-        .into(),
-    );
-    let chain = CertifiedTestChain::start(config).expect("original signed SCCP genesis");
-    assert_eq!(
-        chain.state().view().world().parameters().staking_policy(),
-        Some(&staking)
-    );
-    chain
+    crate::smartcontracts::isi::sccp::test_support::signed_sccp_chain(cadence, |_| {})
 }
 
 #[test]
@@ -491,6 +438,46 @@ fn inactive_original_and_corrupt_original_are_never_replaced_with_fabricated_cer
         Err(SccpNativeReadError::Source(_))
     ));
     assert_eq!(budget.reserved_bytes(), 0);
+}
+
+#[test]
+fn original_projection_checks_the_sccp_preimage_limit_before_scratch_admission() {
+    let mut chain = active_chain();
+    chain.commit_at(2_000, Vec::new());
+    let view = chain.state().view();
+    let stop = AtomicBool::new(false);
+    let height = NonZeroU64::new(2).unwrap();
+    let source = source_identity(&view, control(&stop)).unwrap();
+    let budget = AllocationBudget::new(128 << 20);
+    let owner = read_commit_certificate(&view, height, &budget, control(&stop).deadline).unwrap();
+    let mut raw = owner.certificate().clone();
+    let no_scratch = AllocationBudget::new(0);
+    let project = |candidate: &SumeragiCommitCertificateV1| {
+        project_original(
+            view.world(),
+            height,
+            source,
+            candidate,
+            &owner,
+            &no_scratch,
+            control(&stop),
+        )
+    };
+
+    // Padded bytes test admission order only. Neither input should reach decoding.
+    raw.result_preimage.resize(65_536, 0);
+    assert!(matches!(
+        project(&raw),
+        Err(SccpNativeReadError::Allocation(_))
+    ));
+    raw.result_preimage.push(0);
+    assert!(matches!(
+        project(&raw),
+        Err(SccpNativeReadError::Invalid(
+            "original result exceeds the SCCP V1 preimage bound"
+        ))
+    ));
+    assert_eq!(no_scratch.reserved_bytes(), 0);
 }
 
 #[test]
@@ -1281,7 +1268,7 @@ fn check_original_handoff_coordinates(chain: &CertifiedTestChain) {
         )
     };
     assert_eq!(budget.reserved_bytes(), 0);
-    for change in 0..5 {
+    for change in 0..9 {
         // Only an uncommitted test-owned State overlay changes. All certificate
         // frames, native signatures and committed generation records stay original.
         let mut old = outgoing.clone();
@@ -1296,6 +1283,23 @@ fn check_original_handoff_coordinates(chain: &CertifiedTestChain) {
             2 => end.successor_validity_ms += 1,
             3 => end.end_timestamp_ms += 1,
             4 => next.start_height += 1,
+            5 => {
+                next.start_timestamp_ms += 1;
+                next.deadline_ms += 1;
+            }
+            6 => {
+                next.validity_ms += 1;
+                next.deadline_ms += 1;
+                next.liable_until_lc += 1;
+            }
+            7 => next.cause = SccpGenerationCauseV1::Resync,
+            8 => {
+                next.cause = match next.cause {
+                    SccpGenerationCauseV1::Heartbeat => SccpGenerationCauseV1::KeyChange,
+                    SccpGenerationCauseV1::KeyChange => SccpGenerationCauseV1::Heartbeat,
+                    _ => unreachable!(),
+                }
+            }
             _ => unreachable!(),
         }
         let mut block = chain.state().block(header(4));

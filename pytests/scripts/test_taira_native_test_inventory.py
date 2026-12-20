@@ -169,7 +169,7 @@ class NativeInventoryTests(unittest.TestCase):
     def test_real_checkout_matches_every_reviewed_owner(self):
         names = inventory.validate_native_source_inventory(ROOT)
         self.assertEqual(len(names), sum(len(row[-1]) for row in inventory.NATIVE_CORE_TEST_OWNERS))
-        self.assertEqual(len(names), 686)
+        self.assertEqual(len(names), 691)
 
     def test_authenticated_epoch_schedule_stays_in_exact_boundary_census(self):
         owner, = (row for row in inventory.NATIVE_CORE_TEST_OWNERS
@@ -203,7 +203,20 @@ class NativeInventoryTests(unittest.TestCase):
     def test_execution_attempt_owner_binds_json_and_instruction_bridge_controls(self):
         row = next(row for row in inventory.NATIVE_CORE_TEST_OWNERS
                    if row[0] == 'native original JSON attempt refusal and instruction bridge diagnostics')
-        expected = ('native original JSON attempt refusal and instruction bridge diagnostics', 'execution_attempt.rs', 'execution_attempt/json_scoped_tests.rs', 'tests', 'execution_attempt::tests', ('json_scoped_refusal_preserves_original_context_source_and_retry', 'json_stale_scoped_refusal_keeps_its_original_tag_without_retry_authority', 'instruction_bridges_keep_original_refusal_without_discarded_diagnostic_allocations', 'json_limit_of_a_retired_nested_decode_is_a_verdict_not_a_deferral', 'json_refusal_of_a_live_local_scope_or_the_allocator_still_defers', 'short_json_frame_declaring_a_length_above_the_archive_cap_is_a_verdict', 'account_address_refusal_follows_the_norito_rule', 'two_archive_ceilings_complete_a_short_frame_without_deferral'))
+        expected = (
+            'native original JSON attempt refusal and instruction bridge diagnostics',
+            'execution_attempt.rs', 'execution_attempt/json_scoped_tests.rs',
+            'tests', 'execution_attempt::tests', (
+                'json_scoped_refusal_preserves_original_context_source_and_retry',
+                'json_stale_scoped_refusal_keeps_its_original_tag_without_retry_authority',
+                'instruction_bridges_keep_original_refusal_without_discarded_diagnostic_allocations',
+                'json_limit_of_a_retired_nested_decode_is_a_verdict_not_a_deferral',
+                'json_refusal_of_a_live_local_scope_or_the_allocator_still_defers',
+                'short_json_frame_declaring_a_length_above_the_archive_cap_is_a_verdict',
+                'account_address_refusal_follows_the_norito_rule',
+                'two_archive_ceilings_complete_a_short_frame_without_deferral',
+            ),
+        )
         self.assertEqual(row, expected)
         self.assertEqual(inventory.validate_native_source_inventory(ROOT, owners=(row,)),
                          {expected[4] + '::' + leaf for leaf in expected[5]})
@@ -380,6 +393,7 @@ class NativeInventoryTests(unittest.TestCase):
             'native lane signer custody': (
                 ('sumeragi/lanes/custody.rs', 'sumeragi/lanes/custody/tests.rs', 'tests', 'sumeragi::lanes::custody::tests'),
                 (
+                    'settlement_hold_defers_custody_clocks_until_actual_removal',
                     'lane_pool_refusal_adapters_preserve_exact_original_release_and_nonwaiting_demands',
                     'lane_admission_invariants_never_masquerade_as_allocator_or_semantic_failures',
                     'original_lane_state_admission_refusal_keeps_sample_and_signer_cut',
@@ -573,13 +587,13 @@ class NativeInventoryTests(unittest.TestCase):
             "sumeragi::certified_chain::tests::prefix_tests",
         ))
         self.assertEqual(owner[-1], (
+            "measured_receipts_still_compare_the_proposal_and_execution_to_the_certificate",
             "streamed_prefix_emits_genesis_execution_anchor_only_after_real_successor",
             "unsigned_changed_genesis_result_cannot_be_exported_by_streamed_reader",
             "streamed_prefix_checks_exact_native_quorum_at_retained_empty_epoch_boundary",
             "warmed_epoch_shape_rejects_substituted_context_and_still_checks_each_qc",
             "warmed_reader_rechecks_durable_prefix_and_fresh_view_after_body_removal",
             "standalone_and_scoped_frame_reads_agree_without_skipping_shape_checks",
-            'measured_receipts_still_compare_the_proposal_and_execution_to_the_certificate',
             'staged_certificate_prefix_preserves_reset_target_first_order_and_original_receipts',
             'staged_certificate_prefix_refusal_preserves_cursor_and_target_before_gap_errors',
             'scoped_reverse_walk_reads_all_original_frames_and_rechecks_corrupt_ancestors',

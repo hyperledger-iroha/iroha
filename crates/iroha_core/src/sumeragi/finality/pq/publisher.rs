@@ -396,6 +396,7 @@ impl PqFinalityPublisherV1 {
         }
         let height = self.next_height().ok_or(PqPublisherErrorV1::Height)?;
         if staged.is_some() != self.uses_taira_archive(height)
+            || self.verifier.taira_encoding_boundary() != view.kura().taira_encoding_boundary()
             || (self.taira.is_some() && beacon.is_some())
             || self
                 .pending
@@ -736,7 +737,9 @@ mod tests {
         let mut resumed = PqFinalityPublisherV1::new(signer, genesis, BTreeMap::new()).unwrap();
         let replay = resumed.step(&view, &[&b2, &local2, &a2]).unwrap();
         assert!(replay.local_frame.is_none());
-        assert_eq!(replay.finalized.unwrap().block.height(), 2);
+        let replayed = replay.finalized.unwrap();
+        assert_eq!(replayed.block.height(), 2);
+        assert_eq!(replayed.proof, decision.proof);
         let (_, a3) = a.sign_frame(&view, &independent, None).unwrap();
         let (_, b3) = b.sign_frame(&view, &independent, None).unwrap();
         let retry = resumed.step(&view, &[&b3, &a3]).unwrap();

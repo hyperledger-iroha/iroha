@@ -517,6 +517,58 @@ fn original_credentials_command_decode_refusal_has_no_publication_and_retries() 
 }
 
 #[test]
+fn credentials_must_leave_a_full_seat_response_block() {
+    let (mut chain, owner_key, command) = original_preparation();
+    let owner = AccountId::new(owner_key.public_key().clone());
+    let (_, authorization) = current_authority(&chain.state().view()).unwrap();
+    let cutoff = authorization.last_height;
+    let before = chain
+        .state()
+        .view()
+        .world()
+        .validator_committee_transitions()
+        .get(&2)
+        .unwrap()
+        .clone();
+    assert!(before.credentials.is_none());
+    assert!(chain.height() < cutoff - 2);
+    for height in [cutoff - 2, cutoff - 1] {
+        while chain.height() + 1 < height {
+            let next = chain.height() + 1;
+            chain.commit_at(next * 1_000, Vec::new());
+            assert_eq!(chain.height(), next);
+        }
+        // Discard the successful B−2 overlay. The same installed DKG and
+        // exact target owner must not start a new challenge one block later.
+        let proposal = chain.proposal(Some(height * 1_000), Vec::new());
+        let mut block = chain.state().block(proposal.header());
+        let mut tx = block.transaction();
+        let result = tx.apply_validator_committee_operation(&owner, command.clone());
+        if height == cutoff - 2 {
+            result.unwrap();
+            assert!(
+                tx.world
+                    .validator_committee_transitions
+                    .get(&2)
+                    .unwrap()
+                    .credentials
+                    .is_some()
+            );
+        } else {
+            assert!(
+                matches!(result, Err(Attempt::Rejected(reason))
+                    if reason.contains("a full block for seat readiness")),
+                "new credentials must leave a full block for seat readiness"
+            );
+            assert_eq!(
+                tx.world.validator_committee_transitions.get(&2),
+                Some(&before)
+            );
+        }
+    }
+}
+
+#[test]
 fn original_credentials_authority_refusal_keeps_command_and_same_source_retry() {
     let (mut chain, owner_key, command) = original_preparation();
     let before = chain

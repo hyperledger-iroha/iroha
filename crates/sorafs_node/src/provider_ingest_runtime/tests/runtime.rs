@@ -12,6 +12,9 @@ impl ProviderIngestLocalStorageV1<Vec<u8>> for TestStorage {
     > {
         let existing = self.existing.load(Ordering::SeqCst);
         Box::pin(async move {
+            if authorization.order_id() == [0x46; 32] {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
             if musubi_archive.is_some() {
                 return Err(ProviderIngestLocalStorageErrorV1::Permanent);
             }
@@ -1573,6 +1576,112 @@ fn musubi_local_stored_without_verifier_receipt_is_never_checkpointed() {
     assert!(ingress.events.lock().unwrap().is_empty());
 }
 #[tokio::test]
+async fn recovery_sources_rotate_across_durable_claims_without_hiding_invalid_tails() {
+    let row = fixture_row(0x35);
+    let (runtime, _, _, _) = test_runtime(
+        row.clone(),
+        false,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    let authorization = validate_assignment(&row, cursor(8), LOCAL_PROVIDER, runtime_policy())
+        .unwrap()
+        .authorization;
+    let peers = vec![[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]];
+    let mut malformed = peers.clone();
+    malformed.push(LOCAL_PROVIDER);
+    assert!(ProviderIngestSourceRequestV1::new(authorization.clone(), malformed, None).is_err());
+    runtime.outbox.enqueue(authorization.clone()).unwrap();
+    let owner = ProviderIngestClaimOwnerV1::new([0xDD; 32]).unwrap();
+    let mut now = 10_000;
+    for (page, expected) in [
+        (&peers[..2], vec![1, 2]),
+        (&peers[2..4], vec![3, 4]),
+        (&peers[4..], vec![5]),
+        (&peers[..2], vec![2, 1]),
+        (&peers[2..4], vec![4, 3]),
+        (&peers[4..], vec![5]),
+    ] {
+        let claim = runtime
+            .outbox
+            .claim_source(authorization.job_id(), owner, now, cursor(8))
+            .unwrap();
+        let mut request =
+            ProviderIngestSourceRequestV1::new(authorization.clone(), peers.clone(), None).unwrap();
+        request.schedule_sources(2, claim.generation());
+        assert_eq!(request.source_provider_ids(), page);
+        assert_eq!(
+            request
+                .sources_in_attempt_order()
+                .map(|id| id[0])
+                .collect::<Vec<_>>(),
+            expected
+        );
+        runtime
+            .outbox
+            .defer_source_unavailable(&claim, now + 1, cursor(8))
+            .unwrap();
+        now += 30_001;
+    }
+    let mut single_page =
+        ProviderIngestSourceRequestV1::new(authorization, peers.clone(), None).unwrap();
+    let canonical = single_page.clone();
+    single_page.schedule_sources(8, 2);
+    assert_eq!(
+        single_page, canonical,
+        "retry order cannot change the signed grant"
+    );
+    let mut narrower = canonical.clone();
+    narrower.schedule_sources(2, 1);
+    assert_ne!(
+        narrower, canonical,
+        "different membership changes the request"
+    );
+    assert_eq!(single_page.source_provider_ids(), peers);
+    assert_eq!(
+        single_page
+            .sources_in_attempt_order()
+            .map(|id| id[0])
+            .collect::<Vec<_>>(),
+        [2, 3, 4, 5, 1]
+    );
+}
+
+#[tokio::test]
+async fn supplemental_assignment_uses_completed_peer_after_local_miss() {
+    let mut row = fixture_row(0x35);
+    row.pin.manifest.policy.min_replicas = 2;
+    let mut order = decode_bound_replication_order(&row.order).unwrap();
+    order.target_replicas = 1;
+    order
+        .assignments
+        .retain(|a| a.provider_id == LOCAL_PROVIDER);
+    order.metadata = vec![sorafs_manifest::capacity::CapacityMetadataEntry {
+        key: "sorafs.repair_ticket".into(),
+        value: "REP-LOST-1".into(),
+    }];
+    order.order_id = ReplicationOrderV1::recovery_id(&order.manifest_digest, "REP-LOST-1");
+    row.order.order_id = ReplicationOrderId::new(order.order_id);
+    row.order.canonical_order = norito::encode_canonical(&order).unwrap();
+    for local in [false, true] {
+        let (mut runtime, _, fetch, _) = test_runtime(
+            row.clone(),
+            local,
+            Ok(vec![0xA5]),
+            0,
+            ProviderIngestIngressDispositionV1::Submitted,
+            false,
+        );
+        let outcome = runtime.tick().await.unwrap();
+        assert_eq!(outcome.source_jobs_claimed, 1);
+        assert_eq!(outcome.manifests_stored, 1);
+        assert_eq!(fetch.calls.load(Ordering::SeqCst), usize::from(!local));
+    }
+}
+
+#[tokio::test]
 async fn single_replica_without_remote_sources_releases_source_claim_for_retry() {
     let mut row = fixture_row(0x35);
     let mut order = decode_from_bytes_with_limits::<ReplicationOrderV1>(
@@ -1796,27 +1905,66 @@ async fn missed_renewal_expires_the_claim_before_fetch_can_finish() {
     );
     fetch.block.store(true, Ordering::SeqCst);
     let ttl = runtime.outbox.policy().source_lease_ttl_ms;
-    let tick = runtime.tick();
-    tokio::pin!(tick);
-    tokio::select! {
-        () = fetch.entered.notified() => {}
-        result = &mut tick => panic!("fetch did not block: {result:?}"),
-    }
-    // Withhold the entire worker, including its renewal timer, for one lease.
-    tokio::time::advance(Duration::from_millis(ttl)).await;
-    fetch.release.notify_one();
-    assert!(matches!(
-        tick.await,
-        Err(ProviderIngestRuntimeErrorV1::Outbox(
-            ProviderIngestOutboxError::SourceClaimExpired
-        ))
-    ));
+    let outcome = {
+        let tick = runtime.tick();
+        tokio::pin!(tick);
+        tokio::select! {
+            () = fetch.entered.notified() => {}
+            result = &mut tick => panic!("fetch did not block: {result:?}"),
+        }
+        // Withhold the entire worker, including its renewal timer, for one lease.
+        tokio::time::advance(Duration::from_millis(ttl)).await;
+        fetch.release.notify_one();
+        tick.await.expect("expiry is local to the pending claim")
+    };
+    assert_eq!(outcome.source_jobs_claimed, 1);
+    assert_eq!(outcome.manifests_stored, 0);
+    assert_eq!(outcome.completions_signed, 0);
     assert!(matches!(
         ingress.outbox.status(ingress.job_id).unwrap().state,
-        ProviderIngestDeliveryStateV1::SourceClaimed { generation: 1, .. }
+        ProviderIngestDeliveryStateV1::SourceClaimed {
+            generation: 1, attempts: 0, lease_expires_at_ms,
+        } if lease_expires_at_ms <= runtime.clock.now_ms()
     ));
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
     assert!(ingress.events.lock().unwrap().is_empty());
+}
+#[tokio::test]
+async fn later_empty_assignment_page_releases_the_old_admission_anchor() {
+    let (mut runtime, ledger, _, ingress) = test_runtime(
+        fixture_row(0x35),
+        true,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Ambiguous,
+        false,
+    );
+    runtime.tick().await.unwrap();
+    assert_eq!(
+        runtime.outbox.active_admission_cursors().unwrap(),
+        [cursor(8)]
+    );
+    {
+        let mut page = ledger.page.lock().unwrap();
+        page.finalized_cursor = cursor(9);
+        page.finalized_block_time_ms = 9_000;
+        page.rows.clear();
+    }
+    assert_eq!(runtime.tick().await.unwrap().jobs_cancelled, 1);
+    assert!(
+        runtime
+            .outbox
+            .active_admission_cursors()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        runtime.outbox.status(ingress.job_id).unwrap().state,
+        ProviderIngestDeliveryStateV1::Cancelled {
+            reason: ProviderIngestCancellationReasonV1::AssignmentWithdrawn,
+            ..
+        }
+    ));
 }
 #[tokio::test]
 async fn semantic_completion_from_another_replica_wins_over_ambiguous_local_hash() {
@@ -2411,6 +2559,112 @@ async fn policy_rotation_after_durable_begin_never_reaches_ingress_exposure() {
             ..
         }
     ));
+}
+#[tokio::test(start_paused = true)]
+async fn staged_ingest_soft_timeout_awaits_publication_without_remote_fetch() {
+    let (mut runtime, _, fetch, ingress) = test_runtime(
+        fixture_row(0x46),
+        true,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    assert!(runtime.policy.source_operation_timeout_ms < 300);
+    let outcome = runtime.tick().await.expect("late staged publication");
+    assert_eq!(outcome.manifests_stored, 1);
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        runtime.outbox.status(ingress.job_id).unwrap().state,
+        ProviderIngestDeliveryStateV1::LocalStored { .. }
+    ));
+}
+#[tokio::test(start_paused = true)]
+async fn staged_ingest_soft_timeout_allows_remote_fetch_on_a_late_miss() {
+    let (mut runtime, _, fetch, ingress) = test_runtime(
+        fixture_row(0x46),
+        false,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    let outcome = runtime.tick().await.expect("late staged miss");
+    assert_eq!(outcome.manifests_stored, 1);
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        runtime.outbox.status(ingress.job_id).unwrap().state,
+        ProviderIngestDeliveryStateV1::LocalStored { .. }
+    ));
+}
+#[tokio::test(start_paused = true)]
+async fn staged_ingest_soft_timeout_and_unavailable_peer_do_not_spend_retries() {
+    let (mut runtime, _, fetch, ingress) = test_runtime(
+        fixture_row(0x46),
+        false,
+        Err(ProviderIngestSourceFetchErrorV1::Unavailable),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    let outcome = runtime
+        .tick()
+        .await
+        .expect("late miss with no ready source");
+    assert_eq!(outcome.manifests_stored, 0);
+    assert_eq!(outcome.completions_signed, 0);
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        runtime.outbox.status(ingress.job_id).unwrap().state,
+        ProviderIngestDeliveryStateV1::RetryScheduled {
+            attempts: 0,
+            failure_class: ProviderIngestFailureClassV1::SourceUnavailable,
+            next_attempt_at_ms,
+        } if next_attempt_at_ms > runtime.clock.now_ms()
+    ));
+}
+#[tokio::test(start_paused = true)]
+async fn expired_source_claim_consumes_one_slot_and_requires_fresh_local_evidence() {
+    let (mut runtime, ledger, fetch, ingress) = test_runtime(
+        fixture_row(0x3E),
+        false,
+        Ok(vec![0xA5]),
+        0,
+        ProviderIngestIngressDispositionV1::Submitted,
+        false,
+    );
+    runtime.policy.max_source_jobs_per_tick = 1;
+    ledger.page.lock().unwrap().rows.push(fixture_row(0x40));
+    // Jump the lease clock while the first store is pending. The worker
+    // must finish this scan without spending a second source slot.
+    let clock = Arc::clone(&runtime.clock);
+    let jump = async {
+        tokio::time::sleep(Duration::from_millis(7)).await;
+        clock
+            .base_ms
+            .fetch_add(outbox_policy().source_lease_ttl_ms, Ordering::SeqCst);
+    };
+    let (result, ()) = tokio::join!(runtime.tick(), jump);
+    let outcome = result.expect("expiry is local to the pending claim");
+    assert_eq!(outcome.rows_scanned, 2);
+    assert_eq!(outcome.source_jobs_claimed, 1);
+    assert_eq!(outcome.manifests_stored, 0);
+    assert_eq!(outcome.completions_signed, 0);
+    assert!(ingress.events.lock().unwrap().is_empty());
+    assert!(matches!(
+        runtime.outbox.status(ingress.job_id).unwrap().state,
+        ProviderIngestDeliveryStateV1::SourceClaimed {
+            generation: 1, attempts: 0, lease_expires_at_ms,
+        } if lease_expires_at_ms <= runtime.clock.now_ms()
+    ));
+    // A native writer may have finished publishing before its join returned.
+    // The new claim must verify that publication instead of fetching again.
+    runtime.storage.existing.store(true, Ordering::SeqCst);
+    let recovered = runtime.tick().await.expect("reclaim expired lease");
+    assert_eq!(recovered.source_jobs_claimed, 1);
+    assert_eq!(recovered.manifests_stored, 1);
+    assert_eq!(recovered.completions_signed, 1);
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
 }
 #[tokio::test(start_paused = true)]
 async fn mutating_storage_soft_timeout_awaits_late_success_without_retry() {

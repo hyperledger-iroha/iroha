@@ -3,26 +3,12 @@
 //! This crate exports the same C ABI as `gpuzstd_metal`, but under the `gpuzstd_cuda` artifact name
 //! so Unix/Windows Norito builds can load an in-tree CUDA helper directly. The CUDA path performs
 //! deterministic match-finding and sequence generation on the GPU, then uses the shared zstd frame
-//! encoder for host-side frame assembly. Decode uses the shared frame decoder and falls back to the
-//! CPU zstd decoder for frames the in-crate decoder does not yet support.
-use std::{io::Cursor, ptr, slice};
-
-/// Deterministic zstd sequence emitted by CUDA match-finding kernels.
-///
-/// This is the shared `#[repr(C)]` layout consumed by the frame encoder.
+//! encoder for host-side frame assembly. The shared host decoder accepts a
+//! single standard Zstd frame and respects the caller's output capacity.
 pub use gpuzstd_codec::GpuZstdSequence;
-use gpuzstd_codec::zstd_frame;
-const RC_OK: i32 = 0;
-const RC_INVALID: i32 = 1;
-const RC_NO_SPACE: i32 = 2;
-#[cfg_attr(gpuzstd_cuda_available, allow(dead_code))]
-const RC_GPU_UNAVAILABLE: i32 = 3;
-const RC_ZSTD: i32 = 4;
-const CHUNK_SIZE: u32 = 32 * 1024;
-#[cfg_attr(not(gpuzstd_cuda_available), allow(dead_code))]
-const MIN_MATCH: u32 = 3;
-#[cfg_attr(not(gpuzstd_cuda_available), allow(dead_code))]
-const MAX_MATCH: u32 = 64;
+use gpuzstd_codec::backend::{self, RC_INVALID, RC_NO_SPACE, RC_OK};
+use std::{ptr, slice};
+
 #[cfg(gpuzstd_cuda_available)]
 unsafe extern "C" {
     fn gpuzstd_cuda_count_sequences(
@@ -46,154 +32,73 @@ unsafe extern "C" {
         seq_capacity: u32,
     ) -> i32;
 }
-#[derive(Default)]
-struct GpuSequences {
-    counts: Vec<u32>,
-    offsets: Vec<u32>,
-    seqs: Vec<GpuZstdSequence>,
-}
 #[cfg(gpuzstd_cuda_available)]
-fn gpu_sequences(input: &[u8]) -> Result<GpuSequences, i32> {
-    if input.is_empty() {
-        return Ok(GpuSequences::default());
-    }
-    let chunk_count = input.len().div_ceil(CHUNK_SIZE as usize);
-    if chunk_count == 0 {
-        return Ok(GpuSequences::default());
-    }
-    if chunk_count > u32::MAX as usize {
-        return Err(RC_ZSTD);
-    }
-    let mut counts = vec![0u32; chunk_count];
-    let rc = unsafe {
-        gpuzstd_cuda_count_sequences(
-            input.as_ptr(),
-            input.len(),
-            CHUNK_SIZE,
-            MIN_MATCH,
-            MAX_MATCH,
-            counts.as_mut_ptr(),
-            counts.len() as u32,
-        )
-    };
-    if rc != RC_OK {
-        return Err(rc);
-    }
-    let mut offsets = Vec::with_capacity(chunk_count);
-    let mut total: u64 = 0;
-    for count in &counts {
-        offsets.push(total as u32);
-        total = total.saturating_add(*count as u64);
-    }
-    if total == 0 {
-        return Ok(GpuSequences {
-            counts,
-            offsets,
-            seqs: Vec::new(),
-        });
-    }
-    if total > u32::MAX as u64 {
-        return Err(RC_ZSTD);
-    }
-    let seq_len = total as usize;
-    let mut seqs = vec![GpuZstdSequence::default(); seq_len];
-    let rc = unsafe {
-        gpuzstd_cuda_write_sequences(
-            input.as_ptr(),
-            input.len(),
-            CHUNK_SIZE,
-            MIN_MATCH,
-            MAX_MATCH,
-            offsets.as_ptr(),
-            offsets.len() as u32,
-            seqs.as_mut_ptr(),
-            seqs.len() as u32,
-        )
-    };
-    if rc != RC_OK {
-        return Err(rc);
-    }
-    let mut consumed: u64 = 0;
-    for seq in &seqs {
-        consumed = consumed.saturating_add(seq.lit_len as u64);
-        consumed = consumed.saturating_add(seq.match_len as u64);
-    }
-    if consumed != input.len() as u64 {
-        return Err(RC_ZSTD);
-    }
-    Ok(GpuSequences {
-        counts,
-        offsets,
-        seqs,
-    })
+fn compress(input: &[u8]) -> Result<Vec<u8>, i32> {
+    use backend::{CHUNK_SIZE, MAX_MATCH, MIN_MATCH};
+
+    // The host supplies disjoint buffers with lengths validated for the device ABI.
+    backend::compress(
+        input,
+        |counts| unsafe {
+            gpuzstd_cuda_count_sequences(
+                input.as_ptr(),
+                input.len(),
+                CHUNK_SIZE,
+                MIN_MATCH,
+                MAX_MATCH,
+                counts.as_mut_ptr(),
+                counts.len() as u32,
+            )
+        },
+        |offsets, seqs| unsafe {
+            gpuzstd_cuda_write_sequences(
+                input.as_ptr(),
+                input.len(),
+                CHUNK_SIZE,
+                MIN_MATCH,
+                MAX_MATCH,
+                offsets.as_ptr(),
+                offsets.len() as u32,
+                seqs.as_mut_ptr(),
+                seqs.len() as u32,
+            )
+        },
+    )
 }
+
 #[cfg(not(gpuzstd_cuda_available))]
-fn gpu_sequences(_input: &[u8]) -> Result<GpuSequences, i32> {
-    Err(RC_GPU_UNAVAILABLE)
+fn compress(_input: &[u8]) -> Result<Vec<u8>, i32> {
+    Err(backend::RC_GPU_UNAVAILABLE)
 }
-unsafe fn compress_ffi(
+
+// Keep raw pointers in the plugin. On any error leave both output arguments untouched.
+unsafe fn run_ffi(
     src: *const u8,
     src_len: usize,
-    _level: i32,
     dst: *mut u8,
     dst_len: *mut usize,
+    operation: impl FnOnce(&[u8], usize) -> Result<Vec<u8>, i32>,
 ) -> i32 {
-    if src.is_null() || dst.is_null() || dst_len.is_null() {
+    if src.is_null() || dst.is_null() || dst_len.is_null() || src_len > isize::MAX as usize {
         return RC_INVALID;
     }
-    let src_slice = unsafe { slice::from_raw_parts(src, src_len) };
     let capacity = unsafe { *dst_len };
     if capacity == 0 {
         return RC_NO_SPACE;
     }
-    let encoded = match gpu_sequences(src_slice) {
-        Ok(sequences) => match zstd_frame::encode_frame(
-            src_slice,
-            CHUNK_SIZE as usize,
-            &sequences.counts,
-            &sequences.offsets,
-            &sequences.seqs,
-            false,
-        ) {
-            Ok(bytes) => bytes,
-            Err(_) => return RC_ZSTD,
-        },
+    let input = unsafe { slice::from_raw_parts(src, src_len) };
+    let output = match operation(input, capacity) {
+        Ok(bytes) if bytes.len() <= capacity => bytes,
+        Ok(_) => return RC_NO_SPACE,
         Err(rc) => return rc,
     };
-    if encoded.len() > capacity {
-        return RC_NO_SPACE;
-    }
     unsafe {
-        ptr::copy_nonoverlapping(encoded.as_ptr(), dst, encoded.len());
-        *dst_len = encoded.len();
+        ptr::copy_nonoverlapping(output.as_ptr(), dst, output.len());
+        *dst_len = output.len();
     }
     RC_OK
 }
-unsafe fn decompress_ffi(src: *const u8, src_len: usize, dst: *mut u8, dst_len: *mut usize) -> i32 {
-    if src.is_null() || dst.is_null() || dst_len.is_null() {
-        return RC_INVALID;
-    }
-    let src_slice = unsafe { slice::from_raw_parts(src, src_len) };
-    let capacity = unsafe { *dst_len };
-    if capacity == 0 {
-        return RC_NO_SPACE;
-    }
-    let decoded = match zstd_frame::decode_frame(src_slice) {
-        Ok(bytes) => bytes,
-        Err(_) => match zstd::decode_all(Cursor::new(src_slice)) {
-            Ok(bytes) => bytes,
-            Err(_) => return RC_ZSTD,
-        },
-    };
-    if decoded.len() > capacity {
-        return RC_NO_SPACE;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(decoded.as_ptr(), dst, decoded.len());
-        *dst_len = decoded.len();
-    }
-    RC_OK
-}
+
 /// Compress `src` into `dst` using the CUDA helper.
 ///
 /// # Safety
@@ -203,11 +108,11 @@ unsafe fn decompress_ffi(src: *const u8, src_len: usize, dst: *mut u8, dst_len: 
 pub unsafe extern "C" fn gpu_zstd_compress(
     src: *const u8,
     src_len: usize,
-    level: i32,
+    _level: i32,
     dst: *mut u8,
     dst_len: *mut usize,
 ) -> i32 {
-    unsafe { compress_ffi(src, src_len, level, dst, dst_len) }
+    unsafe { run_ffi(src, src_len, dst, dst_len, |input, _| compress(input)) }
 }
 /// Decompress `src` into `dst` using the CUDA helper.
 ///
@@ -221,11 +126,12 @@ pub unsafe extern "C" fn gpu_zstd_decompress(
     dst: *mut u8,
     dst_len: *mut usize,
 ) -> i32 {
-    unsafe { decompress_ffi(src, src_len, dst, dst_len) }
+    unsafe { run_ffi(src, src_len, dst, dst_len, backend::decompress) }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use backend::{RC_GPU_UNAVAILABLE, RC_ZSTD};
     use std::io::Cursor;
     fn lcg_payload(len: usize, mut seed: u64) -> Vec<u8> {
         let mut out = vec![0u8; len];

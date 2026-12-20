@@ -2554,7 +2554,7 @@ pub struct FeeAdmissionQuote {
     pub relay_leases: BTreeMap<AssetDefinitionId, FeeSponsorRelayLeaseCapacity>,
     /// Per-asset sponsor capacity snapshot, empty for authority payment.
     pub capacities: BTreeMap<AssetDefinitionId, FeeSponsorCapacity>,
-    /// Exact authority balance buckets observed for account-paid charges.
+    /// Authority balances available for fees after staking and funded fee reserves.
     ///
     /// Keys include global versus dataspace-restricted scope so queue
     /// reservations cannot overbook two components against the same bucket.
@@ -5103,8 +5103,8 @@ type FeeComponents<T> = arrayvec::ArrayVec<T, 2>;
 struct AuthorityFeeBucket {
     asset: AssetId,
     kinds: FeeComponents<FeeChargeKind>,
-    // The aggregate requirement during resolution, then the balance observed
-    // after checking that requirement in canonical AssetId order.
+    // The aggregate requirement during resolution, then the spendable balance
+    // after deducting reserves and checking in canonical AssetId order.
     amount: Quantity,
 }
 
@@ -5227,36 +5227,52 @@ fn evaluate_nexus_fee_admission_payload(
                     private_fee_scope,
                     charge,
                 )?;
-                let bucket = match authority_buckets
+                if let Some(bucket) = authority_buckets
                     .iter_mut()
                     .find(|bucket| bucket.asset == payer_asset)
                 {
-                    Some(bucket) => bucket,
-                    None => {
-                        authority_buckets.push(AuthorityFeeBucket {
-                            asset: payer_asset,
-                            kinds: FeeComponents::new(),
-                            amount: Quantity::zero(),
-                        });
-                        authority_buckets
-                            .last_mut()
-                            .expect("just inserted a fee bucket")
-                    }
-                };
-                bucket.amount =
-                    checked_quantity_add(&bucket.amount, &charge.max_bound, "authority charge")?;
-                bucket.kinds.push(charge.kind);
+                    bucket.amount = checked_quantity_add(
+                        &bucket.amount,
+                        &charge.max_bound,
+                        "authority charge",
+                    )?;
+                    bucket.kinds.push(charge.kind);
+                } else {
+                    authority_buckets.push(AuthorityFeeBucket {
+                        asset: payer_asset,
+                        kinds: FeeComponents::from_iter([charge.kind]),
+                        amount: charge.max_bound.clone(),
+                    });
+                }
             }
-            // As with a sorted map, resolve every component before testing
-            // balances and report the least insufficient asset first.
+            // Resolve every charge before reporting the least insufficient asset.
+            // Components sharing a balance also share one custody reserve.
             authority_buckets.sort_unstable_by(|a, b| a.asset.cmp(&b.asset));
             for bucket in &mut authority_buckets {
                 let payer_asset = &bucket.asset;
                 let required = &bucket.amount;
-                let available = world
+                let reserved = crate::smartcontracts::isi::staking::public_lane_reserve_floor(
+                    world,
+                    payer_asset,
+                )
+                .map_err(|error| {
+                    error.map_rejection(|reason| {
+                        NexusFeeAdmissionError::ConfigInvalid(reason.to_string())
+                    })
+                })?;
+                let balance = world
                     .assets()
                     .get(payer_asset)
                     .map_or_else(Quantity::zero, |balance| balance.as_ref().clone());
+                let available = if reserved.is_zero() {
+                    balance
+                } else {
+                    balance.checked_sub(&reserved).map_err(|_| {
+                        NexusFeeAdmissionError::ConfigInvalid(format!(
+                            "fee balance `{payer_asset}` cannot cover its custody reserves"
+                        ))
+                    })?
+                };
                 if &available < required {
                     return Err(NexusFeeAdmissionError::rejected(
                         FeeRejectionCode::AuthorityPayerInsufficient,
@@ -7044,6 +7060,14 @@ impl Executor {
                 index,
                 true,
             );
+            state_transaction.direct_orderbook_ack =
+                crate::smartcontracts::isi::sorafs_orderbook::capture_delivery_ack(
+                    state_transaction,
+                    transaction,
+                    isi,
+                    index,
+                    true,
+                )?;
             let lifecycle_origin =
                 state_transaction.direct_trigger_lifecycle_origin(transaction, isi, index, true);
             let result = state_transaction.with_trigger_lifecycle_origin(
@@ -7076,6 +7100,7 @@ impl Executor {
             state_transaction.current_direct_sorafs_admission_initialization = false;
             state_transaction.current_direct_final_promotion_operation_origin = None;
             state_transaction.current_direct_musubi_pin_outbox_origin = None;
+            state_transaction.direct_orderbook_ack = None;
             result?;
         }
         // 4) Charge gas fees when configured and the transaction specified a gas asset.
@@ -7242,6 +7267,7 @@ impl Executor {
         state_transaction.current_direct_stream_token_gateway_instruction_index = None;
         state_transaction.current_direct_stream_token_reputation_payload = None;
         state_transaction.current_direct_reputation_policy_origin = None;
+        state_transaction.direct_orderbook_ack = None;
         state_transaction.current_direct_musubi_pin_outbox_origin = None;
         let resolved = Self::resolve_contract_invocation(state_transaction, call, ivm_cache)?;
         Self::execute_resolved_contract_invocation(
@@ -7282,6 +7308,7 @@ impl Executor {
         state_transaction.current_direct_stream_token_gateway_instruction_index = None;
         state_transaction.current_direct_stream_token_reputation_payload = None;
         state_transaction.current_direct_reputation_policy_origin = None;
+        state_transaction.direct_orderbook_ack = None;
         state_transaction.current_direct_musubi_pin_outbox_origin = None;
         root_scope::ensure_contract_scope(state_transaction, &call.contract_address)?;
         let ResolvedContractInvocation {
@@ -7814,6 +7841,7 @@ impl Executor {
             .ensure_execution_ready()
             .map_err(crate::execution_attempt::ExecutionAttemptError::Deferred)?;
         let result = self.execute_transaction_body(state_transaction, authority, input, ivm_cache);
+        state_transaction.direct_payment_id = None;
         state_transaction.clear_sccp_forgery_source();
         // The self-claim marker belongs to the signed body only, never to later callbacks.
         state_transaction.sccp_exempt_self_claim = None;
@@ -7916,6 +7944,10 @@ impl Executor {
             transaction.hash()
         };
         state_transaction.current_tx_hash = Some(tx_hash);
+        state_transaction.direct_payment_id =
+            settlement_replay::direct_payment(state_transaction, transaction)
+                .filter(|_| state_transaction.current_network_entrypoint_hash == Some(call_hash))
+                .map(|payment| payment.settlement_id().clone());
         let fee_subject = FeeQuoteSubject::Execution(input);
         let tx_bytes_len = fee_subject.metered_bytes().map_err(|err| {
             if generic_carrier {
@@ -8335,6 +8367,7 @@ impl Executor {
                                 )?;
                             state_transaction.current_direct_final_promotion_operation_origin =
                                 None;
+                            state_transaction.direct_orderbook_ack = None;
                             state_transaction.current_direct_musubi_pin_outbox_origin = None;
                             state_transaction.arm_direct_privacy_instruction_v1(
                                 transaction,
@@ -8379,6 +8412,7 @@ impl Executor {
                                 .current_direct_stream_token_gateway_instruction_index = None;
                             state_transaction.current_direct_final_promotion_operation_origin =
                                 None;
+                            state_transaction.direct_orderbook_ack = None;
                             state_transaction.current_direct_musubi_pin_outbox_origin = None;
                             result?;
                         }
@@ -8393,6 +8427,7 @@ impl Executor {
                                 .current_direct_stream_token_gateway_instruction_index = None;
                             state_transaction.current_direct_final_promotion_operation_origin =
                                 None;
+                            state_transaction.direct_orderbook_ack = None;
                             state_transaction.current_direct_musubi_pin_outbox_origin = None;
                             let remaining = state_transaction
                                 .batch_contract_call_gas_limit(gas_limit, gas_used);
@@ -9084,7 +9119,7 @@ impl Executor {
             crate::runtime::resolve_executing(state_transaction, instruction)
                 .map_err(ValidationFail::InstructionFailed)?;
         }
-        root_scope::ensure_instruction_scope(instruction, state_transaction)?;
+        root_scope::ensure_instruction_scope(instruction, authority, state_transaction)?;
         ensure_contract_deployment_permission_mutation_allowed(
             state_transaction,
             authority,

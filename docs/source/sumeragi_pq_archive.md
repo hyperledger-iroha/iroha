@@ -169,26 +169,48 @@ upgrade. Commissioning the publisher cannot trigger that upgrade.
 
 #### Recovery prerequisites
 
-This is a **recovery path for an already adopted ledger**. Let A be the last
-height executed by the predecessor release. A is the ratified adoption
-checkpoint. H, the later voting upgrade, is pinned separately. The operator
-must already have all of the following.
+This is a **recovery path for an already adopted ledger**. F is the
+ratified foundation checkpoint. A is the last block with the predecessor
+encoding. H is the final BLS voting height. The three satisfy
+`2 ≤ F < A < H`. The operator needs all of the following.
 
 - The original authority, chain ID and genesis header hash in the node
   configuration, with no replacement `genesis.file`. Select Strict Kura
   startup and enable authenticated snapshot restoration. Configure both the
-  exact height and block hash of A in `snapshot.upgrade_checkpoint`.
+  exact height and block hash of F in `snapshot.upgrade_checkpoint`. Keep
+  this anchor unchanged across the encoding and voting transitions.
 - An intact Kura store with the full original frames through A and the
   current-format certified blocks after A. Supply a signed current-format
   keyed State snapshot at S greater than A, containing the matching
-  ratified adoption anchor. Kura must retain the certified successor S+1.
+  ratified adoption anchor at F. Kura must retain the certified successor S+1.
   The earliest possible recovery requires **two already certified
   current-format blocks at A+1 and A+2**, plus the A+1 snapshot.
 - The bounded offline proof files at every height 1 through A on each
-  restoring node. The publisher additionally needs every height through
-  H−1. Keep current-format proofs above A in their original format.
+  restoring node. Keep every full current body above A in its original format.
+- A separately commissioned canonical `TairaEncodingBoundaryV1` at
+  `pq-finality/taira-encoding.norito`, outside `pq-finality/taira-history/`.
+  It binds the network and F to both block hashes and execution results
+  at A and A+1. A missing file, a substituted anchor or an incomplete
+  export stops recovery. Neither the directory length nor H selects A.
 
-The Strict audit compares H1 byte for byte with the original store. At each
+To prepare the pin offline, [export the predecessor proofs](stock_replay.md#check-the-original-taira-archive)
+through A. Place the unchanged full proof for A+1 in a different directory
+under its decimal height followed by `.norito`. Obtain all heights, block
+hashes and execution results independently from the reviewed transition.
+The output must be a new file outside live storage.
+
+```sh
+cargo run --locked -p iroha_adoption_import --bin taira-verify-history -- \
+  "$ARCHIVE_DIR" "$A" "$A_BLOCK_HEX" "$A_RESULT_HEX" \
+  --encoding-boundary "$F" "$F_BLOCK_HEX" "$CURRENT_DIR" \
+  "$FIRST_CURRENT_BLOCK_HEX" "$FIRST_CURRENT_RESULT_HEX" "$NEW_PIN_FILE"
+```
+
+The tool verifies the prefix through A and the first current successor
+before writing the pin. Its printed World root still refers to A−1.
+Verify the signed snapshot and published root at S independently.
+
+The Strict audit compares genesis byte for byte with the original store. At each
 later predecessor height it compares the signed proposal and executed bytes,
 header, result preimage and availability to the original frame. It checks
 the independently exported QC against the authenticated committee, then
@@ -197,7 +219,7 @@ predecessor and successor. The cold State reconstruction must reproduce the
 root certified by S+1. A missing source, a different boundary, a substitute
 snapshot or an attempt to replay from height one stops recovery.
 
-The first post-adoption certificates and snapshot need a separately
+The first current-format certificates and snapshot need a separately
 qualified transition. This code cannot produce them from a predecessor
 store alone. Historical transactions remain opaque to current transaction
 queries. Existing restrictions on isolated FASTPQ replay below the
@@ -210,18 +232,23 @@ the original genesis authority and this node's new ML-DSA-65 validator key.
 Authenticate each execution and witness enrollment independently. Verify
 the final BLS height H, the certified result at H and the ordered H+1
 validator roster against the original chain. Supply these to
-`iroha-stock taira-policy`. Install its `taira-pins.norito` under
-`pq-finality/`. This canonical Norito tuple contains the complete canonical
-H1 `SumeragiFinalityProof` bytes, network ID, chain string, H as a u64, result as 32
+`iroha-stock taira-policy --encoding-boundary /path/to/taira-encoding.norito`.
+Use the independently authenticated encoding pins already installed as
+`pq-finality/taira-encoding.norito`. The wallet policy includes the same
+foundation checkpoint, the last archived block A and the first current
+block A+1 with their respective results. Install the generated
+`taira-pins.norito` under `pq-finality/`. This canonical Norito tuple
+contains the complete canonical
+genesis `SumeragiFinalityProof` bytes, network ID, chain string, H as a u64, result as 32
 bytes, ordered execution keys and ordered (native, witness) key pairs.
 Mixed enrollment and pin profiles fail closed. The Taira migration uses
 a static `transitions.norito` of type `BTreeMap<u64, Vec<PublicKey>>`
 with execution keys at heights strictly above H. Live PQ assignments
 apply only to native Global deployments.
 
-Stage canonical proofs from 1 through H−1 in the private directory
+Stage canonical proofs from 1 through A in the private directory
 `pq-finality/taira-history/`, one decimal height per file, beginning with
-`1.norito` and `2.norito`. The first file must match the pinned H1 proof
+`1.norito` and `2.norito`. The first file must match the pinned genesis proof
 exactly. The offline adoption exporter must preserve the original signed
 proposal and executed bytes, and encode the same QC in the current format.
 The daemon performs no legacy format conversion and never fills gaps from
@@ -232,8 +259,8 @@ current QC framing.
 Native recovery must already have succeeded with the original State and
 durable Kura hash journal. The publisher verifies every archived header
 against both local indexes and verifies the contiguous native decisions.
-At H and later the publisher also requires current-format executed blocks
-authenticated by the local execution tip. Staging proofs alone cannot
+Starting at A+1 the publisher requires current-format executed blocks
+authenticated by the local execution tip. A+1 may precede H. Staging proofs alone cannot
 bootstrap the node, restore ledger balances or certify the voting upgrade.
 
 The daemon exports heights 2 through H as canonical
@@ -241,7 +268,8 @@ The daemon exports heights 2 through H as canonical
 without signing, voting or polling mirrors. Start the reader with
 `SumeragiPqVerifierV1::new_taira_archive` and `verify_genesis`. Use
 `PqArchivedDecisionV1::read_taira_native` followed by `verify_taira_archive_step`
-for heights 2 through H−1. Use `verify` at H with no new keys and an empty vote list.
+for heights 2 through A. For heights A+1 through H, pass the complete
+current proof to `verify` with no new keys and an empty vote list.
 A historical proof cannot authorize a race or payment. At H the authenticated successor roster
 must exactly match the enrolled seat order. Starting at H+1, each decision
 requires both native and execution ML-DSA-65 quorums and uses the regular

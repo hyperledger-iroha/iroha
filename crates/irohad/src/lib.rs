@@ -23,5 +23,8 @@ use iroha_model_base::peer::PeerId;
 pub use runtime_credential::RuntimeCredentialErrorV1;
 include!("main.rs");
 
+#[cfg(feature = "test-network-disposable-broker")]
+pub use amx_relay::crash::install_test_amx_crash;
+
 #[cfg(all(test, feature = "daemon"))]
 mod frame_test_support;

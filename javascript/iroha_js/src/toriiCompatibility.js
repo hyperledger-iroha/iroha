@@ -1,6 +1,5 @@
 /**
- * Node-capability normalization and transaction data-model compatibility
- * probing for the Node Torii client.
+ * Shared node capability validation and the Node client's data model probe.
  *
  * This module is implementation-internal: the public error continues to be
  * re-exported from `toriiClient.js`, while ToriiClient retains ownership of
@@ -15,6 +14,8 @@ import {
 
 /** Maximum decoded JSON bytes accepted from the node-capabilities endpoint. */
 export const NODE_CAPABILITIES_JSON_MAX_BYTES = 1024 * 1024;
+/** Identify the integer version fields even when JSON decoding fails before normalization. */
+export const NODE_CAPABILITIES_JSON_CONTEXT = "node capabilities response (abi_version and data_model_version)";
 
 const EXPECTED_DATA_MODEL_VERSION = 5;
 const MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
@@ -85,22 +86,31 @@ export function ensureNodeDataModelCompatibility(state, fetchCapabilities) {
   return promise;
 }
 
+/** Check the two positive integer fields of Torii's NodeCapabilitiesResponse before use. */
+export function validateNodeCapabilityVersions(payload) {
+  const record = ensureRecord(payload, "node capabilities response");
+  for (const [field, maximum] of [["abi_version", 0xffff], ["data_model_version", 0xffff_ffff]]) {
+    const value = record[field];
+    if (!Number.isInteger(value) || value <= 0 || value > maximum) {
+      const name = `node capabilities response.${field}`;
+      throw createValidationError(
+        ValidationErrorCode.INVALID_NUMERIC,
+        `${name} must be an integer between 1 and ${maximum}`,
+        name,
+      );
+    }
+  }
+  return record;
+}
+
 /** Normalize the canonical `/v1/node/capabilities` response. */
 export function normalizeNodeCapabilitiesResponse(payload) {
-  const record = ensureRecord(payload, "node capabilities response");
+  const record = validateNodeCapabilityVersions(payload);
   const cryptoRecord = ensureRecord(record.crypto ?? {}, "node capabilities response.crypto");
   const curvesRecord = cryptoRecord.curves ?? {};
   return {
-    abiVersion: normalizeUnsignedInteger(
-      record.abi_version,
-      "node capabilities response.abi_version",
-      { allowZero: false },
-    ),
-    dataModelVersion: normalizeUnsignedInteger(
-      record.data_model_version,
-      "node capabilities response.data_model_version",
-      { allowZero: false },
-    ),
+    abiVersion: record.abi_version,
+    dataModelVersion: record.data_model_version,
     crypto: {
       sm: normalizeNodeSmCapabilities(cryptoRecord.sm, "node capabilities response.crypto.sm"),
       curves: normalizeNodeCurveCapabilities(

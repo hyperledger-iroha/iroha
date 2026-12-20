@@ -8,8 +8,13 @@ const SETTLED: u64 = CHECKPOINT + 2;
 // Fetch one scoped proof from the restarted node as an ordinary reader.
 // No operator subscription, account, observer, client key or proxy is used.
 // Treat the bounded bytes as untrusted until the independent witness checks.
-async fn public_row(network: &Network, id: &str, height: u64) -> Result<PathBuf> {
-    let origin = network.peers()[3].torii_url();
+pub(in super::super) async fn public_row(
+    network: &Network,
+    peer: &NetworkPeer,
+    id: &str,
+    height: u64,
+) -> Result<PathBuf> {
+    let origin = peer.torii_url();
     let mut response = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -178,7 +183,7 @@ async fn execute(
     deployment.replicate(review, review).await?;
     // A cold restart can outlast the consent window. The new block did
     // not touch this session, so automatic change retention is insufficient.
-    let row = Box::pin(public_row(network, &id, review)).await?;
+    let row = Box::pin(public_row(network, &network.peers()[3], &id, review)).await?;
     deployment.publish_observation(review, &id, RowSource::Public(&row))?;
     let before = archive(
         deployment,
@@ -197,8 +202,7 @@ async fn execute(
         network,
         relay,
         wallet,
-        &pins,
-        None,
+        approval::Evidence::Commissioned(&pins),
         approval::Request {
             source,
             outcome: expected
@@ -230,7 +234,7 @@ async fn execute(
     deployment.publish_observation(execution, &id, RowSource::Retained)?;
     let hash = tx.hash_as_entrypoint();
     let hash_hex = hex::encode(hash.as_ref());
-    deployment.issue_receipt(execution, &id, &hash_hex)?;
+    deployment.issue_receipt(execution, &id, &hash_hex, false)?;
     let after = archive(
         deployment,
         exchange,
@@ -310,7 +314,7 @@ pub(super) fn archive(
         }
         successors.extend(page.successors);
         let file = format!("history-{h}.norito");
-        if phase == "approval" || through == FIRST || h == through {
+        if phase == "approval" || through == *deployment.interval.start() || h == through {
             exchange.write_atomic(&file, &bytes, PublishMode::CreateNew)?;
         } else {
             ensure!(

@@ -34,11 +34,11 @@ iroha app sorafs toolkit compile \
 
 # Produce a CAR archive plus chunk plan for deterministic pinning
 sorafs_cli car pack \
-  --input fixtures/site.tar.gz \
-  --chunker-handle sorafs.sf1@1.0.0 \
-  --car-out artifacts/site.car \
-  --plan-out artifacts/site.chunk_plan.json \
-  --summary-out artifacts/site.car.json
+  --input=fixtures/site.tar.gz \
+  --chunker-handle=sorafs.sf1@1.0.0 \
+  --car-out=artifacts/site.car \
+  --plan-out=artifacts/site.chunk_plan.json \
+  --summary-out=artifacts/site.car.json
 ```
 
 The CLI writes pretty JSON summaries by default and mirrors the same payload
@@ -47,24 +47,31 @@ them into the manifest builder without parsing CAR bytes directly.
 
 ## 3. Build, sign, and submit a manifest
 
+Set `RETENTION_EPOCH` to the reviewed positive retention deadline in Unix seconds.
+Reuse that exact value when reproducing an artifact. Native registration requires
+it to be later than the finalized submission time plus 24 hours; allow additional
+time for submission and finality.
+
 ```bash
 # Build a manifest from the CAR summary and chunk plan
 sorafs_cli manifest build \
-  --summary artifacts/site.car.json \
-  --chunk-plan artifacts/site.chunk_plan.json \
-  --pin-min-replicas 3 \
-  --pin-storage-class warm \
-  --manifest-out artifacts/site.manifest.to \
-  --manifest-json-out artifacts/site.manifest.json
+  --pin-retention-epoch="${RETENTION_EPOCH:?set the reviewed Unix-seconds deadline}" \
+  --summary=artifacts/site.car.json \
+  --chunk-plan=artifacts/site.chunk_plan.json \
+  --pin-min-replicas=3 \
+  --pin-storage-class=warm \
+  --manifest-out=artifacts/site.manifest.to \
+  --manifest-json-out=artifacts/site.manifest.json
 
 # Submit the manifest to a Torii gateway
 sorafs_cli manifest submit \
-  --manifest artifacts/site.manifest.to \
-  --chunk-plan artifacts/site.chunk_plan.json \
-  --torii-url https://gateway.local:8080 \
-  --authority <i105-account-id> \
-  --private-key ed25519:0123...cafe \
-  --summary-out artifacts/site.submit.summary.json
+  --manifest=artifacts/site.manifest.to \
+  --chunk-plan=artifacts/site.chunk_plan.json \
+  --torii-url=https://gateway.local:8080 \
+  --network-id="$IROHA_NETWORK_ID" \
+  --authority="$IROHA_AUTHORITY" \
+  --private-key-file="$IROHA_PRIVATE_KEY_FILE" \
+  --summary-out=artifacts/site.submit.summary.json
 ```
 
 See `specs/sorafs_cli.md` for a detailed breakdown of flags, chunker
@@ -75,18 +82,18 @@ handles, and signature handling.
 ```bash
 # Fetch PoR samples from a gateway and emit aggregated metrics
 sorafs_cli proof stream \
-  --manifest artifacts/site.manifest.to \
-  --gateway-url https://gateway.local/v1/sorafs/proof/stream \
-  --provider-id provider::alpha \
-  --samples 64 \
-  --stream-token "$(cat stream.token)" \
-  --summary-out artifacts/site.proof_stream.json
+  --manifest=artifacts/site.manifest.to \
+  --gateway-url=https://gateway.local/v1/sorafs/proof/stream \
+  --provider-id-hex="$SORAFS_PROVIDER_ID_HEX" \
+  --samples=64 \
+  --bearer-token-env=SORAFS_PROOF_BEARER_TOKEN \
+  --summary-out=artifacts/site.proof_stream.json
 
 # Rebuild the PoR store locally to ensure CAR contents match the manifest
 sorafs_cli proof verify \
-  --manifest artifacts/site.manifest.to \
-  --car artifacts/site.car \
-  --summary-out artifacts/site.proof_verify.json
+  --manifest=artifacts/site.manifest.to \
+  --car=artifacts/site.car \
+  --summary-out=artifacts/site.proof_verify.json
 ```
 
 The streaming summary exposes success/failure counts, latency quantiles, and a

@@ -221,6 +221,7 @@ fn run_handoff() -> Result<()> {
     run(Options::try_parse_from(args)?.command)?;
     let path = output.join("policy.norito");
     let installed = policy(&path)?;
+    check_renewal(&root, &path, &installed)?;
     assert_eq!(installed.initial_keys, public(&initial));
     assert!(
         selected
@@ -242,6 +243,67 @@ fn run_handoff() -> Result<()> {
         let page = served.read(format!("history-{height}.stock"), FRAME_LIMIT + 8)?;
         assert_eq!(wallet.advance(&page[8..], 9)?, height);
     }
+    Ok(())
+}
+
+// Keep the old and new intervals independently anchored to the original
+// seven validators even though the successor has four new witnesses.
+fn check_renewal(
+    root: &PrivateDirectory,
+    path: &Path,
+    installed: &StockDeploymentPolicyV1,
+) -> Result<()> {
+    let StockDeploymentPolicyV1::Strict(pins) = installed else {
+        return Err(eyre!("expected strict PQ handoff"));
+    };
+    let mut prior = pins.clone();
+    prior.first = 2;
+    prior.last = 8;
+    prior.witnesses = prior
+        .initial
+        .iter()
+        .enumerate()
+        .map(|(i, seat)| {
+            (
+                seat.public_key.clone(),
+                key(190 + i as u8).public_key().clone(),
+            )
+        })
+        .collect();
+    let original = norito::encode_canonical(&prior)?;
+    immutable(root, "previous.norito", &original)?;
+    run(Options::try_parse_from([
+        "iroha-stock",
+        "verify-renewal",
+        "--network-id",
+        &pins.network.to_string(),
+        "--previous",
+        &root.path().join("previous.norito").display().to_string(),
+        "--policy",
+        &path.display().to_string(),
+    ])?
+    .command)?;
+    let next = installed.encode_frame()?;
+    assert!(renewal::check(&next, &original, pins.network).is_err());
+    assert!(renewal::check(&original, &original, pins.network).is_err());
+    for last in [7, 9, u64::MAX] {
+        let mut altered = prior.clone();
+        altered.last = last;
+        assert!(renewal::check(&norito::encode_canonical(&altered)?, &next, pins.network).is_err());
+    }
+    let reject = |candidate: &StockFinalityPolicyV1| -> Result<()> {
+        let changed = norito::encode_canonical(candidate)?;
+        // Both policies are valid independently, but belong to different deployments.
+        decode_policy(&changed)?.checked_parts()?;
+        assert!(renewal::check(&original, &changed, pins.network).is_err());
+        Ok(())
+    };
+    let mut alternate = pins.clone();
+    alternate.initial_keys.swap(0, 1);
+    reject(&alternate)?;
+    let mut changed = pins.clone();
+    changed.schema = StockStatePolicyV1::Keyed([0x6c; 32]);
+    reject(&changed)?;
     Ok(())
 }
 

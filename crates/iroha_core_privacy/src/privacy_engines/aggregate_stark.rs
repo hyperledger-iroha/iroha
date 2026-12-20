@@ -9694,6 +9694,102 @@ mod tests {
         }
     }
     #[test]
+    fn zk_x509_weighted_paths_count_original_indices_at_both_terminal_depths() {
+        // Exercise the query relation alone. All descendants of the chosen
+        // terminal coordinate form one coset, so the two full-depth paths
+        // can be checked exhaustively without building unrelated subtrees.
+        for log in [16_u8, 22] {
+            let parameters = AggregateStarkParametersV1 {
+                terminal_degree_bound: 143,
+                fri_commitment_layout: AggregateFriCommitmentLayoutV1::Paired,
+                minimum_trace_log2: log - 3,
+                maximum_trace_log2: log - 3,
+                ..release_fri_parameters_v1()
+            };
+            let layout = AggregateProofLayoutV1::new(
+                parameters,
+                vec![AggregateTraceGroupLayoutV1 {
+                    native_trace_log2: log - 3,
+                    segment_instances: 1,
+                    base_width: 1,
+                    aux_width: 1,
+                }],
+            )
+            .unwrap();
+            let stride = parameters.terminal_size().unwrap();
+            assert_eq!(stride, 1024);
+            let target = stride - 7;
+            let count = layout.common_lde_size() / stride;
+            let root = goldilocks_primitive_root_v1(log).unwrap();
+            let mut shift = F(GOLDILOCKS_GENERATOR_V1).mul(root.pow(target as u128));
+            let mut step = root.pow(stride as u128);
+            let mut word = (0..count)
+                .map(|i| E::canonical([i as u64, 11, 13, 17]).unwrap())
+                .collect::<Vec<_>>();
+            let mut expected = word.clone();
+            expected[0] = expected[0].add(E::ONE);
+            // Track the numerators of the dyadic weights. A failed path
+            // never revives when a later layer agrees again.
+            let mut weights = vec![1_usize; count];
+            weights[0] = 0;
+            let mut layers = Vec::new();
+            let mut betas = Vec::new();
+            while word.len() > 1 {
+                let beta = E::canonical([word.len() as u64, 19, 23, 29]).unwrap();
+                let mut next = fold_fri_layer_v1(&word, beta, shift, step).unwrap();
+                let half = next.len();
+                for i in 0..half {
+                    weights[i] += weights[i + half];
+                }
+                weights.truncate(half);
+                if half >= 4 {
+                    // Kill all paths through a single changed intermediate
+                    // value, including both siblings when they still survive.
+                    next[half - 1] = next[half - 1].add(E::ONE);
+                    weights[half - 1] = 0;
+                }
+                layers.push(word);
+                betas.push(beta);
+                word = next;
+                shift = shift.mul(shift);
+                step = step.mul(step);
+            }
+            let terminal = vec![word[0]; stride];
+            let mut accepted = 0;
+            for (i, base) in expected.into_iter().enumerate() {
+                let query = AggregateFriLaneQueryV1 {
+                    rounds: layers
+                        .iter()
+                        .map(|layer| {
+                            let half = layer.len() / 2;
+                            let low = i % half;
+                            AggregateFriRoundOpeningV1 {
+                                low: layer[low].coefficients().map(F::value),
+                                high: layer[low + half].coefficients().map(F::value),
+                            }
+                        })
+                        .collect(),
+                };
+                match verify_fri_query_v1(
+                    target + stride * i,
+                    base,
+                    parameters,
+                    &layout,
+                    &query,
+                    &betas,
+                    &terminal,
+                ) {
+                    Ok(()) => accepted += 1,
+                    Err(AggregateStarkErrorV1::FriOpening) => {}
+                    Err(error) => panic!("unexpected query failure {error:?}"),
+                }
+            }
+            assert!(accepted > 0 && accepted < count);
+            assert_eq!(weights, [accepted]);
+        }
+    }
+
+    #[test]
     fn streaming_fri_replay_rejects_material_and_query_substitution() {
         let layout = layout();
         let root =

@@ -40,20 +40,24 @@ impl MainResidueMixV1 {
         }
         self.pending += 1;
         if self.pending == TERMS_PER_BLOCK_V1 {
-            self.flush_v1();
+            self.reduce_block_v1();
+            zeroize_words_v1(&mut self.sums);
+            zeroize_words_v1(&mut self.carries);
+            self.pending = 0;
         }
     }
 
     /// Reduce the last public block and return the exact field mixture.
     pub(super) fn finish_v1(mut self) -> E {
-        self.flush_v1();
+        if self.pending != 0 {
+            self.reduce_block_v1();
+        }
+        // Consuming self runs Drop immediately after copying out the result.
+        // The final partial block needs no additional clear for reuse.
         self.result
     }
 
-    fn flush_v1(&mut self) {
-        if self.pending == 0 {
-            return;
-        }
+    fn reduce_block_v1(&mut self) {
         let coefficients = core::array::from_fn(|lane| {
             // At most 1023 carries are possible in a public 1024-term block,
             // so this correction is a canonical field element below 2^42.
@@ -62,9 +66,6 @@ impl MainResidueMixV1 {
         self.result = self
             .result
             .add(E::from_coefficients(coefficients).expect("canonical field reduction"));
-        zeroize_words_v1(&mut self.sums);
-        zeroize_words_v1(&mut self.carries);
-        self.pending = 0;
     }
 }
 

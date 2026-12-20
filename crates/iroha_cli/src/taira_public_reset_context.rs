@@ -431,7 +431,7 @@ fn derive_runtime_parts(
         service_sha256: file_hash("service.json")?,
         bundle_payload_sha256: file_hash("payloads/bundle.bin")?,
         bundle_manifest_sha256: file_hash("manifests/bundle.to")?,
-        guest_manifest_sha256: file_hash("manifests/aarch64.to")?,
+        guest_manifest_sha256: file_hash("manifests/x86_64.to")?,
         discovery_document_sha256: file_hash("payloads/discovery/index.json")?,
         discovery_manifest_sha256: file_hash("manifests/discovery.to")?,
     });

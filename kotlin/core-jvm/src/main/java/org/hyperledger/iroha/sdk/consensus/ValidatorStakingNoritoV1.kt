@@ -15,6 +15,7 @@ import org.hyperledger.iroha.sdk.norito.NoritoHeader
 /** Typed consumer view of the first-release validator and staking Norito records. */
 object ValidatorStakingNoritoV1 {
     private const val FLAGS = NoritoHeader.COMPACT_LEN
+    private const val XOR_SCALE = 9L
 
     /** Immutable raw payload for cryptographic values with a separately defined codec. */
     class Bytes(value: ByteArray) {
@@ -313,7 +314,7 @@ object ValidatorStakingNoritoV1 {
                 !definition.contentEquals(RETIRED_SYNTHETIC_XOR)) {
                 "invalid or retired synthetic XOR asset definition"
             }
-            require(assetScale == 9L && minSelfBond.mantissa.signum() > 0 &&
+            require(assetScale == XOR_SCALE && minSelfBond.mantissa.signum() > 0 &&
                 minNominationBond.mantissa.signum() > 0 &&
                 minSelfBond.scale <= assetScale && minNominationBond.scale <= assetScale &&
                 maxValidators in 4L..31L && (maxValidators - 1) % 3 == 0L &&
@@ -685,7 +686,7 @@ object ValidatorStakingNoritoV1 {
         }
     }
 
-    /** Signed exact source, destination, quantity and retained-state staking plan. */
+    /** Signed global XOR transfer with at most nine decimal places and its custody precondition. */
     class MonetaryPlan private constructor(payload: ByteArray) : Record(payload, 6) {
         val networkScope: NetworkId?
         val validUntilHeight: Long = u64(1)
@@ -704,12 +705,12 @@ object ValidatorStakingNoritoV1 {
                 1L -> NetworkId.fromBytes(scope.second)
                 else -> throw IllegalArgumentException("unknown staking monetary scope")
             }
-            require(validUntilHeight != 0L && amount.mantissa.signum() > 0) {
+            require(validUntilHeight != 0L && amount.mantissa.signum() > 0 && amount.scale <= XOR_SCALE) {
                 "invalid staking monetary plan"
             }
             require(sourceAsset.definition == destinationAsset.definition &&
-                sourceAsset.scopeDataspace == destinationAsset.scopeDataspace) {
-                "staking transfer changes asset definition or scope"
+                sourceAsset.scopeDataspace == null && destinationAsset.scopeDataspace == null) {
+                "staking transfer requires global balances of the same asset definition"
             }
         }
 
@@ -718,7 +719,7 @@ object ValidatorStakingNoritoV1 {
         }
     }
 
-    /** Independently accrued fee reward payment bound to its custody and receipt sequence.
+    /** Fee reward payment bound to its custody and the original beneficiary's claim sequence.
      * Native execution authenticates beneficiary ownership and the signing recipient.
      */
     class FeeRewardClaim private constructor(payload: ByteArray) : Record(payload, 7) {
@@ -732,7 +733,7 @@ object ValidatorStakingNoritoV1 {
 
         init {
             require(lifecycleSeal.bytes().any { it.toInt() != 0 } &&
-                beneficiaryId.bytes().isNotEmpty() && amount.mantissa.signum() > 0 &&
+                beneficiaryId.bytes().isNotEmpty() && amount.mantissa.signum() > 0 && amount.scale <= XOR_SCALE &&
                 sourceAsset.scopeDataspace == null && destinationAsset.scopeDataspace == null &&
                 sourceAsset.definition == destinationAsset.definition) {
                 "invalid fee reward claim custody or amount"

@@ -11,6 +11,7 @@ use crate::{
     execution_attempt::ExecutionAttemptError as Attempt,
     kura::Kura,
     state::{IsolatedReplayStateError, LaneLifecycleError, World, WorldConstructionError},
+    sumeragi::pq_beacon::ReplaySources,
 };
 use iroha_config::parameters::actual as config;
 use iroha_data_model::Registrable as _;
@@ -29,6 +30,9 @@ pub enum NativeReplaySeedError {
     /// A restored-State seed requires a State restored at a positive height.
     #[error("restored replay seed requires a State restored from a snapshot")]
     NotRestored,
+    /// Original public evidence directory ownership changed during startup.
+    #[error("cannot retain public PQ beacon sources: {0}")]
+    BeaconSource(#[from] io::Error),
 }
 
 /// Original pre-genesis input identity and public policy snapshots.
@@ -37,6 +41,7 @@ pub enum NativeReplaySeedError {
 /// are retained. Live source Kura is used only by canonical readers.
 pub struct NativeReplaySeed {
     source: Arc<Kura>,
+    beacon: Option<ReplaySources>,
     budget: iroha_allocation::AllocationBudget,
     chain: iroha_model_base::chain::ChainId,
     network: iroha_data_model::NetworkId,
@@ -60,7 +65,7 @@ impl NativeReplaySeed {
     /// this exact configured security identity. No current World is copied.
     ///
     /// # Errors
-    /// A nonempty/restored State or original State-view refusal.
+    /// A nonempty/restored State, original State-view refusal or stale public beacon source.
     pub fn capture(
         state: &State,
         kura_config: config::Kura,
@@ -75,7 +80,7 @@ impl NativeReplaySeed {
             return Err(NativeReplaySeedError::NotEmpty);
         }
         drop(view);
-        Ok(Self::from_state(
+        Self::from_state(
             state,
             kura_config,
             genesis_account,
@@ -83,7 +88,7 @@ impl NativeReplaySeed {
             state.nexus_snapshot(),
             state.lane_manifests.read().clone(),
             state.lane_compliance_engine(),
-        ))
+        )
     }
 
     /// Capture the original pre-genesis inputs for a State restored from a snapshot (E56).
@@ -94,7 +99,8 @@ impl NativeReplaySeed {
     /// State installs before genesis, which the isolated replay starts from again.
     ///
     /// # Errors
-    /// A State not restored at a positive height, or an original State-view refusal.
+    /// A State not restored at a positive height, original State-view refusal or stale
+    /// public beacon source.
     pub fn capture_restored(
         state: &State,
         kura_config: config::Kura,
@@ -109,7 +115,7 @@ impl NativeReplaySeed {
             return Err(NativeReplaySeedError::NotRestored);
         }
         drop(view);
-        Ok(Self::from_state(
+        Self::from_state(
             state,
             kura_config,
             genesis_account,
@@ -117,7 +123,7 @@ impl NativeReplaySeed {
             nexus,
             manifests,
             compliance,
-        ))
+        )
     }
 
     fn from_state(
@@ -128,9 +134,10 @@ impl NativeReplaySeed {
         nexus: config::Nexus,
         manifests: crate::governance::manifest::LaneManifestRegistryHandle,
         compliance: Option<Arc<crate::compliance::LaneComplianceEngine>>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, NativeReplaySeedError> {
+        Ok(Self {
             source: state.kura_handle(),
+            beacon: ReplaySources::capture(state)?,
             budget: state.ivm_execution_budget(),
             chain: state.chain_id_ref().clone(),
             network: *state.network_id_ref(),
@@ -147,7 +154,7 @@ impl NativeReplaySeed {
             content: state.content.clone(),
             manifests,
             compliance,
-        }
+        })
     }
 
     pub(crate) fn belongs_to(&self, state: &State) -> bool {
@@ -167,6 +174,32 @@ impl NativeReplaySeed {
         &self,
         target: &super::super::certified_chain::AuthenticatedExecutionBlock,
         deadline: Instant,
+    ) -> Result<IsolatedNativeReplay, IsolatedReplayError> {
+        self.begin_isolated(target, deadline, Some(target.committed().height()))
+    }
+
+    /// Provider catch-up uses the same execution checks and no FASTPQ transport.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Retain the original typed replay refusal."
+    )]
+    pub(crate) fn begin_provider_archive(
+        &self,
+        target: &super::super::certified_chain::AuthenticatedExecutionBlock,
+        deadline: Instant,
+    ) -> Result<IsolatedNativeReplay, IsolatedReplayError> {
+        self.begin_isolated(target, deadline, None)
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "Retain the original typed replay refusal."
+    )]
+    fn begin_isolated(
+        &self,
+        target: &super::super::certified_chain::AuthenticatedExecutionBlock,
+        deadline: Instant,
+        fastpq_target: Option<u64>,
     ) -> Result<IsolatedNativeReplay, IsolatedReplayError> {
         check_replay_deadline(deadline)?;
         // This engine reconstructs from genesis. A store's learned boundary
@@ -212,7 +245,7 @@ impl NativeReplaySeed {
             },
             Some(IsolatedSource {
                 lanes: self.source.store_root().join("lanes"),
-                fastpq_target: Some(target.height()),
+                fastpq_target,
             }),
         )?;
         check_replay_deadline(deadline)?;
@@ -247,6 +280,7 @@ impl NativeReplaySeed {
             next: GENESIS_HEIGHT + 1,
             scope,
             target: exact_target,
+            provider_archive: fastpq_target.is_none(),
         })
     }
 
@@ -308,14 +342,17 @@ impl NativeReplaySeed {
         state.prepare_configured_primary_geometry_anchor(&self.nexus.configured_lane_catalog)?;
         state.restore_kura_lane_segments_before_startup_replay()?;
         state.set_nexus_from_config(self.nexus.clone())?;
+        if let Some(beacon) = &self.beacon {
+            beacon.attach(&state).map_err(Attempt::Rejected)?;
+        }
         // Canonical H0 geometry must be authenticated and provisioned while this
         // temporary destination still has no durable blocks. A stored H1 makes
         // missing physical geometry a corruption error, just as on ordinary startup.
         // Only now does the canonical store retain the exact pinned signed genesis;
         // no original source destination is ever opened for writing.
         state.kura().store_block(genesis.clone())?;
-        // The new State's tiered backend is disabled and has no configured external
-        // paths; no live tiered directory, signer, runtime or query route is attached.
+        // The public beacon sources are read-only. No live tiered directory,
+        // signer, runtime or query route is attached.
         Ok(Arc::new(state))
     }
 }
@@ -417,9 +454,41 @@ pub struct IsolatedNativeReplay {
     pending: Option<(AvailableBody, Qc)>,
     next: u64,
     target: ReplayTarget,
+    provider_archive: bool,
     scope: iroha_data_model::block::consensus::SumeragiRootScope,
 }
 impl IsolatedNativeReplay {
+    /// Read the current replay cut. Its archive key must separately authenticate
+    /// against the original live State and Kura before any provider publication.
+    pub(crate) fn provider_archive_view(&self) -> crate::state::StateQueryView<'_> {
+        self.prepared.state.query_view()
+    }
+
+    /// A live provider can receive additional certified blocks during catch-up.
+    /// FASTPQ transport remains bound to its single original target throughout.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Retain the original typed replay refusal."
+    )]
+    pub(crate) fn extend_provider_archive(
+        &mut self,
+        target: &super::super::certified_chain::AuthenticatedExecutionBlock,
+    ) -> Result<(), IsolatedReplayError> {
+        let updated = ReplayTarget::from_native(target);
+        if !self.provider_archive
+            || updated.height <= self.target.height
+            || updated.scope != self.scope
+            || target.committed().commitment().schedule.current.network_id
+                != *self.prepared.state.network_id_ref()
+        {
+            return Err(IsolatedReplayError::Identity(
+                "invalid provider archive replay extension",
+            ));
+        }
+        self.target = updated;
+        Ok(())
+    }
+
     /// Cooperative finite continuation. The caller retains the original target,
     /// deadline and refusal. No intermediate height is a FASTPQ cursor completion.
     #[expect(

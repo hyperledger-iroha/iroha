@@ -1,14 +1,14 @@
 --- a/src/multiproof.rs
 +++ b/src/multiproof.rs
-@@ -24,7 +24,7 @@
-
+@@ -25,7 +25,7 @@
  use crate::{F, recursive::Proof, suite::Config};
 
+ mod initial;
 -mod leaf;
 +pub(crate) mod leaf;
+ mod replay;
  mod roots;
  mod tail;
-
 --- a/src/recursive.rs
 +++ b/src/recursive.rs
 @@ -277,6 +277,24 @@
@@ -117,3 +117,14 @@
          ensure!(state.tag == relation::credit_tag(&sent), "credit binding");
          let compact = self.engine.compact(&proof)?;
          let approvals = self.approvals.seal(
+@@ -791,6 +801,10 @@
+     }
+ }
+
++#[cfg(test)]
++#[path = "recursive/direct/payment.rs"]
++mod payment;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;

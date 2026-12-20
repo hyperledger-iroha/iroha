@@ -30,6 +30,7 @@ use std::sync::Arc;
 use super::{
     FinalityError, FinalityReadError, FinalityValidator, SumeragiFinalityProof,
     SumeragiFinalityVerifier, VerifiedSumeragiBlock, malformed, need,
+    taira_history::TairaEncodingBoundaryV1,
 };
 use crate::{
     NetworkId,
@@ -124,6 +125,8 @@ struct Tip {
 
 #[derive(Debug, Clone)]
 struct TairaMigration {
+    // A chain with current-format genesis needs no body encoding transition.
+    encoding: Option<TairaEncodingBoundaryV1>,
     activation_height: u64,
     activation_result: [u8; 32],
     authority: PublicKey,
@@ -204,8 +207,9 @@ impl SumeragiPqVerifierV1 {
 
     /// Select the exact historical Taira archive without interpreting retired
     /// transactions. The independent pins must match the original electorate.
-    /// Replay genesis, then use [`Self::verify_taira_archive_step`] up to H-1.
-    /// H itself and all later proofs require complete current-format bodies.
+    /// Replay genesis, then use [`Self::verify_taira_archive_step`] through
+    /// `encoding.last_archived`. All later decisions require complete current
+    /// bodies, including the remaining BLS decisions through activation H.
     ///
     /// # Errors
     /// Rejects a foreign origin, changed electorate, invalid pins or unsupported suite.
@@ -214,13 +218,25 @@ impl SumeragiPqVerifierV1 {
         network: NetworkId,
         chain: &str,
         validators: Vec<FinalityValidator>,
-        activation_height: u64,
-        activation_result: [u8; 32],
+        encoding: TairaEncodingBoundaryV1,
+        activation: (u64, [u8; 32]),
         execution_keys: Vec<PublicKey>,
     ) -> Result<Self, FinalityReadError> {
         need(
             network.as_bytes() == &TAIRA_NETWORK_ID_V1 && chain == TAIRA_CHAIN_ID_V1,
             "Taira archive requires original network and chain",
+        )?;
+        let (activation_height, activation_result) = activation;
+        encoding.validate(
+            network,
+            encoding.foundation_height,
+            encoding.foundation_block,
+        )?;
+        need(
+            encoding.last_archived < activation_height
+                && (encoding.last_archived + 1 != activation_height
+                    || encoding.current_result == activation_result),
+            "Taira encoding boundary conflicts with voting activation",
         )?;
         let origin = super::taira_history::TairaOriginV1::authenticate(proof)?;
         need(
@@ -232,13 +248,14 @@ impl SumeragiPqVerifierV1 {
             .map_err(malformed)?;
         validate_keys(&execution_keys, execution_keys.len())?;
         let genesis = Sha3_384::digest(origin.proposal()).into();
-        let migration = Self::taira_cut(
+        let mut migration = Self::taira_cut(
             &origin.native,
             origin.authority().clone(),
             activation_height,
             activation_result,
             execution_keys,
         )?;
+        migration.encoding = Some(encoding);
         Ok(Self {
             native: origin.native,
             network,
@@ -278,6 +295,7 @@ impl SumeragiPqVerifierV1 {
             "Taira execution key reuses the genesis authority",
         )?;
         Ok(TairaMigration {
+            encoding: None,
             activation_height,
             activation_result,
             authority,
@@ -286,22 +304,25 @@ impl SumeragiPqVerifierV1 {
         })
     }
 
+    /// Independently installed Taira archive pins. Current-format chains have none.
+    #[must_use]
+    pub fn taira_encoding_boundary(&self) -> Option<&TairaEncodingBoundaryV1> {
+        self.migration.as_ref()?.encoding.as_ref()
+    }
+
     /// Whether the installed policy requires an archive decision at this height.
     #[must_use]
     pub fn uses_taira_archive(&self, height: u64) -> bool {
-        matches!(&self.native.genesis, super::GenesisOrigin::TairaArchive(_))
-            && self
-                .taira_activation_height()
-                .is_some_and(|h| height > 1 && height < h)
+        self.taira_encoding_boundary()
+            .is_some_and(|pins| (2..=pins.last_archived).contains(&height))
     }
 
     /// Last historical consensus hash and result. Never a PQ execution vote.
     #[must_use]
     pub fn taira_archive_decision(&self) -> Option<([u8; 32], [u8; 32])> {
         let (height, tip) = self.native.decisions.last_key_value()?;
-        (matches!(&self.native.genesis, super::GenesisOrigin::TairaArchive(_))
-            && *height < self.taira_activation_height()?)
-        .then_some((tip.core_hash.0, tip.result.0))
+        (*height <= self.taira_encoding_boundary()?.last_archived)
+            .then_some((tip.core_hash.0, tip.result.0))
     }
 
     /// Extend a pinned archive without manufacturing a typed transaction receipt.
@@ -312,10 +333,29 @@ impl SumeragiPqVerifierV1 {
         &mut self,
         proof: &SumeragiFinalityProof,
     ) -> Result<(), FinalityReadError> {
+        let height = proof.height();
+        let pins = self
+            .taira_encoding_boundary()
+            .filter(|pins| (2..=pins.last_archived).contains(&height))
+            .ok_or_else(|| FinalityError("unexpected historical proof".into()))?;
         need(
-            self.uses_taira_archive(proof.height()),
-            "unexpected historical proof",
+            height != pins.foundation_height || proof.block_header.hash() == pins.foundation_block,
+            "Taira foundation checkpoint differs",
         )?;
+        if height == pins.last_archived {
+            // Verify the final archived result before publishing any progress.
+            let mut staged = self.native.clone();
+            super::taira_history::advance(&mut staged, proof)?;
+            need(
+                staged.decisions.get(&height).is_some_and(|decision| {
+                    decision.block_hash == pins.archived_block
+                        && decision.result.0 == pins.archived_result
+                }),
+                "Taira archived decision differs from encoding boundary",
+            )?;
+            self.native = staged;
+            return Ok(());
+        }
         super::taira_history::advance(&mut self.native, proof).map(drop)
     }
 
@@ -753,6 +793,15 @@ impl SumeragiPqVerifierV1 {
         let block = self.check_next(proof)?;
         if block.height() > 1 {
             block.verify_global_scope(self.network, self.native.chain_id())?;
+        }
+        if let Some(pins) = &cut.encoding
+            && block.height() == pins.last_archived + 1
+        {
+            need(
+                proof.block_header.hash() == pins.current_block
+                    && block.result().0 == pins.current_result,
+                "Taira current decision differs from encoding boundary",
+            )?;
         }
         let schedule = &block.commitment().schedule;
         need(

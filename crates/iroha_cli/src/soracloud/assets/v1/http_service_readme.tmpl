@@ -35,7 +35,7 @@ The starter server falls back to local `tmp/` lease directories when
 `SORACLOUD_LEASE_VOLUME_*` env vars are not set, so it can be run directly
 without a live control plane.
 
-The `iroha soracloud service dev`, `build`, `deploy`, and `upgrade` wrappers return the same route, handler-count, replica, and
+The `iroha soracloud service dev`, `build`, `deploy-workspace`, and `upgrade-workspace` wrappers return the same route, handler-count, replica, and
 workspace-script projection that `iroha soracloud service plan` prints.
 
 ## Local build
@@ -112,28 +112,34 @@ shared application state.
 
 ## Deploy
 
+Before publication, prepare the exact release with `iroha soracloud service preseed`.
+Use the same retention epoch and publisher throughout. Collect a signed
+`service preseed-host` receipt from every planned validator. The example
+assumes three hosts and a new output file in an owner-only directory.
+
 ```bash
-SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080 ./release.sh
-SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080 ./deploy.sh
-iroha soracloud service deploy --container ./container_manifest.json --service ./service_manifest.json --bundle-file ./http-service/build/http-service.tgz --sorafs-retention-epoch 2000000000 --torii-url http://127.0.0.1:8080
+export SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080
+./release.sh \
+  --inrou-host-receipt "$HOME/private/host-1.json" \
+  --inrou-host-receipt "$HOME/private/host-2.json" \
+  --inrou-host-receipt "$HOME/private/host-3.json" \
+  --receipt-out "$HOME/private/release.json"
+iroha soracloud wait --receipt "$HOME/private/release.json" --torii-url "$TORII_URL"
 ```
 
-`release.sh` runs `doctor.sh` first and then submits the deploy mutation using
-the same manifest pair.
+If readiness is pending, rerun only `soracloud wait` with the same account,
+network and receipt. This checks committed runtime health. Verify the public
+route separately if the initial release did not reach its live check.
 
-The direct `iroha soracloud service deploy` and `upgrade` commands also keep the
-same local route and workspace-script projection in their output while
-returning the live mutation response.
+`release.sh` runs `doctor.sh` before submitting. The direct
+`iroha soracloud service deploy` and `upgrade` commands and their workspace
+wrappers accept the same receipt flags.
 
 ## Upgrade
 
-```bash
-SORAFS_RETENTION_EPOCH=2000000000 TORII_URL=http://127.0.0.1:8080 ./upgrade.sh
-iroha soracloud service upgrade --container ./container_manifest.json --service ./service_manifest.json --bundle-file ./http-service/build/http-service.tgz --sorafs-retention-epoch 2000000000 --torii-url http://127.0.0.1:8080
-```
-
-Choose one future Unix-second SoraFS retention boundary and reuse it unchanged
-when retrying the same deploy or upgrade; it is part of every manifest digest.
+Prepare fresh qualifications for the new revision. Run `./upgrade.sh` with
+the new host receipts and a new `--receipt-out` file. Keep that revision's
+retention epoch unchanged on retries. Atomic upgrades can stop every replica.
 
 ## Status
 

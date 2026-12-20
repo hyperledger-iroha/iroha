@@ -1,10 +1,10 @@
 package org.hyperledger.iroha.sdk.client
 
-import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
 import java.nio.charset.StandardCharsets
+import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.core.util.HashLiteral
-import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
+import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
 
 /** Structural request checks only; Torii owns ledger/signature admission. */
 internal object IdentifierOwnerInputV1 {
@@ -35,16 +35,26 @@ internal object IdentifierOwnerInputV1 {
     fun policy(policy: IdentifierPolicySummary, input: String) {
         require(policy.active && policy.backend == BACKEND) { "current owner requests require an active HKDF policy" }
         require(policy.normalization.normalize(input) == input) { "normalizedInput differs from current policy normalization" }
-        if (policy.policyId == "phone#retail") {
-            require(policy.programId == "phone_retail" && policy.normalization == IdentifierNormalization.PHONE_E164) { "exact phone#retail policy required" }
-            val key = requireNotNull(policy.phoneRetailAttestorPublicKey) { "independent phone attestor pin is required" }
-            require(!sameKey(key, policy.resolverPublicKey) && !sameKey(key, policy.outputOpeningPublicKey)) { "phone attestor must differ from resolver and opener" }
-        }
+        requireNotNull(resolverKey(policy)) { "current owner requests require ML-DSA-87 for all attestation authorities and an independent phone attestor for phone#retail" }
     }
-    private fun sameKey(a: String, b: String): Boolean {
-        val first = requireNotNull(decodePublicKeyLiteral(a))
-        val second = requireNotNull(decodePublicKeyLiteral(b))
-        return first.curveId == second.curveId && first.keyBytes.contentEquals(second.keyBytes)
+
+    /** Policy DTOs can describe diagnostic fixtures. Only the selected attestation suite is usable. */
+    fun attestationKey(literal: String): ByteArray? =
+        decodePublicKeyLiteral(literal)?.takeIf { it.curveId == 0x10 }?.keyBytes
+
+    fun resolverKey(policy: IdentifierPolicySummary): ByteArray? {
+        val resolver = attestationKey(policy.resolverPublicKey) ?: return null
+        val opener = attestationKey(policy.outputOpeningPublicKey) ?: return null
+        val phone = policy.policyId.substringBefore('#') == "phone" ||
+            policy.programId == "phone_retail" || policy.normalization == IdentifierNormalization.PHONE_E164
+        if (phone) {
+            if (policy.policyId != "phone#retail" || policy.programId != "phone_retail" ||
+                policy.normalization != IdentifierNormalization.PHONE_E164
+            ) return null
+            val attestor = policy.phoneRetailAttestorPublicKey?.let(::attestationKey) ?: return null
+            if (attestor.contentEquals(resolver) || attestor.contentEquals(opener)) return null
+        } else if (policy.phoneRetailAttestorPublicKey != null) return null
+        return resolver
     }
     fun modelHashLiteral(value: String): String {
         require(value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }) { "Model hash must retain exact raw32 lower hex" }
@@ -63,7 +73,7 @@ internal object IdentifierOwnerInputV1 {
         return value
     }
     fun rawSignature(value: String, path: String): String {
-        require(value.isNotEmpty() && value.length <= 2 * SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH && value.length % 2 == 0 && value.all { it in '0'..'9' || it in 'a'..'f' }) { "$path must be exact lower signature hex" }
+        require(value.isNotEmpty() && value.length <= 2 * SignatureAdmission.ML_DSA_87_SIGNATURE_LENGTH && value.length % 2 == 0 && value.all { it in '0'..'9' || it in 'a'..'f' }) { "$path must be exact lower signature hex" }
         return value
     }
     fun rawNetworkId(value: String): NetworkId {

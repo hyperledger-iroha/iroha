@@ -21,10 +21,9 @@ use iroha_primitives::numeric::{NumericSpec, Quantity};
 use std::sync::OnceLock;
 
 const BOND: u64 = 1_000;
-const READY_FIRST: u64 = EPOCH + 1;
-const READY_LAST: u64 = EPOCH + 4;
 
 pub(super) struct Admission {
+    window: Window,
     operators: [KeyPair; 4],
     payer: KeyPair,
     escrow: AssetId,
@@ -35,6 +34,7 @@ impl Admission {
     pub(super) fn configure(
         mut builder: NetworkBuilder,
         npos: &SumeragiNposParameters,
+        window: Window,
     ) -> Result<(NetworkBuilder, Self)> {
         // Disabling automatic NPoS bonds also disables the fee bootstrap.
         // Author the same global XOR for fees and principal, but no seats.
@@ -80,10 +80,11 @@ impl Admission {
         Ok((
             builder.with_genesis_post_bootstrap_isi(balances),
             Self {
+                window,
                 operators,
                 payer,
                 escrow: AssetId::new(xor, escrow),
-                approvals: (2..=LAST).map(|_| OnceLock::new()).collect(),
+                approvals: (2..=window.last()).map(|_| OnceLock::new()).collect(),
             },
         ))
     }
@@ -104,21 +105,25 @@ impl Admission {
             metadata: Metadata::default(),
             monetary_plan: PublicLaneMonetaryPlanV1 {
                 network_scope: PublicLaneMonetaryScopeV1::Network(network),
-                valid_until_height: EPOCH - 1,
+                valid_until_height: self.window.epoch - 1,
                 source_asset: AssetId::new(self.escrow.definition().clone(), owner),
                 destination_asset: self.escrow.clone(),
                 amount: Quantity::from(BOND),
                 precondition: PublicLaneMonetaryPreconditionV1::Registration(
                     PublicLaneMonetaryRegistrationV1 {
-                        activation_height: FIRST,
+                        activation_height: self.window.first(),
                     },
                 ),
             },
         };
-        let consent = PublicLaneCandidateAuthorization::new(network, registration.clone(), FIRST);
+        let consent = PublicLaneCandidateAuthorization::new(
+            network,
+            registration.clone(),
+            self.window.first(),
+        );
         Ok(RegisterPublicLaneCandidate {
             registration,
-            activation_height: FIRST,
+            activation_height: self.window.first(),
             proof_of_possession: pop.to_vec(),
             peer_signature: SignatureOf::try_new(validator.private_key(), &consent)?,
         }
@@ -126,7 +131,10 @@ impl Admission {
     }
 
     fn approval(&self, at: u64) -> Result<&OnceLock<SignedTransaction>> {
-        ensure!((2..=LAST).contains(&at), "unexpected rotation height H{at}");
+        ensure!(
+            (2..=self.window.last()).contains(&at),
+            "unexpected rotation height H{at}"
+        );
         Ok(&self.approvals[usize::try_from(at - 2)?])
     }
 
@@ -148,17 +156,17 @@ impl Admission {
                     self.join(network.network_id(), index, incoming[index])?,
                 )
             }
-            READY_FIRST..=READY_LAST => {
-                let index = usize::try_from(at - READY_FIRST)?;
+            h if (self.window.ready_first..self.window.ready_first + 4).contains(&h) => {
+                let index = usize::try_from(at - self.window.ready_first)?;
                 let frozen =
                     preparation.ok_or_else(|| eyre!("no authenticated election at H{at}"))?;
                 ensure!(
                     frozen.network_id == network.network_id()
                         && frozen.selection_epoch == 0
-                        && frozen.selection_height == EPOCH
+                        && frozen.selection_height == self.window.epoch
                         && frozen.target_epoch == 2
-                        && frozen.first_height == FIRST
-                        && frozen.last_height == LAST
+                        && frozen.first_height == self.window.first()
+                        && frozen.last_height == self.window.last()
                         && frozen.committee.len() == incoming.len()
                         && frozen
                             .committee
@@ -180,14 +188,14 @@ impl Admission {
                 Log::new(Level::INFO, format!("PQ rotation H{at}")).into(),
             ),
         };
-        let endpoint = if at < FIRST {
+        let endpoint = if at < self.window.first() {
             &network.validators()[0]
         } else {
             &network.committee_validators()[0]
         };
         let client = client(endpoint, signer)?;
         ensure!(
-            height(&client).await? == at - 1,
+            super::observed_height(endpoint, &client, at - 1).await? == at - 1,
             "unexpected prestate for H{at}"
         );
         let tx = prepare_instruction(&client, instruction, fees())

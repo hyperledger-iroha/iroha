@@ -276,7 +276,9 @@ fn refresh_public_plan_reuses_one_core_with640_exact_sources_and_all2871_steps()
     let profile = tests::refresh_fixture_profile();
     let precision = profile.plaintext_precision(1).unwrap();
     tests::reset_counts();
-    let plan = RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule(), budget()).unwrap();
+    let plan =
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule(), budget())
+            .unwrap();
     let data = plan_data(&plan);
     let pool = data.refresh.as_ref().unwrap();
     assert_eq!(plan.shape(), RamLfeBgvNonlinearShapeV1::Refresh);
@@ -362,14 +364,15 @@ fn refresh_exact_aggregate_caps_and_source_count_refuse_one_under_before_private
     let profile = tests::refresh_fixture_profile();
     let precision = profile.plaintext_precision(1).unwrap();
     let schedule = schedule();
-    let plan = RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, budget()).unwrap();
+    let plan = RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule, budget())
+        .unwrap();
     let exact = RamLfeBgvNonlinearBudgetV1 {
         preparation_payload_bytes: plan.preparation_requirement().peak_payload_bytes,
         preparation_metadata_bytes: plan.preparation_requirement().peak_metadata_bytes,
         owned_residue_bytes: plan.owned_residue_bytes(),
         ..budget()
     };
-    RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, exact).unwrap();
+    RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule, exact).unwrap();
     let before = cleared_cells();
     for (case, mut cap) in (0..6).map(|case| (case, exact)) {
         match case {
@@ -381,7 +384,8 @@ fn refresh_exact_aggregate_caps_and_source_count_refuse_one_under_before_private
             _ => cap.owned_residue_bytes -= 1,
         }
         tests::reset_counts();
-        let error = RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, cap).unwrap_err();
+        let error = RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule, cap)
+            .unwrap_err();
         match case {
             0 | 1 => assert!(matches!(
                 error,
@@ -422,7 +426,9 @@ fn refresh_exact_aggregate_caps_and_source_count_refuse_one_under_before_private
             _ => invalid.input_level = usize::MAX,
         }
         tests::reset_counts();
-        assert!(RamLfeBgvNonlinearPlanV1::new(&profile, precision, &invalid, cap).is_err());
+        assert!(
+            RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &invalid, cap).is_err()
+        );
         assert_eq!(tests::public_preparations(), 0);
         assert_eq!(cleared_cells(), before);
     }
@@ -434,8 +440,11 @@ fn prepared_program_binds_original_class_and_exact_plan_before_input_or_memory_r
     let profile = tests::refresh_fixture_profile();
     let precision = profile.plaintext_precision(1).unwrap();
     let schedule = schedule();
-    let first = RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, budget()).unwrap();
-    let second = RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, budget()).unwrap();
+    let first = RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule, budget())
+        .unwrap();
+    let second =
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule, budget())
+            .unwrap();
     assert_eq!(first.output_shape(), second.output_shape());
     assert_eq!(first.operations(), second.operations());
     let program = tape([Op::Output(0)]);
@@ -477,7 +486,8 @@ fn refresh_stage_target_and_bank_order_refuse_before_arithmetic_or_private_rows(
     let profile = tests::refresh_fixture_profile();
     let precision = profile.plaintext_precision(1).unwrap();
     let mut plan =
-        RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule(), budget()).unwrap();
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule(), budget())
+            .unwrap();
     let normal =
         ram_lfe_reference_normalize_v1(RamLfeClassV1::Refresh, &tape([Op::Output(0)])).unwrap();
     let mut prepared = RamLfeBgvNonlinearProgramV1::from_normal_form(&normal, &plan).unwrap();
@@ -545,7 +555,9 @@ fn refresh_stage_target_and_bank_order_refuse_before_arithmetic_or_private_rows(
 fn refresh_class_first_gate_matches_select_and_independent_full_ring_phases() {
     let profile = tests::refresh_fixture_profile();
     let precision = profile.plaintext_precision(1).unwrap();
-    let plan = RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule(), budget()).unwrap();
+    let plan =
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule(), budget())
+            .unwrap();
     first_gate_phase_witness(&profile, &plan);
 }
 
@@ -585,7 +597,8 @@ fn scalar_subalgebra_fixture() -> (BgvProfile, RamLfeBgvNonlinearPlanV1) {
     cap.preparation_metadata_bytes *= 2;
     cap.maximum_refresh_plans = 2;
     cap.owned_residue_bytes = 128 << 20;
-    let plan = RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule, cap).unwrap();
+    let plan =
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule, cap).unwrap();
     assert_eq!(plan.prepared_refresh_plans(), 2);
     assert_eq!(plan.operations().bootstrap_calls, 2872);
     assert_eq!(plan.operations().routing_calls, 2872);
@@ -711,7 +724,9 @@ fn refresh_class_full_maximum_shapes_nonzero_banks_and_ordered_alias_outputs() {
     let started = Instant::now();
     let profile = tests::refresh_fixture_profile();
     let precision = profile.plaintext_precision(1).unwrap();
-    let plan = RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule(), budget()).unwrap();
+    let plan =
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule(), budget())
+            .unwrap();
     let (secret, key) = setup(&profile, &plan);
     let mut secret = Some(secret);
     for (case, program, input, memory) in [
@@ -794,7 +809,9 @@ fn refresh_class_full_maximum_shapes_nonzero_banks_and_ordered_alias_outputs() {
 fn refresh_class_faults_retire_completed_and_pending_banks_on_error_and_unwind() {
     let profile = tests::refresh_fixture_profile();
     let precision = profile.plaintext_precision(1).unwrap();
-    let plan = RamLfeBgvNonlinearPlanV1::new(&profile, precision, &schedule(), budget()).unwrap();
+    let plan =
+        RamLfeBgvNonlinearPlanV1::plan_arithmetic(&profile, precision, &schedule(), budget())
+            .unwrap();
     let data = plan_data(&plan);
     let (_, key) = setup(&profile, &plan);
     let input = RamLfeReferenceInputV1::from_bytes(&[7]).unwrap();

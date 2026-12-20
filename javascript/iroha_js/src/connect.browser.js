@@ -4,6 +4,7 @@ import { blake2b } from "@noble/hashes/blake2.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { AccountAddress } from "./address.js";
+import { AccountIdBytes } from "./accountIdCommitment.js";
 import { requireToriiNativeIdentity } from "./nativeAccountInspection.js";
 import { crc64Xz } from "./crc64Xz.js";
 import { connectSignatureSuite, verifyConnectSignature } from "./connectApproval.js";
@@ -1411,12 +1412,23 @@ function buildApprovalPreimage(preview, control, relayToken) {
  * then the signature over the preimage. The key is the Approve frame's; it is
  * never read out of the account ID.
  */
-function verifyApproval(preview, control, relayToken, nativeIdentity, baseUrl) {
+function verifyApproval(preview, control, relayToken, nativeIdentity, baseUrl, pairingPrefix) {
   const tag = control.signature.algorithm;
   const { algorithm } = connectSignatureSuite(tag);
-  const accountBytes = approvedAccountCanonicalBytes(control.accountId, nativeIdentity, {
-    accountId: control.accountId, networkId: preview.networkId, baseUrl,
-  });
+  let accountBytes;
+  if (pairingPrefix !== undefined) {
+    // An empty-permission pairing proves possession only. This deliberately
+    // produces neither a Torii identity nor an authority for signing requests.
+    const id = AccountIdBytes.fromI105ForDiscriminant(control.accountId, pairingPrefix);
+    if (id.toI105(pairingPrefix) !== control.accountId) {
+      throw new Error("Connect pairing requires a canonical account literal");
+    }
+    accountBytes = id.bytes;
+  } else {
+    accountBytes = approvedAccountCanonicalBytes(control.accountId, nativeIdentity, {
+      accountId: control.accountId, networkId: preview.networkId, baseUrl,
+    });
+  }
   if (!isSingleKeyAccountId(accountBytes)) {
     throw new Error("Connect approval account must be a single-key account");
   }
@@ -1547,6 +1559,31 @@ function copyConnectApproval(approval) {
 }
 
 export function createConnectAppSession(options = {}) {
+  return openAppSession(options);
+}
+
+/**
+ * Prove control of an account commitment before ledger onboarding. The caller
+ * pins both the network (in the preview) and its address prefix. No account
+ * lookup, transaction request, raw signing permission or socket is exposed.
+ */
+export function createConnectPairingSession(options = {}) {
+  const { networkPrefix, baseUrl, preview, session, webSocketImpl, protocols, appMeta } = options;
+  if (!Number.isInteger(networkPrefix) || networkPrefix < 0 || networkPrefix > 65535) {
+    throw new TypeError("Connect pairing requires a pinned networkPrefix");
+  }
+  if (options.permissions !== undefined || options.inspectAccountIdentity !== undefined
+      || options.resolveAccountSigningKey !== undefined) {
+    throw new TypeError("Connect pairing cannot request signing permissions or ledger access");
+  }
+  const { waitForApproval, close } = openAppSession({
+    baseUrl, preview, session, webSocketImpl, protocols, appMeta,
+    permissions: { methods: [], events: [], resources: [] },
+  }, networkPrefix);
+  return Object.freeze({ waitForApproval, close });
+}
+
+function openAppSession(options, pairingPrefix) {
   if (!options || typeof options !== "object") {
     throw new TypeError("options must be an object");
   }
@@ -1777,7 +1814,7 @@ export function createConnectAppSession(options = {}) {
           if (inspectAccountIdentity !== undefined) {
             requireToriiNativeIdentity(nativeIdentity, { accountId: control.accountId, networkId: preview.networkId, baseUrl });
           }
-          const verified = verifyApproval(preview, control, session.tokenRelay, nativeIdentity, baseUrl);
+          const verified = verifyApproval(preview, control, session.tokenRelay, nativeIdentity, baseUrl, pairingPrefix);
           approvedAlgorithm = control.signature.algorithm;
           approvedAccountBytes = verified.accountBytes;
           keys = deriveDirectionKeys(

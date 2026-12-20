@@ -147,7 +147,6 @@ impl<'client> StorageClient<'client> {
         providers: impl IntoIterator<Item = SorafsGatewayProviderInput>,
         options: SorafsGatewayFetchOptions,
     ) -> core::result::Result<SorafsFetchOutcome, SorafsFetchError> {
-        let provider_inputs = providers.into_iter().collect::<Vec<_>>();
         let (mut orchestrator_config, max_peers) =
             build_sorafs_gateway_fetch_config(self.client, &options);
         if let Some(metadata) = orchestrator_config.scoreboard.persist_metadata.as_mut() {
@@ -157,7 +156,7 @@ impl<'client> StorageClient<'client> {
             orchestrator_config,
             plan,
             gateway_config,
-            provider_inputs,
+            providers,
             None,
             max_peers,
         )
@@ -178,6 +177,17 @@ impl<'client> StorageClient<'client> {
         fetch_options: SorafsGatewayFetchOptions,
         proof_config: DaProofConfig,
     ) -> Result<DaAvailabilityProof> {
+        // A Torii manifest lookup discloses the storage ticket before chunk selection.
+        if fetch_options
+            .transport_policy
+            .unwrap_or_default()
+            .requires_established_route(
+                fetch_options.policy_override.transport_policy,
+                fetch_options.write_mode_hint.unwrap_or_default(),
+            )
+        {
+            return Err(sorafs_orchestrator::OrchestratorError::EstablishedRouteRequired.into());
+        }
         let manifest = self.da_manifest(storage_ticket).await?;
         let plan = build_car_plan_from_manifest(&manifest.decode_manifest()?)?;
         let fetch_session = self

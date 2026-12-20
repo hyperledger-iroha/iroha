@@ -147,13 +147,12 @@ and supplies the schema hash and checksum needed for deterministic decoding.
 Total header size: 40 bytes.
 
 Alignment padding:
-- For uncompressed payloads, encoders must insert zero padding between the
-  header and payload when the archived type's alignment would otherwise be
-  violated.
-- Padding length must be the exact alignment padding required for the type and
-  padding bytes must be zero. Decoders without a concrete type alignment must
-  accept any zero padding up to 64 bytes and treat the remaining bytes as the
-  payload. Extra non-zero bytes are rejected.
+- In uncompressed minor-0 frames, typed writers, readers and exact comparisons
+  use the precise number of zero bytes required between the header and payload.
+  A type with 128-byte alignment requires 88 bytes after the 40-byte header.
+- An untyped archive view accepts at most 64 zero bytes of padding. Decoding
+  through that view checks the exact padding once the type is known.
+- Dense frames and compressed payloads have no alignment padding.
 
 In-memory archived handles:
 - `Archived<T>` is a zero-sized, byte-aligned address marker. It never contains
@@ -291,6 +290,18 @@ They do not merge defaults into an active layout: changing length formats
 after an enclosing field has been written would make the frame internally
 inconsistent. Defaults apply only when no layout context is active.
 
+### Connect journal records
+
+`ConnectJournalRecordV1` uses minor 0, no compression, fixed-width lengths
+(`flags = 0x00`), and the standard CRC64-XZ payload checksum. The 61-byte
+payload prefix holds direction (`u8`), sequence, receipt and expiry times in
+milliseconds (three little-endian `u64` values), ciphertext length (little-endian
+`u32`) and the 32-byte BLAKE3 digest of the ciphertext. The ciphertext must
+occupy exactly the remaining payload. A second record begins after the entire
+frame. The [shared SDK fixture](fixtures/sdk/connect_journal_record_v1.hex)
+encodes app-to-wallet sequence 1, receipt time 0, expiry 60000 and the twelve
+UTF-8 bytes of `payload-hash`.
+
 ### rANS table V1 checksum
 
 `RansTablesV1.checksum_sha256` is SHA-256 of the complete uncompressed Norito
@@ -334,9 +345,11 @@ Payload rules (anything not listed follows the current layout):
    covers fields, sequence elements, strings, blobs and map keys and values.
 2. Every sequence, map and set count is a varint in the same form. The current layout
    writes a fixed little-endian `u64`.
-3. Byte sequences are `[count][raw bytes]`: `Vec<u8>`, `&[u8]`, `ConstVec<u8>` and
-   every other element sequence of `u8`. `SmallVec`, which no transaction or block
-   type uses, keeps per-element framing with varint count and prefixes.
+3. Byte sequences use `[count][raw bytes]`. This includes `Vec<u8>`, `&[u8]`,
+   `ConstVec<u8>`, deques, linked lists, sets and heaps of `u8`. Sets and heaps
+   retain canonical sort order. Repeated bytes in a heap have no extra framing.
+   `SmallVec`, which no transaction or block type uses, keeps per-element framing
+   with varint count and prefixes.
 4. A fixed `[u8; N]` is exactly `N` raw bytes wherever it appears: an `Option`
    payload, a sequence element, a tuple member or a map key. A record field keeps its
    own field prefix. Dense has no per-byte `[len = 1][byte]` framing for arrays or
@@ -364,12 +377,11 @@ frame never decodes as the current layout.
 
 ## Length Prefixes
 
-Norito uses length prefixes in multiple places, with explicit flags deciding the
-encoding:
+The advertised layout determines every length prefix.
 
-- Per-value prefixes (fields, elements, strings, blobs) use `COMPACT_LEN`.
-  - If set: unsigned varint (7-bit continuation).
-  - If not set: fixed 8-byte little-endian u64.
+- In minor 0, `COMPACT_LEN` selects unsigned varints for fields, elements,
+  strings and blobs. With the flag clear, prefixes use 8-byte little-endian
+  `u64` values. Dense always uses shortest-form varints.
 - Sequence length headers are fixed 8-byte little-endian u64 in minor-0 layouts and
   shortest-form varints in the dense layout.
 - The first-release standalone election finalization instruction, retained
@@ -377,12 +389,14 @@ encoding:
   each option weight as canonical `u128`. Proof public-input limbs are 32-byte
   little-endian values whose upper 16 bytes must be zero; no `u64` tally layout
   or fallback decoder is admitted.
-- `Vec<u8>` is encoded as a fixed-size sequence: `[len_u64][raw-bytes]` (no per-element
-  length prefixes). Borrowed `&[u8]` payloads use the same layout and stream without
-  copying their backing bytes; their slice decoder also requires the fixed count.
-  Decoders reject per-element length-prefixed byte vectors.
-- Every other sequence element is `[len][payload]`, with `len` encoded per
-  `COMPACT_LEN`.
+- `Vec<u8>` and borrowed `&[u8]` use `[count][raw bytes]` in all layouts.
+  Borrowed slices stream without copying their backing bytes.
+- Other sequences use `[len][payload]` for each element, except for the
+  [dense byte sequences](#dense-layout-header-minor-1) described above.
+  In dense layout, `write_element_slice` writes byte runs directly from the
+  source slice with the same write boundaries and charges as the iterator.
+  `SmallVec` always frames its elements, with fixed-width prefixes in both
+  minor-0 layouts and varints in dense.
 
 Encoders never trust a declared length and never retain a second copy of the
 encoded payload. How a length-delimited field obtains its length depends on the
@@ -495,8 +509,8 @@ frozen layout; snapshots and reads use constant-size counters. It includes the
 sequence count and element prefixes, and rejects overflow.
 This is an observation of the supplied elements, not a serializer or a promise
 about later bytes: callers must preserve their values and serialization behavior.
-The raw `Vec<u8>` specialization is a different layout and is excluded. Existing
-writers retain their checked count/write behavior and all v1 bytes are unchanged.
+This counter excludes raw byte sequences, including `Vec<u8>` in every layout
+and `ConstVec<u8>` in dense.
 
 Embedded instruction frames retain the counting destination through a
 codec-owned prefix writer. A size-only pass measures the concrete payload and
@@ -511,8 +525,7 @@ length, checksum, and finalized flags across two passes. The prefix runs in the
 enclosing layout context and receives the frame's destination; it is
 higher-ranked over that destination's lifetime. A prefix must append to the
 supplied destination. An incompatible destination or invalid frame extent
-fails with `NonCanonicalEncoding`. `ConstVec` retains individually framed byte elements; `SmallVec`
-retains fixed-width element length prefixes.
+fails with `NonCanonicalEncoding`.
 
 Buffered frame encoders compute the payload CRC64 once over the finished bytes;
 streaming frame writers batch small serializer writes before each checksum
@@ -540,19 +553,25 @@ overflow or overlong encodings are rejected.
 
 ## Binary Sequence Span Planning
 
-For an internally planned binary sequence, count admission returns both the
-element count and the width of its prefix from the same slice. The planner
-checks minimum extent before reserving spans and walks the remaining fields
-from that offset. An independently supplied count is checked against the
-declared count first. A zero charge still checks its layer limit and needs
-only a read of the cumulative counter.
+Slice readers for standard collections and prepared sequences parse the count
+once per attempt. They keep the count and prefix width with the original slice
+and layout. Before reserving storage, they check for enough bytes to hold
+one length prefix per framed element or two per map entry. A raw byte
+sequence must have room for the declared byte count.
+A caller-supplied count is checked against the input. A retained plan checks
+its source binding and charges the current scope again on each preparation.
 
-Norito implementations may plan binary sequence payload spans before semantic
-decode. The planner is an internal optimization and does not change the wire
-layout:
+Inspection enforces the per-sequence limit without charging cumulative
+elements. The slice readers for maps, sets, queues, lists and heaps reserve
+the destination before charging cumulative elements. Vector readers validate
+all framed element spans before reserving the destination. A zero charge
+still checks its layer limit.
 
-- Sequences are planned from `[count_u64][len][payload]...`, honoring the
-  header's `COMPACT_LEN` flag for each element length.
+Sequence plans follow the declared layout.
+
+- Minor 0 uses a little-endian `u64` count followed by fixed or compact
+  element lengths. Dense uses a canonical varint for both count and lengths.
+  Raw byte sequences have no per-element length prefixes.
 - The plan returns element byte ranges in original sequence order and the total
   bytes consumed from the sequence payload. Semantic decode and validation still
   happen on CPU and must report failures in original index order.
@@ -623,6 +642,11 @@ decoded graph with `native_resource_names_state_decode_limits`, preserves strict
 enclosing budgets, and requires the decoded value to re-encode to the exact frame.
 The default archive ceiling for other readers remains 64 MiB.
 
+Both `canonical_frame_payload` and `canonical_frame_payload_with_archive_limit`
+take a `WireLayout::code()` value. They compare it with the layout declared by
+the minor version and flags together. Fixed and dense frames both carry zero
+flags. The explicit bound changes only the archive ceiling for that call.
+
 Slice decoders validate the envelope before refusing the configured ceiling.
 They check the schema and layout available to the reader, the payload's exact
 extent, allowed alignment padding and checksum. Compressed slices charge their
@@ -632,6 +656,11 @@ the entire compressed body and match the checksum. Above the configured
 ceiling the decoder hashes chunks in a fixed buffer without retaining the
 expanded payload. A missing payload, damaged frame or excessive expansion
 therefore has the same error at different configured ceilings.
+
+`core::from_bytes` borrows the validated payload without an allocation charge.
+For uncompressed input, `core::from_compressed_bytes` charges the payload length
+to enclosing budgets after envelope validation and before copying the bytes
+into its owned archive. Header and padding bytes are excluded.
 
 Only a verified envelope can produce `ConfiguredArchiveLimit`. This local
 refusal survives nested binary and JSON decoding and defers execution.
@@ -963,7 +992,9 @@ scratch archived decoder or a limit override.
 Prepared sequence destinations supply initialized `SequenceSpan` scratch and
 initialized output storage. The existing scalar sequence walker validates the
 complete span plan before any element callback, preserving late-framing error
-precedence. Raw `Vec<u8>` and element-framed `ConstVec<u8>` retain distinct layouts.
+precedence. In minor 0, `ConstVec<u8>` frames each byte and `Vec<u8>` stores
+raw bytes. In dense, both use raw bytes. Prepared dense `BTreeSet<u8>` decoding
+checks strict byte order directly without allocating element spans.
 Logical sequence/storage limits still apply; they do not fund physical backing.
 Callers must admit every buffer and crypto leaf before the operation, validate
 intrinsic type/length bounds separately from local bank geometry, retain input
@@ -1005,9 +1036,28 @@ decoding is sequential in V1, so its budget counters stay in the calling decode
 scope. Application-defined deserializers that create threads must pass a
 bounded decode operation explicitly. Lazy callers must use
 `stream_seq_iter_with_limits`, `StreamSeqIter::new_with_limits`, or the bounded
-`StreamMapIter` constructors so the iterator owns a cloneable budget context
-and reapplies it for every `next`/`finish` call. No thread-local guard is moved
-with an iterator.
+`StreamMapIter` constructors so the iterator owns a cloneable budget context.
+Each read applies the frame's layout and the iterator's budget for that call
+and restores the caller's context before returning.
+
+Streaming sequence and map readers bound counts, length prefixes and bodies
+by the header's declared uncompressed payload length. A truncated prefix
+returns `LengthMismatch` at that boundary. On an uncompressed stream it
+cannot consume bytes from the next frame. A compressed payload must come from
+one zstd frame that expands to exactly the declared length. The decoder may
+buffer compressed input ahead of the current read.
+
+Streaming follows the same byte layout as slice decoding. `Vec<u8>` stores
+raw bytes after the count in every layout. Byte deques, lists and sets use
+raw bytes only in dense layout. Count inspection checks the declared count
+and minimum extent without validating the elements or checksum. Collectors
+charge the same destination storage as slice decoders and reject duplicate
+set elements and map keys. Each decoded field must consume its entire span.
+
+A sequence can continue after an invalid value if the reader consumed its
+complete body. An incomplete body, malformed prefix or failed map field ends
+iteration. Call `finish()` to drain unread fields and verify framing and
+checksum, including for an empty map. Draining skips value decoding.
 
 Explicitly unbounded low-level decode scopes remain an internal trusted-data
 concern; public byte-slice framed and exact-slice boundaries retain their
@@ -1089,10 +1139,13 @@ The default `JsonDeserialize::json_from_value` adapter serializes its native
 `Value` input through the count-first bounded writer. Its exact temporary JSON
 buffer is charged to the active decode scope before allocation; the subsequent
 typed parser retains that scope and independently charges its destination owners.
-This complete-document scratch is not a single decoded string field. The native
-`Value` writer identifies empty arrays and objects explicitly: an empty terminal
-at structural depth 33 requires no child level, while populated containers retain
-the original child-level guard. Its paired sink entry and exit remain mandatory.
+This complete-document scratch is not a single decoded string field.
+
+The checked writers for native `Value` trees and already validated JSON text
+both admit an empty array or object at structural depth 33. A populated
+container needs another level for its children. The text writer preserves
+whitespace inside empty containers. Every successful container entry has a
+matching exit, including when the sink refuses a write.
 
 Owned `Parser` strings, `Parser`/`TapeWalker` string-reference and key readers,
 and native string/map conversions check decoded UTF-8 field bytes against the
@@ -1100,9 +1153,11 @@ active `max_field_bytes` limit.
 Escapes count their decoded bytes, including object keys and hexadecimal string
 fields; quoting and escape spelling do not add field bytes. The original scope
 and error provenance are retained. Existing owned-string allocation charges
-remain single charges. Arena and inline tape string readers validate/count their
-own escape grammar before allocating scratch, then emit admitted bytes through
-the same kernel. This field check does not replace arena allocation accounting
+remain single charges. Arena and inline tape string readers borrow plain text.
+For escaped text they count decoded bytes before reserving space, then write
+directly into the reusable arena. Key hashing and exact field matching consume
+the same decoded UTF-8 chunks without allocating a string. This field check does
+not replace arena allocation accounting
 or add a field policy to lexical-only skipping APIs or raw `Reader` token slices.
 
 Owned JSON cleanup threads parent ownership through existing child slots and
@@ -1618,15 +1673,24 @@ clearing owner too. The previous instruction-vector layout is not decoded.
 Norito hardware acceleration is performance-only. Accelerated paths must either
 produce the same semantic result as the scalar path or fall back:
 
-- GPU CRC64 helpers must pass startup self-tests that include large payloads and
-  chunk-boundary sizes. Sampled production calls compare the GPU checksum to the
-  portable CRC64-XZ fallback; any mismatch marks the helper unavailable and the
-  call is recomputed on CPU.
+- GPU CRC64 helpers must pass registration checks covering large payloads and
+  chunk boundaries. Norito compares the first four successful calls and every
+  257th call with portable CRC64-XZ. On mismatch the CPU computes the checksum
+  and the helper stays disabled for the process. A transient helper error
+  uses the CPU for that call and leaves the registered helper available.
 - CPU SIMD CRC64 candidates are selected only after startup parity checks against
   the portable fallback. Targets whose SIMD kernel fails the check use the
   portable slicing-by-16 tables instead. PMULL and PCLMULQDQ fold complete
   16-byte blocks at any input alignment, with eight independent accumulators
   per 128-byte group. The portable tail processes eight bytes together when available.
+- Metal and CUDA generate chunk-local matches. The shared host encoder checks
+  every match against the input before assembling the frame. Both plugin
+  decoders accept a single self-contained Zstd frame and respect the caller's
+  output capacity. Dictionary-trained archives use a separate path.
+- Norito reads compressed archives with the same bounded CPU decoder even
+  when GPU compression is enabled. Reading does not initialize the compression
+  helper. The archive must contain one frame that expands to the declared
+  payload length and matches the header CRC64.
 - GPU zstd compression is validated by requiring sampled GPU output to be a
   single zstd frame, decoding it on CPU, and comparing the uncompressed bytes to
   the original payload. GPU helpers may emit different valid single-frame zstd
@@ -1635,8 +1699,13 @@ produce the same semantic result as the scalar path or fall back:
   decode mismatch disables the GPU backend and falls back to CPU compression.
   Consensus-critical code must not hash or sign public Norito compressed bytes
   unless that callsite fixes its own compression implementation.
-- JSON Stage-1 output is validated against scalar results before use so
-  quote/string state and error ordering remain hardware-independent.
+- JSON Stage-1 GPU registration compares offsets with the scalar reference.
+  Every SIMD and GPU index must have strictly increasing, in-bounds offsets
+  pointing to quotes or structural punctuation. With `stage1-validate`, debug
+  builds also compare these indexes with the scalar result up to 256 KiB.
+  Failed checks use the scalar result. Parallel scans compose chunk boundaries
+  in order, preserving whether the next byte is outside a string, inside a
+  string or escaped.
 
 ## String Encoding
 
@@ -1887,17 +1956,21 @@ contract does not change key spellings, decoding, or the map wire layout.
 
 ## Heap Encoding
 
-`BinaryHeap<T>` uses the ordinary element-sequence layout: a fixed-width
-little-endian u64 count followed by each element's active-layout length prefix
-and payload. Elements appear in ascending `Ord` order. Within an equal-`Ord`
+`BinaryHeap<T>` uses the ordinary element-sequence layout. Minor 0 writes a
+fixed-width little-endian `u64` count. Dense writes a shortest-form varint
+count. Each element has a length prefix except in a dense `BinaryHeap<u8>`,
+which stores one raw byte per element, including repetitions.
+
+Elements appear in ascending `Ord` order. Within an equal-`Ord`
 group, their active-layout payload bytes appear in lexicographic order.
 Equality under `Ord` does not imply identical payloads; the encoded order must
 therefore be independent of heap backing, insertion history and reconstruction.
 Equal payloads retain every element and its multiplicity.
 
 The encoder admits the sorted-reference array through the original cumulative
-codec context before allocation. Uniquely ordered heaps use only that array.
-Tied groups additionally admit an exact three-usize metadata entry for every
+codec context before allocation. Uniquely ordered heaps and dense byte heaps
+use only that array, since equal bytes always have identical payloads.
+Other tied groups additionally admit an exact three-usize metadata entry for every
 tied element and one packed arena containing their measured payloads. Checked
 writes cannot exceed the measured key lengths. The comparator only borrows
 those admitted bytes; it neither serializes elements nor allocates sorting
@@ -1905,8 +1978,8 @@ scratch. The sequence emits the same key bytes that established tie order.
 
 Every real reference, metadata, key-arena and nested element allocation joins
 the original context, including each separate framing pass. Releasing local
-scratch does not reset cumulative charges. Length-only heap measurement must
-also construct real tie keys to establish canonical order; nested measurements
+scratch does not reset cumulative charges. Where the encoder needs tie keys,
+length-only measurement constructs the same keys. Nested measurements
 needed for those writes consume the same finite count-work allowance. The
 codec incorporates its already measured keys without counting their payloads
 again. No additional layout flag, frame identity or alternate decoder is used.
@@ -1953,10 +2026,54 @@ reconstruction and bounds.
 
 ## NCB Columnar (internal)
 
-NCB payloads are exact and canonical:
+NCB readers enforce the following rules.
 - Alignment padding between NCB columns must be zero-filled.
 - Bitset padding bits (flags and presence) must be zero.
+- Offsets start at zero and never decrease. Every string offset, including
+  those in dictionaries and optional columns, must be a UTF-8 character
+  boundary. Equal adjacent offsets encode an empty field.
 - Trailing bytes after the NCB payload are rejected.
+
+Integer columns use little-endian words. Rust views can borrow fixed-width
+columns directly on suitably aligned little-endian inputs. They reconstruct
+the same values for unaligned inputs, big-endian hosts and delta columns.
+
+Delta columns start with a fixed-width base when nonempty. Each following
+value stores its signed difference from the previous unsigned value as a
+ZigZag-encoded, shortest-form `u64` varint. An ID gap outside the `i64`
+range requires fixed-width IDs for the whole block, even when deltas were
+requested. Decoders reject a step outside the destination's unsigned range.
+The Rust writer counts the base and varints before allocating the block.
+Automatic selection keeps fixed width as soon as the delta size reaches
+the fixed size. Empty columns, single values and ties use fixed width.
+Explicit delta selection can increase the size.
+
+Optional strings and integers begin with one presence bit per row, low bit
+first. Pad that bitmap to a multiple of four bytes relative to the start of
+the optional column, even if delta IDs end mid-word. Only present rows
+contribute values. Strings have one more `u32` offset than present rows,
+followed by their UTF-8 bytes. A present empty string repeats an offset.
+The Rust adaptive writer uses AoS if the combined string bytes exceed `u32`.
+
+Enum rows store one byte per tag after the IDs, with `0` for `Name` and
+`1` for `Code`. Each variant stores its values in row order in a separate
+four-byte-aligned column. Code deltas span intervening `Name` rows. The
+Rust writer reads both variants directly from the input. The Rust reader
+indexes each group of 64 tags with a name mask and the count of preceding
+names. It uses that same in-memory index for row lookups and filtered scans.
+
+Rust AoS and NCB views both return `EnumBorrow` from `payload(i)`. A name
+borrows the input bytes, so callers can drop the view and pass the payload
+directly to either encoder. Use `RowEnumOwned::from(payload)` to keep the
+value after releasing the input.
+
+Rust string and enum views expose double-ended row and column iterators.
+Borrowed scans such as `view.iter_names_flag_true_fast().rev()` traverse
+the input in reverse without allocating. The enum methods ending in
+`_fast_rev()` return owned results that can outlive the view and its input.
+The string views' `name(i)` and the enum view's `name_k(k)` return
+`Error::LengthMismatch` for an out-of-range index. Four-column string views
+also check dictionary codes on access.
 
 For Rust NCB rows `(u64, &str, u32, bool)` and `(u64, Name | Code, bool)`,
 automatic name encoding compares the existing offsets and dictionary layouts.
@@ -1985,15 +2102,6 @@ For three-column `(u64, &[u8], bool)` rows, the Rust NCB encoder sizes the
 body and writes offsets and borrowed fields directly into its output. The
 adaptive encoder uses AoS if the NCB row count or byte offsets exceed `u32`.
 
-For enum `Code(u32)` values, the Rust adaptive encoder counts the ZigZag
-varint bytes between consecutive codes, including codes separated by `Name`
-rows. The first code occupies four bytes in either layout. For `c >= 2`
-codes, delta coding wins only when the remaining varints total less than
-`4 * (c - 1)` bytes. Each delta occupies one to five bytes. With `s` bytes
-saved so far and `r` deltas left, the final savings lie in `[s - r, s + 3r]`.
-The encoder can stop counting once that interval decides the layout. Ties,
-empty columns and single codes use raw u32s.
-
 For four-column string rows, an overflowing plain name blob can still use
 a dictionary if its offsets fit. The tagged adaptive helper can use AoS
 when neither NCB representation fits. Lookups scan up to four distinct
@@ -2017,10 +2125,24 @@ borrowed payloads directly into the sized output buffer.
 The `norito::aos` helpers used by adaptive columnar encoders follow the same
 length prefix rules and honor the active `COMPACT_LEN` flag, so embedded AoS
 payloads stay consistent with their parent Norito headers.
-For three- and four-column string or byte rows, the Rust writer sums the active
-length-prefix widths and field sizes before allocating the body. The string
-decoder checks the complete byte-row structure, then validates UTF-8 while
-reusing each name's allocation.
+The row count precedes a version byte (`0x01`) except in enum bodies, where
+the rows immediately follow the count. Owned decoders require an exact body.
+Borrowed views consume the declared rows from a prefix and validate UTF-8
+when the caller requests a name.
+
+The Rust writer sizes each standalone AoS body before allocating it. The size
+includes the active length prefixes, discriminants and present fields. A small
+adaptive probe compares that size with the planned NCB body size. It writes
+the tag and the winning body directly into one output buffer. AoS wins ties.
+NCB alignment is relative to the body after the tag. The probe counts the AoS
+length prefix toward the enclosing frame's compact-length flag in either case.
+When the row count exceeds the NCB `u32` limit, adaptive writers use AoS.
+
+The Python and Kotlin helpers use compact lengths. They check the row count
+against the remaining body before allocating rows, bound each variable-length
+field and reject malformed UTF-8 in names. In Rust, the owned three- and
+four-column string decoders check the complete byte-row structure, then
+validate UTF-8 while reusing each name's allocation.
 Compact field lengths below 128 occupy one byte, which the row writer appends
 directly. The count prefix already records the body's compact-length use.
 The four-column byte decoder can step through consecutive equal short fields

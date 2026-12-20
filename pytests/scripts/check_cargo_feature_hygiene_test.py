@@ -44,6 +44,20 @@ def _guarded_document(package: str) -> dict:
     return FEATURE_HYGIENE._load_toml(_manifest_path(package))
 
 
+def test_model_base_scratch_allocation_probe_is_test_only() -> None:
+    manifest = _guarded_document("iroha_model_base")
+    assert "iroha_allocation" not in manifest["dependencies"]
+    assert manifest["dev-dependencies"]["iroha_allocation"]["workspace"] is True
+
+
+def test_adoption_import_uses_test_only_json_and_seeded_keys() -> None:
+    manifest = _guarded_document("iroha_adoption_import")
+    assert "norito" not in manifest["dependencies"]
+    assert "json" in manifest["dev-dependencies"]["norito"]["features"]
+    assert "rand" not in manifest["dependencies"]["iroha_crypto"].get("features", [])
+    assert "iroha_crypto" not in manifest["dev-dependencies"]
+
+
 def _guarded_errors(package: str, document: dict) -> list[str]:
     return FEATURE_HYGIENE._check_expected_features(document, _manifest_path(package))
 
@@ -448,6 +462,18 @@ def test_rejects_stale_explicit_opt_in_name(monkeypatch) -> None:
 
     assert any(
         "stale explicit opt-in feature `retired-opt-in`" in error for error in errors
+    )
+
+
+@pytest.mark.parametrize("owner", ["dep:iroha_zkp_halo2", "sorafs_car/da-ipa"])
+def test_torii_ipa_commitment_requires_both_owners(owner: str) -> None:
+    """Torii's IPA feature must select the shared chunk commitment implementation."""
+    document = _guarded_document("iroha_torii")
+    assert _guarded_errors("iroha_torii", document) == []
+    document["features"]["ipa-commitment"].remove(owner)
+    assert any(
+        "feature `ipa-commitment` must be" in error
+        for error in _guarded_errors("iroha_torii", document)
     )
 
 
@@ -1166,6 +1192,27 @@ def test_repository_model_dependency_closure_excludes_storage() -> None:
     ) == []
 
 
+def test_round_trace_examples_require_the_opt_in_simulator() -> None:
+    document = _guarded_document("iroha_sumeragi")
+    assert "sim" not in document["features"]["default"]
+    examples = {target["name"]: target for target in document.get("example", [])}
+    for name in ("makoto_round_core_traces", "makoto_round_driver_traces"):
+        assert name in examples
+        assert examples[name]["required-features"] == ["sim"]
+
+
+def test_orchestrator_fetches_have_manifest_and_chunk_types_without_cli_tools() -> None:
+    document = _guarded_document("sorafs_orchestrator")
+    dependencies = document["dependencies"]
+    cli = document["features"]["cli-orchestrator"]
+    for name in ("sorafs_manifest", "sorafs_chunker"):
+        assert not dependencies[name].get("optional", False)
+        assert f"dep:{name}" not in cli
+    for name in ("iroha_version", "sha3"):
+        assert dependencies[name].get("optional") is True
+        assert f"dep:{name}" in cli
+
+
 def test_cli_runtime_features_are_mandatory_normal_dependencies() -> None:
     document = _guarded_document("iroha_cli_lib")
     assert _guarded_errors("iroha_cli_lib", document) == []
@@ -1214,10 +1261,34 @@ def test_crypto_dispatch_is_optional_and_macos_only() -> None:
     """Only parallel crypto needs the macOS synchronous work queue."""
     crypto = _guarded_document("iroha_crypto")
     assert _guarded_errors("iroha_crypto", crypto) == []
-    assert crypto["features"]["rayon"] == ["dep:rayon", "dep:dispatch"]
+    assert crypto["features"]["rayon"] == ["dep:rayon", "dep:dispatch", "soranet_pq/rayon"]
     assert "dispatch" not in crypto["dependencies"]
     macos = crypto["target"]['cfg(target_os = "macos")']["dependencies"]
     assert macos["dispatch"]["optional"] is True
+
+    crypto["features"]["rayon"].remove("soranet_pq/rayon")
+    errors = _guarded_errors("iroha_crypto", crypto)
+    assert any("feature `rayon` must be" in error for error in errors), errors
+
+
+def test_mldsa_metal_requires_explicit_apple_silicon_acceleration() -> None:
+    """Keep the daemon's opt-in and all three target-specific dependencies explicit."""
+    crypto = _guarded_document("iroha_crypto")
+    assert _guarded_errors("iroha_crypto", crypto) == []
+    daemon = _guarded_document("irohad_lib")
+    assert "iroha_crypto/mldsa-metal" in daemon["features"]["accel-metal"]
+    target = 'cfg(all(target_os = "macos", target_arch = "aarch64"))'
+    for name in ("objc2", "objc2-foundation", "objc2-metal"):
+        assert name not in crypto["dependencies"]
+        assert crypto["target"][target]["dependencies"][name]["optional"] is True
+        changed = copy.deepcopy(crypto)
+        changed["features"]["mldsa-metal"].remove(f"dep:{name}")
+        errors = _guarded_errors("iroha_crypto", changed)
+        assert any("feature `mldsa-metal` must be" in error for error in errors), errors
+
+    crypto["features"]["node-crypto"].append("mldsa-metal")
+    errors = _guarded_errors("iroha_crypto", crypto)
+    assert any("explicit opt-in feature `mldsa-metal` is reachable" in error for error in errors), errors
 
 
 def test_bls_requires_explicit_arrayvec_dependency_forwarding() -> None:

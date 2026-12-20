@@ -101,7 +101,7 @@ fn original_retail_permit_rejects_changed_receipt_and_foreign_invocation_scope()
 
 #[test]
 fn original_idle_reward_refusal_rolls_back_witness_and_source_before_exact_retry() {
-    crate::retail_fee_tests::with_original_due_idle_wallet(|block, _policy, owner| {
+    crate::retail_fee_tests::with_original_due_idle_wallet(|block, policy, owner| {
         let (reward_key, original_bytes) = {
             let mut setup = block.transaction();
             let binding = crate::validation_fee::active_payout_binding_at_height(
@@ -123,14 +123,42 @@ fn original_idle_reward_refusal_rolls_back_witness_and_source_before_exact_retry
             (path, original)
         };
         let account_before = account_state(&block.world, &owner).unwrap();
+        let wallet = AssetId::new(policy.ds_asset_id.clone(), owner.clone());
+        let treasury = AssetId::new(policy.ds_asset_id, policy.treasury_account_id);
+        let treasury_before = stored_balance(&block.world, &treasury).unwrap();
+        let cursor: StatePath = "retail_fee_control_v1/sweep_cursor".parse().unwrap();
+        assert!(block.world.smart_contract_state.get(&cursor).is_none());
+        // Include the protected reward rows, history frontier, receipt head
+        // tree and sequence index in the same rollback check as the cursor.
+        let state_before = block
+            .world
+            .smart_contract_state
+            .iter()
+            .map(|(path, bytes)| (path.clone(), bytes.clone()))
+            .collect::<Vec<_>>();
         let quota_before = block.native_maintenance_usage_for_testing();
+        let other_pools = block.fastpq_source_usage_for_testing();
         let fragments = block.committed_fragment_count();
         let _recording = crate::exec_witness::begin_exec_witness_capture().unwrap();
         let witness_before = crate::exec_witness::snapshot_exec_witness();
         process_idle_accounts(block).unwrap();
         assert_eq!(account_state(&block.world, &owner).unwrap(), account_before);
+        assert_eq!(stored_balance(&block.world, &wallet).unwrap(), 1_000);
+        assert_eq!(
+            stored_balance(&block.world, &treasury).unwrap(),
+            treasury_before
+        );
+        assert!(
+            block
+                .world
+                .smart_contract_state
+                .iter()
+                .eq(state_before.iter().map(|(path, bytes)| (path, bytes))),
+            "failed settlement must leave every fee, reward and cursor row unchanged"
+        );
         assert!(receipts(&block.world, &owner, None, 10).unwrap().is_empty());
         assert_eq!(block.native_maintenance_usage_for_testing(), quota_before);
+        assert_eq!(block.fastpq_source_usage_for_testing(), other_pools);
         assert_eq!(block.committed_fragment_count(), fragments);
         assert_eq!(
             crate::exec_witness::snapshot_exec_witness(),
@@ -140,9 +168,12 @@ fn original_idle_reward_refusal_rolls_back_witness_and_source_before_exact_retry
         {
             let mut repair = block.transaction();
             if let Some(bytes) = original_bytes {
-                repair.world.smart_contract_state.insert(reward_key, bytes);
+                repair
+                    .world
+                    .smart_contract_state
+                    .insert(reward_key.clone(), bytes);
             } else {
-                repair.world.smart_contract_state.remove(reward_key);
+                repair.world.smart_contract_state.remove(reward_key.clone());
             }
             repair.apply();
         }
@@ -150,6 +181,20 @@ fn original_idle_reward_refusal_rolls_back_witness_and_source_before_exact_retry
         let rows = receipts(&block.world, &owner, None, 10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].collected_minor, rows[0].waived_minor), (100, 0));
+        assert_eq!(stored_balance(&block.world, &wallet).unwrap(), 900);
+        assert_eq!(
+            stored_balance(&block.world, &treasury).unwrap(),
+            treasury_before + 100
+        );
+        assert_eq!(
+            block.world.smart_contract_state.get(&cursor),
+            Some(&norito::to_bytes(&key(&owner)).unwrap())
+        );
+        let rewards: iroha_data_model::validation_fee_rewards::ValidationFeeRewardsState =
+            norito::decode_canonical(block.world.smart_contract_state.get(&reward_key).unwrap())
+                .unwrap();
+        assert_eq!((rewards.pending_sbd_total, rewards.reserved_xor), (100, 0));
+        assert_eq!(block.fastpq_source_usage_for_testing(), other_pools);
         assert_eq!(
             block
                 .native_maintenance_usage_for_testing()

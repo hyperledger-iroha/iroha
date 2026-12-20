@@ -50,9 +50,10 @@ custody, durable validator relaying and whole-network qualification.
 
 **Autoscale** is a deterministic rule in `G`'s execution. From committed load samples it opens a
 new elastic lane (a fresh incarnation with a pinned committee, active two `G` heights later) or
-closes the highest one. Closing is one committed height `c`; the **freshness bound** `A` makes
-every lane block anchored before `c` unmergeable after `G` height `c + A`, so the lane's final
-frontier is fixed at `c + A` with no drain vote. The lane is due for retirement at `c + A + 1`.
+closes the highest one. The committed closing height `c` and **freshness bound** `A` make
+every lane block anchored before `c` stale by `G` height `c + A`. A stale merge can still
+advance the certified frontier without executing its inputs. The last eligible carrier
+is `c + A + 1`, when the lane is due for retirement.
 A registered private-settlement bundle can hold its incarnation beyond that height (§6.3).
 
 Why this shape:
@@ -157,7 +158,8 @@ its input on failure and does not return a partially built State.
 
 The row uses global creation and retirement heights; native lane heights are not global
 occurrence heights. Live incarnations retain their original registration and pending-unbond
-custody. Retirement at `r = c + A + 1` admits reports through `r + evidence_horizon`
+custody. The actual removal height `r ≥ c + A + 1` accounts for registered settlement
+holds (§6.3). Retirement admits reports through `r + evidence_horizon`
 inclusively, and releases custody only after the mandatory penalty phase at
 `r + evidence_horizon + slashing_delay`. The installed evidence horizon and slashing delay are immutable, as specified in
 `sumeragi_evidence_api.md`; obligation finalization defensively keeps maximum stored fences
@@ -196,7 +198,14 @@ authenticated tip payload checks retained custody identity, immutable policy fen
 sparse signer bindings and retirement against the original creation owner. A missing reclaimed
 row grants historical storage authority only; it supplies no monetary authority.
 
-The production lane observer retains only bounded local reports. Proposer selection and follower
+The production lane observer prunes committed frames and refuses to requeue the same canonical
+report. Distinct signed proofs for the same offence still meet the signer replay fence at
+admission, including after restart. After verifying a single-signer lane proof
+against a committed signer fence, the proposer releases the matching local
+frame on the same State generation. Its bytes and original incarnation must
+match. Same-batch overlaps, root and multi-signer reports, source failures and
+unfinished reads cannot authorize this removal. The committed fence and its
+penalty remain unchanged. Proposer selection and follower
 admission use the same retained original-cut reader: authenticate the global creation and
 admission-parent carriers, restore the signed native branch backwards from the globally merged
 frontier, and keep the original payload and demotion-header owners until verification finishes.
@@ -241,8 +250,8 @@ component path and its focused checks do not establish the complete H3 or whole-
   that no longer lists a fixed lane or lists it with another committee or data space, or a chain
   without a policy). A fixed lane the policy still lists is recreated, as a new incarnation, once
   its closing incarnation retires.
-- **Retired** at `G` height `c + A + 1` (§6.3), or later while a registered private-settlement
-  bundle references the incarnation: the record is removed and the frontier is final.
+- **Retired** when `G` removes the record at `c + A + 1` (§6.3) or, if a registered
+  private-settlement bundle holds the incarnation, when the last hold ends.
 
 ### 2.3 The lane instance's configuration
 
@@ -399,6 +408,16 @@ The leader reserves slots for lane blocks first, lanes taking turns (rotating by
 none starves, and fills the rest with lane-0 transactions. A block with merges and no
 transactions of its own is work: lanes never wait for lane-0 traffic.
 
+Each certified frame requires authentication even when stale. In view zero the
+local builder uses the full per-lane limit. In a later view `v`, a fresh build
+additionally limits the total selected frames across lanes to
+`max(1, floor(max_merge_blocks / 2^v))`. This bounds repeated verification
+as the backlog grows. The rotating first lane still has the full transaction
+capacity for its first readable frame. Empty lanes consume no frame allowance.
+The same request keeps its bound through retries, and the next height starts
+with the ordinary view-zero policy. This choice applies only to fresh proposals.
+Locked proposals, incoming verification and replay keep the exact certified ranges.
+
 The section also declares a **time floor**: one millisecond after the latest creation time among
 the transactions of its fresh merged blocks. The block's canonical time is at least the floor
 (besides the parent-plus-cadence rule and its own transactions), so every merged transaction
@@ -499,8 +518,9 @@ certified frame per lane height (the same `KuraBlockStore` shape, under the lane
 storage identity). A `G` frame is committed only after the lane frames it merges are durable
 (append order), so replay after restart re-executes `G` blocks from local lane frames. A syncing
 node syncs each lane instance alongside `G` and executes a `G` block once its lanes reach the
-merged tips; lane frames of retired incarnations are kept while any retained `G` block references
-them and pruned with those `G` blocks. Opening a lane store enumerates its contiguous frames and
+merged tips. Retired incarnations keep their frames throughout the governed `G` replay
+interval and its undo and evidence dependencies as described below. Opening a lane store
+enumerates its contiguous frames and
 authenticates and synchronizes only the durable tip frame; every lower frame carries its own
 CommitQC and availability evidence and is authenticated by the read that first uses it, so an
 opening costs one frame whatever the lane's history.
@@ -652,12 +672,66 @@ follow both the map and per-key recovery guards.
 Direct evidence ancestry reads likewise retain the original instance directory and every
 ancestor across all frame reads and local refusals. Each frame opens through those retained
 descriptors; a late namespace refusal keeps the exact completed funded body and CommitQC for
-same-owner retry, and completed evidence rejoins the directory before attribution. This is
-original namespace custody, not a deletion lock or an authenticated history-release permit.
-TODO: physical retirement still requires authenticated complete-State restoration and an
-existing native-history owner that durably releases the full transitive replay/evidence
-interval. Startup currently replays genesis through the tip, so every referenced retired
-lane frame remains required and is not deleted by registry cleanup.
+same-owner retry, and completed evidence rejoins the directory before attribution. Independent
+inspection and evidence readers hold a shared lock on the first immutable frame throughout
+the read. A single-frame inspection checks the original file identity through the
+last byte. A retry decoding or authenticating frame one keeps its funded bytes,
+locked descriptor, original directory and schedule even if that file is renamed.
+Higher frames still recheck the independent frame-one anchor. Store readers retain
+the original writer lock, including delayed body reads.
+
+An authenticated Global validator can miss an entire public incarnation while offline.
+After retirement, a peer still applying a Global carrier may need its first lane
+certificate to start catch-up. A separate read-only worker answers unrouted control
+frames from the current Global committee. A live driver's decision takes precedence.
+The worker checks the authenticated Global root, the original universal data space,
+the serving member's original committee, the contiguous merged range and retirement
+in certified history. Reusing a lane number grants no access to a different incarnation.
+Neither a physical file nor a data space catalog entry establishes authority.
+
+Each lookup retains a single funded archive scan across local refusals. It
+processes one Global carrier per turn and rejoins the verified tip of its
+original prefix to the committed journal. Later appends can proceed during
+that scan. If Kura reports a missing carrier while its recent cache grows,
+the reader retries the same index with the original scan. A stable absence
+fails. The cache length cannot authorize a response or extend the captured
+prefix. Only an authenticated retirement and positive merged frontier
+qualify. The worker refreshes the reader set on publication and checks it
+again after preparing each row, immediately before sending or retrying.
+It releases an idle reader’s cached schedule after five seconds. The
+per-peer serving budget, metadata and payload queue limits still apply.
+
+For a Status at a missing height the worker sends the original CommitQC at that
+height. A sync request can fetch one matching entry. A payload request must name
+the exact block hash and receives the original manifest and actual signed RS16 rows.
+The historical reader holds the first-frame lock through delivery. A read of
+frame one must open the same file as the lock, even if a second file contains
+identical signed bytes. Each admitted
+request retains its own read, row cursor and transport receipt through local refusal.
+Only admitted bytes consume the peer's serving credit. Committee changes invalidate
+old recipients. The worker has no signing or voting path and creates no store.
+Missing or reclaimed history cannot be synthesized from a successor incarnation.
+
+Physical cleanup is confined to private startup after complete-State restoration authenticated
+by the certified successor, replay, the archive barrier and cold verification. Genesis replay
+retains every frame. The governed history boundary must already be covered by the restored
+height and agree with Kura's original locked journal, genesis and durable boundary record.
+The verifier walks the certified global prefix through the exact native execution result
+and checks carrier hashes against the durable journal.
+It releases only an original incarnation retired strictly before the floor's predecessor,
+with no live record, retained custody (including evidence) or merge anywhere from that
+predecessor through the durable tip. The certified poststate at `floor − 2` must already
+exclude the original incarnation, even if its scheduled height passed earlier. A
+replacement with the same lane number has its own
+instance and storage.
+
+Cleanup skips registered owners and requires nonblocking exclusive custody of both locks.
+It checks the complete contiguous file namespace and authenticates each frame under the
+original historical committee, exact commit certificate and signed availability before
+unlinking its original private file. Deletion proceeds from the highest frame down, leaving
+a contiguous prefix on interruption. A later verified startup repeats the checks. Missing
+authority, changed paths, resource refusal and live readers retain the affected frames.
+The custody lock, signing records, global carriers and context archive remain in place.
 
 ## 5. Routing and the queue
 
@@ -706,9 +780,41 @@ queued input; rescue carries it only when enough space remains
 
 ### 5.2 Queue partitions
 
-The transaction queue keeps one FIFO partition per lane (lane 0 is `G`'s). Gossip, admission
-limits and expiry are per node as today; the partition is derived by `route` when a transaction
-is admitted and recomputed when the catalog changes (after a lane opens or closes).
+The node retains one admission FIFO. Each lane worker scans it independently and derives
+its partition from committed routing at selection time. A worker checks its exact incarnation
+before selecting work. A replacement at the same lane ID cannot borrow the original worker's
+lease. Admission, gossip limits, charges and expiry remain per node.
+
+Gossip keeps one FIFO position per scheduled admission. Duplicate notifications
+keep the first position, so work deferred by a frame limit stays ahead of resends
+from the same batch. Removing an admission releases its position
+under the same index lock. A delayed admission notification cannot schedule a
+later admission of the same hash. Each poll samples at most one maximum
+gossip message of admission identities before resolving any routes. A
+concurrent retry cannot fill a different admission's retired position.
+Temporarily unroutable admissions move to the tail, so the next poll can
+reach the remaining work without retaining the lifecycle view across polls.
+Each send still checks the resident identity, committed route and destination
+authority.
+
+Each pass covers only admissions present when it starts. An entirely ineligible window with
+more entries schedules the same worker's bounded retry, without advancing another builder's
+cursor. Future inputs arm a clock retry only on their own route. An empty pass across a State
+publication or Queue admission change retries from the front. This also covers a new view
+when the old build received the admission wakeup. Successful selection restarts at the front
+on the next build, so a capacity limit leaves the suffix available in FIFO order. The global builder
+keeps its own scan and rescue policy (§5.1). These local cursors confer no consensus authority.
+
+After sizing, the lane builder and its asynchronous first-signature task share the
+same funded admission table. A refused allocation leaves the original builder and
+encoded bytes available for retry. Before signing a fresh proposal the signer checks
+the original Queue rows, their expiry and the State publication that authorized that
+incarnation. Re-admission of identical bytes cannot revive a withdrawn selection.
+A certified reproposal or recovery of an authenticated reservation remains bound to
+its original body and authority without depending on the previous process's Queue.
+Successful lane apply releases the local builder through the applied height, even
+if another view won. Any outstanding signer keeps its own share charged until it
+finishes. This does not remove the transaction from the Queue.
 
 ### 5.3 Retirement from the queue
 
@@ -762,13 +868,16 @@ transition never immediately reverses) and the cooldown has expired, execution s
 `closing = Some(h + 1)` on the highest active, non-closing elastic lane. From `c`:
 routing excludes the lane (§5.1), lane members refuse blocks anchored at or after `c` (§3.2
 step 3), and `G` merges only its blocks anchored before `c` (§4.3). At `G` height `c + A` every
-still-unmerged block of the lane is stale, so its frontier is final. At `c + A + 1` execution
+still-unmerged block of the lane is stale. At `c + A + 1` execution
 removes the record and the lane retires, unless a registered private-settlement bundle
 references the incarnation. Finalize continues on that exact incarnation
 (`private_settlement.md`), so the record stays until Finalize, Abort or expiry releases the
-bundle. Expiry is at most `max_expiry_blocks` after registration. A held record admits no
-anchor, and its frontier is already final. No drain vote or certificate exists: `G` alone
-decides the frontier.
+last bundle. Expiry is at most `max_expiry_blocks` after registration. The carrier at
+`c + A + 1` may still advance the certified frontier, with zero inputs from stale blocks.
+A hold extends neither routing nor the merge window. Later carriers cannot propose or
+accept references to that incarnation. Its original custody remains live until the same
+Global step removes the record and sets `retired_at`. Historical readers verify this
+removal in the certified poststate. Only `G` decides the frontier.
 
 ### 6.4 Stalled lanes
 
@@ -836,13 +945,79 @@ Done (`crates/iroha_core/src/sumeragi/lanes/`, `crates/iroha_data_model/src/sume
 - **Lane step:** frontiers, samples, retirement, fixed-lane reconciliation, stall close,
   autoscale with committee selection.
 
-Remaining:
+- **Node integration** runs a separate driver and availability owner for each active
+  incarnation. Instance routing, lane status and queue selection follow applied policy.
+  Public lane work executes on the global chain. Independent data space authority requires
+  its own signed root and State.
+- **Storage** releases idle runtime owners after retirement. Section 4.5 describes the
+  narrower conditions for physical release.
 
-1. **Multi-instance node (S5 core):** the node runs `G` plus one driver instance per active lane
-   (per-instance records, bodies and the shared lane store; observer labels), started when `G`
-   applies `active_from` and stopped after retirement; `net.rs` routes frames by instance id;
-   O9 isolation tests.
-2. **Status, telemetry, Torii and SDK DTOs; kagami/localnet lane policies.**
-3. **Tests:** a P2P network soak with elastic scale-out and scale-in under load and restarts
-   (in-process four-validator node tests and the simulator's F38 — a lane next to `G`, followed by
-   every node — already pass).
+Current-source qualification remains open for paid disjoint recovery, O9 isolation under
+saturation, elastic drain and recreation across restarts, replay after physical release,
+and the five matched pairs in `scripts/sumeragi_scaling_gate.py`. The ignored real-peer soak
+exercises lifecycle transitions separately from its timed workload. At each
+agreement check the authorized fixture reader streams each peer's Global
+blocks from the pinned genesis through the common applied tip. It checks
+the height and parent of every header, compares block hashes and live lane
+records, and requires the tip to remain applied and committed during the read.
+Before a planned stop, the timed soak excludes that peer from new requests
+and waits up to one check window for its original calls to return. This wait
+remains in the steady interval. Other peers continue taking submissions.
+When another restart no longer fits, load continues to the deadline.
+Every complete remaining window is checked for progress.
+A client never resubmits an input. A volatile admission lost with its sole
+ingress before dissemination is outside this managed restart guarantee.
+The timed load can end during scale-in or before a new incarnation's first
+merge. After the workers stop, the fixture finishes any existing close at
+its committed boundary and proves a fresh merged input on the second shard.
+Scale-out uses bursts of four distinct signed inputs, submitted once each.
+All four must reach local State before the next burst. The last applied
+height must carry the witnessed input in the certified merged suffix.
+The regular four-validator test starts this phase with an unmerged lane and
+a short signed closing interval. Both tests restart one validator during
+closing, another after retirement and a third after the replacement merges.
+The fixed and elastic fixtures check the successful input in the Global
+merged suffix, its execution route, and the incarnation, hash and result
+of the observed frontier. A rescued input at the same height cannot qualify.
+Each controlled restart requires a successful exit of the original boot.
+All four must still return the original transaction at its original applied
+height without any further submissions. This test does not qualify the timed
+workload or its latency and liveness bounds.
+
+The disjoint fixture checks the execution context at each original paid input's
+canonical index, the merged suffix, the fee receipt and both payer balances.
+The stopped committee rejoins concurrently under individual readiness deadlines.
+The payment retains its original expiry. The later all-seat restart remains serial.
+Each stopped seat must report one successful terminal event for its original
+boot. The separate N=3 read-only restart fixture checks the original settlement
+and fee on all sixteen replacements without an idempotency submission.
+
+For scaling, the four-validator fixture reads each genesis transaction's
+`topology` and keeps each BLS-normal peer paired with its proof when sorting
+the fixed committee. Reanalysis follows the receipted collector journal from
+preflight through the last scheduled drain sample and finish. Each sample must
+meet the collector's timing bounds and retain the same four distinct process
+identities and pinned executable across both sides of the observation.
+The collector awaits the account-bound SDK's signed parameter and baseline
+queries before starting its clock. When a signed request is due and both
+submission and observation capacity are available, the collector dispatches
+it before processing unrelated status results or preparing later requests.
+At capacity it processes ready completions first. Dispatch checks the actual
+time against the original slot and lag bound. After drain it reads each signer's account
+again, one at a time, and compares the complete canonical account with the
+expected effects. A failed read leaves the run unqualified.
+The probe requests JSON from `/status` and `text/plain` from `/metrics`.
+The exposition version parameter is optional on the renderer's response.
+The probe checks the returned media type, body bounds and exact Kura projection.
+During State publication, a fully framed HTTP 503 on `/status` with one
+`x-iroha-reject-code: status_state_busy` permits another read of that same peer
+within the original sample, up to 32 attempts. The absolute deadline, wire
+budget and process identity bracket cover every attempt. Only a fresh success
+can supply the queue size. An exhausted refusal, any other HTTP failure or an
+unavailable Kura observation leaves the sample incomplete.
+
+The restricted-route STARK fixture waits for execution of the original signed
+hash within the submitter's transaction finality budget. Signed custody can
+precede execution by several views. The separate public response checks begin
+after the observer has applied the carrier. They require the exact proof record
+or a complete absence response from all three routes.

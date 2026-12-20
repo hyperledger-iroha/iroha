@@ -36,10 +36,13 @@ wrong-signer and retry controls in `signature.rs` and the wallet EIP-1559 tests.
 Common inputs: the Taira `NetworkId` is `0x11…11` (the §3.4 example value),
 the base time is `1 800 000 000 000` ms and outbound deadlines are one day
 later, and the native BLS fixture derives each committee from its fixed generation and seat.
-Contracts check the length of codec-3 (`taira_account`) fields (§3.1). The Taira-to-TON-testnet
-sender is a deterministic Ed25519 account so the Core settlement test can fund that account
-and record the same transfer the TON minter verifies. The EVM destination word is
-`word(0x22…22)`.
+The positive payload, commitment, EVM calldata and native transfer vectors use
+50-byte codec-3 commitments from `iroha_sccp::test_support::taira_account`.
+The independent EVM model takes its sender and recipient from the BSC and TON
+mainnet inbound payloads respectively. The Core TON testnet settlement cases
+open the same fixture accounts as the outbound payload and inbound transfer
+event. Contract length limits remain as specified in §3.1. The EVM destination
+word is `word(0x22…22)`.
 
 Regenerate after a reviewed layout change, then review the diff:
 

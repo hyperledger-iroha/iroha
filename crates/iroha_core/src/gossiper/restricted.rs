@@ -4,10 +4,11 @@ use std::{collections::BTreeMap, num::NonZeroUsize};
 
 use super::{DROP_REASON_NO_RESTRICTED_TARGETS, GossipRoute, TransactionGossiper};
 use crate::{
+    execution_attempt::ExecutionAttemptError,
     queue::GossipBatchEntry,
     state::{WorldReadOnly, live_consensus_key_pop_for_peer_on_lane},
     sumeragi::{
-        lanes::{lane_height_config, routing::committed_root_scope},
+        lanes::{lane_height_config, routing::read_routing_root_scope},
         schedule::scheduled_committee,
     },
 };
@@ -39,17 +40,18 @@ pub(super) fn committee(
     world: &impl WorldReadOnly,
     applied_height: u64,
     route: GossipRoute,
-) -> Result<Vec<PeerId>, &'static str> {
-    match committed_root_scope(world).ok_or("missing_root_scope")? {
+) -> Result<Vec<PeerId>, ExecutionAttemptError<&'static str>> {
+    let scope = read_routing_root_scope(world).map_err(ExecutionAttemptError::Deferred)?;
+    match scope.ok_or("missing_root_scope")? {
         SumeragiRootScope::Dataspace { dataspace_id, .. } => {
             if route.lane_id != LaneId::SINGLE || route.dataspace_id != dataspace_id {
-                return Err("private_root_route_mismatch");
+                return Err("private_root_route_mismatch".into());
             }
             let height = applied_height
                 .checked_add(1)
                 .ok_or("private_root_height_overflow")?;
             return scheduled_committee(world, height)
-                .map_err(|_| "unavailable_private_root_committee");
+                .map_err(|_| "unavailable_private_root_committee".into());
         }
         SumeragiRootScope::Global => {}
     }
@@ -58,10 +60,10 @@ pub(super) fn committee(
         .lane(route.lane_id)
         .ok_or("missing_native_lane")?;
     if record.dataspace != route.dataspace_id || route.dataspace_id == DataSpaceId::UNIVERSAL {
-        return Err("native_lane_dataspace_mismatch");
+        return Err("native_lane_dataspace_mismatch".into());
     }
     if !record.admits_anchor(applied_height) {
-        return Err("inactive_native_lane");
+        return Err("inactive_native_lane".into());
     }
     lane_height_config(record).map_err(|_| "invalid_native_lane_committee")?;
     Ok(record
@@ -89,7 +91,11 @@ pub(super) fn targets(
     cap: Option<NonZeroUsize>,
     seed: u64,
 ) -> Result<Vec<PeerId>, &'static str> {
-    let members = committee(world, applied_height, route)?;
+    // Outbound failures keep the sampled hashes on the existing resend ring.
+    let members = committee(world, applied_height, route).map_err(|error| match error {
+        ExecutionAttemptError::Rejected(reason) => reason,
+        ExecutionAttemptError::Deferred(_) => "root_scope_deferred",
+    })?;
     let eligible = members
         .into_iter()
         .filter(|peer| online.contains(peer))

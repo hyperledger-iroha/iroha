@@ -151,7 +151,11 @@ The parser's errors are therefore `ERR_INVALID_LENGTH`,
 `ERR_MISSING_I105_SENTINEL`, `ERR_I105_TOO_SHORT`, `ERR_INVALID_I105_CHAR`,
 `ERR_INVALID_HEX_ADDRESS` and `ERR_DECODE_RESOURCE_LIMIT` as today (an I105
 payload longer than 16,384 symbols is refused with `ERR_DECODE_RESOURCE_LIMIT`
-before base conversion). A numeric sentinel is read with each canonical
+before base conversion). A refused scratch allocation has the same public
+code. The parser preserves its requested byte count so Core can defer the
+unfinished read and retry the same literal. Exceeding the symbol bound is a
+completed refusal, including inside a live decode scope.
+A numeric sentinel is read with each canonical
 sentinel of one to five digits, and the bound applies to every reading before
 any is converted. Every reading whose payload has at most 66 symbols (the
 longest ID literal payload, section 2.4) is converted; of the longer readings,
@@ -1536,7 +1540,7 @@ Caps flagged by the inventory:
 | --- | --- | --- | --- |
 | `SIGNED_TRANSACTION_ENVELOPE_RESERVE_BYTES_V1` (`iroha_config/src/parameters/defaults.rs`) | 4 KiB | 12 KiB | It is measured after the unsigned completion transaction, which no longer contains the completion signer's controller; the witness, bounded by `COMPLETION_ACCOUNT_ID_MAX_CANONICAL_BYTES_V1` (8 KiB), moves into the reserve |
 | `ACCOUNT_FAUCET_POLICY_MAX_BYTES` (`iroha_torii_shared/src/account_faucet_policy.rs`) | 4,096 | 24,576 | The advertisement gains `authority_public_key`, whose JSON form reaches about 16.5 KB for the SM2 ceiling |
-| `MAX_TRANSACTION_SIGNER_BYTES` and `MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES` (`parameter/system/resource_coherence.rs`) | 19,666 and 9,829 | 17,085 and 9,852 while the ID still embeds the controller (step 1); re-measured again when it no longer does | Pinned as the measured worst case by `maximal_action_context_constants_are_the_measured_worst_case` (`tests/maximum_proof_transport_v1.rs`) and in `specs/zk_resource_contract.json`; member keys move into the witness policy once and bundle entries carry indices, so both values change and are re-measured, not chosen. Per ML-DSA-87 signer the largest step goes from 4pk + 2sig + 44 to 3pk + 2sig + 55; the largest signature cap the default transaction cap admits goes from 39 to 45 |
+| `MAX_TRANSACTION_SIGNER_BYTES` and `MAXIMAL_ACTION_TRANSACTION_FRAMING_BYTES` (`parameter/system/resource_coherence.rs`) | 19,666 and 9,829 | 11,884 and 10,205 (9,888 inline plus 317 for signed X.509 framing) | `maximal_action_context_constants_are_the_measured_worst_case` (`tests/maximum_proof_transport_v1.rs`) and `specs/zk_resource_contract.json` pin both terms. The authority witness carries member keys once and bundle entries carry indices. The default transaction cap reserves up to 65 signatures for one maximal action. |
 
 These stay: `CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1` (36 KiB, Torii and
 client; the client's per-controller size walk in `canonical_request_auth.rs` is
@@ -2702,15 +2706,19 @@ symbols).
   admission writes no controller record.
 - **Protocol accounts and implicit receive.** No caller depends on a user
   funding a protocol account that does not exist yet. Protocol logic creates
-  its custody before moving value into it (`ensure_custody_account` in
-  `isi/helpers.rs`, called by escrow, bond, VPN lease, atomic settlement and
-  native AMX; game and NFT custody insert their rows), and embedded protocol
-  movements require an existing destination
+  its custody before moving value into it. Escrow, bond, VPN lease, atomic
+  settlement, native AMX and contract deployment call `ensure_custody_account`
+  in `isi/helpers.rs`. Game and NFT custody insert their rows.
+  Embedded protocol movements require an existing destination
   (`NumericAssetDestinationAdmissionPolicy::ExistingAccount` in `isi/asset.rs`
   `embedded_user`). Only user-authored transfers (`transaction_user`), NFT and
   RWA transfers reach `ensure_receiving_account`. `ensure_custody_account` keeps
   accepting an existing row, which now only genesis or the owner can have
-  created. Genesis validation gains a check, which no code makes today, that
+  created. Contract deployment validates the lifecycle binding against the
+  address-derived subject before creating the controllerless row. Repeated
+  binding preserves its metadata and emits no second creation event. Ordinary
+  `Register<Account>` still rejects protocol IDs after genesis.
+  Genesis validation gains a check, which no code makes today, that
   every profile custody and keyless-role account a profile names
   (`iroha_config/src/profile.rs` `protocol_custody_account` and
   `keyless_role_account`, already `AccountId::protocol` IDs) is registered in

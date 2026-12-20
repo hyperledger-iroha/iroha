@@ -35,13 +35,14 @@ function withInbox(run) {
 
 test("raw native handles reject other owner types, ordinary objects, and forged prototypes", () => {
   withInbox((inbox, wrapped) => {
-    // A napi_external is opaque. Using it as a JS prototype crashes Node 26
-    // in Object.create before any binding runs. Test the raw wrong-owner
-    // handle directly and inherit from a genuine JS capability and a carrier.
+    // Installing an opaque N-API External as a prototype crashes V8 on Node 26.
+    // A proxy can report it safely. Use real inheritance for the JS objects.
+    const spoofed = new Proxy({}, { getPrototypeOf: () => inbox });
+    assert.equal(Object.getPrototypeOf(spoofed), inbox);
     const forged = Object.create(wrapped);
     assert.throws(() => forged.credit(null, "customer", "destination"), /payment inbox must come from its native factory/);
     const inheritedHandle = Object.create(Object.freeze({ handle: inbox }));
-    for (const wrong of [inbox, {}, Object.create(null), wrapped, forged, inheritedHandle, new Uint8Array([1])]) {
+    for (const wrong of [inbox, {}, Object.create(null), spoofed, wrapped, forged, inheritedHandle, new Uint8Array([1])]) {
       for (const operation of [
         () => binding.nativePaymentFullReturnCreateV1(wrong, wrong, "100", "{}"),
         () => binding.nativePaymentReturnTermsJsonV1(wrong),

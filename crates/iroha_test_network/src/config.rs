@@ -103,6 +103,7 @@ pub(crate) struct GenesisPolicyConfig {
     pub(crate) consensus_mode_override: Option<SumeragiConsensusMode>,
     pub(crate) confidential_policy_hash: Option<[u8; 32]>,
     pub(crate) preview_cadence_ms: Option<std::num::NonZeroU64>,
+    pub(crate) creation_time_base_ms: Option<u64>,
 }
 
 impl Default for GenesisPolicyConfig {
@@ -119,6 +120,7 @@ impl Default for GenesisPolicyConfig {
             consensus_mode_override: None,
             confidential_policy_hash: None,
             preview_cadence_ms: None,
+            creation_time_base_ms: None,
         }
     }
 }
@@ -345,6 +347,7 @@ pub(crate) fn genesis_with_keypair_and_post_topology_with_policies(
         consensus_handshake_meta,
         consensus_mode_override,
         confidential_policy_hash,
+        creation_time_base_ms,
         ..
     }: crate::config::GenesisPolicyConfig,
 ) -> GenesisBlock {
@@ -367,6 +370,7 @@ pub(crate) fn genesis_with_keypair_and_post_topology_with_policies(
             consensus_mode_override,
             confidential_policy_hash,
             preview_cadence_ms: None,
+            creation_time_base_ms,
         },
     )
     .0
@@ -390,6 +394,7 @@ pub(crate) fn genesis_with_keypair_and_post_topology_with_policies_and_staged_ha
         consensus_mode_override,
         confidential_policy_hash,
         preview_cadence_ms,
+        creation_time_base_ms,
     }: crate::config::GenesisPolicyConfig,
 ) -> (
     GenesisBlock,
@@ -416,6 +421,7 @@ pub(crate) fn genesis_with_keypair_and_post_topology_with_policies_and_staged_ha
             consensus_mode_override,
             confidential_policy_hash,
             preview_cadence_ms,
+            creation_time_base_ms,
         },
     )
 }
@@ -532,6 +538,7 @@ fn build_minimal_genesis_with_post_topology(
         consensus_handshake_meta,
         consensus_mode_override,
         confidential_policy_hash,
+        creation_time_base_ms,
         ..
     }: crate::config::GenesisPolicyConfig,
 ) -> GenesisBlock {
@@ -554,6 +561,7 @@ fn build_minimal_genesis_with_post_topology(
             consensus_mode_override,
             confidential_policy_hash,
             preview_cadence_ms: None,
+            creation_time_base_ms,
         },
     )
     .0
@@ -577,6 +585,7 @@ fn build_minimal_genesis_with_post_topology_and_staged_hash(
         consensus_mode_override,
         confidential_policy_hash,
         preview_cadence_ms,
+        creation_time_base_ms,
     }: crate::config::GenesisPolicyConfig,
 ) -> (
     GenesisBlock,
@@ -618,6 +627,7 @@ fn build_minimal_genesis_with_post_topology_and_staged_hash(
                 consensus_mode_override,
                 confidential_policy_hash,
                 preview_cadence_ms,
+                creation_time_base_ms,
                 ..Default::default()
             },
         );
@@ -701,6 +711,7 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
         consensus_mode_override,
         confidential_policy_hash,
         preview_cadence_ms,
+        creation_time_base_ms,
         ..
     }: crate::config::GenesisPolicyConfig,
 ) -> (
@@ -1138,14 +1149,22 @@ fn build_minimal_genesis_unexecuted_with_post_topology(
         .with_consensus_mode(consensus_mode)
         .with_consensus_meta()
         .expect("valid fixture consensus parameters");
-    let block = raw_genesis
-        .clone()
-        .build_and_sign_with_da_proof_policies_and_confidential_policy_hash(
+    let proposal = raw_genesis.clone();
+    let block = match creation_time_base_ms {
+        Some(base_ms) => proposal
+            .build_and_sign_with_da_proof_policies_and_confidential_policy_hash_at(
+                &genesis_key_pair,
+                da_proof_policies,
+                confidential_policy_hash,
+                base_ms,
+            ),
+        None => proposal.build_and_sign_with_da_proof_policies_and_confidential_policy_hash(
             &genesis_key_pair,
             da_proof_policies,
             confidential_policy_hash,
-        )
-        .expect("build minimal genesis");
+        ),
+    }
+    .expect("build minimal genesis");
     (
         block,
         genesis_account,

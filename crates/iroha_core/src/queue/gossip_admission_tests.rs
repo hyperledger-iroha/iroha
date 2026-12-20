@@ -87,7 +87,14 @@ fn gossip_admission_routes_once_in_one_view_and_retains_the_original_frame() {
         fixture.queue.routing_plan_hint(&hash),
         Some(single_default_plan())
     );
-    assert_eq!(fixture.queue.tx_gossip.pop(), Some(hash));
+    assert_eq!(
+        fixture
+            .queue
+            .gossip_batch(1, &fixture.state.view())
+            .first()
+            .map(|entry| entry.hash),
+        Some(hash)
+    );
 }
 
 #[test]
@@ -122,7 +129,14 @@ fn gossip_admission_refuses_an_advertised_plan_that_differs_from_the_local_plan(
     );
     assert_eq!(fixture.view_calls.load(Ordering::Relaxed), 1);
     assert!(!fixture.queue.contains_entrypoint_hash(hash));
-    assert_eq!(fixture.queue.tx_gossip.pop(), None);
+    assert_eq!(
+        fixture
+            .queue
+            .gossip_batch(1, &fixture.state.view())
+            .first()
+            .map(|entry| entry.hash),
+        None
+    );
 }
 
 #[test]

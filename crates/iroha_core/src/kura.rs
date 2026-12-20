@@ -5074,7 +5074,7 @@ impl Kura {
                 let index = transaction_entrypoint_index.as_deref_mut();
                 let bytes = block_store.read_committed_slot(height, slot, data_len, &mut buffer)?;
                 if let (Some(source), Some(walk)) = (&archive, &mut history)
-                    && height <= source.checkpoint.height
+                    && height <= source.boundary.last_archived
                 {
                     let bytes = bytes.ok_or(Error::CanonicalBlockWireMismatch { height })?;
                     let proof = source
@@ -5086,6 +5086,11 @@ impl Kura {
                     if height > 1 {
                         walk.advance(&proof)
                             .map_err(|_| Error::CanonicalBlockWireMismatch { height })?;
+                    }
+                    if height == source.boundary.last_archived
+                        && walk.tip().2 != source.boundary.archived_result
+                    {
+                        return Err(Error::CanonicalBlockWireMismatch { height });
                     }
                     // Historical proofs grant no current transaction locators.
                     if let Some(index) = index {
@@ -5591,7 +5596,7 @@ impl Kura {
         };
         use iroha_data_model::block::SharedSignedBlock;
         if self.taira_history.as_ref().is_some_and(|archive| {
-            u64::try_from(block_height.get()).is_ok_and(|h| h <= archive.checkpoint.height)
+            u64::try_from(block_height.get()).is_ok_and(|h| h <= archive.boundary.last_archived)
         }) {
             return Err(Error::IO(
                 std::io::Error::new(

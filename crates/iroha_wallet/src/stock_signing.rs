@@ -140,8 +140,7 @@ impl StockOrderV1 {
         ensure!(
             row.session_id == self.session_id
                 && row.revision == self.revision
-                && row.network_id == network.network_id
-                && row.asset_definition == self.xor_asset
+                && (row.network_id, &row.asset_definition) == (network.network_id, &self.xor_asset)
                 && !self.max_fee.is_zero(),
             "Stock selection, revision or fee mismatch"
         );

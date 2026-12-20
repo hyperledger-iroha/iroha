@@ -724,6 +724,8 @@ fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
         "runtime/taira_keyed_state/profile_cutover/certificate",
         "runtime/taira_read_scope/certificate",
         "runtime/taira_parliament_bootstrap/certificate",
+        "runtime/parliament_candidate_activation/grant",
+        "runtime/parliament_candidate_activation/certificate",
         "sorafs/repair/certificate",
     ] {
         let receipt: StatePath = text.parse().unwrap();
@@ -749,6 +751,21 @@ fn a_contract_spelling_an_activation_receipt_never_reaches_it() {
             assert!(host.durable_state_overlay.is_empty(), "{text}");
         }
     }
+}
+
+#[test]
+fn native_payment_return_allowance_rejects_durable_artifacts_and_generic_calls() {
+    for text in [
+        "sc/native/payment_return_v1",
+        "sc/native/payment_return_v1/paid",
+    ] {
+        let path: StatePath = text.parse().unwrap();
+        assert!(validate_reserve_durable_state_path(&path).is_err());
+        assert!(CoreHost::ensure_contract_state_read_allowed(&path).is_err());
+        assert!(CoreHost::ensure_contract_state_write_allowed(&path).is_err());
+    }
+    let other: StatePath = "sc/native/payment_return_v1x/paid".parse().unwrap();
+    assert!(validate_reserve_durable_state_path(&other).is_ok());
 }
 
 #[test]

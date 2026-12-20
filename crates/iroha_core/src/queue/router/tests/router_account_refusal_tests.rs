@@ -149,20 +149,44 @@ fn original_signed_account_matcher_refusal_is_not_a_mismatch_or_panic() {
 
 #[test]
 fn original_canonical_account_matcher_preserves_decode_refusal_and_retry() {
+    use iroha_data_model::account::address::AccountAddressError;
+    use norito::json::JsonDeserialize as _;
+
     let (owner, _) = gen_account_in("canonical_routing_original");
     let encoded = owner.to_string();
-    let producer = without_decode_allocation(|| AccountAddress::parse_encoded(&encoded, None));
-    assert!(
-        matches!(
-            producer,
-            Err(
-                iroha_data_model::account::address::AccountAddressError::DecodeResource(
-                    norito::core::DecodeResourceError::TotalAllocationExceeded { limit: 0, .. }
-                )
-            )
-        ),
-        "{producer:?}"
+    // Plain I105 parsing returns inline ID bytes. Only the JSON reader of
+    // this same literal reserves decode scratch against the active quota.
+    let parsed = without_decode_allocation(|| AccountAddress::parse_encoded(&encoded, None));
+    assert_eq!(parsed.unwrap().to_account_id().unwrap(), owner);
+    let matches = || account_matches_literal_or_encoded(&encoded, &owner);
+    let (refused, observed) = crate::test_allocations::refuse_one_layout_during(
+        std::alloc::Layout::array::<u8>(65).unwrap(),
+        matches,
     );
+    assert!(observed, "single-key I105 digit allocation");
+    assert_eq!(
+        refused.unwrap_err().reason(),
+        ivm::error::ExecutionDeferral::AllocationUnavailable
+    );
+    assert!(matches().unwrap());
+    let literal = norito::json::Value::String(encoded.clone());
+    let refused = without_decode_allocation(|| {
+        let resource = AccountId::json_from_value(&literal)
+            .unwrap_err()
+            .into_core_error()
+            .decode_resource_error()
+            .expect("account literal scratch refused");
+        assert!(matches!(
+            resource,
+            norito::core::DecodeResourceError::TotalAllocationExceeded { limit: 0, .. }
+        ));
+        account_pattern_refusal(AccountAddressError::DecodeResource(resource))
+    });
+    assert_eq!(
+        refused.unwrap_err().reason(),
+        ivm::error::ExecutionDeferral::ActiveMemoryCapacity
+    );
+    assert_eq!(AccountId::json_from_value(&literal).unwrap(), owner);
     let policy = LaneRoutingPolicy {
         rules: vec![LaneRoutingRule {
             lane: LaneId::SINGLE,
@@ -179,11 +203,8 @@ fn original_canonical_account_matcher_preserves_decode_refusal_and_retry() {
     let lanes = catalog_with_lanes(&[LaneId::SINGLE]);
     let route = || resolve_query_routing_decision(&policy, &lanes, &catalog, &owner, None);
     let expected = route().unwrap();
-    let refused = catch_unwind(AssertUnwindSafe(|| without_decode_allocation(route)));
+    assert_eq!(without_decode_allocation(route).unwrap(), expected);
     assert_eq!(route().unwrap(), expected);
-    assert_route_deferred(
-        &refused.expect("canonical account matching must return the read refusal"),
-    );
     for malformed in ["", "not-an-encoded-account", "0x00"] {
         assert_eq!(
             (without_decode_allocation(|| account_matches_literal_or_encoded(malformed, &owner)))
@@ -380,12 +401,18 @@ fn original_wildcard_and_instruction_matchers_preserve_refusal_and_short_circuit
 
 #[test]
 fn fallible_rule_selection_keeps_first_match_and_skips_inapplicable_query_rules() {
-    let (owner, _) = gen_account_in("first_rule_owner");
-    let canonical = LaneRoutingRule {
+    let (world, owner, alias, _, _) = original_account_world();
+    let view = world.view();
+    let catalog = DataSpaceCatalog::default();
+    assert_original_sns_refusal(&view, &alias);
+    let matches = |rule: &LaneRoutingRule| {
+        query_rule_matches_with_world(rule, &owner, &catalog, &view, Some(0))
+    };
+    let alias_rule = LaneRoutingRule {
         lane: LaneId::SINGLE,
         dataspace: None,
         matcher: LaneRoutingMatcher {
-            account: Some(owner.to_string()),
+            account: Some("holder@universal".into()),
             instruction: None,
             description: None,
         },
@@ -399,27 +426,20 @@ fn fallible_rule_selection_keeps_first_match_and_skips_inapplicable_query_rules(
             description: None,
         },
     };
-    let rules = vec![catch_all, canonical];
-    let selected = without_decode_allocation(|| {
-        first_matching_rule(&rules, |rule| query_rule_matches(rule, &owner, None))
-    })
-    .unwrap()
-    .unwrap();
+    let rules = vec![catch_all, alias_rule];
+    let selected = without_decode_allocation(|| first_matching_rule(&rules, matches))
+        .unwrap()
+        .unwrap();
     assert!(std::ptr::eq(selected, &raw const rules[0]));
     let mut instruction_only = rules[1].clone();
     instruction_only.matcher.instruction = Some("transfer".into());
+    assert!(!without_decode_allocation(|| matches(&instruction_only)).unwrap());
+    let retry = || first_matching_rule(&rules[1..], matches);
     assert_eq!(
-        (without_decode_allocation(|| query_rule_matches(&instruction_only, &owner, None)))
-            .as_ref()
-            .expect("the operation must complete successfully"),
-        &(false)
+        without_decode_allocation(retry).unwrap_err().reason(),
+        ivm::error::ExecutionDeferral::ActiveMemoryCapacity
     );
-    assert!(
-        without_decode_allocation(
-            || first_matching_rule(&rules[1..], |rule| query_rule_matches(rule, &owner, None))
-        )
-        .is_err()
-    );
+    assert!(std::ptr::eq(retry().unwrap().unwrap(), &raw const rules[1]));
 }
 
 #[test]

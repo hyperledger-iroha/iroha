@@ -54,8 +54,8 @@ impl MainCaJointBufferPlanV1 {
     const CA_WORK_CAP_V1: usize = ca::stages::CA_JOINT_WORKING_CAP_V1;
     const SELECTED_REPLAY_CAP_V1: usize = 64 << 20;
 
-    /// Include full typed carriers for all31 existing MAIN extras as well as
-    /// the24 new MAIN and108 CA extras. Arrays include values and mixes in both
+    /// Include full typed carriers for the 36 key-plan openings as well as
+    /// the 24 MAIN and 108 CA translations. Arrays include values and mixes in both
     /// transcripts, and the simultaneous public source-plan clone is charged.
     fn metadata_required_v1() -> Result<usize, ZkX509StarkErrorV1> {
         const EXTRAS: usize = super::main_key_joins::OPENINGS_V1 + 24 + 108;

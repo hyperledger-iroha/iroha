@@ -991,12 +991,22 @@
     "note": "The native frame now produces 32-byte identities. Their four words are injected without reduction as public Pasta context values; authorization and usage have 25 and 21 public rows and owner-derived k=12. Current native qualification remains pending.",
     "transcript_seed_check": {
      "binds_proof_internals": true,
-     "finding": "The Core adapter projects the three identities into the public context of the relation as words; they are instance values that every proof binds.",
+     "finding": "Core delegates authorization to the shared context builder. Authorization proofs bind the call, host and subject identities as public words. Usage proofs bind the call and host identities.",
      "sites": [
       {
        "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs",
-       "symbol": "call_id: identities.call_id.words(),",
-       "literals": ["pub fn context_from_ledger_v1("]
+       "symbol": "pub fn context_from_ledger_v1(",
+       "literals": ["kaigi_authorization_context_v1(network_id, call_id, host, subject, sequence, state)"]
+      },
+      {
+       "path": "crates/iroha_core_zk/src/kaigi_client_v1.rs",
+       "symbol": "pub fn kaigi_authorization_context_v1(",
+       "literals": ["KaigiAuthorizationIdentitiesV1::new(network, call, host, subject)", "call_id: identities.call_id.words(),", "host_id: identities.host_id.words(),", "subject_id: identities.subject_id.words(),"]
+      },
+      {
+       "path": "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs",
+       "symbol": "pub fn verify_usage_commitment(",
+       "literals": ["KaigiAuthorizationIdentitiesV1::new(network, &record.id, &record.host, &record.host)", "call_id: identities.call_id.words(),", "host_id: identities.host_id.words(),"]
       }
      ],
      "coordination": "The current authorization and usage relations, typed registry geometry, Core and JavaScript host are migrated together; current real-proof/native validation remains pending."
@@ -1007,7 +1017,7 @@
     "extensions": [".rs", ".kt", ".kts", ".java", ".swift", ".ts", ".js", ".mjs", ".cjs", ".py", ".cs", ".json", ".b64", ".norito", ".toml", ".yaml", ".yml", ".txt", ".tsv"],
     "exclude_prefixes": ["specs/", "scripts/", "docs/", "dist/"],
     "scope_note": "The exact 32-byte identity type, relation contexts carrying four full u64 words per identity, and the account-identity helper.",
-    "type_files": ["crates/iroha_cli/src/commands/kaigi/private.rs", "crates/iroha_core/benches/kaigi.rs", "crates/iroha_core/src/privacy_release_evidence/kaigi.rs", "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs", "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs", "crates/iroha_core/tests/kaigi_privacy.rs", "crates/iroha_core_zk/src/kaigi_authorization_v1_tests.rs", "crates/iroha_core_zk/src/kaigi_client_v1.rs", "crates/iroha_core_zk/src/native_pipa_r.rs", "crates/iroha_data_model/src/kaigi/authorization.rs", "crates/iroha_data_model/tests/fixtures/additional_frame_owner_identity_observations.json", "crates/iroha_js_host/src/kaigi_authorization_v1.rs", "crates/kaigi_zk/src/authorization_v1.rs", "crates/kaigi_zk/src/authorization_v1/tests.rs", "crates/kaigi_zk/src/native.rs", "crates/kaigi_zk/src/tests.rs", "crates/kaigi_zk/src/usage_v1.rs"],
+    "type_files": ["crates/iroha/src/kaigi.rs", "crates/iroha_cli/src/commands/kaigi/private.rs", "crates/iroha_core/benches/kaigi.rs", "crates/iroha_core/src/privacy_release_evidence/kaigi.rs", "crates/iroha_core/src/smartcontracts/isi/kaigi/admission.rs", "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy.rs", "crates/iroha_core/src/smartcontracts/isi/kaigi/privacy/authorization_v1.rs", "crates/iroha_core/tests/kaigi_privacy.rs", "crates/iroha_core_zk/src/kaigi_authorization_v1_tests.rs", "crates/iroha_core_zk/src/kaigi_client_v1.rs", "crates/iroha_core_zk/src/native_pipa_r.rs", "crates/iroha_data_model/src/kaigi/authorization.rs", "crates/iroha_data_model/tests/fixtures/additional_frame_owner_identity_observations.json", "crates/iroha_js_host/src/kaigi_authorization_v1.rs", "crates/kaigi_zk/src/authorization_v1.rs", "crates/kaigi_zk/src/authorization_v1/tests.rs", "crates/kaigi_zk/src/native.rs", "crates/kaigi_zk/src/tests.rs", "crates/kaigi_zk/src/usage_v1.rs"],
     "sdk_owners": [
      {
       "path": "crates/iroha_data_model/src/kaigi/authorization.rs",
@@ -2156,58 +2166,94 @@
    }
   },
   {
-   "key": "ram-lfe.private-commitment-blake3",
+   "key": "ram-lfe.private-commitment-sha3-384",
    "consumer": "ram-lfe",
    "role": "Commitments to RAM-LFE values whose preimage is private: the function commitment, the initializer key, the memory blinding, the initialized memory and the ordered output.",
    "family": "native",
-   "primitive": "blake3",
-   "output_bytes": 32,
-   "domain_separation": "BLAKE3 derive-key mode with one context string per record kind: iroha.ram_lfe.v1.function_commitment, .initializer_key, .memory_blinding, .initialized_memory, .ordered_output, and the initialization context.",
+   "primitive": "sha3",
+   "output_bytes": 48,
+   "domain_separation": "SHA3-384 of the iroha.ram_lfe.v1. role prefix (function_commitment, initializer_key, memory_blinding, initialized_memory or ordered_output) followed directly by the canonical Norito frame. The separate initial_state context selects the BLAKE3 initializer XOF.",
    "sites": [
     {
      "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
      "symbol": "pub const RAM_LFE_V1_PRIVATE_CONTEXTS: [&str; 6] = [",
-     "literals": ["const FUNCTION_CONTEXT: &str = \"iroha.ram_lfe.v1.function_commitment\";", "const ORDERED_OUTPUT_CONTEXT: &str = \"iroha.ram_lfe.v1.ordered_output\";", "fn private_commitment<T: norito::NoritoSerialize>("],
-     "compiled": "production"
-    }
-   ],
-   "canonical_native": {
-    "decision": "already-blake3",
-    "note": "Already BLAKE3-256, in derive-key mode. The candidate frame uses plain hash mode; F.5 aligns the two only if H.2 freezes one mode for every native commitment.",
-    "transcript_seed_check": {
-     "binds_proof_internals": false,
-     "finding": "RAM-LFE has no proof engine today (specs/fastpq/shared_backend_inventory.json, roles_without_an_engine), so no transcript or relation consumes these commitments. R.2 and R.3 define the relations and repeat this check.",
-     "sites": [
-      {
-       "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
-       "symbol": "fn private_commitment<T: norito::NoritoSerialize>("
-      }
-     ]
-    }
-   },
-   "algorithm": "BLAKE3 (default 256-bit output, 256-bit chaining value)"
-  },
-  {
-   "key": "ram-lfe.public-commitment-blake2b",
-   "consumer": "ram-lfe",
-   "role": "Commitments to public RAM-LFE records: plaintext semantics, function identity, profile, relation, encryption, evaluation, opening and PRF keys, policy, input and output ciphertexts, associated data and execution context.",
-   "family": "native",
-   "primitive": "iroha-hash",
-   "output_bytes": 32,
-   "domain_separation": "iroha_crypto::Hash (marked BLAKE2b-256) over one of thirteen prefix-free domain strings (iroha.ram_lfe.v1.*) followed by the canonical Norito frame.",
-   "sites": [
-    {
-     "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
-     "symbol": "pub const RAM_LFE_V1_PUBLIC_DOMAINS: [&[u8]; 13] = [",
-     "literals": ["const FUNCTION_IDENTITY_DOMAIN: &[u8] = b\"iroha.ram_lfe.v1.function_identity\";", "const POLICY_DOMAIN: &[u8] = b\"iroha.ram_lfe.v1.policy\";", "Hash::new_from_chunks(&[domain, bytes])"],
+     "literals": ["const FUNCTION_CONTEXT: &str = \"iroha.ram_lfe.v1.function_commitment\";", "const ORDERED_OUTPUT_CONTEXT: &str = \"iroha.ram_lfe.v1.ordered_output\";", "fn private_commitment<T: norito::NoritoSerialize>(", "output: &mut [u8; 48],", "require_clearing_state::<Sha3_384>();", "CommitmentWriter(Sha3_384::new().chain_update(context.as_bytes()))", "norito::core::write_canonical_to_writer(value, &mut writer)", "writer.0.finalize_into(output.into());"],
      "compiled": "production"
     }
    ],
    "canonical_native": {
     "decision": "retained-family",
-    "note": "Thirteen commitments through the ledger identity hash, not BLAKE3. REQ-063 does not name them. R.2 and R.3 decide which of them a program-hiding relation must open; one that is opened follows the in-circuit profile, the others may move to the canonical frame with F.5."
+    "note": "Secret-bearing V1 preimages stream through a clearing SHA3-384 sponge. The full 48-byte output targets 128-bit generic quantum collision resistance. R.2 and R.3 still require a relation and independent review."
    },
-   "algorithm": "iroha_crypto::Hash: BLAKE2b-256 with the low bit of the last byte forced to one, and its typed HashOf wrapper"
+   "algorithm": "SHA3-256, SHA3-384 and SHA3-512 (FIPS 202)"
+  },
+  {
+   "key": "ram-lfe.public-commitment-sha3-384",
+   "consumer": "ram-lfe",
+   "role": "Public V1 RAM-LFE commitments to semantics, function identity, profiles, relations, keys, policies, ciphertexts, associated data, execution context, receipts and openings, including phone-control provider keys, provider policies and challenges.",
+   "family": "native",
+   "primitive": "sha3",
+   "output_bytes": 48,
+   "domain_separation": "SHA3-384 over a prefix-free iroha.ram_lfe.v1.* domain followed directly by the canonical Norito frame. Plaintext semantics bind the fixed descriptor bytes directly. Opaque byte records bind the length and SHA3-384 digest of the original bytes.",
+   "sites": [
+    {
+     "path": "crates/iroha_crypto/src/ram_lfe/canonical.rs",
+     "symbol": "pub const RAM_LFE_V1_PUBLIC_DOMAINS: [&[u8]; 13] = [",
+     "literals": ["const FUNCTION_IDENTITY_DOMAIN: &[u8] = b\"iroha.ram_lfe.v1.function_identity\";", "const POLICY_DOMAIN: &[u8] = b\"iroha.ram_lfe.v1.policy\";", "pub(super) fn public_digest(domain: &[u8], bytes: &[u8]) -> [u8; 48] {", "Sha3_384::new()", ".chain_update(domain)", ".chain_update(bytes)", "Ok(public_digest(domain, &frame))", "digest: Sha3_384::digest(bytes).into(),"],
+     "compiled": "production"
+    },
+    {
+     "path": "crates/iroha_crypto/src/ram_lfe/class.rs",
+     "symbol": "pub fn ram_lfe_v1_plaintext_semantics_hash() -> [u8; 48] {",
+     "literals": ["public_digest(", "RAM_LFE_V1_PLAINTEXT_SEMANTICS_DESCRIPTOR.as_bytes(),"],
+     "compiled": "production"
+    },
+    {
+     "path": "crates/iroha_data_model/src/ram_lfe.rs",
+     "symbol": "pub const RAM_LFE_V1_MODEL_DOMAINS: [&[u8]; 2]",
+     "literals": ["let mut digest = Sha3_384::new();", "digest.update(domain);", "digest.update(&frame);", "canonical_commitment(RECEIPT_DOMAIN, self)", "canonical_commitment(OPENING_DOMAIN, self)"],
+     "compiled": "production"
+    },
+    {
+     "path": "crates/iroha_crypto/src/ram_lfe/phone_control.rs",
+     "symbol": "pub const PHONE_CONTROL_V1_CRYPTO_DOMAINS: [&[u8]; 1]",
+     "literals": ["public_digest(PROVIDER_KEY_DOMAIN, &frame)"],
+     "compiled": "production"
+    },
+    {
+     "path": "crates/iroha_data_model/src/phone_control.rs",
+     "symbol": "pub const PHONE_CONTROL_V1_MODEL_DOMAINS: [&[u8]; 3]",
+     "literals": ["Ok(Sha3_384::new()", ".chain_update(domain)", ".chain_update(canonical_frame(value)?)", "canonical_commitment(PROVIDER_POLICY_DOMAIN,", "canonical_commitment(CHALLENGE_DOMAIN,"],
+     "compiled": "production"
+    }
+   ],
+   "canonical_native": {
+    "decision": "retained-family",
+    "note": "The V1 commitments retain all 48 bytes. R.2 and R.3 must identify and review the openings required in the proof. Ledger identity hashes, signed live HKDF receipts and the unqualified phone-number commitment have separate owners."
+   },
+   "algorithm": "SHA3-256, SHA3-384 and SHA3-512 (FIPS 202)"
+  },
+  {
+   "key": "ram-lfe.policy-secret-blake3",
+   "consumer": "ram-lfe",
+   "role": "Policy-secret commitment used in the live HKDF backend policy transcript.",
+   "family": "native",
+   "primitive": "blake3",
+   "output_bytes": 32,
+   "domain_separation": "BLAKE3 derive-key context iroha.ram_lfe.policy_secret.v1 over the canonical Norito PolicySecretInputV1 frame containing the backend and secret.",
+   "sites": [
+    {
+     "path": "crates/iroha_crypto/src/ram_lfe/policy_secret.rs",
+     "symbol": "const CONTEXT: &str = \"iroha.ram_lfe.policy_secret.v1\";",
+     "literals": ["commit_canonical(CONTEXT, &input)", "output: &mut [u8; 32],", "blake3::Hasher::new_derive_key(context)", "reader.fill(output);"],
+     "compiled": "production"
+    }
+   ],
+   "canonical_native": {
+    "decision": "retained-family",
+    "note": "The live HKDF policy transcript retains the raw 32-byte commitment. Its collision resistance cannot be inferred from the width of the separate V1 SHA3-384 commitments."
+   },
+   "algorithm": "BLAKE3 (default 256-bit output, 256-bit chaining value)"
   },
   {
    "key": "ram-lfe.prf-hkdf-sha3-512",
@@ -3559,13 +3605,13 @@
    "uses": {
     "blake2b": {
      "class": "ledger-identity",
-     "note": "Public records use the ledger identity hash; one file documents unfinished constrained framing.",
+     "note": "Ledger identity hashes and test-only constrained framing references.",
      "roles": ["ledger.identity-hash"]
     },
     "blake3": {
      "class": "role",
-     "note": "Private-preimage commitments.",
-     "roles": ["ram-lfe.private-commitment-blake3"]
+     "note": "The live HKDF policy secret uses a raw 32-byte commitment. The initializer separately derives its memory lanes with a BLAKE3 XOF.",
+     "roles": ["ram-lfe.policy-secret-blake3"]
     },
     "digest384": {
      "class": "role",
@@ -3578,21 +3624,18 @@
      "roles": ["ram-lfe.prf-hkdf-sha3-512"]
     },
     "iroha-hash": {
-     "class": "role",
-     "note": "Public-record commitments through the ledger identity hash, and typed ledger hashes.",
-     "roles": ["ram-lfe.public-commitment-blake2b", "ledger.identity-hash"]
+     "class": "ledger-identity",
+     "note": "Typed ledger hashes and live HKDF receipt data.",
+     "roles": ["ledger.identity-hash"]
     },
     "poseidon": {
      "class": "test-or-tooling",
      "note": "Test-only Pasta Poseidon circuit candidate."
     },
-    "sha2-512": {
-     "class": "test-or-tooling",
-     "note": "Only a phone-control test names it: it rebuilds the Ed25519 challenge hash to build a signature with a small-order R, which strict provider-signature verification must refuse."
-    },
     "sha3": {
-     "class": "kdf-or-mac",
-     "note": "SHA3-512 inside the PRF backend."
+     "class": "role",
+     "note": "SHA3-384 for public and private V1 commitments. The HKDF backend uses SHA3-512.",
+     "roles": ["ram-lfe.private-commitment-sha3-384", "ram-lfe.public-commitment-sha3-384", "ram-lfe.prf-hkdf-sha3-512"]
     }
    }
   },
@@ -3612,6 +3655,10 @@
      "class": "role",
      "note": "BFV native-STARK digests.",
      "roles": ["fastpq.digest384"]
+    },
+    "hkdf": {
+     "class": "label-only",
+     "note": "The Taira BFV client rejects the HKDF policy tag before encryption."
     },
     "iroha-hash": {
      "class": "ledger-identity",
@@ -3758,7 +3805,7 @@
    }
   },
   "execution-proofs": {
-   "description": "Execution proofs: the RaceV1 adapter over iroha_execution_stark, and the classed Race and IVM step relations on the fork of the transparent STARK substrate.",
+   "description": "Execution proofs include Stock public replay, the RaceV1 adapter over iroha_execution_stark and the classed Race and IVM step relations on the fork of the transparent STARK substrate.",
    "uses": {
     "blake2b": {
      "class": "label-only",
@@ -3887,6 +3934,10 @@
      "class": "proof-internal",
      "note": "SHA3-384 outer hash of the privacy STARK substrate that the engine drives.",
      "roles": ["privacy-substrate.outer-sha3-384"]
+    },
+    "shake": {
+     "class": "kdf-or-mac",
+     "note": "Wallet authorization expands the spending secret with domain-separated SHAKE256. The note commitment, bundle, leg and slot bind the credential, opening fields and path of the virtual second input."
     }
    }
   },
@@ -4402,6 +4453,11 @@
     "sha2-256": {
      "class": "evidence-metadata",
      "note": "SHA-256 fixture digests in tests."
+    },
+    "sha3": {
+     "class": "test-or-tooling",
+     "note": "Independent SHA3-384 computations in the phone-control commitment tests.",
+     "roles": ["ram-lfe.public-commitment-sha3-384"]
     }
    }
   },
@@ -4774,7 +4830,7 @@
    "IrohaSwift/Sources/IrohaSwift/PrivacyExact12FixtureBundle.swift": ["blake2b", "blake3"],
    "IrohaSwift/Sources/IrohaSwift/PrivacyNativeBridge.swift": ["sha3"],
    "IrohaSwift/Sources/IrohaSwift/PrivacyX509TransactionV1.swift": ["blake3"],
-   "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift": ["blake2b", "blake3", "hkdf", "pedersen", "poseidon", "sha2-256", "sha3", "sm3"],
+   "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift": ["blake3", "hkdf", "iroha-hash", "pedersen", "poseidon", "sha2-256", "sha3", "sm3"],
    "IrohaSwift/Sources/IrohaSwift/VerifyingKeyBackendTag.swift": ["poseidon"],
    "IrohaSwift/Sources/IrohaSwift/ZkX509SigningPreparationV1.swift": ["sha2-256"],
    "IrohaSwift/Tests/IrohaSwiftTests/BootleLanternIssuanceClientV1Tests.swift": ["sha2-256"],
@@ -4955,7 +5011,10 @@
    "crates/fastpq_prover/tests/support/offline_compact_two.rs": ["digest384", "iroha-hash", "sha2-256"],
    "crates/fastpq_prover/tests/trace_commitment.rs": ["digest384", "iroha-hash", "poseidon"],
    "crates/fastpq_prover/tests/transcript_replay.rs": ["iroha-hash", "poseidon"],
+   "crates/iroha/src/client/taira_bfv.rs": ["hkdf", "iroha-hash", "sha3"],
    "crates/iroha/src/client/url_join_tests.rs": ["poseidon2", "sha2-256", "sha2-512"],
+   "crates/iroha/src/kaigi/group.rs": ["blake3"],
+   "crates/iroha/src/kaigi/tests.rs": ["iroha-hash"],
    "crates/iroha/src/privacy_issuance.rs": ["sha2-256"],
    "crates/iroha_cli/src/commands/kaigi/private.rs": ["iroha-hash"],
    "crates/iroha_cli/src/soracloud.rs": ["blake3", "iroha-hash", "keccak", "sha2-256", "sha3"],
@@ -4979,16 +5038,20 @@
    "crates/iroha_cli/src/soracloud/assets/v1/tests/webapp_shared_sessions_smoke.mjs": ["hmac"],
    "crates/iroha_cli/src/soracloud/assets/v1/tests/webapp_strict_key_fail.mjs": ["hmac"],
    "crates/iroha_cli/src/soracloud/network_auth_tests.rs": ["iroha-hash"],
+   "crates/iroha_cli/src/soracloud/rolling_preseed.rs": ["blake3", "iroha-hash", "sha2-256"],
    "crates/iroha_cli/src/soracloud/taira_inrou_canary_server_v1.py": ["sha2-256"],
    "crates/iroha_cli/src/soracloud/templates/v1/pii_auth_shared_session_smoke.mjs": ["hmac"],
    "crates/iroha_cli/src/soracloud/templates/v1/soracloud_auth_core.mjs": ["hmac", "sha2-256"],
    "crates/iroha_cli/src/soracloud/tests.rs": ["iroha-hash"],
+   "crates/iroha_cli/src/soracloud/tests/availability.rs": ["iroha-hash"],
    "crates/iroha_cli/src/soracloud/tests/part_01.rs": ["blake3", "iroha-hash", "sha2-256"],
    "crates/iroha_cli/src/soracloud/tests/part_02.rs": ["blake3", "iroha-hash", "sha2-256", "sha3"],
    "crates/iroha_cli/src/soracloud/tests/part_03.rs": ["blake3", "hmac", "iroha-hash", "sha2-256", "sha3"],
    "crates/iroha_cli/src/soracloud/tests/part_04.rs": ["iroha-hash"],
    "crates/iroha_cli/src/soracloud/tests/part_05.rs": ["iroha-hash"],
    "crates/iroha_cli/src/soracloud/tests/part_06.rs": ["sha2-256"],
+   "crates/iroha_cli/src/soracloud/tests/readiness.rs": ["iroha-hash"],
+   "crates/iroha_cli/src/soracloud/tests/rolling_preseed.rs": ["iroha-hash", "sha2-256"],
    "crates/iroha_cli/src/zk.rs": ["poseidon"],
    "crates/iroha_config/src/enum_text_tests.rs": ["poseidon"],
    "crates/iroha_config/src/parameters/actual.rs": ["argon2", "blake2b", "blake3", "iroha-hash", "pedersen", "poseidon", "scrypt", "sha2-256", "sm3"],
@@ -5061,6 +5124,7 @@
    "crates/iroha_core/src/queue/privacy_governance_compliance_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/receiver_snapshot/fastpq_source_archive_bridge_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/receiver_snapshot/fastpq_source_archive_tests.rs": ["iroha-hash"],
+   "crates/iroha_core/src/runtime/soracloud_service_permission.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/isi/asset/core_numeric_mutation_tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/smartcontracts/isi/asset/prepared_independent_occurrence_tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core/src/smartcontracts/isi/asset/prepared_source_additional_owner_tests.rs": ["iroha-hash", "poseidon"],
@@ -5083,6 +5147,7 @@
    "crates/iroha_core/src/smartcontracts/isi/soracloud_full_bootstrap_preflight_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/isi/soracloud_initial_fixture_tests.rs": ["iroha-hash", "sha2-256"],
    "crates/iroha_core/src/smartcontracts/isi/soracloud_service_lease_usage_tests.rs": ["iroha-hash"],
+   "crates/iroha_core/src/smartcontracts/isi/soracloud_taira_fhe_tests.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/isi/soracloud_tests.rs": ["digest384", "iroha-hash", "poseidon", "sha2-256"],
    "crates/iroha_core/src/smartcontracts/isi/triggers/set_authority_registry.rs": ["iroha-hash"],
    "crates/iroha_core/src/smartcontracts/isi/world.rs": ["blake2b", "blake3", "iroha-hash", "pedersen", "poseidon", "poseidon2", "sha2-256"],
@@ -5243,6 +5308,7 @@
    "crates/iroha_core_privacy/src/execution_proofs/stark/proof_managed_note_stark.rs": ["digest384", "poseidon"],
    "crates/iroha_core_privacy/src/execution_proofs/stark/transparent_stark.rs": ["digest384", "poseidon", "sha2-512"],
    "crates/iroha_core_privacy/src/execution_proofs/stark/transparent_stark_digest_tests.rs": ["digest384", "shake"],
+   "crates/iroha_core_privacy/src/execution_proofs/stock.rs": ["iroha-hash"],
    "crates/iroha_core_privacy/src/ironwood_replay.rs": ["lthash"],
    "crates/iroha_core_privacy/src/ironwood_state_rows.rs": ["iroha-hash"],
    "crates/iroha_core_privacy/src/privacy_engines/aggregate_stark.rs": ["keccak", "sha3"],
@@ -5273,6 +5339,7 @@
    "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet.rs": ["iroha-hash", "sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation.rs": ["iroha-hash"],
    "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/custody.rs": ["iroha-hash"],
+   "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/custody/received.rs": ["iroha-hash", "shake"],
    "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/preparation/custody/tests.rs": ["iroha-hash"],
    "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/wallet/tests/apz1_proof_pin.rs": ["sha2-256"],
    "crates/iroha_core_privacy/src/privacy_engines/bootle_lantern/credential_sampling.rs": ["sha2-256"],
@@ -5601,7 +5668,7 @@
    "crates/iroha_core_zk/src/kagemusha_wallet_state_v1/payout_state.rs": ["lthash"],
    "crates/iroha_core_zk/src/kagemusha_wallet_state_v1/payout_state/tests.rs": ["iroha-hash", "lthash"],
    "crates/iroha_core_zk/src/kagemusha_wallet_suffix_unload_v1.rs": ["poseidon"],
-   "crates/iroha_core_zk/src/kaigi_client_v1.rs": ["iroha-hash"],
+   "crates/iroha_core_zk/src/kaigi_client_v1.rs": ["blake2b", "iroha-hash"],
    "crates/iroha_core_zk/src/lib.rs": ["blake2b", "digest384", "iroha-hash", "poseidon", "poseidon2", "sha2-256", "sha2-512"],
    "crates/iroha_core_zk/src/native_pipa_r_tests.rs": ["iroha-hash"],
    "crates/iroha_core_zk/src/ram_lfe_poseidon.rs": ["poseidon"],
@@ -5611,6 +5678,7 @@
    "crates/iroha_core_zk/src/stark.rs": ["digest384", "poseidon"],
    "crates/iroha_core_zk/src/stark/bfv_full_bootstrap_tests.rs": ["digest384", "iroha-hash", "poseidon"],
    "crates/iroha_core_zk/src/stark/frame_identity_tests.rs": ["digest384", "poseidon"],
+   "crates/iroha_core_zk/src/stark/taira_fhe.rs": ["digest384", "iroha-hash"],
    "crates/iroha_core_zk/src/stark/tests.rs": ["digest384", "poseidon", "poseidon2", "sha2-256"],
    "crates/iroha_core_zk/src/strict_verifying_key_preparation_tests.rs": ["iroha-hash", "poseidon"],
    "crates/iroha_core_zk/tests/kagemusha_suffix_corpus.rs": ["sha2-256"],
@@ -5634,6 +5702,7 @@
    "crates/iroha_crypto/src/fhe_bfv/eight_party_decryption.rs": ["iroha-hash"],
    "crates/iroha_crypto/src/fhe_bfv/eight_party_decryption/tests.rs": ["iroha-hash"],
    "crates/iroha_crypto/src/fhe_bfv/plaintext_packing_candidate.rs": ["iroha-hash"],
+   "crates/iroha_crypto/src/fhe_bfv/taira.rs": ["iroha-hash"],
    "crates/iroha_crypto/src/fhe_bfv/tests.rs": ["digest384", "iroha-hash", "sha2-256"],
    "crates/iroha_crypto/src/fhe_bfv/tests/release_audit/archive_commitments.rs": ["digest384", "iroha-hash"],
    "crates/iroha_crypto/src/fhe_bfv/tests/release_audit/artifact_bodies.rs": ["digest384", "iroha-hash"],
@@ -5689,20 +5758,20 @@
    "crates/iroha_crypto/src/public_key_decode.rs": ["sha2-256", "sm3"],
    "crates/iroha_crypto/src/ram_lfe.rs": ["hkdf", "iroha-hash", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/availability_tests.rs": ["hkdf", "iroha-hash", "sha3"],
-   "crates/iroha_crypto/src/ram_lfe/canonical.rs": ["blake2b", "blake3", "iroha-hash"],
-   "crates/iroha_crypto/src/ram_lfe/canonical_tests.rs": ["blake2b", "blake3", "iroha-hash"],
+   "crates/iroha_crypto/src/ram_lfe/canonical.rs": ["sha3"],
+   "crates/iroha_crypto/src/ram_lfe/canonical_tests.rs": ["sha3"],
    "crates/iroha_crypto/src/ram_lfe/canonical_transcript_tests.rs": ["hkdf", "iroha-hash", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/class.rs": ["blake3"],
-   "crates/iroha_crypto/src/ram_lfe/class_tests.rs": ["blake3", "iroha-hash"],
+   "crates/iroha_crypto/src/ram_lfe/class_tests.rs": ["blake3", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/initialization.rs": ["blake3", "iroha-hash"],
    "crates/iroha_crypto/src/ram_lfe/initialization_tests.rs": ["blake2b", "blake3", "iroha-hash"],
    "crates/iroha_crypto/src/ram_lfe/normal_form_tests.rs": ["iroha-hash"],
-   "crates/iroha_crypto/src/ram_lfe/phone_control.rs": ["blake2b", "digest384", "iroha-hash"],
-   "crates/iroha_crypto/src/ram_lfe/phone_control_tests.rs": ["blake2b", "digest384", "iroha-hash", "sha2-512"],
+   "crates/iroha_crypto/src/ram_lfe/phone_control.rs": ["digest384", "sha3"],
+   "crates/iroha_crypto/src/ram_lfe/phone_control_tests.rs": ["digest384", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/policy_secret.rs": ["blake2b", "blake3", "hkdf", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/program.rs": ["iroha-hash"],
    "crates/iroha_crypto/src/ram_lfe/program_tests.rs": ["blake3"],
-   "crates/iroha_crypto/src/ram_lfe/reference_tests.rs": ["blake3"],
+   "crates/iroha_crypto/src/ram_lfe/reference_tests.rs": ["blake3", "sha3"],
    "crates/iroha_crypto/src/ram_lfe/specification_tests.rs": ["hkdf", "sha3"],
    "crates/iroha_crypto/src/rng.rs": ["sha2-256"],
    "crates/iroha_crypto/src/signature/admission.rs": ["sha2-256", "sha2-512", "sm3"],
@@ -5842,7 +5911,7 @@
    "crates/iroha_data_model/src/privacy/tests/namespaces_and_governance.rs": ["sha2-256", "sha2-512"],
    "crates/iroha_data_model/src/privacy/tests/protocol_and_proofs.rs": ["digest384", "poseidon", "poseidon2", "sha2-256", "sha3"],
    "crates/iroha_data_model/src/proof/tests.rs": ["iroha-hash", "poseidon"],
-   "crates/iroha_data_model/src/ram_lfe.rs": ["blake2b", "iroha-hash"],
+   "crates/iroha_data_model/src/ram_lfe.rs": ["hkdf", "iroha-hash", "sha3"],
    "crates/iroha_data_model/src/soracloud.rs": ["iroha-hash", "poseidon", "sha1"],
    "crates/iroha_data_model/src/soracloud/deployment.rs": ["iroha-hash"],
    "crates/iroha_data_model/src/soracloud/fhe.rs": ["iroha-hash"],
@@ -5867,9 +5936,9 @@
    "crates/iroha_data_model/tests/join_kaigi_decode.rs": ["iroha-hash"],
    "crates/iroha_data_model/tests/kaigi_events_roundtrip.rs": ["iroha-hash"],
    "crates/iroha_data_model/tests/manual_frame_identity/protocol.rs": ["digest384", "poseidon", "sha2-256"],
-   "crates/iroha_data_model/tests/phone_control_v1.rs": ["digest384", "iroha-hash"],
+   "crates/iroha_data_model/tests/phone_control_v1.rs": ["digest384", "iroha-hash", "sha3"],
    "crates/iroha_data_model/tests/privacy_generated_schema_identity.rs": ["digest384", "poseidon"],
-   "crates/iroha_data_model/tests/ram_lfe_canonical_v1.rs": ["iroha-hash"],
+   "crates/iroha_data_model/tests/ram_lfe_canonical_v1.rs": ["iroha-hash", "sha3"],
    "crates/iroha_data_model/tests/soracloud_manifest_fixtures.rs": ["iroha-hash"],
    "crates/iroha_data_model/tests/zk_x509_presentation_interval.rs": ["iroha-hash"],
    "crates/iroha_execution_stark/examples/race_bench.rs": ["blake3"],
@@ -6077,8 +6146,10 @@
    "crates/iroha_plonk_recursion/tests/transcript.rs": ["poseidon"],
    "crates/iroha_telemetry/src/metrics.rs": ["blake3", "poseidon"],
    "crates/iroha_telemetry/src/privacy.rs": ["blake3"],
+   "crates/iroha_torii/src/identifier_resolution/taira_bfv.rs": ["iroha-hash"],
    "crates/iroha_torii/src/openapi/tests/privacy_release_qualification.rs": ["iroha-hash"],
    "crates/iroha_torii/src/privacy_issuance_api.rs": ["iroha-hash", "sha2-256"],
+   "crates/iroha_torii/src/ram_lfe_taira.rs": ["iroha-hash"],
    "crates/iroha_torii/src/routing.rs": ["blake2b", "blake3", "iroha-hash", "pedersen", "poseidon", "scrypt", "sha2-256", "sha3"],
    "crates/iroha_torii/src/soracloud.rs": ["iroha-hash", "sha3"],
    "crates/iroha_torii/src/soracloud/control_plane_lease_tests.rs": ["iroha-hash"],
@@ -6099,6 +6170,7 @@
    "crates/iroha_torii/tests/zk_proofs_query_integration.rs": ["iroha-hash"],
    "crates/iroha_torii/tests/zk_roots_handler_integration.rs": ["pedersen", "poseidon"],
    "crates/iroha_torii/tests/zk_vk_post_integration.rs": ["iroha-hash"],
+   "crates/iroha_torii_shared/src/ram_lfe.rs": ["hkdf", "iroha-hash", "sha3"],
    "crates/iroha_zkp_halo2/src/backend/bn254.rs": ["sha3"],
    "crates/iroha_zkp_halo2/src/backend/pallas.rs": ["sha3"],
    "crates/iroha_zkp_halo2/src/generalized_bulletproof.rs": ["pedersen"],
@@ -6772,7 +6844,7 @@
    "crates/iroha_fold#other": ["sha2-256"],
    "crates/iroha_genesis#other": ["iroha-hash"],
    "crates/iroha_js_codec#other": ["blake2b", "iroha-hash", "sha2-256"],
-   "crates/iroha_js_host#other": ["blake2b", "iroha-hash"],
+   "crates/iroha_js_host#other": ["blake2b", "iroha-hash", "sha2-256"],
    "crates/iroha_kagami#other": ["blake3", "iroha-hash", "sha2-256", "sm3"],
    "crates/iroha_managed_ipc#other": ["blake3"],
    "crates/iroha_measurement#other": ["sha2-256"],
@@ -6796,7 +6868,7 @@
    "crates/iroha_test_samples#other": ["iroha-hash"],
    "crates/iroha_torii#other": ["blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "lthash", "scrypt", "sha1", "sha2-256", "sha2-512", "sha3", "sm3"],
    "crates/iroha_torii_shared#other": ["argon2", "blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "sha2-256", "sha3", "sm3"],
-   "crates/iroha_wallet#other": ["iroha-hash", "scrypt", "sha2-256"],
+   "crates/iroha_wallet#other": ["iroha-hash", "scrypt", "sha2-256", "sha3"],
    "crates/irohad#other": ["blake3", "iroha-hash", "sha2-256", "sha3"],
    "crates/ivm_artifact_admission#other": ["iroha-hash"],
    "crates/izanami#other": ["iroha-hash", "sha3"],
@@ -6810,7 +6882,7 @@
    "crates/sorafs_chunker#other": ["blake3", "sha3"],
    "crates/sorafs_manifest#other": ["blake3", "sha2-256", "sha3"],
    "crates/sorafs_node#other": ["blake2b", "blake3", "iroha-hash", "sha2-256", "sha3"],
-   "crates/sorafs_orchestrator#other": ["blake3", "hkdf", "hmac", "iroha-hash", "sha2-256", "sha3"],
+   "crates/sorafs_orchestrator#other": ["argon2", "blake3", "hkdf", "hmac", "iroha-hash", "sha2-256", "sha3"],
    "csharp#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "pbkdf2", "scrypt", "sha2-256", "sha3", "sm3"],
    "data_model#other": ["iroha-hash"],
    "docs#other": ["sha2-256"],
@@ -6826,6 +6898,7 @@
    "pytests#other": ["blake2b", "blake3", "iroha-hash", "keccak", "poseidon", "scrypt", "sha1", "sha2-256", "sha2-512", "sha3", "sm3"],
    "python#other": ["blake2b", "blake3", "hkdf", "hmac", "iroha-hash", "lthash", "scrypt", "sha2-256", "sha2-512", "sha3", "sm3"],
    "scripts#other": ["anemoi", "argon2", "blake2b", "blake2s", "blake3", "digest384", "hkdf", "hmac", "iroha-hash", "keccak", "md5", "monolith", "poseidon", "poseidon2", "rescue", "sha1", "sha2-256", "sha2-512", "sha3", "shake", "sm3", "streebog", "tip5"],
+   "sdk#other": ["blake3"],
    "state-candidates": ["blake2b", "blake3", "digest384", "iroha-hash", "poseidon", "poseidon2", "rescue", "sha2-256"],
    "tests#other": ["blake2b", "iroha-hash", "sha2-256"],
    "tools#other": ["argon2", "blake2b", "blake3", "hkdf", "iroha-hash", "sha1", "sha2-256", "sha2-512", "sha3"],
@@ -7946,8 +8019,14 @@
    {
     "id": "ledger-identity",
     "family": "iroha_crypto::Hash and the ledger Merkle trees",
-    "roles": ["ledger.identity-hash", "ledger.merkle-application", "ledger.merkle-sha256", "confidential.shielded-commitment-leaf", "fastpq.smt-blake2b-gadget", "ram-lfe.public-commitment-blake2b", "ivm.syscall-iroha-hash"],
+    "roles": ["ledger.identity-hash", "ledger.merkle-application", "ledger.merkle-sha256", "confidential.shielded-commitment-leaf", "fastpq.smt-blake2b-gadget", "ivm.syscall-iroha-hash"],
     "reason": "Transaction, block and entity identity of the whole ledger; REQ-063 does not authorize replacing it."
+   },
+   {
+    "id": "ram-lfe",
+    "family": "RAM-LFE V1 SHA3-384 commitments and the live HKDF policy-secret commitment",
+    "roles": ["ram-lfe.private-commitment-sha3-384", "ram-lfe.public-commitment-sha3-384", "ram-lfe.policy-secret-blake3"],
+    "reason": "The V1 canonical records use full SHA3-384 digests for the quantum collision target. The live HKDF policy-secret commitment remains bound to its own transcript. No RAM-LFE proof profile is qualified."
    },
    {
     "id": "state-commitment",
@@ -8062,11 +8141,6 @@
     "change": "Moves from plain BLAKE3-256 of the payload onto the canonical frame.",
     "wire": "Test-only today.",
     "coordination": "The MKHE ceremony statements that C.5 completes; the digest and those statements change together."
-   },
-   {
-    "role": "ram-lfe.private-commitment-blake3",
-    "change": "Stays in derive-key mode unless H.2 freezes one mode for every native commitment.",
-    "wire": "No change unless the mode is unified."
    },
    {
     "role": "privacy.state-digest-blake3",
@@ -8411,7 +8485,7 @@
      "replacement_changes": "A command-line flag name."
     }
    ],
-   "files": ["crates/iroha_cli/src/commands/sorafs.rs", "crates/iroha_cli/src/commands/sorafs/toolkit.rs", "crates/iroha_cli/src/commands/streaming.rs", "crates/iroha_cli/src/nexus/private_settlement_online_auditor.rs", "crates/iroha_config/src/parameters/user.rs", "crates/iroha_config/tests/fixtures.rs", "crates/iroha_core/src/beacon/fixtures/private_exchange.rs", "crates/iroha_core/src/beacon/session_owner/dkg/pending.rs", "crates/iroha_core/src/block/valid/admission_batching.rs", "crates/iroha_core/src/streaming.rs", "crates/iroha_core/src/streaming/snapshot_bounds_and_capability_tests.rs", "crates/iroha_core/src/telemetry.rs", "crates/iroha_core/tests/zk_lane_warning.rs", "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/audit.rs", "crates/iroha_crypto/src/hybrid.rs", "crates/iroha_crypto/src/hybrid/borrowed_validation_tests.rs", "crates/iroha_crypto/src/hybrid/fixed_owner_tests.rs", "crates/iroha_crypto/src/multihash.rs", "crates/iroha_crypto/src/soranet/handshake.rs", "crates/iroha_crypto/src/soranet/handshake_tests.rs", "crates/iroha_crypto/src/streaming.rs", "crates/iroha_crypto/src/threshold_bls/checkpoint.rs", "crates/iroha_crypto/src/threshold_bls/checkpoint/tests.rs", "crates/iroha_crypto/tests/streaming_handshake.rs", "crates/iroha_data_model/src/kaigi.rs", "crates/iroha_data_model/src/nexus/private_settlement.rs", "crates/iroha_p2p/src/streaming/quic.rs", "crates/iroha_telemetry/src/metrics.rs", "crates/irohad/src/runtime_provider_broker/protocol_primitives.rs", "crates/ivm/src/gas/baseline.rs", "crates/ivm/src/ivm/baseline.rs", "crates/ivm/src/ivm/trace_logging/change_counts/baseline.rs", "crates/ivm/src/signature.rs", "crates/ivm/tests/baseline_v1_fixtures.rs", "crates/ivm/tests/verify_signature_tlv.rs", "crates/ivm_abi/src/baseline/instruction.rs", "crates/norito/src/streaming.rs", "crates/norito/src/streaming/tests/codec_wire_values.rs", "crates/norito/src/streaming/tests/wire_value_fixtures.rs", "crates/norito/tests/streaming_decode.rs", "crates/norito/tests/transport_capabilities.rs", "crates/sorafs_car/src/bin/sorafs_fetch.rs", "crates/sorafs_car/src/bin/sorafs_fetch/tests.rs", "crates/sorafs_car/src/bin/sorafs_manifest_builder.rs", "crates/sorafs_manifest/src/bin/generate_por_fixtures.rs", "crates/sorafs_manifest/src/governance.rs", "crates/sorafs_manifest/src/governance/tests.rs", "crates/sorafs_manifest/src/hybrid_envelope.rs", "crates/sorafs_manifest/src/reference.rs", "crates/sorafs_node/src/pop_credentials.rs", "crates/sorafs_node/src/pop_credentials_tests.rs", "crates/soranet_pq/src/mldsa/fips204_nistkat_tests.rs", "crates/soranet_pq/src/mlkem.rs", "crates/soranet_pq/src/mlkem/fips203_nistkat_tests.rs", "integration_tests/tests/norito_streaming_end_to_end.rs", "integration_tests/tests/norito_streaming_feedback.rs", "integration_tests/tests/streaming/mod.rs", "java/norito_java/src/main/java/org/hyperledger/iroha/norito/NoritoStreaming.java", "javascript/iroha_js/src/crypto.browser.js", "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/norito/NoritoStreaming.kt", "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/norito/NoritoJavaConsumerTest.java", "python/iroha_python/iroha_python_rs/src/tests/python_crypto_boundary_tests.rs", "python/iroha_python/tests/crypto_algorithms_test.py", "python/norito_py/src/norito/__init__.py", "python/norito_py/src/norito/streaming.py", "python/norito_py/tests/test_dense_layout.py", "tools/soranet-handshake-harness/tests/simulate_cli.rs", "tools/soranet-relay/src/capability.rs", "tools/soranet-relay/src/circuit.rs", "tools/soranet-relay/src/compliance.rs", "tools/soranet-relay/src/config.rs", "tools/soranet-relay/src/config_tests.rs", "tools/soranet-relay/src/runtime/tests.rs", "tools/soranet-relay/tests/constant_rate_handshake.rs", "xtask/src/soranet_gateway_ops.rs"]
+   "files": ["crates/iroha_cli/src/commands/sorafs/toolkit.rs", "crates/iroha_cli/src/commands/streaming.rs", "crates/iroha_cli/src/nexus/private_settlement_online_auditor.rs", "crates/iroha_config/src/parameters/user.rs", "crates/iroha_config/tests/fixtures.rs", "crates/iroha_core/src/beacon/fixtures/private_exchange.rs", "crates/iroha_core/src/beacon/session_owner/dkg/pending.rs", "crates/iroha_core/src/block/valid/admission_batching.rs", "crates/iroha_core/src/streaming.rs", "crates/iroha_core/src/streaming/snapshot_bounds_and_capability_tests.rs", "crates/iroha_core/src/telemetry.rs", "crates/iroha_core/tests/zk_lane_warning.rs", "crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/audit.rs", "crates/iroha_crypto/src/hybrid.rs", "crates/iroha_crypto/src/hybrid/borrowed_validation_tests.rs", "crates/iroha_crypto/src/hybrid/fixed_owner_tests.rs", "crates/iroha_crypto/src/multihash.rs", "crates/iroha_crypto/src/soranet/handshake.rs", "crates/iroha_crypto/src/soranet/handshake_tests.rs", "crates/iroha_crypto/src/streaming.rs", "crates/iroha_crypto/src/threshold_bls/checkpoint.rs", "crates/iroha_crypto/src/threshold_bls/checkpoint/tests.rs", "crates/iroha_crypto/tests/streaming_handshake.rs", "crates/iroha_data_model/src/kaigi.rs", "crates/iroha_data_model/src/nexus/private_settlement.rs", "crates/iroha_p2p/src/streaming/quic.rs", "crates/iroha_telemetry/src/metrics.rs", "crates/irohad/src/runtime_provider_broker/protocol_primitives.rs", "crates/ivm/src/gas/baseline.rs", "crates/ivm/src/ivm/baseline.rs", "crates/ivm/src/ivm/trace_logging/change_counts/baseline.rs", "crates/ivm/src/signature.rs", "crates/ivm/tests/baseline_v1_fixtures.rs", "crates/ivm/tests/verify_signature_tlv.rs", "crates/ivm_abi/src/baseline/instruction.rs", "crates/norito/src/streaming.rs", "crates/norito/src/streaming/tests/codec_wire_values.rs", "crates/norito/src/streaming/tests/wire_value_fixtures.rs", "crates/norito/tests/streaming_decode.rs", "crates/norito/tests/transport_capabilities.rs", "crates/sorafs_car/src/bin/sorafs_fetch/tests.rs", "crates/sorafs_car/src/bin/sorafs_manifest_builder.rs", "crates/sorafs_manifest/src/bin/generate_por_fixtures.rs", "crates/sorafs_manifest/src/governance.rs", "crates/sorafs_manifest/src/governance/tests.rs", "crates/sorafs_manifest/src/hybrid_envelope.rs", "crates/sorafs_manifest/src/reference.rs", "crates/sorafs_node/src/pop_credentials.rs", "crates/sorafs_node/src/pop_credentials_tests.rs", "crates/soranet_pq/src/mldsa/fips204_nistkat_tests.rs", "crates/soranet_pq/src/mlkem.rs", "crates/soranet_pq/src/mlkem/fips203_nistkat_tests.rs", "integration_tests/tests/kaigi_privacy_network/relay.rs", "integration_tests/tests/norito_streaming_end_to_end.rs", "integration_tests/tests/norito_streaming_feedback.rs", "integration_tests/tests/streaming/mod.rs", "java/norito_java/src/main/java/org/hyperledger/iroha/norito/NoritoStreaming.java", "javascript/iroha_js/src/crypto.browser.js", "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/norito/NoritoStreaming.kt", "kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/norito/NoritoJavaConsumerTest.java", "python/iroha_python/iroha_python_rs/src/tests/python_crypto_boundary_tests.rs", "python/iroha_python/tests/crypto_algorithms_test.py", "python/norito_py/src/norito/__init__.py", "python/norito_py/src/norito/streaming.py", "python/norito_py/tests/test_dense_layout.py", "tools/soranet-handshake-harness/tests/simulate_cli.rs", "tools/soranet-relay/src/capability.rs", "tools/soranet-relay/src/circuit.rs", "tools/soranet-relay/src/compliance.rs", "tools/soranet-relay/src/config.rs", "tools/soranet-relay/src/config_tests.rs", "tools/soranet-relay/src/runtime/tests.rs", "tools/soranet-relay/tests/constant_rate_handshake.rs", "xtask/src/soranet_gateway_ops.rs"]
   },
   "replacement_wire_impact": ["No algorithm replacement is needed for the locked packages: the bytes on the wire are already ML-KEM and ML-DSA.", "Renaming the superseded labels changes Norito variant names, schema identities, JSON tags, configuration keys and SDK codecs listed under wire_visible; first-release rules replace them directly without aliases.", "If a later dependency change replaced the implementation, the encoded lengths under parameter_sets stay fixed by the standards; a deployment that still held round-three keys or signatures would need new keys, because ML-KEM derivation and ML-DSA encodings are not compatible with them."],
   "findings": [
@@ -9030,17 +9104,17 @@
     "flow": "native and proof",
     "question": "What the RAM-LFE commitments cost natively and which of them a program-hiding relation must open.",
     "backend_consumers": ["ram-lfe"],
-    "primitives": ["blake3", "hkdf", "iroha-hash"],
-    "roles": ["ram-lfe.private-commitment-blake3", "ram-lfe.public-commitment-blake2b", "ram-lfe.prf-hkdf-sha3-512"],
+    "primitives": ["blake3", "hkdf", "sha3"],
+    "roles": ["ram-lfe.private-commitment-sha3-384", "ram-lfe.public-commitment-sha3-384", "ram-lfe.policy-secret-blake3", "ram-lfe.prf-hkdf-sha3-512"],
     "shapes": {
-     "records": ["function identity", "policy", "input and output ciphertext", "execution context"],
+     "records": ["function identity", "policy", "input and output ciphertext", "execution context", "receipt", "opening", "phone provider key, policy and challenge", "live HKDF policy secret"],
      "sizes": "each class's maximum (affine, bounded, refresh)"
     },
     "measured": ["time per commitment", "bytes committed", "in-circuit openings required per class"],
     "phases": ["ram_lfe_digest_flow", "canonical_encode", "digest"],
-    "note": "RAM-LFE has no proof engine today; the in-circuit part is a requirement list until R.2 and R.3 define the relations.",
-    "profiles": ["retained.ram-lfe.private-commitment-blake3", "retained.ram-lfe.public-commitment-blake2b", "retained.ram-lfe.prf-hkdf-sha3-512"],
-    "profile_set_identity": "a90e53804ec0cd01ce8578fa8163e0d8e6a2cc7efaad3c031fbea2efb9565db1"
+    "note": "The native workload distinguishes V1 SHA3-384 commitments from the live HKDF policy. RAM-LFE has no proof engine. R.2 and R.3 must define the relations before in-circuit measurements can be made.",
+    "profiles": ["retained.ram-lfe.private-commitment-sha3-384", "retained.ram-lfe.public-commitment-sha3-384", "retained.ram-lfe.policy-secret-blake3", "retained.ram-lfe.prf-hkdf-sha3-512"],
+    "profile_set_identity": "c4e62936045509b5c650acb99afaa701646861cffde9e4b6b370a5b9ba5cc486"
    }
   ],
   "kinds": {
@@ -10889,11 +10963,11 @@
     ]
    },
    {
-    "name": "retained.ram-lfe.private-commitment-blake3",
+    "name": "retained.ram-lfe.private-commitment-sha3-384",
     "kind": "native-commitment",
     "status": "retained",
-    "identity": "19f50ffa442b742d243c1699ec62f4758920d6574f16e1d95454769049ab9b4b",
-    "role": "ram-lfe.private-commitment-blake3",
+    "identity": "000ff90581702d7fcfc05e06205204547ea19d300555e9d81bad5f769fd4c105",
+    "role": "ram-lfe.private-commitment-sha3-384",
     "parameters": [
      {
       "key": "profile_version",
@@ -10903,7 +10977,85 @@
      {
       "key": "role",
       "type": "text",
-      "value": "ram-lfe.private-commitment-blake3"
+      "value": "ram-lfe.private-commitment-sha3-384"
+     },
+     {
+      "key": "primitive",
+      "type": "text",
+      "value": "sha3"
+     },
+     {
+      "key": "algorithm",
+      "type": "text",
+      "value": "SHA3-256, SHA3-384 and SHA3-512 (FIPS 202)"
+     },
+     {
+      "key": "output_bytes",
+      "type": "u64",
+      "value": 48
+     },
+     {
+      "key": "domain_separation",
+      "type": "text",
+      "value": "SHA3-384 of the iroha.ram_lfe.v1. role prefix (function_commitment, initializer_key, memory_blinding, initialized_memory or ordered_output) followed directly by the canonical Norito frame. The separate initial_state context selects the BLAKE3 initializer XOF."
+     }
+    ]
+   },
+   {
+    "name": "retained.ram-lfe.public-commitment-sha3-384",
+    "kind": "native-commitment",
+    "status": "retained",
+    "identity": "bb6a338e29c7b3ac647ea67eed82bb392f7bfdc24a0dbda3465cff019ddcf851",
+    "role": "ram-lfe.public-commitment-sha3-384",
+    "parameters": [
+     {
+      "key": "profile_version",
+      "type": "u64",
+      "value": 1
+     },
+     {
+      "key": "role",
+      "type": "text",
+      "value": "ram-lfe.public-commitment-sha3-384"
+     },
+     {
+      "key": "primitive",
+      "type": "text",
+      "value": "sha3"
+     },
+     {
+      "key": "algorithm",
+      "type": "text",
+      "value": "SHA3-256, SHA3-384 and SHA3-512 (FIPS 202)"
+     },
+     {
+      "key": "output_bytes",
+      "type": "u64",
+      "value": 48
+     },
+     {
+      "key": "domain_separation",
+      "type": "text",
+      "value": "SHA3-384 over a prefix-free iroha.ram_lfe.v1.* domain followed directly by the canonical Norito frame. Plaintext semantics bind the fixed descriptor bytes directly. Opaque byte records bind the length and SHA3-384 digest of the original bytes."
+     }
+    ]
+   },
+   {
+    "name": "retained.ram-lfe.policy-secret-blake3",
+    "kind": "native-commitment",
+    "status": "retained",
+    "identity": "8e2c0a34c604cdc7c77e56a8161a1c814e9b1c59ff51c6b86ff6966999dcd9de",
+    "role": "ram-lfe.policy-secret-blake3",
+    "parameters": [
+     {
+      "key": "profile_version",
+      "type": "u64",
+      "value": 1
+     },
+     {
+      "key": "role",
+      "type": "text",
+      "value": "ram-lfe.policy-secret-blake3"
      },
      {
       "key": "primitive",
@@ -10923,46 +11075,7 @@
      {
       "key": "domain_separation",
       "type": "text",
-      "value": "BLAKE3 derive-key mode with one context string per record kind: iroha.ram_lfe.v1.function_commitment, .initializer_key, .memory_blinding, .initialized_memory, .ordered_output, and the initialization context."
-     }
-    ]
-   },
-   {
-    "name": "retained.ram-lfe.public-commitment-blake2b",
-    "kind": "native-commitment",
-    "status": "retained",
-    "identity": "772a4113d22e9dcd41d6558a21acec649a2644bb2861b1ac67e4507076023a29",
-    "role": "ram-lfe.public-commitment-blake2b",
-    "parameters": [
-     {
-      "key": "profile_version",
-      "type": "u64",
-      "value": 1
-     },
-     {
-      "key": "role",
-      "type": "text",
-      "value": "ram-lfe.public-commitment-blake2b"
-     },
-     {
-      "key": "primitive",
-      "type": "text",
-      "value": "iroha-hash"
-     },
-     {
-      "key": "algorithm",
-      "type": "text",
-      "value": "iroha_crypto::Hash: BLAKE2b-256 with the low bit of the last byte forced to one, and its typed HashOf wrapper"
-     },
-     {
-      "key": "output_bytes",
-      "type": "u64",
-      "value": 32
-     },
-     {
-      "key": "domain_separation",
-      "type": "text",
-      "value": "iroha_crypto::Hash (marked BLAKE2b-256) over one of thirteen prefix-free domain strings (iroha.ram_lfe.v1.*) followed by the canonical Norito frame."
+      "value": "BLAKE3 derive-key context iroha.ram_lfe.policy_secret.v1 over the canonical Norito PolicySecretInputV1 frame containing the backend and secret."
      }
     ]
    },
@@ -11977,13 +12090,17 @@
     "required_property": "second-preimage resistance against one fixed label; no caller chooses the preimage",
     "accepted_level": "about 128 bits against quantum and 256 bits against classical second-preimage search"
    },
-   "ram-lfe.private-commitment-blake3": {
+   "ram-lfe.private-commitment-sha3-384": {
     "disposition": "retained",
-    "profiles": ["retained.ram-lfe.private-commitment-blake3"]
+    "profiles": ["retained.ram-lfe.private-commitment-sha3-384"]
    },
-   "ram-lfe.public-commitment-blake2b": {
+   "ram-lfe.public-commitment-sha3-384": {
     "disposition": "retained",
-    "profiles": ["retained.ram-lfe.public-commitment-blake2b"]
+    "profiles": ["retained.ram-lfe.public-commitment-sha3-384"]
+   },
+   "ram-lfe.policy-secret-blake3": {
+    "disposition": "retained",
+    "profiles": ["retained.ram-lfe.policy-secret-blake3"]
    },
    "ram-lfe.prf-hkdf-sha3-512": {
     "disposition": "retained",

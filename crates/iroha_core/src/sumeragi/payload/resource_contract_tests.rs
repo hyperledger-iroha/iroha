@@ -504,8 +504,17 @@ fn lane_proposer_clock_selection_preserves_future_inputs_and_resumes_after_advan
     )
     .unwrap();
     queue.push(accepted, chain.state().view()).unwrap();
-    let source =
-        QueueLaneTransactions::new(LANE_FIXTURE_ID, queue.clone(), chain.state().clone(), time);
+    let source = QueueLaneTransactions::new(
+        chain
+            .state()
+            .world_view()
+            .sumeragi_lanes()
+            .lane(LANE_FIXTURE_ID)
+            .unwrap(),
+        queue.clone(),
+        chain.state().clone(),
+        time,
+    );
     let height = chain.height() + 1;
     let skip = std::collections::BTreeSet::new();
     assert!(
@@ -660,7 +669,12 @@ fn lane_routed_transaction_is_admitted_and_selected_within_its_lane_budget() {
     // The lane's proposer reads the queue with the budget its builder passes: the committed
     // lane payload limit less the batch framing reserve. One byte less cannot carry it.
     let source = QueueLaneTransactions::new(
-        LANE_FIXTURE_ID,
+        chain
+            .state()
+            .world_view()
+            .sumeragi_lanes()
+            .lane(LANE_FIXTURE_ID)
+            .unwrap(),
         Arc::clone(&queue),
         Arc::clone(chain.state()),
         time.clone(),
@@ -793,14 +807,16 @@ fn one_second_proposer_selects_and_leases_a_full_window() {
         .unwrap();
     let bytes = view.world().parameters().sumeragi().max_block_bytes().get()
         - BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES;
-    let selected = select(
+    let selected = select_with_input_limit(
         &view,
         &queue,
         bytes as usize,
+        usize::MAX,
         &MergeProposal::default(),
         Duration::from_millis(2_000),
     )
-    .unwrap();
+    .unwrap()
+    .transactions;
     assert_eq!(selected.len(), count);
     assert!(
         prior
@@ -858,9 +874,12 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
         iroha_primitives::time::TimeSource::new_system().now(),
     )
     .unwrap();
+    assert_eq!(prefix.len(), cap + 1);
     assert_eq!(retry.transactions.len(), cap);
+    assert_eq!(retry.candidates, cap);
+    assert_eq!(retry.inspected, cap);
     for (got, expected) in retry.transactions.iter().zip(&prefix).take(cap - 1) {
-        assert_eq!(got.hash_as_entrypoint(), expected.hash_as_entrypoint());
+        assert!(crate::queue::QueuedTransaction::ptr_eq(got, expected));
     }
     assert!(prefix.iter().all(
         |tx| tx.hash_as_entrypoint() != retry.transactions.last().unwrap().hash_as_entrypoint()
@@ -879,6 +898,9 @@ fn proposer_selection_is_capped_by_the_fastpq_network_input_bound() {
         )
         .unwrap();
         assert_eq!(fresh.transactions.len(), expected_fresh);
+        for (selected, original) in fresh.transactions.iter().zip(&prefix) {
+            assert!(crate::queue::QueuedTransaction::ptr_eq(selected, original));
+        }
         assert_eq!(fresh.slots, expected_fresh);
         assert_eq!(fresh.candidates, cap + 2);
         assert_eq!(fresh.inspected, expected_fresh);

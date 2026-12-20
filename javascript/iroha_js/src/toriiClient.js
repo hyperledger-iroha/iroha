@@ -16,7 +16,7 @@ import { parseElectionTallyResponseV1 } from "./electionTallyV1.js";
 import { createSorafsAliasResponseNormalizers } from "./sorafsAliasResponses.js";
 import { normalizeContractErrorMessagesV1, normalizeContractErrorTypeV1, normalizeContractEnumTypeV1, normalizeContractEnumTypesV1, normalizeContractErrorTypesV1, validateManifestErrorTypeBindingsV1 } from "./contractErrorTypes.js";
 import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { JS_TYPE_BIGINT, JS_TYPE_FUNCTION, JS_TYPE_NUMBER, JS_TYPE_OBJECT, JS_TYPE_STRING, KAIGI_MAX_PARTICIPANTS_V1 } from "./commonLiterals.js";
 import { readAccountCapabilitiesResponseV1 } from "./accountCapabilities.js";
 import {
@@ -76,12 +76,13 @@ import {
   emitDaProofSummaryArtifact,
 } from "./dataAvailability.js";
 import {
+  _admitDirectGatewayOptions,
   _createSorafsGatewayApi,
   normaliseGatewayProvider,
 } from "./sorafs.js";
 import { normalizeIsoWeekLabel } from "./sorafsPorWeek.js";
 import { createSorafsPinDetailNormalizer, normalizeSorafsPinU64 } from "./sorafsPinDetail.js";
-import { buildPacs008Message, buildPacs009Message } from "./isoBridge.js";
+import { buildPacs008Message, buildPacs009Message, requireIsoPaymentFields } from "./isoBridge.js";
 import { looksLikeIban, normalizeIban } from "./identifiers.js";
 import {
   KOTODAMA_V1_DYNAMIC_ACCESS_MAX_KEYS,
@@ -103,6 +104,7 @@ import {
   readHeaderValue,
 } from "./toriiClientPrimitives.js";
 import {
+  NODE_CAPABILITIES_JSON_CONTEXT,
   NODE_CAPABILITIES_JSON_MAX_BYTES,
   ToriiDataModelMismatchError,
   ensureNodeDataModelCompatibility,
@@ -133,13 +135,13 @@ import {
 } from "./operatorRequest.js";
 import {
   getIsoStatusTransport,
+  normalizeIsoLifecycle,
   normalizeIsoOptionalString,
   normalizeIsoProfile,
-  normalizeIsoStatus,
   normalizeIsoStringArray,
-  normalizePacs002Code,
   submitIsoTransport,
 } from "./iso20022Transport.js";
+import { snapshotBoundedBytes } from "./boundedByteSnapshot.js";
 import { blake2b256 } from "./blake2b.js";
 import { NetworkId, networkIdBytes } from "./networkId.js";
 import { generateConnectSid, validateConnectSessionResponseIdentity } from "./connectSession.js";
@@ -165,10 +167,13 @@ import { strictDecodeBase64 } from "./toriiClientEncoding.js";
 import {
   assertOwnerClaimResponse, assertOwnerExecuteConsistency, assertOwnerReceiptNetwork,
   buildOwnerIdentifierRequest, normalizeOwnerPrepareResponse, normalizeTypedPhoneAttestation,
+  ML_DSA_87_SIGNATURE_HEX_LENGTH, ramLfeResolverKey, verifyResolverAttestation,
   requireOwnerInput, requireOwnerInputNonce, requireOwnerNetwork, requireOwnerProgram,
 } from "./identifierOwnerPrf.js";
 import {
   isExactJsonMediaType,
+  JSON_RESPONSE_MAX_BYTES,
+  matchesFetchContentLength,
   maybeBoundedJsonResponse, maybeJsonResponse,
   PIPELINE_FASTPQ_RECOVERY_JSON_MAX_BYTES,
   PIPELINE_RECOVERY_JSON_MAX_BYTES,
@@ -178,7 +183,6 @@ import {
   NumericV1,
   NumericV1Error,
 } from "./numericV1.js";
-import { SM2_DEFAULT_DISTINGUISHED_ID, verifyEd25519, verifySm2 } from "./crypto.js";
 import {
   getCurveEntryByPublicKeyMulticodec,
 } from "./curveRegistry.js";
@@ -210,11 +214,25 @@ import {
   isIdempotentSubmissionRejection,
   toriiErrorEnvelopeFields,
 } from "./toriiErrors.js";
+import {
+  assertPipelineTransactionStatusMiss,
+  captureTransactionWaiter,
+  followAbortSignal,
+  PIPELINE_STATUS_MISS_MAX_BYTES,
+  pollPipelineTransactionStatus,
+} from "./pipelineTransactionStatus.js";
+import {
+  nativeSubmissionReceiptReader,
+  requireNoRejectionCode,
+  requireSubmissionReceiptHeaders,
+  submissionHashLiteral,
+} from "./transactionSubmissionReceipt.js";
 import { createToriiCollections } from "./query/collections.js";
 import { decodeAssetMovementRow } from "./query/assetMovements.js";
 import { decodePage, decodePageText, stringifyRequestJson } from "./query/page.js";
 import { filterQueryText } from "./query/listQuery.js";
-import { decodeEventFrames } from "./toriiEventStream.js";
+import { decodeEventFrames, readSseEvents } from "./toriiEventStream.js";
+import { emitTransportTelemetry, scheduleTransportTimeout } from "./transportGuards.js";
 import { observeTransactionRejection, readExplorerTransactionRejection } from "./transactionRejectionObserver.js";
 export { SorafsOrderbookSubmissionAmbiguousError };
 export {
@@ -411,7 +429,6 @@ const DEFAULT_ISO_POLL_ATTEMPTS = 12;
 // Bounded JSON response limits are part of the client-side resource boundary.
 // They apply to bytes emitted by the decoded response stream, not just advertised
 // Content-Length values, so compressed or chunked responses cannot bypass them.
-const JSON_RESPONSE_MAX_BYTES = 64 * 1024 * 1024;
 const ELECTION_TALLY_JSON_RESPONSE_MAX_BYTES = 8 * 1024;
 const SUMERAGI_EVIDENCE_COUNT_JSON_RESPONSE_MAX_BYTES = 1024;
 // The maximum 1,000-record fixed evidence envelope remains below this ceiling,
@@ -444,6 +461,21 @@ const UINT64_MASK = 0xffff_ffff_ffff_ffffn;
 
 const DA_FETCH_ARTIFACT_PREFIX = "artifacts/da/fetch_";
 const DA_PROVE_ARTIFACT_PREFIX = "artifacts/da/prove_availability_";
+// Reject misplaced transport policies before the storage ticket leaves the client.
+const DA_GATEWAY_KEYS = [
+  "storageTicketHex", "storageTicket", "ticketHex", "ticket",
+  "manifestBundle", "chunkerHandle", "gatewayProviders", "fetchOptions",
+  "proofSummary", "signal",
+];
+const DA_GATEWAY_FETCH_KEYS = new Set([
+  ...DA_GATEWAY_KEYS,
+  "providers", "gateway_providers", "manifestIdHex", "manifest_id_hex",
+  "planJson", "chunkPlan", "chunk_plan",
+]);
+const DA_GATEWAY_PROOF_KEYS = new Set([
+  ...DA_GATEWAY_KEYS,
+  "outputDir", "label", "ticketLabel", "ticket_label", "scoreboardPath", "scoreboard_path",
+]);
 const TX_STATUS_POLL_OPTION_KEYS = new Set([
   "signal",
   "intervalMs",
@@ -495,7 +527,6 @@ const FEE_QUOTE_RESPONSE_KEYS = new Set([
   "capacities",
   "decision",
 ]);
-const ISO_NON_TERMINAL_STATUS_VALUES = new Set(["pending", "accepted"]);
 const MULTISIG_PROPOSAL_STATUS_VALUES = new Set([
   "COLLECTING_SIGNATURES",
   "FINALIZED",
@@ -529,7 +560,7 @@ function decodeTransactionReceiptPayload(payload, nativeRuntime) {
     });
   }
   try {
-    return JSON.parse(json);
+    return parseStrictLosslessIntegerJson(json, "native transaction receipt");
   } catch (cause) {
     rejectError("native transaction receipt decoder returned invalid JSON", {
       cause,
@@ -556,12 +587,14 @@ const KAIGI_EVENT_KIND_VALUES = new Set([
   "health",
 ]);
 const KAIGI_RELAY_DIAGNOSTIC_MAX_RELAYS = 500;
+const KAIGI_RELAY_LEASE_MS_V1 = 3_600_000n;
 const KAIGI_CALL_SIGNALS_CURSOR_MAX_BYTES = 1024;
 const KAIGI_RELAY_SUMMARY_REQUIRED_FIELDS = new Set([
   "relay_id",
   "domain",
   "bandwidth_class",
   "hpke_fingerprint_hex",
+  "lease_expires_at_ms",
 ]);
 const KAIGI_RELAY_SUMMARY_FIELDS = new Set([
   ...KAIGI_RELAY_SUMMARY_REQUIRED_FIELDS,
@@ -595,6 +628,7 @@ const KAIGI_RELAY_HEALTH_SNAPSHOT_FIELDS = new Set([
   "failovers_total",
   "domains",
 ]);
+const KAIGI_CALL_STATUS_VALUES = new Set(["active", "ended", "expired"]);
 const KAIGI_CALL_VIEW_REQUIRED_FIELDS = new Set([
   "call_id",
   "domain",
@@ -608,6 +642,7 @@ const KAIGI_CALL_VIEW_REQUIRED_FIELDS = new Set([
   "nullifier_count",
   "usage_commitment_count",
   "status",
+  "expires_at_ms",
   "created_at_ms",
   "total_duration_ms",
   "total_billed_gas",
@@ -681,7 +716,7 @@ function responseBodyWithoutUserGetter(response) {
     }
   }
   const descriptor = objectGetOwnPropertyDescriptor(response, "body");
-  return descriptor && "value" in descriptor ? descriptor.value : null;
+  return descriptor && "value" in descriptor ? descriptor.value : undefined;
 }
 
 function responseHeadersWithoutUserGetter(response) {
@@ -746,7 +781,7 @@ function responseStatusTextWithoutUserGetter(response) {
     : null;
 }
 
-function responseUrlWithoutUserGetter(response) {
+function responseUrlWithoutUserGetter(response, { optional = false } = {}) {
   let url;
   if (responseUrlGetter !== null) {
     try {
@@ -757,18 +792,20 @@ function responseUrlWithoutUserGetter(response) {
   }
   if (url === undefined) {
     const descriptor = objectGetOwnPropertyDescriptor(response, "url");
+    if (optional && !descriptor) return null;
     if (!descriptor || !("value" in descriptor)) {
       rejectType("Torii response URL must be an own data property");
     }
     url = descriptor.value;
   }
+  if (optional && url === "") return null;
   if (typeof url !== JS_TYPE_STRING || url.length === 0) {
     rejectType("Torii response URL must be a non-empty string");
   }
   return url;
 }
 
-function responseRedirectedWithoutUserGetter(response) {
+function responseRedirectedWithoutUserGetter(response, { optional = false } = {}) {
   let redirected;
   if (responseRedirectedGetter !== null) {
     try {
@@ -779,6 +816,7 @@ function responseRedirectedWithoutUserGetter(response) {
   }
   if (redirected === undefined) {
     const descriptor = objectGetOwnPropertyDescriptor(response, "redirected");
+    if (optional && !descriptor) return false;
     if (!descriptor || !("value" in descriptor)) {
       rejectType("Torii response redirected flag must be an own data property");
     }
@@ -788,6 +826,16 @@ function responseRedirectedWithoutUserGetter(response) {
     rejectType("Torii response redirected flag must be a boolean");
   }
   return redirected;
+}
+
+function requireDirectResponse(response, expectedUrl, context) {
+  if (responseRedirectedWithoutUserGetter(response, { optional: true })) {
+    rejectType(`${context} must not accept a redirected response`);
+  }
+  const url = responseUrlWithoutUserGetter(response, { optional: true });
+  if (url !== null && url !== expectedUrl.href) {
+    rejectType(`${context} URL differs from the configured endpoint`);
+  }
 }
 
 
@@ -875,10 +923,25 @@ function signalAbortReason(signal) {
   return descriptor && "value" in descriptor ? descriptor.value : undefined;
 }
 
+// A listener on a shared signal can stop propagation before a signer or poll
+// sees cancellation. A private follower receives the actual abort independently.
+// Reuse it across reads and retries so cleanup detaches from the same target.
+const abortFollowers = new WeakMap();
+function privateAbortSignal(signal) {
+  if (!signal || !hasAbortSignalBrand(signal)) return signal;
+  let follower = abortFollowers.get(signal);
+  if (!follower) {
+    follower = followAbortSignal(signal);
+    abortFollowers.set(signal, follower);
+  }
+  return follower;
+}
+
 function addSignalAbortListener(signal, listener) {
   if (!signal) return;
-  if (hasAbortSignalBrand(signal) && eventTargetAddEventListener !== null) {
-    Reflect.apply(eventTargetAddEventListener, signal, ["abort", listener, { once: true }]);
+  const follower = privateAbortSignal(signal);
+  if (follower !== signal && eventTargetAddEventListener !== null) {
+    Reflect.apply(eventTargetAddEventListener, follower, ["abort", listener, { once: true }]);
     return;
   }
   const add = ownDataMethod(signal, "addEventListener");
@@ -890,7 +953,8 @@ function removeSignalAbortListener(signal, listener) {
   if (!signal) return;
   try {
     if (hasAbortSignalBrand(signal) && eventTargetRemoveEventListener !== null) {
-      Reflect.apply(eventTargetRemoveEventListener, signal, ["abort", listener]);
+      const follower = abortFollowers.get(signal);
+      if (follower) Reflect.apply(eventTargetRemoveEventListener, follower, ["abort", listener]);
       return;
     }
     const remove = ownDataMethod(signal, "removeEventListener");
@@ -941,8 +1005,10 @@ const KAIGI_CALL_PARTICIPATION_REQUIRED_FIELDS = new Set([
   "call_id",
   "privacy_mode",
   "status",
+  "expires_at_ms",
   "is_host",
   "active",
+  "admission_granted",
   "original_account_id",
   "roster_root_hex",
   "segments_recorded",
@@ -1246,10 +1312,14 @@ export class TransactionTimeoutError extends Error {
 }
 
 export class TransactionBatchAdmissionAmbiguousError extends Error {
-  constructor(message, expectedCount, acceptedCount = null, cause) {
+  constructor(message, expectedCount, acceptedCount = null, cause, transactionHashes = []) {
     super(message);
     this.name = "TransactionBatchAdmissionAmbiguousError";
     this.expectedCount = expectedCount;
+    Object.defineProperty(this, "transactionHashes", {
+      value: Object.freeze([...transactionHashes]),
+      enumerable: true,
+    });
     this.acceptedCount = acceptedCount;
     this.ambiguous = true;
     this.retryable = false;
@@ -1821,14 +1891,24 @@ export class ToriiClient {
   async getAccountCapabilities(options = {}) {
     const { signal, rest } = ToriiClient._normalizeOptionsWithSignal(options, "getAccountCapabilities");
     assertSupportedOptionKeys(rest, new Set([]), "getAccountCapabilities options");
-    const response = await this._request("GET", "/v1/accounts/capabilities", {
-      headers: JSON_ACCEPT_HEADERS,
-      signal,
-      redirect: "error",
-      disableRetries: true,
-      publicRequest: true,
-    });
-    return readAccountCapabilitiesResponseV1(response, { signal });
+    const path = "/v1/accounts/capabilities";
+    const expectedUrl = resolveBaseRelativeUrl(this._baseUrl, path).href;
+    // The per-attempt signal is released at headers. Keep the original
+    // deadline alive until the bounded policy response is consumed.
+    const operation = composeRequestSignal(signal, this.#config.timeoutMs);
+    try {
+      const response = await this._request("GET", path, {
+        headers: JSON_ACCEPT_HEADERS,
+        signal: operation.signal,
+        redirect: "error",
+        disableRetries: true,
+        enforceFetchSignal: true,
+        publicRequest: true,
+      });
+      return await readAccountCapabilitiesResponseV1(response, { signal: operation.signal, expectedUrl });
+    } finally {
+      operation.cleanup();
+    }
   }
 
   /**
@@ -2251,6 +2331,7 @@ export class ToriiClient {
       "findFeeSponsorProgramById",
     );
     const response = await this._request("POST", "/v1/fee-sponsor-programs/by-id", {
+      paymentResponseLabel: "fee sponsor program",
       headers: JSON_REQUEST_HEADERS,
       body: JSON.stringify({ program_id: normalizedProgramId.literal }),
       signal,
@@ -2377,8 +2458,9 @@ export class ToriiClient {
       rejectType("quoteFees canonicalAuth.accountId must identify the payload authority");
     }
     const response = await this._request("POST", "/v1/fees/quote", {
+      paymentResponseLabel: "fee quote",
       headers: JSON_REQUEST_HEADERS,
-      body: JSON.stringify({ payload, authority_witness: authorityWitness }),
+      body: encodeFeeQuoteRequest(payload, payloadOrDraft?.payloadJson, authorityWitness),
       signal,
       canonicalAuth,
     });
@@ -2393,7 +2475,7 @@ export class ToriiClient {
       "fee quote response",
       { signal, plainObjects: true },
     );
-    return validateFeeQuoteForDraft(payload, body, "fee quote response");
+    return validateFeeQuoteForSelection(draft, body, "fee quote response");
   }
 
   /**
@@ -2485,27 +2567,29 @@ export class ToriiClient {
           Accept: APPLICATION_NORITO,
         },
         body: request,
-        signal, canonicalAuth,
+        signal, canonicalAuth, enforceFetchSignal: true,
       },
     );
     await this._expectStatus(response, [200], {
+      signal,
       decodeErrorEnvelope: decodeTypedToriiErrorEnvelope,
     });
-    const contentType = this._getHeader(response, "content-type") ?? "";
-    if (!/^application\/x-norito(?:\s*;|$)/iu.test(contentType)) {
-      const error = new TypeError(
-        "validation-fee proof response must use application/x-norito",
-      );
-      await cancelResponseBody(response, error);
+    try {
+      const contentType = this._getHeader(response, "content-type") ?? "";
+      if (!/^application\/x-norito(?:\s*;|$)/iu.test(contentType)) {
+        rejectType("validation-fee proof response must use application/x-norito");
+      }
+    } catch (error) {
+      cancelResponseBodyBestEffort(response, error);
       throw error;
     }
-    const proofNorito = Buffer.from(
-      await readBoundedResponseBody(
-        response,
-        VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES,
-        "validation-fee proof",
-      ),
+    const { bytes } = await this.#readBoundedResponseBytes(
+      response,
+      VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES,
+      "validation-fee proof response",
+      { signal },
     );
+    const proofNorito = Buffer.from(bytes);
     const { projection, promotedCheckpoint } = verifyValidationFeeCurrentPolicyProofV1(
       proofNorito,
       normalizedBinding,
@@ -4493,8 +4577,11 @@ export class ToriiClient {
     });
     const normalized = normalizeDaIngestResponse(payload);
     const hasPinWitness = request.pin_scope_signatures.length !== 0;
-    if ((normalized.status === "pending_pin_authorization" && hasPinWitness) ||
-        (normalized.status === "accepted" && !hasPinWitness && !normalized.duplicate)) {
+    const finalStatus = request.blob_class.class === "TaikaiSegment" ? "published" : "accepted";
+    const validStatus = normalized.status === "pending_pin_authorization"
+      ? !hasPinWitness
+      : normalized.status === finalStatus && (hasPinWitness || normalized.duplicate);
+    if (!validStatus) {
       rejectType("DA acknowledgement status does not match the submitted pin authorization");
     }
     const scope = normalized.pinScope;
@@ -4550,6 +4637,9 @@ export class ToriiClient {
    */
   async fetchDaPayloadViaGateway(options = {}) {
     const record = ensureRecord(options ?? {}, "fetchDaPayloadViaGateway options");
+    assertSupportedOptionKeys(record, DA_GATEWAY_FETCH_KEYS, "fetchDaPayloadViaGateway options");
+    const fetchOptions = record.fetchOptions ?? {};
+    _admitDirectGatewayOptions(fetchOptions);
     const { signal } = normalizeSignalOption(record, "fetchDaPayloadViaGateway");
     const providers = normalizeDaGatewayProviders(
       record.gatewayProviders ?? record.providers ?? record.gateway_providers,
@@ -4614,7 +4704,6 @@ export class ToriiClient {
       "fetchDaPayloadViaGateway.proofSummary",
     );
 
-    const fetchOptions = record.fetchOptions ?? {};
     const gatewayResult = await this._sorafsGatewayFetch(
       manifestIdHex,
       chunkerHandle,
@@ -4684,6 +4773,9 @@ export class ToriiClient {
    */
   async proveDaAvailabilityToDir(options = {}) {
     const record = ensureRecord(options ?? {}, "proveDaAvailabilityToDir options");
+    assertSupportedOptionKeys(record, DA_GATEWAY_PROOF_KEYS, "proveDaAvailabilityToDir options");
+    const fetchOptions = record.fetchOptions ?? {};
+    _admitDirectGatewayOptions(fetchOptions);
     const outputDir = await resolveDaOutputDir(
       record.outputDir,
       DA_PROVE_ARTIFACT_PREFIX,
@@ -4717,8 +4809,6 @@ export class ToriiClient {
       manifest.storage_ticket_hex;
     const manifestPaths = await persistDaManifestBundle(manifest, outputDir, label);
 
-    const fetchOptions =
-      record.fetchOptions ?? {};
     const scoreboardPath =
       normalizeOptionalPathInput(
         record.scoreboardPath ??
@@ -4790,7 +4880,8 @@ export class ToriiClient {
 
   /**
    * Record a PoR proof submitted by a provider (`POST /v1/sorafs/capacity/por-proof`).
-   * @param {{proof?: string | ArrayBuffer | ArrayBufferView | Buffer, proofB64?: string, signal?: AbortSignal}} [input]
+   * Supply canonical CAR witness rows in the signed sample order.
+   * @param {{proof?: string | ArrayBuffer | ArrayBufferView | Buffer, proofB64?: string, witnesses: string | ArrayBuffer | ArrayBufferView | Buffer, signal?: AbortSignal}} input
    * @returns {Promise<SorafsPorSubmissionResponse>}
    */
   async recordSorafsPorProof(input = {}) {
@@ -4805,7 +4896,7 @@ export class ToriiClient {
     const { signal: _ignored, ...record } = normalizedInput;
     assertSupportedOptionKeys(
       record,
-      new Set(["proof", "proof_b64", "proofB64"]),
+      new Set(["proof", "proof_b64", "proofB64", "witnesses"]),
       "recordSorafsPorProof input",
     );
     const payload = {
@@ -4813,9 +4904,17 @@ export class ToriiClient {
         record.proof ?? record.proof_b64 ?? record.proofB64,
         "recordSorafsPorProof.proof",
       ),
+      witnesses_b64: normalizeRequiredExactBase64Payload(
+        record.witnesses ?? "",
+        "recordSorafsPorProof.witnesses",
+      ),
     };
     const response = await this._request("POST", "/v1/sorafs/capacity/por-proof", {
       headers: JSON_REQUEST_HEADERS,
+      operatorSigningContext: requireOperatorSigningContext(
+        this._operatorSigningContext,
+        "recordSorafsPorProof",
+      ),
       body: JSON.stringify(payload),
       signal,
     });
@@ -4855,6 +4954,10 @@ export class ToriiClient {
     };
     const response = await this._request("POST", "/v1/sorafs/capacity/por-verdict", {
       headers: JSON_REQUEST_HEADERS,
+      operatorSigningContext: requireOperatorSigningContext(
+        this._operatorSigningContext,
+        "recordSorafsPorVerdict",
+      ),
       body: JSON.stringify(payload),
       signal,
     });
@@ -5073,7 +5176,8 @@ export class ToriiClient {
    * `ToriiHttpError` that exposes the envelope's code and exact message.
    * @param {ArrayBufferView | ArrayBuffer | Buffer} payload
    * @param {{signal?: AbortSignal}} [options]
-   * @returns {Promise<any>} Submission receipt (decoded from Norito) or JSON when present; otherwise null.
+   * @returns {Promise<any>} Identity-matched receipt with optional routing metadata.
+   * An empty acceptance returns the route alone or null. Admission does not prove finality.
    */
   async submitTransaction(payload, options = {}) {
     const { signal } = normalizeSignalOnlyOption(options, "submitTransaction");
@@ -5083,6 +5187,7 @@ export class ToriiClient {
       rawPayload,
       this._nativeRuntime,
     );
+    const expectedHash = this.#signedTransactionHashHex(pipelinePayload);
     await waitForPromiseWithSignal(this._ensureDataModelValidation(), signal);
     throwIfAborted(signal);
     const requestOptions = {
@@ -5093,86 +5198,88 @@ export class ToriiClient {
       body: pipelinePayload,
       disableRetries: true,
       redirect: "error",
+      enforceFetchSignal: true,
       signal,
     };
-    const response = await this._request(
-      "POST",
-      "/v1/pipeline/transactions",
-      requestOptions,
-    );
-    await this._expectStatus(response, [200, 201, 202, 204], {
+    const path = "/v1/pipeline/transactions";
+    const response = await this._request("POST", path, requestOptions);
+    try {
+      // A duplicate conflict can also start polling, so bind it before decoding.
+      requireDirectResponse(response, resolveBaseRelativeUrl(this._baseUrl, path), "transaction receipt");
+    } catch (error) {
+      cancelResponseBodyBestEffort(response, "misrouted transaction response");
+      throw error;
+    }
+    await this._expectStatus(response, [202], {
       signal,
       decodeErrorEnvelope: decodeNegotiatedToriiErrorEnvelope,
     });
-    return this._decodeTransactionIngressResponse(response, signal);
+    try {
+      requireSubmissionReceiptHeaders((name) => this._getHeader(response, name), expectedHash);
+    } catch (error) {
+      cancelResponseBodyBestEffort(response, "invalid transaction acknowledgement");
+      throw error;
+    }
+    return this._decodeTransactionIngressResponse(response, signal, expectedHash);
   }
 
-  async _decodeTransactionIngressResponse(response, signal) {
+  async _decodeTransactionIngressResponse(response, signal, expectedHash) {
     const route = this._extractSubmissionRoute(response);
     const contentType = this._getHeader(response, "content-type");
-    const enrichSubmission = (value) => {
-      if (!route) {
-        return value;
-      }
-      if (value === null || value === undefined) {
-        return { route };
-      }
-      if (typeof value === JS_TYPE_OBJECT && !arrayIsArray(value)) {
-        return { ...value, route };
-      }
-      return { value, route };
-    };
-    if (response.status === 204) {
-      cancelResponseBodyBestEffort(
-        response,
-        "discarding empty transaction submission response body",
-      );
-      return enrichSubmission(null);
-    }
-    if (contentType && contentType.toLowerCase().includes("application/x-norito")) {
-      const { bytes } = await this._readBoundedResponseBytes(
-        response,
-        PIPELINE_RECEIPT_MAX_BYTES,
-        "transaction submission receipt",
-        { signal },
-      );
-      const body = Buffer.from(bytes);
-      if (body.length === 0) {
-        return enrichSubmission(null);
-      }
-      return enrichSubmission(decodeTransactionReceiptPayload(body, this._nativeRuntime));
-    }
-    return enrichSubmission(
-      await this._maybeBoundedJson(
-        response,
-        PIPELINE_RECEIPT_MAX_BYTES,
-        "transaction submission receipt",
-        { signal },
-      ),
+    const { bytes } = await this.#readBoundedResponseBytes(
+      response,
+      PIPELINE_RECEIPT_MAX_BYTES,
+      "transaction submission receipt",
+      { signal, allowEmptyBody: true },
     );
+    if (bytes.byteLength === 0) return route ? { route } : null;
+    const reader = nativeSubmissionReceiptReader(resolveNativeBinding(this._nativeRuntime));
+    let receipt;
+    if (/^[ \t]*application\/x-norito[ \t]*$/iu.test(contentType ?? "")) {
+      const decoded = reader.validate(
+        decodeTransactionReceiptPayload(Buffer.from(bytes), this._nativeRuntime),
+        expectedHash,
+      );
+      receipt = { payload: { ...decoded.payload }, signature: decoded.signature };
+    } else {
+      receipt = reader.parseJson(
+        new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes),
+        contentType,
+        expectedHash,
+      );
+    }
+    return route ? { ...receipt, route } : receipt;
   }
 
   /**
    * Submit an input-ordered batch of exact canonical VersionedSignedTransaction V1 payloads.
    * Throws ToriiDataModelMismatchError when the node data model version mismatches.
+   * @throws {TransactionBatchAdmissionAmbiguousError} Reconcile each hash in
+   *   `transactionHashes` before retrying a lost or inconsistent acknowledgement.
    * @param {ReadonlyArray<ArrayBufferView | ArrayBuffer | Buffer>} payloads
    * @param {{signal?: AbortSignal}} [options]
    * @returns {Promise<{acceptedCount: number, route?: object, outcomes?: Array<{signed_transaction_hash: string, status: number, reject_code: string | null}>}>}
    */
   async submitTransactionBatch(payloads, options = {}) {
     const { signal } = normalizeSignalOnlyOption(options, "submitTransactionBatch");
+    throwIfAborted(signal);
     if (!arrayIsArray(payloads)) {
       rejectType("submitTransactionBatch payloads must be an array");
     }
     if (payloads.length === 0) {
       rejectType("submitTransactionBatch requires at least one payload");
     }
-    const versionedPayloads = payloads.map((payload) =>
-      encodeCanonicalVersionedSignedTransactionV1(
-        toBuffer(payload),
-        this._nativeRuntime,
-      ),
-    );
+    // Bind all identities before dispatch, including the all-accepted and
+    // lost-response paths. A sparse array cannot stand for an ordered batch.
+    const versionedPayloads = [];
+    const transactionHashes = [];
+    const count = payloads.length;
+    for (let index = 0; index < count; index += 1) {
+      if (!Object.hasOwn(payloads, index)) rejectType(`submitTransactionBatch payloads[${index}] is missing`);
+      const bytes = encodeCanonicalVersionedSignedTransactionV1(toBuffer(payloads[index]), this._nativeRuntime);
+      versionedPayloads.push(bytes);
+      transactionHashes.push(this.#signedTransactionHashHex(bytes));
+    }
     throwIfAborted(signal);
     await waitForPromiseWithSignal(this._ensureDataModelValidation(), signal);
     throwIfAborted(signal);
@@ -5180,11 +5287,15 @@ export class ToriiClient {
       versionedPayloads,
       this._nativeRuntime,
     );
+    throwIfAborted(signal);
+    const ambiguous = (message, acceptedCount = null, cause) =>
+      new TransactionBatchAdmissionAmbiguousError(message, count, acceptedCount, cause, transactionHashes);
+    const path = "/v1/pipeline/transactions/batch";
     let response;
     try {
       response = await this._request(
         "POST",
-        "/v1/pipeline/transactions/batch",
+        path,
         {
           headers: {
             "Content-Type": "application/x-norito",
@@ -5193,84 +5304,111 @@ export class ToriiClient {
           body: batchPayload,
           disableRetries: true,
           redirect: "error",
+          enforceFetchSignal: true,
           signal,
         },
       );
     } catch (cause) {
-      throw new TransactionBatchAdmissionAmbiguousError(
-        `Torii transaction batch admission response was not received for ${versionedPayloads.length} prepared transaction(s); do not resubmit until every prepared transaction hash has been reconciled.`,
-        versionedPayloads.length,
+      throw ambiguous(
+        `Torii transaction batch admission response was not received for ${count} prepared transaction(s); do not resubmit until every prepared transaction hash has been reconciled.`,
         null,
         cause,
       );
     }
+    let status;
+    try {
+      requireDirectResponse(response, resolveBaseRelativeUrl(this._baseUrl, path), "transaction batch response");
+      status = responseStatusWithoutUserGetter(response);
+      if (status !== 202 && status !== 207 &&
+          (status < 300 || status >= 600 || this._getHeader(response, "x-iroha-transactions-accepted") !== null)) {
+        rejectType("unexpected transaction batch acknowledgement status");
+      }
+    } catch (cause) {
+      cancelResponseBodyBestEffort(response, "discarding ambiguous batch response");
+      throw ambiguous("Inconsistent transaction batch response. Reconcile every submitted hash.", null, cause);
+    }
     await this._expectStatus(response, [202, 207], { signal });
-    const acceptedHeader = this._getHeader(response, "x-iroha-transactions-accepted");
-    const acceptedText = acceptedHeader == null ? "" : String(acceptedHeader);
     let acceptedCount = null;
     try {
-      if (!/^(?:0|[1-9][0-9]*)$/u.test(acceptedText)) {
+      if (this._getHeader(response, "x-iroha-reject-code") !== null) {
+        rejectType("transaction batch acknowledgement contains an aggregate rejection code");
+      }
+      const acceptedText = this._getHeader(response, "x-iroha-transactions-accepted");
+      if (typeof acceptedText !== "string" || !/^(?:0|[1-9][0-9]*)$/u.test(acceptedText)) {
         rejectType("submitTransactionBatch.acceptedCount must be a canonical non-negative decimal integer");
       }
       acceptedCount = ToriiClient._normalizeUnsignedInteger(
         acceptedText,
         "submitTransactionBatch.acceptedCount",
-        { allowZero: true, max: versionedPayloads.length },
+        { allowZero: true, max: count },
       );
     } catch (cause) {
       cancelResponseBodyBestEffort(
         response,
         "discarding transaction batch response with ambiguous admission header",
       );
-      throw new TransactionBatchAdmissionAmbiguousError(
-        `Torii transaction batch admission returned a missing, malformed, or out-of-range x-iroha-transactions-accepted header (submitTransactionBatch.acceptedCount) for ${versionedPayloads.length} prepared transaction(s); do not resubmit until every prepared transaction hash has been reconciled.`,
-        versionedPayloads.length,
+      throw ambiguous(
+        `Torii returned an inconsistent batch acknowledgement or invalid x-iroha-transactions-accepted header (submitTransactionBatch.acceptedCount) for ${count} prepared transaction(s); do not resubmit until every prepared transaction hash has been reconciled.`,
         null,
         cause,
       );
     }
-    if (response.status === 207) {
+    if (status === 207) {
       try {
-        const native = resolveNativeRuntimeBinding(this._nativeRuntime);
-        if (typeof native.hashSignedTransaction !== JS_TYPE_FUNCTION) {
-          throw new TypeError("native transaction identity computation is unavailable");
-        }
-        const hashes = versionedPayloads.map((payload) => Buffer.from(native.hashSignedTransaction(payload)).toString("hex"));
-        const outcomes = await this._maybeBoundedJson(
+        const entries = await this._readBoundedLosslessIntegerJson(
           response, 1024 * 1024, "transaction batch outcomes", { signal },
         );
-        if (!arrayIsArray(outcomes) || outcomes.length !== versionedPayloads.length ||
-            outcomes.some((entry, index) => !entry || typeof entry.signed_transaction_hash !== JS_TYPE_STRING ||
-              entry.signed_transaction_hash.toLowerCase() !== hashes[index] ||
-              !/^[a-fA-F0-9]{64}$/u.test(entry.signed_transaction_hash) ||
+        if (!arrayIsArray(entries) || entries.length !== count || acceptedCount === count) {
+          throw new TypeError("transaction batch outcome count is inconsistent");
+        }
+        let accepted = 0;
+        const outcomes = entries.map((entry, index) => {
+          const hash = transactionHashes[index];
+          // Torii serializes HashOf as a checksummed literal. Expose the local
+          // lowercase hash for status lookups only after binding its position.
+          if (!isPlainObject(entry) || objectKeys(entry).length !== 3 ||
+              entry.signed_transaction_hash !== submissionHashLiteral(hash) ||
               !numberIsInteger(entry.status) ||
               !(entry.status === 202 || (entry.status >= 400 && entry.status <= 599)) ||
-              !(entry.reject_code === null || typeof entry.reject_code === JS_TYPE_STRING)) ||
-            outcomes.filter((entry) => entry.status === 202).length !== acceptedCount ||
-            acceptedCount === versionedPayloads.length) {
-          throw new TypeError("transaction batch outcome identities/statuses/count are malformed");
+              !(entry.reject_code === null || typeof entry.reject_code === JS_TYPE_STRING) ||
+              (entry.status === 202 && entry.reject_code !== null)) {
+            throw new TypeError(`invalid transaction batch outcome at index ${index}`);
+          }
+          if (entry.status === 202) accepted += 1;
+          return { signed_transaction_hash: hash, status: entry.status, reject_code: entry.reject_code };
+        });
+        if (accepted !== acceptedCount) {
+          throw new TypeError("transaction batch outcomes disagree with the accepted count");
         }
         return { acceptedCount, outcomes };
       } catch (cause) {
-        throw new TransactionBatchAdmissionAmbiguousError(
+        throw ambiguous(
           "Torii returned invalid transaction batch outcomes; reconcile every submitted hash before retrying.",
-          versionedPayloads.length, null, cause,
+          null, cause,
         );
       }
     }
-    if (acceptedCount !== versionedPayloads.length) {
+    if (acceptedCount !== count) {
       cancelResponseBodyBestEffort(response, "discarding contradictory all-accepted batch response");
-      throw new TransactionBatchAdmissionAmbiguousError(
+      throw ambiguous(
         "Torii returned 202 without accepting the complete batch; reconcile every submitted hash.",
-        versionedPayloads.length, acceptedCount,
+        acceptedCount,
       );
     }
-    const route = this._extractSubmissionRoute(response);
-    cancelResponseBodyBestEffort(
-      response,
-      "discarding transaction batch submission response body",
-    );
-    return route ? { acceptedCount, route } : { acceptedCount };
+    // An all-accepted batch has no per-entry outcomes. Any body contradicts
+    // that acknowledgement and must be reconciled before retrying.
+    try {
+      await this.#readBoundedResponseBytes(response, 0, "transaction batch acknowledgement", {
+        signal, allowEmptyBody: true,
+      });
+      const route = this._extractSubmissionRoute(response);
+      return route ? { acceptedCount, route } : { acceptedCount };
+    } catch (cause) {
+      throw ambiguous(
+        "Torii returned an invalid all-accepted batch response; reconcile every submitted hash.",
+        acceptedCount, cause,
+      );
+    }
   }
 
   _extractSubmissionRoute(response) {
@@ -5282,6 +5420,7 @@ export class ToriiClient {
         laneId = ToriiClient._normalizeUnsignedInteger(
           laneRaw,
           "submitTransaction.route.laneId",
+          { allowZero: true },
         );
       } catch {
         laneId = null;
@@ -5293,6 +5432,7 @@ export class ToriiClient {
         dataspaceId = ToriiClient._normalizeUnsignedInteger(
           dataspaceRaw,
           "submitTransaction.route.dataspaceId",
+          { allowZero: true },
         );
       } catch {
         dataspaceId = null;
@@ -5350,32 +5490,52 @@ export class ToriiClient {
 
   async _fetchTransactionStatus(normalizedHash, options = {}) {
     const { signal, scope } = options;
-    const response = await this._request(
-      "GET",
-      "/v1/pipeline/transactions/status",
-      {
-        params: { hash: normalizedHash, scope },
-        retryProfile: "pipeline",
-        signal,
-      },
-    );
+    const path = "/v1/pipeline/transactions/status";
+    const params = { hash: normalizedHash, scope };
+    const response = await this._request("GET", path, {
+      params,
+      retryProfile: "pipeline",
+      redirect: "error",
+      enforceFetchSignal: true,
+      signal,
+    });
+    try {
+      const expectedUrl = resolveBaseRelativeUrl(this._baseUrl, path);
+      expectedUrl.search = new URLSearchParams(params).toString();
+      requireDirectResponse(response, expectedUrl, "transaction status");
+      if (response.status === 200) {
+        requireNoRejectionCode((name) => this.#getHeader(response, name), "transaction status");
+      }
+    } catch (error) {
+      cancelResponseBodyBestEffort(response, "invalid transaction status response");
+      throw error;
+    }
     if (response.status === 404) {
-      cancelResponseBodyBestEffort(
+      const { bytes } = await this._readBoundedResponseBytes(
         response,
-        "discarding transaction status not-found response body",
+        PIPELINE_STATUS_MISS_MAX_BYTES,
+        "pipeline transaction status HTTP 404",
+        { signal },
+      );
+      assertPipelineTransactionStatusMiss(
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+        this._getHeader(response, "content-type"),
+        normalizedHash,
+        scope,
       );
       return null;
     }
     await this._expectStatus(response, [200], { signal });
-    const payload = await this._maybeBoundedJson(
+    const payload = await this._readBoundedLosslessIntegerJson(
       response,
       PIPELINE_STATUS_JSON_MAX_BYTES,
-      "transaction status response",
+      "pipeline transaction status response",
       { signal },
     );
-    return assertPipelineTransactionStatusMatchesHash(
+    return assertPipelineTransactionStatusIdentity(
       normalizePipelineTransactionStatus(payload),
       normalizedHash,
+      scope,
       "transaction status response",
     );
   }
@@ -5391,7 +5551,7 @@ export class ToriiClient {
    *   onStatus?: (status: string | null, payload: any, attempt: number) => (void | Promise<void>)
    * }} [options]
   * @returns {Promise<any>}
-  * @throws {TransactionStatusError} when the transaction reports Rejected or Expired.
+  * @throws {TransactionStatusError} when global state reports Rejected or Expired.
   * @throws {TransactionTimeoutError} when timeout or max attempts elapse.
   */
   async waitForTransactionStatus(hashHex, options = {}) {
@@ -5399,84 +5559,32 @@ export class ToriiClient {
       hashHex,
       "waitForTransactionStatus.hashHex",
     );
-    const {
-      intervalMs,
-      timeoutMs,
-      maxAttempts,
-      signal,
-      onStatus,
-    } = ToriiClient._normalizeTransactionStatusPollOptions(
+    const pollOptions = ToriiClient._normalizeTransactionStatusPollOptions(
       options,
       "waitForTransactionStatus options",
     );
-
-    const hasTimeout = timeoutMs !== null;
-    const timeoutBudgetMs = hasTimeout ? timeoutMs : Number.POSITIVE_INFINITY;
-    const deadline = hasTimeout ? Date.now() + timeoutBudgetMs : Number.POSITIVE_INFINITY;
-
-    let attempts = 0;
-    let lastPayload = null;
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      throwIfAborted(signal);
-      attempts += 1;
-      lastPayload = await this.getTransactionStatus(normalizedHash, {
-        signal,
-        scope: "global",
-      });
-      let statusResolution = null;
-      if (lastPayload !== null) {
-        assertPipelineTransactionStatusMatchesHash(
-          lastPayload,
-          normalizedHash,
-          "waitForTransactionStatus response",
-        );
-        statusResolution = classifyPipelineTransactionStatusResolution(
-          lastPayload,
-          normalizedHash,
-          "waitForTransactionStatus response",
-        );
-      }
-      const status = extractPipelineStatusKind(lastPayload);
-      if (onStatus) {
-        await onStatus(status, lastPayload, attempts);
-      }
-      throwIfAborted(signal);
-      if (status !== null) {
-        if (
-          status === "Applied" &&
-          statusResolution?.resolvedFrom === "state"
-        ) {
-          return lastPayload;
-        }
-        const isFixedFailure = status === "Rejected" || status === "Expired";
-        if (isFixedFailure) {
-          throw new TransactionStatusError(normalizedHash, status, lastPayload);
-        }
-      }
-
-      if (maxAttempts !== null && attempts >= maxAttempts) {
-        throw new TransactionTimeoutError(
-          `Transaction ${normalizedHash} did not reach state-resolved Applied finality after ${attempts} attempts`,
+    return pollPipelineTransactionStatus({
+      ...pollOptions,
+      subscribeAbort,
+      read: (signal) => this.getTransactionStatus(normalizedHash, { signal, scope: "global" }),
+      classify: (payload) => classifyPipelineTransactionStatusResolution(
+        payload,
+        normalizedHash,
+        "waitForTransactionStatus response",
+      ),
+      statusError: (kind, payload) => new TransactionStatusError(normalizedHash, kind, payload),
+      timeoutError: (attempts, payload, attemptsExhausted) => {
+        const limit = attemptsExhausted
+          ? `after ${attempts} attempts`
+          : `within ${pollOptions.timeoutMs}ms`;
+        return new TransactionTimeoutError(
+          `Transaction ${normalizedHash} did not reach state-resolved Applied finality ${limit}`,
           normalizedHash,
           attempts,
-          lastPayload,
+          payload,
         );
-      }
-
-      if (hasTimeout && Date.now() >= deadline) {
-        throw new TransactionTimeoutError(
-          `Transaction ${normalizedHash} did not reach state-resolved Applied finality within ${timeoutBudgetMs}ms`,
-          normalizedHash,
-          attempts,
-          lastPayload,
-        );
-      }
-
-      if (intervalMs > 0) {
-        await delay(intervalMs, signal);
-      }
-    }
+      },
+    });
   }
 
   /**
@@ -5484,7 +5592,7 @@ export class ToriiClient {
    * The transaction hash is derived from the signed bytes; an optional
    * `hashHex` is checked against it before anything is sent. Resubmission is
    * idempotent: HTTP 409 `already_committed` and `already_enqueued` rejections
-   * of the same bytes continue with the finality wait. Rejected and Expired outcomes
+   * of the same bytes continue with the finality wait. State-resolved Rejected and Expired outcomes
    * throw `TransactionStatusError`. With `captureRejection: true`, an SSE
    * subscription is established before submission and supplies rejectionCode,
    * rejectionReason and blockHeight when the rejection event is observed. A
@@ -5508,19 +5616,22 @@ export class ToriiClient {
       options,
       "submitTransactionAndWait options",
     );
-    const { hashHex, captureRejection = false, ...pollOptions } = record;
+    const { hashHex, captureRejection = false, ...poll } = record;
     if (typeof captureRejection !== "boolean") {
       throw new TypeError("submitTransactionAndWait options.captureRejection must be boolean");
     }
-    ToriiClient._normalizeTransactionStatusPollOptions(
-      pollOptions,
+    const pollOptions = ToriiClient._normalizeTransactionStatusPollOptions(
+      poll,
       "submitTransactionAndWait options",
     );
     const asserted =
       hashHex === undefined
         ? undefined
         : requireCanonicalTransactionHashString(hashHex, "options.hashHex");
-    const transactionHash = this.#signedTransactionHashHex(payload);
+    throwIfAborted(pollOptions.signal);
+    // Resolving a delegate or opening the rejection stream can recycle the input.
+    const signedBytes = Buffer.from(toBuffer(payload));
+    const transactionHash = this.#signedTransactionHashHex(signedBytes);
     if (asserted !== undefined) {
       if (asserted !== transactionHash) {
         throw createValidationError(
@@ -5530,25 +5641,34 @@ export class ToriiClient {
         );
       }
     }
+    const wait = ToriiClient._captureTransactionWaiter(this);
+    const submit = this.submitTransaction;
+    if (typeof submit !== "function") throw new TypeError("submitTransaction is required");
+    throwIfAborted(pollOptions.signal);
     const observer = captureRejection
       ? await observeTransactionRejection((signal, onOpen) => decodeEventFrames(
         this._streamSse("/v1/events/sse", {
           params: { filter: `tx_hash = "${transactionHash}"` },
           signal,
           onOpen,
+          redirect: "error",
           canonicalAuth: this.#canonicalRequestAuth,
         }),
         "The transaction rejection stream",
-      ), transactionHash, pollOptions.signal)
+      ), transactionHash, privateAbortSignal(pollOptions.signal))
       : null;
     try {
       try {
-        await this.submitTransaction(payload, { signal: pollOptions.signal });
+        throwIfAborted(pollOptions.signal);
+        await waitForPromiseWithSignal(
+          Reflect.apply(submit, this, [signedBytes, { signal: pollOptions.signal }]),
+          pollOptions.signal,
+        );
       } catch (error) {
         // The exact signed bytes may already be queued or committed.
-        if (!isIdempotentSubmissionRejection(error)) throw error;
+        if (!isIdempotentSubmissionRejection(error, transactionHash)) throw error;
       }
-      return await this.waitForTransactionStatus(transactionHash, pollOptions);
+      return await wait(transactionHash, pollOptions);
     } catch (error) {
       if (observer && error instanceof TransactionStatusError && error.status === "Rejected") {
         const details = await observer.read();
@@ -5563,6 +5683,7 @@ export class ToriiClient {
           const durable = await readExplorerTransactionRejection(async () => {
             const response = await this._request("GET", `/v1/explorer/transactions/${transactionHash}`, {
               headers: JSON_ACCEPT_HEADERS, signal, canonicalAuth: this.#canonicalRequestAuth,
+              enforceFetchSignal: true,
             });
             await this._expectStatus(response, [200], { signal });
             return this._maybeBoundedJson(response, 64 * 1024, "transaction rejection detail", { signal });
@@ -5940,16 +6061,26 @@ export class ToriiClient {
    */
   async getNodeCapabilities(options = {}) {
     const { signal } = normalizeSignalOnlyOption(options, "getNodeCapabilities");
-    const response = await this._request("GET", "/v1/node/capabilities", {
+    const path = "/v1/node/capabilities";
+    const response = await this._request("GET", path, {
       headers: JSON_ACCEPT_HEADERS,
       signal,
+      redirect: "error",
+      // A shared preflight must settle even if Fetch ignores its timeout.
+      enforceFetchSignal: true,
       publicRequest: true,
     });
+    try {
+      requireDirectResponse(response, resolveBaseRelativeUrl(this._baseUrl, path), "node capabilities");
+    } catch (error) {
+      cancelResponseBodyBestEffort(response, error);
+      throw error;
+    }
     await this._expectStatus(response, [200], { signal });
-    const payload = await this._maybeBoundedJson(
+    const payload = await this._readBoundedLosslessIntegerJson(
       response,
       NODE_CAPABILITIES_JSON_MAX_BYTES,
-      "node capabilities response",
+      NODE_CAPABILITIES_JSON_CONTEXT,
       { signal },
     );
     return normalizeNodeCapabilitiesResponse(payload);
@@ -6836,6 +6967,32 @@ export class ToriiClient {
     return parseGovernanceUnlockStats(payload);
   }
 
+  /** Compare one authenticated public instruction draft with the trusted local wallet frame. */
+  async draftAnonymousParliamentInstructionV1(kind, instruction, expectedFrame, options) {
+    const context = "draftAnonymousParliamentInstructionV1";
+    const { signal, canonicalAuth } = normalizeVpnSessionOptions(options, context);
+    if (!(expectedFrame instanceof Uint8Array) || expectedFrame.byteLength > 16 * 1024 * 1024) {
+      rejectType("Expected a bounded local Norito instruction frame");
+    }
+    const frame = Buffer.from(expectedFrame);
+    const body = stringifyStrictLosslessIntegerJson(instruction, context);
+    if (Buffer.byteLength(body) > 16 * 1024 * 1024) rejectRange("Anonymous Parliament request exceeds its bound");
+    const { checkAnonymousParliamentDraft } = await loadToriiOptionalModule();
+    const draft = checkAnonymousParliamentDraft(kind, parseStrictLosslessIntegerJson(body, context), frame);
+    const response = await this._request("POST", draft.path, {
+      headers: JSON_REQUEST_HEADERS, body, signal, canonicalAuth,
+    });
+    await this._expectStatus(response, [200]);
+    const payload = await this._readBoundedLosslessIntegerJson(
+      response, draft.payload_hex.length + 4096, context, { signal },
+    );
+    if (payload?.wire_id !== draft.wire_id || payload?.payload_hex !== draft.payload_hex ||
+        Object.keys(payload).length !== 2) {
+      rejectError("Anonymous Parliament draft differs from the local instruction");
+    }
+    return { wire_id: draft.wire_id, payload_hex: draft.payload_hex };
+  }
+
   /**
    * Build one authenticated Parliament attempt-creation instruction draft.
    * The caller supplies the independently derived IDs that the response must
@@ -7551,16 +7708,12 @@ export class ToriiClient {
       );
       rejectType(`${context} must use the application/x-norito media type`);
     }
-    const declaredLength = this._getHeader(response, "content-length");
     const { bytes } = await this._readBoundedResponseBytes(
       response,
       AUTHENTICATED_BLOCK_PROOFS_MAX_BLOCK_WIRE_BYTES_V1,
       context,
       { signal },
     );
-    if (declaredLength !== null && Number(declaredLength) !== bytes.byteLength) {
-      rejectType(`${context} Content-Length does not match the response body`);
-    }
     if (bytes.byteLength === 0) {
       rejectType(`${context} must not be empty`);
     }
@@ -9090,18 +9243,7 @@ export class ToriiClient {
    * @returns {Promise<Record<string, unknown> | null>}
    */
   async submitIsoPacs008(message, options = {}) {
-    const transportOptions = normalizeIsoSubmissionOptions(
-      options,
-      "submitIsoPacs008",
-    );
-    const body = normalizeIsoPayload(message, "submitIsoPacs008.message");
-    const payload = await submitIsoTransport(this, "pacs008", body, {
-      ...transportOptions,
-      operatorSigningContext: this._operatorSigningContext,
-    });
-    return payload == null
-      ? null
-      : normalizeIsoSubmissionResponse(payload, "ISO pacs008 submission");
+    return this.#submitIso("pacs.008", message, options);
   }
 
   /**
@@ -9111,18 +9253,33 @@ export class ToriiClient {
    * @returns {Promise<Record<string, unknown> | null>}
    */
   async submitIsoPacs009(message, options = {}) {
-    const transportOptions = normalizeIsoSubmissionOptions(
-      options,
-      "submitIsoPacs009",
-    );
-    const body = normalizeIsoPayload(message, "submitIsoPacs009.message");
-    const payload = await submitIsoTransport(this, "pacs009", body, {
+    return this.#submitIso("pacs.009", message, options);
+  }
+
+  async #submitIso(kind, message, options, polling = null, expectedId = null) {
+    throwIfAborted(polling?.signal);
+    const route = kind === "pacs.009" ? "pacs009" : "pacs008";
+    const method = kind === "pacs.009" ? "submitIsoPacs009" : "submitIsoPacs008";
+    const transportOptions = normalizeIsoSubmissionOptions(options, method);
+    const body = normalizeIsoPayload(message, `${method}.message`);
+    // Torii's payload_hash covers the exact inbound XML, including whitespace.
+    const xmlHash = createHash("sha256").update(body).digest("hex");
+    const payload = await submitIsoTransport(this, route, body, {
       ...transportOptions,
       operatorSigningContext: this._operatorSigningContext,
     });
-    return payload == null
+    const submission = payload == null
       ? null
-      : normalizeIsoSubmissionResponse(payload, "ISO pacs009 submission");
+      : normalizeIsoSubmissionResponse(payload, `ISO ${route} submission`);
+    if (submission && expectedId !== null && submission.message_id !== expectedId) {
+      rejectType("ISO submission.message_id must match the submitted group-header MsgId");
+    }
+    if (submission?.payload_hash != null && submission.payload_hash !== xmlHash) {
+      rejectType("ISO submission.payload_hash must match the submitted XML");
+    }
+    if (!polling) return submission;
+    if (!submission) rejectError(`ISO ${kind} submission did not return a message_id`);
+    return this._pollIsoMessageStatus(submission.message_id, polling, xmlHash, submission.payload_hash != null);
   }
 
   /**
@@ -9139,10 +9296,10 @@ export class ToriiClient {
       ...transportOptions,
       operatorSigningContext: this._operatorSigningContext,
     });
-    if (!payload) {
+    if (payload == null) {
       return null;
     }
-    return normalizeIsoStatusResponse(payload, "ISO status response");
+    return requireIsoStatusForMessage(normalizeIsoStatusResponse(payload, "ISO status response"), normalizedId);
   }
 
   /**
@@ -9154,11 +9311,13 @@ export class ToriiClient {
    */
   async waitForIsoMessageStatus(messageId, options = {}) {
     const normalizedId = requireNonEmptyString(messageId, "messageId");
-    const optionPath = "waitForIsoMessageStatus.options";
-    const resolvedOptions =
-      options === undefined || options === null
-        ? {}
-        : requireIsoPlainObject(options, optionPath);
+    return this._pollIsoMessageStatus(normalizedId, ToriiClient._normalizeIsoWaitOptions(options));
+  }
+
+  static _normalizeIsoWaitOptions(options, inherited = {}, optionPath = "waitForIsoMessageStatus.options") {
+    const resolvedOptions = { ...requireIsoPlainObject(options ?? {}, optionPath) };
+    if (resolvedOptions.signal === undefined) resolvedOptions.signal = inherited.signal;
+    if (resolvedOptions.retryProfile === undefined) resolvedOptions.retryProfile = inherited.retryProfile;
     const allowedKeys = new Set([
       "pollIntervalMs",
       "maxAttempts",
@@ -9257,15 +9416,51 @@ export class ToriiClient {
       }
       throw error;
     }
+    return { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll };
+  }
+
+  async _pollIsoMessageStatus(normalizedId, options, expectedHash = null, hashReported = false) {
+    const { maxAttempts, pollIntervalMs, resolveOnAccepted, signal, retryProfile, onPoll } = options;
+    const runStep = async (step) => {
+      try {
+        return await waitForPromiseWithSignal(step(), signal);
+      } catch (error) {
+        // The read or observer may cancel and throw before returning a promise.
+        throwIfAborted(signal);
+        throw error;
+      }
+    };
+    let payloadHash = expectedHash;
     let lastStatus = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       throwIfAborted(signal);
-      const status = await this.getIsoMessageStatus(normalizedId, { signal, retryProfile });
-      lastStatus = status ?? null;
+      const observed = await runStep(
+        () => this.getIsoMessageStatus(normalizedId, { signal, retryProfile }),
+      );
+      throwIfAborted(signal);
+      // A delegated reader can reuse a cached record while an observer awaits.
+      const status = observed == null ? null : requireIsoStatusForMessage(structuredClone(observed), normalizedId);
+      if (status) {
+        Object.assign(status, normalizeIsoLifecycle(status, "ISO status response", { optionalCode: true }));
+        if (status.native_payment != null || status.reported_return != null) {
+          Object.assign(status, normalizeIsoEvidence(status, "ISO status response"));
+        }
+      }
+      // A message ID can be reused after retention. The payload stays fixed
+      // even when a later transaction carries the same payment.
+      if (status && (hashReported || status.payload_hash != null)) {
+        payloadHash ??= status.payload_hash;
+        if (status.payload_hash !== payloadHash) {
+          throw new TypeError("ISO status response.payload_hash must match the original payment");
+        }
+        hashReported = true;
+      }
+      lastStatus = status;
       if (onPoll) {
-        // Allow async callbacks for telemetry/logging hooks.
+        // Observers may annotate their copy without changing the outcome or its history.
         // eslint-disable-next-line no-await-in-loop
-        await onPoll({ attempt, status: lastStatus });
+        await runStep(() => onPoll({ attempt, status: structuredClone(lastStatus) }));
+        throwIfAborted(signal);
       }
       if (ToriiClient._isIsoStatusTerminal(lastStatus, resolveOnAccepted)) {
         return lastStatus;
@@ -9273,7 +9468,7 @@ export class ToriiClient {
       if (attempt < maxAttempts) {
         throwIfAborted(signal);
         // eslint-disable-next-line no-await-in-loop
-        await delay(pollIntervalMs);
+        await delay(pollIntervalMs, signal);
       }
     }
     throw new IsoMessageTimeoutError(normalizedId, maxAttempts, lastStatus);
@@ -9286,35 +9481,10 @@ export class ToriiClient {
    * @returns {Promise<Record<string, unknown>>}
    */
   async submitIsoPacs008AndWait(message, options = {}) {
-    const record =
-      options === undefined || options === null
-        ? {}
-        : requireIsoPlainObject(options, "submitIsoPacs008AndWait.options");
-    const { wait: waitOptions, ...submitOptions } = record;
-    let normalizedWait =
-      waitOptions === undefined || waitOptions === null
-        ? undefined
-        : requireIsoPlainObject(waitOptions, "submitIsoPacs008AndWait.options.wait");
-    if (normalizedWait) {
-      const needsSignal = normalizedWait.signal === undefined && submitOptions.signal !== undefined;
-      const needsRetryProfile =
-        normalizedWait.retryProfile === undefined && submitOptions.retryProfile !== undefined;
-      if (needsSignal || needsRetryProfile) {
-        normalizedWait = { ...normalizedWait };
-        if (needsSignal) {
-          normalizedWait.signal = submitOptions.signal;
-        }
-        if (needsRetryProfile) {
-          normalizedWait.retryProfile = submitOptions.retryProfile;
-        }
-      }
-    }
-    const submission = await this.submitIsoPacs008(message, submitOptions);
-    const messageId = submission?.message_id;
-    if (!messageId) {
-      rejectError("ISO pacs.008 submission did not return a message_id");
-    }
-    return this.waitForIsoMessageStatus(messageId, normalizedWait);
+    const path = "submitIsoPacs008AndWait.options";
+    const { wait, ...submit } = requireIsoPlainObject(options ?? {}, path);
+    const polling = ToriiClient._normalizeIsoWaitOptions(wait, submit, `${path}.wait`);
+    return this.#submitIso("pacs.008", message, submit, polling);
   }
 
   /**
@@ -9324,35 +9494,10 @@ export class ToriiClient {
    * @returns {Promise<Record<string, unknown>>}
    */
   async submitIsoPacs009AndWait(message, options = {}) {
-    const record =
-      options === undefined || options === null
-        ? {}
-        : requireIsoPlainObject(options, "submitIsoPacs009AndWait.options");
-    const { wait: waitOptions, ...submitOptions } = record;
-    let normalizedWait =
-      waitOptions === undefined || waitOptions === null
-        ? undefined
-        : requireIsoPlainObject(waitOptions, "submitIsoPacs009AndWait.options.wait");
-    if (normalizedWait) {
-      const needsSignal = normalizedWait.signal === undefined && submitOptions.signal !== undefined;
-      const needsRetryProfile =
-        normalizedWait.retryProfile === undefined && submitOptions.retryProfile !== undefined;
-      if (needsSignal || needsRetryProfile) {
-        normalizedWait = { ...normalizedWait };
-        if (needsSignal) {
-          normalizedWait.signal = submitOptions.signal;
-        }
-        if (needsRetryProfile) {
-          normalizedWait.retryProfile = submitOptions.retryProfile;
-        }
-      }
-    }
-    const submission = await this.submitIsoPacs009(message, submitOptions);
-    const messageId = submission?.message_id;
-    if (!messageId) {
-      rejectError("ISO pacs.009 submission did not return a message_id");
-    }
-    return this.waitForIsoMessageStatus(messageId, normalizedWait);
+    const path = "submitIsoPacs009AndWait.options";
+    const { wait, ...submit } = requireIsoPlainObject(options ?? {}, path);
+    const polling = ToriiClient._normalizeIsoWaitOptions(wait, submit, `${path}.wait`);
+    return this.#submitIso("pacs.009", message, submit, polling);
   }
 
   /**
@@ -9397,8 +9542,17 @@ export class ToriiClient {
       "submitIsoMessage",
       ["kind", "messageKind", "wait", "retryProfile"],
     );
+    const wait = resolvedOptions.wait;
+    const polling = wait == null
+      ? null
+      : ToriiClient._normalizeIsoWaitOptions(
+          wait,
+          { signal, retryProfile },
+          "submitIsoMessage.options.wait",
+        );
     const normalizedFields =
       fields === undefined || fields === null ? {} : { ...fields };
+    requireIsoPaymentFields(normalizedFields, kind, this._operatorSigningContext?.networkId);
     const xml =
       kind === "pacs.009"
         ? buildPacs009Message(normalizedFields)
@@ -9411,28 +9565,9 @@ export class ToriiClient {
       profile,
       retryProfile,
     };
-    let waitOptions = resolvedOptions.wait;
-    if (waitOptions !== undefined && waitOptions !== null) {
-      waitOptions = requireIsoPlainObject(waitOptions, "submitIsoMessage.options.wait");
-      const needsSignal = waitOptions.signal === undefined && submissionOptions.signal;
-      const needsRetryProfile =
-        waitOptions.retryProfile === undefined && submissionOptions.retryProfile;
-      if (needsSignal || needsRetryProfile) {
-        waitOptions = { ...waitOptions };
-        if (needsSignal) {
-          waitOptions.signal = submissionOptions.signal;
-        }
-        if (needsRetryProfile) {
-          waitOptions.retryProfile = submissionOptions.retryProfile;
-        }
-      }
-      return kind === "pacs.009"
-        ? this.submitIsoPacs009AndWait(xml, { ...submissionOptions, wait: waitOptions })
-        : this.submitIsoPacs008AndWait(xml, { ...submissionOptions, wait: waitOptions });
-    }
-    return kind === "pacs.009"
-      ? this.submitIsoPacs009(xml, submissionOptions)
-      : this.submitIsoPacs008(xml, submissionOptions);
+    // pacs.009 defaults GrpHdr/MsgId to InstrId when no messageId was supplied.
+    const expectedId = (normalizedFields.messageId ?? normalizedFields.instructionId).trim();
+    return this.#submitIso(kind, xml, submissionOptions, polling, expectedId);
   }
 
   /**
@@ -9571,6 +9706,7 @@ export class ToriiClient {
       init.redirect = options.redirect;
     }
     if (canonicalAuth) {
+      throwIfAborted(options.signal);
       const bodyForSigning =
         init.body === undefined || init.body === null
           ? Buffer.alloc(0)
@@ -9594,8 +9730,6 @@ export class ToriiClient {
         setHeader(initHeaders, key, value);
       }
     }
-    // Sign only after the final URL query and request body are fixed.
-    await applyOperatorRequestHeaders(initHeaders, operatorSigningContext, methodUpper, url, init.body);
     const retryProfileName =
       typeof options.retryProfile === JS_TYPE_STRING && options.retryProfile
         ? options.retryProfile
@@ -9638,21 +9772,45 @@ export class ToriiClient {
       );
       const signal = attemptSignal.signal;
       try {
-        const response = await Reflect.apply(this._fetch, undefined, [url.toString(), {
+        // Authenticated requests are single-attempt. Charge operator signing
+        // against that same deadline, after the URL and body are final.
+        if (hasOperatorAuth) {
+          throwIfAborted(signal);
+          await waitForPromiseWithSignal(
+            applyOperatorRequestHeaders(initHeaders, operatorSigningContext, methodUpper, url, init.body),
+            signal,
+          );
+        }
+        const enforceFetchSignal = options.enforceFetchSignal || hasOneShotAuth;
+        if (enforceFetchSignal) throwIfAborted(signal);
+        const pending = Reflect.apply(this._fetch, undefined, [url.toString(), {
           ...init,
           // Give fetch a fresh header bag for each retry attempt. Reusing the
           // same object across retries can break native fetch implementations.
           headers: cloneHeadersForFetch(initHeaders),
           signal: signal ?? undefined,
         }]);
+        // A custom Fetch can ignore its signal, including after signing.
+        const response = enforceFetchSignal
+          ? await waitForResponseWithSignal(pending, signal, "Torii")
+          : await pending;
         attemptSignal.cleanup();
         let responseStatus;
         try {
           responseStatus = responseStatusWithoutUserGetter(response);
+          // Compare with the final signed URL, including the ISO profile query.
+          // A delegated Fetch may report a different destination even on errors.
+          const label = options.paymentResponseLabel;
+          if (label !== undefined) {
+            requireDirectResponse(response, url, label);
+            if (responseStatus >= 200 && responseStatus < 300) {
+              requireNoRejectionCode((name) => this.#getHeader(response, name), label);
+            }
+          }
         } catch (error) {
           cancelResponseBodyBestEffort(
             response,
-            "discarding Torii response with an invalid status field",
+            "discarding Torii response with invalid response metadata",
           );
           throw error;
         }
@@ -9731,31 +9889,11 @@ export class ToriiClient {
   }
 
   _emitRetryTelemetry(event) {
-    const hook = this.#config.retryTelemetryHook;
-    if (typeof hook !== JS_TYPE_FUNCTION) {
-      return;
-    }
-    const payload = {
-      ...event,
-      timestampMs: Date.now(),
-    };
-    try {
-      hook(payload);
-    } catch {
-      // No-op: telemetry hooks must never break retries.
-    }
+    emitTransportTelemetry(this.#config.retryTelemetryHook, event);
   }
 
   _emitInsecureTransportTelemetry(event) {
-    const hook = this.#config.insecureTransportTelemetryHook;
-    if (typeof hook !== JS_TYPE_FUNCTION) {
-      return;
-    }
-    try {
-      hook({ ...event, timestampMs: Date.now() });
-    } catch {
-      // No-op: telemetry hooks must never break requests.
-    }
+    emitTransportTelemetry(this.#config.insecureTransportTelemetryHook, event);
   }
 
   _createHeaders(provided = {}) {
@@ -9914,13 +10052,15 @@ export class ToriiClient {
   async _buildHttpError(response, expected, options = {}) {
     const { bodyText, bodyJson, envelope = null, bytes } = await this._readErrorBody(response, options);
     const rejectCodeHeader = this._getHeader(response, "x-iroha-reject-code");
+    const status = responseStatusWithoutUserGetter(response);
+    const untypedConflict = status === 409 && options.decodeErrorEnvelope !== undefined;
     // A canonical envelope supplies its exact message and details rather than
     // a trimmed summary; the reject-code header keeps its usual precedence as `code`.
     const fields = envelope === null
-      ? { ...extractToriiErrorFields({ bodyText, bodyJson, rejectCodeHeader }), bodyText, bodyJson }
+      ? { ...extractToriiErrorFields({ bodyText, bodyJson, rejectCodeHeader, untypedConflict }), bodyText, bodyJson }
       : toriiErrorEnvelopeFields(envelope, bytes, rejectCodeHeader);
     return new ToriiHttpError({
-      status: responseStatusWithoutUserGetter(response),
+      status,
       statusText: responseStatusTextWithoutUserGetter(response),
       expected,
       ...fields,
@@ -10137,6 +10277,7 @@ export class ToriiClient {
       params,
       headers,
       signal,
+      enforceFetchSignal: true,
       retryProfile: "streaming",
       canonicalAuth: options.canonicalAuth,
       operatorSigningContext: options.operatorSigningContext,
@@ -10146,92 +10287,31 @@ export class ToriiClient {
     const self = this;
     return (async function* iterator() {
       const response = await self._request("GET", path, requestOptions);
-      await self._expectStatus(response, [200]);
-      options.onOpen?.();
-      const decoder = new TextDecoder("utf-8", {
-        fatal: options.strictUtf8 === true,
-      });
-      let buffer = "";
-      for await (const chunk of readBodyChunks(responseBodyWithoutUserGetter(response), signal)) {
-        buffer += decoder.decode(chunk, { stream: true });
-        const { events, remainder } = flushSseBuffer(buffer);
-        buffer = remainder;
-        for (const event of events) {
-          yield event;
-        }
-      }
-      buffer += decoder.decode();
-      if (buffer.length > 0) {
-        const { events } = flushSseBuffer(`${buffer}\n\n`);
-        for (const event of events) {
-          yield event;
-        }
-      }
-    })();
-  }
-
-  /**
-   * @template [T=unknown]
-   * @param {string} raw
-   * @returns {SseEvent<T> | null}
-   */
-  static _parseSseEvent(raw) {
-    const lines = raw.split(/\r?\n/);
-    let event = null;
-    let id = null;
-    let retry = null;
-    const dataLines = [];
-    for (const line of lines) {
-      if (!line || line.startsWith(":")) {
-        continue;
-      }
-      const colonIndex = line.indexOf(":");
-      const field = colonIndex === -1 ? line : line.slice(0, colonIndex);
-      let value = colonIndex === -1 ? "" : line.slice(colonIndex + 1);
-      if (value.startsWith(" ")) {
-        value = value.slice(1);
-      }
-      switch (field) {
-        case "event":
-          event = value || null;
-          break;
-        case "data":
-          dataLines.push(value);
-          break;
-        case "id":
-          id = value || null;
-          break;
-        case "retry": {
-          const parsed = Number(value);
-          if (numberIsFinite(parsed)) {
-            retry = parsed;
+      await self._expectStatus(response, [200], { signal });
+      const body = responseBodyWithoutUserGetter(response);
+      if (options.onOpen) {
+        // A rejection observer authorizes the POST only once it owns a reader
+        // on the requested filtered subscription.
+        try {
+          const expected = resolveBaseRelativeUrl(self._baseUrl, path);
+          expected.search = new URLSearchParams(params).toString();
+          requireDirectResponse(response, expected, "transaction rejection stream");
+          const mediaType = self._getHeader(response, "content-type")?.split(";", 1)[0].trim();
+          if (mediaType?.toLowerCase() !== "text/event-stream") {
+            rejectType("transaction rejection stream requires text/event-stream");
           }
-          break;
+          if (!body) rejectType("transaction rejection stream requires a readable body");
+        } catch (error) {
+          cancelResponseBodyBestEffort(response, error);
+          throw error;
         }
-        default:
-          break;
       }
-    }
-    if (dataLines.length === 0 && !event && !id) {
-      return null;
-    }
-    const rawData = dataLines.join("\n");
-    let data = rawData;
-    const trimmed = rawData.trim();
-    if (trimmed.length > 0) {
-      try {
-        data = JSON.parse(trimmed);
-      } catch {
-        data = rawData;
-      }
-    }
-    return {
-      event,
-      data,
-      id,
-      retry,
-      raw: rawData.length > 0 ? rawData : null,
-    };
+      if (!body) return;
+      yield* readSseEvents(body, {
+        signal, subscribeAbort, throwIfAborted,
+        fatal: options.strictUtf8 === true, onOpen: options.onOpen,
+      });
+    })();
   }
 
   _getHeader(response, name) {
@@ -10285,7 +10365,7 @@ export class ToriiClient {
     response,
     maxBytes,
     context,
-    { signal, plainObjects = false, includeSourceBytes = false, floatingPointPaths } = {},
+    { signal, plainObjects = false, includeSourceBytes = false, floatingPointPaths, allowEmptyBody = false } = {},
   ) {
     let contentType;
     try {
@@ -10304,12 +10384,13 @@ export class ToriiClient {
       );
       rejectType(`${context} must use the application/json media type`);
     }
-    const { bytes, body } = await this._readBoundedResponseBytes(
+    const { bytes, body } = await this.#readBoundedResponseBytes(
       response,
       maxBytes,
       context,
-      { signal },
+      { signal, allowEmptyBody },
     );
+    if (allowEmptyBody && bytes.byteLength === 0) return null;
     let text;
     try {
       text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
@@ -10355,8 +10436,10 @@ export class ToriiClient {
       rejectResponse(bodyReadAbortError(signal, context));
     }
     let contentLength;
+    let contentEncoding;
     try {
       contentLength = this.#getHeader(response, "content-length");
+      if (contentLength !== null) contentEncoding = this.#getHeader(response, "content-encoding");
     } catch (error) {
       rejectResponse(error);
     }
@@ -10389,6 +10472,9 @@ export class ToriiClient {
     }
 
     const body = responseBodyWithoutUserGetter(response);
+    if (options.allowEmptyBody && body === null && (contentLength === null || contentLength === "0")) {
+      return { bytes: new Uint8Array(), body };
+    }
     if (!body) {
       rejectResponse(
         new TypeError(
@@ -10534,7 +10620,7 @@ export class ToriiClient {
     if (signalIsAborted(signal)) {
       rejectResponse(bodyReadAbortError(signal, context));
     }
-    if (contentLength !== null && Number(contentLength) !== byteLength) {
+    if (contentLength !== null && !matchesFetchContentLength(Number(contentLength), byteLength, contentEncoding)) {
       rejectResponse(new TypeError(`${context} Content-Length does not match its body`));
     }
     return { bytes, body };
@@ -11138,6 +11224,14 @@ export class ToriiClient {
 
 
 
+  static _captureTransactionWaiter(client) {
+    return captureTransactionWaiter(client, builtInTransactionWaiter, subscribeAbort,
+      (hash, timeoutMs) => new TransactionTimeoutError(
+        `Transaction ${hash} did not reach state-resolved Applied finality within ${timeoutMs}ms`,
+        hash, 0, null,
+      ));
+  }
+
   static _normalizeTransactionStatusPollOptions(options, context = "transaction status options") {
     if (options === undefined || options === null) {
       return {
@@ -11635,24 +11729,10 @@ export class ToriiClient {
     );
   }
 
-  static _isIsoStatusTerminal(status, resolveOnAcceptedWithoutTransaction) {
-    if (!status) {
-      return false;
-    }
-    if (status.transaction_hash) {
-      return true;
-    }
-    const label = status.status ? String(status.status).toLowerCase() : "";
-    if (!label) {
-      return false;
-    }
-    if (ISO_NON_TERMINAL_STATUS_VALUES.has(label)) {
-      if (label === "accepted" && resolveOnAcceptedWithoutTransaction) {
-        return true;
-      }
-      return false;
-    }
-    return true;
+  static _isIsoStatusTerminal(status, resolveOnAccepted) {
+    // Torii can assign a transaction hash while execution is still pending.
+    return status?.status === "Rejected" ||
+      (status?.status === "Accepted" && (resolveOnAccepted || status.pacs002_code === "ACSC"));
   }
 
   static _encodePaginationParams(options = {}) {
@@ -11779,6 +11859,8 @@ export class ToriiClient {
   }
 }
 
+const builtInTransactionWaiter = ToriiClient.prototype.waitForTransactionStatus;
+
 function normalizeUint64DecimalString(value, name, options = {}) {
   const allowZero = options.allowZero !== false;
   let integer;
@@ -11865,23 +11947,135 @@ function normalizeGovernanceUint64Integer(value, name, options = {}) {
   return integer <= MAX_SAFE_INTEGER_BIGINT ? Number(integer) : integer;
 }
 
+function requireIsoStatusForMessage(status, messageId) {
+  if (status.message_id !== messageId) {
+    throw new TypeError("ISO status response.message_id must match the requested messageId");
+  }
+  return status;
+}
+
+function requireIsoRecordText(value, context) {
+  const text = requireExactNonEmptyString(value, context);
+  if (/\p{Cc}/u.test(text)) rejectType(`${context} must not contain control characters`);
+  return text;
+}
+
+// Torii bounds each retained frame's padded base64 text to 1 MiB. The frame
+// is recovery material. Its contents and finality are not verified here.
+function requireIsoFrame(value, context) {
+  if (typeof value !== "string" || value.length > 1_048_576 || !hasExactStandardBase64Shape(value)) {
+    rejectType(`${context} must be bounded canonical base64`);
+  }
+  return value;
+}
+
+function normalizeIsoNativePayment(value, transactionHash, context) {
+  if (value == null) return null;
+  const payment = exactEnumerableDataRecord(value, [
+    "intent_frame", "carrier", "business_settlement", "conflicting_intent", "verified",
+  ], context);
+  requireIsoFrame(payment.intent_frame, `${context}.intent_frame`);
+  requireExactBoolean(payment.verified, `${context}.verified`);
+  requireExactBoolean(payment.conflicting_intent, `${context}.conflicting_intent`);
+  if (transactionHash != null || payment.carrier !== null) {
+    requireCanonicalTransactionHashString(transactionHash, `${context} transaction_hash`);
+  }
+  if (payment.carrier !== null) {
+    const path = `${context}.carrier`;
+    const carrier = exactEnumerableDataRecord(payment.carrier, ["height", "applied", "rejection"], path);
+    carrier.height = normalizeGovernanceUint64Integer(carrier.height, `${path}.height`);
+    if (carrier.height < 2) rejectType(`${path}.height must be at least 2`);
+    requireExactBoolean(carrier.applied, `${path}.applied`);
+    if (carrier.applied !== (carrier.rejection === null)) rejectType(`${path}.rejection conflicts with applied`);
+    if (!carrier.applied) requireIsoRecordText(carrier.rejection, `${path}.rejection`);
+    payment.carrier = carrier;
+  }
+  if (payment.business_settlement !== null) {
+    const path = `${context}.business_settlement`;
+    const settlement = exactEnumerableDataRecord(payment.business_settlement, [
+      "transaction_hash", "receipt_frame", "nexus_fee_frame",
+    ], path);
+    if (payment.conflicting_intent) rejectType(`${path} conflicts with conflicting_intent`);
+    // The successful transaction may differ from this gateway's rejected attempt.
+    requireCanonicalTransactionHashString(settlement.transaction_hash, `${path}.transaction_hash`);
+    requireIsoFrame(settlement.receipt_frame, `${path}.receipt_frame`);
+    if (settlement.nexus_fee_frame !== null) requireIsoFrame(settlement.nexus_fee_frame, `${path}.nexus_fee_frame`);
+    payment.business_settlement = settlement;
+  }
+  return payment;
+}
+
+// Check the current projection, not the last historical event. A restarted
+// bridge retains its evidence while authenticating the original source again.
+function normalizeIsoEvidence(observation, context, raw = observation) {
+  const { status, pacs002_code: code } = observation;
+  const payment = normalizeIsoNativePayment(raw.native_payment, raw.transaction_hash, `${context}.native_payment`);
+  const report = normalizeIsoReportedReturn(raw.reported_return, `${context}.reported_return`);
+  const evidence = { native_payment: payment, reported_return: report };
+  if (report !== null) {
+    const expected = report.disposition === "pending_original" ? "Pending"
+      : report.disposition === "external_report" ? "Accepted" : "Rejected";
+    if (payment !== null || raw.transaction_hash != null || code === "ACSC" || status !== expected
+        || (observation.message_type != null && observation.message_type !== "pacs.004")
+        || report.original_message_id === observation.message_id) {
+      rejectType(`${context}.reported_return conflicts with the pacs.004 lifecycle`);
+    }
+  }
+  if (payment === null) return evidence;
+  const path = `${context}.native_payment`;
+  const { carrier, business_settlement: settlement, conflicting_intent: conflict, verified } = payment;
+  if (carrier && carrier.applied !== (settlement != null && observation.transaction_hash === settlement.transaction_hash)) {
+    rejectType(`${path}.carrier outcome conflicts with the business settlement`);
+  }
+  if (!verified && (carrier || settlement || conflict)) {
+    if (status !== "Pending" || code !== "PDNG") rejectType(`${path} must remain pending during recovery`);
+  } else if (settlement) {
+    if (status !== "Accepted" || code !== "ACSC") rejectType(`${path} settlement must be Accepted with ACSC`);
+  } else if (code === "ACSC" || ((conflict || carrier) && status !== "Rejected")) {
+    rejectType(`${path} status conflicts with the absence of a business settlement`);
+  }
+  return evidence;
+}
+
+function normalizeIsoReportedReturn(value, context) {
+  if (value == null) return null;
+  const report = exactEnumerableDataRecord(value, [
+    "disposition", "original_message_id", "original_payload_hash", "original_transaction_hash",
+    "amount", "currency", "reason_code",
+  ], context);
+  const { disposition, original_payload_hash: payload, original_transaction_hash: transaction } = report;
+  if (!["pending_original", "external_report", "original_rejected", "original_not_submitted", "invalid_terms"].includes(disposition)) {
+    rejectType(`${context}.disposition is unknown`);
+  }
+  requireIsoRecordText(report.original_message_id, `${context}.original_message_id`);
+  if (payload !== null) requireExactLowerHex32String(payload, `${context}.original_payload_hash`);
+  if (transaction !== null) requireCanonicalTransactionHashString(transaction, `${context}.original_transaction_hash`);
+  if ((transaction === null && (payload === null || disposition === "external_report" || disposition === "original_rejected"))
+      || (transaction !== null && disposition === "original_not_submitted")) {
+    rejectType(`${context} original hashes do not match the reported disposition`);
+  }
+  if (requireCanonicalQuantity(report.amount, `${context}.amount`) === "0") {
+    rejectType(`${context}.amount must be positive`);
+  }
+  if (typeof report.currency !== "string" || !/^[A-Z]{3}$/u.test(report.currency)) {
+    rejectType(`${context}.currency must be a three-letter uppercase currency`);
+  }
+  if (report.reason_code !== null) requireIsoRecordText(report.reason_code, `${context}.reason_code`);
+  return report;
+}
+
 function normalizeIsoSubmissionResponse(payload, context, options = {}) {
   const record = ToriiClient._requirePlainObject(payload, context);
   const rawMessageId = record.message_id;
   if (typeof rawMessageId !== JS_TYPE_STRING || rawMessageId.trim().length === 0) {
     rejectError(`${context} did not return a message_id`);
   }
-  const messageId = rawMessageId.trim();
-  const status = normalizeIsoStatus(record.status, `${context}.status`);
-  let pacs002Code = null;
-  if (record.pacs002_code !== undefined && record.pacs002_code !== null) {
-    pacs002Code = normalizePacs002Code(record.pacs002_code, `${context}.pacs002_code`);
-  }
-
   const base = {
-    message_id: messageId,
-    status,
-    pacs002_code: pacs002Code,
+    // Preserve the exact status identifier for comparison with the requested ID.
+    message_id: options.includeStatusFields
+      ? rawMessageId
+      : requireExactNonEmptyString(rawMessageId, `${context}.message_id`),
+    ...normalizeIsoLifecycle(record, context, { optionalCode: true }),
     transaction_hash: normalizeIsoOptionalString(record.transaction_hash, `${context}.transaction_hash`),
     profile_id: normalizeIsoOptionalString(record.profile_id, `${context}.profile_id`),
     message_type: normalizeIsoOptionalString(record.message_type, `${context}.message_type`),
@@ -11894,7 +12088,9 @@ function normalizeIsoSubmissionResponse(payload, context, options = {}) {
       `${context}.business_message_id`,
     ),
     uetr: normalizeIsoOptionalString(record.uetr, `${context}.uetr`),
-    payload_hash: normalizeIsoOptionalString(record.payload_hash, `${context}.payload_hash`),
+    payload_hash: record.payload_hash == null
+      ? null
+      : requireExactNonEmptyString(record.payload_hash, `${context}.payload_hash`),
     reference_snapshot_id: normalizeIsoOptionalString(
       record.reference_snapshot_id,
       `${context}.reference_snapshot_id`,
@@ -12044,6 +12240,7 @@ function normalizeIsoSubmissionResponse(payload, context, options = {}) {
       `${context}.plan_atomicity`,
     ),
   };
+  Object.assign(base, normalizeIsoEvidence(base, context, record));
 
   if (options.includeStatusFields) {
     base.detail = normalizeIsoOptionalString(record.detail, `${context}.detail`, {
@@ -12077,11 +12274,7 @@ function normalizeIsoStatusHistory(value, context) {
   return value.map((entry, index) => {
     const record = ToriiClient._requirePlainObject(entry, `${context}[${index}]`);
     return {
-      status: normalizeIsoStatus(record.status, `${context}[${index}].status`),
-      pacs002_code: normalizePacs002Code(
-        record.pacs002_code,
-        `${context}[${index}].pacs002_code`,
-      ),
+      ...normalizeIsoLifecycle(record, `${context}[${index}]`),
       updated_at_ms:
         record.updated_at_ms === undefined || record.updated_at_ms === null
           ? null
@@ -15997,102 +16190,6 @@ const PROVER_REPORT_ITERATOR_OPTION_KEYS = (() => {
   return keys;
 })();
 
-/**
- * Yield the chunks of a streaming response body until it ends, the caller
- * aborts `signal`, or the consumer stops iterating. Aborting or leaving the
- * loop early cancels the body so the underlying connection is released.
- */
-async function* readBodyChunks(body, signal) {
-  if (!body) {
-    return;
-  }
-  throwIfAborted(signal);
-  if (typeof body.getReader === JS_TYPE_FUNCTION) {
-    const reader = body.getReader();
-    try {
-      yield* pumpBodyChunks(
-        () => reader.read(),
-        (reason) => bestEffortCleanup(() => reader.cancel?.(reason)),
-        signal,
-      );
-    } finally {
-      try {
-        reader.releaseLock?.();
-      } catch {
-        // Some custom readers do not implement lock release correctly.
-      }
-    }
-    return;
-  }
-  if (typeof body[Symbol.asyncIterator] === JS_TYPE_FUNCTION) {
-    const iterator = body[Symbol.asyncIterator]();
-    yield* pumpBodyChunks(
-      () => iterator.next(),
-      () => bestEffortCleanup(() => iterator.return?.()),
-      signal,
-    );
-    return;
-  }
-  rejectError("SSE response body is not async iterable");
-}
-
-function bestEffortCleanup(action) {
-  try {
-    Promise.resolve(action()).catch(() => {});
-  } catch {
-    // Cleanup must never replace the authoritative outcome.
-  }
-}
-
-async function* pumpBodyChunks(read, cancel, signal) {
-  let finished = false;
-  let rejectAbort;
-  const aborted = new Promise((_, reject) => {
-    rejectAbort = reject;
-  });
-  aborted.catch(() => {});
-  const onAbort = () => {
-    rejectAbort(signalAbortReason(signal) ?? createAbortError());
-    cancel(signalAbortReason(signal));
-  };
-  if (signal) addSignalAbortListener(signal, onAbort);
-  try {
-    while (true) {
-      const { done, value } = await Promise.race([read(), aborted]);
-      if (done) {
-        finished = true;
-        break;
-      }
-      if (value) {
-        yield value;
-      }
-    }
-  } finally {
-    if (signal) removeSignalAbortListener(signal, onAbort);
-    if (!finished) cancel();
-  }
-  throwIfAborted(signal);
-}
-
-function flushSseBuffer(buffer) {
-  /** @type {Array<SseEvent>} */
-  const events = [];
-  // eslint-disable-next-line no-constant-condition
-  while (true) {
-    const index = buffer.indexOf("\n\n");
-    if (index === -1) {
-      break;
-    }
-    const raw = buffer.slice(0, index);
-    buffer = buffer.slice(index + 2);
-    const parsed = ToriiClient._parseSseEvent(raw);
-    if (parsed) {
-      events.push(parsed);
-    }
-  }
-  return { events, remainder: buffer };
-}
-
 function toBuffer(value) {
   if (Buffer.isBuffer(value)) {
     return value;
@@ -16133,7 +16230,9 @@ function toXmlBuffer(value, name) {
     }
     return Buffer.from(value, "utf8");
   }
-  return toBuffer(value);
+  // The signer can yield before Fetch starts. Both must see the same XML
+  // even if the caller immediately reuses the original byte window.
+  return snapshotBoundedBytes(value, name, MAX_SAFE_INTEGER);
 }
 
 function attachHeaderAccessors(headers) {
@@ -16268,7 +16367,7 @@ function composeRequestSignal(callerSignal, timeoutMs) {
   const controller = new AbortControllerConstructor();
   const composedSignal = Reflect.apply(abortControllerSignalGetter, controller, []);
   let timedOut = false;
-  let timeoutId;
+  let cancelDeadline;
   const onCallerAbort = () => {
     Reflect.apply(abortControllerAbort, controller, [signalAbortReason(callerSignal)]);
   };
@@ -16280,12 +16379,12 @@ function composeRequestSignal(callerSignal, timeoutMs) {
     }
   }
   if (!signalIsAborted(composedSignal)) {
-    timeoutId = scheduleTimeout(() => {
+    cancelDeadline = scheduleTransportTimeout(() => {
       timedOut = true;
       Reflect.apply(abortControllerAbort, controller, [
         new Error(`Torii request timed out after ${timeoutMs} ms`),
       ]);
-    }, timeoutMs);
+    }, timeoutMs, scheduleTimeout, cancelTimeout);
   }
   let cleaned = false;
   return {
@@ -16293,7 +16392,7 @@ function composeRequestSignal(callerSignal, timeoutMs) {
     cleanup() {
       if (cleaned) return;
       cleaned = true;
-      if (timeoutId !== undefined) cancelTimeout(timeoutId);
+      cancelDeadline?.();
       if (callerSignal) removeSignalAbortListener(callerSignal, onCallerAbort);
     },
     didTimeout: () => timedOut,
@@ -16301,28 +16400,27 @@ function composeRequestSignal(callerSignal, timeoutMs) {
 }
 
 function delay(ms, signal) {
-  if (!signal) {
-    return new Promise((resolve) => {
-      setTimeout(resolve, ms);
-    });
-  }
   throwIfAborted(signal);
   return new Promise((resolve, reject) => {
     const onAbort = () => {
-      clearTimeout(timer);
+      cancelDelay();
       removeSignalAbortListener(signal, onAbort);
-      reject(signalAbortReason(signal) ?? new Error("The operation was aborted"));
+      reject(abortReasonOrDefault(signal));
     };
-    const timer = setTimeout(() => {
-      removeSignalAbortListener(signal, onAbort);
+    const cancelDelay = scheduleTransportTimeout(() => {
+      if (signal) removeSignalAbortListener(signal, onAbort);
       resolve();
     }, ms);
-    addSignalAbortListener(signal, onAbort);
-    if (signalIsAborted(signal)) onAbort();
+    if (signal) {
+      addSignalAbortListener(signal, onAbort);
+      if (signalIsAborted(signal)) onAbort();
+    }
   });
 }
 
-function createAbortError() {
+function abortReasonOrDefault(signal) {
+  const reason = signalAbortReason(signal);
+  if (reason !== undefined) return reason;
   if (typeof DOMException === JS_TYPE_FUNCTION) {
     return new DOMException("The operation was aborted", "AbortError");
   }
@@ -16331,12 +16429,19 @@ function createAbortError() {
   return error;
 }
 
+function subscribeAbort(signal, interrupt) {
+  throwIfAborted(signal);
+  const abort = () => interrupt(abortReasonOrDefault(signal));
+  addSignalAbortListener(signal, abort);
+  return () => removeSignalAbortListener(signal, abort);
+}
+
 function throwIfAborted(signal) {
   if (!signal) {
     return;
   }
   if (signalIsAborted(signal)) {
-    throw signalAbortReason(signal) ?? createAbortError();
+    throw abortReasonOrDefault(signal);
   }
 }
 
@@ -16344,7 +16449,8 @@ function waitForPromiseWithSignal(promise, signal) {
   if (!signal) {
     return promise;
   }
-  throwIfAborted(signal);
+  // The operation may have aborted the signal synchronously before returning
+  // its promise. Always observe that promise, including any later rejection.
   return new Promise((resolve, reject) => {
     let settled = false;
     const finish = (callback, value) => {
@@ -16353,13 +16459,7 @@ function waitForPromiseWithSignal(promise, signal) {
       removeSignalAbortListener(signal, onAbort);
       callback(value);
     };
-    const onAbort = () =>
-      finish(
-        reject,
-        signalAbortReason(signal) instanceof Error
-          ? signalAbortReason(signal)
-          : createAbortError(),
-      );
+    const onAbort = () => finish(reject, abortReasonOrDefault(signal));
     addSignalAbortListener(signal, onAbort);
     if (signalIsAborted(signal)) onAbort();
     Promise.resolve(promise).then(
@@ -16370,12 +16470,14 @@ function waitForPromiseWithSignal(promise, signal) {
 }
 
 function waitForResponseWithSignal(promise, signal, context) {
+  if (!signal) return promise;
   // Install disposal before observing cancellation: a custom fetch callback may
   // abort synchronously and still produce a response after the caller returns.
-  Promise.resolve(promise).then((response) => {
+  const pending = Promise.resolve(promise);
+  pending.then((response) => {
     if (signalIsAborted(signal)) cancelResponseBodyBestEffort(response, `${context} late response`);
   }, () => {});
-  return waitForPromiseWithSignal(promise, signal);
+  return waitForPromiseWithSignal(pending, signal);
 }
 
 const CONNECT_SID_BYTES = 32;
@@ -20651,6 +20753,40 @@ function normalizeFeePaymentIntentResponse(intent, context) {
   return normalizeFeePaymentIntentValue(intent, context);
 }
 
+// Native drafts expose a convenience view that can round large JSON integers.
+// Compare it with the exact source without converting the source back to Number
+// on the wire. Direct data space instructions can already carry bigint values.
+function matchesFeeQuoteView(view, exact) {
+  if (view === exact) return true;
+  if (typeof exact === "bigint") return view === Number(exact);
+  if (arrayIsArray(exact)) {
+    return arrayIsArray(view) && view.length === exact.length &&
+      exact.every((value, index) => matchesFeeQuoteView(view[index], value));
+  }
+  if (!isPlainObject(exact) || !isPlainObject(view)) return false;
+  const keys = Object.keys(exact);
+  return keys.length === Object.keys(view).length && keys.every((key) =>
+    objectHasOwn(view, key) && matchesFeeQuoteView(view[key], exact[key]));
+}
+
+function encodeFeeQuoteRequest(payload, payloadJson, witness) {
+  if (payloadJson === undefined) {
+    return JSON.stringify({ payload, authority_witness: witness }, (_key, value) =>
+      typeof value === "bigint" ? JSON.rawJSON(value.toString()) : value);
+  }
+  const context = "quoteFees payloadJson";
+  if (typeof payloadJson !== "string") rejectType(`${context} must be a string`);
+  // Require a single payload before embedding the exact native JSON next to
+  // the witness. The strict parser rejects duplicate keys at every depth.
+  const envelope = parseStrictLosslessJson(`{"payload":${payloadJson}}`, context, {
+    floatingPointPaths: [["payload"]],
+  });
+  if (Object.keys(envelope).length !== 1 || !matchesFeeQuoteView(payload, envelope.payload)) {
+    rejectType(`${context} does not match the draft payload`);
+  }
+  return `{"payload":${payloadJson},"authority_witness":${JSON.stringify(witness)}}`;
+}
+
 function normalizeFeeQuoteDraft(payload, context) {
   const record = ensureRecord(payload, context);
   const authority = ensureCanonicalAccountId(
@@ -20886,6 +21022,10 @@ function validateFeeQuoteForDraft(
 ) {
   const candidate = payloadOrDraft?.payload ?? payloadOrDraft;
   const draft = normalizeFeeQuoteDraft(candidate, "fee quote draft payload");
+  return validateFeeQuoteForSelection(draft, quote, context);
+}
+
+function validateFeeQuoteForSelection(draft, quote, context) {
   const record = requireExactFeeQuoteObject(
     quote,
     FEE_QUOTE_RESPONSE_KEYS,
@@ -21839,6 +21979,15 @@ function normalizeIdentifierClaimLookupResponse(
   };
 }
 
+function normalizeRamLfeExecutionReceipt(receipt, context) {
+  const record = ensureRecord(receipt ?? {}, context);
+  assertSupportedOptionKeys(record, new Set(["payload", "attestation"]), context);
+  return {
+    payload: normalizeIdentifierResolutionExecutionPayload(record.payload, `${context}.payload`),
+    attestation: normalizeIdentifierReceiptAttestation(record.attestation, `${context}.attestation`),
+  };
+}
+
 function normalizeRamLfeExecuteResponse(
   payload,
   context = "ram-lfe execute response",
@@ -21868,12 +22017,6 @@ function normalizeRamLfeExecuteResponse(
     record.verification_mode,
     `${context}.verification_mode`,
   );
-  const receiptRecord = ensureRecord(record.receipt ?? {}, `${context}.receipt`);
-  assertSupportedOptionKeys(
-    receiptRecord,
-    new Set(["payload", "attestation"]),
-    `${context}.receipt`,
-  );
   const normalized = {
     program_id: requireExactNonEmptyString(record.program_id, `${context}.program_id`),
     opaque_hash: requireExactReceiptHash(record.opaque_hash, `${context}.opaque_hash`),
@@ -21900,16 +22043,7 @@ function normalizeRamLfeExecuteResponse(
         ),
     backend,
     verification_mode: verificationMode,
-    receipt: {
-      payload: normalizeIdentifierResolutionExecutionPayload(
-        receiptRecord.payload,
-        `${context}.receipt.payload`,
-      ),
-      attestation: normalizeIdentifierReceiptAttestation(
-        receiptRecord.attestation,
-        `${context}.receipt.attestation`,
-      ),
-    },
+    receipt: normalizeRamLfeExecutionReceipt(record.receipt, `${context}.receipt`),
   };
   const receiptPayload = normalized.receipt.payload;
   const matchingTopLevelFields = [
@@ -24111,7 +24245,7 @@ function normalizePipelineTransactionStatus(
     );
   }
   const normalizedStatus = { kind: statusKind };
-  if (statusRecord.block_height !== undefined) {
+  if (statusRecord.block_height !== undefined || (statusKind === "Applied" && resolvedFrom === "state")) {
     normalizedStatus.block_height = requireExactJsonUnsignedInteger(
       statusRecord.block_height,
       `${context}.status.block_height`,
@@ -24126,7 +24260,7 @@ function normalizePipelineTransactionStatus(
   });
 }
 
-function assertPipelineTransactionStatusMatchesHash(payload, expectedHash, context) {
+function assertPipelineTransactionStatusIdentity(payload, expectedHash, scope, context) {
   const record = ensureRecord(payload, context);
   const observedHash = requireCanonicalTransactionHashString(
     record.hash,
@@ -24139,7 +24273,14 @@ function assertPipelineTransactionStatusMatchesHash(payload, expectedHash, conte
       `${context}.hash`,
     );
   }
-  return payload;
+  if (record.scope !== scope) {
+    throw createValidationError(
+      ValidationErrorCode.INVALID_OBJECT,
+      `${context}.scope must be ${scope}`,
+      `${context}.scope`,
+    );
+  }
+  return record;
 }
 
 function classifyPipelineTransactionStatusResolution(
@@ -24147,25 +24288,7 @@ function classifyPipelineTransactionStatusResolution(
   expectedHash,
   context,
 ) {
-  const record = ensureRecord(payload, context);
-  const observedHash = requireCanonicalTransactionHashString(
-    record.hash,
-    `${context}.hash`,
-  );
-  if (observedHash !== expectedHash) {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_HEX,
-      `${context}.hash does not match requested transaction ${expectedHash}`,
-      `${context}.hash`,
-    );
-  }
-  if (record.scope !== "global") {
-    throw createValidationError(
-      ValidationErrorCode.INVALID_OBJECT,
-      `${context}.scope must be global`,
-      `${context}.scope`,
-    );
-  }
+  const record = assertPipelineTransactionStatusIdentity(payload, expectedHash, "global", context);
   const status = ensureRecord(record.status, `${context}.status`);
   const kind = status.kind;
   if (
@@ -24193,14 +24316,14 @@ function classifyPipelineTransactionStatusResolution(
       `${context}.resolved_from`,
     );
   }
-  if (kind === "Applied") {
+  if (status.block_height !== undefined || (kind === "Applied" && resolvedFrom === "state")) {
     if (
       !numberIsSafeInteger(status.block_height) ||
       status.block_height <= 0
     ) {
       throw createValidationError(
         ValidationErrorCode.INVALID_OBJECT,
-        `${context} Applied status must have a positive block height`,
+        `${context} ${kind} status must have a positive block height`,
         `${context}.status`,
       );
     }
@@ -25209,7 +25332,9 @@ function normalizeDaIngestResponse(payload, context = "da ingest response") {
   const record = ensureRecord(payload ?? {}, context);
   assertSupportedOptionKeys(record, new Set(["status", "duplicate", "receipt", "pin_scope"]), context);
   const status = record.status;
-  if (status !== "accepted" && status !== "pending_pin_authorization") rejectType(`${context} has an invalid status`);
+  if (status !== "accepted" && status !== "published" && status !== "pending_pin_authorization") {
+    rejectType(`${context} has an invalid status`);
+  }
   if (typeof record.duplicate !== "boolean") rejectType(`${context}.duplicate must be a boolean`);
   const receipt = normalizeDaIngestReceipt(record.receipt, `${context}.receipt`);
   const pinScope = normalizeDaPinScope(record.pin_scope);
@@ -25666,6 +25791,13 @@ function normalizeKaigiRelaySummary(payload, context) {
     KAIGI_RELAY_SUMMARY_FIELDS,
     context,
   );
+  const leaseExpiresAtMs = normalizeKaigiU64(
+    record.lease_expires_at_ms,
+    `${context}.lease_expires_at_ms`,
+  );
+  if (BigInt(leaseExpiresAtMs) < KAIGI_RELAY_LEASE_MS_V1) {
+    rejectRange(`${context}.lease_expires_at_ms predates the earliest possible lease`);
+  }
   const relayId = requireExactAccountId(record.relay_id, `${context}.relay_id`);
   const domain = requireExactNonEmptyString(record.domain, `${context}.domain`);
   const bandwidthClass = normalizeKaigiBandwidthClass(
@@ -25702,6 +25834,7 @@ function normalizeKaigiRelaySummary(payload, context) {
     domain,
     bandwidth_class: bandwidthClass,
     hpke_fingerprint_hex: hpkeFingerprint,
+    lease_expires_at_ms: leaseExpiresAtMs,
     status,
     reported_at_ms: reportedAtMs,
   };
@@ -25957,7 +26090,7 @@ function normalizeKaigiCallView(payload, expectedCallId) {
   );
   const status = requireKaigiEnum(
     record.status,
-    new Set(["active", "ended"]),
+    KAIGI_CALL_STATUS_VALUES,
     `${context}.status`,
   );
   const hasHost = objectHasOwn(record, "host_account_id");
@@ -25987,6 +26120,10 @@ function normalizeKaigiCallView(payload, expectedCallId) {
     record.created_at_ms,
     "kaigi call.created_at_ms",
   );
+  const expiresAtMs = normalizeKaigiU64(record.expires_at_ms, `${context}.expires_at_ms`);
+  if (BigInt(expiresAtMs) < BigInt(createdAtMs)) {
+    rejectRange(`${context}.expires_at_ms must not precede created_at_ms`);
+  }
   const endedAtMs = hasEndedAt
     ? normalizeKaigiU64(
           record.ended_at_ms,
@@ -26056,6 +26193,7 @@ function normalizeKaigiCallView(payload, expectedCallId) {
     ),
     status,
     created_at_ms: createdAtMs,
+    expires_at_ms: expiresAtMs,
     ended_at_ms: endedAtMs,
     total_duration_ms: normalizeKaigiU64(
       record.total_duration_ms,
@@ -26203,10 +26341,18 @@ function normalizeKaigiCallParticipation(payload, expectedCallId) {
     new Set(["transparent", "private"]),
     `${context}.privacy_mode`,
   );
+  const status = requireKaigiEnum(record.status, KAIGI_CALL_STATUS_VALUES, `${context}.status`);
   const isHost = record.is_host;
   const active = record.active;
-  if (typeof isHost !== "boolean" || typeof active !== "boolean") {
-    rejectType(`${context}.is_host and active must be booleans`);
+  const admissionGranted = record.admission_granted;
+  if (typeof isHost !== "boolean" || typeof active !== "boolean" || typeof admissionGranted !== "boolean") {
+    rejectType(`${context}.is_host, active and admission_granted must be booleans`);
+  }
+  if (admissionGranted && (isHost || active || status !== "active")) {
+    rejectType(`${context}.admission_granted requires a non-member in an active call`);
+  }
+  if (status !== "active" && (active || objectHasOwn(record, "active_commitment_hex"))) {
+    rejectType(`${context} cannot have an active participation after expiry or end`);
   }
   const hasSequence = objectHasOwn(record, "sequence");
   if (hasSequence !== (privacyMode === "private")) {
@@ -26215,9 +26361,11 @@ function normalizeKaigiCallParticipation(payload, expectedCallId) {
   return {
     call_id: callId,
     privacy_mode: privacyMode,
-    status: requireKaigiEnum(record.status, new Set(["active", "ended"]), `${context}.status`),
+    status,
+    expires_at_ms: normalizeKaigiU64(record.expires_at_ms, `${context}.expires_at_ms`),
     is_host: isHost,
     active,
+    admission_granted: admissionGranted,
     original_account_id: requireExactNonEmptyString(
       record.original_account_id,
       `${context}.original_account_id`,
@@ -26606,115 +26754,6 @@ function normalizeSignalOnlyOption(options, context) {
     }
   }
   return { signal };
-}
-
-async function readBoundedResponseBody(response, maximumBodyBytes, label) {
-  if (!numberIsSafeInteger(maximumBodyBytes) || maximumBodyBytes < 0) {
-    rejectType(`${label} response byte-size bound is invalid`);
-  }
-
-  const rawContentLength = response.headers?.get?.("content-length");
-  if (rawContentLength !== null && rawContentLength !== undefined) {
-    if (
-      typeof rawContentLength !== JS_TYPE_STRING ||
-      !/^(?:0|[1-9][0-9]*)$/u.test(rawContentLength)
-    ) {
-      const error = new TypeError(
-        `${label} response Content-Length must be a canonical unsigned decimal integer`,
-      );
-      await cancelResponseBody(response, error);
-      throw error;
-    }
-    const declaredLength = Number(rawContentLength);
-    if (!numberIsSafeInteger(declaredLength) || declaredLength > maximumBodyBytes) {
-      const error = new TypeError(
-        `${label} response exceeds its ${maximumBodyBytes}-byte size bound`,
-      );
-      await cancelResponseBody(response, error);
-      throw error;
-    }
-  }
-
-  if (response.body === null || response.body === undefined) {
-    return new Uint8Array(0);
-  }
-  if (typeof response.body.getReader !== JS_TYPE_FUNCTION) {
-    const error = new TypeError(
-      `${label} response body is not readable as a byte stream`,
-    );
-    await cancelResponseBody(response, error);
-    throw error;
-  }
-
-  const reader = response.body.getReader();
-  const chunks = [];
-  let totalBytes = 0;
-  let cancelled = false;
-  try {
-    // A stream can omit Content-Length or advertise the encoded length while
-    // yielding more decoded bytes. The running total is therefore authoritative.
-    // eslint-disable-next-line no-constant-condition
-    while (true) {
-      const result = await reader.read();
-      if (!result || typeof result.done !== "boolean") {
-        rejectType(`${label} response body returned an invalid stream result`);
-      }
-      if (result.done) {
-        break;
-      }
-      if (!(result.value instanceof Uint8Array)) {
-        rejectType(`${label} response body returned a non-byte chunk`);
-      }
-      if (result.value.byteLength > maximumBodyBytes - totalBytes) {
-        const error = new TypeError(
-          `${label} response exceeds its ${maximumBodyBytes}-byte size bound`,
-        );
-        cancelled = true;
-        try {
-          await reader.cancel(error);
-        } catch {
-          // Preserve the deterministic size-bound failure if transport cleanup fails.
-        }
-        throw error;
-      }
-      totalBytes += result.value.byteLength;
-      chunks.push(result.value);
-    }
-  } catch (error) {
-    if (!cancelled && typeof reader.cancel === JS_TYPE_FUNCTION) {
-      cancelled = true;
-      try {
-        await reader.cancel(error);
-      } catch {
-        // Preserve the original stream or validation error.
-      }
-    }
-    throw error;
-  } finally {
-    if (typeof reader.releaseLock === JS_TYPE_FUNCTION) {
-      reader.releaseLock();
-    }
-  }
-
-  const body = new Uint8Array(totalBytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return body;
-}
-
-async function cancelResponseBody(response, reason) {
-  const body = response?.body;
-  if (!body || body.locked || typeof body.cancel !== JS_TYPE_FUNCTION) {
-    return;
-  }
-  try {
-    await body.cancel(reason);
-  } catch {
-    // A rejected cancellation must not mask the fail-closed validation error.
-  }
 }
 
 function requirePlainObjectOption(value, context, { message } = {}) {
@@ -28680,17 +28719,10 @@ function openConnectWebSocketInternal(options, context) {
 }
 
 function emitConnectInsecureTelemetry(hook, event) {
-  if (typeof hook !== JS_TYPE_FUNCTION) {
-    return;
-  }
   if (!event.allowInsecure || !event.hasCredentials || isSecureProtocol(event.protocol)) {
     return;
   }
-  try {
-    hook({ ...event, timestampMs: Date.now() });
-  } catch {
-    // No-op: telemetry hooks must never break Connect websockets.
-  }
+  emitTransportTelemetry(hook, event);
 }
 
 function normalizeConnectRole(value, name) {
@@ -28785,38 +28817,6 @@ function decodeVarintBuffer(buffer, startIndex, context) {
     }
   }
   rejectError(`${context} contains a truncated multihash varint`);
-}
-
-function decodeIdentifierReceiptPublicKey(value, context) {
-  const literal = requireNonEmptyString(value, context).trim();
-  let prefixedAlgorithm = null;
-  let multihashLiteral = literal;
-  const separator = literal.indexOf(":");
-  if (separator > 0) {
-    prefixedAlgorithm = literal.slice(0, separator).trim().toLowerCase();
-    multihashLiteral = literal.slice(separator + 1);
-  }
-  const canonical = canonicalizeMultihashHex(multihashLiteral, context);
-  const bytes = Buffer.from(canonical, "hex");
-  const functionCode = decodeVarintBuffer(bytes, 0, context);
-  const digestLength = decodeVarintBuffer(bytes, functionCode.nextIndex, context);
-  const payload = bytes.subarray(digestLength.nextIndex);
-  if (payload.length !== digestLength.value) {
-    rejectError(`${context} multihash payload length does not match its digest header`);
-  }
-  const entry = getCurveEntryByPublicKeyMulticodec(functionCode.value);
-  if (!entry) {
-    rejectError(`${context} uses unsupported multihash code 0x${functionCode.value.toString(16)}`);
-  }
-  const algorithm = entry.algorithm;
-  if (
-    prefixedAlgorithm &&
-    prefixedAlgorithm !== algorithm &&
-    !(prefixedAlgorithm === "mldsa" && algorithm === "ml-dsa")
-  ) {
-    rejectError(`${context} algorithm prefix does not match the multihash payload`);
-  }
-  return { algorithm, publicKey: payload };
 }
 
 function irohaPrehash(messageBytes) {
@@ -29163,6 +29163,9 @@ export function buildIdentifierRequestForPolicy(policySummary, options) {
   const context = "buildIdentifierRequestForPolicy";
   const policy = normalizeIdentifierPolicySummary(policySummary, `${context}.policy`);
   if (policy.backend !== "hkdf-sha3-512-prf-v1" || !policy.active) rejectType(`${context} requires a current active native HKDF identifier policy`);
+  if (!ramLfeResolverKey(policy)) {
+    rejectType(`${context} requires ML-DSA-87 authorities and an independent attestor for phone#retail`);
+  }
   const record = ensureRecord(options, `${context} options`);
   assertSupportedOptionKeys(record, new Set(["normalizedInput", "inputNonce", "outputOpening", "phoneRetailCanonicality", "networkId"]), `${context} options`);
   const expectedNetwork = requireOwnerNetwork(record.networkId, `${context}.networkId`);
@@ -29172,18 +29175,23 @@ export function buildIdentifierRequestForPolicy(policySummary, options) {
   const { networkId: _selected, ...fields } = record;
   const request = buildOwnerIdentifierRequest({ policyId: policy.policy_id, ...fields }, "claim", context, expectedNetwork);
   if (request.output_opening.payload.program_id.name !== policy.program_id) rejectType(`${context} original opening differs from the current policy program`);
-  if (policy.normalization === "phone_e164" || policy.program_id === "phone_retail" || policy.policy_id.split("#")[0] === "phone") {
-    if (policy.policy_id !== "phone#retail" || policy.program_id !== "phone_retail" || policy.normalization !== "phone_e164"
-        || policy.phone_retail_attestor_public_key === undefined
-        || policy.phone_retail_attestor_public_key === policy.resolver_public_key
-        || policy.phone_retail_attestor_public_key === policy.output_opening_public_key) rejectType(`${context} requires the exact phone policy and an independent attestor`);
-  }
   return { policyId: request.policy_id, normalizedInput: request.normalized_input, inputNonce: request.input_nonce,
     outputOpening: request.output_opening,
     ...(request.phone_retail_canonicality === undefined ? {} : { phoneRetailCanonicality: request.phone_retail_canonicality }),
   };
 }
 
+/** Verify a program-only receipt with the resolver from a separately selected active policy. */
+export function verifyRamLfeExecutionReceipt(receipt, policySummary) {
+  const { payload, attestation } = normalizeRamLfeExecutionReceipt(receipt, "verifyRamLfeExecutionReceipt.receipt");
+  const policy = normalizeRamLfeProgramPolicySummary(policySummary, "verifyRamLfeExecutionReceipt.policy");
+  if (attestation.kind !== "signed") return false;
+  return verifyResolverAttestation(
+    policy, payload, attestation.signature, "execution", identifierExecutionPayload(payload),
+  );
+}
+
+/** Verify the resolver only. Opening and phone signatures have their own independent authorities. */
 export function verifyIdentifierResolutionReceipt(receipt, policySummary, intendedNetwork) {
   const normalizedReceipt = normalizeIdentifierResolveResponse(
     receipt,
@@ -29200,29 +29208,14 @@ export function verifyIdentifierResolutionReceipt(receipt, policySummary, intend
   if (normalizedReceipt.attestation.kind !== "signed") {
     rejectError("verifyIdentifierResolutionReceipt: proof attestations require an external verifier");
   }
-  const signedPayload = identifierReceiptPayload(normalizedReceipt.payload);
-  const prehash = irohaPrehash(signedPayload);
-  const signature = Buffer.from(normalizedReceipt.attestation.signature, "hex");
-  const verifyingKey = decodeIdentifierReceiptPublicKey(
-    normalizedPolicy.resolver_public_key,
-    "verifyIdentifierResolutionReceipt.policy.resolver_public_key",
+  const { payload, attestation } = normalizedReceipt;
+  if (payload.opening.payload.program_id !== normalizedPolicy.program_id ||
+      payload.opening.signature.length !== ML_DSA_87_SIGNATURE_HEX_LENGTH ||
+      /^0+$/u.test(payload.opening.signature)) return false;
+  return verifyResolverAttestation(
+    normalizedPolicy, payload.execution, attestation.signature, "resolution",
+    identifierReceiptPayload(payload),
   );
-  switch (verifyingKey.algorithm) {
-    case "ed25519":
-      return verifyEd25519(prehash, signature, verifyingKey.publicKey);
-    case "sm2":
-      return verifySm2(
-        prehash,
-        signature,
-        verifyingKey.publicKey,
-        SM2_DEFAULT_DISTINGUISHED_ID,
-      );
-    case "secp256k1":
-    case "ml-dsa":
-      rejectError(`verifyIdentifierResolutionReceipt: ${verifyingKey.algorithm} verification is not available in the JS SDK without additional native support`);
-    default:
-      rejectError(`verifyIdentifierResolutionReceipt: unsupported algorithm ${verifyingKey.algorithm}`);
-  }
 }
 
 export function buildConnectWebSocketUrl(baseUrl, options = {}) {

@@ -61,18 +61,44 @@ generic embedded store; a storage-disabled validator returns not found.
   an explicitly enabled host. The default-disabled or unqualified posture
   fails closed without advertising or materializing them.
 - Hosted topology uses authoritative longest-prefix routing.
+- Readiness requires a successful HTTP response from the declared healthcheck
+  path. The supervisor owns the listener while the guest boots. The launch
+  environment reports `SORACLOUD_SERVICE_REMAINING_BALANCE` at startup.
+  Balance changes alone leave the guest running while its lease remains active.
 - Hosted services declare persistent lease-backed storage through
   `lease_volumes`.
 - `PersistentRootLeaseVolume` is required for `HttpService + Inrou`, must mount
-  at `/`, and is materialized per replica.
+  at `/`, and is materialized per replica and revision. A new revision boots
+  its own signed base. A rollback can reuse that revision's prior root.
 - Non-root `ServiceLeaseVolume` and `ConfidentialLeaseVolume` attachments are
-  also materialized separately per replica. Inrou V1 never shares or
-  multi-attaches a lease disk between replicas; applications that need shared
-  state must use a separately authenticated distributed service or protocol.
+  private to a replica and persist across compatible atomic upgrades and
+  rollbacks within one lease. Rolling back code preserves newer data writes.
+  Applications must support the resulting on-disk schema. A new lease gets
+  new disks. Replicas cannot share disks or initiate outbound connections.
+  A missing initialization marker alone never permits formatting a data disk.
+  The host verifies the image is unwritten, rechecks the descriptor before
+  launch and supplies `inrou.mkfs=<filesystem UUID>` on that boot's kernel
+  command line. The guest checks this exact disk authorization before
+  formatting, even if the root retains its original setup script. An existing
+  filesystem must match its expected UUID before the daemon can restore a
+  missing marker after a healthy boot.
+  Shared authoritative writes can use client-submitted IVM transactions.
+  Confidential volumes require application-encrypted or FHE payloads. The
+  local ext4 disk itself provides no secrecy from the host operator.
 - A placed Inrou replica is pinned to its exact validator, peer, guest ISA, and
   placement incarnation for the whole economic lease. Loss of host eligibility
   marks that assignment unavailable and stops it; V1 never moves the replica or
   its disks in-lease, and only the exact original host may reactivate it.
+  Before an upgrade or rollback, Core checks every reserved slot against the
+  proposed revision, including host freshness, trusted guest, physical CPU,
+  memory, disk and the remaining per-slot egress allowance. A missing host
+  blocks the switch. Lower resource requirements or additional quota can
+  restore a previously unavailable slot on the original host.
+- The daemon rechecks authority after fetching artifacts and before publishing
+  health. An unrelated block can reuse verified artifacts. A changed launch
+  target forces replanning, with quarantine after three unsuccessful passes.
+  A healthy report requires an owned running worker and the matching open
+  usage reporter. Disk handoff waits for confirmed shutdown of the old worker.
 - At runtime, each mounted volume is exposed as:
   - `SORACLOUD_LEASE_VOLUME_<NAME>_DIR`
   - `SORACLOUD_LEASE_VOLUME_<NAME>_MOUNT_PATH`
@@ -149,6 +175,9 @@ fails verification.
   - prints the mixed-plane runtime split:
     - hosted `/api/v1/*` ownership for `HttpService + Inrou`
     - deterministic handler ownership for `/api/auth*` and `/api/v1/user*`
+    - ordered mailbox updates on those paths are reserved. Torii returns
+      HTTP 501 with `ordered_mailbox_disabled` until Core can re-execute them.
+      A local vault shim or hosted service health probe cannot verify a write.
   - prints the frontend CID gateway URL template when `publish_mode = CidOnly`
   - prints the root `manifest_path`, root `hostname`, then each service's
     resolved `container_manifest_path` and `service_manifest_path` for
@@ -212,7 +241,7 @@ fails verification.
     same service plan that `plan` reports, including routes, counts, and
     workspace scripts
   - without `--dry-run`, executes the root rebuild + manifest-sync entrypoint in place
-- `iroha soracloud service deploy`
+- `iroha soracloud service deploy-workspace`
   - resolves `deploy.sh` adjacent to one container/service manifest pair
   - requires `--sorafs-retention-epoch` and forwards that exact value as
     `SORAFS_RETENTION_EPOCH` together with `TORII_URL` and optional `API_TOKEN`
@@ -220,7 +249,7 @@ fails verification.
   - `--dry-run` prints the resolved working directory, script path, and the
     same service plan that `plan` reports, including routes, counts, and
     workspace scripts
-- `iroha soracloud service upgrade`
+- `iroha soracloud service upgrade-workspace`
   - resolves `upgrade.sh` adjacent to one container/service manifest pair
   - requires `--sorafs-retention-epoch` and forwards that exact value as
     `SORAFS_RETENTION_EPOCH` together with `TORII_URL` and optional `API_TOKEN`
@@ -229,37 +258,91 @@ fails verification.
     same service plan that `plan` reports, including routes, counts, and
     workspace scripts
 
+Both workspace commands forward absolute `--inrou-host-receipt` paths or a
+single `--inrou-preseed-receipt` and the optional `--receipt-out` unchanged to
+the generated script. The direct mutation validates the evidence.
+
 ## Network-Backed Commands
 
 All service deploy, upgrade, rollback, rollout, status, config, secret, HF
 lease, training-job, model registry/status, app release, and app status
 commands are Torii-backed and require `--torii-url`.
 
-Every `HttpService + Inrou` publication has two mandatory phases. First,
-`iroha soracloud service preseed` or `iroha soracloud app preseed` runs while
-the selected validators are stopped. The offline command accepts repeated
-`--inrou-preseed-target VALIDATOR,PEER,PATH` bindings, the exact common
-`--inrou-preseed-max-capacity-bytes`, a hash-bound
-`--inrou-preseed-helper`, and an absolute owner-only `--receipt-out`. The
-target count covers both the declared replica count and the V1 three-replica
-SoraFS pin minimum. Roots must be existing canonical absolute directories,
-must not overlap, and validator and peer identities must each be distinct.
+Every `HttpService + Inrou` publication qualifies the exact artifacts before
+the online mutation. The roster contains three or four distinct validator
+accounts and peer IDs, enough for the sum of the requested Inrou replica counts
+and the SoraFS pin minimum. All stores use the same configured capacity.
 
-The CLI executes an owner-private copy of the exact helper. One `sorafs-node
-preseed-session` child locks every target, ingests and byte-for-byte
-revalidates the bundle, every guest ISA, and the public discovery document,
-then atomically appends a content-addressed ingest qualification inside every
-store. While holding all locks, the child emits exactly one canonical ready
-receipt and waits for stdin EOF. After validating that receipt, the parent
-closes stdin and accepts completion only when the child emits the exact V1
-`released` acknowledgment after observing EOF and exits successfully. The CLI
-then writes the same canonical qualification to `--receipt-out`; every store
-lock is therefore released before any validator restart or Torii mutation.
-Historical qualifications remain immutable so still-reachable releases coexist
-across upgrades. Verify-only sessions prove an existing ingest qualification
-and never replace it or repair missing content.
+Online preseed keeps qualified validators running during artifact distribution.
+The subsequent Inrou service upgrade still replaces all replicas atomically.
+The CLI checks `rollout.max_unavailable_replicas >= replicas` before publishing
+any upgrade artifacts. Initial deployment permits a stricter budget.
 
-Each store retains at most 4096 qualifications. The offline helper rejects a
+For rolling preseed, keep the publisher key on the build machine. Use
+`iroha soracloud service preseed` or `iroha soracloud app preseed` with the
+usual workspace inputs and retention epoch, repeated
+`--inrou-preseed-placement VALIDATOR,PEER`, the common
+`--inrou-preseed-max-capacity-bytes`, and `--receipt-out /absolute/fresh-directory`.
+The publisher signs the network ID, complete roster, capacity and ordered
+artifact inventory. The output status is `awaiting_host_receipts`. Transfer
+the directory, including `plan.json` and the numbered payloads and manifests,
+to each operator with owner-only custody.
+
+On each selected host, use its validator account and the same network ID.
+Run `iroha soracloud service preseed-host` for either
+kind of plan. Supply `--plan /absolute/directory/plan.json`, an independently
+trusted `--publisher PUBLIC_KEY`, one `--inrou-preseed-target VALIDATOR,PEER,PATH`,
+the configured `--inrou-preseed-max-capacity-bytes` and an absolute
+owner-only `--receipt-out` file. Select one mode per host.
+
+- **Online** — Set `live_preseed = true` under `[soracloud_runtime.inrou]`
+  before starting a qualified Unix host. The default is false. Run
+  `preseed-host --online` as the daemon user. The canonical store root must
+  have mode 0700 and fit the local Unix socket path limit. The daemon keeps
+  its store lock throughout. The CLI allows 10 seconds by default for connect
+  and transfer. Set `--timeout-secs` between 1 and 3600 for larger uploads.
+- **Offline** — For initial bootstrap or an unavailable listener, stop one
+  selected validator, supply `--inrou-preseed-helper` and
+  `--inrou-preseed-helper-sha256`, then restart it. Wait for its active
+  advertisement and consensus recovery before stopping the next validator.
+  An online failure never invokes the offline helper.
+
+The online listener serves one connection at a time on
+`.inrou-preseed-v1.sock` (0600) inside a qualified, provider-disabled store.
+A fenced host cannot accept uploads. Both ends verify the effective user.
+The CLI verifies the publisher plan locally. It signs a fresh challenge,
+network, exact destination, capacity, artifact hashes and logical CAR file
+order with the validator key. The daemon checks this signature within
+30 seconds and grants at most one hour for the whole session. No key or
+source filename crosses the socket. Control messages use canonical Norito
+JSON with a big-endian u32 length and a 1 MiB limit. Each binary manifest
+frame precedes exactly the declared payload bytes.
+
+The daemon requires staging space for every payload and storage space for
+each new manifest. It checks the complete batch and EOF before ingest,
+rereads the durable qualification, and publishes a new immutable hydration
+view before replying. Existing readers keep their view. A storage failure
+can leave unqualified content. A timeout or lost reply can leave a durable
+qualification. Repeat the exact plan to verify and finish either case.
+
+Online and offline receipts can be combined for one plan. Return only the
+signed host receipt to the publisher. It binds the plan,
+validator, peer and digest of the local session without exposing the store
+path. The receipt attests to ingestion at that time. Ongoing availability
+still depends on the host.
+
+For offline bootstrap with all stores on one machine, supply repeated
+`--inrou-preseed-target VALIDATOR,PEER,PATH` and the hash-bound helper
+directly to `service preseed` or `app preseed`. Use an absolute receipt file.
+This locks all selected stores together. Canonical roots must be distinct
+and non-overlapping. Both offline modes execute an owner-private copy of the
+helper. It ingests and verifies the exact bundle, every guest ISA and any
+public discovery document, then installs immutable store-local evidence.
+The CLI requires the exact ready receipt, EOF release acknowledgment and
+successful child exit before exporting ingest evidence. Verify-only sessions
+cannot replace missing content or qualify a release.
+
+Each store retains at most 4096 qualifications. Both transports reject a
 4097th qualification on every target before ingesting any artifact. Capacity
 or peer rotation requires a new exact qualification for the current local
 validator, peer, and configured capacity. Before the retained bound is
@@ -269,15 +352,32 @@ wait for its active-host advertisement before stopping the next validator.
 The daemon treats old-capacity and old-peer receipts as immutable history and
 never deletes qualification evidence itself.
 
-After all validators are running, online deploy, upgrade, and app release
-accept only `--inrou-preseed-receipt`; they never open a target store. The CLI
-rebuilds byte-identical artifacts with the same retention epoch and signing
-identity, requires the source placement set to be empty or exactly equal to
-the receipt targets, and re-reads the immutable receipt immediately before
-the first pin and again before the service mutation. Both gates require every
-receipt validator and peer to appear in Torii's current active Inrou-host
-snapshot. Pin registration remains idempotent, and the control-plane mutation
-is last.
+After all selected validators are running, pass one `--inrou-host-receipt PATH`
+per planned host to online deploy, upgrade or app release. The CLI verifies the
+publisher and every validator signature, rejects mixed plans or duplicate
+identities and requires exact roster coverage. For a simultaneous local
+session use one `--inrou-preseed-receipt PATH` instead. Online commands
+never open target stores. They rebuild byte-identical artifacts with the
+same retention epoch and signing identity and require any source placement
+set to match the qualified targets exactly. Immediately before pinning and
+again before mutation, the CLI rereads every receipt and checks the exact
+validator/peer bindings against Torii's active Inrou hosts. At both checks the
+CLI accounts for existing reservations, competing unfilled services and other
+replicas in the same app. It checks guest trust and resources including VMM
+overhead and replica-private volumes. Upgrades also check immutable terms and
+the projected lease allowance. Pin registration remains idempotent and the
+control-plane mutation is last. A snapshot cannot reserve future capacity.
+If capacity changes after pinning, those pins may remain without a deployment.
+
+The status fields `inrou_requirements` and `inrou_placement` describe the
+current revision's scheduling inputs and unexpired reservations, respectively.
+The CLI requires a common committed height for all Inrou scheduling inputs
+and projects both placement and upgrade terms at the next block. A lease
+expiring at that height releases its assigned slots and stops competing for
+new ones. Its service name stays occupied and an upgrade cannot extend the
+lapsed lease. Until expiry, unavailable, suspended and exhausted reservations
+still count against capacity. Torii omits `inrou_placement` when no slots are
+reserved. Only `inrou_readiness` reports whether the revision can serve.
 
 - `iroha soracloud service deploy`
   - validates a single `SoraDeploymentBundleV1` locally and submits it to
@@ -297,12 +397,38 @@ is last.
     `workspace_scripts`, root `hostname`, the frontend publish projection, the
     top-level app `routes` split, one manifest-derived service entry per app
     service, authoritative status, and exact live-verification results
+  - retains the submission receipt and exits unsuccessfully if Torii reports
+    a different app manifest (`revision_unconfirmed`) or the committed app
+    still lacks healthy replicas (`committed_pending_readiness`). Inspect
+    `app status` before retrying. Live route checks run only after the
+    committed app and all Inrou revisions match and report ready.
+- `iroha soracloud wait --receipt /private/release.json --torii-url URL --timeout-secs 120`
+  - For an Inrou `service deploy`, `service upgrade`, or `app release`, add
+    `--receipt-out /private/release.json` to the original command. Use a new
+    absolute file in an existing owner-only directory. The CLI saves the
+    publisher-signed network, transaction and expected revisions after commit
+    and before the first follow-up status read.
+  - With the same network, authority and signing key, `wait` issues only
+    authenticated status GETs. It retries absent or stale snapshots until
+    the app manifest (if present) and every Inrou version, manifest hash,
+    process generation and replica count match the receipt and every desired
+    replica reports healthy. It performs no live route probe.
+  - One deadline covers all polls (default 120 seconds, range 1–3600).
+    On timeout the CLI prints the transaction and last observations with
+    missing replica counts, returns nonzero and leaves the receipt available
+    for another `wait`. Counts remain unknown for unconfirmed revisions.
+    Malformed status and authentication failures stop the command.
 - `iroha soracloud service status`
   - accepts `--service-name` directly or resolves the filter from
     `--container` plus `--service`
   - queries authoritative service state from `GET /v1/soracloud/status`
   - projects typed `schema_version`, service counts, and service summaries while
     preserving the raw Torii payload
+  - reports `inrou_readiness` for the current Inrou revision. The CLI checks
+    its service version, both manifest hashes, process generation and replica
+    count. `ready` requires a healthy runtime report for every desired replica.
+    Direct deploy and upgrade return `response.deployment_status` as
+    `revision_unconfirmed`, `committed_pending_readiness`, or `ready`.
   - when driven by `--container` plus `--service`, also keeps the same local
     route and workspace-script projection that `plan` reports
 - `iroha soracloud service config-*` and `iroha soracloud service secret-*`
@@ -354,6 +480,9 @@ is last.
     ownership, and the matched Torii control-plane status when present
   - keeps missing manifest services visible instead of dropping them from the
     app-scoped output
+  - marks the report blocked while an Inrou service is absent, its revision
+    differs from the committed app, or any of its replicas lacks a matching
+    healthy report. The local `app doctor` only checks workspace inputs.
 
 ## Hosted Service Lease Volumes
 
@@ -413,9 +542,24 @@ materialization has a separate non-zero byte bound, defaulting to 4 GiB with a
 16 GiB production ceiling; it is not charged to the hosted workload's writable
 storage budget. Taira uses a 1600 MiB guest-stage bound for its normalized
 1536 MiB rootfs plus the pinned kernel and initrd. Its canonical writable
-allowance separately accounts for the 1536 MiB root lease, 16 MiB temporary
-filesystem and 64 MiB shared app-data lease: 1552 MiB host-local and 1616 MiB
-total writable storage. These values come from `iroha_config::parameters::defaults::taira`.
+allowance covers a 1536 MiB root lease, a 16 MiB temporary filesystem and
+64 MiB of replica-private application data, or 1616 MiB total per replica.
+These values come from `iroha_config::parameters::defaults::taira`.
+
+Normal startup checks the local preseed and KVM probe before consensus. A
+failed hosting prerequisite fences Inrou until restart. On Linux the
+validator can continue only after the supervisor locks the configured slot,
+proves no worker cgroup remains and confirms the dedicated identity is vacant.
+The runtime requests host withdrawal and placement reconciliation and withholds
+local replicas even while stale assignments remain committed. Invalid runtime
+configuration, uncertain worker custody and failed signer qualification still
+prevent normal startup. Hosting on Linux still requires a root supervisor.
+If the guest preseed passes but the assigned application fails preseed
+verification during initial reconciliation, startup verifies worker absence,
+fences hosting and retries once without local Inrou workloads. Independent
+IVM failures still abort startup. A fenced host recovers unreported usage
+from its durable counters and submits a terminal report only after the exact
+on-chain assignment loses eligibility, even if the service version is unchanged.
 
 When an Inrou application bundle is already cached, the runtime checks its
 length against the cache budget and the current operator-preseed manifests.
@@ -474,13 +618,48 @@ cgroup membership, and endpoint before traffic. QMP and the broker receive no
 traffic before attestation. Pre-existing firewall ownership state fails closed
 for explicit operator cleanup.
 
+The bridge durably charges response bytes, including HTTP health probes, before
+writing them. A reporter can have at most 1 GiB outstanding above its
+committed checkpoint. The host also caps this window by its unused
+[fixed share of the reporting epoch](manifest_schemas.md#hosted-service-reporting-epochs).
+The allocation reserves runtime and storage to expiry. Hosts reading
+different committed heights cannot borrow each other's traffic allowance.
+Each slot shares its window across open sessions and replacement revisions on
+the same host. The host subtracts the uncommitted bytes of every stopped local
+reporter for that service, lease, epoch and slot, including after restart.
+Submitting a terminal report does not free the bytes until it commits.
+With no capacity left for the initial health response the host defers launch.
+A reservation beyond the current window closes the session before it
+can write the reserved bytes. Only a new committed checkpoint or higher
+authorized quota can restore capacity. The daemon retains each admitted reporter's
+local counter through revision changes until its lease or reporting epoch
+retires. This lets rollback reopen the exact finalized counter. When an
+upgrade occurs during downtime, the checked host submits any outstanding
+terminal report for its former revision before discarding that counter.
+An exhausted slot cannot serve traffic or count toward readiness. A different
+custodian cannot open a checkpoint while a prior owner's checkpoint remains
+open. The quota is an upper bound on accepted reports and metered bridge
+traffic. It does not independently attest a host's traffic measurements.
+Guest-initiated external networking remains disabled.
+
 The dedicated cgroup-v2 subtree applies exact CPU, memory, swap, pids, and I/O
 limits including bounded QEMU overhead. Its launch barrier verifies a private
 token and exact procfs/cgroup membership before exec. Startup, QMP, bridge,
 shutdown, and cleanup all use bounded deadlines.
 
-To qualify a deployment, prepare verified native-ISA Debian guest assets and
-run the ignored privileged smoke on the target Linux/KVM host:
+The portable smoke checks guest preparation, root disk custody and reuse of
+lease disks. It then requests the ignored guest boot and HTTP health test.
+All four tests live in `irohad_lib`. The runner requires a passing result
+for each exact test name.
+
+**Guest boot remains blocked.** The Rust test harness cannot arm the
+first-instruction self-exec dispatcher required by the Linux supervisor.
+Only the root-custodied stock `iroha3d` or `iroha3d_taira` can do that.
+The full profile must stay unsuccessful until a stock daemon demonstrates
+the guest boot, health response, resource limits and worker shutdown.
+For a separate diagnostic on an existing disposable four-validator Taira
+devnet, `python3 scripts/taira_devnet.py check` revalidates the retained
+restart record and current routed guest identities.
 
 Preparation requires Python and e2fsprogs. The preparer checks Debian's HTTPS
 `SHA512SUMS` against the repository pin for the selected architecture and
@@ -511,32 +690,28 @@ All-zero chunks can occupy holes in the new disk. Its logical length still
 counts in full against the lease. The runtime syncs the validated staging
 file before renaming it into place and then syncs the parent directory.
 The sandbox never needs the host base-image path, and startup never gives root
-`qemu-img` a guest-mutated root image to parse. Every root and non-root lease
-volume is an exact-size persistent raw block device for one replica only; no
-disk image is shared or multi-attached between replica slots. Each
-replica-private disk has a root-private authenticated sidecar binding its
-service, revision, bundle, volume kind/path/size, storage class, authoritative
-generation, filesystem, and deterministic ext4 UUID.
+`qemu-img` a guest-mutated root image to parse. Each root remains bound to the
+signed revision, bundle and guest image. A non-root disk's sidecar and ext4
+UUID bind the service, lease start, replica, placement incarnation, validator,
+peer, guest ISA, volume name, kind, path, capacity, storage class, generation
+and filesystem. The supervisor refuses to launch over a service's existing
+revision-private `revisions` directory. Preserve those files for explicit
+operator recovery. The runtime cannot reconcile divergent revision data.
 
-For a new lease disk, the supervisor runs root-custodied standard-path `mke2fs`
-against an exclusive staging file with an empty `mke2fs.conf` and the exact V1
-feature, 4-KiB block, 256-byte inode, inode-count, block-group, flex-group,
-16-MiB journal, label, and logical-volume-derived UUID profile. Lease sizes are
-positive multiples of one 128-MiB block group. The supervisor validates that
-complete static superblock contract, syncs the file, and only then atomically
-publishes `lease.raw`. An existing published disk must retain the exact size,
-UUID, geometry, and feature masks; the only additional incompatible feature
-accepted is ext4's dynamic journal-recovery bit. The supervisor never
-reformats it.
+For new data disks the supervisor syncs a sparse file of the exact declared
+size and atomically publishes `lease.raw` beside the pending binding. During
+initialization the guest probes the device with `blkid -p`. It accepts an
+existing filesystem only with the expected ext4 type and UUID and runs
+`mkfs.ext4` only on probe status 2 while initialization is pending. Once
+initialized, the guest always requires the exact filesystem identity.
 
 PID 1 owns one mandatory hardened `.mount` unit per volume; preparation never
 mounts storage and has no `CAP_SYS_ADMIN`. A bound oneshot attester verifies the
 exact device, target, filesystem, UUID, options, owner, mode, and a fresh
-create/fsync/remove probe before the tenant unit may start. Guest cloud-init
-verifies the filesystem type before mounting it and never runs a formatter.
+create/fsync/remove probe before the tenant unit may start.
 Missing or lost mounts stop the tenant unit, and a separate initialized marker
 is committed only after the mounted guest has passed its health check. Every
-signature, sidecar, geometry, or generation mismatch fails closed without
+signature, sidecar, disk size, or generation mismatch fails closed without
 destructive reinitialization. Tenant stdout/stderr and the QEMU serial console
 are disabled, core dumps are prohibited, and undeclared service scratch state
 is a private tmpfs; persistent state must use declared lease volumes. The
@@ -546,16 +721,44 @@ Inrou V1 accepts only `Isolated` networking. `Open` and `Allowlist` are
 rejected until kernel-owned counters can meter every guest byte; no unmetered
 QEMU `guestfwd` path is built.
 
-Focused validation includes:
+### Readiness checks
 
-- `inrou_v1_backend_and_capacity_are_unconditional_runtime_facts`
+`scripts/ci/run_soracloud_production_readiness.sh --profile focused`
+requires a passing test for every requested filter in every selected
+Cargo target. A missing or wholly ignored selection fails the gate.
+The runner builds `sorafs-node` from the locked workspace, takes its exact
+executable path from Cargo and explicitly runs the CLI preseed interoperability
+test against it. The full and load profiles require real network startup
+for their four-peer tests. A sandbox socket restriction fails those tests.
+Local runs build the locked `iroha3d` and `iroha` programs and use the
+paths Cargo reported. If release inputs are present, the network resolver
+authenticates the selected programs and rejects incomplete release inputs.
+On non-Linux systems the full profile records guest boot as blocked before
+requesting any guest downloads.
+
+The focused worker checks include the following regressions.
+
+- `inrou_v1_hosted_capacity_is_an_unconditional_runtime_fact`
+- `inrou_failed_preflight_fences_still_assigned_host_and_submits_withdrawal`
+- `inrou_lease_storage_refuses_to_shadow_revision_private_disks`
+- `ensure_inrou_portable_lease_disks_create_reusable_raw_images`
+- `hosted_http_readiness_requires_guest_health_even_with_a_live_listener`
+- `inrou_bridge_caps_unconfirmed_egress_across_restart_until_commit`
+- `durable_inrou_egress_restart_finalizes_a_replaced_revision_with_its_last_precharge`
+- `build_inrou_user_data_never_formats_existing_portable_block_mounts`
+- `ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy`
+
+Linux additionally runs the following isolation checks. Other hosts report
+this step as skipped. Native Linux/AArch64 KVM qualification and a live
+four-replica canary require separate evidence.
+
+- `inrou_stock_self_exec_custody_predicate_is_exact`
+- `inrou_external_test_wrapper_cannot_arm_stock_self_exec`
 - `bubblewrap_surface_unshares_every_mandatory_namespace`
 - `private_network_table_accepts_only_loopback`
-- `launch_barrier_blocks_exec_and_rejects_cgroup_drift`
+- `launch_barrier_refuses_release_before_child_spawn`
+- `anonymous_launch_barrier_requires_exact_gate_and_ack_tokens`
 - `inrou_owner_firewall_setup_drains_preexisting_public_connections`
-- `build_inrou_user_data_never_formats_existing_portable_block_mounts`
-- `ensure_inrou_portable_lease_disks_create_reusable_raw_images`
-- `ensure_inrou_portable_root_disk_is_a_standalone_authenticated_copy`
 
 ## Hosted-Service Workflow
 

@@ -36,6 +36,29 @@ struct Progress {
     pulse: Option<NativeFinalityAtHeightV1>,
 }
 
+/// Original public directory owners for isolated native replay. Never share
+/// the live inbox's mutable cursor, request hints, staged proposals or custody.
+pub(in crate::sumeragi) struct ReplaySources {
+    input: PrivateDirectory,
+    archive: PrivateDirectory,
+}
+
+impl ReplaySources {
+    pub(in crate::sumeragi) fn capture(state: &State) -> io::Result<Option<Self>> {
+        let Some(inbox) = state.pq_beacon_staging.inbox.get() else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            input: inbox.input.retain()?,
+            archive: inbox.archive.retain()?,
+        }))
+    }
+
+    pub(in crate::sumeragi) fn attach(&self, destination: &State) -> io::Result<()> {
+        destination.attach_pq_beacon_replay(self.input.retain()?, self.archive.retain()?)
+    }
+}
+
 fn unavailable() -> io::Error {
     io::Error::new(
         io::ErrorKind::WouldBlock,
@@ -181,8 +204,8 @@ impl State {
             .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "PQ inbox already attached"))
     }
 
-    /// Called before building a control and independently for an authenticated
-    /// proposal, including cold replay where no local proposer is running.
+    /// Called before building a control, by the live worker after an applied
+    /// opening, and independently for authenticated proposals during replay.
     pub(crate) fn drive_pq_inbox(
         &self,
         instance: [u8; 32],

@@ -15,6 +15,18 @@ func testFeePaymentObject(_ intent: FeePaymentIntent) -> [String: Any] {
     return try! JSONSerialization.jsonObject(with: data) as! [String: Any]
 }
 
+func pipelineStatusAbsenceResponse(for request: URLRequest, hash: String) -> (HTTPURLResponse, Data) {
+    let response = HTTPURLResponse(
+        url: request.url!, statusCode: 404, httpVersion: nil,
+        headerFields: ["Content-Type": "application/json"]
+    )!
+    let body = """
+    {"code":"pipeline_transaction_status_not_found","message":"No transaction status is available for the exact requested hash and scope.",
+     "details":{"pipeline_transaction_status_not_found":{"hash":"\(hash)","scope":"global"}}}
+    """
+    return (response, Data(body.utf8))
+}
+
 /// Deterministic stand-in for the exact Norito body encoder supplied by an app.
 /// Receipt-verifier tests separately pin the protocol domain and hash marker.
 func encodeTestCanonicalOnboardingBody(
@@ -251,7 +263,22 @@ final class ToriiClientTests: XCTestCase {
     }()
 
     private static let pipelineHash = String(repeating: "d", count: 64)
-    private static let pipelineHashLiteral = "hash:\(pipelineHash.uppercased())#F071"
+    private static let pipelineHashLiteral = "hash:" + pipelineHash.uppercased() + "#F071"
+
+    private static let receiptSigner = "ed0120D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A"
+    private static let receiptSignature = String(repeating: "AB", count: 64)
+
+    private static func transactionHeaders(_ hash: String) -> [String: String] {
+        ["Content-Type": "application/json", "x-iroha-entrypoint-hash": hash,
+         "x-iroha-signed-transaction-hash": hash]
+    }
+
+    private static func transactionReceipt(_ hash: String) throws -> Data {
+        let literal = try XCTUnwrap(ToriiCanonicalHashLiteral.literal(fromNormalizedHex: hash))
+        return Data("""
+        {"payload":{"entrypoint_hash":"\(literal)","signed_transaction_hash":"\(literal)","submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
+        """.utf8)
+    }
     private let canonicalSigningSeed = Data(repeating: 0x41, count: 32)
     private let onboardingToken = String(repeating: "T", count: 32)
     private let encodedRoseAssetID = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
@@ -692,7 +719,7 @@ final class ToriiClientTests: XCTestCase {
         return canonicalHex
     }
 
-    private func makeSignedIdentifierReceiptPayload(policyId: String = "phone#retail",
+    private func makeSignedIdentifierReceiptPayload(policyId: String = "email#retail",
                                                     accountId: String,
                                                     opaqueId: String,
                                                     receiptHash: String,
@@ -834,24 +861,15 @@ final class ToriiClientTests: XCTestCase {
 
     private func signedIdentifierReceiptFixture(
         payload: ToriiIdentifierResolutionPayload,
-        canonicalPayloadBytes: Data? = nil
+        canonicalPayloadBytes: Data? = nil,
+        signer: MlDsaKeypair? = nil
     ) throws -> (resolverPublicKey: String, signatureHex: String) {
-        let privateKey = Curve25519.Signing.PrivateKey()
-        let multihash = CanonicalNorito.publicKeyMultihash(
-            algorithm: .ed25519,
-            payload: privateKey.publicKey.rawRepresentation
-        )
-        let payloadBytes: Data
-        if let canonicalPayloadBytes {
-            payloadBytes = canonicalPayloadBytes
-        } else {
-            payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
-        }
-        var digest = Blake2b.hash256(payloadBytes)
-        digest[digest.count - 1] |= 0x01
-        let signature = try privateKey.signature(for: digest)
+        let keypair = try signer ?? MlDsaKeypair.generate(suite: .mlDsa87)
+        let multihash = CanonicalNorito.publicKeyMultihash(algorithm: .mlDsa87, payload: keypair.publicKey)
+        let payloadBytes = try canonicalPayloadBytes ?? ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
+        let signature = try keypair.sign(message: Data("iroha.identifier.resolution.v1\0".utf8) + payloadBytes)
         return (
-            resolverPublicKey: "ed25519:\(multihash)",
+            resolverPublicKey: "ml-dsa-87:\(multihash)",
             signatureHex: signature.hexUppercased()
         )
     }
@@ -993,22 +1011,22 @@ final class ToriiClientTests: XCTestCase {
     }
 
     private func identifierPolicy(
-        policyId: String = "phone#retail",
+        policyId: String = "email#retail",
         owner: String,
         resolverPublicKey: String,
         active: Bool = true,
-        backend: String = "bfv-affine-v1"
+        backend: String = "hkdf-sha3-512-prf-v1"
     ) -> ToriiIdentifierPolicySummary {
         ToriiIdentifierPolicySummary(
             policyId: policyId,
             programId: "identifier_lookup_retail",
             owner: owner,
             active: active,
-            normalization: .phoneE164,
+            normalization: .emailAddress,
             resolverPublicKey: resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
+            outputOpeningPublicKey: resolverPublicKey,
             backend: backend,
-            inputEncryption: "bfv-v1",
+            inputEncryption: nil,
             inputEncryptionPublicParameters: nil,
             inputEncryptionPublicParametersDecoded: nil,
             ramFheProfile: nil,
@@ -2349,22 +2367,7 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(receipt?.resolvedAtMs, 42)
         XCTAssertEqual(receipt?.expiresAtMs, 142)
         XCTAssertEqual(receipt?.backend, "hkdf-sha3-512-prf-v1")
-        let policy = ToriiIdentifierPolicySummary(
-            policyId: "email#retail",
-            programId: "identifier_lookup_retail",
-            owner: accountId,
-            active: true,
-            normalization: .phoneE164,
-            resolverPublicKey: signed.resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
-            backend: "hkdf-sha3-512-prf-v1",
-            inputEncryption: "bfv-v1",
-            inputEncryptionPublicParameters: nil,
-            inputEncryptionPublicParametersDecoded: nil,
-            ramFheProfile: nil,
-            proofVerifier: nil,
-            note: nil
-        )
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: signed.resolverPublicKey)
         XCTAssertEqual(try receipt?.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical), true)
     }
 
@@ -2501,30 +2504,17 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1",
+            backend: "hkdf-sha3-512-prf-v1",
             openingSignatureHex: "fafbfc"
         )
-        let currentSigned = try signedIdentifierReceiptFixture(payload: payload)
+        let signer = try MlDsaKeypair.generate(suite: .mlDsa87)
+        let currentSigned = try signedIdentifierReceiptFixture(payload: payload, signer: signer)
         let legacySigned = try signedIdentifierReceiptFixture(
             payload: payload,
-            canonicalPayloadBytes: payloadBytesWithLegacyFlatOpeningSignature(payload)
+            canonicalPayloadBytes: payloadBytesWithLegacyFlatOpeningSignature(payload),
+            signer: signer
         )
-        let policy = ToriiIdentifierPolicySummary(
-            policyId: "phone#retail",
-            programId: "identifier_lookup_retail",
-            owner: accountId,
-            active: true,
-            normalization: .phoneE164,
-            resolverPublicKey: currentSigned.resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
-            backend: "bfv-affine-v1",
-            inputEncryption: "bfv-v1",
-            inputEncryptionPublicParameters: nil,
-            inputEncryptionPublicParametersDecoded: nil,
-            ramFheProfile: nil,
-            proofVerifier: nil,
-            note: nil
-        )
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: currentSigned.resolverPublicKey)
         let currentReceipt = try JSONDecoder().decode(
             ToriiIdentifierResolutionReceipt.self,
             from: Data(try identifierReceiptJSON(
@@ -2551,7 +2541,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1",
+            backend: "hkdf-sha3-512-prf-v1",
             openingSignatureHex: String(repeating: "fa", count: 64)
         )
         let mutatedPayload = makeSignedIdentifierReceiptPayload(
@@ -2559,26 +2549,11 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1",
+            backend: "hkdf-sha3-512-prf-v1",
             openingSignatureHex: String(repeating: "fb", count: 64)
         )
         let signed = try signedIdentifierReceiptFixture(payload: originalPayload)
-        let policy = ToriiIdentifierPolicySummary(
-            policyId: "phone#retail",
-            programId: "identifier_lookup_retail",
-            owner: accountId,
-            active: true,
-            normalization: .phoneE164,
-            resolverPublicKey: signed.resolverPublicKey,
-            outputOpeningPublicKey: "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE",
-            backend: "bfv-affine-v1",
-            inputEncryption: "bfv-v1",
-            inputEncryptionPublicParameters: nil,
-            inputEncryptionPublicParametersDecoded: nil,
-            ramFheProfile: nil,
-            proofVerifier: nil,
-            note: nil
-        )
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: signed.resolverPublicKey)
         let originalReceipt = try JSONDecoder().decode(
             ToriiIdentifierResolutionReceipt.self,
             from: Data(try identifierReceiptJSON(
@@ -2605,14 +2580,14 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let mutatedPayload = makeSignedIdentifierReceiptPayload(
             accountId: accountId,
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "25",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: originalPayload)
         let policy = identifierPolicy(
@@ -2639,7 +2614,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let params = MlDsaSuite.mlDsa65.parameters()
         let publicKey = Data(repeating: 0xA5, count: params.publicKeyLength)
@@ -2687,7 +2662,7 @@ final class ToriiClientTests: XCTestCase {
         }
     }
 
-    func testIdentifierReceiptVerifierPinsEachMlDsaProtocolSuite() throws {
+    func testIdentifierReceiptVerifierRequiresMlDsa87AndTheCompleteResolutionMessage() throws {
         try requireNativeTestCapability(
             NoritoNativeBridge.shared.mldsaSupported,
             "ML-DSA bridge is unavailable in this environment."
@@ -2698,11 +2673,10 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
-        var message = Blake2b.hash256(payloadBytes)
-        message[message.count - 1] |= 0x01
+        let message = Data("iroha.identifier.resolution.v1\0".utf8) + payloadBytes
 
         for suite in MlDsaSuite.allCases {
             let keypair = try MlDsaKeypair.generate(suite: suite)
@@ -2714,33 +2688,52 @@ final class ToriiClientTests: XCTestCase {
                     let policy = identifierPolicy(owner: accountId, resolverPublicKey: resolverPublicKey)
                     XCTAssertEqual(
                         try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical),
-                        suite == expectedSuite,
-                        "signature, key and resolver suite must agree"
+                        suite == .mlDsa87 && expectedSuite == .mlDsa87,
+                        "only ML-DSA-87 resolver signatures are admissible"
                     )
                 }
             }
         }
+        let signer = try MlDsaKeypair.generate(suite: .mlDsa87)
+        let key = CanonicalNorito.publicKeyMultihash(algorithm: .mlDsa87, payload: signer.publicKey)
+        let policy = identifierPolicy(owner: accountId, resolverPublicKey: key)
+        var prehash = Blake2b.hash256(payloadBytes)
+        prehash[prehash.count - 1] |= 0x01
+        for invalid in [prehash, payloadBytes, Data("iroha.ram_lfe.execution.v1\0".utf8) + payloadBytes] {
+            let signature = try signer.sign(message: invalid)
+            let receipt = try identifierReceipt(payload: payload, signatureHex: signature.hexUppercased())
+            XCTAssertFalse(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical))
+        }
+        let short = try identifierReceipt(payload: payload, signatureHex: String(
+            repeating: "11", count: MlDsaSuite.mlDsa87.parameters().signatureLength - 1
+        ))
+        XCTAssertFalse(try short.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical))
     }
 
-    func testIdentifierReceiptRejectsMalformedEd25519AttestationRBeforeCryptoKit() throws {
+    func testIdentifierReceiptRejectsValidAndMalformedEd25519Attestations() throws {
         let accountId = try canonicalOwnerLiteral()
         let payload = makeSignedIdentifierReceiptPayload(
             accountId: accountId,
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
-        let signed = try signedIdentifierReceiptFixture(payload: payload)
+        let key = Curve25519.Signing.PrivateKey()
+        let multihash = CanonicalNorito.publicKeyMultihash(algorithm: .ed25519, payload: key.publicKey.rawRepresentation)
+        let bytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(payload)
+        let message = Data("iroha.identifier.resolution.v1\0".utf8) + bytes
+        let signed = try key.signature(for: message)
+        XCTAssertTrue(key.publicKey.isValidSignature(signed, for: message))
         let policy = identifierPolicy(
             owner: accountId,
-            resolverPublicKey: signed.resolverPublicKey
+            resolverPublicKey: multihash
         )
         let validReceipt = try identifierReceipt(
             payload: payload,
-            signatureHex: signed.signatureHex
+            signatureHex: signed.hexUppercased()
         )
-        XCTAssertEqual(try validReceipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical), true)
+        XCTAssertEqual(try validReceipt.verifyResolverAttestation(using: policy, intendedNetworkId: TestNetworkIds.canonical), false)
 
         let smallOrderR = Data([
             0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -2759,7 +2752,7 @@ final class ToriiClientTests: XCTestCase {
             ("small-order", smallOrderR),
             ("noncanonical", noncanonicalR),
         ] {
-            var signature = try XCTUnwrap(Data(hexString: signed.signatureHex))
+            var signature = signed
             signature.replaceSubrange(0..<replacementR.count, with: replacementR)
             let receipt = try identifierReceipt(
                 payload: payload,
@@ -2777,14 +2770,14 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let mutatedPayload = makeSignedIdentifierReceiptPayload(
             accountId: accountId,
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))37",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: originalPayload)
         let policy = identifierPolicy(
@@ -2811,12 +2804,12 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let receipt = try identifierReceipt(payload: payload, signatureHex: signed.signatureHex)
         let policy = identifierPolicy(
-            policyId: "email#retail",
+            policyId: "phone#retail",
             owner: accountId,
             resolverPublicKey: signed.resolverPublicKey
         )
@@ -2837,7 +2830,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let otherSigned = try signedIdentifierReceiptFixture(payload: payload)
@@ -2863,7 +2856,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let receipt = try identifierReceipt(payload: payload, signatureHex: signed.signatureHex)
@@ -2893,7 +2886,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let multihash = try XCTUnwrap(signed.resolverPublicKey.split(separator: ":").last)
@@ -2928,7 +2921,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let receipt = try identifierReceipt(payload: payload, signatureHex: signed.signatureHex)
@@ -2981,7 +2974,7 @@ final class ToriiClientTests: XCTestCase {
             opaqueId: "opaque:\(String(repeating: "11", count: 32))",
             receiptHash: String(repeating: "22", count: 31) + "23",
             uaid: "uaid:\(String(repeating: "33", count: 31))35",
-            backend: "bfv-affine-v1"
+            backend: "hkdf-sha3-512-prf-v1"
         )
         let signed = try signedIdentifierReceiptFixture(payload: payload)
         let multihash = try XCTUnwrap(signed.resolverPublicKey.split(separator: ":").last)
@@ -3727,7 +3720,16 @@ final class ToriiClientTests: XCTestCase {
 
         let payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload)
         XCTAssertEqual(sha256Hex(payloadBytes), try string(fixture, "canonical_payload_sha256"))
-        XCTAssertEqual(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId), true)
+        // This BFV/Ed25519 vector remains a codec diagnostic only.
+        let diagnosticKey = try ToriiIdentifierReceiptVerifier.parsePublicKey(policy.resolverPublicKey)
+        var diagnosticDigest = Blake2b.hash256(payloadBytes)
+        diagnosticDigest[diagnosticDigest.count - 1] |= 0x01
+        XCTAssertEqual(diagnosticDigest, Data(hexString: try string(fixture, "iroha_prehash_hex")))
+        XCTAssertTrue(try ToriiIdentifierReceiptVerifier.verify(
+            algorithm: diagnosticKey.algorithm, publicKey: diagnosticKey.publicKey, message: diagnosticDigest,
+            signature: XCTUnwrap(Data(hexString: XCTUnwrap(receipt.attestation.signature)))
+        ))
+        XCTAssertFalse(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId))
 
         for vector in try objectArray(fixture, "attestation_vectors") {
             let name = try string(vector, "name")
@@ -4105,7 +4107,7 @@ final class ToriiClientTests: XCTestCase {
         let payloadBytes = try ToriiIdentifierReceiptCanonicalEncoder.encodePayload(receipt.payload)
         XCTAssertFalse(payloadBytes.isEmpty)
         XCTAssertEqual(sha256Hex(payloadBytes), try string(fixture, "canonical_payload_sha256"))
-        XCTAssertTrue(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId))
+        XCTAssertFalse(try receipt.verifyResolverAttestation(using: policy, intendedNetworkId: intendedNetworkId))
         let legacySignatureReceipt = try identifierReceipt(
             payload: receipt.payload,
             signatureHex: "4B26BF33F721C551C13F102D4D7F483CB8DD8A13FD6BF4ED26C845E2B69D5D0124B8CFA05493772F6748A42408EEE4542C470B284AB87F686B423F9DF87C8D00"
@@ -4840,7 +4842,8 @@ final class ToriiClientTests: XCTestCase {
 
     @available(iOS 15.0, macOS 12.0, *)
     func testSubmitTransactionAsync() async throws {
-        let transaction = try canonicalSignedPipelineTransaction()
+        let envelope = try tcMakePipelineEnvelope(marker: 0x11)
+        let transaction = envelope.norito
         StubURLProtocol.handler = { request in
             switch request.url?.path {
             case "/v1/node/capabilities":
@@ -4857,11 +4860,8 @@ final class ToriiClientTests: XCTestCase {
                 let response = HTTPURLResponse(url: request.url!,
                                                statusCode: 202,
                                                httpVersion: nil,
-                                               headerFields: ["Content-Type": "application/json"])!
-                let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"signer"},"signature":"deadbeef"}
-                """.data(using: .utf8)!
-                return (response, body)
+                                               headerFields: Self.transactionHeaders(envelope.hashHex))!
+                return (response, try Self.transactionReceipt(envelope.hashHex))
             default:
                 XCTFail("unexpected request: \(request.url?.path ?? "")")
                 let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
@@ -4870,11 +4870,11 @@ final class ToriiClientTests: XCTestCase {
         }
 
         let payload = try await makeClient().submitTransaction(data: transaction)
-        XCTAssertEqual(payload?.hash, Self.pipelineHash)
+        XCTAssertEqual(payload?.hash, envelope.hashHex)
         XCTAssertEqual(payload?.payload.submittedAtMs, 1)
         XCTAssertEqual(payload?.payload.submittedAtHeight, 2)
-        XCTAssertEqual(payload?.payload.signer, "signer")
-        XCTAssertEqual(payload?.signature, "deadbeef")
+        XCTAssertEqual(payload?.payload.signer, Self.receiptSigner)
+        XCTAssertEqual(payload?.signature, Self.receiptSignature)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -4957,40 +4957,135 @@ final class ToriiClientTests: XCTestCase {
         }
     }
 
-    func testSubmitTransactionResponseDecodesNoritoReceiptHashes() throws {
-        // Hash and checksum from a local Torii HTTP 202 receipt decoded by NoritoBridge.
-        let hash = "765c0e84b209aae1806f7c20042a856c6fe19b5fdffe8c492f666b2936dbc7ad"
-        let literal = "hash:\(hash.uppercased())#ACB2"
-        let body = """
-        {"payload":{"entrypoint_hash":"\(literal)","signed_transaction_hash":"\(literal)",
-        "submitted_at_ms":1797401888068,"submitted_at_height":3,"signer":"node"},"signature":"sig"}
-        """
-        let receipt = try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: Data(body.utf8))
-        XCTAssertEqual(receipt.hash, hash)
-        XCTAssertEqual(receipt.payload.signedTransactionHash, hash)
+    func testSharedRustTransactionReceiptMatchesSignedIntent() throws {
+        struct Fixture: Decodable {
+            let signed_transaction_versioned_hex: String
+            let signed_transaction_hash_hex: String
+            let receipt: ToriiSubmitTransactionResponse
+            let receipt_norito_base64: String
+        }
+        let fixtures = repositoryRootURL().appendingPathComponent("fixtures/sdk")
+        let fixture = try JSONDecoder().decode(Fixture.self, from: Data(
+            contentsOf: fixtures.appendingPathComponent("transaction_submission_receipt_v1.json")
+        ))
+        let wire = try XCTUnwrap(Data(hexString: fixture.signed_transaction_versioned_hex))
+        XCTAssertEqual(try ToriiClient.externalIntentHash(canonicalV1: wire), fixture.signed_transaction_hash_hex)
+        XCTAssertEqual(fixture.receipt.hash, fixture.signed_transaction_hash_hex)
+        XCTAssertEqual(fixture.receipt.payload.signedTransactionHash, fixture.signed_transaction_hash_hex)
+
+        #if canImport(Darwin)
+        let norito = try XCTUnwrap(Data(base64Encoded: fixture.receipt_norito_base64))
+        let json = try XCTUnwrap(NoritoNativeBridge.shared.decodeTransactionReceipt(norito))
+        let bridged = try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: Data(json.utf8))
+        XCTAssertEqual(bridged.hash, fixture.receipt.hash)
+        XCTAssertEqual(bridged.payload.signedTransactionHash, fixture.receipt.payload.signedTransactionHash)
+        XCTAssertEqual(bridged.payload.signer, fixture.receipt.payload.signer)
+        XCTAssertEqual(bridged.signature, fixture.receipt.signature)
+        #endif
     }
 
-    func testSubmitTransactionResponseRejectsMalformedNoritoHashes() throws {
-        let hex = "765C0E84B209AAE1806F7C20042A856C6FE19B5FDFFE8C492F666B2936DBC7AD"
-        let valid = Self.pipelineHashLiteral
-        let invalidHashes = [
-            "hash:\(hex)#ACB3", "hash:\(hex)#acb2", "hash:\(hex)", hex, hex.lowercased(),
-            // Correct checksums isolate the case and typed-hash marker checks.
-            "hash:\(hex.lowercased())#50BD", "hash:\(String(repeating: "D", count: 63))C#8096",
+    @available(iOS 15.0, macOS 12.0, *)
+    func testSubmissionBindsPersistedEnvelopeHashBeforeDispatch() async throws {
+        struct Wire: Decodable {
+            let signed_transaction_versioned_hex: String
+            let signed_transaction_hash_hex: String
+        }
+        struct Nexus: Decodable { let expected: Wire }
+        let fixtures = repositoryRootURL().appendingPathComponent("fixtures/sdk")
+        let ed25519 = try JSONDecoder().decode(Wire.self, from: Data(
+            contentsOf: fixtures.appendingPathComponent("transaction_submission_receipt_v1.json")
+        ))
+        let mlDsa = try JSONDecoder().decode(Nexus.self, from: Data(
+            contentsOf: fixtures.appendingPathComponent("nexus_connect_transfer_ml_dsa_v1.json")
+        )).expected
+        let client = makeClient()
+        let sdk = IrohaSDK(toriiClient: client)
+        StubURLProtocol.handler = { _ in
+            XCTFail("Mismatched transaction hash reached HTTP dispatch")
+            throw URLError(.badURL)
+        }
+        for fixture in [ed25519, mlDsa] {
+            let wire = try XCTUnwrap(Data(hexString: fixture.signed_transaction_versioned_hex))
+            var hash = try XCTUnwrap(Data(hexString: fixture.signed_transaction_hash_hex))
+            let envelope = SignedTransactionEnvelope(
+                norito: wire, signedTransaction: Data(wire.dropFirst()), payload: nil, transactionHash: hash
+            )
+            try envelope.validateSubmissionHash()
+
+            hash[0] ^= 1 // Keep the typed hash marker intact.
+            let stale = SignedTransactionEnvelope(
+                norito: wire, signedTransaction: envelope.signedTransaction, payload: nil, transactionHash: hash
+            )
+            let reopened = try JSONDecoder().decode(SignedTransactionEnvelope.self, from: JSONEncoder().encode(stale))
+            do {
+                _ = try await sdk.submitAndWait(envelope: reopened)
+                XCTFail("SDK submitted an envelope with a stale polling key")
+            } catch ToriiClientError.invalidPayload(let message) {
+                XCTAssertTrue(message.contains("envelope hash"))
+            }
+            do {
+                _ = try await client.submitNexusTransaction(reopened)
+                XCTFail("Nexus submitted an envelope with a stale polling key")
+            } catch ToriiClientError.invalidPayload(let message) {
+                XCTAssertTrue(message.contains("envelope hash"))
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testSubmitTransactionBindsEmptyAcknowledgementAndReceiptToLocalHash() async throws {
+        let envelope = try tcMakePipelineEnvelope(marker: 0x11)
+        let hash = envelope.hashHex
+        let valid = Self.transactionHeaders(hash)
+        let signed = "x-iroha-signed-transaction-hash"
+        let entrypoint = "x-iroha-entrypoint-hash"
+        let receipt = try Self.transactionReceipt(hash)
+        let duplicate = Data(#"{"payload":{},"#.utf8) + receipt.dropFirst()
+        let cases: [([String: String], Data)] = [
+            ([entrypoint: hash], Data()),
+            ([signed: hash], Data()),
+            ([entrypoint: hash.uppercased(), signed: hash], Data()),
+            ([entrypoint: hash, signed: "\(hash), \(hash)"], Data()),
+            ([entrypoint: hash, signed: hash, "x-iroha-reject-code": "rejected"], Data()),
+            (Self.transactionHeaders(Self.pipelineHash), Data()),
+            (valid, try Self.transactionReceipt(Self.pipelineHash)),
+            (valid, duplicate),
         ]
-        for invalid in invalidHashes {
-            for (entrypoint, signed) in [(invalid, valid), (valid, invalid)] {
-                let body = """
-                {"payload":{"entrypoint_hash":"\(entrypoint)","signed_transaction_hash":"\(signed)",
-                "submitted_at_ms":1,"submitted_at_height":2,"signer":"node"},"signature":"sig"}
-                """
-                XCTAssertThrowsError(try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: Data(body.utf8))) { error in
-                    guard case DecodingError.dataCorrupted(let context) = error else {
-                        return XCTFail("Unexpected error for \(invalid): \(error)")
-                    }
-                    let field = entrypoint == invalid ? "entrypoint_hash" : "signed_transaction_hash"
-                    XCTAssertEqual(context.codingPath.last?.stringValue, field)
+        for (headers, data) in cases {
+            StubURLProtocol.handler = { request in
+                if request.url?.path == "/v1/node/capabilities" {
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                                   headerFields: ["Content-Type": "application/json"])!
+                    return (response, self.nodeCapabilitiesBody())
                 }
+                XCTAssertEqual(request.url?.path, "/v1/pipeline/transactions")
+                return (HTTPURLResponse(url: request.url!, statusCode: 202, httpVersion: nil,
+                                        headerFields: headers)!, data)
+            }
+            do {
+                _ = try await makeClient().submitTransaction(data: envelope.norito)
+                XCTFail("accepted invalid acknowledgement \(headers)")
+            } catch ToriiClientError.invalidPayload { }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testSubmitTransactionRejectsMisroutedAcknowledgementOrRefusal() async throws {
+        let envelope = try tcMakePipelineEnvelope(marker: 0x11)
+        let headers = Self.transactionHeaders(envelope.hashHex)
+        for status in [202, 400] {
+            StubURLProtocol.handler = { request in
+                if request.url?.path == "/v1/node/capabilities" {
+                    let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                                   headerFields: ["Content-Type": "application/json"])!
+                    return (response, self.nodeCapabilitiesBody())
+                }
+                let other = URL(string: "https://other.example/v1/pipeline/transactions")!
+                return (HTTPURLResponse(url: other, statusCode: status, httpVersion: nil,
+                                        headerFields: headers)!, Data())
+            }
+            await assertToriiInvalidPayload(contains: "response URL") {
+                _ = try await self.makeClient().submitTransaction(data: envelope.norito)
             }
         }
     }
@@ -5003,15 +5098,9 @@ final class ToriiClientTests: XCTestCase {
             "signed_transaction_hash": "hash:\(String(repeating: "B", count: 64))#ABA2",
             "submitted_at_ms": 1,
             "submitted_at_height": 2,
-            "signer": {
-              "algorithm": "ed25519",
-              "payload": "node-key"
-            }
+            "signer": "\(Self.receiptSigner)"
           },
-          "signature": {
-            "algorithm": "ed25519",
-            "payload": "receipt-signature"
-          }
+          "signature": "\(Self.receiptSignature)"
         }
         """.data(using: .utf8)!
 
@@ -5020,40 +5109,91 @@ final class ToriiClientTests: XCTestCase {
         XCTAssertEqual(receipt.hash, Self.pipelineHash)
         XCTAssertEqual(receipt.payload.entrypointHash, Self.pipelineHash)
         XCTAssertEqual(receipt.payload.signedTransactionHash, String(repeating: "b", count: 64))
-        XCTAssertEqual(receipt.payload.signerValue["algorithm"], .string("ed25519"))
-        XCTAssertEqual(receipt.payload.signerValue["payload"], .string("node-key"))
-        XCTAssertEqual(receipt.signatureValue["algorithm"], .string("ed25519"))
-        XCTAssertEqual(receipt.signatureValue["payload"], .string("receipt-signature"))
-        XCTAssertEqual(receipt.payload.signer, #"{"algorithm":"ed25519","payload":"node-key"}"#)
-        XCTAssertEqual(receipt.signature, #"{"algorithm":"ed25519","payload":"receipt-signature"}"#)
+        XCTAssertEqual(receipt.payload.signer, Self.receiptSigner)
+        XCTAssertEqual(receipt.signature, Self.receiptSignature)
 
         let missingNullableHash = """
-        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","submitted_at_ms":1,"submitted_at_height":2,"signer":"node"},"signature":"sig"}
+        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
         """.data(using: .utf8)!
         XCTAssertThrowsError(
             try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: missingNullableHash)
         )
 
         let unknownPayloadField = """
-        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"node","legacy":null},"signature":"sig"}
+        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)","legacy":null},"signature":"\(Self.receiptSignature)"}
         """.data(using: .utf8)!
         XCTAssertThrowsError(
             try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: unknownPayloadField)
         )
 
         let retiredStringNumber = """
-        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":"1","submitted_at_height":2,"signer":"node"},"signature":"sig"}
+        {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":"1","submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
         """.data(using: .utf8)!
         XCTAssertThrowsError(
             try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: retiredStringNumber)
         )
+    }
 
-        let bareEntrypointHash = """
-        {"payload":{"entrypoint_hash":"\(Self.pipelineHash)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"node"},"signature":"sig"}
-        """.data(using: .utf8)!
-        XCTAssertThrowsError(
-            try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: bareEntrypointHash)
-        )
+    func testSubmitTransactionResponseRejectsMalformedNoritoHashes() throws {
+        // A Torii HTTP 202 receipt decoded by NoritoBridge supplied this hash and checksum.
+        let hex = "765C0E84B209AAE1806F7C20042A856C6FE19B5FDFFE8C492F666B2936DBC7AD"
+        let valid = "hash:\(hex)#ACB2"
+        XCTAssertTrue(ToriiCanonicalWire.isCanonicalHash(valid))
+        let invalidHashes = [
+            "hash:\(hex)#ACB3", "hash:\(hex)#acb2", "hash:\(hex)", hex, hex.lowercased(),
+            // Correct checksums isolate the case and typed-hash marker checks.
+            "hash:\(hex.lowercased())#50BD", "hash:\(String(repeating: "D", count: 63))C#8096",
+        ]
+        for invalid in invalidHashes {
+            XCTAssertFalse(ToriiCanonicalWire.isCanonicalHash(invalid), invalid)
+            for (entrypoint, signed) in [(invalid, valid), (valid, invalid)] {
+                let body = """
+                {"payload":{"entrypoint_hash":"\(entrypoint)","signed_transaction_hash":"\(signed)",
+                "submitted_at_ms":1,"submitted_at_height":2,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
+                """
+                let field = entrypoint == invalid ? "entrypoint_hash" : "signed_transaction_hash"
+                XCTAssertThrowsError(try JSONDecoder().decode(
+                    ToriiSubmitTransactionResponse.self, from: Data(body.utf8)
+                )) { error in
+                    guard case DecodingError.dataCorrupted(let context) = error else {
+                        return XCTFail("Unexpected error for \(invalid): \(error)")
+                    }
+                    XCTAssertEqual(context.codingPath.last?.stringValue, field)
+                }
+            }
+        }
+    }
+
+    func testSubmitTransactionReceiptRejectsMalformedSignerAndSignature() throws {
+        let valid = try Self.transactionReceipt(Self.pipelineHash)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: valid) as? [String: Any])
+        let payload = try XCTUnwrap(object["payload"] as? [String: Any])
+        let invalidSigners: [Any] = [
+            ["algorithm": "ed25519", "payload": "node-key"], NSNull(), "",
+            Self.receiptSigner.uppercased(), Self.receiptSigner.lowercased(),
+            "0001FF", "ed0101FF", "ed0120" + String(repeating: "00", count: 32),
+            "ea0130" + String(repeating: "00", count: 48),
+            "ed01ffffffffffffffffff01FF",
+        ]
+        for signer in invalidSigners {
+            var modified = payload
+            modified["signer"] = signer
+            var response = object
+            response["payload"] = modified
+            let bytes = try JSONSerialization.data(withJSONObject: response)
+            XCTAssertThrowsError(try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: bytes))
+        }
+        let invalidSignatures: [Any] = [
+            ["algorithm": "ed25519", "payload": "receipt-signature"], NSNull(), "", "ABC", "0XAB",
+            Self.receiptSignature.lowercased(), String(repeating: "00", count: 64),
+            String(repeating: "AB", count: MlDsaSuite.mlDsa87.parameters().signatureLength + 1),
+        ]
+        for signature in invalidSignatures {
+            var response = object
+            response["signature"] = signature
+            let bytes = try JSONSerialization.data(withJSONObject: response)
+            XCTAssertThrowsError(try JSONDecoder().decode(ToriiSubmitTransactionResponse.self, from: bytes))
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -5074,11 +5214,8 @@ final class ToriiClientTests: XCTestCase {
                 let response = HTTPURLResponse(url: request.url!,
                                                statusCode: 202,
                                                httpVersion: nil,
-                                               headerFields: ["Content-Type": "application/json"])!
-                let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"json-signer"},"signature":"cafe"}
-                """.data(using: .utf8)!
-                return (response, body)
+                                               headerFields: Self.transactionHeaders(Self.pipelineHash))!
+                return (response, try Self.transactionReceipt(Self.pipelineHash))
             default:
                 XCTFail("unexpected request: \(request.url?.path ?? "")")
                 let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
@@ -5099,8 +5236,8 @@ final class ToriiClientTests: XCTestCase {
 
         let payload = try await client.submitTransaction(jsonData: Data("{\"version\":1,\"content\":{}}".utf8))
         XCTAssertEqual(payload?.hash, Self.pipelineHash)
-        XCTAssertEqual(payload?.payload.signer, "json-signer")
-        XCTAssertEqual(payload?.signature, "cafe")
+        XCTAssertEqual(payload?.payload.signer, Self.receiptSigner)
+        XCTAssertEqual(payload?.signature, Self.receiptSignature)
     }
 
     private func sha256Hex(_ data: Data) -> String {
@@ -5682,9 +5819,10 @@ final class ToriiClientTests: XCTestCase {
                 let response = HTTPURLResponse(url: request.url!,
                                                statusCode: 202,
                                                httpVersion: nil,
-                                               headerFields: ["Content-Type": "application/json"])!
+                                               headerFields: ["Content-Type": "application/json",
+                                                               "x-iroha-entrypoint-hash": Self.pipelineHash])!
                 let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":3,"submitted_at_height":4,"signer":"entry-signer"},"signature":"feedface"}
+                {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":3,"submitted_at_height":4,"signer":"\(Self.receiptSigner)"},"signature":"\(Self.receiptSignature)"}
                 """.data(using: .utf8)!
                 return (response, body)
             default:
@@ -5696,10 +5834,11 @@ final class ToriiClientTests: XCTestCase {
 
         let payload = try await makeClient().submitTransactionEntrypoint(data: Data([0xAA, 0xBB]))
         XCTAssertEqual(payload?.hash, Self.pipelineHash)
+        XCTAssertNil(payload?.payload.signedTransactionHash)
         XCTAssertEqual(payload?.payload.submittedAtMs, 3)
         XCTAssertEqual(payload?.payload.submittedAtHeight, 4)
-        XCTAssertEqual(payload?.payload.signer, "entry-signer")
-        XCTAssertEqual(payload?.signature, "feedface")
+        XCTAssertEqual(payload?.payload.signer, Self.receiptSigner)
+        XCTAssertEqual(payload?.signature, Self.receiptSignature)
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -11290,10 +11429,8 @@ final class ToriiClientHeaderTests: XCTestCase {
         }
     }
 
-    @available(iOS 15.0, macOS 12.0, *)
-    func testFeeQuoteResponseBodyLimitAppliesBeforeSuccessAndErrorHandling() async throws {
-        let maximumBytes = 65_536
-        let validQuote = Data(
+    private var acceptedAuthorityQuote: Data {
+        Data(
             """
             {
               "intent":{"payer":"authority","value":{"charge_limits":[],"gas_limit":null}},
@@ -11304,6 +11441,32 @@ final class ToriiClientHeaderTests: XCTestCase {
             }
             """.utf8
         )
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeQuoteRejectsMisroutedAndContradictorySuccess() async throws {
+        for misrouted in [false, true] {
+            StubURLProtocol.handler = { request in
+                let url = misrouted ? URL(string: "https://other.example/v1/fees/quote")! : request.url!
+                var headers = ["Content-Type": "application/json"]
+                if !misrouted { headers["X-Iroha-Reject-Code"] = "capacity" }
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                        headerFields: headers)!, self.acceptedAuthorityQuote)
+            }
+            await assertToriiInvalidPayload(contains: misrouted ? "response URL" : "rejection header") {
+                _ = try await self.makeClient().quoteFees(
+                    unsignedPayload: try self.canonicalUnsignedFeePayload(),
+                    authorityWitness: self.feeWitness,
+                    canonicalAuth: self.canonicalReadAuth
+                )
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeQuoteResponseBodyLimitAppliesBeforeSuccessAndErrorHandling() async throws {
+        let maximumBytes = 65_536
+        let validQuote = acceptedAuthorityQuote
         XCTAssertLessThan(validQuote.count, maximumBytes)
 
         func body(padding validPrefix: Data, to count: Int) -> Data {
@@ -11445,11 +11608,8 @@ final class ToriiClientHeaderTests: XCTestCase {
         }
     }
 
-    @available(iOS 15.0, macOS 12.0, *)
-    func testFeeSponsorProgramLookupResponseBodyLimitAppliesBeforeStatusAndDecode() async throws {
-        let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
-        let maximumBytes = 65_536
-        let validProgram = Data(
+    private func activeSponsorProgram(_ requested: FeeSponsorProgramId) -> Data {
+        Data(
             """
             {
               "id":{"sponsor":"\(authority)","name":"\(requested.name)"},
@@ -11458,6 +11618,43 @@ final class ToriiClientHeaderTests: XCTestCase {
             }
             """.utf8
         )
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeSponsorProgramRequiresDirectUnambiguousResponse() async throws {
+        let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
+        let validProgram = activeSponsorProgram(requested)
+        func install(status: Int, misrouted: Bool) {
+            StubURLProtocol.handler = { request in
+                let other = URL(string: "https://other.example/v1/fee-sponsor-programs/by-id")!
+                var headers = ["Content-Type": "application/json"]
+                if !misrouted { headers["X-Iroha-Reject-Code"] = "program_not_found" }
+                let response = HTTPURLResponse(url: misrouted ? other : request.url!,
+                                               statusCode: status, httpVersion: nil, headerFields: headers)!
+                return (response, status == 200 ? validProgram : Data())
+            }
+        }
+        for (status, misrouted) in [(200, true), (404, true), (200, false)] {
+            install(status: status, misrouted: misrouted)
+            await assertToriiInvalidPayload(contains: misrouted ? "response URL" : "rejection header") {
+                _ = try await self.makeClient().getFeeSponsorProgram(id: requested, canonicalAuth: self.canonicalReadAuth)
+            }
+        }
+        install(status: 404, misrouted: false)
+        do {
+            _ = try await makeClient().getFeeSponsorProgram(id: requested, canonicalAuth: canonicalReadAuth)
+            XCTFail("A direct 404 must reach API error handling")
+        } catch ToriiClientError.api(let error) {
+            XCTAssertEqual(error.status, 404)
+            XCTAssertEqual(error.rejectCode, "program_not_found")
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testFeeSponsorProgramLookupResponseBodyLimitAppliesBeforeStatusAndDecode() async throws {
+        let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
+        let maximumBytes = 65_536
+        let validProgram = activeSponsorProgram(requested)
         XCTAssertLessThan(validProgram.count, maximumBytes)
 
         func body(padding validPrefix: Data, to count: Int) -> Data {
@@ -11518,15 +11715,7 @@ final class ToriiClientHeaderTests: XCTestCase {
     @available(iOS 15.0, macOS 12.0, *)
     func testFeeSponsorProgramLookupRequiresOneJsonResponseMediaType() async throws {
         let requested = try FeeSponsorProgramId(sponsor: authority, name: "wallet_fx")
-        let validProgram = Data(
-            """
-            {
-              "id":{"sponsor":"\(authority)","name":"\(requested.name)"},
-              "payout_account":"\(authority)",
-              "lifecycle":{"state":"active","value":null}
-            }
-            """.utf8
-        )
+        let validProgram = activeSponsorProgram(requested)
         let invalidContentTypes: [String?] = [
             nil,
             "text/plain",
@@ -16727,7 +16916,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
 
     func testSubmitTransactionPostsNorito() throws {
         let expectation = expectation(description: "submit transaction")
-        let transaction = try canonicalSignedPipelineTransaction()
+        let envelope = try tcMakePipelineEnvelope(marker: 0x11)
+        let transaction = envelope.norito
         StubURLProtocol.handler = { request in
             switch request.url?.path {
             case "/v1/node/capabilities":
@@ -16744,11 +16934,8 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                 let response = HTTPURLResponse(url: request.url!,
                                                statusCode: 202,
                                                httpVersion: nil,
-                                               headerFields: ["Content-Type": "application/json"])!
-                let body = """
-                {"payload":{"entrypoint_hash":"\(Self.pipelineHashLiteral)","signed_transaction_hash":null,"submitted_at_ms":1,"submitted_at_height":2,"signer":"signer"},"signature":"deadbeef"}
-                """.data(using: .utf8)!
-                return (response, body)
+                                               headerFields: Self.transactionHeaders(envelope.hashHex))!
+                return (response, try Self.transactionReceipt(envelope.hashHex))
             default:
                 XCTFail("unexpected request: \(request.url?.path ?? "")")
                 let response = HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!
@@ -16759,17 +16946,85 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         makeClient().submitTransaction(data: transaction) { result in
             switch result {
             case .success(let payload):
-                XCTAssertEqual(payload?.hash, Self.pipelineHash)
+                XCTAssertEqual(payload?.hash, envelope.hashHex)
                 XCTAssertEqual(payload?.payload.submittedAtMs, 1)
                 XCTAssertEqual(payload?.payload.submittedAtHeight, 2)
-                XCTAssertEqual(payload?.payload.signer, "signer")
-                XCTAssertEqual(payload?.signature, "deadbeef")
+                XCTAssertEqual(payload?.payload.signer, Self.receiptSigner)
+                XCTAssertEqual(payload?.signature, Self.receiptSignature)
             case .failure(let error):
                 XCTFail("unexpected error: \(error)")
             }
             expectation.fulfill()
         }
         waitForExpectations(timeout: 1)
+    }
+
+    func testAnonymousParliamentDraftsMatchThePublicRustInstructions() async throws {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        let url = root.appendingPathComponent("fixtures/governance/anonymous_ballot_http_v1/drafts.json")
+        let fixtures = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let client = makeClient()
+        let signer = try Curve25519.Signing.PrivateKey(rawRepresentation: canonicalSigningSeed).publicKey
+        let account = try XCTUnwrap(canonicalRequestAccountHeaderValue(authority))
+        for kind in ToriiParliamentAPIV1.AnonymousDraft.allCases {
+            let fixture = try XCTUnwrap(fixtures[kind.rawValue] as? [String: Any])
+            var instruction = try XCTUnwrap(fixture["request"] as? [String: Any])
+            let hex: String
+            if kind == .credentials {
+                let proof = Data(repeating: try XCTUnwrap(fixture["proof_byte"] as? UInt8),
+                                 count: try XCTUnwrap(fixture["proof_bytes"] as? Int))
+                var registration = try XCTUnwrap(instruction["registration"] as? [String: Any])
+                registration["proof"] = proof.base64EncodedString()
+                instruction["registration"] = registration
+                hex = try XCTUnwrap(fixture["payload_prefix_hex"] as? String) + proof.hexEncodedString()
+            } else {
+                hex = try XCTUnwrap(fixture["payload_hex"] as? String)
+            }
+            let frame = try XCTUnwrap(Data(hexString: hex))
+            let body = try JSONSerialization.data(withJSONObject: instruction)
+            let wireId = try XCTUnwrap(fixture["wire_id"] as? String)
+            let path = try XCTUnwrap(fixture["path"] as? String)
+            let response = try JSONSerialization.data(withJSONObject: ["wire_id": wireId, "payload_hex": hex])
+            StubURLProtocol.handler = { request in
+                let target = try XCTUnwrap(request.url)
+                XCTAssertEqual(request.httpMethod, "POST")
+                XCTAssertEqual(target.path, path)
+                XCTAssertEqual(toriiClientTestBodyData(from: request), body)
+                XCTAssertEqual(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerAccount), account)
+                XCTAssertEqual(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerPublicKey),
+                               signer.rawRepresentation.base64EncodedString())
+                let timestamp = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerTimestampMs))
+                let nonce = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerNonce))
+                let signature = try XCTUnwrap(request.value(forHTTPHeaderField: ToriiCanonicalRequest.headerSignature))
+                let message = try ToriiCanonicalRequest.signatureMessage(
+                    networkId: TestNetworkIds.canonical, method: "POST", url: target, body: body,
+                    timestampMs: XCTUnwrap(UInt64(timestamp)), nonce: nonce
+                )
+                XCTAssertTrue(signer.isValidSignature(try XCTUnwrap(Data(base64Encoded: signature)), for: message))
+                return (try XCTUnwrap(HTTPURLResponse(url: target, statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"])), response)
+            }
+            let result = try await client.draftAnonymousParliamentInstructionV1(
+                kind, instructionJSON: body, expectedFrame: frame, canonicalAuth: canonicalReadAuth
+            )
+            XCTAssertEqual(result.wireId, wireId)
+            XCTAssertEqual(result.payloadHex, hex)
+            for bad in [["wire_id": "other", "payload_hex": hex], ["wire_id": wireId, "payload_hex": "ff"]] {
+                XCTAssertThrowsError(try ToriiParliamentAPIV1.verifyAnonymousDraftResponse(
+                    JSONSerialization.data(withJSONObject: bad), expected: result))
+            }
+            for fields in try XCTUnwrap(fixture["refused_fields"] as? [[String: Any]]) {
+                let refused = instruction.merging(fields) { _, value in value }
+                XCTAssertThrowsError(try ToriiParliamentAPIV1.checkAnonymousDraft(kind,
+                    instruction: JSONSerialization.data(withJSONObject: refused), expectedFrame: frame))
+            }
+            instruction["ballot"] = [:] as [String: Any]
+            XCTAssertThrowsError(try ToriiParliamentAPIV1.checkAnonymousDraft(kind,
+                instruction: JSONSerialization.data(withJSONObject: instruction), expectedFrame: frame))
+            XCTAssertThrowsError(try ToriiParliamentAPIV1.checkAnonymousDraft(kind,
+                instruction: body, expectedFrame: Data(frame.dropLast())))
+        }
     }
 
     func testSubmitGovernanceDeployContractProposalEncodesAliasSelector() {
@@ -17177,15 +17432,34 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         waitForExpectations(timeout: 1)
     }
 
-    func testGetTransactionStatusReturnsNilFor404() {
+    @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRejectsContradictorySuccessAndMisroutedAbsence() async throws {
+        StubURLProtocol.handler = { request in
+            let headers = ["Content-Type": "application/json", "x-iroha-reject-code": "rejected"]
+            let body = Data("""
+                {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied","block_height":12},"scope":"global","resolved_from":"state"}
+                """.utf8)
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                    headerFields: headers)!, body)
+        }
+        await assertToriiInvalidPayload(contains: "rejection header") {
+            _ = try await self.makeClient().getTransactionStatus(hashHex: Self.pipelineHash)
+        }
+        StubURLProtocol.handler = { request in
+            var other = request
+            other.url = URL(string: "https://other.example/v1/pipeline/transactions/status")!
+            return pipelineStatusAbsenceResponse(for: other, hash: Self.pipelineHash)
+        }
+        await assertToriiInvalidPayload(contains: "response URL") {
+            _ = try await self.makeClient().getTransactionStatus(hashHex: Self.pipelineHash)
+        }
+    }
+
+    func testGetTransactionStatusReturnsNilForExactScoped404() {
         let expectation = expectation(description: "status")
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.url?.path, "/v1/pipeline/transactions/status")
-            let response = HTTPURLResponse(url: request.url!,
-                                           statusCode: 404,
-                                           httpVersion: nil,
-                                           headerFields: nil)!
-            return (response, nil)
+            return pipelineStatusAbsenceResponse(for: request, hash: Self.pipelineHash)
         }
 
         makeClient().getTransactionStatus(hashHex: Self.pipelineHash) { result in
@@ -17198,6 +17472,63 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
             expectation.fulfill()
         }
         waitForExpectations(timeout: 1)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRejectsUnboundOrMalformedAbsence() async throws {
+        let client = makeClient()
+        let sample = URLRequest(url: URL(string: "https://example.test")!)
+        let (_, body) = pipelineStatusAbsenceResponse(for: sample, hash: Self.pipelineHash)
+        let valid = String(decoding: body, as: UTF8.self)
+        let json = "application/json"
+        for (type, text) in [
+            ("text/plain", valid),
+            (json, ""),
+            (json, #"{"code":"route_not_found","message":"route missing"}"#),
+            (json, valid.replacingOccurrences(of: Self.pipelineHash, with: String(repeating: "b", count: 64))),
+            (json, valid.replacingOccurrences(of: "global", with: "local")),
+            (json, valid.replacingOccurrences(of: #""scope":"#, with: #""scope":"local","scope":"#)),
+            (json, valid.replacingOccurrences(of: #""hash":"#, with: #""other":"value","hash":"#)),
+            (json, valid.replacingOccurrences(
+                of: #""code":"pipeline_transaction_status_not_found""#, with: #""code":"route_missing""#
+            )),
+            (json, valid + String(repeating: " ", count: 4097 - valid.utf8.count)),
+        ] {
+            StubURLProtocol.handler = { request in
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: 404, httpVersion: nil, headerFields: ["Content-Type": type]
+                )!
+                return (response, Data(text.utf8))
+            }
+            do {
+                _ = try await client.getTransactionStatus(hashHex: Self.pipelineHash)
+                XCTFail("Unbound HTTP 404 was reported as absence")
+            } catch ToriiClientError.invalidPayload, ToriiClientError.emptyBody {
+                // Expected. A generic or malformed 404 cannot authorize replay.
+            }
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRejectsNonIntegerBlockHeight() async throws {
+        for height in ["1.0", "1e0"] {
+            StubURLProtocol.handler = { request in
+                let response = HTTPURLResponse(
+                    url: request.url!, statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                let body = """
+                {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied","block_height":\(height)},"scope":"global","resolved_from":"state"}
+                """
+                return (response, Data(body.utf8))
+            }
+            do {
+                _ = try await makeClient().getTransactionStatus(hashHex: Self.pipelineHash)
+                XCTFail("Non-integer height \(height) was accepted")
+            } catch ToriiClientError.invalidPayload {
+                // Expected.
+            }
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -17249,6 +17580,49 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
     }
 
     @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRejectsHeightlessStateApplied() async throws {
+        StubURLProtocol.handler = { request in
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            let body = """
+            {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied"},"scope":"global","resolved_from":"state"}
+            """
+            return (response, Data(body.utf8))
+        }
+        do {
+            _ = try await makeClient().getTransactionStatus(hashHex: Self.pipelineHash)
+            XCTFail("Accepted state-resolved Applied without a block height")
+        } catch ToriiClientError.invalidPayload(let message) {
+            XCTAssertTrue(message.contains("positive block height"))
+        }
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testWaitSkipsHeightlessAppliedHintsUntilStateResolves() async throws {
+        var sources = ["cache", "queue", "state"].makeIterator()
+        StubURLProtocol.handler = { request in
+            let source = try XCTUnwrap(sources.next())
+            let height = source == "state" ? #","block_height":42"# : ""
+            let response = HTTPURLResponse(
+                url: request.url!, statusCode: 200, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            let body = """
+            {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied"\(height)},"scope":"global","resolved_from":"\(source)"}
+            """
+            return (response, Data(body.utf8))
+        }
+        let status = try await makeClient().waitForTransactionStatus(
+            hashHex: Self.pipelineHash, pollOptions: .init(pollInterval: 0, timeout: 0, maxAttempts: 3)
+        )
+        XCTAssertEqual(status.resolvedFrom, "state")
+        XCTAssertEqual(status.status.blockHeight, 42)
+        XCTAssertTrue(status.isApplied)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
     func testGetTransactionStatusAllowsCachedTerminalHint() async throws {
         StubURLProtocol.handler = { request in
             let response = HTTPURLResponse(
@@ -17267,6 +17641,32 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
         XCTAssertEqual(status?.status.kind, "Applied")
         XCTAssertEqual(status?.resolvedFrom, "cache")
         XCTAssertEqual(status?.isTerminal, false)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testWaitForTransactionStatusTimesOutInFlightRequest() async throws {
+        final class UnansweredStatusProtocol: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {}
+            override func stopLoading() {}
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [UnansweredStatusProtocol.self]
+        configuration.timeoutIntervalForResource = 2
+        let client = ToriiClient(
+            baseURL: URL(string: "https://example.test")!,
+            session: URLSession(configuration: configuration)
+        )
+        do {
+            _ = try await client.waitForTransactionStatus(
+                hashHex: Self.pipelineHash, pollOptions: .init(timeout: 0.2)
+            )
+            XCTFail("A pending read must consume the polling budget")
+        } catch PipelineStatusError.timeout(let hash, let attempts) {
+            XCTAssertEqual(hash, Self.pipelineHash)
+            XCTAssertEqual(attempts, 1)
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)
@@ -17639,6 +18039,30 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
                 XCTFail("\(fixtureCase.id): unexpected error: \(error)")
             }
         }
+    }
+
+    func testPipelineFinalityFlagsRequireGlobalState() throws {
+        for scope in ["local", "global"] {
+            for source in ["queue", "cache", "state"] {
+                for kind in ["Applied", "Rejected", "Expired", "Committed"] {
+                    let json = """
+                    {"hash":"\(Self.pipelineHash)","status":{"kind":"\(kind)","block_height":64},"scope":"\(scope)","resolved_from":"\(source)"}
+                    """
+                    let result = try JSONDecoder().decode(ToriiPipelineTransactionStatus.self, from: Data(json.utf8))
+                    let authoritative = scope == "global" && source == "state"
+                    XCTAssertEqual(result.state.kind, kind, json)
+                    XCTAssertEqual(result.isTerminal, authoritative && kind != "Committed", json)
+                    XCTAssertEqual(result.isApplied, authoritative && kind == "Applied", json)
+                    XCTAssertEqual(result.isRejected, authoritative && kind == "Rejected", json)
+                }
+            }
+        }
+        let missingHeight = """
+        {"hash":"\(Self.pipelineHash)","status":{"kind":"Applied"},"scope":"global","resolved_from":"state"}
+        """
+        let result = try JSONDecoder().decode(ToriiPipelineTransactionStatus.self, from: Data(missingHeight.utf8))
+        XCTAssertFalse(result.isTerminal)
+        XCTAssertFalse(result.isApplied)
     }
 
     func testPipelineStatusStateMapping() throws {

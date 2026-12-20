@@ -95,3 +95,78 @@ fn narrowed_retention_preserves_bad_pop_and_oversized_roster_rejections() {
         ))
     ));
 }
+
+#[test]
+fn projected_schedules_check_spare_capacity_in_every_committee() {
+    use iroha_data_model::{
+        nexus::{ValidatorCommitteePreparationV1, ValidatorElectionPolicyV1},
+        sumeragi::epoch::ValidatorEpochBoundaryV1,
+    };
+
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 10_000)).unwrap();
+    chain.commit(Vec::new());
+    let block = chain.committed(2);
+    let mut outcome = block.commitment().schedule.clone();
+    check_schedule_backing(&outcome).unwrap();
+    // Exercise the retention gate on its own, including both optional owners.
+    // The gate has no authority to validate a boundary or certify a schedule.
+    outcome.boundary = Some(ValidatorEpochBoundaryV1 {
+        version: 1,
+        height: outcome.height,
+        predecessor_context_id: outcome.current.context_id().unwrap(),
+        selection_anchor: block.block_hash(),
+        next: outcome.current.clone(),
+        preparation: Some(ValidatorCommitteePreparationV1 {
+            version: 1,
+            network_id: outcome.current.network_id,
+            selection_epoch: 0,
+            selection_height: outcome.height,
+            selection_anchor: block.block_hash(),
+            target_epoch: 2,
+            first_height: 5,
+            last_height: 6,
+            authority_generation: 1,
+            preparing_authorization_id: [1; 32],
+            election_seed: [2; 32],
+            eligibility: ValidatorElectionPolicyV1::from_npos_parameters(&Default::default())
+                .unwrap(),
+            committee: outcome.current.committee.clone(),
+        }),
+    });
+    check_schedule_backing(&outcome).unwrap();
+    let maximum = committee_backing_bytes().unwrap();
+    check_committee_backing(Some(maximum)).unwrap();
+    assert!(check_committee_backing(None).is_err());
+    assert!(check_committee_backing(Some(maximum + 1)).is_err());
+    for position in 0..5 {
+        let mut changed = outcome.clone();
+        let boundary = changed.boundary.as_mut().unwrap();
+        let committee = match position {
+            0 => &mut changed.current.committee,
+            1 | 2 => {
+                let slot = if position == 1 {
+                    &mut changed.next
+                } else {
+                    &mut changed.after_next
+                };
+                let ScheduledSlot::Ready(config) = slot else {
+                    panic!("fixture has ready slots")
+                };
+                &mut config.epoch.committee
+            }
+            3 => &mut boundary.next.committee,
+            _ => &mut boundary.preparation.as_mut().unwrap().committee,
+        };
+        if position % 2 == 0 {
+            committee
+                .reserve_exact(maximum / std::mem::size_of::<ValidatorCommitteeMemberV1>() + 1);
+        } else {
+            committee[0].proof_of_possession.reserve_exact(maximum);
+        }
+        assert_eq!(changed, outcome);
+        assert!(matches!(
+            check_schedule_backing(&changed),
+            Err(ExecutionAttemptError::Deferred(_))
+        ));
+    }
+}

@@ -136,7 +136,7 @@ impl ValidatorVotingUpgradeV1 {
         if network != self.network_id {
             return Err("voting upgrade belongs to another network".into());
         }
-        if !cfg!(all(test, sumeragi_model_mutation = "DM61")) && epoch != self.selection_epoch {
+        if !cfg!(all(test, sumeragi_model_mutation = "DM65")) && epoch != self.selection_epoch {
             return Ok(preparing);
         }
         if preparing != self.source {

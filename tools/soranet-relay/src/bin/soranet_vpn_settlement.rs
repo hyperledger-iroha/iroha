@@ -9,10 +9,10 @@ use norito::{
     derive::{JsonDeserialize, JsonSerialize},
     json,
 };
+use rand::{TryRng as _, rngs::SysRng};
 use sha2::{Digest as _, Sha256};
 use soranet_relay::{
-    config::{read_bounded_direct_regular_file, read_bounded_private_regular_file},
-    runtime::VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1,
+    config::read_bounded_private_regular_file, runtime::VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1,
 };
 use std::{
     error::Error,
@@ -95,14 +95,14 @@ const fn vpn_settlement_json_preflight_limits_v1() -> json::JsonPreflightLimits 
         VPN_SETTLEMENT_JSON_MAX_DEPTH_V1,
     )
 }
-#[derive(Debug, Parser)]
+#[derive(Parser)]
 #[command(
     name = "soranet-vpn-settlement",
     version,
     about = "Sign SoraNet VPN settlement artifacts for Torii receipt submission"
 )]
 struct Cli {
-    /// Path to a relay-spooled VPN settlement artifact JSON file.
+    /// Absolute path to an owner-private, single-link VPN settlement artifact.
     #[arg(long)]
     artifact: PathBuf,
     /// Exact canonical I105 operator account or printable ASCII alias.
@@ -126,7 +126,7 @@ struct Cli {
     /// Override the request timestamp in milliseconds.
     #[arg(long)]
     timestamp_ms: Option<u64>,
-    /// Override the request nonce. Must be unique for the operator account.
+    /// Override the random request nonce. Use a unique value unrelated to session or payer IDs.
     #[arg(long)]
     nonce: Option<String>,
     /// Output format.
@@ -138,13 +138,13 @@ enum OutputFormat {
     Json,
     Curl,
 }
-#[derive(Debug, Clone, JsonSerialize, JsonDeserialize)]
+#[derive(JsonSerialize, JsonDeserialize)]
 struct VpnSettlementSubmitRequestArtifact {
     relay_receipt_hex: String,
     client_voucher_hex: String,
     lease_id_hex: String,
 }
-#[derive(Debug, Clone, JsonSerialize, JsonDeserialize)]
+#[derive(JsonSerialize, JsonDeserialize)]
 struct VpnSettlementSpoolRecord {
     version: u8,
     generated_at_ms: u64,
@@ -155,12 +155,17 @@ struct VpnSettlementSpoolRecord {
     torii_receipt_path: String,
     submit_receipt_request: VpnSettlementSubmitRequestArtifact,
 }
-#[derive(Debug, Clone, JsonSerialize)]
+impl fmt::Debug for VpnSettlementSpoolRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("VpnSettlementSpoolRecord(<redacted>)")
+    }
+}
+#[derive(JsonSerialize)]
 struct SignedHeader {
     name: String,
     value: String,
 }
-#[derive(Debug, Clone, JsonSerialize)]
+#[derive(JsonSerialize)]
 struct SignedSettlementRequest {
     network_id: NetworkId,
     method: String,
@@ -168,6 +173,11 @@ struct SignedSettlementRequest {
     path: String,
     body: String,
     headers: Vec<SignedHeader>,
+}
+impl fmt::Debug for SignedSettlementRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SignedSettlementRequest(<redacted>)")
+    }
 }
 fn main() {
     if let Err(error) = run(Cli::parse()) {
@@ -189,7 +199,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     };
     let nonce = match cli.nonce {
         Some(nonce) => nonce,
-        None => default_nonce(&artifact, timestamp_ms)?,
+        None => default_nonce()?,
     };
     validate_canonical_request_inputs(RECEIPT_METHOD, RECEIPT_PATH, "", &cli.account_id, &nonce)?;
     validate_request_freshness(timestamp_ms, &nonce)?;
@@ -215,16 +225,18 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 fn read_artifact(path: &Path) -> Result<VpnSettlementSpoolRecord, Box<dyn Error>> {
-    let bytes = read_bounded_direct_regular_file(
+    let bytes = read_bounded_private_regular_file(
         path,
         VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1,
         "VPN settlement spool record",
     )?;
-    json::preflight_slice(&bytes, vpn_settlement_json_preflight_limits_v1())?;
-    Ok(norito::with_decode_limits_scope(
-        VPN_SETTLEMENT_JSON_DECODE_LIMITS_V1,
-        || json::from_slice(&bytes),
-    )?)
+    // Decoder diagnostics can include field names and values supplied by the artifact.
+    json::preflight_slice(&bytes, vpn_settlement_json_preflight_limits_v1())
+        .map_err(|_| "VPN settlement artifact failed JSON preflight")?;
+    norito::with_decode_limits_scope(VPN_SETTLEMENT_JSON_DECODE_LIMITS_V1, || {
+        json::from_slice(&bytes)
+    })
+    .map_err(|_| "invalid VPN settlement artifact".into())
 }
 fn validate_artifact_receipt_path(
     artifact: &VpnSettlementSpoolRecord,
@@ -273,40 +285,18 @@ fn push_decimal(mut value: u64, output: &mut Vec<u8>) {
     output.extend_from_slice(&digits[start..]);
 }
 
-fn default_nonce(
-    artifact: &VpnSettlementSpoolRecord,
-    timestamp_ms: u64,
-) -> Result<String, Box<dyn Error>> {
-    const PREFIX: &[u8] = b"vpn-settle:";
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let session_hash = Sha256::digest(artifact.session_id_hex.as_bytes());
-    let length = PREFIX
-        .len()
-        .checked_add(
-            session_hash
-                .len()
-                .checked_mul(2)
-                .ok_or("nonce length overflow")?,
-        )
-        .and_then(|length| length.checked_add(1))
-        .and_then(|length| length.checked_add(decimal_len(timestamp_ms)))
-        .ok_or("nonce length overflow")?;
-    if length > CANONICAL_REQUEST_MAX_NONCE_BYTES_V1 {
-        return Err("default nonce exceeds the canonical V1 limit".into());
-    }
-    let mut nonce = Vec::new();
-    nonce
-        .try_reserve_exact(length)
-        .map_err(|error| format!("failed to reserve {length} nonce bytes: {error}"))?;
-    nonce.extend_from_slice(PREFIX);
-    for byte in session_hash {
-        nonce.push(HEX[usize::from(byte >> 4)]);
-        nonce.push(HEX[usize::from(byte & 0x0f)]);
-    }
-    nonce.push(b':');
-    push_decimal(timestamp_ms, &mut nonce);
-    debug_assert_eq!(nonce.len(), length);
-    String::from_utf8(nonce).map_err(Into::into)
+// Intermediaries may log headers separately from the authenticated receipt body.
+// Even a hash of a public session ID would let them correlate settlement retries.
+fn default_nonce() -> Result<String, Box<dyn Error>> {
+    const NONCE_BYTES: usize = 32;
+    const _: () = assert!(2 * NONCE_BYTES <= CANONICAL_REQUEST_MAX_NONCE_BYTES_V1);
+    let mut random = [0_u8; NONCE_BYTES];
+    SysRng
+        .try_fill_bytes(&mut random)
+        .map_err(|_| "unable to obtain randomness for settlement nonce")?;
+    let mut encoded = [0_u8; 2 * NONCE_BYTES];
+    hex::encode_to_slice(random, &mut encoded)?;
+    try_clone_string(std::str::from_utf8(&encoded)?, "settlement nonce")
 }
 
 struct SecretSeed([u8; 32]);
@@ -732,74 +722,55 @@ fn sign_artifact(
     })
 }
 fn render_curl(signed: &SignedSettlementRequest) -> Result<String, Box<dyn Error>> {
-    const PREFIX: &str = "curl --disable --config /dev/null --silent --show-error --request ";
-    const OPTIONS: &str = " --no-location --no-location-trusted --max-redirs 0 --retry 0 --proto '=http,https' --proto-redir -all --url ";
-    const HEADER_PREFIX: &str = " \\\n  -H ";
-    const BODY_PREFIX: &str = " \\\n  --data-binary ";
+    // Keep account, signature and receipt bytes out of curl's process arguments.
+    // A quoted here-document disables shell expansion throughout the config.
+    const PREFIX: &str = "curl --disable --config /dev/null --silent --show-error --no-location --no-location-trusted --max-redirs 0 --retry 0 --proto '=http,https' --proto-redir -all --config - <<'SORANET_SETTLEMENT'\n";
+    const END: &str = "SORANET_SETTLEMENT";
     let url = signed
         .url
         .as_deref()
         .ok_or("curl output requires --torii-root so the request URL can be rendered")?;
-    let mut capacity = PREFIX
-        .len()
-        .checked_add(signed.method.len())
-        .and_then(|length| length.checked_add(OPTIONS.len()))
-        .and_then(|length| {
-            shell_quoted_parts_max_len(&[url]).and_then(|url| length.checked_add(url))
-        })
-        .ok_or("curl command length exceeds platform capacity")?;
+    let mut command = try_clone_string(PREFIX, "curl command")?;
+    append_curl_option(&mut command, "request", &[&signed.method])?;
+    append_curl_option(&mut command, "url", &[url])?;
     for header in &signed.headers {
-        capacity = capacity
-            .checked_add(HEADER_PREFIX.len())
-            .and_then(|length| {
-                shell_quoted_parts_max_len(&[&header.name, ": ", &header.value])
-                    .and_then(|header| length.checked_add(header))
-            })
-            .ok_or("curl command length exceeds platform capacity")?;
+        append_curl_option(&mut command, "header", &[&header.name, ": ", &header.value])?;
     }
-    capacity = capacity
-        .checked_add(BODY_PREFIX.len())
-        .and_then(|length| {
-            shell_quoted_parts_max_len(&[&signed.body]).and_then(|body| length.checked_add(body))
-        })
-        .ok_or("curl command length exceeds platform capacity")?;
-    let mut command = String::new();
-    command
-        .try_reserve_exact(capacity)
-        .map_err(|error| format!("failed to reserve {capacity} curl command bytes: {error}"))?;
-    command.push_str(PREFIX);
-    command.push_str(&signed.method);
-    command.push_str(OPTIONS);
-    push_shell_quoted_parts(&mut command, &[url]);
-    for header in &signed.headers {
-        command.push_str(" \\\n  -H ");
-        push_shell_quoted_parts(&mut command, &[&header.name, ": ", &header.value]);
-    }
-    command.push_str(" \\\n  --data-binary ");
-    push_shell_quoted_parts(&mut command, &[&signed.body]);
+    append_curl_option(&mut command, "data-binary", &[&signed.body])?;
+    command.try_reserve(END.len())?;
+    command.push_str(END);
     Ok(command)
 }
-fn shell_quoted_parts_max_len(parts: &[&str]) -> Option<usize> {
-    parts.iter().try_fold(2_usize, |length, part| {
-        part.len()
-            .checked_mul(4)
-            .and_then(|bytes| length.checked_add(bytes))
-    })
-}
 
-fn push_shell_quoted_parts(output: &mut String, parts: &[&str]) {
-    output.push('\'');
-    for part in parts {
-        for segment in part.split_inclusive('\'') {
-            if let Some(prefix) = segment.strip_suffix('\'') {
-                output.push_str(prefix);
-                output.push_str("'\\''");
-            } else {
-                output.push_str(segment);
-            }
+fn append_curl_option(
+    output: &mut String,
+    option: &'static str,
+    parts: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    // One quoted value per line. Never allow data to introduce a new option
+    // or terminate the here-document. curl unescapes quotes and backslashes.
+    let maximum = parts
+        .iter()
+        .try_fold(option.len() + " = \"\"\n".len(), |length, part| {
+            part.len()
+                .checked_mul(2)
+                .and_then(|n| length.checked_add(n))
+        })
+        .ok_or("curl command length exceeds platform capacity")?;
+    output.try_reserve(maximum)?;
+    output.push_str(option);
+    output.push_str(" = \"");
+    for character in parts.iter().flat_map(|part| part.chars()) {
+        if character.is_control() {
+            return Err("control character in curl config value".into());
         }
+        if matches!(character, '\\' | '"') {
+            output.push('\\');
+        }
+        output.push(character);
     }
-    output.push('\'');
+    output.push_str("\"\n");
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -1006,6 +977,51 @@ mod tests {
         assert!(curl.contains("--no-location"));
         assert!(curl.contains("--no-location-trusted"));
         assert!(curl.contains("--proto-redir -all"));
+    }
+    #[test]
+    fn curl_keeps_signed_values_off_argv_and_preserves_exact_payload() {
+        let signed = sign_artifact(
+            &sample_record(),
+            "operator@taira",
+            &test_network_id(0x63),
+            &[0x11; 32],
+            Some("https://torii.example"),
+            7,
+            r#"$nonce'"\tail"#,
+        )
+        .expect("signed request with printable punctuation");
+        let command = render_curl(&signed).expect("render stdin config");
+        let (argv, config) = command.split_once('\n').expect("separate config");
+        assert!(argv.ends_with("--config - <<'SORANET_SETTLEMENT'"));
+        assert!(!argv.contains("X-Iroha-"));
+        assert!(!argv.contains("operator@taira"));
+        assert!(!argv.contains("relay_receipt_hex"));
+        let mut lines = config.lines();
+        assert_eq!(lines.next(), Some("request = \"POST\""));
+        assert_eq!(
+            lines.next(),
+            Some("url = \"https://torii.example/v1/vpn/receipts\"")
+        );
+        // Quoting for this printable subset uses only JSON's slash and quote escapes.
+        for header in &signed.headers {
+            let encoded = lines.next().unwrap().strip_prefix("header = ").unwrap();
+            assert_eq!(
+                json::from_str::<String>(encoded).unwrap(),
+                format!("{}: {}", header.name, header.value)
+            );
+        }
+        let encoded = lines
+            .next()
+            .unwrap()
+            .strip_prefix("data-binary = ")
+            .unwrap();
+        assert_eq!(json::from_str::<String>(encoded).unwrap(), signed.body);
+        assert_eq!(lines.next(), Some("SORANET_SETTLEMENT"));
+        assert_eq!(lines.next(), None);
+        for forbidden in ["\nSORANET_SETTLEMENT\n", "\r", "\0"] {
+            append_curl_option(&mut String::new(), "header", &[forbidden])
+                .expect_err("curl config must reject line breaks and controls");
+        }
     }
     #[test]
     fn json_output_is_compact_bounded_and_matches_canonical_encoding() {
@@ -1237,12 +1253,60 @@ mod tests {
         validate_torii_root(&excessive_root).expect_err("max+1 root must fail before parsing");
     }
     #[test]
-    fn generated_nonce_is_printable_and_bounded() {
-        let mut record = sample_record();
-        record.session_id_hex = "s".repeat(VPN_SETTLEMENT_JSON_MAX_FIELD_BYTES_V1);
-        let nonce = default_nonce(&record, u64::MAX).expect("bounded nonce");
-        assert!(nonce.len() <= CANONICAL_REQUEST_MAX_NONCE_BYTES_V1);
-        assert!(nonce.bytes().all(|byte| (0x21..=0x7e).contains(&byte)));
+    fn settlement_retries_use_fresh_nonces_without_session_identifiers() {
+        let record = sample_record();
+        let sign = || {
+            let nonce = default_nonce().expect("fresh settlement nonce");
+            assert_eq!(nonce.len(), 64);
+            assert!(
+                nonce
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            );
+            let signed = sign_artifact(
+                &record,
+                "operator@taira",
+                &test_network_id(0x63),
+                &[0x11; 32],
+                None,
+                1_700_000_000_123,
+                &nonce,
+            )
+            .expect("sign the same artifact at the same time");
+            assert!(
+                signed
+                    .headers
+                    .iter()
+                    .any(|header| header.name == HEADER_NONCE && header.value == nonce)
+            );
+            (nonce, signed.body)
+        };
+        let (first, first_body) = sign();
+        let (second, second_body) = sign();
+        assert_ne!(first, second);
+        assert_eq!(first_body, second_body);
+    }
+    #[test]
+    fn settlement_debug_redacts_artifacts_and_signed_requests() {
+        let record = sample_record();
+        let signed = sign_artifact(
+            &record,
+            "operator@taira",
+            &test_network_id(0x63),
+            &[0x11; 32],
+            None,
+            7,
+            "operator-provided-nonce",
+        )
+        .expect("signed request");
+        assert_eq!(
+            format!("{record:?}"),
+            "VpnSettlementSpoolRecord(<redacted>)"
+        );
+        assert_eq!(
+            format!("{signed:#?}"),
+            "SignedSettlementRequest(<redacted>)"
+        );
     }
     #[test]
     fn zero_timestamp_is_rejected_before_signing() {
@@ -1304,8 +1368,10 @@ mod tests {
             .expect("set unsafe seed permissions");
         read_seed_file(&path).expect_err("group-readable seed must fail before read");
     }
+    #[cfg(unix)]
     #[test]
     fn settlement_artifact_reader_accepts_exact_file_limit() {
+        use std::os::unix::fs::PermissionsExt as _;
         let directory = tempdir().expect("temporary directory");
         let path = directory.path().join("settlement.json");
         let encoded = json::to_vec(&sample_record()).expect("encode sample record");
@@ -1313,12 +1379,48 @@ mod tests {
         let mut exact = encoded;
         exact.resize(VPN_SETTLEMENT_SPOOL_MAX_BYTES_V1, b' ');
         std::fs::write(&path, &exact).expect("write exact artifact");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("restrict artifact permissions");
         let loaded = read_artifact(&path).expect("exact artifact must load");
         assert_eq!(loaded.version, 1);
         exact.push(b' ');
         std::fs::write(&path, exact).expect("write oversized artifact");
         let error = read_artifact(&path).expect_err("max+1 artifact must fail before decode");
         assert!(error.to_string().contains("first-release limit"), "{error}");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn settlement_artifact_reader_requires_private_single_link_custody() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("settlement.json");
+        let encoded = json::to_vec(&sample_record()).expect("encode sample record");
+        std::fs::write(&path, encoded).expect("write artifact");
+        for mode in [0o640, 0o604] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("make artifact readable by others");
+            read_artifact(&path).expect_err("shared artifact must fail");
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("restore artifact permissions");
+        read_artifact(&path).expect("private artifact");
+        std::fs::hard_link(&path, directory.path().join("link.json")).expect("link artifact");
+        read_artifact(&path).expect_err("multiply linked artifact must fail");
+        read_artifact(Path::new("settlement.json")).expect_err("relative paths must fail");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn settlement_artifact_errors_do_not_echo_private_data() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempdir().expect("temporary directory");
+        let path = directory.path().join("private-session.json");
+        for invalid in [r#"{"private-session":"#, r#"{"version":"private-session"}"#] {
+            std::fs::write(&path, invalid).expect("write invalid artifact");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("restrict artifact permissions");
+            let error = read_artifact(&path).expect_err("malformed artifact");
+            assert!(!error.to_string().contains("private-session"));
+        }
     }
     #[cfg(unix)]
     #[test]

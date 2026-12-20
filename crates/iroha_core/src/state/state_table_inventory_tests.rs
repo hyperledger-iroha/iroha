@@ -853,7 +853,7 @@ const ROOTS: &[Root] = &[
             ),
             (
                 "crates/iroha_data_model/src/nexus/committee.rs",
-                "let mut bytes = b\"iroha:validator-committee-preparation:v1\".to_vec();",
+                "writer.write_all(b\"iroha:validator-committee-preparation:v1\")?;",
             ),
             (
                 "crates/iroha_data_model/src/sumeragi_finality/certified_result.rs",
@@ -1152,14 +1152,8 @@ const ROOTS: &[Root] = &[
                 "crates/iroha_core/src/fastpq/mod.rs",
                 "const PERMISSION_TABLE_ROOT_DOMAIN: &[u8] = b\"fastpq:v1:permission-table:blake2b-256\";",
             ),
-            (
-                "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs",
-                "|| block.world.roles.iter(),",
-            ),
-            (
-                "crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs",
-                "perm_root: permission_root,",
-            ),
+            (FINALIZED_SOURCE, "|| block.world.roles.iter(),"),
+            (FINALIZED_SOURCE, "perm_root: self.permission_root,"),
             (
                 "crates/iroha_core/src/state.rs",
                 ".then(|| crate::fastpq::permission_table_root(state.world.roles.iter()));",
@@ -1931,6 +1925,14 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         owner: UseOwner::Accumulator("sccp_message_accumulator"),
     },
     ConstructionUse {
+        path: "crates/iroha_core/src/smartcontracts/isi/sccp/test_support.rs",
+        uses: &[("HistoryAccumulator", 2)],
+        owner: UseOwner::Other(
+            Use::Test,
+            "SCCP snapshot and projection fixtures append one seeded message to the history peaks",
+        ),
+    },
+    ConstructionUse {
         path: "crates/iroha_core/src/smartcontracts/isi/sccp/witness.rs",
         uses: &[("smt::", 1)],
         owner: UseOwner::Roots(&["sccp_state_delta_digest"]),
@@ -2004,6 +2006,11 @@ const CONSTRUCTION_USES: &[ConstructionUse] = &[
         path: "crates/iroha_core/src/state/retail_contract_state_snapshot.rs",
         uses: &[("MerkleMap", 3)],
         owner: UseOwner::Roots(&["retail_contract_state_map_root"]),
+    },
+    ConstructionUse {
+        path: "crates/iroha_core/src/state/sccp_snapshot_state/history.rs",
+        uses: &[("HistoryAccumulator", 5)],
+        owner: UseOwner::Accumulator("sccp_message_accumulator"),
     },
     ConstructionUse {
         path: "crates/iroha_core/src/state/storage_transactions/block/membership_append.rs",
@@ -2683,6 +2690,7 @@ const STATE_READER_TYPES: &[&str] = &[
     "CellTransaction",
     "CellView",
     "CommittedLoadReceipts",
+    "DeferredTransaction",
     "DetachedBlockHashes",
     "DetachedSet",
     "DetachedStateTransactionDelta",
@@ -2729,6 +2737,7 @@ const STATE_READER_TYPES: &[&str] = &[
     "WorldBlockFields",
     "WorldData",
     "WorldHistory",
+    "WorldMap",
     "WorldReadOnly",
     "WorldStateSnapshot",
     "WorldTransaction",
@@ -3653,9 +3662,9 @@ const WITNESS_FAMILIES: &[WitnessFamily] = &[
         evidence: &[
             (
                 "crates/iroha_core/src/state.rs",
-                "let witness = state.retain_quantity_source_witness(witness)?;",
+                "|| state.retain_quantity_source_witness(witness),",
             ),
-            (FINALIZED_SOURCE, "perm_root: permission_root,"),
+            (FINALIZED_SOURCE, "perm_root: self.permission_root,"),
         ],
     },
     WitnessFamily {
@@ -5056,8 +5065,8 @@ const CARRIERS: &[Carrier] = &[
             ("DataSpaceId", "dataspace identifier"),
             ("DaProofScheme", "enumeration without a hash payload"),
             (
-                "Evidence",
-                "consensus evidence as admitted: the signed messages of the offence. Proposal input",
+                "NposEvidenceAdmissions",
+                "ordered signed evidence messages supplied as proposal input. Transport and funded custody carry the same sequence and grant no State authority",
             ),
             (
                 "NposParentServiceCommitQc",
@@ -6475,6 +6484,10 @@ const CARRIERS: &[Carrier] = &[
                 "the same original ordered action graph under shared exact custody: walked as Funded",
             ),
             (
+                "Storage.Planned",
+                "the producer's original charged action sequence under shared custody, walked as NposPenaltyAction",
+            ),
+            (
                 "Funded.values",
                 "original canonical actions, including retained peer keys, account controllers and amounts: walked as NposPenaltyAction",
             ),
@@ -6531,6 +6544,10 @@ const CARRIERS: &[Carrier] = &[
             (
                 "ChargedBuffer",
                 "exact typed allocation backing retaining its original pool; canonical children are walked",
+            ),
+            (
+                "RetainedPayload",
+                "retains the producer's exact allocation charges while the canonical action children are walked",
             ),
             (
                 "ActionCustody",
@@ -9453,6 +9470,16 @@ fn state_hash_function_scan_lists_every_state_reader_that_returns_a_hash() {
         (
             "fn rows_digest(rows: &impl StorageReadOnly<Key, Row>) -> Hash { todo!() }",
             "rows_digest",
+        ),
+        // Ordinary World journals expose the same rows under both the mv type
+        // and its State import. Their reader impl lives outside the scan scope.
+        (
+            "fn deferred_digest(rows: &DeferredTransaction<'_, '_, Key, Row>) -> Hash { todo!() }",
+            "deferred_digest",
+        ),
+        (
+            "fn world_map_digest(rows: &WorldMap<'_, '_, Key, Row>) -> Hash { todo!() }",
+            "world_map_digest",
         ),
         (
             "fn cell_digest(cell: &CellView<'_, Row>) -> ShadowDigest { todo!() }",
@@ -13697,6 +13724,20 @@ fn telemetry_counter_corruption_fixture_has_exact_test_construction_custody() {
 }
 
 #[test]
+fn evidence_admission_custody_preserves_the_ordered_evidence_leaf() {
+    let text = source("crates/iroha_data_model/src/consensus/evidence_admissions.rs");
+    assert!(text.contains("pub struct NposEvidenceAdmissions(Storage);"));
+    assert!(text.contains("type Frames = RetainedPayload<Vec<Evidence>>;"));
+    assert_eq!(
+        declared_fields(&text, "enum Storage {"),
+        [
+            ("Untrusted".to_owned(), "Vec<Evidence>".to_owned()),
+            ("Funded".to_owned(), "ChargedShared<Frames>".to_owned()),
+        ]
+    );
+}
+
+#[test]
 fn penalty_action_custody_inventory_walks_canonical_graph_without_hiding_new_hashes() {
     let actions = CARRIERS
         .iter()
@@ -13704,6 +13745,12 @@ fn penalty_action_custody_inventory_walks_canonical_graph_without_hiding_new_has
         .expect("npos_penalty_actions is a listed carrier");
     let mut types = carrier_types(actions);
     assert!(unclassified_value_fields(&types, actions.hashes, actions.opaque).is_empty());
+    assert!(
+        declared_fields(&source(PENALTY_ACTION_MODEL), "enum Storage {").contains(&(
+            "Planned".to_owned(),
+            "ChargedShared<RetainedPayload<Vec<NposPenaltyAction>>>".to_owned(),
+        ))
+    );
     assert_eq!(
         declared_fields(&source(PENALTY_ACTION_MODEL), "struct Funded {"),
         [

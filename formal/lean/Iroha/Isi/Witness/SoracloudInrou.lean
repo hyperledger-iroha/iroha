@@ -30,7 +30,7 @@ def hosted : Bundle :=
   { bundle 1 with
     service := 9, plane := .http, runtime := .inrou, targets := [(validator, 3)], guests := [(0, 5)]
     inrouManifest := 1, cpuCost := some 260, memoryCost := some 402653184, ephemeral := 100
-    training := false }
+    economics := ⟨0, 1, 100, 1, 1, 1, 10⟩, training := false }
 
 def host : Host := ⟨validator, 3, [0], 5, 1, 300, 500000000, 10000, 1, 100000, true⟩
 
@@ -57,6 +57,13 @@ theorem advertise_succeeds : (InrouHost.Advertise.exec validator ⟨host, fun _ 
 witness "soracloud::AdvertiseSoracloudInrouHost" := advertise_succeeds
 
 def placed : W := after (InrouHost.Advertise.exec validator ⟨host, fun _ => true⟩) served
+
+theorem heartbeat_eligibility :
+    InrouHost.Advertise.refreshOnly placed.fam
+      { host with advertisedAt := 1000, heartbeatExpires := 101000 } = true ∧
+    InrouHost.Advertise.refreshOnly placed.fam { host with heartbeatExpires := 99999 } = false ∧
+    InrouHost.Advertise.refreshOnly placed.fam { host with maxCpu := 301 } = false := by
+  decide +kernel
 
 theorem withdraw_succeeds : (InrouHost.Withdraw.exec validator ⟨validator, fun _ => true⟩).succeeds placed = true := by
   decide +kernel

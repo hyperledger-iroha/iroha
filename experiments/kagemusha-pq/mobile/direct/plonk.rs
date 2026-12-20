@@ -9,18 +9,22 @@ use plonky2::{
 use rayon::prelude::*;
 
 pub(super) fn domain() -> Vec<F> {
-    b"KP/DIRECT/1/N15-R6-Q64-RADIX4"
+    b"KP/BATCH/PUBLIC/N15-D21-Q64-T68-R32-K1024"
         .iter()
         .copied()
         .map(F::from_canonical_u8)
         .collect()
 }
 
+// Check the original parent geometry separately from the masking layout.
+fn parent_geometry(degree_bits: usize, lde_bits: usize) -> bool {
+    degree_bits == LOG_N && lde_bits == LOG_N + RATE
+}
+
 pub(super) fn geometry(v: &Verifier) -> Result<()> {
     let c = &v.data.common;
     ensure!(
-        c.degree_bits() == LOG_N
-            && c.fri_params.lde_bits() == DEPTH + 2
+        parent_geometry(c.degree_bits(), c.fri_params.lde_bits())
             && c.config.fri_config.cap_height == 0
             && c.config.zero_knowledge
             && c.num_lookup_polys == 0
@@ -38,9 +42,9 @@ pub(super) fn geometry(v: &Verifier) -> Result<()> {
 pub(super) fn transcript(
     v: &Verifier,
     inputs: &[F],
-    roots: &[Digest; 4],
-    claims: &[E],
-) -> Result<(Sponge, E)> {
+    roots: &[Digest; 3],
+    claims: &mut [E],
+) -> Result<(Sponge, E, Vec<E>)> {
     geometry(v)?;
     let common = &v.data.common;
     let vk = &v.data.verifier_only;
@@ -99,6 +103,7 @@ pub(super) fn transcript(
         &[],
     );
     ensure!(vanishing.len() == NEXT);
+    super::super::quotient::restore(&mut claims[q..COLUMNS], zn, &vanishing)?;
     for (v, chunk) in vanishing
         .iter()
         .zip(claims[q..COLUMNS].chunks_exact(common.quotient_degree_factor))
@@ -108,9 +113,17 @@ pub(super) fn transcript(
             "PLONK quotient mismatch"
         );
     }
-    for claim in claims {
+    for claim in claims.iter().chain(&fixed) {
         sponge.observe_elements(&FieldExtension::<2>::to_basefield_array(claim));
     }
-    sponge.observe_hash::<H>(roots[3]);
-    Ok((sponge, z))
+    Ok((sponge, z, fixed))
+}
+
+#[test]
+fn parent_geometry_is_independent_of_the_masked_domain() {
+    let config = crate::suite::config();
+    let params = config.fri_config.fri_params(LOG_N, config.zero_knowledge);
+    assert!(parent_geometry(params.degree_bits, params.lde_bits()));
+    assert!(!parent_geometry(params.degree_bits, DEPTH + 1));
+    assert!(!parent_geometry(LOG_N - 1, params.lde_bits()));
 }

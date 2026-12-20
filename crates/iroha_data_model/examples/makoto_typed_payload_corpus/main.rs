@@ -284,9 +284,9 @@ fn field(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 /// Sign the candidate payload bytes exactly as given, assemble the bare compact
-/// SignedTransaction with an absent multisig bundle, and decode its V1 wire with the
-/// Rust decoder. Status 0 refused, 1 decoded and authenticated, 2 decoded but the
-/// signature check refused, 3 the decoder panicked.
+/// SignedTransaction with no multisig bundle and the corpus signer's witness,
+/// and decode its V1 wire. Status 0 means refused, 1 authenticated,
+/// 2 decoded with an invalid signature, and 3 a decoder panic.
 fn decide_one(payload: &[u8]) -> (u8, String, Vec<u8>) {
     use iroha_crypto::{Hash, HashOf, SignatureOf};
     use iroha_data_model::transaction::{SignedTransaction, TransactionPayload};
@@ -392,4 +392,24 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+#[test]
+fn raw_candidate_matches_the_signed_v1_template_and_rejects_truncation() {
+    let key = signer();
+    let builder = template_builder(&key);
+    let payload = builder.encode_payload();
+    let signed = builder.try_sign(key.private_key()).unwrap();
+    let (status, message, bare) = decide_one(&payload);
+    assert_eq!(status, 1, "{message}");
+    assert_eq!(bare, signed.encode_wire_v1().unwrap()[1..]);
+    assert_eq!(decide_one(&payload[..payload.len() - 1]).0, 0);
+
+    let dir = tempfile::tempdir().unwrap();
+    template(dir.path());
+    assert_eq!(
+        fs::read(dir.path().join("template.payload")).unwrap(),
+        payload
+    );
+    assert_eq!(fs::read(dir.path().join("template.wire")).unwrap(), bare);
 }

@@ -25,6 +25,7 @@ import {
   offchainPurposeForConnectRawTag,
   buildConnectWebSocketUrl,
   createConnectAppSession,
+  createConnectPairingSession,
   createConnectCanonicalRequestAuth,
   createConnectSessionPreview,
   deleteConnectSession,
@@ -964,6 +965,58 @@ function relaySession(preview) {
   socket.open();
   return { session, socket };
 }
+
+test("pairing proves a commitment without an account record or a signing interface", async () => {
+  const vectors = connectVectors;
+  function options() {
+    const preview = createConnectSessionPreview({
+      networkId: NetworkId.parse(vectors.network_id), nonce: Buffer.from(vectors.nonce_hex, "hex"),
+      node: "https://taira.sora.org",
+      appKeyPair: {
+        publicKey: Buffer.from(vectors.app_pk_hex, "hex"), privateKey: Buffer.from(vectors.app_sk_hex, "hex"),
+      },
+    });
+    return {
+      preview, baseUrl: preview.node, webSocketImpl: RecordingWebSocket, networkPrefix: 753,
+      session: { sid: preview.sidBase64Url, token_app: vectors.tokens.app, token_relay: vectors.tokens.relay },
+    };
+  }
+  for (const bad of [{ networkPrefix: undefined }, { permissions: { methods: ["sign_transaction"] } },
+    { inspectAccountIdentity() {} }, { resolveAccountSigningKey() {} }]) {
+    assert.throws(() => createConnectPairingSession({ ...options(), ...bad }), TypeError);
+  }
+  for (const scenario of ["valid", "prefix", "relay", "controller"]) {
+    const inputs = options();
+    if (scenario === "prefix") inputs.networkPrefix = 369;
+    if (scenario === "relay") inputs.session.token_relay = vectors.tokens.app;
+    const session = createConnectPairingSession(inputs);
+    assert.deepEqual(Object.keys(session).sort(), ["close", "waitForApproval"]);
+    const socket = RecordingWebSocket.instances.at(-1);
+    socket.open();
+    if (scenario === "controller") {
+      const account = makeNativeInspectionFixtureAccount();
+      const ciphertext = ml_kem768.encapsulate(inputs.preview.appKeyPair.publicKey).cipherText;
+      socket.receive(encodeControlFrame({
+        sidBytes: inputs.preview.sidBytes, dir: 1, seq: 1,
+        control: encodeApproveControl(inputs.preview, ciphertext, account.accountId,
+          Buffer.alloc(32, 87), vectors.tokens.relay),
+      }));
+      await assert.rejects(session.waitForApproval(), /key does not control/);
+    } else {
+      socket.receive(Buffer.from(relayFrames.approve.hex, "hex"));
+      if (scenario === "valid") {
+        const approval = await session.waitForApproval();
+        assert.equal(approval.accountId, vectors.approval.account_id);
+        assert.equal(toHex(approval.signingPublicKey), vectors.approval.account_public_key_hex);
+        assert.equal(approval.nativeIdentity, undefined);
+      } else {
+        await assert.rejects(session.waitForApproval(), scenario === "relay" ? /signature verification/ : /discriminant/);
+      }
+    }
+    socket.close();
+    await session.close();
+  }
+});
 
 test("browser opens the Rust ML-DSA account approval and decrypts its wallet reply", async () => {
   const vectors = connectVectors;
@@ -2215,6 +2268,27 @@ test("explicit native inspector cannot silently use a local codec on empty resul
   const { session, approve } = nativeInspectedTestSession(async () => undefined);
   approve();
   await assert.rejects(session.waitForApproval(), /must be inspected/u);
+});
+
+test("the browser Connect package journals frames without a Node buffer polyfill", async () => {
+  const compiled = await build({
+    stdin: {
+      contents: 'export { ConnectQueueJournal, ConnectJournalRecord, ConnectJournalError, ConnectDirection } from "@iroha/iroha-js/connect-browser";',
+      resolveDir: process.cwd(),
+    },
+    platform: "browser", format: "esm", bundle: true, write: false,
+  });
+  const browser = await import(`data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString("base64")}`);
+  const options = { storage: "memory" };
+  const journal = new browser.ConnectQueueJournal("-_8", options);
+  const binary = new browser.ConnectQueueJournal(Uint8Array.of(251, 255), options);
+  assert.equal(journal.sessionKey, binary.sessionKey);
+  assert.throws(() => new browser.ConnectQueueJournal("-_9", options), browser.ConnectJournalError);
+  const direction = browser.ConnectDirection.APP_TO_WALLET;
+  await journal.append(direction, 42, [1, 2]);
+  const [record] = await journal.popOldest(direction);
+  assert.ok(record instanceof browser.ConnectJournalRecord);
+  assert.equal(record.sequence, 42n);
 });
 
 test("browser-only Connect verifies approval and raw signature using native Torii inspection", async () => {

@@ -2764,6 +2764,8 @@ fn is_time_sensitive_instruction_type(type_id: TypeId) -> bool {
     }
     matches_any_type!(
         iroha_data_model::isi::private_settlement::ActivatePrivateSettlementPoolV1,
+        iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1,
+        iroha_data_model::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1,
         iroha_data_model::isi::private_settlement::RegisterAtomicPrivateSettlementPrepareV1,
         iroha_data_model::isi::private_settlement::AbortAtomicPrivateSettlementV1,
         iroha_data_model::isi::private_settlement::FinalizeAtomicPrivateSettlementV1,
@@ -14979,6 +14981,7 @@ pub mod tests {
         )));
         let pending_unbond = iroha_data_model::nexus::PublicLaneUnbonding {
             request_id,
+            lots: [(1, Quantity::one())].into(),
             amount: Quantity::one(),
             release_at_ms: 1_700_000_000_000,
             slashable_through_height: 1,
@@ -15108,6 +15111,8 @@ pub mod tests {
     #[test]
     fn time_sensitive_type_table_covers_settlement_and_governance_operations() {
         let classified = [
+            TypeId::of::<iroha_data_model::isi::private_settlement::ActivatePaddedPrivateSettlementPoolV1>(),
+            TypeId::of::<iroha_data_model::isi::private_settlement::RotatePaddedPrivateSettlementPoolPolicyV1>(),
             TypeId::of::<iroha_data_model::isi::private_settlement::ActivatePrivateSettlementPoolV1>(
             ),
             TypeId::of::<
@@ -18237,6 +18242,14 @@ pub mod tests {
                 TransactionSignatureError::ProtocolAuthority
             )
         );
+        // Lane merging must reject both authority classes before computing an identity.
+        for commitment in [&multisig, &protocol] {
+            assert!(matches!(
+                sealed_commitment_checks_before_identity(commitment, &test_network_id(), &both),
+                Err(AcceptTransactionFail::TransactionLimit(error))
+                    if error.reason == refusal(commitment, &both)
+            ));
+        }
     }
     /// A sealed commitment whose signed payload this node could not encode defers; it is
     /// never the limit rejection a forged signature gets (`specs/account_id_commitment.md`

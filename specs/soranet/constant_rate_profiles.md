@@ -23,7 +23,7 @@ tick→bandwidth conversion table used by SDKs, and the CLI interface that opera
 generating configs or status reports.
 
 > **Current relay status:** all relay QUIC endpoint creation is deliberately unreachable in production
-> pending complete qualification of locked quinn-proto 0.11.18. Strict mode is implemented but remains
+> pending complete qualification of locked quinn-proto 0.11.19. Strict mode is implemented but remains
 > independently gated. The patched receive queue charges payload plus fixed overhead per DATAGRAM entry,
 > including zero-length entries. Configuration and live handshake preflight independently
 > reject strict mode until scheduling, resource bounds and the complete end-to-end path are
@@ -148,9 +148,129 @@ strict scheduler is fixed at the `core` profile's 5 ms tick. Relay validation
 therefore rejects `strict=true` with `home` or `null`; those combinations must
 not be activated until a future version binds the timing profile on the wire.
 
+## Strict V1 delivery and repair
+
+One tick sends exactly one 1,024-byte QUIC DATAGRAM in each direction. The
+reserved bidirectional client-initiated record context has index `u64::MAX`.
+Each transmission, including cover and repair, consumes the next SNR1 record
+sequence and nonce in its direction. Ordinary stream records still require
+contiguous sequences. Only this dedicated DATAGRAM context uses a 64-bit
+replay bitmap. A new authenticated slot may advance the window by at most 64.
+Delayed slots within the window are accepted once. Spent and older slots
+consume receive pacing capacity but never extend the eight-tick silence
+deadline. The relay measures both limits on one monotonic clock. It rejects
+a DATAGRAM dequeued at or beyond the deadline even if the socket read is
+already ready. With the core profile, the first fresh cell and each subsequent
+fresh cell must arrive within 40 ms. This includes delays in local scheduling.
+
+The first arrival sets the receive clock. The receiver initially permits
+the current cell and two early cells. Unused capacity expires after seven
+preceding ticks, so even a long sequence of sparse arrivals allows at most
+ten cells together. After exhausting that allowance the next cell requires
+one full tick, including when the burst arrived between tick boundaries.
+Replays count toward the same limit.
+
+The sole strict V1 cell encoding is
+`type=1:u8 || class:u8 || record_len:u16be || SNR1_record || zero_fill`.
+The record authenticates the following mux plaintext, with no trailing bytes.
+The receiver checks the outer class against the authenticated class.
+
+```text
+"SNF1" || channel:u8 || class:u8 || flags:u8 || reserved=0:u8 ||
+lane_id:u64be || payload_len:u16be || delivery:u64be || ack:u64be || payload
+```
+
+- Delivery numbers start at one and increase across all payload channels in
+  the order selected by the scheduler. Cover uses zero and consumes no delivery
+  number. A receiver buffers up to 63 later transitions and releases only the
+  contiguous prefix, at most 64 transitions at once. Duplicate delivery of a
+  repaired transition cannot re-open a lane or repeat payload. Before releasing
+  a batch to the relay's consumer queue, the receiver validates all directional
+  lane transitions and reserves space for the whole batch. A lifecycle error
+  or insufficient queue space closes the transport without forwarding a prefix.
+- Each tick acknowledges the highest contiguous delivery accepted by the
+  opposite-direction mux, initially zero. This is a transport acknowledgement.
+  Application processing and settlement each require their own confirmation.
+  Stale acknowledgements cannot roll back progress. Acknowledging unsent
+  data, conflicting buffered transitions and out-of-window delivery fail closed.
+- The sender retains up to 64 unacknowledged transitions. At 48 ticks since
+  the oldest outstanding transition's last transmission, the next slot repeats
+  that transition with a fresh record sequence and current acknowledgement.
+  Pending repairs take precedence over dequeuing new data. A full window
+  emits cover between repairs. The sender closes after four repairs and one
+  further 48-tick wait without acknowledgement. A receiver with a known gap
+  closes after 304 fresh arrivals without delivery progress.
+- There are no extra transmissions, unscheduled stream retries or automatic
+  downgrades. The relay checks the send deadline before sealing and again
+  before handing the cell to Quinn. A full tick of lateness at either check
+  closes the connection. After sealing, the nonce stays spent even when the
+  cell is discarded. Queue exhaustion, invalid authentication and sustained
+  silence also close the connection. A gap can delay all mux
+  channels. Transport qualification must measure this delay, timer jitter
+  and throughput under burst loss and reordering before enabling strict mode.
+
+The relay reserves one worker per open mux lane through completion of
+the handler and both directions of its byte stream. Each lane queues up
+to 64 input frames, enough for one full repair window, and uses a 1,024-byte
+duplex buffer in each direction. Dispatch never waits for a slow reader.
+Exhausting a queue closes the circuit. FIN drains the request and allows
+the handler to finish its response. An empty response uses OPEN and FIN
+in a single frame. RESET cancels the worker even with a full input queue.
+The relay sends a reverse RESET only if it already opened the response.
+A reset or handler error never generates a success FIN. The relay reaps
+workers even during cover-only traffic. A lane identifier remains reserved
+until its worker has been reaped.
+
+The [duplex regressions](../../tools/soranet-relay/src/runtime/strict_datagram_tests.rs)
+use logical 5 ms slots and the relay's receiver. Each side schedules 144
+maximum-size transitions across three traffic classes. The link reverses
+the initial pair, drops bursts of one to six cells and each first repair,
+substitutes both recent and stale replays for cover, and loses ACKs carried
+by both cover and payload. Separate cases lose an original and every repair
+in either direction. The unaffected side can finish sending, the stalled side
+retains at most 64 transitions, and sealing fails at slot 240 after repairs
+at slots 48, 96, 144 and 192. Other cases check deadline expiry and batch
+rejection with an invalid lane transition or insufficient queue capacity.
+
+The [duplex Quinn tests](../../tools/soranet-relay/src/runtime/strict_datagram_tests/quic.rs)
+use address-validated loopback QUIC with TLS 1.3, a fixture trust root, SNI
+and the SoraNet ALPN. A local hybrid handshake binds the fixture's signed
+relay certificate, TLS leaf pin, suite and strict capabilities. It supplies
+record keys independently of the live admission path. The tests assert that
+production preflight still rejects the matching strict offer.
+
+Both directions run the relay's slot sender and receiver with logical 5 ms
+timestamps. Each DATAGRAM crosses the socket before the test applies loss,
+delay or replay at the receiving side. A 320-slot case checks reordering,
+unequal bursts, lost repairs, asymmetric ACK loss and exact ordered delivery
+across all three traffic classes. Separate cases check that the transport
+supervisor closes the peer with the strict error code at repair exhaustion
+and when sealing overruns its slot. They check the DATAGRAM counts and
+absence of QUIC stream frames.
+
+The [UDP loss regression](../../tools/soranet-relay/src/runtime/strict_datagram_tests/quic/loss.rs)
+discards encrypted loopback packets at the receiving socket before Quinn
+sees them. It loses three consecutive data packets and the first repair.
+It checks the sender's loss counter, exact DATAGRAM counts in both directions
+and ordered, duplicate-free delivery. Path MTU probing and segmentation
+offload are disabled for this fixture to isolate one cell per packet.
+
+The [mux regression](../../tools/soranet-relay/src/runtime/strict_datagram_tests/quic/mux.rs)
+feeds authenticated DATAGRAMs to the relay's circuit monitor. A measurement
+request stops halfway through its length prefix. The test drops its RESET
+after QUIC receipt and verifies that repair releases a second request and
+allows reuse of the original lane. Only the two complete requests receive
+responses.
+
+A [wall-clock loopback regression](../../tools/soranet-relay/src/runtime/tests.rs)
+uses the normal timer loop at a 150 ms test tick. These local checks leave
+real 5 ms pacing, path MTU changes, field loss and jitter, sustained
+throughput, vendor interoperability and production admission unqualified.
+Production QUIC and strict negotiation remain disabled.
+
 ## MTU and padding guidance
 
-- A constant-rate QUIC DATAGRAM carries one exact 1,024 B strict cell (up to 970 logical payload
+- A constant-rate QUIC DATAGRAM carries one exact 1,024 B strict cell (up to 954 logical payload
   bytes after mux, record header, and authentication tag). With QUIC/UDP/IPv6 overhead the packet
   stays below the IPv6 minimum MTU,
   comfortably under the 1,280 B IPv6 minimum MTU and the 1,350 B QUIC handshake recommendation.
@@ -195,7 +315,7 @@ not be activated until a future version binds the timing profile on the wire.
   requires the shared `core` 5 ms profile before strict mode can reach dependency qualification.
 - Defaults keep the capability disabled. The current relay and Sora VPN helper reject all QUIC
   endpoint creation before binding pending qualification of locked Quinn 0.11.12 /
-  quinn-proto 0.11.18, so neither best-effort nor strict constant-rate operation is a shipping path.
+  quinn-proto 0.11.19, so neither best-effort nor strict constant-rate operation is a shipping path.
   Complete end-to-end requalification of the patched transport before activating
   either mode; `strict=true` remains an independent startup configuration error until that work is
   complete.

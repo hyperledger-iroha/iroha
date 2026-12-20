@@ -72,6 +72,8 @@ use std::{
     str::FromStr,
     sync::OnceLock,
 };
+mod delivery;
+pub(crate) use delivery::{DirectOrderbookAck, capture_delivery_ack, ensure_settlement_drained};
 mod orderbook_current_memory;
 const POLICY_STATE_KEY: &str = "sorafs_orderbook_policy_v1";
 const STATUS_STATE_KEY: &str = "sorafs_orderbook_status_v1";
@@ -2835,6 +2837,7 @@ impl Execute for RecordSorafsOrderbookSettlementReceipt {
         authority: &AccountId,
         state_transaction: &mut StateTransaction<'_, '_>,
     ) -> Result<(), InstructionExecutionError> {
+        let acknowledged = delivery::require_delivery_ack(state_transaction, authority, &self)?;
         let receipt = decode_orderbook_payload(
             &self.receipt_payload,
             decode_settlement_receipt_v1_with_limits,
@@ -2846,11 +2849,16 @@ impl Execute for RecordSorafsOrderbookSettlementReceipt {
         let (policy, now) = active_policy(state_transaction, self.policy_digest)?;
         let mut channel = read_channel(state_transaction.world(), receipt.channel_id)?
             .ok_or_else(|| invalid_parameter("settlement receipt references an unknown channel"))?;
-        // Receipt transactions are deliberately relayable. The provider
-        // signature authorizes delivery, while the immutable channel authority
-        // authorizes native custody release. Policy rotation only affects newly
-        // opened channels; an existing channel retains its original release
-        // authority until it closes or expires.
+        // The frozen selection accepts relay transactions. Under the governed successor
+        // the original signer must be this channel's buyer. The lock's release authority
+        // remains a separate binding in both selections.
+        if acknowledged
+            && (authority != &channel.buyer || receipt.issued_at_unix < channel.opened_at_unix)
+        {
+            return Err(invalid_parameter(
+                "delivery acknowledgement requires this channel's buyer and a receipt issued after opening",
+            ));
+        }
         if channel.status != OrderbookSettlementChannelStatusV1::Open {
             return Err(invalid_parameter("settlement receipt channel is not open"));
         }
@@ -4039,6 +4047,7 @@ impl ValidSingularQuery for FindSorafsOrderbookEvents {
 }
 #[cfg(test)]
 mod tests {
+    mod delivery_tests;
     include!("sorafs_orderbook/schema_identity_tests.rs");
     use super::*;
     use crate::{

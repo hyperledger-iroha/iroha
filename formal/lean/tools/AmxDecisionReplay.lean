@@ -1,8 +1,10 @@
 import Amx.DecisionContext
 import Amx.DecisionCoverage
+import Iroha.Isi.Amx.Settle
 
 /-! Replay authenticated height ranges and prepared vote states. The output
-contains the coverage verdict and the first height of every retained epoch. -/
+contains the coverage verdict and the first height of every retained epoch.
+Slot cases compare Prepare and hold at the same authenticated watermark. -/
 open Iroha.Isi.Amx
 
 private def ranges : Nat → List Nat → Except String (List Epoch × List Nat)
@@ -21,9 +23,25 @@ private def entries : List Nat → Except String (List PEntry)
     return ⟨first, first, 0, deadline, 1, vote, settled⟩ :: (← entries rest)
   | _ => .error "truncated vote"
 
+/-- Use the original admission guards on an otherwise protected table. -/
+private def slots (n prior incoming deadline atHeight state : Nat) : String :=
+  let tracker : Tracker := ⟨0, true, ⟨0, 0, prior, 0⟩, none⟩
+  let prepared := (List.range n).map fun i =>
+    let vote := if i = 0 && state = 0 then none else some 0
+    let settled := if i = 0 && state = 2 then some Outcome.abort else none
+    PEntry.mk i (deadline - 1) 0 deadline 1 vote settled
+  let held := (List.range n).map fun i => Held.mk i .abort (if i = 0 then atHeight else prior)
+  let p : Participant := ⟨0, 0, tracker, prior, prepared, held, [], ⟨0⟩, []⟩
+  toString (prepareSpace p incoming) ++ " " ++ toString (holdSpace p incoming)
+
 private def replay (line : String) : Except String String := do
-  let words ← (line.trimAscii.toString.splitOn " ").mapM fun word =>
+  let tokens := line.trimAscii.toString.splitOn " "
+  let capacity := tokens.head? == some "slots"
+  let words ← (if capacity then tokens.drop 1 else tokens).mapM fun word =>
     word.toNat?.elim (.error "invalid height") .ok
+  if capacity then
+    let [n, prior, incoming, deadline, atHeight, state] := words | throw "invalid slots case"
+    return slots n prior incoming deadline atHeight state
   let start :: tip :: count :: rest := words | throw "missing live heights"
   let (archive, votes) ← ranges count rest
   let prepared ← entries votes

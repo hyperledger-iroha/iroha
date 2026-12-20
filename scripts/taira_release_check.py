@@ -854,6 +854,7 @@ CORE_REWARD_ACCOUNTING_STAGES = (("automatic historical nomination rewards, fund
     'validation_fee_rewards::tests::automatic_nominator_failed_transfer_rolls_back_credit_reserve_and_claim_receipt',
     'validation_fee_rewards::tests::automatic_accrual_late_owner_failure_rolls_back_and_retries_exactly_once',
     'validation_fee_rewards::tests::partial_validator_accrual_claim_and_recovery_preserve_repeated_funding',
+    'validation_fee_rewards::tests::beneficiary_sequence_rejects_same_amount_replay_after_new_funding',
     'validation_fee_rewards::tests::conversion_reserves_once_preserves_earning_month_and_obeys_caps',
     'validation_fee_rewards::tests::pending_sbd_and_reserved_xor_are_protected_but_unrelated_funds_are_spendable',
     'validation_fee_rewards::beneficiary::tests::current_owner_requires_explicit_alias_before_initial_and_recovered_claims',
@@ -886,6 +887,7 @@ CORE_REWARD_ACCOUNTING_STAGES = (("automatic historical nomination rewards, fund
     'validation_fee_rewards::history::tests::retirement_journal_decode_refusal_defers_without_retiring_original_bytes',
     'validation_fee_rewards::history::tests::unavailable_original_archive_leaves_journal_and_checkpoint_intact',
     'validation_fee_rewards::settlement::tests::historical_pruning_round_robin_passes_blocked_month_and_preserves_cursor_on_rollback',
+    'validation_fee_rewards::settlement::tests::late_idle_credits_stay_in_their_unserved_month_after_parent_capture',
     'validation_fee_rewards::settlement::tests::historical_pruning_cursor_bounds_work_across_many_independent_months',
     'validation_fee_rewards::settlement::tests::pruning_keeps_up_with_maximum_month_arrivals_behind_pending_funding',
     'query::native_receipts::reward_history::tests::committed_fee_archive_preserves_original_corpus_and_rejects_absent_exposure',
@@ -899,7 +901,8 @@ CORE_REWARD_ACCOUNTING_STAGES = (("automatic historical nomination rewards, fund
     'retail_fee::reward_history::tests::policy_frontier_preserves_dormant_wallet_pricing_until_actual_settlement',
     'validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_automatically_funds_nominator_signed_claims',
     'validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_funded_pool_conversion_automatically_funds_nominator_signed_claims',
-    'validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_nominator_claim_batch_rolls_back_and_stale_parallel_quotes_cannot_pay',
+    'validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_nominator_claims_are_independent_and_failed_batches_roll_back',
+    'validation_fee::tests::runtime_wrapper_tests::reward_tests::unserved_months_remain_reserved_across_replay_and_later_conversion',
     'validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries',
     'validation_fee::tests::runtime_wrapper_tests::reward_tests::crash_tests::process_crashes_preserve_funding_entitlements_claims_and_checkpoints',
     'validation_fee::tests::runtime_wrapper_tests::reward_tests::history_tests::certified_recovery_compacts_superseded_owners_preserves_delayed_claims_and_replays',
@@ -2743,6 +2746,66 @@ CORE_NATIVE_STAKING_PENALTY_STAGES = (("authenticated detector and funded XOR pe
 CORE_STAGES += CORE_NATIVE_STAKING_PENALTY_STAGES
 CORE_STARTUP_STAGES += CORE_NATIVE_STAKING_PENALTY_STAGES
 CORE_ADMISSION_STARTUP_STAGES += CORE_NATIVE_STAKING_PENALTY_STAGES
+
+CORE_VALIDATOR_STAKING_STAGES = (
+    ("validator consent, principal and historical slash liability", (
+        'smartcontracts::isi::staking::tests::global_registration_requires_the_signed_self_bond_before_taking_capacity',
+        'smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_minimum_and_capacity_including_pending',
+        'smartcontracts::isi::staking::tests::bond_preparation_respects_self_only_registration_and_closed_status',
+        'smartcontracts::isi::staking::tests::bond_preparation_counts_pending_nominations_only_toward_capacity',
+        'smartcontracts::isi::staking::tests::pending_parameter_reduction_cannot_admit_a_subminimum_nomination',
+        'smartcontracts::isi::staking::tests::zero_self_bond_retires_and_operator_can_only_return_matured_principal_to_its_owner',
+        'smartcontracts::isi::staking::tests::matured_nomination_returns_while_signed_incumbent_self_stake_remains_held',
+        'smartcontracts::isi::staking::tests::slash_first_loss_and_proportional_delegation_preserve_late_and_released_lots',
+        'smartcontracts::isi::staking::tests::deposit_at_capacity_preserves_original_generation_and_native_exposure',
+        'smartcontracts::isi::staking::tests::sccp_liable_unbond_keeps_exact_pending_request_and_both_balances',
+        'state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window',
+        'state::stake_reserves::tests::restored_global_exit_keeps_open_tenure_until_actual_release',
+        'state::stake_reserves::tests::restored_nominations_require_matching_terms_bounded_pending_principal_and_exact_lots',
+    )),
+    ("validator readiness, retained seats and historical commission", (
+        'smartcontracts::isi::staking::tests::missed_readiness_reentry_requires_fresh_owner_and_same_peer_consent',
+        'state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block',
+        'state::validator_committee::tests::certified_missing_proof_requires_renewal_and_restore_checks_the_exact_seat',
+        'state::validator_committee::tests::committee_retention_extends_exit_and_pending_unbond_liability',
+        'sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats',
+        'sumeragi::epoch_election::tests::frozen_self_unbond_counts_only_while_liable_for_every_target_height',
+        'validation_fee_rewards::exposure::historical_operator_payment_changes_start_a_new_cohort',
+        'validation_fee_rewards::exposure::recovered_operator_and_commission_share_one_beneficiary',
+        'validation_fee_rewards::tests::service_clock_uses_parent_activation_and_rejects_skipped_or_stale_service',
+        'validation_fee_rewards::tests::reward_restore_binds_journal_and_checkpoint_to_their_block',
+        'validation_fee_rewards::reconciliation::tests::restore_accepts_claim_before_same_block_recovery_but_rejects_a_later_claim',
+        'validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_reward_stake_uses_eligible_principal_and_original_nomination_lots',
+        'validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_replays_two_validators_and_both_nominator_claims',
+        'state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts',
+        'state::deserialize::unclaimed_reward_owner_is_bound_to_both_snapshot_heights',
+    )),
+)
+CORE_STAGES += CORE_VALIDATOR_STAKING_STAGES
+CORE_STARTUP_STAGES += CORE_VALIDATOR_STAKING_STAGES
+CORE_ADMISSION_STARTUP_STAGES += CORE_VALIDATOR_STAKING_STAGES
+STAGES += (("signed delegation terms and readiness renewal", (
+    'staking::tests::delegation_flags_require_an_exact_pair_and_refuse_metadata_overrides',
+    'staking::tests::bond_rejects_matching_data_space_balances_before_submission',
+    'staking::tests::register_candidate_signs_exact_registration_and_network',
+    'staking::tests::rebind_renews_the_same_peer_for_the_certified_cutoff',
+)),)
+TORII_UNIT_STAGES += (("public staking terms and verifiable withdrawal readback", (
+    'routing::withdrawal_readback_preserves_the_original_lots_and_commitment',
+    'openapi::tests::registration_metadata_requires_the_complete_delegation_contract',
+    'openapi::tests::public_lane_staking_schema_closes_status_variants_and_unbond_cutoff',
+)),)
+DATA_MODEL_STAGES += (("signed nomination, withdrawal and historical commission", (
+    'nexus::staking::delegation::tests::delegation_contract_is_explicit_bounded_and_signed_in_metadata',
+    'nexus::staking::monetary_codec_tests::monetary_plan_requires_global_balances_for_every_operation',
+    'nexus::staking::monetary_codec_tests::staking_plans_require_whole_xor_minor_units',
+    'nexus::staking::lots::tests::withdrawal_preserves_exact_lots_across_wire_and_rejects_substitution',
+    'validation_fee_rewards::tests::service_commission_preserves_historical_rates_and_full_precision',
+)),)
+PRIMITIVES_QUANTITY_STAGES += (("XOR penalty rounding at currency precision", (
+    'numeric::quantity_accumulator::tests::xor_basis_points_use_currency_precision_and_preserve_refused_inputs',
+)),)
+
 KAGAMI_CANONICAL_XOR_STAGES = (("generated and verified canonical network XOR", (
     'genesis::generate::consensus_manifest_tests::every_network_xor_is_generated_with_global_scale_nine',
     'verify::tests::public_xor_verification_rejects_wrong_scope_and_precision',
@@ -3374,7 +3437,7 @@ def native_artifact_guard(root: Path, target: Path, env: dict[str, str]):
         # Cargo progress observations have no artifact authority; source
         # fingerprints remain guarded while copying verified executables.
         packages = local_package_names(root, env)
-        with source_fingerprints(root, target, "aarch64-unknown-linux-gnu", packages, repair=False):
+        with source_fingerprints(root, target, "x86_64-unknown-linux-gnu", packages, repair=False):
             yield
         return
     # Mutable development checks cannot claim captured-source fingerprint authority.

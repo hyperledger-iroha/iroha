@@ -528,9 +528,11 @@ fn admission_aggregates_shared_gas_and_nexus_funding_before_checking_balances() 
     pipeline.gas.accepted_assets = vec![asset.canonical_address()];
     pipeline.gas.units_per_gas[0].asset = asset.canonical_address();
     let witness = iroha_test_samples::sample_account_witness(&payload.authority);
-    let evaluate = |nexus: &iroha_config::parameters::actual::Nexus| {
+    let mut world = world.block();
+    let evaluate = |world: &crate::state::WorldBlock<'_>,
+                    nexus: &iroha_config::parameters::actual::Nexus| {
         evaluate_nexus_fee_admission_payload(
-            &world.view(),
+            world,
             nexus,
             &nexus.fees,
             &pipeline,
@@ -546,7 +548,9 @@ fn admission_aggregates_shared_gas_and_nexus_funding_before_checking_balances() 
         )
         .map(ValidatedFeeAdmission::into_rejection_tail_quote)
     };
-    let quote = evaluate(&nexus).unwrap().expect("pipeline gas tail");
+    let quote = evaluate(&world, &nexus)
+        .unwrap()
+        .expect("pipeline gas tail");
     let payer = AssetId::new(asset, payload.authority.clone());
     assert_eq!(quote.charges.len(), 2);
     assert_eq!(quote.authority_balances.len(), 1);
@@ -557,9 +561,35 @@ fn admission_aggregates_shared_gas_and_nexus_funding_before_checking_balances() 
     for kind in [FeeChargeKind::Nexus, FeeChargeKind::PipelineGas] {
         assert_eq!(quote.authority_charge_assets[&kind], payer);
     }
+    // Leave exactly enough for both charges. The shared reserve must be
+    // subtracted once, both in admission and in the exported queue capacity.
+    let total = quote.charges[0]
+        .max_bound
+        .checked_add(&quote.charges[1].max_bound)
+        .unwrap();
+    let reserved = quote.authority_balances[&payer]
+        .checked_sub(&total)
+        .unwrap();
+    world
+        .public_lane_stake_reserves
+        .insert(payer.clone(), reserved.clone());
+    let exact = evaluate(&world, &nexus)
+        .unwrap()
+        .expect("both charges funded");
+    assert_eq!(exact.authority_balances[&payer], total);
+    world.public_lane_stake_reserves.insert(
+        payer.clone(),
+        reserved.checked_add(&Quantity::one()).unwrap(),
+    );
+    let error =
+        crate::execution_attempt::expect_completed_rejection(evaluate(&world, &nexus).unwrap_err());
+    assert_eq!(error.code(), FeeRejectionCode::AuthorityPayerInsufficient);
+    world.public_lane_stake_reserves.remove(payer.clone());
+
     // The payer can fund either component alone, but cannot fund both.
     nexus.fees.base_fee = Quantity::from(1_000_000_u32);
-    let error = crate::execution_attempt::expect_completed_rejection(evaluate(&nexus).unwrap_err());
+    let error =
+        crate::execution_attempt::expect_completed_rejection(evaluate(&world, &nexus).unwrap_err());
     assert_eq!(error.code(), FeeRejectionCode::AuthorityPayerInsufficient);
     let required = nexus
         .fees
@@ -573,9 +603,86 @@ fn admission_aggregates_shared_gas_and_nexus_funding_before_checking_balances() 
     );
 }
 
-/// The fee bound and the fee quote of a proof-bearing transaction follow the verification
-/// gas schedule of the committed ZK validity policy the quoting view holds: not the protocol
-/// default, and not a schedule the node installed.
+#[test]
+fn authority_fee_limits_keep_reserved_xor_out_of_distinct_asset_capacity() {
+    let (world, nexus, pipeline, mut payload) = multi_component_fee_quote_fixture();
+    let witness = iroha_test_samples::sample_account_witness(&payload.authority);
+    let mut world = world.block();
+    let xor = AssetId::new(nexus.fees.fee_asset_id.clone(), payload.authority.clone());
+    // This component fixture has 1,000,000 of each asset and a two-XOR base fee.
+    // Leave exactly one fee available for the queue across all reservations.
+    world
+        .public_lane_stake_reserves
+        .insert(xor.clone(), 999_998_u32.into());
+    let draft = quote_nexus_fee_admission_draft(
+        &world,
+        &nexus,
+        &pipeline,
+        &crate::gas::DEFAULT_ZK_GAS,
+        &payload,
+        &witness,
+        0,
+        None,
+        1,
+        Some(DataSpaceId::UNIVERSAL),
+    )
+    .unwrap();
+    let gas = &draft.quote.authority_charge_assets[&FeeChargeKind::PipelineGas];
+    assert_ne!(gas.definition(), xor.definition());
+    assert_eq!(draft.quote.authority_balances[&xor], Quantity::from(2_u32));
+    assert_eq!(
+        draft.quote.authority_balances[gas],
+        Quantity::from(1_000_000_u32)
+    );
+
+    let strict = |world: &crate::state::WorldBlock<'_>, payload: &TransactionPayload| {
+        quote_nexus_fee_admission_payload(
+            world,
+            &nexus,
+            &pipeline,
+            &crate::gas::DEFAULT_ZK_GAS,
+            payload,
+            &witness,
+            0,
+            None,
+            1,
+            Some(DataSpaceId::UNIVERSAL),
+        )
+    };
+    payload.fee_payment = draft.recommended_intent;
+    assert_eq!(strict(&world, &payload).unwrap(), draft.quote);
+    for index in 0..2 {
+        let mut changed = payload.clone();
+        let mut limits = changed.fee_payment.charge_limits().to_vec();
+        limits[index].max_amount = limits[index]
+            .max_amount
+            .checked_sub(&Quantity::one())
+            .unwrap();
+        changed.fee_payment = FeePaymentIntent::authority(limits, None);
+        let error = crate::execution_attempt::expect_completed_rejection(
+            strict(&world, &changed).unwrap_err(),
+        );
+        assert_eq!(error.code(), FeeRejectionCode::SignedLimitExceeded);
+
+        // An adequate amount in the other asset cannot authorize this charge.
+        let mut limits = payload.fee_payment.charge_limits().to_vec();
+        limits[index].asset_definition_id = limits[1 - index].asset_definition_id.clone();
+        changed.fee_payment = FeePaymentIntent::authority(limits, None);
+        let error = crate::execution_attempt::expect_completed_rejection(
+            strict(&world, &changed).unwrap_err(),
+        );
+        assert_eq!(error.code(), FeeRejectionCode::FeeAssetNotCovered);
+    }
+    world
+        .public_lane_stake_reserves
+        .insert(xor, 999_999_u32.into());
+    let error =
+        crate::execution_attempt::expect_completed_rejection(strict(&world, &payload).unwrap_err());
+    assert_eq!(error.code(), FeeRejectionCode::AuthorityPayerInsufficient);
+}
+
+/// The proof uses the committed ZK gas schedule. Both quotes also charge the
+/// authority's first controller write independently of the proof schedule.
 #[test]
 fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
     use iroha_data_model::{
@@ -652,17 +759,18 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
     assert_eq!(count, 1);
     assert_eq!(gas_committed - gas_default, delta);
 
-    // The first witness also writes the authority controller. Price that record
-    // independently of the proof schedule, then apply the fixture's rate of three.
+    // The authority has no record yet. Price its first write from the original
+    // key independently of the quote's controller-record simulation (§7.1).
     assert!(
         view.world()
             .account_controller(&payload.authority)
             .is_none()
     );
     let controller = iroha_data_model::account::AccountController::single(
-        iroha_test_samples::sample_account_key(&payload.authority).expect("fixture signing key"),
+        iroha_test_samples::sample_account_key(&payload.authority).expect("fixture authority key"),
     );
     let record_gas = crate::gas::account_controller_record_gas(&controller);
+    assert!(record_gas > 0);
     let pipeline_gas_bound = |zk_gas: &ConfidentialGas| {
         let draft = quote_nexus_fee_admission_draft(
             view.world(),
@@ -670,7 +778,7 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
             &pipeline,
             zk_gas,
             &payload,
-            &iroha_test_samples::sample_account_witness(&payload.authority),
+            &witness,
             0,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture clock"),
@@ -687,17 +795,20 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
             .max_bound
             .clone()
     };
+    // The fixture charges three units per gas unit. Only proof gas changes.
+    let policy_bound = pipeline_gas_bound(&committed);
+    let default_bound = pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS);
     assert_eq!(
-        pipeline_gas_bound(&committed),
+        policy_bound,
         Quantity::from(u128::from(gas_committed + record_gas) * 3)
     );
     assert_eq!(
-        pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS),
+        default_bound,
         Quantity::from(u128::from(gas_default + record_gas) * 3)
     );
-    assert_ne!(
-        pipeline_gas_bound(&committed),
-        pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS)
+    assert_eq!(
+        policy_bound.checked_sub(&default_bound).unwrap(),
+        Quantity::from(u128::from(delta) * 3)
     );
 }
 /// A quote and the execution of the transaction it prices bill the same bytes, for a single-key

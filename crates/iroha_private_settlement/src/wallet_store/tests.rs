@@ -10,9 +10,17 @@ use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
 use iroha_crypto::{Algorithm, KeyPair};
 
 mod abort;
+mod cut;
 mod digest_framing;
+mod history;
 mod one_call_abort;
+mod reuse;
 mod withdraw;
+
+#[test]
+fn two_payments_reopened_recipient_spends_received_note() {
+    reuse::reopen_and_spend();
+}
 
 type Original = (
     PrivateSettlementProofIntentV1,
@@ -127,7 +135,7 @@ fn wallet_open_creates_no_record_and_refuses_zero_key_or_unbounded_allowance() {
     );
     let (state, exists) = wallet.load().unwrap();
     assert!(!exists);
-    assert!(state.reservations.is_empty());
+    assert!(state.inputs.reservations.is_empty());
     assert_eq!(
         std::fs::read_dir(wallet.directory.path()).unwrap().count(),
         0
@@ -145,6 +153,29 @@ fn wallet_open_creates_no_record_and_refuses_zero_key_or_unbounded_allowance() {
 }
 
 #[test]
+fn foreign_funding_opening_cannot_create_or_acquire_wallet_custody() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = open_wallet(&root);
+    let refuse = || {
+        let (intent, terms, mut opening, authorized) = original();
+        opening.policy.policy_digest = Hash::new(b"another policy");
+        assert!(matches!(
+            wallet.stage_authorized(&intent, 0, &terms, opening, authorized),
+            Err(Error::Binding)
+        ));
+    };
+    refuse();
+    assert_eq!(
+        std::fs::read_dir(wallet.directory.path()).unwrap().count(),
+        0
+    );
+    let lock = wallet.writer().unwrap();
+    refuse();
+    assert!(!wallet.directory.path().join(STATE_NAME).exists());
+    drop(lock);
+}
+
+#[test]
 fn independent_wallet_handles_share_one_native_publication_lock() {
     let root = tempfile::tempdir().unwrap();
     let first = open_wallet(&root);
@@ -156,7 +187,7 @@ fn independent_wallet_handles_share_one_native_publication_lock() {
     let lock = second.writer().unwrap();
     let (state, exists) = second.load().unwrap();
     assert!(exists);
-    assert!(state.reservations.is_empty());
+    assert!(state.inputs.reservations.is_empty());
     second.publish(&lock, true, &state).unwrap();
 }
 
@@ -204,7 +235,10 @@ fn wallet_index_reopen_refuses_foreign_key_and_corruption_without_replacement() 
     let row = opaque_row(&wallet, 24);
     let expected_id = row.id;
     let state = State {
-        reservations: vec![row],
+        inputs: ReservationIndex {
+            reservations: vec![row],
+        },
+        ..State::default()
     };
     let lock = wallet.writer().unwrap();
     wallet.publish(&lock, false, &state).unwrap();
@@ -223,7 +257,10 @@ fn wallet_index_reopen_refuses_foreign_key_and_corruption_without_replacement() 
     assert_eq!(std::fs::read(&path).unwrap(), original);
     drop(wallet);
     let reopened = open_wallet(&root);
-    assert_eq!(reopened.load().unwrap().0.reservations[0].id, expected_id);
+    assert_eq!(
+        reopened.load().unwrap().0.inputs.reservations[0].id,
+        expected_id
+    );
     let mut corrupt = original;
     corrupt[0] ^= 1;
     reopened
@@ -245,7 +282,10 @@ fn refused_wallet_publication_preserves_the_original_index() {
     let limited = FilePrivateSettlementWallet::open(wallet.directory.path(), &[61; 32], 1).unwrap();
     let lock = wallet.writer().unwrap();
     let candidate = State {
-        reservations: vec![opaque_row(&wallet, 31)],
+        inputs: ReservationIndex {
+            reservations: vec![opaque_row(&wallet, 31)],
+        },
+        ..State::default()
     };
     assert!(matches!(
         limited.publish(&lock, true, &candidate),
@@ -255,7 +295,7 @@ fn refused_wallet_publication_preserves_the_original_index() {
         std::fs::read(wallet.directory.path().join(STATE_NAME)).unwrap(),
         original
     );
-    assert!(wallet.load().unwrap().0.reservations.is_empty());
+    assert!(wallet.load().unwrap().0.inputs.reservations.is_empty());
 }
 
 #[test]
@@ -269,19 +309,22 @@ fn consumed_markers_keep_input_exclusions_and_require_complete_terminal_shape() 
     let input = consumed.input_ids[0];
     let lock = wallet.writer().unwrap();
     let mut state = State {
-        reservations: vec![consumed],
+        inputs: ReservationIndex {
+            reservations: vec![consumed],
+        },
+        ..State::default()
     };
     wallet.publish(&lock, false, &state).unwrap();
     let reopened = wallet.load().unwrap().0;
-    assert_eq!(reopened.reservations[0].input_ids, [input]);
-    assert!(reopened.reservations[0].pending.is_none());
-    state.reservations[0].completion = None;
+    assert_eq!(reopened.inputs.reservations[0].input_ids, [input]);
+    assert!(reopened.inputs.reservations[0].pending.is_none());
+    state.inputs.reservations[0].completion = None;
     wallet.publish(&lock, true, &state).unwrap();
     assert!(matches!(wallet.load(), Err(Error::Binding)));
-    state.reservations[0].completion = Some(Completion::Consumed([42; 32]));
+    state.inputs.reservations[0].completion = Some(Completion::Consumed([42; 32]));
     let mut other = opaque_row(&wallet, 36);
     other.input_ids = vec![input];
-    state.reservations.push(other);
+    state.inputs.reservations.push(other);
     wallet.publish(&lock, true, &state).unwrap();
     assert!(
         matches!(wallet.load(), Err(Error::Binding)),
@@ -442,6 +485,7 @@ fn preflight_sizes_the_staged_authorization_without_binding_a_round_or_publishin
             .load()
             .unwrap()
             .0
+            .inputs
             .reservations
             .iter()
             .all(|reservation| reservation.round.is_none()),
@@ -612,6 +656,7 @@ fn verified_success_consumes_all_original_legs_atomically_and_reopens_only_as_co
             .load()
             .unwrap()
             .0
+            .inputs
             .reservations
             .iter()
             .all(|row| row.pending.is_some() && row.completion.is_none())
@@ -621,6 +666,7 @@ fn verified_success_consumes_all_original_legs_atomically_and_reopens_only_as_co
     let reopened = open_wallet(&root);
     let pending = reopened.load().unwrap().0;
     let original_inputs = pending
+        .inputs
         .reservations
         .iter()
         .map(|row| row.input_ids.clone())
@@ -629,14 +675,19 @@ fn verified_success_consumes_all_original_legs_atomically_and_reopens_only_as_co
         .reconcile_verified(round, &fixture.prepared, &fixture.receipt)
         .unwrap();
     let terminal = reopened.load().unwrap().0;
-    assert_eq!(terminal.reservations.len(), 2);
+    assert_eq!(terminal.inputs.reservations.len(), 2);
     assert!(
-        terminal.reservations.iter().all(|row| row.pending.is_none()
-            && row.completion.is_some()
-            && row.round == Some(round))
+        terminal
+            .inputs
+            .reservations
+            .iter()
+            .all(|row| row.pending.is_none()
+                && row.completion.is_some()
+                && row.round == Some(round))
     );
     assert_eq!(
         terminal
+            .inputs
             .reservations
             .iter()
             .map(|row| row.input_ids.clone())
@@ -705,6 +756,7 @@ fn verified_success_cleanup_refuses_foreign_receipt_and_local_custody_failure_wi
             .load()
             .unwrap()
             .0
+            .inputs
             .reservations
             .iter()
             .all(|row| row.pending.is_some())
@@ -887,6 +939,7 @@ fn successful_cleanup_worker_keeps_original_round_custody_after_awaiter_cancella
                 .load()
                 .unwrap()
                 .0
+                .inputs
                 .reservations
                 .iter()
                 .all(|row| row.pending.is_some())
@@ -903,6 +956,7 @@ fn successful_cleanup_worker_keeps_original_round_custody_after_awaiter_cancella
                 .load()
                 .unwrap()
                 .0
+                .inputs
                 .reservations
                 .iter()
                 .all(|row| row.pending.is_none() && row.completion.is_some())

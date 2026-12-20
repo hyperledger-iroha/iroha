@@ -142,7 +142,10 @@ earlier view for candidate keys, stake and policy, then checks the later
 view for custody, the retained schedule and the parent anchor. A mandatory
 penalty may remove the prepared target's custody. In that case the next
 epoch retains the incumbents and cancels the preparation. The ranking
-still uses B−2. The opening block cannot promote an unready target,
+still uses B−2. Only a seat missing its signed readiness proof is deferred
+from the next draw and marked for renewal. A cancelled attempt with all
+signatures does not exclude its entire roster. PQ seats have no threshold
+credential prerequisite. The opening block cannot promote an unready target,
 voluntarily cross the frozen minimum or rewrite candidate bindings.
 
 ### Native execution and replay
@@ -184,7 +187,21 @@ The worker publishes the public freeze and opening as canonical
 Each checked alternative is retained by height and control for view changes.
 Only the native history cursor can authenticate the decision that selects
 the frame in `pq-finality/beacon-committed/`. Keep the originals through
-replay. A running lagging peer can request committed public evidence.
+replay. After all incumbent voters retire, a running node can still ask
+a connected peer for the locked freeze by its exact control or the opening
+for the certified parent. This uses one extra transfer at a time. The
+receiver pins both the peer and declared length, discards transfers after
+eight seconds without progress and rotates through peers. It checks the original roster, signatures, control and
+parent locally. Peers outside the roster cannot request private deliveries
+or contribute recipient rows.
+
+After applying B−1, even a non-signing observer drives its local inbox at
+B. The inbox checks the native certificate and the exact header control
+before archiving the opening. It retries on missing evidence or a busy
+State view. This lets the observer finish the B−1 execution archive when
+the next client is waiting for that receipt before submitting a B
+transaction. It gives the observer no signing role in either committee.
+
 A cold start needs the original public history locally before native recovery.
 Offline `--check-replay` reads only committed or exact control-pinned frames
 with an isolated Kura copy. It cannot issue signatures or open custody.
@@ -251,28 +268,93 @@ four bonded candidate accounts, four successor readiness signatures,
 fresh operator homes and three epochs on a local certified chain. It
 checks H12 activation, H13 voting by the new seats, the new committee's
 first draw, replay from genesis and reopening both execution signers.
+At H18, cancellation suspends all four seats from future draws on both
+the running and replayed chain. At H19 one owner pays to renew eligibility
+using its peer's ML-DSA signature on the H18 block hash. Only that seat
+becomes eligible again. All four bonds remain in escrow.
 The retiring publisher waits for a locally authorized assignment at H12.
 The incoming publisher also checks a conditional assignment which did
 not take effect at H6. See the [operator handoff](sumeragi_pq_archive.md#install-operator-pins-and-run).
 
-The separate `npm run test:stock-pq-network` check in Sora Cars targets
-four local daemons, retained authority at H8, cancellation at H16 and
-paid settlement at H17 after restart. It requires matching builds of
-`iroha3d_pq`, `iroha-stock` and the local SDK. It checks two draws in
-the Rust, JavaScript and desktop readers. This scenario keeps the same
-native validators throughout.
+On 19 December 2026, `npm run test:stock-pq-network` in Sora Cars
+passed on four local daemons with newly provisioned operator homes.
+They activated keyed State at H6 and H11, retained authority at H8,
+cancelled an unready committee at H16 and agreed on the settled record
+and execution root at H17 after a validator restart. All four incumbents
+remained in office. A Rust reader checked both draws. The JavaScript
+reader authenticated the six receipts from H12 through H17 over a local
+mirror. A fresh desktop process reconstructed the six-unit award at H16
+and checked settlement and both claim balances at H17. Both readers
+rejected altered evidence without advancing. They use the same native
+verification implementation with separate cursors and pins. The browser
+did not sign the entries in this run.
 
-Run `npm run test:stock-pq-rotation` in the same environment for the
-[eight-process gate](../../integration_tests/tests/native_game_sessions/stock/operator/rotation.rs).
-Its four incoming operators register bonded candidates at H2–5 and
-sign their readiness at H9–12. Three incumbents install the paired
-assignment after H15. H16 must authorize all four replacements. One
-incoming and one retiring process restart before H17. Only the elected
-operators may vote in the last epoch. Their first freeze and opening
-are H22 and H23. The original and successor archives must agree through
-H24, including on the validators that were observers. The wallet starts
-again at H1 with the independently commissioned H17–24 witness policy.
-The test uses a disposable schema pin for history verification only.
+Use the matching local SDK and desktop checkout as above. Both network
+commands build the daemon, test and CLI offline and use the executables
+reported by Cargo. They require Python 3.11 or newer for the execution
+vote relay. Set `IROHA_STOCK_PYTHON` to its absolute path.
+
+The separate [eight-process rehearsal](../../integration_tests/tests/native_game_sessions/stock/operator/rotation.rs)
+passed on 19 December 2026 with `npm run test:stock-pq-rotation`.
+Four incoming operators registered bonded candidates at H2–5 and
+signed readiness at H9–12. A preapproved incumbent published its H16
+vote before the other three installed their paired assignments. The
+test authenticated that vote against the final decision. H16 activated
+all four replacements. One incoming and one retiring process restarted
+before H17. The successor committee produced a freeze and opening at
+H22 and H23. All eight archives agreed through H24. That decision cancelled
+the exact second preparation from H16 because the earlier signatures did
+not cover it. The incumbents continued serving.
+
+The game and desktop readers separately started at H1 with the H17–24
+witness policy. The desktop rejected an H17 page when H16 was missing.
+This test used a disposable schema pin for history verification only.
+It used funded transactions for candidate admission and readiness.
+The 19 December tests used separate chains for the race and the replacement.
+
+### Browser race across a handoff
+
+Run `npm run test:stock-pq-browser` in Sora Cars with the same local SDK,
+desktop checkout and Python interpreter, plus Playwright Chromium. The
+[paid handoff test](../../integration_tests/tests/native_game_sessions/stock/operator/rotation/race.rs)
+uses eight processes and twelve-block epochs. All operators approve the
+conditional assignments before startup. The separate rotation test above
+exercises installation while running.
+
+| Height | Required evidence |
+| --- | --- |
+| H2–5 | Four accounts register bonded candidates after genesis |
+| H6–15 | Four incumbent attestations for each keyed State change, activation at H10 and H15 and the H12 election |
+| H16–19 | Four incoming signatures on that exact preparation |
+| H20–23 | Browser Open and Join, second driver's paid Join, browser Start and the second freeze and opening |
+| H24 | Browser checkpoint and certified transfer of all four seats |
+| H25 | Restarted operators follow the new quorum and a fresh witness panel authenticates the unchanged terminal record |
+| H26 | An independent payer settles and all eight replicas show the six-unit credit and empty reserve |
+
+The incumbent policy covers H20–24. The successor covers H25–36. Both
+readers start from signed genesis and must reproduce the original H24
+digest. A missing H24 decision cannot be replaced with a vote from H25.
+The publisher opts in to releasing the H25 review with the H26 receipt.
+The game fetches both from the public mirror. The desktop also tests
+[policy renewal](stock_replay.md#operator-publication), reopens the old
+receipt and verifies the relayer's transaction through its read-only
+settlement API. Neither lookup changes the renewed H25 position.
+
+On 20 December 2026 (JST) the combined test passed on two fresh networks.
+Each run withheld one execution vote endpoint from the relay. All eight archives contained
+the certified H23 opening before Chromium submitted H24. One outgoing
+and one incoming operator restarted after the transfer. All replicas
+then agreed that the winner gained six test XOR, the other driver's
+balance was unchanged and custody had no remaining reserve. The desktop
+used scripted consent and then a fresh process without a spending key.
+The wallet and game use separate readers with the same native verifier.
+
+The disposable network and transaction identifiers distinguish the two runs.
+
+| Network ID in hex | H26 settlement transaction |
+| --- | --- |
+| `7b1263ead11d3a08cf46abc0a53668f1c422f968f6a1864869823e1b42eee68f` | `890cbc8b393ab3c40139c3255ae0f05f1a2452be9dba7c5a0f4b4f15689b79c3` |
+| `6d5cb25e0de9af2e9e08ec106b9fd8c0afadaeaa1f47c3eccb077c0e9e86cf23` | `2738924f5fffa924f0f9ee93c24c4cf1861d517deb6aad6cff75de289936bd1d` |
 
 ### Limits of the evidence
 
@@ -286,14 +368,15 @@ It does not establish secrecy against adaptive compromise, secure erasure,
 unpredictability under concurrent executions or cryptographic security of
 the composition.
 
-The public test keys and synthetic World results in the signed fixtures
-are for verification tests only. Before deployment, qualify a full native
-driver and peer delivery path, including durable recovery of every sideframe,
-retention of the pre-disclosure eligibility cut, live all-seat readiness
-without a BLS share, deterministic execution and replay in World, and
-recovery under faulty withholding. Audit the construction independently.
-Exercise both committees across the boundary on a live disposable network
-before commissioning public wallets.
+The daemon rehearsals ran on one machine using disposable keys.
+Operator approvals and the witness policy were provisioned locally.
+Before deployment, audit the construction independently. Repeat the
+handoff across independent hosts under faulty withholding and partitions.
+Exercise cold custody restoration, bounded retention and recovery from
+the authenticated public archive. Repeat the paid race on the intended
+deployment profile. The tested checkpoint executed before the policy
+expired. Recovery of an approval that executes only after its original
+witness interval has expired remains unqualified.
 
 ## Replacement criteria
 

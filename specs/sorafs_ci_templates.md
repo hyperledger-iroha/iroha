@@ -15,6 +15,11 @@ and a pinned native validator.
 
 A minimal provider-neutral job is:
 
+Set `RETENTION_EPOCH` to the reviewed positive retention deadline in Unix seconds.
+Reuse that exact value when reproducing an artifact. Native registration requires
+it to be later than the finalized submission time plus 24 hours; allow additional
+time for submission and finality.
+
 ```bash
 sorafs_cli car pack \
   --input=payload.bin \
@@ -23,6 +28,7 @@ sorafs_cli car pack \
   --summary-out=artifacts/car_summary.json
 
 sorafs_cli manifest build \
+  --pin-retention-epoch="${RETENTION_EPOCH:?set the reviewed Unix-seconds deadline}" \
   --summary=artifacts/car_summary.json \
   --manifest-out=artifacts/manifest.to \
   --manifest-json-out=artifacts/manifest.json

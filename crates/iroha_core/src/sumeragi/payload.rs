@@ -8,7 +8,7 @@
 //! The leader's builder peeks at the queue (it never removes transactions), keeps the queue's
 //! FIFO order, and fills the block up to the payload byte cap and the on-chain transaction cap.
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{borrow::Borrow, num::NonZeroUsize, time::Duration};
 
 use iroha_primitives::time::TimeSource;
 
@@ -16,7 +16,7 @@ use super::lanes::routing::{GLOBAL_LANE, RoutingInputs, read_routing_root_scope}
 use crate::{
     block::{BlockBuilder, ValidBlock},
     execution_attempt::ExecutionAttemptError,
-    queue::Queue,
+    queue::{PendingScan, Queue, QueuedTransaction},
     state::{State, StateReadOnly, WorldReadOnly, compute_confidential_feature_digest},
     tx::AcceptedTransaction,
 };
@@ -297,7 +297,7 @@ pub fn assemble_with_merges(
 pub(crate) fn assemble_with_parent_service(
     state: &State,
     assembly: Assembly<'_>,
-    transactions: &[AcceptedTransaction<'static>],
+    transactions: &[impl Borrow<AcceptedTransaction<'static>>],
     merges: &MergeProposal,
     parent_service: Option<&super::certified_chain::ParentServicePreparation>,
     include_da: bool,
@@ -351,7 +351,7 @@ pub(crate) fn assemble_with_parent_service(
 pub(crate) fn recheck_sccp_forgery_for_proposal(
     view: &crate::state::StateView<'_>,
     assembly: Assembly<'_>,
-    selected: &mut Vec<AcceptedTransaction<'static>>,
+    selected: &mut Vec<impl Borrow<AcceptedTransaction<'static>>>,
     merges: &MergeProposal,
 ) -> Result<(), PayloadError> {
     use crate::smartcontracts::isi::sccp::admission;
@@ -366,7 +366,7 @@ pub(crate) fn recheck_sccp_forgery_for_proposal(
         if !selected.iter().any(|transaction| {
             admission::exempt_class_of_entrypoint(
                 view.world(),
-                transaction.entrypoint(),
+                transaction.borrow().entrypoint(),
                 committed_time_ms,
                 next_height,
             ) == Some(admission::SccpExemptClassV1::ForgeryEvidence)
@@ -390,7 +390,7 @@ pub(crate) fn recheck_sccp_forgery_for_proposal(
         );
         let time = crate::block::creation_time_after_inputs(
             minimum.max(proposed),
-            selected.iter().map(AcceptedTransaction::entrypoint),
+            selected.iter().map(|tx| tx.borrow().entrypoint()),
         )
         .ok_or(PayloadError::TimeOverflow)?;
         let time_ms = u64::try_from(time.as_millis()).map_err(|_| PayloadError::TimeOverflow)?;
@@ -399,6 +399,7 @@ pub(crate) fn recheck_sccp_forgery_for_proposal(
         let mut refusal = None;
         let mut kept_forgery = false;
         selected.retain(|transaction| {
+            let transaction = transaction.borrow();
             if refusal.is_some()
                 || admission::exempt_class_of_entrypoint(
                     view.world(),
@@ -440,7 +441,7 @@ pub(crate) fn recheck_sccp_forgery_for_proposal(
 pub(crate) fn recheck_progress_for_proposal(
     view: &crate::state::StateView<'_>,
     assembly: Assembly<'_>,
-    selected: &mut Vec<AcceptedTransaction<'static>>,
+    selected: &mut Vec<impl Borrow<AcceptedTransaction<'static>>>,
     merges: &MergeProposal,
     wall_time: Duration,
 ) -> Result<(), PayloadError> {
@@ -470,7 +471,7 @@ pub(crate) fn recheck_progress_for_proposal(
         let _ = proposed;
         let time = crate::block::creation_time_after_inputs(
             minimum,
-            selected.iter().map(AcceptedTransaction::entrypoint),
+            selected.iter().map(|tx| tx.borrow().entrypoint()),
         )
         .ok_or(PayloadError::TimeOverflow)?;
         let time_ms = u64::try_from(time.as_millis()).map_err(|_| PayloadError::TimeOverflow)?;
@@ -487,7 +488,7 @@ pub(crate) fn recheck_progress_for_proposal(
         let fresh = !keepalive::needs_fresh_carrier(time_ms, wall_ms, policy.due_work_max_lag_ms);
         let mut kept = false;
         selected.retain(|transaction| {
-            let Some(payload) = keepalive::payload(transaction.entrypoint()) else {
+            let Some(payload) = keepalive::payload(transaction.borrow().entrypoint()) else {
                 return true;
             };
             if keepalive::count(&payload.instructions) == 0 {
@@ -572,7 +573,7 @@ fn current_sccp_forgery(
 fn build_at(
     state: &State,
     assembly: Assembly<'_>,
-    transactions: &[AcceptedTransaction<'static>],
+    transactions: &[impl Borrow<AcceptedTransaction<'static>>],
     merges: &MergeProposal,
     time: Duration,
     parent_service: Option<&super::certified_chain::ParentServicePreparation>,
@@ -582,7 +583,6 @@ fn build_at(
     work_tests::record_build_at();
     let height = assembly.parent.header().height().get().saturating_add(1);
     let (_, time_source) = TimeSource::new_mock(time);
-    let accepted = transactions.to_vec();
     let nexus = state.nexus_snapshot();
     let view = state.view();
     let npos = view
@@ -603,6 +603,7 @@ fn build_at(
     let contexts = transactions
         .iter()
         .map(|tx| {
+            let tx = tx.borrow();
             let route = inputs.execution_route(tx, height)?.ok_or_else(|| {
                 PayloadError::NotCanonical("committed execution route is unavailable".into())
             })?;
@@ -638,6 +639,9 @@ fn build_at(
         Some((records, pins)) => (Some(records), Some(pins)),
         None => (None, None),
     };
+    // Transfer an owned input graph only at the block boundary. The FIFO selection,
+    // routing and final time checks all borrowed the original funded Queue shells.
+    let accepted = transactions.iter().map(|tx| tx.borrow().clone()).collect();
     let builder = BlockBuilder::new_with_time_source(accepted, time_source)
         .chain(assembly.view, Some(assembly.parent))
         .with_da_commitments(da_commitments)
@@ -860,14 +864,18 @@ pub fn select(
     merges: &MergeProposal,
     wall_time: Duration,
 ) -> Result<Vec<AcceptedTransaction<'static>>, PayloadError> {
-    select_with_input_limit(view, queue, max_bytes, usize::MAX, merges, wall_time)
-        .map(|selection| selection.transactions)
+    let selected = select_with_input_limit(view, queue, max_bytes, usize::MAX, merges, wall_time)?;
+    Ok(selected
+        .transactions
+        .iter()
+        .map(|tx| tx.as_accepted().clone())
+        .collect())
 }
 
 /// Local packing observations at selection, before the progress recheck and wire fit.
 /// The queue can change during the scan. Only the selected inputs enter the proposal.
 pub(super) struct FreshSelection {
-    pub(super) transactions: Vec<AcceptedTransaction<'static>>,
+    pub(super) transactions: Vec<QueuedTransaction>,
     pub(super) slots: usize,
     pub(super) candidates: usize,
     pub(super) inspected: usize,
@@ -875,7 +883,8 @@ pub(super) struct FreshSelection {
     pub(super) bytes: usize,
 }
 
-/// Pack fresh optional inputs within the measured execution hint after reserving mandatory merges.
+/// Keep the original Queue shells through rechecks, lease capture and proposal sizing.
+/// The input hint applies after reserving capacity for mandatory merges.
 pub(super) fn select_with_input_limit(
     view: &crate::state::StateView<'_>,
     queue: &std::sync::Arc<Queue>,
@@ -908,9 +917,13 @@ pub(super) fn select_with_input_limit(
         byte_skips: 0,
         bytes: 0,
     };
-    let Some(pending) =
-        queue.pending_input_window(view, queue_scan_limit(max_transactions), max_transactions)
-    else {
+    let Some((mut pending, _)) = queue.bounded_pending_window(
+        view,
+        queue_scan_limit(max_transactions),
+        PendingScan::Global {
+            fill_slots: max_transactions,
+        },
+    ) else {
         return Ok(selection);
     };
     selection.candidates = pending.len();
@@ -934,7 +947,9 @@ pub(super) fn select_with_input_limit(
                 .saturating_mul(cadence),
         )
     });
-    let mut selected: Vec<crate::queue::QueuedTransaction> = Vec::new();
+    // Compact the bounded FIFO window in place. The prefix owns the selected
+    // handles in order. Swapping only with a visited slot leaves the suffix intact.
+    let mut selected = 0;
     let mut bytes = 0usize;
     let committed_time_ms = crate::smartcontracts::isi::sccp::hold::committed_time_ms(view)
         .map_err(|error| PayloadError::SignatureCustodyInvariant(error.to_string()))?;
@@ -958,11 +973,12 @@ pub(super) fn select_with_input_limit(
         })
         .max()
         .map(|(_, hash)| hash);
-    for transaction in pending {
-        if selected.len() >= max_transactions {
+    for index in 0..pending.len() {
+        if selected >= max_transactions {
             break;
         }
         selection.inspected += 1;
+        let transaction = &pending[index];
         let Some(lane) = inputs.route(transaction.as_accepted(), height)? else {
             continue;
         };
@@ -1049,7 +1065,7 @@ pub(super) fn select_with_input_limit(
             );
             let time = crate::block::creation_time_after_inputs(
                 minimum.max(proposed),
-                selected
+                pending[..selected]
                     .iter()
                     .map(|chosen| chosen.entrypoint())
                     .chain(std::iter::once(transaction.entrypoint())),
@@ -1068,17 +1084,15 @@ pub(super) fn select_with_input_limit(
         }
         forgery_selected |= class == Some(SccpExemptClassV1::ForgeryEvidence);
         bytes = next;
-        selected.push(transaction);
+        pending.swap(selected, index);
+        selected += 1;
     }
-    if selected.is_empty() && merges.merges.is_empty() && future_input {
+    if selected == 0 && merges.merges.is_empty() && future_input {
         return Err(PayloadError::ClockAhead);
     }
-    // The block owns its inputs: copy exactly the selected transactions, once.
+    pending.truncate(selected);
+    selection.transactions = pending;
     selection.bytes = bytes;
-    selection.transactions = selected
-        .iter()
-        .map(|transaction| transaction.as_accepted().clone())
-        .collect();
     Ok(selection)
 }
 

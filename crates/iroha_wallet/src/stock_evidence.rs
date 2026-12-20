@@ -539,6 +539,9 @@ impl StockSourceV1 {
         let committed = self.committed(expected)?;
         let source = prior.verified();
         let result = self.verified();
+        if result.verify_recovery(&source, expected, &committed)? {
+            return Ok(());
+        }
         if matches!(
             source.session.phase,
             super::GamePhaseV1::Lobby | super::GamePhaseV1::Playing

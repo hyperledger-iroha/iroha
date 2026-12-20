@@ -127,7 +127,12 @@ isi "iroha.asset.uid.enrollment.activate.v1" where
     "crates/iroha_core/src/smartcontracts/isi/asset_uid_enrollment.rs::fn owner(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn validate_reconciliation(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn beneficial_with_owner(",
-    "crates/iroha_core/src/state/asset_uid.rs::fn member_policy_with_owner(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub fn member_policy(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub(super) fn member_policy_with_owner(",
+    "crates/iroha_core/src/state/asset_uid/binding_custody.rs::pub(super) fn binding_uid_with_owner(",
+    "crates/iroha_core/src/state/asset_uid.rs::pub(super) fn decode_admitted<T>(",
+    "crates/iroha_data_model/src/asset/uid/policy_custody.rs::impl AllocatedAssetUidPolicyV1 {",
+    "crates/iroha_data_model/src/asset/uid.rs::fn validate_uid_shape(",
     "crates/iroha_core/src/state/asset_uid_enrollment.rs::pub fn enrollment_with_owner("]
   model := exec
   characterization := [exec_ok_iff]

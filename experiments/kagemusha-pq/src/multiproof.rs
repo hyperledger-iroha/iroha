@@ -14,28 +14,34 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, ensure};
 use plonky2::{
     field::{
-        extension::{Extendable, FieldExtension},
+        extension::Extendable,
         types::{Field, Field64, PrimeField64},
     },
-    fri::oracle::SALT_SIZE,
+    fri::{oracle::SALT_SIZE, verifier::fri_verify_proof_of_work},
     hash::hash_types::HashOut,
     plonk::{circuit_data::CommonCircuitData, proof::CompressedProofWithPublicInputs},
 };
 
 use crate::{F, recursive::Proof, suite::Config};
 
+mod initial;
 mod leaf;
+mod replay;
 mod roots;
 mod tail;
+
+pub(crate) use tail::rebuild_final;
 
 type Compressed = CompressedProofWithPublicInputs<F, Config, 2>;
 type Common = CommonCircuitData<F, 2>;
 type E = <F as Extendable<2>>::Extension;
 
-#[derive(Clone, Copy)]
 enum Direction<'a> {
     Encode(&'a Proof, &'a [E]),
-    Decode { digest: HashOut<F>, betas: &'a [E] },
+    Decode {
+        known: &'a BTreeMap<usize, E>,
+        polynomial: &'a mut Option<Box<[E; 128]>>,
+    },
 }
 
 /// The backend expects complete, consistently sized rows and paths. Validate
@@ -190,28 +196,22 @@ fn visit_initial(
     Ok(())
 }
 
-// Each distinct coset omits one evaluation. Consume the remaining folds
-// only after authenticating the initial positions against Fiat-Shamir.
-fn visit_steps(
+// For sparse commitments the first query into a leaf determines the
+// omitted slot. The remaining values and siblings use ascending leaf order.
+fn visit_sparse(
     proof: &mut Compressed,
-    common: &Common,
-    direction: Direction<'_>,
-    mut words: impl FnMut(&mut [F]) -> Result<()>,
+    level_index: usize,
+    words: &mut impl FnMut(&mut [F]) -> Result<()>,
 ) -> Result<()> {
-    for level_index in 0..common.fri_params.reduction_arity_bits.len() {
-        if tail::project(proof, common, level_index, direction, &mut words)? {
-            continue;
+    let level = &mut proof.proof.opening_proof.query_round_proofs.steps[level_index];
+    let mut cosets: Vec<_> = level.iter_mut().collect();
+    cosets.sort_unstable_by_key(|item| *item.0);
+    for (_, step) in cosets {
+        for eval in &mut step.evals {
+            words(&mut eval.0)?;
         }
-        let level = &mut proof.proof.opening_proof.query_round_proofs.steps[level_index];
-        let mut cosets: Vec<_> = level.iter_mut().collect();
-        cosets.sort_unstable_by_key(|item| *item.0);
-        for (_, step) in cosets {
-            for eval in &mut step.evals {
-                words(&mut eval.0)?;
-            }
-            for sibling in &mut step.merkle_proof.siblings {
-                words(&mut sibling.elements)?;
-            }
+        for sibling in &mut step.merkle_proof.siblings {
+            words(&mut sibling.elements)?;
         }
     }
     Ok(())
@@ -234,7 +234,17 @@ pub(crate) fn encode(
         Ok(())
     };
     visit_initial(&mut compressed, paired, &mut write)?;
-    visit_steps(&mut compressed, common, Direction::Encode(p, betas), write)?;
+    for level in 0..common.fri_params.reduction_arity_bits.len() {
+        if !tail::project(
+            &mut compressed,
+            common,
+            level,
+            Direction::Encode(p, betas),
+            &mut write,
+        )? {
+            visit_sparse(&mut compressed, level, &mut write)?;
+        }
+    }
     Ok((paired, bytes))
 }
 
@@ -253,7 +263,7 @@ fn read_words(input: &mut &[u8], words: &mut [F]) -> Result<()> {
 
 /// Restore initial roots before computing zeta. Never use query hints as
 /// verification challenges. The caller recomputes the public openings, then
-/// the verifier checks the complete sequence before any fold is expanded.
+/// reconstructs fold commitments and checks every hint before decompression.
 pub(crate) fn restore_roots(
     p: &mut Proof,
     indices: &[usize],
@@ -278,7 +288,10 @@ pub(crate) fn restore_roots(
     Ok(compressed)
 }
 
-/// Restore all remaining query slots from the authenticated transcript.
+/// Replay the transcript one commitment at a time. The template contains
+/// dummy values for every omitted cap. Only use challenges whose entire
+/// prefix is already known. The hints direct bounded reconstruction and
+/// must agree with the final transcript before backend decompression.
 pub(crate) fn finish(
     p: &mut Proof,
     mut compressed: Compressed,
@@ -296,31 +309,63 @@ pub(crate) fn finish(
         .quotient_polys_cap
         .clone_from(&p.proof.quotient_polys_cap);
     compressed.proof.openings.clone_from(&p.proof.openings);
-    let indices = &compressed.proof.opening_proof.query_round_proofs.indices;
-    // Upstream decompression recomputes its own indices, then indexes the
-    // compressed maps directly. Require the identical ordered sequence first.
-    let challenges = p.get_challenges(p.get_public_inputs_hash(), &circuit_digest, common)?;
+    let public_hash = p.get_public_inputs_hash();
+    let challenges = p.get_challenges(public_hash, &circuit_digest, common)?;
+    let mut known = initial::combined(
+        &compressed,
+        common,
+        challenges.plonk_zeta,
+        challenges.fri_challenges.fri_alpha,
+    )?;
+    let mut read = |words: &mut [F]| read_words(&mut input, words);
+    let levels = common.fri_params.reduction_arity_bits.len();
+    for level in 0..levels {
+        let mut polynomial = None;
+        let projected = tail::project(
+            &mut compressed,
+            common,
+            level,
+            Direction::Decode {
+                known: &known,
+                polynomial: &mut polynomial,
+            },
+            &mut read,
+        )?;
+        if !projected {
+            visit_sparse(&mut compressed, level, &mut read)?;
+        }
+        let step = replay::step(&mut compressed, common, level, &known, projected)?;
+        p.proof.opening_proof.commit_phase_merkle_caps[level]
+            .clone_from(&compressed.proof.opening_proof.commit_phase_merkle_caps[level]);
+        let beta = p
+            .get_challenges(public_hash, &circuit_digest, common)?
+            .fri_challenges
+            .fri_betas[level];
+        if let Some(coeffs) = polynomial {
+            ensure!(level + 1 == levels, "unexpected final FRI polynomial");
+            let final_coeffs = tail::fold(&coeffs, beta);
+            let fri = &mut compressed.proof.opening_proof;
+            ensure!(
+                fri.final_poly.coeffs.len() == final_coeffs.len(),
+                "invalid final FRI length"
+            );
+            fri.final_poly.coeffs.copy_from_slice(&final_coeffs);
+            p.proof.opening_proof.final_poly.clone_from(&fri.final_poly);
+        }
+        if level + 1 < levels {
+            known = step.reduce(beta);
+        }
+    }
+    ensure!(input.is_empty(), "trailing FRI multiproof bytes");
+    let fri = p
+        .get_challenges(public_hash, &circuit_digest, common)?
+        .fri_challenges;
+    fri_verify_proof_of_work::<F, 2>(fri.fri_pow_response, &common.config.fri_config)?;
+    // Upstream indexes the maps directly with its replayed positions.
     ensure!(
-        *indices == challenges.fri_challenges.fri_query_indices,
+        compressed.proof.opening_proof.query_round_proofs.indices == fri.fri_query_indices,
         "FRI queries do not match transcript"
     );
-    // Both zeta and g*zeta must be outside the shifted LDE before the
-    // backend divides by the corresponding opening denominators.
-    let bits = common.fri_params.lde_bits();
-    ensure!(
-        challenges.plonk_zeta.exp_power_of_2(bits)
-            != <E as FieldExtension<2>>::from_basefield(F::coset_shift().exp_power_of_2(bits)),
-        "singular FRI opening"
-    );
-
-    let direction = Direction::Decode {
-        digest: circuit_digest,
-        betas: &challenges.fri_challenges.fri_betas,
-    };
-    visit_steps(&mut compressed, common, direction, |words| {
-        read_words(&mut input, words)
-    })?;
-    ensure!(input.is_empty(), "trailing FRI multiproof bytes");
     *p = compressed.decompress(&circuit_digest, common)?;
     Ok(())
 }
@@ -385,7 +430,9 @@ mod tests {
             depth -= bits;
             leaves = leaves.into_iter().map(|i| i >> bits).collect();
             let transmitted = ((1 << bits) - 1) * leaves.len();
-            if degree <= 256 && domain <= 8192 && transmitted > degree {
+            let final_commitment =
+                level + 1 == params.reduction_arity_bits.len() && rebuild_final(common, indices);
+            if final_commitment || (degree <= 256 && domain <= 8192 && transmitted > degree) {
                 words += 2 * degree.saturating_sub(inferred);
             } else {
                 words += 2 * transmitted + 4 * sibling_count(&leaves, depth);
@@ -445,6 +492,11 @@ mod tests {
             for step in &mut round.steps {
                 step.evals.fill(Default::default());
                 step.merkle_proof.siblings.fill(HashOut::ZERO);
+            }
+        }
+        if common.fri_params.config.cap_height == 0 {
+            for cap in &mut template.proof.opening_proof.commit_phase_merkle_caps {
+                cap.0.fill(HashOut::ZERO);
             }
         }
         let mut restored = template.clone();
@@ -664,8 +716,8 @@ mod tests {
             .fri_challenges;
         let indices = challenges.fri_query_indices;
         let decode = Direction::Decode {
-            digest,
-            betas: &challenges.fri_betas,
+            known: &BTreeMap::new(),
+            polynomial: &mut None,
         };
 
         // Exercise the projection alone on two prefixes of genuine openings.
@@ -780,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn final_polynomial_saves_eight_words_and_preserves_authentication() -> Result<()> {
+    fn recovers_missing_roots_then_folds_final_polynomial_after_challenge() -> Result<()> {
         // A small genuine proof ending on the same 8,192-point
         // commitment as the wallet. Exercise a nontrivial prior shift.
         let mut config = suite::config();
@@ -803,11 +855,14 @@ mod tests {
         let indices = challenges.fri_query_indices;
         let betas = challenges.fri_betas;
         let bytes = encode(&proof, &indices, common, &betas)?;
-        assert_eq!(
-            bytes.len() + 8 * 16,
-            projected_bytes(&proof, &indices, common)
-        );
+        assert!(rebuild_final(common, &indices));
+        assert_eq!(bytes.len(), projected_bytes(&proof, &indices, common));
         let mut blank = proof.clone();
+        let fri = &mut blank.proof.opening_proof;
+        for cap in &mut fri.commit_phase_merkle_caps {
+            cap.0.fill(HashOut::ZERO);
+        }
+        fri.final_poly.coeffs.fill(E::ZERO);
         for round in &mut blank.proof.opening_proof.query_round_proofs {
             for step in &mut round.steps {
                 step.evals.fill(E::ZERO);

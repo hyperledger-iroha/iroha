@@ -376,6 +376,13 @@ pub(super) fn boundary_inputs<'a>(
         entropy.election_seed,
         future_first,
         future_last,
+        completed
+            .filter(|_| decision == ValidatorEpochDecisionV1::RetainAndCancel)
+            .map(|attempt| CancelledPreparation {
+                attempt,
+                pq: current.authorization.beacon == BeaconEpochBindingV1::PqV1,
+                incumbents: &current.committee,
+            }),
     )?;
     Ok(Some(BoundaryInputs {
         current,

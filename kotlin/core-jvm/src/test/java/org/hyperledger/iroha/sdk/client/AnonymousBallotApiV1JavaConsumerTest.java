@@ -59,13 +59,14 @@ final class AnonymousBallotApiV1JavaConsumerTest {
     final CapturingExecutor executor = new CapturingExecutor(
         new TransportResponse(202, new byte[0], "Accepted", null, null, false));
     final byte[] envelope = filled(512, 7);
-    try (AnonymousBallotToriiClientV1 client = AnonymousBallotToriiClientV1.builder()
-        .executor(executor)
-        .baseUri(BASE)
-        .defaultHeaders(configured)
-        .build()) {
+    final ClientConfig config = ClientConfig.builder().setBaseUri(BASE).setDefaultHeaders(configured).build();
+    final CapturingExecutor account = new CapturingExecutor(null);
+    try (HttpClientTransport transport = new HttpClientTransport(account, config);
+        AnonymousBallotToriiClientV1 client = transport.newAnonymousBallotToriiClientV1(executor)) {
+      assertThrows(IllegalArgumentException.class, () -> transport.newAnonymousBallotToriiClientV1(account));
       final Void handled = client.submitAnonymousBallot(envelope).join();
       assertNull(handled);
+      assertEquals(0, account.requests.size());
       final TransportRequest request = executor.requests.get(0);
       assertEquals("POST", request.method);
       assertEquals("/api/v1/gov/anonymous-ballots", request.uri.getRawPath());
@@ -99,18 +100,24 @@ final class AnonymousBallotApiV1JavaConsumerTest {
     final CapturingExecutor executor = new CapturingExecutor(new TransportResponse(200, record, "OK",
         Collections.singletonMap("Content-Type", Collections.singletonList("application/x-norito")),
         null, false));
-    final ClientConfig config = ClientConfig.builder().setBaseUri(BASE).build();
-    try (HttpClientTransport transport = new HttpClientTransport(executor, config);
-        AnonymousBallotToriiClientV1 client = transport.newAnonymousBallotToriiClientV1()) {
+    final ClientConfig config = ClientConfig.builder().setBaseUri(BASE)
+        .setDefaultHeaders(Collections.singletonMap("Cookie", "session=identifying")).build();
+    final CapturingExecutor account = new CapturingExecutor(null);
+    try (HttpClientTransport transport = new HttpClientTransport(account, config);
+        AnonymousBallotToriiClientV1 client = transport.newAnonymousBallotToriiClientV1(executor)) {
       assertArrayEquals(record, client.getAnonymousBallotBoard(repeat("cd", 64)).join());
       assertArrayEquals(record,
           client.getAnonymousParliamentAttempt(filled(AnonymousBallotApiV1.GOVERNANCE_ATTEMPT_ID_BYTES, 9)).join());
       final TransportRequest attempt = executor.requests.get(1);
+      assertEquals(0, account.requests.size());
       assertEquals("GET", attempt.method);
       assertEquals("/api/v1/gov/anonymous-ballots/attempts/" + repeat("09", 32),
           attempt.uri.getRawPath());
       assertEquals(Long.valueOf(AnonymousBallotApiV1.ATTEMPT_MAX_BYTES), attempt.maximumResponseBytes);
-      assertEquals(Collections.singletonList("application/x-norito"), attempt.getHeaders().get("Accept"));
+      for (TransportRequest request : executor.requests) {
+        assertEquals(Collections.singletonMap("Accept", Collections.singletonList("application/x-norito")),
+            request.getHeaders());
+      }
 
       executor.next = new TransportResponse(404,
           "{\"code\":\"anonymous_parliament_attempt_not_found\",\"message\":\"none\"}"

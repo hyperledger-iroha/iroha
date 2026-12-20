@@ -6,7 +6,11 @@ type rows preserve 397 populated values and 1,588 complete root, vector, option
 and map frames.
 
 The current fixture SHA-256 is
-`a46abba272cc4cd95c17bb26305cb77aea56628add41717b7688a602e36b27f2`.
+`4de9b0f3cac20c446b13d9e0841cd76e14ffffbf088a0abb4c214944ecdae045`.
+
+The populated `FinalizePublicLaneUnbond` instruction commits to the original
+liability starts and retained principal in every pending lot. Its four frame
+forms are produced by `print_staking_monetary_record_fixture_rows`.
 
 The native `print_native_record_capture_v1` producer builds the atomic and
 priced settlement rows from typed values with the current sponsor account
@@ -15,7 +19,7 @@ commitment and signer policy. `RegisterAtomicPrivateSettlementPrepareV1` and
 The optional ordinary-account plan and its digest are absent in these cases.
 `AbortAtomicPrivateSettlementV1` commits to the same deltas through its
 manifest. `AttestRuntimeSupportV1` omits the committee digest. The other
-349 baseline rows are byte-identical to the account commitment capture.
+348 baseline rows are byte-identical to the account commitment capture.
 
 The same run builds all five rows of
 `instruction_record_private_swap_identity_frames.json` from the priced fixture.

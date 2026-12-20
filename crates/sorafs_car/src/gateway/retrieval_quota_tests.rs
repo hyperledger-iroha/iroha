@@ -85,7 +85,7 @@ async fn gateway_policy_body_reaches_scheduler_as_structured_evidence() {
     let engine = Arc::new(MockHttpEngine::new(HashMap::from([(path, HttpResponse {
         status: StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS,
         headers: HeaderMap::new(),
-        body: format!(r#"{{"error":"gateway_compliance_denied","source":"baseline","catalog_digest_hex":"{}"}}"#, "ab".repeat(32)).into_bytes(),
+        body: format!(r#"{{"code":"gateway_compliance_denied","message":"governed gateway compliance denied the request","details":{{"layer":"gateway_compliance","reject_code":"baseline","field":"catalog_digest_hex","actual":"{}"}}}}"#, "ab".repeat(32)).into_bytes(),
     })])));
     let config = gateway_config(&manifest_id_from_payload(&payload), &chunker_handle());
     let context =

@@ -502,11 +502,12 @@ mod startup_preparation_tests {
             .parliament_tle_key_lifecycle
             .session_lifetime_blocks += 1;
         let refuse = |genesis, expected_height| {
-            let report = prepare_with_runtime_deps(&runtime, drifted.clone(), genesis, |_| {
-                panic!("a genesis policy mismatch must precede provider resolution")
-            })
-            .err()
-            .expect("a different TLE policy must refuse startup");
+            let report =
+                prepare_with_runtime_deps(&runtime, drifted.clone(), genesis, None, |_| {
+                    panic!("a genesis policy mismatch must precede provider resolution")
+                })
+                .err()
+                .expect("a different TLE policy must refuse startup");
             let Some(NodeError::Startup(StartupError::InvalidGenesis(cause))) =
                 report.downcast_ref::<NodeError>()
             else {
@@ -524,7 +525,11 @@ mod startup_preparation_tests {
         };
         refuse(Some(fixture.genesis.clone()), 0);
         let prepared = runtime
-            .block_on(PreparedStartup::prepare(config, Some(fixture.genesis)))
+            .block_on(PreparedStartup::prepare(
+                config,
+                Some(fixture.genesis),
+                None,
+            ))
             .expect("signed policy admits the original genesis");
         assert_eq!(prepared.native.state.committed_height(), 1);
         runtime.block_on(prepared.close()).unwrap();

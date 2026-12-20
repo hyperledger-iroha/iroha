@@ -111,7 +111,7 @@ impl TerminalInventory {
             .ok_or_else(|| eyre!("historical hosts must be an object"))?;
         if hosts.get("schema").and_then(Value::as_str)
             != Some("iroha.taira.public-reset.host-pair.v1")
-            || hosts.get("provider").and_then(Value::as_str) != Some("macstadium-dublin")
+            || hosts.get("provider").and_then(Value::as_str) != Some("ovh")
         {
             return Err(eyre!(
                 "historical hosts do not bind the approved physical provider"
@@ -204,8 +204,8 @@ impl TerminalEdge {
 fn validate_edge_custody(edge: &TerminalEdge, revision: &RevisionV1) -> Result<()> {
     if edge.slug != "taira-edge"
         || edge.state_root != format!("{}/state", edge.service_root)
-        || edge.platform.os != "macos"
-        || edge.platform.arch != "aarch64"
+        || edge.platform.os != "linux"
+        || edge.platform.arch != "x86_64"
         || edge.platform.kvm_api_version != 0
     {
         return Err(eyre!("historical edge role or platform differs"));

@@ -510,6 +510,125 @@ impl Committee {
 }
 
 #[test]
+fn replacement_peers_restore_public_evidence_after_every_old_voter_retires() {
+    let mut chain = NativeFinalityFixture::start_pq_beacon("public-catch-up");
+    let round = chain.pq_beacon_round();
+    let committee = Committee::prepare(round.clone(), &fixture::validators());
+    let freeze = committee.proposal.wire.clone();
+    let marker = round.freeze_marker(&freeze).unwrap();
+    let control = ControlWitness::try_from_slice(&marker).unwrap();
+    let mut verifier = chain.verifier();
+    let block = chain.block_with_submitted_work(chain.next_header());
+    let certified = chain.certify_beacon_freeze(block, &marker);
+    let parent = verifier.verify(&certified).unwrap();
+    // This consumes the entire incumbent committee, including its custody.
+    let opening = committee.open(&parent);
+    let voter = || KeyPair::random_with_algorithm(iroha_crypto::Algorithm::MlDsa);
+    let root = tempfile::tempdir().unwrap();
+    let relay = Operator::start(root.path(), &round, &voter(), false);
+    publish_beacon(&relay.inbox.archive, round.boundary() - 2, &freeze).unwrap();
+    publish_beacon(&relay.inbox.archive, round.boundary() - 1, &opening).unwrap();
+    for kind in [REG, DELIVERY, RECEIPT, DEAL, ROWS] {
+        assert!(archived(&relay.inbox, &Packet::request(&round, kind, 0)).is_none());
+    }
+
+    let scratch = tempfile::tempdir().unwrap();
+    let mut joiner = Operator::start(scratch.path(), &round, &voter(), false);
+    let peers = [
+        PeerId::new(relay.key.public_key().clone()),
+        PeerId::new(voter().public_key().clone()),
+    ];
+    let now = Instant::now();
+    let session = &mut joiner.session;
+    assert!(session.me.is_none());
+    assert!(session.public_request(peers.iter(), now).is_none());
+    session.select(Some(control));
+    let (stalled, first) = session.public_request(peers.iter(), now).unwrap();
+    // A relay that alternates declared lengths cannot keep the only
+    // catch-up transfer alive by repeating the first chunk.
+    let large = vec![0; 96 * 1024];
+    let initial = || roundtrip(first.reply(&large).unwrap());
+    assert!(
+        session
+            .receive_public(&joiner.inbox, &stalled, initial(), now)
+            .is_none()
+    );
+    let (_, next) = session.public_request(peers.iter(), now).unwrap();
+    assert!(next.offset > 0);
+    let later = now + Duration::from_secs(6);
+    let changed = roundtrip(next.reply(&large[1..]).unwrap());
+    for packet in [changed, initial()] {
+        assert!(
+            session
+                .receive_public(&joiner.inbox, &stalled, packet, later)
+                .is_none()
+        );
+    }
+    assert_eq!(
+        session
+            .public_request(peers.iter(), later)
+            .unwrap()
+            .1
+            .offset,
+        next.offset
+    );
+    let now = now + Duration::from_secs(9);
+    let (peer, request) = session.public_request(peers.iter(), now).unwrap();
+    assert_ne!(stalled, peer);
+    assert_eq!(request.body, control.as_slice());
+    let reply = || roundtrip(archived(&relay.inbox, &request).unwrap());
+    assert!(
+        session
+            .receive_public(&joiner.inbox, &stalled, reply(), now)
+            .is_none()
+    );
+    let mut private = reply();
+    private.kind = DELIVERY;
+    assert!(
+        session
+            .receive_public(&joiner.inbox, &peer, private, now)
+            .is_none()
+    );
+    let mut corrupt = reply();
+    corrupt.body[0] ^= 1;
+    assert!(
+        session
+            .receive_public(&joiner.inbox, &peer, corrupt, now)
+            .is_none()
+    );
+    assert!(session.proposal.is_none());
+    assert!(session.producer.is_none());
+    for expected in [FREEZE, OPENING] {
+        loop {
+            let (peer, request) = session.public_request(peers.iter(), now).unwrap();
+            assert_eq!(request.kind, expected);
+            let response = roundtrip(archived(&relay.inbox, &roundtrip(request)).unwrap());
+            let done = response.offset as usize + response.body.len() == response.total as usize;
+            assert_eq!(
+                session
+                    .receive_public(&joiner.inbox, &peer, response, now)
+                    .is_some(),
+                done
+            );
+            if done {
+                break;
+            }
+        }
+        if expected == FREEZE {
+            assert!(session.rows.is_none());
+            assert!(session.producer.is_none());
+            session
+                .authorize(&joiner.inbox, &joiner.home, &joiner.key, &parent, &control)
+                .unwrap();
+        }
+    }
+    assert!(session.public_request(peers.iter(), now).is_none());
+    assert_eq!(session.opening.as_ref(), Some(&opening));
+    assert!(session.rows.is_none());
+    assert!(session.participant.is_none());
+}
+
+#[test]
 fn exclusive_custody_survives_restart_and_refuses_missing_children() {
     let scratch = tempfile::tempdir().unwrap();
     let home = PrivateDirectory::open_or_create(scratch.path().join("custody")).unwrap();

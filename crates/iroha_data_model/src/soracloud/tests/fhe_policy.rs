@@ -2848,6 +2848,56 @@ fn governed_fhe_material_and_policy_history_enforce_exact_monotonic_lifecycle() 
 }
 
 #[test]
+fn taira_fhe_material_requires_the_public_opening_key() {
+    use iroha_model_base::chain::ChainId;
+
+    let taira = ChainId::from(iroha_primitives::chain_id::TAIRA_CHAIN_ID);
+    let mut material = sample_governed_fhe_material_for_lifecycle(NonZeroU32::new(1).unwrap());
+    let (_, public, relinearization) =
+        iroha_crypto::fhe_bfv::taira_public_test_keypair_v1().unwrap();
+    assert!(require_fhe_material_support(&taira, &material).is_err());
+    material.evaluation_key_refresh_transcript.public_key = public;
+    assert!(require_fhe_material_support(&taira, &material).is_err());
+    material.evaluation_keys.relinearization_key = relinearization;
+    assert_eq!(require_fhe_material_support(&taira, &material), Ok(()));
+    assert_eq!(
+        require_fhe_material_support(&ChainId::from("other"), &material),
+        Err(SoracloudManifestError::FheUnavailable)
+    );
+}
+
+#[test]
+fn taira_fhe_support_relaxes_only_profile_qualification() {
+    use iroha_model_base::chain::ChainId;
+
+    let taira = ChainId::from(iroha_primitives::chain_id::TAIRA_CHAIN_ID);
+    let other = ChainId::from("fc56984b-2be7-431d-840e-21514d1883f1");
+    for chain in [&taira, &other] {
+        assert_eq!(require_fhe_support(chain, Ok(())), Ok(()));
+        let malformed = || SoracloudManifestError::EmptyField {
+            manifest: "fhe execution policy",
+            field: "policy_name",
+        };
+        assert_eq!(
+            require_fhe_support(chain, Err(malformed())),
+            Err(malformed())
+        );
+    }
+    let state = SoraStateEncryptionV1::FheCiphertext;
+    let secret = SecretEnvelopeEncryptionV1::FheCiphertext;
+    for check in [
+        state.require_production_support(),
+        secret.require_production_support(),
+    ] {
+        assert_eq!(require_fhe_support(&taira, check), Ok(()));
+    }
+    assert_eq!(
+        require_fhe_support(&other, state.require_production_support()),
+        Err(SoracloudManifestError::FheUnavailable)
+    );
+}
+
+#[test]
 fn production_support_rejects_fhe_declarations_and_both_policy_modes() {
     assert_eq!(
         SoraStateEncryptionV1::Plaintext.require_production_support(),

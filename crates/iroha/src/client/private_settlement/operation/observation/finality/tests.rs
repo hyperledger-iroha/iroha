@@ -409,6 +409,7 @@ fn checkpoint_witness_respects_enclosing_decoder_charges_and_refusal() {
                 Ok((block, checkpoint))
             } else {
                 verify_and_checkpoint(&mut cursor, proof.clone())
+                    .map_err(PrivateSettlementError::from)
             }
         });
         (

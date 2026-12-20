@@ -2,8 +2,7 @@
 
 use super::*;
 use iroha_data_model::{
-    parameter::system::SumeragiParameters,
-    sumeragi_lanes::{SumeragiLaneFrontier, SumeragiLaneRecord},
+    parameter::system::SumeragiParameters, sumeragi_lanes::SumeragiLaneFrontier,
 };
 use iroha_model_base::topology::DataSpaceId;
 use std::io;
@@ -29,6 +28,9 @@ impl LaneBlockSource for Source {
         _: LaneId,
         _: &[u8; 32],
     ) -> Result<Option<u64>, crate::execution_attempt::ExecutionAttemptError<io::Error>> {
+        if self.read_error {
+            return Err(io::Error::new(self.kind, OriginalFailure).into());
+        }
         Ok(Some(self.tip))
     }
     fn block(
@@ -265,9 +267,9 @@ fn absence_invalid_reference_and_byzantine_certified_batch_remain_distinct() {
     );
 }
 
-/// The committed consensus schedule after global height 2 (slots 2 to 4): merge selection
+/// The committed consensus schedule after global height `tip`: merge selection
 /// reads the proposed height's block cap from it (`MergeBudget::at`), as every live chain has one.
-fn schedule_through_height_four() -> crate::sumeragi::schedule::RetainedConsensusSchedule {
+fn schedule_after(tip: u64) -> crate::sumeragi::schedule::RetainedConsensusSchedule {
     use crate::sumeragi::schedule::{
         ChainParamsRecord, ConsensusSchedule, RetainedConsensusSchedule, ScheduledConfig,
         ScheduledSlot,
@@ -283,7 +285,7 @@ fn schedule_through_height_four() -> crate::sumeragi::schedule::RetainedConsensu
         .expect("authenticated fixture genesis epoch");
     let params = ChainParamsRecord::from_parameters(&SumeragiParameters::default());
     let graph = ConsensusSchedule::from_owned_entries(
-        (2..=4)
+        (tip..=tip + 2)
             .map(|height| {
                 ScheduledSlot::Ready(ScheduledConfig {
                     height,
@@ -296,6 +298,59 @@ fn schedule_through_height_four() -> crate::sumeragi::schedule::RetainedConsensu
     .expect("fixture schedule window lies inside the genesis epoch");
     RetainedConsensusSchedule::admit(&graph, &iroha_allocation::AllocationBudget::new(1 << 20))
         .expect("admit fixture schedule")
+}
+
+#[test]
+fn replacement_read_bound_counts_frames_without_inputs_and_rotates_by_height() {
+    let (_, mut lanes, mut policy) = inputs();
+    policy.max_merge_blocks = 8;
+    let mut sibling = lanes.lanes[0].clone();
+    sibling.lane = LaneId::new(3);
+    sibling.incarnation = [10; 32];
+    lanes.lanes.push(sibling);
+    let mut world = crate::state::World::new();
+    world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            policy.into_custom_parameter(),
+        ))
+        .unwrap();
+    let state = State::new_for_testing(
+        world,
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    let mut next = state.world.block();
+    *next.sumeragi_lanes.get_mut() = lanes;
+    *next.consensus_schedule.get_mut() = schedule_after(2);
+    next.commit();
+    let source = Source {
+        tip: 16,
+        wait_error: false,
+        read_error: false,
+        available: true,
+        block: true,
+        kind: io::ErrorKind::Other,
+    };
+    let view = state.view();
+    for (height, round, expected) in [
+        (3, 0, vec![(2, 8), (3, 8)]),
+        (3, 1, vec![(3, 4)]),
+        (3, 2, vec![(3, 2)]),
+        (3, 3, vec![(3, 1)]),
+        (4, u64::MAX, vec![(2, 1)]),
+    ] {
+        let mut request = ProposalReadScope::for_build(round);
+        let selected = propose(&view, &source, height, &mut request).unwrap();
+        assert_eq!(selected.transactions, 0);
+        assert_eq!(
+            selected
+                .merges
+                .iter()
+                .map(|range| (range.lane.as_u32(), range.to))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -326,7 +381,7 @@ fn final_representable_lane_height_can_be_merged_only_once() {
         let mut next = state.world.block();
         lanes.lanes[0].merged.height = frontier;
         *next.sumeragi_lanes.get_mut() = lanes.clone();
-        *next.consensus_schedule.get_mut() = schedule_through_height_four();
+        *next.consensus_schedule.get_mut() = schedule_after(2);
         next.commit();
         let view = state.view();
         let mut request = ProposalReadScope::new();
@@ -348,4 +403,114 @@ fn final_representable_lane_height_can_be_merged_only_once() {
             assert_eq!(loaded.unwrap().len(), 1);
         }
     }
+}
+
+#[test]
+fn held_lane_cannot_extend_its_frontier_after_retirement() {
+    let (merge, mut lanes, policy) = inputs();
+    let closing = &mut lanes.lanes[0];
+    closing.created_at = 1;
+    closing.active_from = 3;
+    closing.merged_at = 3;
+    closing.closing = Some(5);
+    closing.anchor_freshness = 4;
+    let due = closing.retirement_height().unwrap();
+    assert_eq!(due, 10);
+    let mut world = crate::state::World::new();
+    world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            policy.clone().into_custom_parameter(),
+        ))
+        .unwrap();
+    let state = State::new_for_testing(
+        world,
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    let mut next = state.world.block();
+    *next.sumeragi_lanes.get_mut() = lanes.clone();
+    *next.consensus_schedule.get_mut() = schedule_after(due - 1);
+    next.commit();
+    let source = Source {
+        tip: 1,
+        wait_error: false,
+        read_error: false,
+        available: true,
+        block: true,
+        kind: io::ErrorKind::WouldBlock,
+    };
+    let view = state.view();
+    // The retirement carrier can still consume the original certified prefix.
+    let mut request = ProposalReadScope::new();
+    let last = propose(&view, &source, due, &mut request).unwrap();
+    assert_eq!(last.merges, [merge]);
+    let loaded = load(
+        &last.merges,
+        &lanes,
+        &policy,
+        due,
+        &source,
+        Duration::ZERO,
+        &request,
+    )
+    .unwrap();
+    assert_eq!(loaded.len(), 1);
+
+    // A registered settlement keeps the record visible. Neither a proposal nor
+    // validation of an overdue reference may consult its tip, wait or read.
+    let blocked = Source {
+        wait_error: true,
+        read_error: true,
+        ..source
+    };
+    assert!(propose(&view, &blocked, due, &mut ProposalReadScope::new()).is_err());
+    assert!(MergeBudget::at(view.world(), due + 1).is_some());
+    let mut request = ProposalReadScope::new();
+    let proposed = propose(&view, &blocked, due + 1, &mut request);
+    drop(view);
+    let receive = |merges: &[SumeragiLaneMerge], lanes: &SumeragiLaneState| {
+        load(
+            merges,
+            lanes,
+            &policy,
+            due + 1,
+            &blocked,
+            Duration::ZERO,
+            &request,
+        )
+    };
+    let received = receive(&[merge], &lanes);
+    assert!(
+        matches!(proposed, Ok(plan) if plan.merges.is_empty())
+            && matches!(received, Err(MergeError::Invalid(_))),
+        "a settlement hold cannot extend the original merge window"
+    );
+
+    // Even a missing earlier lane cannot mask an invalid later reference.
+    let mut sibling = lanes.lanes[0].clone();
+    sibling.lane = LaneId::new(1);
+    sibling.incarnation = [11; 32];
+    sibling.closing = None;
+    let earlier = SumeragiLaneMerge {
+        lane: sibling.lane,
+        incarnation: sibling.incarnation,
+        ..merge
+    };
+    lanes.lanes.insert(0, sibling);
+    assert!(matches!(
+        receive(&[earlier], &lanes),
+        Err(MergeError::Storage(_))
+    ));
+    assert!(matches!(
+        receive(&[earlier, merge], &lanes),
+        Err(MergeError::Invalid(_))
+    ));
+
+    // The remaining lane still gets its turn in a replacement proposal.
+    let mut next = state.world.block();
+    *next.sumeragi_lanes.get_mut() = lanes;
+    next.commit();
+    let mut replacement = ProposalReadScope::for_build(u64::MAX);
+    let selected = propose(&state.view(), &source, due + 1, &mut replacement).unwrap();
+    assert_eq!(selected.merges, [earlier]);
 }

@@ -171,6 +171,28 @@ fn compare_election_cuts() {
         active.boundary().preparation.as_ref().unwrap().committee
     );
     assert_eq!(future.election_seed, draw.election_seed());
+    // A penalty is not a missed readiness signature. Selection and the
+    // durable renewal check must agree even with zero signatures.
+    let mut terminal = transition.clone();
+    terminal.outcome = Some(canceled.boundary().next.authorization);
+    for missing in 0..=keys.len() {
+        terminal.validate().unwrap();
+        let excluded = CancelledPreparation {
+            attempt: &terminal,
+            pq: true,
+            incumbents: &current.committee,
+        };
+        for (index, seat) in terminal.preparation.committee.iter().enumerate() {
+            assert_eq!(excluded.defer_candidate(&seat.validator), index < missing);
+            assert_eq!(
+                missed_readiness(&terminal, &seat.validator),
+                index < missing
+            );
+        }
+        if missing < keys.len() {
+            terminal.pq_readiness.remove(0);
+        }
+    }
     // Funds restored after disclosure cannot qualify a target that missed the cut.
     assert_eq!(
         decide(&below, &after)

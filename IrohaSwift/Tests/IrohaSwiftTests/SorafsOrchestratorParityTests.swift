@@ -38,7 +38,7 @@ final class SorafsOrchestratorParityTests: XCTestCase {
             kaigiBridge: LocalProxyKaigiBridgePayload(
                 spoolDir: "/tmp/kaigi-spool",
                 fileExtension: "norito",
-                roomPolicy: "authenticated"
+                roomPolicy: "public"
             )
         )
         let options = orchestratorFixture.optionsPayload(

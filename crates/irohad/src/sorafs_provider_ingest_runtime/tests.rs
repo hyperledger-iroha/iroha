@@ -18,6 +18,7 @@ use sorafs_node::provider_ingest_runtime::{
     ProviderIngestSourceQualificationV1,
 };
 mod quarantine_restart;
+mod remote_publication;
 mod staged_publisher_authority;
 #[test]
 fn completed_musubi_capture_composer_has_one_concrete_inert_shape() {
@@ -2464,8 +2465,11 @@ fn deadline_bounded_reader_authenticates_terminal_eof_once() {
     let expected_len = u64::try_from(payload.len()).expect("payload length fits u64");
     let (inner, terminal_probe_count, terminal_probe_width) =
         TestTerminalReaderV1::new(payload.clone(), TestTerminalBehaviorV1::Eof);
-    let mut reader =
-        DeadlineBoundedReaderV1::new(Box::new(inner), Duration::from_secs(1), expected_len);
+    let mut reader = DeadlineBoundedReaderV1::new(
+        Box::new(inner),
+        Instant::now() + Duration::from_secs(1),
+        expected_len,
+    );
     let mut observed = Vec::new();
     reader
         .read_to_end(&mut observed)
@@ -2487,8 +2491,11 @@ fn deadline_bounded_reader_rejects_premature_eof() {
     let expected_len = u64::try_from(payload.len() + 1).expect("payload length fits u64");
     let (inner, terminal_probe_count, _) =
         TestTerminalReaderV1::new(payload.clone(), TestTerminalBehaviorV1::Eof);
-    let mut reader =
-        DeadlineBoundedReaderV1::new(Box::new(inner), Duration::from_secs(1), expected_len);
+    let mut reader = DeadlineBoundedReaderV1::new(
+        Box::new(inner),
+        Instant::now() + Duration::from_secs(1),
+        expected_len,
+    );
     let mut observed = Vec::new();
     let error = reader
         .read_to_end(&mut observed)
@@ -2524,8 +2531,11 @@ fn deadline_bounded_reader_propagates_terminal_verification_failures() {
             payload.clone(),
             TestTerminalBehaviorV1::Error { kind, message },
         );
-        let mut reader =
-            DeadlineBoundedReaderV1::new(Box::new(inner), Duration::from_secs(1), expected_len);
+        let mut reader = DeadlineBoundedReaderV1::new(
+            Box::new(inner),
+            Instant::now() + Duration::from_secs(1),
+            expected_len,
+        );
         let mut observed = vec![0_u8; payload.len()];
         reader
             .read_exact(&mut observed)
@@ -2555,8 +2565,11 @@ fn deadline_bounded_reader_rejects_extra_bytes_at_terminal_probe() {
     let expected_len = u64::try_from(payload.len()).expect("payload length fits u64");
     let (inner, terminal_probe_count, terminal_probe_width) =
         TestTerminalReaderV1::new(payload.clone(), TestTerminalBehaviorV1::ExtraByte(0xA5));
-    let mut reader =
-        DeadlineBoundedReaderV1::new(Box::new(inner), Duration::from_secs(1), expected_len);
+    let mut reader = DeadlineBoundedReaderV1::new(
+        Box::new(inner),
+        Instant::now() + Duration::from_secs(1),
+        expected_len,
+    );
     let mut observed = vec![0_u8; payload.len()];
     reader
         .read_exact(&mut observed)

@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "formal/lean/ParliamentUpgrade/G3RustProgram.lean"
 DISPATCH = "crates/iroha_core/src/governance/parliament_anonymous/world_pass.rs"
 PASS = "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs"
+SCCP = "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade/sccp.rs"
+TABLES = "crates/iroha_core/src/state/parliament_anonymous_tables.rs"
 ATTEMPT = "crates/iroha_core/src/governance/parliament_anonymous.rs"
 CERT = "crates/iroha_data_model/src/governance/anonymous_ballot/governance_certificate.rs"
 PURPOSE = "crates/iroha_data_model/src/governance/anonymous_ballot/purpose.rs"
@@ -31,6 +33,7 @@ MODULES = {
     "crates/iroha_core/src/governance/mod.rs": ("pub mod parliament_anonymous;",),
     ATTEMPT: ("pub(crate) mod world_pass;",),
     DISPATCH: ("mod runtime_upgrade;",),
+    PASS: ("mod sccp;",),
     "crates/iroha_core/src/runtime.rs": ("pub(crate) mod change_set;",),
     "crates/iroha_core/src/runtime/change_set.rs": ("pub(crate) mod anonymous;",),
     "crates/iroha_core/src/state.rs": ("pub(crate) mod governance_start;",),
@@ -59,7 +62,11 @@ ITEMS = {
     "mark_stale": (ATTEMPT, "AnonymousParliamentAttemptStateV1", "pub fn mark_superseded("),
     "enact": (EFFECT, None, "pub(crate) fn enact("),
     "stored": (DISPATCH, None, "fn stored_attempt("),
-    "store": ("crates/iroha_core/src/state/parliament_anonymous_tables.rs", None, "pub(crate) fn store_attempt("),
+    "store": (TABLES, None, "pub(crate) fn store_attempt("),
+    "store_pass": (DISPATCH, None, "fn store_pass_attempt("),
+    "sccp_proposal": (TABLES, None, "pub(crate) fn sccp_proposal<"),
+    "authenticate": (SCCP, None, "pub(super) fn authenticate<"),
+    "sccp_enact": (SCCP, "impl Authenticated<'_>", "pub(super) fn enact("),
     "selected": (PASS, "SelectedResultOwner", "fn of("),
     "unavailable": (PASS, None, "fn require_result_profile("),
     "world": ("crates/iroha_core/src/state.rs", "impl WorldTransaction<'_, '_>", "#[allow(clippy::too_many_lines)] pub fn apply(mut self: Box<Self>)"),
@@ -76,12 +83,14 @@ ITEMS = {
 HEADER = """import ParliamentUpgrade.Enactment
 
 /-! Generated from the G3 Rust functions by scripts/formal/parliament_g3_refinement.py.
-The projection retains the subject row, attempt verdict, receipt, and admission into this
+The runtime-upgrade projection retains the subject row, attempt verdict, receipt, and admission into this
 block's custody. Host models fallible reads and storage calls on a single immutable input
 world. The residual native admission, hashing, row-key fidelity, isolation/drop/commit of the
 three mv maps, and framing of unrelated State fields are primitive contracts. Publication
 models normal returns under exclusive ownership, including all explicit refusal paths.
-The projected state omits block poisoning, other journals, event streams, and process unwind. -/
+The projected state omits block poisoning, other journals, event streams, and process unwind.
+The SCCP branch has a separate projection of its proposal, certificate and effect guards.
+Board recovery and the native SCCP effect are external observations on the same child. -/
 
 """
 TYPES = """
@@ -459,14 +468,32 @@ more("prep_stmt", """if let iroha_data_model::governance::anonymous_ballot::Parl
     | .bootstrap _ plan => h.authorityReadable && c.activeBootstrap == some plan
     | _ => true) : Bool)
 """)
-more("prep_stmt", """let ProposalKind::RuntimeUpgrade(proposal) = attempt.proposal() else {
-    return Err(PassError::World($msg:literal,));};""", "  guard h.runtimeKind\n")
-more("prep_stmt", """let observed = crate::runtime::change_set::anonymous::expected_head(proposal, &tx).map_err(|error| {
+more("prep_stmt", """enum Effect<'a> {
+    Runtime(&'a iroha_data_model::governance::types::RuntimeUpgradeProposal),
+    Sccp(sccp::Authenticated<'a>),
+    }
+    let (head, effect) = match attempt.proposal() {
+    ProposalKind::RuntimeUpgrade(proposal) => (
+        crate::runtime::change_set::anonymous::expected_head(proposal, &tx),
+        Effect::Runtime(proposal),
+    ),
+    ProposalKind::SccpRouteGovernance(_) => {
+        let effect = sccp::authenticate(&mut tx, &attempt, id, at)?;
+        (crate::smartcontracts::isi::world::isi::parliament_expected_head_v1(
+            attempt.proposal(), &tx,), Effect::Sccp(effect),)
+    }
+    _ => return Err(PassError::World($msg:literal)),
+    };""", "  guard h.runtimeKind\n")
+more("prep_stmt", """let observed = head.map_err(|error|
     match error { ExecutionAttemptError::Deferred(original) => PassError::Execution(original),
-    ExecutionAttemptError::Rejected(_) => {PassError::World($msg:literal)} } })?;""",
+    ExecutionAttemptError::Rejected(_) => {PassError::World($msg:literal)} })?;""",
     "  guard h.headReadable\n  let head ← rustHead c tx.record\n")
 more("prep_stmt", """if observed != attempt.expected_head() {$($different:tt)*}
-    else {match crate::runtime::change_set::anonymous::enact(&mut tx, proposal) {
+    else {let result = match effect {
+    Effect::Runtime(proposal) => { crate::runtime::change_set::anonymous::enact(&mut tx, proposal) }
+    Effect::Sccp(approved) => approved.enact(&mut tx)?,
+    };
+    match result {
     Ok(()) => attempt.$ok:ident(id, at)?,
     Err(ExecutionAttemptError::Deferred(original)) => {$($deferred:tt)*}
     Err(ExecutionAttemptError::Rejected(_)) => {$($rejected:tt)*}
@@ -493,7 +520,7 @@ more("prep_stmt", """let receipt = RuntimeEnactmentReceiptV1 {
     };""", "  guard h.digestAvailable\n  let receipt : Receipt := ⟨cert.attempt, c.atPass, v⟩\n")
 more("prep_stmt", """receipt.validate().map_err(|_| PassError::World($msg:literal))?;""",
      "  guard (receipt.atPass.height != 0)\n")
-more("prep_stmt", "store_attempt(&mut tx.world, id, attempt);", "  let tx := { tx with terminal := some v }\n")
+more("prep_stmt", "store_pass_attempt(&mut tx, id, attempt)?;", "  let tx := { tx with terminal := some v }\n")
 more("prep_stmt", "tx.require_storage_admission().map_err(PassError::Storage)?;", "  guard h.preparedStorage\n")
 rule("prep_stmt", "consume(PreparedRuntimeEnactment {transaction: tx, receipt,})", "  pure (tx, receipt)")
 
@@ -526,6 +553,93 @@ rule("store", """pub(crate) fn store_attempt(world: &mut WorldTransaction<'_, '_
     world.parliament_anonymous_due.insert(id, Vec::new());}
     world.parliament_anonymous_attempts.insert(id, attempt);}""",
     "-- Storage writes the attempt under that same key. The due index is outside the projection.\n")
+rule("store_pass", """fn store_pass_attempt(tx: &mut StateTransaction<'_, '_>, id: GovernanceAttemptId,
+    attempt: Attempt,) -> Result<(), PassError> {
+    if attempt.is_terminal() && matches!(attempt.proposal(),
+        iroha_data_model::governance::types::ProposalKind::SccpRouteGovernance(_)) {
+        let status = crate::state::GovernanceProposalStatus::from_attempt_status(attempt.attempt().status);
+        let mut proposal = crate::state::parliament_anonymous_tables::sccp_proposal(
+            &*tx.world, &attempt, tx.network_id(),).map_err(PassError::World)?.clone();
+        if proposal.status != crate::state::GovernanceProposalStatus::Proposed {
+            return Err(PassError::World($msg:literal));
+        }
+        proposal.status = status;
+        tx.world.put_governance_proposal(*attempt.attempt().proposal_content_id.as_bytes(), proposal)
+            .map_err(PassError::World)?;
+    }
+    store_attempt(&mut tx.world, id, attempt);
+    tx.require_storage_admission().map_err(PassError::Storage)
+}""", "-- Only a terminal SCCP attempt updates its proposal, in the same child.\n")
+rule("sccp_proposal", """pub(crate) fn sccp_proposal<'a>(world: &'a (impl WorldReadOnly + ?Sized),
+    attempt: &AnonymousParliamentAttemptStateV1, network_id: &NetworkId,)
+    -> Result<&'a GovernanceProposalRecord, &'static str> {
+    let ProposalKind::SccpRouteGovernance(payload) = attempt.proposal() else {
+        return Err($kind:literal); };
+    let (risk, pipeline) = crate::smartcontracts::isi::parliament_anonymous::anonymous_pipeline_v1(attempt.proposal());
+    if payload.proposal.network_id != *network_id || attempt.attempt().risk_tier != risk ||
+        !attempt.policy().required_bodies.iter().map(|entry| entry.body).eq(pipeline) {
+        return Err($policy:literal); }
+    if !matches!(attempt.purpose(), ParliamentBallotPurposeV1::Qualified(_)) ||
+        attempt.purpose().require_production().is_err() {return Err($authority:literal);}
+    world.governance_proposals().get(attempt.attempt().proposal_content_id.as_bytes())
+        .filter(|row| &row.kind == attempt.proposal()).ok_or($row:literal)
+}""", """
+structure SccpChecks where
+  dueCertificate : Bool
+  networkRiskPipeline : Bool
+  originalProposal : Bool
+  stillProposed : Bool
+  bindings : Bool
+  restoredBodies : Bool
+  sameCertificate : Bool
+  checkedCertificate : Bool
+  originalOpening : Bool
+  certificateId : Bool
+
+def rustSccpProposal (c : Context) (p : Purpose) (s : SccpChecks) : Bool :=
+  s.networkRiskPipeline && (match p with | .qualified _ => rustProduction c p | _ => false) &&
+    s.originalProposal
+
+""")
+rule("authenticate", """pub(super) fn authenticate<'a>(
+    tx: &mut StateTransaction<'_, '_>, attempt: &'a Attempt, id: GovernanceAttemptId,
+    at: GovernanceAnchorV1,) -> Result<Authenticated<'a>, PassError> {
+    let certificate = attempt.certificate_for_execution(id, at)?;
+    let ProposalKind::SccpRouteGovernance(payload) = attempt.proposal() else {
+        return Err(PassError::World($kind:literal)); };
+    let proposal = crate::state::parliament_anonymous_tables::sccp_proposal(
+        &*tx.world, attempt, tx.network_id(),).map_err(PassError::World)?;
+    if proposal.status != crate::state::GovernanceProposalStatus::Proposed {
+        return Err(PassError::World($status:literal));}
+    attempt.validate_bindings()?;
+    attempt.validate_restored_bodies(tx.network_id())?;
+    if certificate != &attempt.build_certificate() {return Err(PassError::World($changed:literal,));}
+    certificate.validate_checked_v1().map_err(Error::from)?;
+    let s0 = policy_opening(tx, attempt, certificate)?;
+    let certificate_id = checked_anonymous_governance_certificate_id_v1(certificate).map_err(Error::from)?;
+    Ok(Authenticated {proposal: &payload.proposal, certificate_id: *certificate_id.as_bytes(),
+        effect_hash: certificate.effect_preimage_hash, s0,})
+}""", """def rustSccpAuthenticate (c : Context) (p : Purpose) (s : SccpChecks) : Bool :=
+  s.dueCertificate && rustSccpProposal c p s && s.stillProposed && s.bindings &&
+    s.restoredBodies && s.sameCertificate && s.checkedCertificate &&
+    s.originalOpening && s.certificateId
+
+""")
+rule("sccp_enact", """pub(super) fn enact(self, tx: &mut StateTransaction<'_, '_>,)
+    -> Result<Result<(), ExecutionAttemptError<InstructionError>>, PassError> {
+    let result = governance::require_parliament_attempt(tx).and_then(|()| {
+        governance::enact(tx, self.certificate_id, self.effect_hash, self.s0, self.proposal,)
+    });
+    tx.require_storage_admission().map_err(PassError::Storage)?;
+    tx.ensure_execution_ready().map_err(PassError::Execution)?;
+    Ok(result.map_err(ExecutionAttemptError::Rejected))
+}""", """/-- On the matching-head branch, a failed child preflight aborts the pass
+even if the effect returned a semantic verdict. -/
+def rustSccpEnact (authority effect storage execution : Bool) : Option Verdict :=
+  if storage && execution then some (if authority && effect then .enacted else .failed)
+  else none
+
+""")
 rule("selected", """fn of(state: &StateBlock<'_>) -> Result<Option<Self>, PassError> {
     let selected = crate::runtime::catalog::parliament_runtime_enactment::selected(
         state.world.runtime_selection(),).map_err(|reason| {

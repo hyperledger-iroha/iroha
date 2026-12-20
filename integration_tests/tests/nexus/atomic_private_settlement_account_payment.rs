@@ -186,6 +186,7 @@ fn wallet_authorizes_the_debit_principal_and_only_the_designated_fee_note() -> R
             &data[i],
             funding,
             Some((leg, &plan.batch)),
+            None,
         )?;
         let inspection = inspect_atomic_private_settlement_authorized_leg_v1(
             &intent,

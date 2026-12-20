@@ -8,6 +8,8 @@
 mod consensus_status;
 #[path = "cli_smoke/incentives_dispute.rs"]
 mod incentives_dispute;
+#[path = "../../src/commands/sorafs/reward_epoch_fixtures.rs"]
+mod reward_epoch_fixtures;
 #[path = "cli_smoke/zk_ivm_jobs.rs"]
 mod zk_ivm_jobs;
 #[path = "cli_smoke/zk_memo.rs"]
@@ -64,8 +66,27 @@ static ALICE_ACCOUNT_LITERAL: LazyLock<String> =
     LazyLock::new(|| account_literal_from_public_key(ALICE_PUBLIC_KEY));
 static BOB_ACCOUNT_LITERAL: LazyLock<String> =
     LazyLock::new(|| account_literal_from_public_key(BOB_PUBLIC_KEY));
-const SAMPLE_BUDGET_APPROVAL_ID: &str =
-    "4f1a7b86d6c16245d9b5c0e9bd4732a6d01356f3172bbfa5ef5d9cde8790f221";
+fn fixture_budget() -> sorafs_orchestrator::incentives::RewardConfig {
+    let routes = [
+        (7, 7, "beneficiary-a"),
+        (8, 8, "beneficiary-b"),
+        (42, 43, "relay1"),
+    ]
+    .into_iter()
+    .map(|(first_epoch, last_epoch, recipient)| {
+        sorafs_orchestrator::incentives::RelayPayoutRouteV1 {
+            first_epoch,
+            last_epoch,
+            bond: sample_bond_entry(),
+            beneficiary: account_id(recipient),
+        }
+    })
+    .collect();
+    reward_epoch_fixtures::reward_config(account_id("treasury"), routes)
+}
+fn fixture_budget_id() -> String {
+    hex::encode(fixture_budget().budget_approval_id.unwrap())
+}
 fn xor_asset_id() -> AssetDefinitionId {
     AssetDefinitionId::derive_from_components(
         iroha_model_base::domain::DomainId::try_new("sora", "universal").unwrap(),
@@ -94,7 +115,15 @@ fn assert_quantity_xor(amount: &Quantity, expected: &str) {
 }
 fn sample_reward_config_json() -> Value {
     let bond_asset_id = xor_asset_id().to_string();
+    let approved = fixture_budget();
+    let epoch_policy = norito::json::to_value(&approved.epoch_policy).unwrap();
+    let routes = norito::json::to_value(&approved.payout_routes).unwrap();
+    let treasury = norito::json::to_value(&approved.treasury_account).unwrap();
+    let digest = fixture_budget_id();
     norito::json!({
+        "epoch_policy": epoch_policy,
+        "payout_routes": routes,
+        "treasury_account": treasury,
         "policy": {
             "minimum_exit_bond": "1000",
             "bond_asset_id": bond_asset_id,
@@ -107,7 +136,7 @@ fn sample_reward_config_json() -> Value {
         "bandwidth_weight_per_mille": 500,
         "compliance_penalty_basis_points": 0,
         "bandwidth_target_bytes": 1_000,
-        "budget_approval_id": SAMPLE_BUDGET_APPROVAL_ID,
+        "budget_approval_id": digest,
         "metrics_log_path": null
     })
 }
@@ -270,6 +299,8 @@ fn incentives_init_fails_without_budget_id() {
             "incentives",
             "service",
             "init",
+            "--approved-budget",
+            &fixture_budget_id(),
             "--state",
             state_path.to_str().unwrap(),
             "--config",
@@ -295,7 +326,8 @@ fn write_metrics_file(
 ) -> std::path::PathBuf {
     let file_name = format!("metrics-epoch-{}.to", metrics.epoch);
     let path = dir.path().join(file_name);
-    let bytes = to_bytes(metrics).expect("encode metrics");
+    let bytes =
+        reward_epoch_fixtures::report(metrics, fixture_budget().budget_approval_id.unwrap());
     fs::write(&path, bytes).expect("write metrics");
     path
 }
@@ -308,11 +340,12 @@ fn write_bond_file(
     fs::write(&path, bytes).expect("write bond");
     path
 }
-fn write_metrics_snapshot(dir: &Path, metrics: &RelayEpochMetricsV1, suffix: &str) -> PathBuf {
+fn write_metrics_snapshot(dir: &Path, metrics: &RelayEpochMetricsV1) -> PathBuf {
     let relay_hex = hex::encode(metrics.relay_id);
-    let file_name = format!("relay-{}-epoch-{}-{}.to", relay_hex, metrics.epoch, suffix);
+    let file_name = format!("relay-{}-epoch-{}.to", relay_hex, metrics.epoch);
     let path = dir.join(file_name);
-    let bytes = to_bytes(metrics).expect("encode metrics snapshot");
+    let bytes =
+        reward_epoch_fixtures::report(metrics, fixture_budget().budget_approval_id.unwrap());
     fs::write(&path, bytes).expect("write metrics snapshot");
     path
 }
@@ -1849,6 +1882,8 @@ fn sorafs_incentives_service_cli_roundtrip() {
             "incentives",
             "service",
             "init",
+            "--approved-budget",
+            &fixture_budget_id(),
             "--state",
             state_str,
             "--config",
@@ -1876,7 +1911,7 @@ fn sorafs_incentives_service_cli_roundtrip() {
     let bond = sample_bond_entry();
     let bond_path = write_bond_file(&temp_dir, &bond);
     let instruction_out = temp_dir.path().join("instruction.to");
-    let beneficiary_literal = account_literal_for("beneficiary");
+    let beneficiary_literal = account_literal_for("beneficiary-a");
     let output = command()
         .args([
             "app",
@@ -1884,6 +1919,8 @@ fn sorafs_incentives_service_cli_roundtrip() {
             "incentives",
             "service",
             "process",
+            "--approved-budget",
+            &fixture_budget_id(),
             "--state",
             state_str,
             "--metrics",
@@ -1960,6 +1997,8 @@ fn sorafs_incentives_service_cli_roundtrip() {
             "service",
             "dispute",
             "resolve",
+            "--approved-budget",
+            &fixture_budget_id(),
             "--state",
             state_str,
             "--dispute-id",
@@ -1994,7 +2033,7 @@ fn sorafs_incentives_service_cli_roundtrip() {
         panic!("expected asset transfer, got {transfer_box:?}");
     };
     assert_eq!(transfer.object, Quantity::from(25_u32));
-    assert_eq!(transfer.destination, account_id("beneficiary"));
+    assert_eq!(transfer.destination, account_id("beneficiary-a"));
     assert_eq!(transfer.source.account, treasury);
     let state_json = read_state(&state_path);
     let disputes = state_json["disputes"].as_array().unwrap();
@@ -2047,6 +2086,8 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
             "incentives",
             "service",
             "init",
+            "--approved-budget",
+            &fixture_budget_id(),
             "--state",
             state_str,
             "--config",
@@ -2077,6 +2118,8 @@ fn sorafs_incentives_service_cli_process_batch_and_reconcile() {
             "incentives",
             "service",
             "process",
+            "--approved-budget",
+            &fixture_budget_id(),
             "--state",
             state_str,
             "--metrics",
@@ -3842,12 +3885,14 @@ fn incentives_daemon_processes_metrics_spool() {
             "incentives",
             "service",
             "init",
+            "--approved-budget",
+            &fixture_budget_id(),
             "--state",
             state_path.to_str().unwrap(),
             "--config",
             reward_config_path.to_str().unwrap(),
             "--treasury-account",
-            alice_account_literal(),
+            &account_literal_for("treasury"),
         ])
         .output()
         .expect("run incentives init");
@@ -3859,11 +3904,11 @@ fn incentives_daemon_processes_metrics_spool() {
     let mut metrics_a = sample_metrics();
     metrics_a.epoch = 42;
     metrics_a.verified_bandwidth_bytes = 5_000;
-    write_metrics_snapshot(&metrics_dir, &metrics_a, "a");
+    write_metrics_snapshot(&metrics_dir, &metrics_a);
     let mut metrics_b = metrics_a.clone();
     metrics_b.epoch = 43;
     metrics_b.verified_bandwidth_bytes = 7_500;
-    write_metrics_snapshot(&metrics_dir, &metrics_b, "b");
+    write_metrics_snapshot(&metrics_dir, &metrics_b);
     let daemon_output = command()
         .args([
             "app",
@@ -3871,6 +3916,8 @@ fn incentives_daemon_processes_metrics_spool() {
             "incentives",
             "service",
             "daemon",
+            "--approved-budget",
+            &fixture_budget_id(),
             "--state",
             state_path.to_str().unwrap(),
             "--config",
@@ -3908,7 +3955,7 @@ fn incentives_daemon_processes_metrics_spool() {
             entry
                 .get("budget_approval_id")
                 .and_then(|value| value.as_str()),
-            Some(SAMPLE_BUDGET_APPROVAL_ID),
+            Some(fixture_budget_id().as_str()),
             "budget approval id should be present on each processed payout"
         );
     }
@@ -3952,7 +3999,7 @@ fn incentives_daemon_processes_metrics_spool() {
                 .expect("decode reward instruction")
         })
         .collect::<Vec<_>>();
-    let treasury_account = parse_account_literal(alice_account_literal());
+    let treasury_account = account_id("treasury");
     let transfers = instructions
         .iter()
         .map(|instruction| LedgerTransferRecord {

@@ -132,11 +132,13 @@ impl Staging {
                     && SharedSignedBlock::ptr_eq(&old.staged.executed, &block.executed)
             })
         });
-        *slot = Some(StagingSlot {
+        let retired = slot.replace(StagingSlot {
             staged: block,
             prepared,
             appended,
         });
+        drop(slot);
+        drop(retired);
     }
 
     /// The staged block of `block_hash`, if that is what is staged.

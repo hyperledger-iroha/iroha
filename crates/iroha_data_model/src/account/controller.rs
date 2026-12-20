@@ -360,6 +360,19 @@ impl MultisigPolicy {
             members,
         })
     }
+    /// Recheck a retained policy in its original storage, without copying member keys.
+    ///
+    /// # Errors
+    /// Returns the same version, shape, order and key errors as [`Self::from_serialized`].
+    pub fn validate_canonical(&self) -> Result<(), MultisigPolicyError> {
+        Self::validate_canonical_members(
+            self.version,
+            self.threshold,
+            self.members
+                .iter()
+                .map(|member| (member.public_key(), member.weight())),
+        )
+    }
     /// Validate borrowed serialized members without cloning keys or normalizing their order.
     ///
     /// The members are read twice: once for the policy's canonical length, from
@@ -717,6 +730,33 @@ mod tests {
     }
     fn checked_random_public_key() -> PublicKey {
         checked_random_keypair().public_key().clone()
+    }
+    #[test]
+    fn sccp_retained_policy_validation_keeps_original_members_and_errors() {
+        let members = [1_u8, 2]
+            .into_iter()
+            .map(|seed| {
+                let pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).unwrap();
+                MultisigMember::new(pair.public_key().clone(), 1).unwrap()
+            })
+            .collect();
+        let mut policy = MultisigPolicy::new(2, members).unwrap();
+        let storage = policy.members().as_ptr();
+        policy.validate_canonical().unwrap();
+        policy.members.reverse();
+        assert_eq!(
+            policy.validate_canonical(),
+            Err(MultisigPolicyError::NonCanonicalMemberOrder)
+        );
+        policy.members.reverse();
+        policy.members[1]
+            .public_key
+            .zeroize_for_confidential_discard();
+        assert_eq!(
+            policy.validate_canonical(),
+            Err(MultisigPolicyError::MalformedPublicKey)
+        );
+        assert_eq!(policy.members().as_ptr(), storage);
     }
     #[test]
     fn admitted_controller_clone_matches_exact_single_and_multisig_layouts() {

@@ -11,11 +11,16 @@ pub(super) struct Request<'a> {
     pub action: StockActionV1,
 }
 
+pub(super) enum Evidence<'a> {
+    Live(&'a mut TestFinality, &'a StockTrustV1),
+    Commissioned(&'a StockFinalityPolicyV1),
+}
+
 pub(super) async fn sign(
     network: &Network,
     relay: &Client,
     wallet: &RelayWallet,
-    finality: &TestFinality,
+    finality: &mut TestFinality,
     trust: &StockTrustV1,
     request: Request<'_>,
 ) -> Result<SignedTransaction> {
@@ -23,8 +28,7 @@ pub(super) async fn sign(
         network,
         relay,
         wallet,
-        &finality.policy,
-        Some((finality, trust)),
+        Evidence::Live(finality, trust),
         request,
     )
     .await
@@ -36,8 +40,7 @@ pub(super) async fn sign_from_policy(
     network: &Network,
     relay: &Client,
     wallet: &RelayWallet,
-    policy: &StockFinalityPolicyV1,
-    live: Option<(&TestFinality, &StockTrustV1)>,
+    evidence: Evidence<'_>,
     request: Request<'_>,
 ) -> Result<SignedTransaction> {
     let Request {
@@ -89,7 +92,9 @@ pub(super) async fn sign_from_policy(
     let requested = TransactionBuilder::from_payload(payload)?;
     let approved = match wallet {
         RelayWallet::Native(_) => {
-            let (finality, trust) = live.ok_or_else(|| eyre!("missing native wallet reads"))?;
+            let Evidence::Live(finality, trust) = evidence else {
+                return Err(eyre!("missing native wallet reads"));
+            };
             // The wallet owns the approval and signature. Its test-only confirmation
             // checks the exact reviewed digest and outcome, with no ambient signing API.
             let temp = tempfile::tempdir()?;
@@ -160,6 +165,10 @@ pub(super) async fn sign_from_policy(
                 "height": (position.height.to_string()),
                 "digest_hex": (hex::encode(position.digest))
             });
+            let policy = match evidence {
+                Evidence::Live(finality, _) => &finality.policy,
+                Evidence::Commissioned(policy) => policy,
+            };
             exchange.write_atomic(
                 "policy.norito",
                 &norito::encode_canonical(policy)?,

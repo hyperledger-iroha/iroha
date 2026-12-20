@@ -43,6 +43,7 @@ structure Installable (cs : ChangeSet) (s : Store) (x : Observations) : Prop whe
   capacity : x.capacity = true
   transitions : x.transitions = true
   migration : x.migration = true
+  sccpVerifiers : x.sccpVerifiers = true
   obligations : x.stranded = none
   release : x.support = .supported ∧ nativePass x.native = true
   installers : x.installs = true
@@ -75,14 +76,15 @@ private theorem readiness_iff (b : Block) (id : Nat) (r : Record) (s : Store) (x
     refine ⟨⟨h.authority, h.predecessorEncodes, h.predecessor, descriptors.mpr ⟨h.ordered, h.fresh⟩,
       h.successor, ?_, ?_, (release_iff x).mpr h.release⟩, h.installers⟩
     · simp [checks, encoded, List.all_eq_true.mpr h.encodedDescriptors,
-        h.capacity, h.transitions, h.migration]
+        h.capacity, h.transitions, h.migration, h.sccpVerifiers]
     · simp [checks, h.obligations]
   · rintro ⟨a, installs⟩
     have ok := a.supported
     simp only [checks, encoded, Bool.and_eq_true, List.all_eq_true] at ok
-    obtain ⟨⟨⟨enc, cap⟩, tr⟩, mig⟩ := ok
+    obtain ⟨⟨⟨⟨enc, cap⟩, tr⟩, mig⟩, verifiers⟩ := ok
     obtain ⟨sort, fresh⟩ := descriptors.mp a.fresh
     exact row_ready_of a.authority ⟨a.predecessor, a.known, enc, sort, fresh, a.successor, cap, tr, mig,
+      verifiers,
       Option.isNone_iff_eq_none.mp (Option.isSome_eq_false_iff.mp a.obligations),
       (release_iff x).mp a.checked, installs⟩
 

@@ -22,7 +22,10 @@ The six consumers, in order, are `javascript`, `python`, `kotlin_jvm`,
 `java_source_kotlin`, `swift`, and `csharp`. Their primary formats are npm tarball,
 SDK wheel, Kotlin mobile ZIP, Java qualification ZIP, Apple ZIP, and NuGet package.
 The Java archive owns its execution observations. Each other consumer needs a
-separate execution ZIP. Java and Kotlin share the Kotlin version; Java must name
+separate execution ZIP. Each package version follows the same SemVer grammar
+as its entry in `release/version-map.toml`. Numeric prerelease identifiers
+reject leading zeroes. Build metadata is preserved exactly.
+Java and Kotlin share the Kotlin version. Java must name
 the Kotlin distribution among its inputs. Distinct consumers cannot substitute
 the same artifact bytes. Every referenced file exists in the inventory, and
 every inventoried file has a consumer.

@@ -592,19 +592,11 @@ impl PreparedDecodeWorkspace {
             let archive = match root {
                 PreparedRecordRoot::CanonicalField => None,
                 PreparedRecordRoot::ArchiveView => {
-                    let view = validate_archive_view(bytes).map_err(|error| {
-                        PreparedDecodeError::Codec(decode_attempt::capture(error))
-                    })?;
-                    if view.schema() != crate::schema::identity::frame_hash::<T>() {
-                        return Err(PreparedDecodeError::Codec(decode_attempt::capture(
-                            Error::SchemaMismatch,
-                        )));
-                    }
-                    if view.padding_len != payload_alignment_padding_for::<T>() {
-                        return Err(PreparedDecodeError::Codec(decode_attempt::capture(
-                            Error::LengthMismatch,
-                        )));
-                    }
+                    let view = header
+                        .typed_archive_view::<T>(bytes, default_encode_flags())
+                        .map_err(|error| {
+                            PreparedDecodeError::Codec(decode_attempt::capture(error))
+                        })?;
                     check_validated_archive_limit(header.length, max_archive_len()).map_err(
                         |error| PreparedDecodeError::Codec(decode_attempt::capture(error)),
                     )?;
@@ -648,7 +640,7 @@ impl PreparedDecodeWorkspace {
                         PreparedRecordRoot::CanonicalField => FieldDecodeBoundary::Canonical,
                         PreparedRecordRoot::ArchiveView => FieldDecodeBoundary::Prefix,
                     });
-                    // Both validate_archive_view and checked_uncompressed_payload
+                    // Both typed_archive_view and checked_uncompressed_payload
                     // verified this exact immutable slice against the header.
                     decode(CheckedPayload {
                         bytes: payload,
@@ -691,12 +683,5 @@ fn compare_prepared_frame<T: NoritoSerialize, D: SerializePayload>(
         default_encode_flags(),
         Some(payload),
     );
-    if exact.mismatched() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    encoded?;
-    if !exact.is_complete() {
-        return Err(Error::NonCanonicalEncoding);
-    }
-    Ok(())
+    exact.finish_exact(encoded)
 }

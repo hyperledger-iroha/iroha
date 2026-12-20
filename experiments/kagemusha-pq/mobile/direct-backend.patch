@@ -10,11 +10,15 @@
  pub mod verifier;
 --- a/src/plonk/prover.rs
 +++ b/src/plonk/prover.rs
-@@ -160,7 +160,41 @@
+@@ -160,16 +160,56 @@
      prove_with_partition_witness(prover_data, common_data, partition_witness, timing)
  }
 
 -pub fn prove_with_partition_witness<
+-    F: RichField + Extendable<D>,
+-    C: GenericConfig<D, F = F>,
+-    const D: usize,
+->(
 +/// Research-only, unpublished commitment state. Never serialize this type.
 +pub struct DirectHead<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize> {
 +    /// Fresh, salted oracle commitments in PLONK order.
@@ -43,28 +47,89 @@
 +    common_data: &CommonCircuitData<F, D>,
 +    inputs: PartialWitness<F>,
 +    domain: &[F],
++    mask: fn(usize, &[PolynomialCoeffs<F>]) -> Result<PolynomialBatch<F, C, D>>,
 +) -> Result<DirectHead<F, C, D>> {
 +    ensure!(!domain.is_empty() && common_data.config.zero_knowledge);
 +    let witness = generate_partial_witness(inputs, prover_data, common_data)?;
-+    commit_plonk(prover_data, common_data, witness, domain, &mut TimingTree::default())
++    commit_plonk(
++        prover_data,
++        common_data,
++        witness,
++        domain,
++        Some(mask),
++        &mut TimingTree::default(),
++    )
 +}
 +
-+fn commit_plonk<
-     F: RichField + Extendable<D>,
-     C: GenericConfig<D, F = F>,
-     const D: usize,
-@@ -168,8 +202,9 @@
++fn commit_plonk<F: RichField + Extendable<D>, C: GenericConfig<D, F = F>, const D: usize>(
      prover_data: &ProverOnlyCircuitData<F, C, D>,
      common_data: &CommonCircuitData<F, D>,
      mut partition_witness: PartitionWitness<F>,
 +    domain: &[F],
++    mask: Option<fn(usize, &[PolynomialCoeffs<F>]) -> Result<PolynomialBatch<F, C, D>>>,
      timing: &mut TimingTree,
 -) -> Result<ProofWithPublicInputs<F, C, D>>
 +) -> Result<DirectHead<F, C, D>>
  where
      C::Hasher: Hasher<F>,
      C::InnerHasher: Hasher<F>,
-@@ -220,6 +255,10 @@
+@@ -202,16 +242,48 @@
+     );
+
+     // Seed only this proof. Keep the original commitment and challenge order.
+-    let [wire_salts, product_salts, quotient_salts] =
+-        PolynomialBatch::<F, C, D>::proof_salts([
+-            config.zero_knowledge && PlonkOracle::WIRES.blinding,
+-            config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
+-            config.zero_knowledge && PlonkOracle::QUOTIENT.blinding,
+-        ])?;
++    let [wire_salts, product_salts, quotient_salts] = PolynomialBatch::<F, C, D>::proof_salts([
++        config.zero_knowledge && PlonkOracle::WIRES.blinding,
++        config.zero_knowledge && PlonkOracle::ZS_PARTIAL_PRODUCTS.blinding,
++        config.zero_knowledge && PlonkOracle::QUOTIENT.blinding,
++    ])?;
++    // Keep f for quotient construction and PLONK claims. In the isolated
++    // measurement only the cap of the masked codeword enters the transcript.
++    // Collect all three masked oracles for the terminal opening. The ordinary
++    // cyclic prover commits its original polynomials exactly as before.
++    ensure!(mask.is_some() == !domain.is_empty());
++    let mut hidden = Vec::new();
++    let mut commit = |polynomials: Vec<PolynomialCoeffs<F>>,
++                      rate_bits,
++                      salts,
++                      cap_height|
++     -> Result<PolynomialBatch<F, C, D>> {
++        if let Some(encode) = mask {
++            ensure!(cap_height == 0);
++            let masked = encode(hidden.len(), &polynomials)?;
++            ensure!(masked.blinding && masked.merkle_tree.cap.len() == 1);
++            let mut original = PolynomialBatch::<F, C, D> {
++                degree_log: common_data.degree_bits(),
++                rate_bits,
++                polynomials,
++                ..Default::default()
++            };
++            original.merkle_tree.cap.clone_from(&masked.merkle_tree.cap);
++            hidden.push(masked);
++            Ok(original)
++        } else {
++            PolynomialBatch::<F, C, D>::from_proof_stripes(
++                polynomials,
++                rate_bits,
++                salts,
++                cap_height,
++            )
++        }
++    };
+     let wires_commitment = timed!(
+         timing,
+         "compute wires commitment",
+-        PolynomialBatch::<F, C, D>::from_proof_stripes(
++        commit(
+             wires_values.into_par_iter().map(|v| v.ifft()).collect(),
+             config.fri_config.rate_bits,
+             wire_salts,
+@@ -220,6 +292,10 @@
      );
 
      let mut challenger = Challenger::<F, C::Hasher>::new();
@@ -75,16 +140,40 @@
 
      // Observe the FRI config
      common_data.fri_params.observe(&mut challenger);
-@@ -359,6 +398,44 @@
+@@ -277,7 +353,7 @@
+     let partial_products_zs_and_lookup_commitment = timed!(
+         timing,
+         "commit to partial products, Z's and, if any, lookup polynomials",
+-        PolynomialBatch::<F, C, D>::from_proof_stripes(
++        commit(
+             zs_partial_products_lookups
+                 .into_par_iter()
+                 .map(|v| v.ifft())
+@@ -326,7 +402,7 @@
+     let quotient_polys_commitment = timed!(
+         timing,
+         "commit to quotient polys",
+-        PolynomialBatch::<F, C, D>::from_proof_stripes(
++        commit(
+             all_quotient_poly_chunks,
+             config.fri_config.rate_bits,
+             quotient_salts,
+@@ -359,6 +435,54 @@
              common_data
          )
      );
 +    Ok(DirectHead {
-+        batches: [
-+            wires_commitment,
-+            partial_products_zs_and_lookup_commitment,
-+            quotient_polys_commitment,
-+        ],
++        batches: if mask.is_some() {
++            hidden
++                .try_into()
++                .map_err(|_| anyhow::anyhow!("missing masked phase"))?
++        } else {
++            [
++                wires_commitment,
++                partial_products_zs_and_lookup_commitment,
++                quotient_polys_commitment,
++            ]
++        },
 +        public_inputs,
 +        openings,
 +        zeta,
@@ -107,16 +196,20 @@
 +    C::InnerHasher: Hasher<F>,
 +{
 +    let DirectHead {
-+        batches: [
-+            wires_commitment,
-+            partial_products_zs_and_lookup_commitment,
-+            quotient_polys_commitment,
-+        ],
++        batches:
++            [wires_commitment, partial_products_zs_and_lookup_commitment, quotient_polys_commitment],
 +        public_inputs,
 +        openings,
 +        zeta,
 +        mut challenger,
-+    } = commit_plonk(prover_data, common_data, partition_witness, &[], timing)?;
++    } = commit_plonk(
++        prover_data,
++        common_data,
++        partition_witness,
++        &[],
++        None,
++        timing,
++    )?;
      challenger.observe_openings(&openings.to_fri_openings());
      let instance = common_data.get_fri_instance(zeta);
 
@@ -131,3 +224,12 @@
      common_data: &CommonCircuitData<F, D>,
      x: F::Extension,
      vars: EvaluationVars<F, D>,
+@@ -797,7 +797,7 @@
+ ///
+ /// Assumes `x != 1`; if `x` could be 1 then this is unsound. This is fine if `x` is a random
+ /// variable drawn from a sufficiently large domain.
+-pub(crate) fn eval_vanishing_poly_circuit<F: RichField + Extendable<D>, const D: usize>(
++pub fn eval_vanishing_poly_circuit<F: RichField + Extendable<D>, const D: usize>(
+     builder: &mut CircuitBuilder<F, D>,
+     common_data: &CommonCircuitData<F, D>,
+     x: ExtensionTarget<D>,

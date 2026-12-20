@@ -10,6 +10,7 @@ finished run directory. No network is started.
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import hashlib
 import importlib.util
@@ -143,12 +144,15 @@ def test_pair_seeds_are_shared_by_the_two_variants_and_order_alternates():
 # ---------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("args", [[], ["--offered-load-tps", "15", "--warmup", "8"]])
+@pytest.mark.parametrize("args", [
+    [], ["--offered-load-tps", "15", "--warmup", "8"], ["--accounts", "16", "--offered-load-tps", "200"],
+])
 def test_cli_schedules_fit_the_full_evidence_ledger(args):
     plan = gate.resolve_options(gate.build_parser().parse_args(args))
     ledger = gate.evidence_budget(plan, gate.worker_static_files())
     assert len(ledger.runs) == 10
     assert 0 < ledger.total_bytes <= gate.budget.MAX_TOTAL_BYTES
+    assert plan.geometry.sample_count == 41
 
 
 def test_default_short_plan_is_valid_and_admitted():
@@ -211,8 +215,8 @@ def test_bounded_json_refuses_to_exceed_its_allocation(tmp_path):
 # ---------------------------------------------------------------------------------------------
 
 
-def trace_row(cohort, sequence, offer_ns, latency_ns, height=5):
-    digest = hashlib.sha256(f"{cohort}:{sequence}".encode()).hexdigest()
+def trace_row(seed, cohort, sequence, offer_ns, latency_ns, height=5):
+    digest = hashlib.sha256(f"{seed}:{cohort}:{sequence}".encode()).hexdigest()
     return {
         "cohort": cohort,
         "sequence": sequence,
@@ -234,9 +238,9 @@ def trace_row(cohort, sequence, offer_ns, latency_ns, height=5):
 
 
 def synthetic_trace(pair=1, variant="one_lane", seed="ab" * 32, warmup=2, latencies=(), period_ns=NS // 10):
-    rows = [trace_row("warmup", index + 1, -10 * NS + index * period_ns, NS) for index in range(warmup)]
+    rows = [trace_row(seed, "warmup", index + 1, -40 * NS + (index - warmup) * period_ns, NS) for index in range(warmup)]
     rows += [
-        trace_row("measurement", index + 1, index * period_ns, latency, height=10 + index // 10)
+        trace_row(seed, "measurement", index + 1, index * period_ns, latency, height=10 + index // 10)
         for index, latency in enumerate(latencies)
     ]
     return {
@@ -249,17 +253,13 @@ def synthetic_trace(pair=1, variant="one_lane", seed="ab" * 32, warmup=2, latenc
     }
 
 
-def measure(trace, measurement_ns=10 * NS, warmup=2, requests=None, pair=1, variant="one_lane", seed="ab" * 32):
+def measure(trace, warmup=2, requests=100, pair=1, variant="one_lane", seed="ab" * 32):
     return gate.measure_trace(
         trace,
         pair_index=pair,
         variant=variant,
         seed=seed,
-        measurement_ns=measurement_ns,
-        rate=Fraction(10),
-        warmup_start_ns=-10 * NS,
-        expected_warmup=warmup,
-        expected_measurement=len(trace["transactions"]) - warmup if requests is None else requests,
+        schedule=options(offered_load_tps="10", warmup_s=str(warmup / 10), measurement_s=str(requests / 10)),
     )
 
 
@@ -301,6 +301,12 @@ def test_trace_measurement_p95_uses_every_measurement_request_and_no_warmup():
         (lambda t: t["transactions"][3]["applied"].update(scope="local"), "global"),
         (lambda t: t["transactions"][3]["applied"].update(resolved_from="cache"), "global"),
         (lambda t: t["transactions"][3]["acknowledgment"].update(status="Rejected"), "accepted"),
+        (lambda t: t["transactions"][3]["acknowledgment"].update(hash="other"), "accepted"),
+        (lambda t: t["transactions"][3].update(logical_id="unmatched"), "logical"),
+        (lambda t: t["transactions"][3].update(scheduled_offset_ns=0), "schedule"),
+        (lambda t: t["transactions"][3].update(submission_lag_ns=1), "lag"),
+        (lambda t: t["transactions"][3]["applied"].update(offset_ns=41 * NS + 1), "drain"),
+        (lambda t: t["transactions"][0]["applied"].update(offset_ns=0), "drain"),
         (lambda t: t["transactions"][3]["applied"].update(offset_ns=t["transactions"][3]["offer_offset_ns"]), "before"),
         (lambda t: t["transactions"][3]["applied"].update(block_height=0), "block_height"),
         (lambda t: t["transactions"][3].update(offer_offset_ns=True), "offer_offset_ns"),
@@ -346,6 +352,19 @@ def manifest(kind, sequence, rss=100, queue=3, storage=1000, entries=10, availab
             "inventory": {"storage_bytes": storage, "represented_entries": entries} if available else None,
         },
     }
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda row: row["peers"].pop(),
+    lambda row: row["peers"][1].update(peer_id="peer0"),
+    lambda row: row["peers"][2].pop("process_after"),
+    lambda row: row["aggregates"].pop("queue_size_max"),
+    lambda row: row["aggregates"].pop("inventory"),
+])
+def test_available_flag_cannot_replace_a_missing_peak_observation(mutate):
+    manifests = [manifest("preflight", 0), manifest("sample", 1), manifest("sample", 2)]
+    mutate(manifests[-1])
+    assert not gate.resource_maxima(manifests, expected_samples=2)["complete"]
 
 
 def test_resource_maxima_cover_preflight_and_every_sample_through_drain():
@@ -409,12 +428,18 @@ def test_global_blocks_are_counted_on_the_slowest_validator():
     assert gate.committed_blocks({}, after) is None
 
 
-def lanes_snapshot(heights, rescued=0, halted=False, instance="ab" * 32):
+def lanes_snapshot(heights, rescued=0, halted=False):
     return {
         f"peer{peer}": [
             {
-                "record": {"lane": lane, "merged": {"height": height}, "rescued": rescued},
-                "instance": None if halted else {"instance": instance, "halted": None},
+                "record": {
+                    "lane": lane, "dataspace": 0, "closing": None, "incarnation": [lane] * 32,
+                    "committee": [{"peer": f"key{i}"} for i in range(4)],
+                    "merged": {"height": height}, "rescued": rescued,
+                },
+                "instance": None if halted else {
+                    "instance": f"{lane:02x}" * 32, "halted": None, "signer": f"key{peer}",
+                },
             }
             for lane, height in heights.items()
         ]
@@ -437,6 +462,21 @@ def test_four_lane_run_must_advance_every_lane_frontier_and_apply_lane_blocks():
     assert not used and any("differ from the expected" in item for item in problems)
 
 
+def test_cluster_minimum_cannot_mask_one_stalled_or_missing_peer():
+    before = lanes_snapshot({1: 0, 2: 0, 3: 0})
+    after = lanes_snapshot({1: 2, 2: 2, 3: 2})
+    applied = {"1": 2, "2": 2, "3": 2}
+    before["peer3"][0]["record"]["merged"]["height"] = 2
+    assert not gate.lanes_used("four_lane", before, after, applied)[0]
+    before["peer3"][0]["record"]["merged"]["height"] = 0
+    after["peer3"][0]["instance"]["instance"] = "recreated"
+    assert not gate.lanes_used("four_lane", before, after, applied)[0]
+    after.pop("peer3")
+    assert not gate.lane_instances_running(after, 4)
+    assert not gate.lanes_used("four_lane", before, after, applied)[0]
+    assert not gate.lanes_used("one_lane", {}, {}, {})[0]
+
+
 def test_lane_instances_run_only_when_every_validator_runs_every_fixed_lane():
     running = lanes_snapshot({1: 0, 2: 0, 3: 0})
     assert gate.lane_instances_running(running, 4) is True
@@ -448,6 +488,27 @@ def test_lane_instances_run_only_when_every_validator_runs_every_fixed_lane():
     unanswered["peer1"] = None
     assert gate.lane_instances_running(unanswered, 4) is False
     assert gate.lane_instances_running({}, 4) is False
+
+
+def test_matching_four_endpoints_requires_distinct_instances_and_all_original_signers():
+    before = lanes_snapshot({1: 0, 2: 0, 3: 0})
+    for change in ("duplicate_instance", "duplicate_signer", "incarnation", "scope", "closing", "committee"):
+        after = lanes_snapshot({1: 3, 2: 2, 3: 4})
+        for peer, rows in after.items():
+            if change == "duplicate_instance":
+                rows[1]["instance"]["instance"] = rows[0]["instance"]["instance"]
+            elif change == "duplicate_signer" and peer == "peer2":
+                for row in rows:
+                    row["instance"]["signer"] = "key1"
+            elif change == "incarnation":
+                rows[0]["record"]["incarnation"] = [9] * 32
+            elif change == "scope":
+                rows[0]["record"]["dataspace"] = 42
+            elif change == "closing":
+                rows[0]["record"]["closing"] = 42
+            elif change == "committee":
+                rows[0]["record"]["committee"][0]["peer"] = "foreign"
+        assert not gate.lanes_used("four_lane", before, after, {"1": 4, "2": 4, "3": 4})[0], change
 
 
 def test_lane_activation_commits_pings_until_the_instances_run(monkeypatch):
@@ -510,14 +571,104 @@ def test_lane_snapshot_stops_dispatching_reads_when_deadline_expires(monkeypatch
     monkeypatch.setattr(net, "api_port", lambda index: 9000 + index)
     reads = []
 
-    def read(url, timeout):
-        reads.append((url, timeout))
+    def read(index, command, timeout):
+        reads.append((index, command, timeout))
         clock[0] += timeout
         return []
 
-    monkeypatch.setattr(gate, "http_json_any", read)
+    monkeypatch.setattr(net, "consensus_read", read)
     assert net.lanes(deadline=2.0) == {"peer0": [], "peer1": None, "peer2": None, "peer3": None}
-    assert reads == [("http://127.0.0.1:9000/v1/sumeragi/lanes", 2.0)]
+    assert reads == [(0, "lanes", 2.0)]
+
+
+def test_consensus_snapshots_use_the_generated_operator_and_each_original_endpoint(tmp_path, monkeypatch):
+    net = gate.GateNetwork(tmp_path, {}, 4, 1, 17000, 18000)
+    monkeypatch.setattr(net, "client_config", lambda index: tmp_path / f"client{index}.toml")
+    reads = []
+
+    def cli(config, arguments, timeout):
+        assert arguments[:-1] == [
+            "--operator-private-key-file", str(net.net_dir / "runtime/operator-signer.key"),
+            "--output-format", "json", "ops", "sumeragi",
+        ]
+        assert timeout == 3.0
+        reads.append((config, arguments[-1]))
+        return "[]" if arguments[-1] == "lanes" else '{"committed_height": 5}'
+
+    monkeypatch.setattr(net, "cli", cli)
+    assert net.lanes() == {f"peer{i}": [] for i in range(4)}
+    assert net.statuses() == {f"peer{i}": {"committed_height": 5} for i in range(4)}
+    assert reads == [(tmp_path / f"client{i}.toml", name) for name in ("lanes", "status") for i in range(4)]
+
+
+def test_failed_operator_read_never_echoes_signing_inputs(tmp_path, monkeypatch):
+    net = gate.GateNetwork(tmp_path, {"iroha": Path("iroha")}, 4, 1, 17000, 18000)
+    failure = gate.subprocess.CompletedProcess([], 1, "input-marker", "credential-marker")
+    monkeypatch.setattr(gate.subprocess, "run", lambda *args, **kwargs: failure)
+    with pytest.raises(gate.GateError) as error:
+        net.cli(tmp_path / "client.toml", ["--operator-private-key-file", "path-marker"])
+    assert "marker" not in str(error.value)
+
+
+def test_run_does_not_hide_startup_retries_or_publish_timed_out_arguments(tmp_path, monkeypatch):
+    plan = options()
+    ledger = gate.evidence_budget(plan, gate.worker_static_files())
+    monkeypatch.setattr(gate.soak, "port_free", lambda _: True)
+    for method in ("generate", "patch_configs", "start"):
+        monkeypatch.setattr(gate.GateNetwork, method, lambda *args: None)
+
+    def wait(net, timeout_s, max_restarts):
+        assert max_restarts == 0
+        raise gate.subprocess.TimeoutExpired(["kagami", "--seed-hex", "sensitive-marker"], timeout_s)
+
+    monkeypatch.setattr(gate.soak, "wait_for_torii", wait)
+    record = gate.run_one(tmp_path, plan, {}, tmp_path / "iroha3d", "0" * 64, ledger, 0, 1, "one_lane", "fixture")
+    assert record["status"] == "failed" and "TimeoutExpired" in record["failure"]
+    assert "sensitive-marker" not in (gate.run_directory(tmp_path, 1, "one_lane") / "run.json").read_text()
+
+
+@pytest.mark.parametrize("keep_state", [False, True])
+def test_gate_separates_private_pair_material_from_workload_and_evidence(tmp_path, monkeypatch, keep_state):
+    out = tmp_path / "evidence"
+    scratch = tmp_path / "private"
+    scratch.mkdir()
+    monkeypatch.setattr(gate.tempfile, "tempdir", str(scratch))
+    monkeypatch.setattr(gate.soak, "port_free", lambda _: True)
+    stub = tmp_path / "executable"
+    stub.write_bytes(b"test file only")
+    monkeypatch.setattr(gate.soak, "resolve_bins", lambda _: {"iroha3d": stub})
+    seeds = []
+    roots = []
+
+    def generate(net):
+        seeds.append(net.seed)
+        roots.append(net.run_dir)
+        assert net.run_dir.parent == scratch.resolve()
+        assert net.run_dir.stat().st_mode & 0o777 == 0o700
+        gate.write_private(net.net_dir / "credential", "credential-marker")
+        gate.write_private(net.state_dir(0) / "block", "retained-state")
+        raise RuntimeError(f"raw child error with credential-marker {net.seed}")
+
+    monkeypatch.setattr(gate.GateNetwork, "generate", generate)
+    args = ["--out", str(out), "--pairs", "2", "--seed-namespace", "public"]
+    assert gate.main(args + (["--keep-state"] if keep_state else [])) == gate.EXIT_FAIL
+    assert len(seeds) == 4 and seeds[0] == seeds[1] != seeds[2] == seeds[3]
+    assert len(set(roots)) == 4 and not any(root.exists() for root in roots)
+    assert len(list(scratch.iterdir())) == (4 if keep_state else 0)
+    for pair, variant in gate.run_order(2):
+        run = json.loads((gate.run_directory(out, pair, variant) / "run.json").read_text())
+        assert run["seed"] == gate.pair_seed("public", pair)
+        assert run["status"] == "failed"
+        if keep_state:
+            state = Path(run["state_directory"])
+            assert state.parent == scratch.resolve()
+            assert state.stat().st_mode & 0o777 == 0o700
+            assert (state / "peer0" / "block").read_text() == "retained-state"
+        else:
+            assert "state_directory" not in run
+    report = b"".join(path.read_bytes() for path in out.rglob("*") if path.is_file())
+    assert b"credential-marker" not in report and b"retained-state" not in report
+    assert all(seed.encode() not in report for seed in seeds)
 
 
 def test_lane_readiness_rejects_malformed_record():
@@ -544,6 +695,71 @@ def test_lane_frontier_is_the_lowest_merged_height_over_validators():
 # ---------------------------------------------------------------------------------------------
 # Lane policy
 # ---------------------------------------------------------------------------------------------
+
+
+def test_gate_reads_transaction_topologies_and_preserves_validator_proofs(tmp_path):
+    net = gate.GateNetwork(tmp_path, {}, 4, 1, 17000, 18000)
+    net.net_dir.mkdir()
+    entries = [
+        {"peer": "ea0130" + f"{i:02X}" * 48, "pop_hex": prefix + f"{i:02x}" * 96}
+        for i, prefix in zip([12, 11, 10, 13], ["", "0x", "0X", ""])
+    ]
+    transactions = [{}, {"topology": entries[:1]}, {"topology": []}, {"topology": entries[1:]}]
+    (net.net_dir / "genesis.json").write_text(json.dumps({"transactions": transactions}))
+    members = net.validator_members()
+    assert [member["peer"] for member in members] == [entry["peer"] for entry in entries]
+    policy = gate.lane_policy({}, {}, members, ["a", "b", "c", "d"], 4)
+    for lane in policy["fixed"]:
+        assert [base64.b64decode(m["pop"]) for m in lane["committee"]] == [
+            bytes([i]) * 96 for i in range(10, 14)
+        ]
+
+
+@pytest.mark.parametrize("failure", [
+    "root_only", "bad_transaction", "bad_topology", "bad_member", "short", "duplicate",
+    "missing_key", "missing_proof", "wrong_algorithm", "bad_hex", "short_proof",
+])
+def test_gate_rejects_invalid_genesis_rosters(tmp_path, failure):
+    net = gate.GateNetwork(tmp_path, {}, 4, 1, 17000, 18000)
+    net.net_dir.mkdir()
+    entries = [{"peer": "ea0130" + f"{i:02X}" * 48, "pop_hex": "12" * 96} for i in range(4)]
+    genesis = {"transactions": [{"topology": entries}]}
+    if failure == "root_only":
+        genesis = {"topology": entries}
+    elif failure == "bad_transaction":
+        genesis["transactions"].append(None)
+    elif failure == "bad_topology":
+        genesis["transactions"].append({"topology": {}})
+    elif failure == "bad_member":
+        entries[-1] = None
+    elif failure == "short":
+        entries.pop()
+    elif failure == "duplicate":
+        entries[-1]["peer"] = entries[0]["peer"].upper()
+    elif failure == "missing_key":
+        del entries[-1]["peer"]
+    elif failure == "missing_proof":
+        del entries[-1]["pop_hex"]
+    elif failure == "wrong_algorithm":
+        entries[-1]["peer"] = "ed0120" + "01" * 32
+    elif failure == "bad_hex":
+        entries[-1]["pop_hex"] = "zz" * 96
+    elif failure == "short_proof":
+        entries[-1]["pop_hex"] = "ab"
+    (net.net_dir / "genesis.json").write_text(json.dumps(genesis))
+    with pytest.raises(gate.GateError):
+        net.validator_members()
+
+
+def test_policy_authors_sorted_peer_proof_pairs_without_mutating_the_topology():
+    members = [{"peer": f"bls{index}", "pop": f"pop{index}"} for index in (1, 3, 0, 2)]
+    ids = [f"load{index}" for index in range(4)]
+    policy = gate.lane_policy({}, {}, members, ids, 4)
+    expected = sorted(members, key=lambda member: member["peer"])
+    assert all(lane["committee"] == expected for lane in policy["fixed"])
+    assert members[0]["peer"] == "bls1"
+    with pytest.raises(ValueError, match="distinct"):
+        gate.lane_policy({}, {}, members[:3] + [members[1]], ids, 4)
 
 
 def test_lane_policy_routes_each_account_to_its_lane_with_the_whole_committee():
@@ -792,7 +1008,19 @@ def test_zero_one_lane_throughput_has_no_ratio():
 
 def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_tail=0):
     (out).mkdir(parents=True, exist_ok=True)
-    (out / "plan.json").write_text(json.dumps({"schema": gate.PLAN_SCHEMA, "options": dataclasses.asdict(plan_options)}))
+    digest = hashlib.sha256(b"fixture iroha3d").hexdigest()
+    (out / "plan.json").write_text(json.dumps({
+        "schema": gate.PLAN_SCHEMA, "options": dataclasses.asdict(plan_options),
+        "binaries": {"iroha3d": {"sha256": digest}},
+    }))
+    geometry = plan_options.geometry
+    timeout = plan_options.resource_timeout_ms * 1_000_000
+    lag = plan_options.resource_max_start_lag_ms * 1_000_000
+    sampling = {
+        "interval_ns": geometry.interval_ns, "response_deadline_ns": timeout,
+        "max_start_lag_ns": lag, "first_offset_ns": 0, "final_offset_ns": geometry.final_offset_ns,
+        "sample_count": geometry.sample_count,
+    }
     for pair, variant in gate.run_order(plan_options.pairs):
         rate = plan_options.rate * (gate.LANES[variant] if plan_options.load_profile == "proportional" else 1)
         warmup = gate.cohort_count(plan_options.warmup_ns, rate)
@@ -807,10 +1035,68 @@ def write_finished_run(out: Path, plan_options, one_latency, four_latency, four_
         trace = synthetic_trace(pair, variant, gate.pair_seed(plan_options.seed_namespace, pair), warmup, latencies, period)
         for index in range(warmup):
             start = -plan_options.warmup_ns - plan_options.drain_ns
-            trace["transactions"][index] = trace_row("warmup", index + 1, start + index * period, NS)
+            trace["transactions"][index] = trace_row(trace["seed"], "warmup", index + 1, start + index * period, NS)
         (directory / "trace.json").write_text(json.dumps(trace))
         record = run_record(pair, variant)
-        record["schema"] = gate.RUN_SCHEMA
+        record.update(schema=gate.RUN_SCHEMA, seed=trace["seed"])
+        record["lanes_before"] = lanes_snapshot({lane: 0 for lane in range(1, gate.LANES[variant])})
+        record["lanes_after"] = lanes_snapshot({lane: 5 for lane in range(1, gate.LANES[variant])})
+        record["lanes"]["applied_lane_blocks"] = {str(i): 5 for i in range(1, gate.LANES[variant])}
+        captures = directory / "captures"
+        captures.mkdir()
+        journal = [{
+            "event": "plan", "schema": gate.JOURNAL_SCHEMA, "pair_index": pair, "variant": variant,
+            "seed": trace["seed"], "workload": "self_owned_account_metadata_insert_v1",
+            "accounts": [{"authority": f"load{i}"} for i in range(plan_options.accounts)],
+            "local_applied_required": True, "scheduled_requests": warmup + requests,
+            "warmup_ns": plan_options.warmup_ns, "measurement_ns": plan_options.measurement_ns,
+            "drain_ns": plan_options.drain_ns,
+        }]
+        for seq in range(geometry.captures_per_run):
+            kind = "sample" if seq else "preflight"
+            value = manifest(kind, seq)
+            for index, peer in enumerate(value["peers"]):
+                identity = {
+                    "pid": 110 + index, "uid": 501, "start_seconds": 1234, "start_microseconds": index,
+                    "start_abstime": 1000 + index, "image_uuid": "ba" * 16, "executable_sha256": digest,
+                }
+                for phase in ("process_before", "process_after"):
+                    peer[phase]["identity"] = identity
+                for role in ("status", "metrics"):
+                    body = peer[role]["body"]
+                    raw = f"sample {seq} {peer['peer_id']} {role}".encode()
+                    (captures / body["name"]).write_bytes(raw)
+                    body.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+            name = f"{kind}-{seq:010}.json"
+            raw = json.dumps(value).encode()
+            (captures / name).write_bytes(raw)
+            timing = {"sampling": sampling}
+            if seq:
+                scheduled = (seq - 1) * geometry.interval_ns
+                start = scheduled + lag
+                timing = {"scheduled_offset_ns": scheduled, "start_offset_ns": start}
+                journal.append({"event": "resource_request", "kind": "sample", "sequence": seq, **timing})
+                # Exercise the inclusive start and exclusive response edges of the Rust collector.
+                end = (scheduled if seq == geometry.sample_count else start) + timeout - 1
+                timing["end_offset_ns"] = end
+            journal.append({
+                "event": "resource_observation" if seq else "resource_preflight",
+                "sequence": seq, "outcome": "complete", **timing,
+                "manifest": {"name": name, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()},
+            })
+        finish = {"sequence": geometry.captures_per_run, "start_offset_ns": end}
+        journal.append({"event": "resource_request", "kind": "finish", **finish})
+        journal.append({"event": "resource_collection_finished", **finish, "end_offset_ns": end + timeout - 1,
+                        "sampling": sampling})
+        journal.append({"event": "collection_finished", "passed": True})
+        (directory / "journal.jsonl").write_text("".join(json.dumps(event) + "\n" for event in journal))
+        invocation = hashlib.sha256(f"{pair}:{variant}".encode()).hexdigest()
+        receipt = {"invocation_id": invocation, "pair_index": pair, "variant": variant, "seed": trace["seed"]}
+        for file, prefix in (("trace.json", "trace"), ("journal.jsonl", "collector_journal")):
+            raw = (directory / file).read_bytes()
+            receipt[f"{prefix}_bytes"] = len(raw)
+            receipt[f"{prefix}_sha256"] = hashlib.sha256(raw).hexdigest()
+        record["load"] = {"invocation_id": invocation, "receipt": receipt, "exit_code": 0}
         record["load_profile"] = plan_options.load_profile
         record["offered_load_tps"] = gate.decimal_text(rate)
         (directory / "run.json").write_text(json.dumps(record))
@@ -829,6 +1115,137 @@ def test_analyze_recomputes_the_verdict_from_files(tmp_path, capsys):
     assert verdict["plan"]["offered_load_tps"] == "20"
     summary = json.loads(capsys.readouterr().out)
     assert summary["ok"] is False and summary["release_qualifying"] is False
+
+
+@pytest.mark.parametrize("file", [
+    "journal.jsonl", "trace.json", "captures/sample-0000000041.json",
+    "captures/preflight-0000000000-peer-0000-status.body", "captures/sample-0000000041-peer-0003-metrics.body",
+])
+def test_analyze_rechecks_captures_and_output_identity_instead_of_trusting_run_status(tmp_path, file):
+    write_finished_run(tmp_path, options(), 20 * NS, 20 * NS)
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_OK
+    path = gate.run_directory(tmp_path, 1, "four_lane") / file
+    if file.endswith("status.body"):
+        path.unlink()
+    else:
+        path.write_bytes(path.read_bytes() + b" ")
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    verdict = json.loads((tmp_path / "verdict.json").read_text())
+    assert not verdict["criteria"]["runs_complete"]
+
+
+def rewrite_journal_receipt(directory, events):
+    journal = directory / "journal.jsonl"
+    journal.write_text("".join(json.dumps(event) + "\n" for event in events))
+    record = json.loads((directory / "run.json").read_text())
+    record["load"]["receipt"].update(collector_journal_sha256=gate.sha256_file(journal),
+                                     collector_journal_bytes=journal.stat().st_size)
+    (directory / "run.json").write_text(json.dumps(record))
+
+
+@pytest.mark.parametrize("change", ["account_order", "early_finish", "missing_sample", "failed"])
+def test_analyze_rejects_receipted_but_unmatched_or_incomplete_journal(tmp_path, change):
+    write_finished_run(tmp_path, options(), 20 * NS, 20 * NS)
+    directory = gate.run_directory(tmp_path, 1, "four_lane")
+    journal = directory / "journal.jsonl"
+    events = [json.loads(line) for line in journal.read_bytes().splitlines()]
+    if change == "account_order":
+        events[0]["accounts"].reverse()
+    elif change == "early_finish":
+        events[-2]["sequence"] -= 1
+    elif change == "missing_sample":
+        del events[3]
+    else:
+        events[-1]["passed"] = False
+    rewrite_journal_receipt(directory, events)
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    verdict = json.loads((tmp_path / "verdict.json").read_text())
+    assert not verdict["criteria"]["runs_complete"]
+
+
+@pytest.mark.parametrize("change", [
+    "preflight_plan", "finish_plan", "missing_request", "duplicate_request", "wrong_kind",
+    "wrong_slot", "before_slot", "late_start", "different_start", "end_before_start",
+    "sample_deadline", "endpoint_deadline", "finish_deadline", "overlapping_finish",
+])
+def test_analysis_replays_the_collectors_resource_clock(tmp_path, change):
+    write_finished_run(tmp_path, options(), 20 * NS, 20 * NS)
+    directory = gate.run_directory(tmp_path, 1, "four_lane")
+    events = [json.loads(line) for line in (directory / "journal.jsonl").read_bytes().splitlines()]
+    request, sample = events[4:6]
+    endpoint, finish, finished = events[-4:-1]
+    if change == "preflight_plan":
+        events[1]["sampling"]["response_deadline_ns"] += 1
+    elif change == "finish_plan":
+        finished["sampling"]["final_offset_ns"] -= 1
+    elif change == "missing_request":
+        events.remove(request)
+    elif change == "duplicate_request":
+        events.insert(4, request)
+    elif change == "wrong_kind":
+        finish["kind"] = "sample"
+    elif change == "wrong_slot":
+        request["scheduled_offset_ns"] = sample["scheduled_offset_ns"] = NS
+    elif change == "before_slot":
+        request["start_offset_ns"] = sample["start_offset_ns"] = sample["scheduled_offset_ns"] - 1
+        sample["end_offset_ns"] = sample["start_offset_ns"] + 1
+    elif change == "late_start":
+        request["start_offset_ns"] = sample["start_offset_ns"] = sample["start_offset_ns"] + 1
+    elif change == "different_start":
+        sample["start_offset_ns"] -= 1
+    elif change == "end_before_start":
+        sample["end_offset_ns"] = sample["start_offset_ns"] - 1
+    elif change == "sample_deadline":
+        sample["end_offset_ns"] += 1
+    elif change == "endpoint_deadline":
+        endpoint["end_offset_ns"] += 1
+        finish["start_offset_ns"] = finished["start_offset_ns"] = endpoint["end_offset_ns"]
+    elif change == "finish_deadline":
+        finished["end_offset_ns"] += 1
+    else:
+        finish["start_offset_ns"] = finished["start_offset_ns"] = endpoint["end_offset_ns"] - 1
+        finished["end_offset_ns"] -= 1
+    rewrite_journal_receipt(directory, events)
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    assert not json.loads((tmp_path / "verdict.json").read_text())["criteria"]["runs_complete"]
+
+
+@pytest.mark.parametrize("change", [
+    "duplicate_pid", "invalid_start", "missing_uid", "wrong_image", "within_sample", "reused_pid", "swapped_peers",
+])
+def test_analysis_binds_each_probe_to_the_preflight_process_and_pinned_image(tmp_path, change):
+    write_finished_run(tmp_path, options(), 20 * NS, 20 * NS)
+    directory = gate.run_directory(tmp_path, 1, "four_lane")
+    events = [json.loads(line) for line in (directory / "journal.jsonl").read_bytes().splitlines()]
+    for event in events:
+        if "manifest" not in event:
+            continue
+        reference = event["manifest"]
+        path = directory / "captures" / reference["name"]
+        capture = json.loads(path.read_bytes())
+        peers = capture["peers"]
+        for phase in ("process_before", "process_after"):
+            identity = peers[1][phase]["identity"]
+            if change == "duplicate_pid":
+                identity["pid"] = peers[0][phase]["identity"]["pid"]
+            elif change == "invalid_start":
+                identity["start_microseconds"] = 1_000_000
+            elif change == "missing_uid":
+                del identity["uid"]
+            elif change == "wrong_image":
+                identity["executable_sha256"] = "ab" * 32
+            elif event["sequence"] == options().geometry.sample_count:
+                if change == "reused_pid":
+                    identity["start_abstime"] += 1
+                elif change == "within_sample" and phase == "process_after":
+                    identity["image_uuid"] = "ab" * 16
+                elif change == "swapped_peers":
+                    peers[1][phase], peers[2][phase] = peers[2][phase], peers[1][phase]
+        path.write_text(json.dumps(capture))
+        reference.update(bytes=path.stat().st_size, sha256=gate.sha256_file(path))
+    rewrite_journal_receipt(directory, events)
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    assert not json.loads((tmp_path / "verdict.json").read_text())["criteria"]["runs_complete"]
 
 
 def test_analyze_rejects_a_trace_from_another_seed(tmp_path):
@@ -928,11 +1345,15 @@ def test_proportional_replay_never_qualifies_or_accepts_fixed_load_evidence(tmp_
     original = json.loads(path.read_text())
     wrong_rate = synthetic_trace(2, "four_lane", gate.pair_seed(plan.seed_namespace, 2), 32, [NS] * 160, NS // 4)
     path.write_text(json.dumps(wrong_rate))
-    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
-    assert "trace rejected" in (tmp_path / "verdict.json").read_text()
-    path.write_text(json.dumps(original))
+    # Bind the wrong schedule to a valid receipt so replay must check the four-lane rate.
     run_path = path.with_name("run.json")
     run = json.loads(run_path.read_text())
+    changed = json.loads(run_path.read_text())
+    changed["load"]["receipt"].update(trace_bytes=path.stat().st_size, trace_sha256=gate.sha256_file(path))
+    run_path.write_text(json.dumps(changed))
+    assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
+    assert "the schedule has 768" in (tmp_path / "verdict.json").read_text()
+    path.write_text(json.dumps(original))
     run["load_profile"] = "fixed"
     run_path.write_text(json.dumps(run))
     assert gate.main(["--analyze", str(tmp_path)]) == gate.EXIT_FAIL
@@ -941,9 +1362,9 @@ def test_proportional_replay_never_qualifies_or_accepts_fixed_load_evidence(tmp_
 
 def test_trace_uses_absolute_offsets_for_fractional_arrival_periods():
     trace = synthetic_trace(warmup=0, latencies=[NS] * 4, period_ns=NS // 3)
-    trace["transactions"][-1] = trace_row("measurement", 4, NS, NS)
+    trace["transactions"][-1] = trace_row(trace["seed"], "measurement", 4, NS, NS)
     result = gate.measure_trace(
-        trace, pair_index=1, variant="one_lane", seed="ab" * 32, measurement_ns=2 * NS,
-        rate=Fraction(3), warmup_start_ns=-NS, expected_warmup=0, expected_measurement=4,
+        trace, pair_index=1, variant="one_lane", seed=trace["seed"],
+        schedule=options(offered_load_tps="3", warmup_s="0", measurement_s="1.25"),
     )
     assert result.measurement_requests == 4

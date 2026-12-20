@@ -1621,6 +1621,8 @@ pub struct KaigiRelaySummaryDto {
     pub bandwidth_class: u8,
     /// Hex-encoded fingerprint of the HPKE public key.
     pub hpke_fingerprint_hex: String,
+    /// Exclusive lease cutoff in committed ledger milliseconds since Unix epoch.
+    pub lease_expires_at_ms: u64,
     /// Latest lowercase health-status label, if reported.
     #[norito(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
@@ -1755,8 +1757,10 @@ pub struct KaigiCallViewDto {
     pub nullifier_count: u32,
     /// Number of usage commitments recorded for the call.
     pub usage_commitment_count: u32,
-    /// Lifecycle status label.
+    /// Lifecycle status at committed ledger time (active, expired or ended).
     pub status: String,
+    /// Exclusive call cutoff at committed ledger time in milliseconds.
+    pub expires_at_ms: u64,
     /// Creation timestamp in milliseconds.
     pub created_at_ms: u64,
     /// Optional ended timestamp in milliseconds.
@@ -1779,12 +1783,16 @@ pub struct KaigiCallParticipationDto {
     pub call_id: String,
     /// Simplified privacy label used by app clients.
     pub privacy_mode: String,
-    /// Lifecycle status label.
+    /// Lifecycle status at committed ledger time (active, expired or ended).
     pub status: String,
+    /// Exclusive call cutoff at committed ledger time in milliseconds.
+    pub expires_at_ms: u64,
     /// Whether the account belongs to the host's rekey lineage.
     pub is_host: bool,
-    /// Whether the account is the host or currently holds roster membership.
+    /// Whether the caller is host or joined while the call is still live.
     pub active: bool,
+    /// Whether the signed caller currently has host permission to attempt a join.
+    pub admission_granted: bool,
     /// Retained subject that the next authorization proof must bind.
     pub original_account_id: String,
     /// Original host, returned only to the host and to retained participants.
@@ -1890,6 +1898,7 @@ pub struct KaigiRelayEventsParams {
 struct KaigiRelaySnapshot {
     domain: DomainId,
     registration: KaigiRelayRegistration,
+    lease_expires_at_ms: u64,
     feedback: Option<KaigiRelayFeedback>,
 }
 (Default, Clone, Debug)
@@ -2063,6 +2072,25 @@ fn decode_kaigi_relay_feedback(
     }
     Ok(feedback)
 }
+fn kaigi_relay_lease_expiry(
+    metadata: &Metadata,
+    relay_id: &AccountId,
+    ledger_ms: u64,
+) -> Result<u64, Error> {
+    use iroha_core::execution_attempt::ExecutionAttemptError;
+    let key = iroha_data_model::kaigi::kaigi_relay_lease_key(relay_id)
+        .map_err(|err| kaigi_relay_metadata_error(err.to_string()))?;
+    let value = metadata
+        .get(&key)
+        .ok_or_else(|| kaigi_relay_metadata_error("indexed Kaigi relay lease is missing"))?;
+    iroha_core::smartcontracts::isi::kaigi::validate_kaigi_relay_lease_v1(value, ledger_ms)
+        .map_err(|error| match error {
+            ExecutionAttemptError::Deferred(_) => Error::Query(
+                iroha_data_model::ValidationFail::QueryFailed(QueryExecutionFail::CapacityLimit),
+            ),
+            ExecutionAttemptError::Rejected(message) => kaigi_relay_metadata_error(message),
+        })
+}
 fn find_kaigi_relay(
     state: &CoreState,
     relay_id: &AccountId,
@@ -2071,7 +2099,8 @@ fn find_kaigi_relay(
         .map_err(|err| conversion_error(format!("invalid Kaigi relay identifier: {err}")))?;
     let feedback_key = iroha_data_model::kaigi::kaigi_relay_feedback_key(relay_id)
         .map_err(|err| conversion_error(format!("invalid Kaigi relay identifier: {err}")))?;
-    let world = state.world_view();
+    let view = state.view();
+    let world = view.world();
     let Some(domain_id) = world.kaigi_relay_registry().get(relay_id) else {
         return Ok(None);
     };
@@ -2095,6 +2124,7 @@ fn find_kaigi_relay(
     Ok(Some(KaigiRelaySnapshot {
         domain: domain_id.clone(),
         registration,
+        lease_expires_at_ms: kaigi_relay_lease_expiry(domain.metadata(), relay_id, kaigi_ledger_time_ms(&view)?)?,
         feedback,
     }))
 }
@@ -2102,7 +2132,9 @@ fn visit_kaigi_relays_bounded(
     state: &CoreState,
     mut visit: impl FnMut(KaigiRelaySnapshot) -> ControlFlow<()>,
 ) -> Result<usize, Error> {
-    let world = state.world_view();
+    let view = state.view();
+    let world = view.world();
+    let ledger_ms = kaigi_ledger_time_ms(&view)?;
     let mut count = 0usize;
     for (relay_id, domain_id) in world.kaigi_relay_registry().iter() {
         increment_kaigi_relay_diagnostic_count(&mut count)?;
@@ -2131,6 +2163,7 @@ fn visit_kaigi_relays_bounded(
         if visit(KaigiRelaySnapshot {
             domain: domain_id.clone(),
             registration,
+            lease_expires_at_ms: kaigi_relay_lease_expiry(domain.metadata(), relay_id, ledger_ms)?,
             feedback,
         })
         .is_break()
@@ -2165,12 +2198,22 @@ fn kaigi_call_event_ref(call_id: &KaigiId) -> KaigiCallEventCallRefDto {
         call_name: call_id.call_name.to_string(),
     }
 }
-fn load_kaigi_record(
-    state: &CoreState,
-    call_id: &KaigiId,
-) -> Result<iroha_data_model::kaigi::KaigiRecord, Error> {
-    let world = state.world_view();
-    load_kaigi_record_from_world(&world, call_id)
+fn kaigi_ledger_time_ms(view: &impl StateReadOnly) -> Result<u64, Error> {
+    view.authenticated_query_ledger_time_ms().ok_or_else(|| {
+        conversion_error("no authenticated committed ledger time anchors Kaigi reads".to_owned())
+    })
+}
+fn kaigi_status_at(
+    record: &iroha_data_model::kaigi::KaigiRecord,
+    ledger_ms: u64,
+) -> &'static str {
+    if record.status == iroha_data_model::kaigi::KaigiStatus::Active
+        && ledger_ms >= record.expires_at_ms()
+    {
+        "expired"
+    } else {
+        kaigi_status_label(record.status)
+    }
 }
 fn load_kaigi_record_from_world(
     world: &impl WorldReadOnly,
@@ -2184,6 +2227,9 @@ fn load_kaigi_record_from_world(
     let Some(raw) = domain.metadata().get(&key) else {
         return Err(explorer_not_found());
     };
+    if raw.as_ref().len() > iroha_data_model::kaigi::KAIGI_RECORD_MAX_JSON_BYTES_V1 {
+        return Err(Error::Query(iroha_data_model::ValidationFail::TooComplex));
+    }
     let record = raw
         .try_into_any_norito::<iroha_data_model::kaigi::KaigiRecord>()
         .map_err(|err| {
@@ -2230,9 +2276,15 @@ fn validate_kaigi_record(
             ));
         }
     }
+    // Projections depend on the same roster root, ownership map and limits as execution.
+    iroha_core::smartcontracts::isi::kaigi::validate_kaigi_record_v1(&record)
+        .map_err(|message| Error::Query(iroha_data_model::ValidationFail::InternalError(message)))?;
     Ok(record)
 }
-fn kaigi_call_view_from_record(record: &iroha_data_model::kaigi::KaigiRecord) -> KaigiCallViewDto {
+fn kaigi_call_view_from_record(
+    record: &iroha_data_model::kaigi::KaigiRecord,
+    ledger_ms: u64,
+) -> KaigiCallViewDto {
     let reveal_authorities =
         record.privacy_mode == iroha_data_model::kaigi::KaigiPrivacyMode::Transparent;
     KaigiCallViewDto {
@@ -2267,7 +2319,8 @@ fn kaigi_call_view_from_record(record: &iroha_data_model::kaigi::KaigiRecord) ->
         commitment_count: u32::try_from(record.roster_commitments.len()).unwrap_or(u32::MAX),
         nullifier_count: u32::try_from(record.nullifier_log.len()).unwrap_or(u32::MAX),
         usage_commitment_count: u32::try_from(record.usage_commitments.len()).unwrap_or(u32::MAX),
-        status: kaigi_status_label(record.status).to_owned(),
+        status: kaigi_status_at(record, ledger_ms).to_owned(),
+        expires_at_ms: record.expires_at_ms(),
         created_at_ms: record.created_at_ms,
         ended_at_ms: record.ended_at_ms,
         total_duration_ms: record.total_duration_ms,
@@ -2341,10 +2394,13 @@ allowed_active_lineages: &BTreeSet<AccountId>,
     let Some(authority) = kaigi_signal_authority(tx) else {
         return Ok(false);
     };
-    let is_direct_call_authority = authority == &record.host
-        || (record.privacy_mode == iroha_data_model::kaigi::KaigiPrivacyMode::Transparent
-            && record.has_participant(authority));
-    if is_direct_call_authority {
+    // A private signal must be signed by the exact active endpoint of a roster
+    // owner. Mapping a retired signer forward would revive its old signals.
+    let requires_active_signer = record.privacy_mode
+        == iroha_data_model::kaigi::KaigiPrivacyMode::ZkRosterV1
+        || authority == &record.host
+        || record.has_participant(authority);
+    if requires_active_signer {
         return Ok(allowed_active_lineages.contains(authority));
     }
     let active_authority = if let Some(cached) = lineage_cache.get(authority) {
@@ -2385,6 +2441,24 @@ fn resolve_kaigi_signal_active_lineage(
         ))
     })
 }
+/// The immutable owner of a live commitment may signal through its active successor.
+/// Retained departure sequences have no signal rights. The caller validates the
+/// complete ownership map against the roster before selecting these identities.
+fn kaigi_signal_roster_accounts(
+    record: &iroha_data_model::kaigi::KaigiRecord,
+) -> impl Iterator<Item = &AccountId> {
+    let transparent = record.privacy_mode == iroha_data_model::kaigi::KaigiPrivacyMode::Transparent;
+    core::iter::once(&record.host)
+        .chain(record.participants.iter().filter(move |_| transparent))
+        .chain(
+            record
+                .private_participation
+                .entries()
+                .iter()
+                .filter(move |entry| !transparent && entry.active_commitment().is_some())
+                .map(|entry| entry.original_account()),
+        )
+}
 #[cfg(test)]
 fn kaigi_signal_allowed_active_lineages(
     world: &impl WorldReadOnly,
@@ -2392,15 +2466,8 @@ fn kaigi_signal_allowed_active_lineages(
     record: &iroha_data_model::kaigi::KaigiRecord,
     observation_time_ms: u64,
 ) -> Result<BTreeSet<AccountId>, iroha_data_model::query::error::QueryExecutionFail> {
-    let include_participants =
-        record.privacy_mode == iroha_data_model::kaigi::KaigiPrivacyMode::Transparent;
     let mut lineages = BTreeSet::new();
-    for account in core::iter::once(&record.host).chain(
-        record
-            .participants
-            .iter()
-            .filter(|_| include_participants),
-    ) {
+    for account in kaigi_signal_roster_accounts(record) {
         if let Some(active) =
             resolve_kaigi_signal_active_lineage(world, catalog, account, observation_time_ms)?
         {
@@ -2512,10 +2579,7 @@ fn kaigi_signal_allowed_active_lineages_from_batch(
     record: &iroha_data_model::kaigi::KaigiRecord,
     resolved: &BTreeMap<AccountId, Option<AccountId>>,
 ) -> BTreeSet<AccountId> {
-    let include_participants =
-        record.privacy_mode == iroha_data_model::kaigi::KaigiPrivacyMode::Transparent;
-    core::iter::once(&record.host)
-        .chain(record.participants.iter().filter(|_| include_participants))
+    kaigi_signal_roster_accounts(record)
         .filter_map(|account| resolved.get(account).and_then(Clone::clone))
         .collect()
 }
@@ -2526,10 +2590,13 @@ fn kaigi_signal_authority_is_allowed_from_batch(
     resolved: &BTreeMap<AccountId, Option<AccountId>>,
     allowed_active_lineages: &BTreeSet<AccountId>,
 ) -> bool {
-    let is_direct_call_authority = authority == &record.host
-        || (record.privacy_mode == iroha_data_model::kaigi::KaigiPrivacyMode::Transparent
-            && record.has_participant(authority));
-    if is_direct_call_authority {
+    // A private signal must be signed by the exact active endpoint of a roster
+    // owner. Mapping a retired signer forward would revive its old signals.
+    let requires_active_signer = record.privacy_mode
+        == iroha_data_model::kaigi::KaigiPrivacyMode::ZkRosterV1
+        || authority == &record.host
+        || record.has_participant(authority);
+    if requires_active_signer {
         return allowed_active_lineages.contains(authority);
     }
     resolved
@@ -2542,6 +2609,7 @@ fn kaigi_signal_carrier_is_within_call_lifecycle(
     carrier_timestamp_ms: u64,
 ) -> bool {
     carrier_timestamp_ms >= record.created_at_ms
+        && carrier_timestamp_ms < record.expires_at_ms()
         && record
             .ended_at_ms
             .is_none_or(|ended_at_ms| carrier_timestamp_ms <= ended_at_ms)
@@ -3046,65 +3114,47 @@ impl Drop for RamLfeExecuteRequestDto {
         zeroize::Zeroize::zeroize(&mut self.input_nonce);
     }
 }
+pub use iroha_torii_shared::ram_lfe::{
+    RamLfeExecuteResponseDto, RamLfeExecutionReceiptDto, RamLfeExecutionReceiptPayloadDto,
+    RamLfeReceiptAttestationDto,
+};
+// Preserve the native Norito receipt in binary requests. JSON consumes exactly
+// the public receipt object returned by the execution endpoint.
+mod execution_receipt_json {
+    use super::RamLfeExecutionReceiptDto;
+    use iroha_data_model::ram_lfe::RamLfeExecutionReceipt;
+    use norito::json::{self, JsonDeserialize, JsonSerialize};
+
+    pub(super) fn serialize(value: &RamLfeExecutionReceipt, out: &mut String) {
+        RamLfeExecutionReceiptDto::from(value).json_serialize(out);
+    }
+
+    pub(super) fn serialize_bounded(
+        value: &RamLfeExecutionReceipt,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        RamLfeExecutionReceiptDto::from(value).json_serialize_to(out)
+    }
+
+    pub(super) fn deserialize(
+        parser: &mut json::Parser<'_>,
+    ) -> Result<RamLfeExecutionReceipt, json::Error> {
+        RamLfeExecutionReceiptDto::json_deserialize(parser)?
+            .into_signed_receipt()
+            .map_err(|message| json::Error::Message(message.to_owned()))
+    }
+}
 derived_items! {
 ( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
-/// Successful response emitted by `/v1/ram-lfe/programs/{program_id}/execute`.
-pub struct RamLfeExecuteResponseDto {
-    pub program_id: String,
-    /// Original native canonical `ProgramId` frame in uppercase hex (at most 4096 bytes).
-    /// It is DATA bound by the signed receipt `associated_data_hash`, not a new authority.
-    pub program_id_canonical: String,
-    pub opaque_hash: String,
-    pub receipt_hash: String,
-    pub opaque_output: String,
-    pub output_hash: String,
-    pub associated_data_hash: String,
-    pub executed_at_ms: u64,
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub expires_at_ms: Option<u64>,
-    pub backend: String,
-    pub verification_mode: String,
-    pub receipt: RamLfeExecutionReceiptDto,
-}
-( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
-/// Canonical public RAM-LFE execution receipt payload.
-pub struct RamLfeExecutionReceiptPayloadDto {
-    pub program_id: String,
-    pub program_digest: String,
-    pub backend: String,
-    pub verification_mode: String,
-    pub input_ciphertext_hash: String,
-    pub output_ciphertext_hash: String,
-    pub parameter_digest: String,
-    pub evaluation_key_digest: String,
-    pub output_hash: String,
-    pub associated_data_hash: String,
-    pub executed_at_ms: u64,
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub expires_at_ms: Option<u64>,
-}
-( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
-/// Public receipt attestation union.
-pub struct RamLfeReceiptAttestationDto {
-    pub kind: String,
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub signature: Option<String>,
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub proof_backend: Option<String>,
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub proof_b64: Option<String>,
-}
-( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
-/// Canonical public RAM-LFE execution receipt.
-pub struct RamLfeExecutionReceiptDto {
-    pub payload: RamLfeExecutionReceiptPayloadDto,
-    pub attestation: RamLfeReceiptAttestationDto,
-}
-( Clone, Debug, crate::json_macros::JsonSerialize, crate::json_macros::JsonDeserialize, norito::derive::NoritoSerialize, norito::derive::NoritoDeserialize,)
 /// Stateless receipt-verification request for RAM-LFE execution receipts.
+#[norito(deny_unknown_fields)]
 #[derive(norito::NoritoSchema)]
 #[norito_schema(name = "iroha_torii::routing::RamLfeReceiptVerifyRequestDto")]
 pub struct RamLfeReceiptVerifyRequestDto {
+    #[norito(
+        with = "execution_receipt_json",
+        bounded_with = "execution_receipt_json::serialize_bounded"
+    )]
     pub receipt: iroha_data_model::ram_lfe::RamLfeExecutionReceipt,
     #[norito(skip_serializing_if = "Option::is_none")]
     #[norito(default)]
@@ -31015,6 +31065,8 @@ pub struct PorExportQueryDto {
 pub struct RecordPorProofDto {
     /// Base64-encoded Norito `PorProofV1`.
     pub proof_b64: String,
+    /// Base64 of one canonical CAR witness per signed sample in order.
+    pub witnesses_b64: String,
 }
 ( crate::json_macros::JsonDeserialize, norito::derive::NoritoDeserialize, crate::json_macros::JsonSerialize, norito::derive::NoritoSerialize,)
 /// Request payload for recording a `PoR` audit verdict.
@@ -31336,7 +31388,7 @@ pub(crate) async fn handle_post_sorafs_record_por_proof(
     sorafs_node: sorafs_node::NodeHandle,
     sorafs_limits: Arc<SorafsQuotaEnforcer>,
     por_coordinator: Arc<sorafs::PorCoordinator>,
-    proof: PorProofV1,
+    (proof, evidence): (PorProofV1, sorafs_node::por::witness::ScheduledPorEvidenceV1),
     authenticated_signer: PublicKey,
     admitted_provider_key: Vec<u8>,
 ) -> Result<impl IntoResponse> {
@@ -31354,7 +31406,7 @@ pub(crate) async fn handle_post_sorafs_record_por_proof(
         // HTTP future must not let a later authority delta overtake this one.
         let _pipeline = pipeline;
         match node_for_worker
-            .record_por_proof_with_authority_update(&proof_for_worker, &admitted_provider_key)
+            .record_por_proof_with_authority_update(&proof_for_worker, &admitted_provider_key, &evidence)
         {
             Ok(update) => (
                 Ok(()),
@@ -31616,11 +31668,13 @@ const fn canonical_padded_base64_len(maximum_decoded_bytes: usize) -> usize {
     maximum_decoded_bytes.div_ceil(3) * 4
 }
 pub const POR_PROOF_SUBMISSION_MAX_HTTP_BODY_BYTES_V1: usize =
-    canonical_padded_base64_len(POR_PROOF_MAX_CANONICAL_BYTES_V1) + b"{\"proof_b64\":\"\"}".len();
+    canonical_padded_base64_len(POR_PROOF_MAX_CANONICAL_BYTES_V1)
+        + canonical_padded_base64_len(sorafs_node::por::witness::POR_WITNESSES_MAX_BYTES_V1)
+        + br#"{"proof_b64":"","witnesses_b64":""}"#.len();
 pub const POR_VERDICT_SUBMISSION_MAX_HTTP_BODY_BYTES_V1: usize =
     canonical_padded_base64_len(AUDIT_VERDICT_MAX_CANONICAL_BYTES_V1)
         + b"{\"verdict_b64\":\"\"}".len();
-fn decode_bounded_por_base64(
+pub(crate) fn decode_bounded_por_base64(
     payload_b64: &str,
     kind: &str,
     maximum_decoded_bytes: usize,
@@ -32655,8 +32709,8 @@ mod sorafs_capacity_tests {
         capacity::{CapacityDeclarationV1, ChunkerCommitmentV1, PricingScheduleV1},
         por::{
             AUDIT_VERDICT_VERSION_V1, AuditOutcomeV1, AuditVerdictV1, POR_CHALLENGE_VERSION_V1,
-            POR_PROOF_VERSION_V1, PorChallengeV1, PorProofSampleV1, PorProofV1,
-            derive_challenge_id, derive_challenge_seed,
+            POR_PROOF_VERSION_V1, PorChallengeV1, PorProofV1, derive_challenge_id,
+            derive_challenge_seed,
         },
     };
     use sorafs_node::config::StorageConfig;
@@ -32784,7 +32838,12 @@ mod sorafs_capacity_tests {
             other => panic!("expected capacity validation error, got {other:?}"),
         }
     }
-    fn sample_por_artifacts() -> (PorChallengeV1, PorProofV1, AuditVerdictV1) {
+    fn sample_por_artifacts() -> (
+        PorChallengeV1,
+        PorProofV1,
+        AuditVerdictV1,
+        sorafs_node::por::witness::ScheduledPorEvidenceV1,
+    ) {
         use ed25519_dalek::{Signer as _, SigningKey};
         let descriptor = sorafs_manifest::chunker_registry::default_descriptor();
         let chunker_handle = format!(
@@ -32831,20 +32890,31 @@ mod sorafs_capacity_tests {
             challenge_id: challenge.challenge_id,
             manifest_digest: challenge.manifest_digest,
             provider_id: challenge.provider_id,
-            samples: vec![PorProofSampleV1 {
-                sample_index: 0,
-                chunk_offset: 0,
-                chunk_size: 65_536,
-                chunk_digest: [0x11; 32],
-                leaf_digest: [0x22; 32],
-            }],
-            auth_path: vec![[0x33; 32]],
+            samples: Vec::new(),
+            auth_path: Vec::new(),
             signature: sorafs_manifest::provider_advert::AdvertSignature {
                 algorithm: sorafs_manifest::provider_advert::SignatureAlgorithm::Ed25519,
                 public_key: provider_key.verifying_key().to_bytes().to_vec(),
                 signature: vec![0; 64],
             },
             submitted_at: 1_700_000_100,
+        };
+        let bytes = b"scheduled CAR leaf";
+        let mut store = sorafs_car::ChunkStore::new();
+        store.ingest_bytes(bytes).expect("ingest PoR fixture");
+        let tree = store.por_tree();
+        let witness = tree.try_prove_leaf(0, 0, 0, bytes).unwrap().unwrap();
+        let evidence = sorafs_node::por::witness::ScheduledPorEvidenceV1 {
+            manifest_digest,
+            por_root: *tree.root(),
+            content_length: bytes.len() as u64,
+            received_at: proof.submitted_at,
+            witnesses: sorafs_node::por::witness::prepare_scheduled_por_witnesses_v1(
+                &mut proof,
+                &[witness],
+                tree.root(),
+            )
+            .unwrap(),
         };
         let proof_payload = proof
             .signature_payload_bytes()
@@ -32872,7 +32942,7 @@ mod sorafs_capacity_tests {
             .expect("encode PoR verdict signing payload");
         verdict.auditor_signatures[0].signature =
             auditor_key.sign(&verdict_payload).to_bytes().to_vec();
-        (challenge, proof, verdict)
+        (challenge, proof, verdict, evidence)
     }
     pub(super) fn build_por_challenge(
         salt: u8,
@@ -33473,7 +33543,7 @@ mod sorafs_capacity_tests {
         let (node, _dir) = sorafs_node_with_temp_storage();
         let por_coordinator = Arc::new(sorafs::PorCoordinator::new());
         seed_capacity_declaration(&node);
-        let (challenge, proof, verdict) = sample_por_artifacts();
+        let (challenge, proof, verdict, evidence) = sample_por_artifacts();
         let quotas = Arc::new(SorafsQuotaEnforcer::unlimited());
         let provider_signer =
             PublicKey::from_bytes(Algorithm::Ed25519, proof.signature.public_key.as_slice())
@@ -33497,7 +33567,7 @@ mod sorafs_capacity_tests {
             node.clone(),
             quotas.clone(),
             por_coordinator.clone(),
-            proof.clone(),
+            (proof.clone(), evidence),
             provider_signer,
             proof.signature.public_key.clone(),
         )
@@ -33590,7 +33660,7 @@ mod sorafs_capacity_tests {
     #[test]
     #[cfg(feature = "app_api")]
     fn por_proof_authentication_rejects_forged_and_cross_provider_signers() {
-        let (_, proof, _) = sample_por_artifacts();
+        let (_, proof, _, _) = sample_por_artifacts();
         let provider_signer =
             PublicKey::from_bytes(Algorithm::Ed25519, proof.signature.public_key.as_slice())
                 .expect("provider signer");
@@ -33636,7 +33706,7 @@ mod sorafs_capacity_tests {
     fn por_verdict_authentication_rejects_forgery_replay_padding_and_signer_mismatch() {
         use ed25519_dalek::Signer as _;
 
-        let (_, _, verdict) = sample_por_artifacts();
+        let (_, _, verdict, _) = sample_por_artifacts();
         let auditor_signer = PublicKey::from_bytes(
             Algorithm::Ed25519,
             verdict.auditor_signatures[0].public_key.as_slice(),
@@ -33721,7 +33791,8 @@ mod sorafs_capacity_tests {
         assert_eq!(
             POR_PROOF_SUBMISSION_MAX_HTTP_BODY_BYTES_V1,
             canonical_padded_base64_len(POR_PROOF_MAX_CANONICAL_BYTES_V1)
-                + b"{\"proof_b64\":\"\"}".len()
+                + canonical_padded_base64_len(sorafs_node::por::witness::POR_WITNESSES_MAX_BYTES_V1)
+                + br#"{"proof_b64":"","witnesses_b64":""}"#.len()
         );
         assert_eq!(
             POR_VERDICT_SUBMISSION_MAX_HTTP_BODY_BYTES_V1,
@@ -37538,6 +37609,121 @@ mod tx_query_filter_tests {
         assert!(kaigi_signal_carrier_is_within_call_lifecycle(&record, 200));
         assert!(!kaigi_signal_carrier_is_within_call_lifecycle(&record, 201));
     }
+    routing_test! { sync kaigi_ledger_cutoff_expires_views_and_filters_only_new_signals
+        use iroha_data_model::kaigi::{KaigiId, KaigiRecord, KaigiStatus, NewKaigi};
+
+        let (host, _) = account_with_key();
+        let call_id = KaigiId::new(
+            DomainId::try_new("kaigi", "universal").expect("domain"),
+            "expiry".parse().expect("call name"),
+        );
+        let template = NewKaigi::with_defaults(call_id, host.clone());
+        let mut record = KaigiRecord::from_new(&template, 100);
+        let expiry = record.expires_at_ms();
+        let standing = iroha_core::smartcontracts::isi::kaigi::KaigiParticipationViewV1 {
+            is_host: true,
+            original_account: host,
+            active: true,
+            sequence: Some(0),
+            active_commitment: Some(Default::default()),
+        };
+        record.privacy_mode = iroha_data_model::kaigi::KaigiPrivacyMode::ZkRosterV1;
+        let invitee = iroha_core::smartcontracts::isi::kaigi::KaigiParticipationViewV1 {
+            is_host: false,
+            original_account: account_with_key().0,
+            active: false,
+            sequence: Some(1),
+            active_commitment: None,
+        };
+        for (ledger_ms, expected) in [(expiry - 1, "active"), (expiry, "expired"), (expiry + 1, "expired")] {
+            let call = kaigi_call_view_from_record(&record, ledger_ms);
+            let own = kaigi_call_participation_from_view(&record, &standing, ledger_ms, true);
+            assert!(!own.admission_granted);
+            let pending = kaigi_call_participation_from_view(&record, &invitee, ledger_ms, true);
+            assert_eq!(pending.admission_granted, ledger_ms < expiry);
+            assert!(pending.host_account_id.is_none());
+            assert!(!pending.active);
+            assert_eq!(call.expires_at_ms, expiry);
+            assert_eq!(own.expires_at_ms, expiry);
+            assert_eq!(call.status, expected);
+            assert_eq!(own.status, expected);
+            assert!(call.ended_at_ms.is_none());
+            assert_eq!(own.active, ledger_ms < expiry);
+            assert_eq!(own.active_commitment_hex.is_some(), ledger_ms < expiry);
+            assert_eq!(kaigi_signal_carrier_is_within_call_lifecycle(&record, ledger_ms), ledger_ms < expiry);
+        }
+        record.status = KaigiStatus::Ended;
+        record.ended_at_ms = Some(expiry);
+        assert_eq!(kaigi_call_view_from_record(&record, expiry).status, "ended");
+        let ended = kaigi_call_participation_from_view(&record, &standing, expiry, true);
+        assert!(!kaigi_call_participation_from_view(&record, &invitee, expiry, true).admission_granted);
+        assert_eq!(ended.status, "ended");
+        assert!(!ended.active);
+        assert!(ended.active_commitment_hex.is_none());
+        assert!(kaigi_signal_carrier_is_within_call_lifecycle(&record, expiry - 1));
+        assert!(!kaigi_signal_carrier_is_within_call_lifecycle(&record, expiry));
+    }
+    routing_test! { sync kaigi_private_signal_batch_uses_only_validated_live_owners
+        use iroha_data_model::kaigi::{
+            KaigiId, KaigiParticipantCommitment, KaigiParticipantNullifier, KaigiPrivacyMode,
+            KaigiRecord, KaigiRoomPolicy, NewKaigi, scalar::KaigiAuthorizationScalarV1,
+        };
+
+        let (host, _) = account_with_key();
+        let (member, _) = account_with_key();
+        let (outsider, _) = account_with_key();
+        let world = iroha_core::state::World::with(
+            [],
+            [host.clone(), member.clone(), outsider.clone()]
+                .map(|id| dm::Account::new(id).build(&host)),
+            [],
+        );
+        let call_id = KaigiId::new(
+            DomainId::try_new("kaigi", "universal").expect("domain"),
+            "private-signals".parse().expect("call name"),
+        );
+        let mut template = NewKaigi::with_defaults(call_id.clone(), host.clone());
+        template.privacy_mode = KaigiPrivacyMode::ZkRosterV1;
+        template.room_policy = KaigiRoomPolicy::Public;
+        let mut record = KaigiRecord::from_new(&template, 1);
+        let scalar = |byte| KaigiAuthorizationScalarV1::from_le_bytes([byte; 32]).expect("scalar");
+        record.host_commitment = Some(KaigiParticipantCommitment { commitment: scalar(1) });
+        record.push_nullifier(KaigiParticipantNullifier { digest: scalar(2) });
+        let commitment = KaigiParticipantCommitment { commitment: scalar(3) };
+        record.private_participation.commit_join(&member, 1, commitment.commitment)
+            .expect("first participation");
+        assert!(validate_kaigi_record(record.clone(), &call_id).is_err(),
+            "a commitment outside the roster cannot confer signal rights");
+        record.push_commitment(commitment);
+        record.push_nullifier(KaigiParticipantNullifier { digest: scalar(4) });
+        let catalog = iroha_data_model::nexus::DataSpaceCatalog::default();
+        let check = |record: &KaigiRecord, joined| {
+            validate_kaigi_record(record.clone(), &call_id).expect("consistent record");
+            let mut accounts = kaigi_signal_roster_accounts(record).cloned().collect::<BTreeSet<_>>();
+            assert_eq!(accounts.contains(&member), joined);
+            accounts.extend([member.clone(), outsider.clone()]);
+            let resolved = resolve_kaigi_signal_active_lineages_batch(
+                &world.view(), &catalog, &accounts, 5, 3,
+            ).expect("bounded batch");
+            let allowed = kaigi_signal_allowed_active_lineages_from_batch(record, &resolved);
+            for (id, expected) in [(&host, true), (&member, joined), (&outsider, false)] {
+                assert_eq!(
+                    kaigi_signal_authority_is_allowed_from_batch(id, record, &resolved, &allowed),
+                    expected
+                );
+            }
+        };
+        check(&record, true);
+        record.private_participation.commit_leave(&member, 1, commitment.commitment)
+            .expect("leave");
+        assert!(record.remove_commitment(&commitment));
+        record.push_nullifier(KaigiParticipantNullifier { digest: scalar(5) });
+        check(&record, false);
+        record.private_participation.commit_join(&member, 2, scalar(6)).expect("rejoin");
+        record.push_commitment(KaigiParticipantCommitment { commitment: scalar(6) });
+        record.push_nullifier(KaigiParticipantNullifier { digest: scalar(7) });
+        check(&record, true);
+    }
     routing_test! { sync kaigi_signal_prefilter_skips_many_unrelated_history_authorities
         let (host, _) = account_with_key();
         let call_id = iroha_data_model::kaigi::KaigiId::new(
@@ -37754,7 +37940,7 @@ mod tx_query_filter_tests {
 &allowed_lineages,
 (&mut lineage_cache, u64::MAX),
 ).expect("private participant authorization"),
-            "private signal admission remains host-only while private joins are disabled",
+            "a transparent participant list cannot authorize a private signal",
         );
     }
     routing_test! { sync kaigi_signal_direct_authorities_require_live_lineage
@@ -38010,6 +38196,35 @@ mod tx_query_filter_tests {
 (&mut lineage_cache, u64::MAX),
 ).expect("private participant successor authorization"));
 
+        // A transparent participant alone has no private rights. A real live
+        // commitment authorizes only the currently registered successor.
+        record.participants.clear();
+        let commitment = iroha_data_model::kaigi::KaigiParticipantCommitment {
+            commitment: Default::default(),
+        };
+        record.private_participation
+            .commit_join(&retired_participant, 1, commitment.commitment)
+            .expect("live private owner");
+        record.push_commitment(commitment);
+        let mut accounts = kaigi_signal_roster_accounts(&record).cloned().collect::<BTreeSet<_>>();
+        accounts.extend([active_participant.clone(), active_host.clone(), outsider.clone()]);
+        let resolved = resolve_kaigi_signal_active_lineages_batch(
+            &world, &catalog, &accounts, 50, 20,
+        ).expect("resolve active private successors");
+        let allowed = kaigi_signal_allowed_active_lineages_from_batch(&record, &resolved);
+        for (authority, accepted) in [
+            (&active_participant, true),
+            (&active_host, true),
+            (&retired_participant, false),
+            (&retired_host, false),
+            (&outsider, false),
+        ] {
+            assert_eq!(
+                kaigi_signal_authority_is_allowed_from_batch(authority, &record, &resolved, &allowed),
+                accepted
+            );
+        }
+
         let expired_call_id = iroha_data_model::kaigi::KaigiId::new(
             DomainId::try_new("kaigi-expired", "universal").expect("expired domain"),
             "weekly-sync".parse().expect("expired call name"),
@@ -38145,7 +38360,7 @@ mod tx_query_filter_tests {
             total_billed_gas: 0,
             segments_recorded: 0,
         };
-        let view = kaigi_call_view_from_record(&record);
+        let view = kaigi_call_view_from_record(&record, record.created_at_ms);
         assert!(view.host_account_id.is_none());
         assert!(view.billing_account_id.is_none());
     }
@@ -38172,6 +38387,25 @@ mod tx_query_filter_tests {
         assert!(
             decode_kaigi_relay_registration(&metadata_key, &registration(unknown_suite)).is_err()
         );
+    }
+    routing_test! { sync kaigi_lease_projection_requires_a_typed_relay_scoped_cutoff
+        let (relay, _) = account_with_key();
+        let (other, _) = account_with_key();
+        let key = iroha_data_model::kaigi::kaigi_relay_lease_key(&relay).expect("key");
+        let mut metadata = Metadata::default();
+        assert!(kaigi_relay_lease_expiry(&metadata, &relay, 0).is_err());
+        for invalid in [IrohaJson::new(false), IrohaJson::new(0_u64)] {
+            metadata.insert(key.clone(), invalid);
+            assert!(kaigi_relay_lease_expiry(&metadata, &relay, 0).is_err());
+        }
+        let lease = iroha_data_model::kaigi::KAIGI_RELAY_LEASE_MS_V1;
+        metadata.insert(key.clone(), IrohaJson::new(lease));
+        assert_eq!(kaigi_relay_lease_expiry(&metadata, &relay, 0).unwrap(), lease);
+        assert_eq!(kaigi_relay_lease_expiry(&metadata, &relay, lease).unwrap(), lease);
+        metadata.insert(key, IrohaJson::new(u64::MAX));
+        assert!(kaigi_relay_lease_expiry(&metadata, &relay, 0).is_err());
+        assert_eq!(kaigi_relay_lease_expiry(&metadata, &relay, u64::MAX).unwrap(), u64::MAX);
+        assert!(kaigi_relay_lease_expiry(&metadata, &other, u64::MAX).is_err());
     }
     routing_test! { sync kaigi_event_kind_filters_fail_closed_for_nonempty_invalid_input
         assert!(parse_kaigi_kind_filter(None).is_none());
@@ -42992,6 +43226,7 @@ pub async fn handle_v1_kaigi_relays(
             domain: domain_label,
             bandwidth_class: snapshot.registration.bandwidth_class,
             hpke_fingerprint_hex: hex::encode(<[u8; 32]>::from(fingerprint)),
+            lease_expires_at_ms: snapshot.lease_expires_at_ms,
             status,
             reported_at_ms,
         });
@@ -43044,6 +43279,7 @@ pub async fn handle_v1_kaigi_relay_detail_with_policy(
         domain: domain_label.clone(),
         bandwidth_class: snapshot.registration.bandwidth_class,
         hpke_fingerprint_hex: hex::encode(<[u8; 32]>::from(fingerprint)),
+        lease_expires_at_ms: snapshot.lease_expires_at_ms,
         status,
         reported_at_ms,
     };
@@ -43150,8 +43386,10 @@ pub async fn handle_v1_kaigi_call(
     state: Arc<CoreState>,
     call_id: KaigiId,
 ) -> Result<AxResponse, Error> {
-    let record = load_kaigi_record(state.as_ref(), &call_id)?;
-    Ok(JsonBody(kaigi_call_view_from_record(&record)).into_response())
+    let snapshot = state.view();
+    let record = load_kaigi_record_from_world(snapshot.world(), &call_id)?;
+    let ledger_ms = kaigi_ledger_time_ms(&snapshot)?;
+    Ok(JsonBody(kaigi_call_view_from_record(&record, ledger_ms)).into_response())
 }
 /// GET `/v1/kaigi/calls/{call_id}/participation` — the signed caller's own standing.
 ///
@@ -43163,34 +43401,50 @@ pub async fn handle_v1_kaigi_call_participation(
     call_id: KaigiId,
     account: AccountId,
 ) -> Result<AxResponse, Error> {
-    let world = state.world_view();
-    let record = load_kaigi_record_from_world(&world, &call_id)?;
+    let snapshot = state.view();
+    let record = load_kaigi_record_from_world(snapshot.world(), &call_id)?;
+    let ledger_ms = kaigi_ledger_time_ms(&snapshot)?;
     let view = iroha_core::smartcontracts::isi::kaigi::kaigi_participation_view_v1(
-        &world, &record, &account,
+        snapshot.world(), &record, &account,
     )
     .map_err(|error| {
         Error::Query(iroha_data_model::ValidationFail::InternalError(
             error.to_string(),
         ))
     })?;
-    Ok(JsonBody(kaigi_call_participation_from_view(&record, &view)).into_response())
+    let admission_granted = kaigi_status_at(&record, ledger_ms) == "active"
+        && iroha_core::smartcontracts::isi::kaigi::kaigi_admission_permits_join_v1(
+            snapshot.world(), &record, &account, &view,
+        )
+        .map_err(|error| {
+            Error::Query(iroha_data_model::ValidationFail::InternalError(error.to_string()))
+        })?;
+    Ok(JsonBody(kaigi_call_participation_from_view(
+        &record, &view, ledger_ms, admission_granted,
+    )).into_response())
 }
 fn kaigi_call_participation_from_view(
     record: &iroha_data_model::kaigi::KaigiRecord,
     view: &iroha_core::smartcontracts::isi::kaigi::KaigiParticipationViewV1,
+    ledger_ms: u64,
+    admission_granted: bool,
 ) -> KaigiCallParticipationDto {
+    let status = kaigi_status_at(record, ledger_ms);
     let associated = view.is_host || view.sequence.is_some_and(|sequence| sequence > 1) || view.active;
     KaigiCallParticipationDto {
         call_id: record.id.to_string(),
         privacy_mode: kaigi_privacy_mode_label(record.privacy_mode).to_owned(),
-        status: kaigi_status_label(record.status).to_owned(),
+        status: status.to_owned(),
+        expires_at_ms: record.expires_at_ms(),
         is_host: view.is_host,
-        active: view.active,
+        active: view.active && status == "active",
+        admission_granted: admission_granted && status == "active" && !view.active && !view.is_host,
         original_account_id: crate::account_literal::display_literal(&view.original_account),
         host_account_id: associated.then(|| crate::account_literal::display_literal(&record.host)),
         sequence: view.sequence,
         active_commitment_hex: view
             .active_commitment
+            .filter(|_| status == "active")
             .map(|commitment| hex::encode(commitment.to_le_bytes())),
         roster_root_hex: hex::encode(<[u8; 32]>::from(record.roster_root)),
         segments_recorded: record.segments_recorded,
@@ -43206,12 +43460,7 @@ pub async fn handle_v1_kaigi_call_signals(
 ) -> Result<AxResponse, Error> {
     let view = state.view();
     let record = load_kaigi_record_from_world(view.world(), &call_id)?;
-    let observation_time_ms = view.authenticated_query_ledger_time_ms().ok_or_else(|| {
-        conversion_error(
-            "no authenticated committed ledger time anchors Kaigi signal authorization"
-                .to_owned(),
-        )
-    })?;
+    let observation_time_ms = kaigi_ledger_time_ms(&view)?;
     let reveal_authorities =
         record.privacy_mode == iroha_data_model::kaigi::KaigiPrivacyMode::Transparent;
     let after_timestamp_ms = params.after_timestamp_ms;
@@ -43261,12 +43510,13 @@ pub async fn handle_v1_kaigi_call_signals(
         )
         .map_err(|error| Error::Query(iroha_data_model::ValidationFail::QueryFailed(error)))?;
 
-    let participant_work = if reveal_authorities {
-        u64::try_from(record.participants.len())
-            .map_err(|_| Error::Query(iroha_data_model::ValidationFail::TooComplex))?
+    // Charge every inspected subject, including private owners who have left.
+    let participant_work = u64::try_from(if reveal_authorities {
+        record.participants.len()
     } else {
-        0
-    };
+        record.private_participation.entries().len()
+    })
+    .map_err(|_| Error::Query(iroha_data_model::ValidationFail::TooComplex))?;
     let candidate_work = u64::try_from(candidate_page.candidates().len())
         .map_err(|_| Error::Query(iroha_data_model::ValidationFail::TooComplex))?;
     1_u64
@@ -43278,11 +43528,9 @@ pub async fn handle_v1_kaigi_call_signals(
                 iroha_data_model::query::error::QueryExecutionFail::GasBudgetExceeded,
             ))
         })?;
-    let mut lineage_accounts = BTreeSet::new();
-    lineage_accounts.insert(record.host.clone());
-    if reveal_authorities {
-        lineage_accounts.extend(record.participants.iter().cloned());
-    }
+    let mut lineage_accounts = kaigi_signal_roster_accounts(&record)
+        .cloned()
+        .collect::<BTreeSet<_>>();
     lineage_accounts.extend(
         candidate_page
             .candidates()
@@ -58152,7 +58400,6 @@ fn mark_explorer_econometrics_participant(
     participants.insert(participant.clone(), membership_bit);
     Ok(true)
 }
-#[expect(clippy::cast_precision_loss, reason = "holder counts and Lorenz curve indices enter only approximate display statistics")]
 #[expect(clippy::suboptimal_flops, reason = "preserve the existing separately rounded analytics instead of changing output through fused arithmetic")]
 #[expect(clippy::unused_async, reason = "HTTP route entry points retain a Future interface for route dispatch and shared async handler tests") ]
 pub async fn handle_v1_explorer_asset_definition_snapshot(
@@ -58225,19 +58472,26 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
             (value.is_finite() && value >= 0.0).then_some(value)
         })
     };
+    // Holder ranks are bounded by the snapshot cap. All u32 counts, including
+    // the Lorenz grid indices, have an exact f64 representation.
+    let count_as_f64 = |count: usize| {
+        u32::try_from(count)
+            .map(f64::from)
+            .map_err(|_| conversion_error("explorer snapshot count exceeds u32".into()))
+    };
     let distribution_value_count = distribution_values().count();
+    let population = count_as_f64(distribution_value_count)?;
     let total_f64: f64 = distribution_values().sum();
     let has_total = total_f64.is_finite() && total_f64 > 0.0;
     // Distribution metrics (among holders in the snapshot).
     let gini = if distribution_value_count == 0 || !has_total {
         0.0
     } else {
-        let n = distribution_value_count as f64;
         let mut weighted_sum = 0.0;
         for (idx, value) in distribution_values().enumerate() {
-            weighted_sum += value * (idx as f64 + 1.0);
+            weighted_sum += value * (count_as_f64(idx)? + 1.0);
         }
-        let g = (2.0 * weighted_sum) / (total_f64 * n) - (n + 1.0) / n;
+        let g = (2.0 * weighted_sum) / (total_f64 * population) - (population + 1.0) / population;
         g.clamp(0.0, 1.0)
     };
     let hhi = if distribution_value_count == 0 || !has_total {
@@ -58251,11 +58505,9 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
             0.0
         }
     };
-    let n = distribution_value_count;
-    let theil = if n <= 1 || !has_total {
+    let theil = if distribution_value_count <= 1 || !has_total {
         0.0
     } else {
-        let n_f64 = n as f64;
         let mut t = 0.0;
         for value in distribution_values() {
             if value <= 0.0 {
@@ -58265,7 +58517,7 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
             if !share.is_finite() || share <= 0.0 {
                 continue;
             }
-            t += share * (share * n_f64).ln();
+            t += share * (share * population).ln();
         }
         t.max(0.0)
     };
@@ -58289,7 +58541,7 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
     let entropy_normalized = if positive_count <= 1 {
         0.0
     } else {
-        let denom = (positive_count as f64).ln();
+        let denom = count_as_f64(positive_count)?.ln();
         if denom.is_finite() && denom > 0.0 {
             (entropy / denom).clamp(0.0, 1.0)
         } else {
@@ -58380,13 +58632,14 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
                 },
             ]
         } else {
+            let intervals = count_as_f64(LORENZ_POINTS)?;
             (0..=LORENZ_POINTS)
                 .map(|i| {
-                    let p = (i as f64) / (LORENZ_POINTS as f64);
+                    let p = count_as_f64(i)? / intervals;
                     let partial = (distribution_value_count % LORENZ_POINTS) * i;
                     let base = (distribution_value_count / LORENZ_POINTS) * i
                         + partial / LORENZ_POINTS;
-                    let frac = ((partial % LORENZ_POINTS) as f64) / (LORENZ_POINTS as f64);
+                    let frac = count_as_f64(partial % LORENZ_POINTS)? / intervals;
                     let mut values = distribution_values();
                     let base_sum = values.by_ref().take(base).sum::<f64>();
                     let interpolated = if base < distribution_value_count && frac > 0.0 {
@@ -58399,12 +58652,12 @@ pub async fn handle_v1_explorer_asset_definition_snapshot(
                     } else {
                         0.0
                     };
-                    crate::explorer::ExplorerEconometricsLorenzPointDto {
+                    Ok(crate::explorer::ExplorerEconometricsLorenzPointDto {
                         population: p.clamp(0.0, 1.0),
                         share,
-                    }
+                    })
                 })
-                .collect()
+                .collect::<Result<Vec<_>>>()?
         };
     let distribution = crate::explorer::ExplorerEconometricsDistributionSnapshotDto {
         gini,
@@ -59354,6 +59607,10 @@ mod explorer_asset_definition_snapshot_tests {
         };
         assert!(parse_point(first, "population").abs() < 1e-9);
         assert!(parse_point(first, "share").abs() < 1e-9);
+        assert_eq!(lorenz.len(), 33);
+        let interior = lorenz[17].as_object().unwrap();
+        assert!((parse_point(interior, "population") - 17.0 / 32.0).abs() < 1e-9);
+        assert!((parse_point(interior, "share") - 17.0 / 32.0).abs() < 1e-9);
         assert!((parse_point(last, "population") - 1.0).abs() < 1e-9);
         assert!((parse_point(last, "share") - 1.0).abs() < 1e-9);
         let top_holders = doc
@@ -60101,6 +60358,7 @@ routing_test! { sync public_lane_stake_share_matches_key_rejects_mismatched_rows
         lane_id: key.0,
         validator: validator.clone(),
         staker: staker.clone(),
+        lots: [(1, iroha_primitives::numeric::Quantity::from(5_u32))].into(),
         bonded: iroha_primitives::numeric::Quantity::from(5_u32),
         pending_unbonds: BTreeMap::new(),
         metadata: Metadata::default(),
@@ -60238,6 +60496,7 @@ routing_test! { async public_lane_handlers_hide_future_created_autoscale_stale_r
                 lane_id: future_lane,
                 validator: validator.clone(),
                 staker: staker.clone(),
+                lots: [(1, iroha_primitives::numeric::Quantity::from(5_u32))].into(),
                 bonded: iroha_primitives::numeric::Quantity::from(5_u32),
                 pending_unbonds: BTreeMap::new(),
                 metadata: Metadata::default(),
@@ -60357,6 +60616,10 @@ fn validator_status_to_json(status: &PublicLaneValidatorStatus) -> Value {
         PublicLaneValidatorStatus::Active => {
             map.insert("type".into(), Value::from("Active"));
         }
+        PublicLaneValidatorStatus::AwaitingReadiness(epoch) => {
+            map.insert("type".into(), Value::from("AwaitingReadiness"));
+            map.insert("missed_target_epoch".into(), Value::from(*epoch));
+        }
         PublicLaneValidatorStatus::Exiting(releases_at_ms) => {
             map.insert("type".into(), Value::from("Exiting"));
             map.insert("releases_at_ms".into(), Value::from(*releases_at_ms));
@@ -60371,6 +60634,30 @@ fn validator_status_to_json(status: &PublicLaneValidatorStatus) -> Value {
     }
     Value::Object(map)
 }
+#[cfg(test)]
+#[test]
+fn waiting_validator_status_names_cancelled_target_epoch() {
+    assert_eq!(
+        validator_status_to_json(&PublicLaneValidatorStatus::AwaitingReadiness(7)),
+        norito::json!({"type": "AwaitingReadiness", "missed_target_epoch": 7_u64})
+    );
+}
+/// Preserve the order used by the withdrawal commitment. Quantities must
+/// survive clients which would otherwise round JSON numbers to a double.
+fn stake_lots_to_json(
+    lots: &std::collections::BTreeMap<u64, iroha_primitives::numeric::Quantity>,
+) -> Value {
+    Value::Array(
+        lots.iter()
+            .map(|(&height, amount)| {
+                let mut row = Map::new();
+                row.insert("liability_start_height".into(), Value::from(height));
+                row.insert("amount".into(), Value::from(amount.to_string()));
+                Value::Object(row)
+            })
+            .collect(),
+    )
+}
 fn stake_share_to_json(share: &PublicLaneStakeShare) -> (String, Value) {
     let mut map = Map::new();
     let canonical_validator = share.validator.to_string();
@@ -60381,6 +60668,7 @@ fn stake_share_to_json(share: &PublicLaneStakeShare) -> (String, Value) {
     map.insert("validator".into(), Value::from(validator_literal));
     map.insert("staker".into(), Value::from(staker_literal));
     map.insert("bonded".into(), Value::from(share.bonded.to_string()));
+    map.insert("lots".into(), stake_lots_to_json(&share.lots));
     map.insert("metadata".into(), metadata_to_json(&share.metadata));
     let pending: Vec<_> = share
         .pending_unbonds
@@ -60419,6 +60707,7 @@ fn public_lane_unbonding_to_json(unbonding: &PublicLaneUnbonding) -> Value {
         Value::from(hex::encode(unbonding.request_id.as_ref())),
     );
     map.insert("amount".into(), Value::from(unbonding.amount.to_string()));
+    map.insert("lots".into(), stake_lots_to_json(&unbonding.lots));
     map.insert("release_at_ms".into(), Value::from(unbonding.release_at_ms));
     map.insert(
         "slashable_through_height".into(),
@@ -60429,6 +60718,55 @@ fn public_lane_unbonding_to_json(unbonding: &PublicLaneUnbonding) -> Value {
         Value::from(unbonding.liability_release_height),
     );
     Value::Object(map)
+}
+#[cfg(test)]
+#[test]
+fn withdrawal_readback_preserves_the_original_lots_and_commitment() {
+    use iroha_data_model::nexus::public_lane_unbonding_commitment;
+    use iroha_primitives::numeric::Quantity;
+
+    let request = PublicLaneUnbonding {
+        request_id: iroha_crypto::Hash::new("two distinct deposits"),
+        amount: "9007199254740993.000000001".parse().unwrap(),
+        lots: [
+            (27, "0.000000001".parse().unwrap()),
+            (3, Quantity::from(9_007_199_254_740_993_u64)),
+        ]
+        .into(),
+        release_at_ms: 15_000,
+        slashable_through_height: 29,
+        liability_release_height: 40,
+    };
+    let json = public_lane_unbonding_to_json(&request);
+    let rows = json["lots"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["liability_start_height"].as_u64(), Some(3));
+    assert_eq!(rows[1]["liability_start_height"].as_u64(), Some(27));
+    let restored = PublicLaneUnbonding {
+        request_id: json["request_id"].as_str().unwrap().parse().unwrap(),
+        amount: json["amount"].as_str().unwrap().parse().unwrap(),
+        lots: rows
+            .iter()
+            .map(|row| {
+                (
+                    row["liability_start_height"].as_u64().unwrap(),
+                    row["amount"].as_str().unwrap().parse().unwrap(),
+                )
+            })
+            .collect(),
+        release_at_ms: json["release_at_ms"].as_u64().unwrap(),
+        slashable_through_height: json["slashable_through_height"].as_u64().unwrap(),
+        liability_release_height: json["liability_release_height"].as_u64().unwrap(),
+    };
+    assert_eq!(restored, request);
+    assert_eq!(
+        public_lane_unbonding_commitment(&restored).unwrap(),
+        public_lane_unbonding_commitment(&request).unwrap()
+    );
+    assert_eq!(
+        stake_lots_to_json(&Default::default()),
+        Value::Array(Vec::new())
+    );
 }
 fn exact_field_filter_candidates<T>(
     expr: Option<&crate::filter::FilterExpr>,

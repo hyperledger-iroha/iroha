@@ -162,7 +162,7 @@ impl ValidatorEpochContextV1 {
         preparation: &ValidatorCommitteePreparationV1,
     ) -> Result<(), String> {
         preparation.validate_against_preparing_authorization(&self.authorization)?;
-        if !cfg!(all(test, sumeragi_model_mutation = "DM60"))
+        if !cfg!(all(test, sumeragi_model_mutation = "DM64"))
             && !self.permits_voting_transition(
                 preparation.version,
                 committee_algorithm(&preparation.committee)?,
@@ -246,7 +246,7 @@ impl ValidatorEpochContextV1 {
         {
             return Err("native epoch successor changes network or consensus policy".into());
         }
-        if !cfg!(all(test, sumeragi_model_mutation = "DM59"))
+        if !cfg!(all(test, sumeragi_model_mutation = "DM63"))
             && !previous.permits_voting_transition(
                 self.authorization.version,
                 self.validator_algorithm()?,

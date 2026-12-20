@@ -5,7 +5,7 @@ use super::*;
 use iroha_data_model::sumeragi_finality::{
     SumeragiFinalityProof,
     pq::{TAIRA_CHAIN_ID_V1, TAIRA_NETWORK_ID_V1},
-    taira_history::TairaOriginV1,
+    taira_history::{TairaEncodingBoundaryV1, TairaOriginV1},
 };
 
 const LOCAL_TAIRA: &str = "taira-local.norito";
@@ -81,6 +81,7 @@ pub(super) fn verify(
     recovered: &RecoveredGenesisV1,
     local: &Enrollment,
     pins: TairaPins,
+    encoding: TairaEncodingBoundaryV1,
 ) -> io::Result<(SumeragiPqVerifierV1, Seats)> {
     validate(local)?;
     let (wire, network, chain, height, result, keys, seats) = pins;
@@ -113,8 +114,8 @@ pub(super) fn verify(
         network,
         &chain,
         genesis.validators().to_vec(),
-        height,
-        result,
+        encoding,
+        (height, result),
         keys,
     )
     .map_err(|_| refused("invalid Taira voting migration pins"))?;
@@ -169,19 +170,39 @@ mod tests {
                 })
                 .collect(),
         );
-        let (mut reader, _) = verify(&recovered, &local, pins.clone()).unwrap();
         let second: SumeragiFinalityProof = decode(include_bytes!(
             "../../../../fixtures/sumeragi/taira-adoption/2.norito"
         ))
         .unwrap();
+        let third: SumeragiFinalityProof = decode(include_bytes!(
+            "../../../../fixtures/sumeragi/taira-adoption/3.norito"
+        ))
+        .unwrap();
+        let later: SumeragiFinalityProof = decode(include_bytes!(
+            "../../../../fixtures/sumeragi/taira-adoption/31.norito"
+        ))
+        .unwrap();
+        let encoding = TairaEncodingBoundaryV1 {
+            network,
+            foundation_height: 2,
+            foundation_block: second.block_header.hash(),
+            last_archived: 3,
+            archived_block: third.block_header.hash(),
+            archived_result: [3; 32],
+            current_block: later.block_header.hash(),
+            current_result: [4; 32],
+        };
+        let (mut reader, _) = verify(&recovered, &local, pins.clone(), encoding).unwrap();
+        assert!(reader.uses_taira_archive(3));
+        assert!(!reader.uses_taira_archive(4));
         reader.verify_taira_archive_step(&second).unwrap();
         assert_eq!(reader.authenticated_height(), Some(2));
         assert!(reader.tip_digest().is_none());
         let mut wrong = pins.clone();
         wrong.0 = origin.proposal().to_vec();
-        assert!(verify(&recovered, &local, wrong).is_err());
+        assert!(verify(&recovered, &local, wrong, encoding).is_err());
         recovered.proof.committee.swap(0, 1);
-        assert!(verify(&recovered, &local, pins).is_err());
+        assert!(verify(&recovered, &local, pins, encoding).is_err());
     }
 
     #[test]

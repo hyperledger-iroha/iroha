@@ -32,7 +32,7 @@ fn commissioned_pq_validators_settle_and_export_verified_history() -> Result<()>
                 layer.write(["snapshot", "mode"], "disabled");
             })
             .build();
-        let deployment = Deployment::commission(&network, [0x51; 32], 2, Schedule::Fixed)?;
+        let deployment = Deployment::commission(&network, [0x51; 32], 2..=64, Schedule::Fixed)?;
         let result = timeout(Duration::from_mins(30), async {
             network.start_all().await?;
             let (source, _) = Box::pin(publish_terminal(&network, drivers)).await?;
@@ -90,6 +90,7 @@ pub(super) struct Deployment {
     public: PrivateDirectory,
     network: NetworkId,
     replay_timeout: Duration,
+    interval: std::ops::RangeInclusive<u64>,
 }
 
 fn executable(variable: &str, name: &str) -> Result<PathBuf> {
@@ -152,7 +153,7 @@ impl Deployment {
     fn commission(
         network: &Network,
         schema: [u8; 32],
-        first: u64,
+        interval: std::ops::RangeInclusive<u64>,
         schedule: Schedule,
     ) -> Result<Self> {
         let cli = executable("IROHA_STOCK_CLI", "iroha-stock")?;
@@ -179,9 +180,9 @@ impl Deployment {
             "--schema",
             &hex::encode(schema),
             "--first",
-            &first.to_string(),
+            &interval.start().to_string(),
             "--last",
-            "64",
+            &interval.end().to_string(),
             "--output",
         ])
         .arg(policy.path())
@@ -213,6 +214,7 @@ impl Deployment {
             roots,
             policy,
             public,
+            interval,
             network: network.network_id(),
             // Checking the stopped peer replays the complete signed log before
             // its ordinary restart. Give this offline process the same startup
@@ -224,7 +226,14 @@ impl Deployment {
     async fn replicate(&self, first: u64, last: u64) -> Result<()> {
         // Exercise the bounded public relay with one vote endpoint unavailable.
         // The reader sees no enrollment, custody, policy or secret key paths.
-        ensure!(self.roots.len() == 4 && first >= 2 && first <= last);
+        // An additional four observers follow the same votes until handoff.
+        // The active operators must occupy the first four slots.
+        ensure!(
+            matches!(self.roots.len(), 4 | 8)
+                && first >= 2
+                && first <= last
+                && last <= *self.interval.end()
+        );
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/native_game_sessions/stock/operator/votes.py");
         Self::relay(script, self.network, self.roots.iter(), first, last).await

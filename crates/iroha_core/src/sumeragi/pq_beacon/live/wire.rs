@@ -146,3 +146,45 @@ impl Partial {
         Some(std::mem::take(&mut self.bytes))
     }
 }
+
+// Only public evidence can outlive its original voter set. Keep one
+// additional transfer, pin every chunk to a single authenticated sender,
+// and give the next online peer a turn if the current one stops responding.
+pub(super) struct PublicPull {
+    pub peer: PeerId,
+    kind: u8,
+    progress: Instant,
+    pub partial: Partial,
+}
+
+impl PublicPull {
+    pub fn new(peer: PeerId, kind: u8, now: Instant) -> Self {
+        Self {
+            peer,
+            kind,
+            progress: now,
+            partial: Partial::default(),
+        }
+    }
+
+    pub fn active(&self, kind: u8, now: Instant) -> bool {
+        self.kind == kind && now.saturating_duration_since(self.progress) < Duration::from_secs(8)
+    }
+
+    pub fn accept(&mut self, peer: &PeerId, packet: Packet, now: Instant) -> Option<Vec<u8>> {
+        if peer != &self.peer || !self.active(packet.kind, now) {
+            return None;
+        }
+        let before = self.partial.offset();
+        // Pin the declared length, too. A relay that changes lengths must
+        // not restart at offset zero and keep renewing its turn forever.
+        if before != 0 && self.partial.total != packet.total {
+            return None;
+        }
+        let result = self.partial.accept(packet);
+        if self.partial.offset() > before {
+            self.progress = now;
+        }
+        result
+    }
+}

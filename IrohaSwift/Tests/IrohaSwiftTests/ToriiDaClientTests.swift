@@ -9,6 +9,42 @@ final class ToriiDaClientTests: XCTestCase {
         super.tearDown()
     }
 
+    func testStrictGatewayRequestsRefuseBeforeManifestLookup() async throws {
+        let client = try makeHTTPClient()
+        let provider = try sampleProvider()
+        let fetcher = MockGatewayFetcher()
+        let ticket = String(repeating: "a", count: 64)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        ToriiDaStubURLProtocol.handler = { _ in
+            XCTFail("strict transport must reject before requesting a manifest")
+            throw URLError(.badURL)
+        }
+        for options in [
+            SorafsGatewayFetchOptions(transportPolicy: "soranet-strict",
+                                      policyOverride: .init(transportPolicy: "direct-only")),
+            SorafsGatewayFetchOptions(policyOverride: .init(transportPolicy: "soranet-strict")),
+            SorafsGatewayFetchOptions(writeMode: "upload-pq-only")
+        ] {
+            do {
+                _ = try await client.fetchDaPayloadViaGateway(
+                    storageTicketHex: ticket, providers: [provider], options: options, orchestrator: fetcher
+                )
+                XCTFail("strict transport reached a direct fetch")
+            } catch SorafsOrchestratorError.establishedRouteRequired {}
+            do {
+                _ = try await client.proveDaAvailabilityToDirectory(
+                    storageTicketHex: ticket, providers: [provider], outputDir: directory,
+                    options: options, orchestrator: fetcher
+                )
+                XCTFail("strict transport reached DA proof generation")
+            } catch SorafsOrchestratorError.establishedRouteRequired {}
+        }
+        XCTAssertNil(fetcher.lastOptions)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        XCTAssertThrowsError(try SorafsGatewayFetchOptions(transportPolicy: " soranet-strict").validateDirectGatewayTransport())
+        XCTAssertThrowsError(try SorafsGatewayFetchOptions(writeMode: "UPLOAD-PQ-ONLY").validateDirectGatewayTransport())
+    }
+
     func testFetchDaPayloadInjectsChunkerHandle() async throws {
         let bundle = try decodeManifestBundle()
         let provider = try sampleProvider()

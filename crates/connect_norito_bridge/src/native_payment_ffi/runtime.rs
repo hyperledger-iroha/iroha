@@ -14,14 +14,43 @@ use std::{
     },
 };
 
-use iroha::client::{NativePaymentError, NativePaymentRecovery, NativePaymentReturnRecovery};
+use iroha::{
+    client::{
+        NativePaymentError, NativePaymentRecovery, NativePaymentReturnRecovery,
+        VerifiedPaymentReceipt, VerifiedPaymentReturn,
+    },
+    workflow::WorkflowProgressV1,
+};
 use iroha_allocation::AllocationBudget;
 use tokio::sync::watch;
 
 /// Closed native result owners share only local wait/cancellation custody.
+/// Move each verified receipt into its final shared owner before crossing the wait.
 pub(super) enum Recovery {
-    Payment(NativePaymentRecovery),
-    FullReturn(NativePaymentReturnRecovery),
+    Payment {
+        receipt: Option<Arc<VerifiedPaymentReceipt>>,
+        carrier: Option<WorkflowProgressV1>,
+    },
+    FullReturn {
+        receipt: Option<Arc<VerifiedPaymentReturn>>,
+        carrier: Option<WorkflowProgressV1>,
+    },
+}
+impl From<NativePaymentRecovery> for Recovery {
+    fn from(result: NativePaymentRecovery) -> Self {
+        Self::Payment {
+            receipt: result.receipt.map(Arc::new),
+            carrier: result.carrier,
+        }
+    }
+}
+impl From<NativePaymentReturnRecovery> for Recovery {
+    fn from(result: NativePaymentReturnRecovery) -> Self {
+        Self::FullReturn {
+            receipt: result.receipt.map(Arc::new),
+            carrier: result.carrier,
+        }
+    }
 }
 pub(super) type OriginalFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 #[cfg(test)]
@@ -147,6 +176,30 @@ impl<T: Send + 'static> OriginalCall<T> {
 mod tests {
     use super::*;
     use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn empty_recovery_preserves_the_operation_kind_without_creating_a_receipt() {
+        assert!(matches!(
+            Recovery::from(NativePaymentRecovery {
+                carrier: None,
+                receipt: None,
+            }),
+            Recovery::Payment {
+                carrier: None,
+                receipt: None
+            }
+        ));
+        assert!(matches!(
+            Recovery::from(NativePaymentReturnRecovery {
+                carrier: None,
+                receipt: None,
+            }),
+            Recovery::FullReturn {
+                carrier: None,
+                receipt: None
+            }
+        ));
+    }
 
     #[test]
     fn cancel_and_parent_close_keep_original_admission_until_blocking_worker_finishes() {

@@ -340,7 +340,7 @@ pub enum ProofError {
     Result,
     /// The proven record is not in the preimage.
     Index,
-    /// Not a handoff: not the last block of the tracked epoch, or no next-epoch context.
+    /// The certified block or successor context does not match the tracked boundary.
     Handoff,
 }
 
@@ -410,28 +410,32 @@ impl Tracker {
         Ok(proof.header.height)
     }
 
-    /// Apply a handoff proof: `Ok(true)` if the tracker advanced to `e + 1`, `Ok(false)` for a
-    /// verified block of `e − 1` (a handoff into an epoch already held).
+    /// Return `Ok(true)` on advancement to `e + 1` and `Ok(false)` on a verified replay
+    /// of the boundary from `e − 1` into the exact context already held for `e`.
     ///
     /// # Errors
-    /// The proof does not verify or is not the handoff of `e`.
+    /// The proof does not verify or fails to prove the expected boundary.
     pub fn handoff(
         &mut self,
         crypto: &dyn Crypto,
         proof: &RecordProof,
     ) -> Result<bool, ProofError> {
         let height = self.verify(crypto, proof)?;
-        if proof.header.epoch != self.current.epoch.id {
+        if cfg!(sumeragi_mutation = "MX16") && proof.header.epoch != self.current.epoch.id {
             return Ok(false);
         }
         let Some(Record::Epoch { next, committee }) = proof.record() else {
             return Err(ProofError::Handoff);
         };
-        if height != self.current.epoch.last_height
-            || next.first_height != height.saturating_add(1)
-            || next.id.epoch != self.epoch().saturating_add(1)
-        {
+        let source = self.context(&proof.header).ok_or(ProofError::Epoch)?;
+        if height != source.epoch.last_height || !next.follows(&source.epoch) {
             return Err(ProofError::Handoff);
+        }
+        if proof.header.epoch != self.current.epoch.id {
+            if next != &self.current.epoch || committee != &self.current.committee {
+                return Err(ProofError::Handoff);
+            }
+            return Ok(false);
         }
         let next = EpochContext {
             epoch: *next,

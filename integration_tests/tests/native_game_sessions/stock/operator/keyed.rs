@@ -9,9 +9,9 @@ use iroha_data_model::{
 use norito::json;
 
 #[path = "keyed/desktop.rs"]
-mod desktop;
+pub(super) mod desktop;
 #[path = "keyed/payout.rs"]
-mod payout;
+pub(super) mod payout;
 #[path = "keyed/pq_beacon.rs"]
 mod pq_beacon;
 
@@ -22,7 +22,10 @@ const CHECKPOINT: u64 = FIRST + 4;
 
 // Use the same review artifacts that the genesis signer and policy builder
 // consume. No direct mutation of the runtime catalog or World is available.
-fn founding_plan(schedule: Schedule) -> Result<(CustomParameter, [u8; 32])> {
+pub(super) fn founding_plan(
+    schedule: Schedule,
+    heights: [u64; 2],
+) -> Result<(CustomParameter, [u8; 32])> {
     let staging = tempfile::tempdir()?;
     let plan = staging.path().canonicalize()?.join("plan");
     let mut command = Command::new(executable("IROHA_STOCK_CLI", "iroha-stock")?);
@@ -30,9 +33,9 @@ fn founding_plan(schedule: Schedule) -> Result<(CustomParameter, [u8; 32])> {
         .args([
             "genesis-plan",
             "--kernel-height",
-            &HEIGHTS[0].to_string(),
+            &heights[0].to_string(),
             "--cutover-height",
-            &HEIGHTS[1].to_string(),
+            &heights[1].to_string(),
             "--kernel-qualification",
             &hex::encode(QUALIFICATIONS[0]),
             "--cutover-qualification",
@@ -128,6 +131,46 @@ enum Mode {
     Browser(RelayWallet),
 }
 
+pub(super) fn configure(
+    builder: NetworkBuilder,
+    recipe: CustomParameter,
+) -> Result<NetworkBuilder> {
+    // These short notices and disposable qualifications are for a local
+    // rehearsal. Both changes need all four real support signatures.
+    let notice = RuntimeNoticeV1 {
+        blocks: 4,
+        ms: 0,
+        approval_cushion_ms: 0,
+    };
+    let policy = RuntimeUpgradePolicyV1 {
+        activation: notice,
+        disable: notice,
+        support_window_blocks: std::num::NonZeroU64::MIN,
+    }
+    .to_custom_parameter()?;
+    Ok(builder
+        .with_ml_dsa_validators()
+        .with_genesis_keypair(stock_genesis::authority())
+        .with_config_layer(|layer| {
+            layer
+                .write(["snapshot", "mode"], "disabled")
+                .write(["nexus", "governance", "default_module"], "parliament")
+                .write(
+                    [
+                        "nexus",
+                        "governance",
+                        "modules",
+                        "parliament",
+                        "module_type",
+                    ],
+                    "parliament_sortition_jit",
+                )
+                .write(["pipeline", "ivm_execution_max_bytes"], 2_147_483_648_i64);
+        })
+        .with_genesis_instruction(SetParameter::new(Parameter::Custom(policy)))
+        .with_genesis_instruction(SetParameter::new(Parameter::Custom(recipe))))
+}
+
 async fn exercise(mode: Mode) -> Result<()> {
     init_instruction_registry();
     let drivers = [test_key(81)?, test_key(82)?];
@@ -143,24 +186,11 @@ async fn exercise(mode: Mode) -> Result<()> {
         );
         accounts.push(wallet.account());
     }
-    // These short notices and disposable qualifications are for a local
-    // rehearsal. Both changes need all four real support signatures.
-    let notice = RuntimeNoticeV1 {
-        blocks: 4,
-        ms: 0,
-        approval_cushion_ms: 0,
-    };
-    let policy = RuntimeUpgradePolicyV1 {
-        activation: notice,
-        disable: notice,
-        support_window_blocks: std::num::NonZeroU64::MIN,
-    }
-    .to_custom_parameter()?;
     let schedule = match &mode {
         Mode::Native(schedule) => *schedule,
         Mode::Desktop { .. } | Mode::Browser(_) => Schedule::Fixed,
     };
-    let (recipe, schema) = founding_plan(schedule)?;
+    let (recipe, schema) = founding_plan(schedule, HEIGHTS)?;
     let (builder, _profile) = wallet_profile(!matches!(mode, Mode::Native(_)), || {
         if let Mode::Desktop {
             wallet,
@@ -181,29 +211,8 @@ async fn exercise(mode: Mode) -> Result<()> {
         Schedule::Fixed => builder,
         Schedule::PqNpos => pq_beacon::configure(builder)?,
     };
-    let network = builder
-        .with_ml_dsa_validators()
-        .with_genesis_keypair(stock_genesis::authority())
-        .with_config_layer(|layer| {
-            layer
-                .write(["snapshot", "mode"], "disabled")
-                .write(["nexus", "governance", "default_module"], "parliament")
-                .write(
-                    [
-                        "nexus",
-                        "governance",
-                        "modules",
-                        "parliament",
-                        "module_type",
-                    ],
-                    "parliament_sortition_jit",
-                )
-                .write(["pipeline", "ivm_execution_max_bytes"], 2_147_483_648_i64);
-        })
-        .with_genesis_instruction(SetParameter::new(Parameter::Custom(policy)))
-        .with_genesis_instruction(SetParameter::new(Parameter::Custom(recipe)))
-        .build();
-    let mut deployment = Deployment::commission(&network, schema, FIRST, schedule)?;
+    let network = configure(builder, recipe)?.build();
+    let mut deployment = Deployment::commission(&network, schema, FIRST..=64, schedule)?;
     if matches!(mode, Mode::Native(_)) {
         deployment = deployment.with_test_mirror()?;
     }
@@ -337,7 +346,7 @@ async fn exercise(mode: Mode) -> Result<()> {
     result.map_err(|_| eyre!("keyed Stock network timed out"))?
 }
 
-async fn change(peer: &NetworkPeer, step: usize) -> Result<(String, ChangeSetRecordV1)> {
+async fn change(peer: &NetworkPeer, step: usize, at: u64) -> Result<(String, ChangeSetRecordV1)> {
     let reader = peer.client();
     read_on_dedicated_thread(move || {
         let view = reader.client().get_runtime_upgrades_json()?;
@@ -351,7 +360,7 @@ async fn change(peer: &NetworkPeer, step: usize) -> Result<(String, ChangeSetRec
             .ok_or_else(|| eyre!("no change ID"))?;
         let record: ChangeSetRecordV1 = json::from_value(item["record"].clone())?;
         ensure!(
-            record.change_set.effective_height == HEIGHTS[step]
+            record.change_set.effective_height == at
                 && record.change_set.qualification == QUALIFICATIONS[step]
                 && record.approved_height == 1
                 && hex::encode(record.change_set.id()?.0) == id,
@@ -382,8 +391,13 @@ fn activation_wait_retries_only_scheduled_and_preserves_the_exact_height() {
     }
 }
 
-async fn activate(network: &Network, payer: &Client, step: usize, at: u64) -> Result<()> {
-    let (expected, prior) = change(&network.peers()[0], step).await?;
+pub(super) async fn activate(
+    network: &Network,
+    payer: &Client,
+    step: usize,
+    at: u64,
+) -> Result<()> {
+    let (expected, prior) = change(&network.peers()[0], step, at).await?;
     ensure!(
         prior.status == ChangeSetStatusV1::Scheduled && prior.attestations.is_empty(),
         "unexpected initial support"
@@ -424,7 +438,7 @@ async fn activate(network: &Network, payer: &Client, step: usize, at: u64) -> Re
     for (seat, peer) in network.peers().iter().enumerate() {
         let record = timeout(network.sync_timeout(), async {
             loop {
-                let (id, record) = change(peer, step).await?;
+                let (id, record) = change(peer, step, at).await?;
                 ensure!(
                     id == expected,
                     "keyed step {step} changed identity at seat {seat}"
@@ -458,7 +472,7 @@ async fn activate(network: &Network, payer: &Client, step: usize, at: u64) -> Re
 // Each signer independently checks the selected row against its own archive.
 // Only the restarted signer uses its replay output. An untrusted public read
 // needs to work for every signer even when nobody retained the unchanged row.
-enum RowSource<'a> {
+pub(super) enum RowSource<'a> {
     Retained,
     Replayed(&'a std::path::Path),
     Public(&'a std::path::Path),
@@ -518,7 +532,7 @@ impl Deployment {
         Ok(dir.join("row.norito"))
     }
 
-    fn publish_observation(&self, h: u64, id: &str, row: RowSource<'_>) -> Result<()> {
+    pub(super) fn publish_observation(&self, h: u64, id: &str, row: RowSource<'_>) -> Result<()> {
         let path = self.policy.path().join("policy.norito");
         let command = |name: &str, index: usize| {
             let mut command = Command::new(&self.cli);
@@ -570,7 +584,13 @@ impl Deployment {
         launch(&mut publish)
     }
 
-    fn issue_receipt(&self, h: u64, id: &str, hash_hex: &str) -> Result<()> {
+    pub(super) fn issue_receipt(
+        &self,
+        h: u64,
+        id: &str,
+        hash_hex: &str,
+        publish_review: bool,
+    ) -> Result<()> {
         let path = self.policy.path().join("policy.norito");
         let mut receipt = Command::new(&self.cli);
         receipt
@@ -586,8 +606,11 @@ impl Deployment {
                 "--transaction",
                 hash_hex,
             ]);
-        if h != FIRST {
+        if h != *self.interval.start() {
             receipt.arg("--prior").arg((h - 1).to_string());
+        }
+        if publish_review {
+            receipt.arg("--publish-review");
         }
         launch(&mut receipt)
     }
@@ -655,7 +678,7 @@ impl Deployment {
                 RowSource::Retained
             };
             self.publish_observation(h, &id, row)?;
-            self.issue_receipt(h, &id, &hash_hex)?;
+            self.issue_receipt(h, &id, &hash_hex, false)?;
             let observed = published.read(
                 format!("receipt-{id}-{hash_hex}.stock"),
                 StockFinalityPolicyV1::MAX_EVIDENCE_BYTES + 8,
@@ -698,11 +721,18 @@ impl Deployment {
         session: Hash,
         tx: &SignedTransaction,
     ) -> Result<()> {
-        ensure!((FIRST..=CHECKPOINT).contains(&height));
+        ensure!(self.interval.contains(&height) && height - self.interval.start() <= 4);
+        // At B-1, even non-signing observers must finish archiving the
+        // opening before the browser is asked for the B checkpoint.
         self.replicate(height, height).await?;
         let id = hex::encode(session.as_ref());
         self.publish_observation(height, &id, RowSource::Retained)?;
-        self.issue_receipt(height, &id, &hex::encode(tx.hash_as_entrypoint().as_ref()))?;
+        self.issue_receipt(
+            height,
+            &id,
+            &hex::encode(tx.hash_as_entrypoint().as_ref()),
+            false,
+        )?;
         let policy = self.entry_policy()?;
         let pins: StockFinalityPolicyV1 = norito::decode_canonical_with_limits(
             &policy,

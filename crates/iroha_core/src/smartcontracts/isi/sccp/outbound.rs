@@ -184,6 +184,7 @@ pub fn execute_record(
             "the block already holds the maximum number of leaves",
         ));
     }
+    super::risk::check_new_exposure(state_transaction, network, instruction.expected_revision)?;
     let args = OutboundRecordArgsV1 {
         network,
         revision: instruction.expected_revision,
@@ -297,6 +298,10 @@ pub fn write_planned(
         .nonce
         .checked_add(1)
         .ok_or_else(|| refuse("the outbound nonce is exhausted"))?;
+    let key = (args.network, args.revision);
+    let mut risk = super::risk::get(&*state_transaction.world, key);
+    risk.latest_deadline_ms = risk.latest_deadline_ms.max(planned.deadline_ms);
+    super::risk::put(state_transaction, key, risk)?;
     store::routes::insert(state_transaction, args.network, route)?;
     let height = state_transaction._curr_block.height().get();
     let commitment_index = leaves::allocate_leaf(
@@ -363,9 +368,7 @@ mod tests {
     use crate::{
         kura::Kura,
         query::store::LiveQueryStore,
-        smartcontracts::isi::sccp::test_support::{
-            ONE_XOR, authority, header, sample_generation_at,
-        },
+        smartcontracts::isi::sccp::test_support::{ONE_XOR, authority, header},
         state::{State, World},
     };
     use iroha_data_model::{
@@ -415,25 +418,24 @@ mod tests {
         )
         .expect("install fixture crypto policy");
         parameters.commit();
-        State::new_for_testing(
+        crate::runtime::activate_additions_for_testing(&world, "iroha.sccp.risk.v1").unwrap();
+        let state = State::new_for_testing(
             world,
             Kura::blank_kura_for_testing(),
             LiveQueryStore::start_test(),
-        )
+        );
+        crate::smartcontracts::isi::sccp::test_support::initialize_route_escrows(&state);
+        state
     }
 
     /// Inject existing state with a native generation and Bidirectional Ethereum revision.
     /// This does not establish the currently blocked `RegisterRoute` or launch requirements.
     fn setup(stx: &mut StateTransaction<'_, '_>, max_wrapped_supply: u128) {
         store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-        escrow::create_route_escrows(stx).expect("escrows");
-        crate::smartcontracts::isi::sccp::test_support::install_generation(
+        crate::smartcontracts::isi::sccp::test_support::install_exposure_fixture(
             stx,
-            1,
-            &(sample_generation_at(1, 1)),
-        )
-        .expect("generation");
-        store::committee_current::set(stx, 1);
+            SccpNetworkV1::EthereumMainnet,
+        );
         let mut route = store::routes::get(&*stx.world, &SccpNetworkV1::EthereumMainnet)
             .cloned()
             .expect("route");
@@ -588,6 +590,7 @@ mod tests {
         let mut stx = block.transaction_for_fastpq_testing(iroha_crypto::Hash::new(
             b"recording_enforces_the_route_amount_recipient_and_cap_rules",
         ));
+        store::parameters::set(&mut stx, None);
         let error = refusal(execute_record(
             record(2, [0x22; 20]),
             &authority(1),
@@ -818,6 +821,9 @@ mod tests {
         ] {
             let state = funded_state();
             let mut block = state.block(header(5));
+            let genesis_routes = store::routes::iter(&block.world)
+                .map(|(key, route)| (*key, route.clone()))
+                .collect::<Vec<_>>();
             {
                 let mut stx = block
                     .transaction_for_fastpq_testing(iroha_crypto::Hash::new(b"fast-pause-record"));
@@ -868,13 +874,64 @@ mod tests {
                 assert_escrow_invariant(&*stx.world, "fast-pause record");
             }
             assert!(
-                store::routes::is_empty(&block.world),
-                "dropping the transaction rolls all effects back"
+                store::routes::iter(&block.world)
+                    .eq(genesis_routes.iter().map(|(key, route)| (key, route))),
+                "dropping the transaction restores every empty genesis route"
             );
             assert!(
                 store::fast_pauses::is_empty(&block.world),
                 "retained pause rolls back with its transaction"
             );
         }
+    }
+
+    #[test]
+    fn frozen_client_and_aggregate_exposure_refuse_before_lock() {
+        use iroha_data_model::sccp::light_client::{
+            SccpLcFreezeReasonV1, SccpLcParliamentFreezeV1,
+        };
+        let state = funded_state();
+        let mut block = state.block(header(5));
+        let mut stx = block.transaction();
+        let network = SccpNetworkV1::EthereumMainnet;
+        setup(&mut stx, 1_100_000 * ONE_XOR);
+        let mut client = *store::light_clients::get(&*stx.world, &network).unwrap();
+        client.frozen = Some(SccpLcFreezeReasonV1::Parliament(SccpLcParliamentFreezeV1 {
+            proposal_id: [1; 32],
+        }));
+        store::light_clients::insert(&mut stx, network, client).unwrap();
+        assert!(
+            refusal(execute_record(
+                record(1, [0x22; 20]),
+                &authority(1),
+                &mut stx
+            ))
+            .contains("light client")
+        );
+        client.frozen = None;
+        store::light_clients::insert(&mut stx, network, client).unwrap();
+        super::super::risk::check_new_exposure(&mut stx, network, 1).expect("single cap covered");
+        super::super::test_support::install_value_route(
+            &mut stx,
+            SccpNetworkV1::BscMainnet,
+            1,
+            SccpRouteActivationV1::InboundOnly,
+            1_000_000 * ONE_XOR,
+        );
+        assert!(
+            refusal(execute_record(
+                record(1, [0x22; 20]),
+                &authority(1),
+                &mut stx
+            ))
+            .contains("aggregate SCCP")
+        );
+        let route = store::routes::get(&*stx.world, &network).unwrap();
+        assert_eq!(route.revisions[&1].liability, 0);
+        assert_eq!(route.revisions[&1].next_outbound_nonce, 0);
+        assert_eq!(
+            super::super::test_support::xor_balance(&*stx.world, &authority(1)),
+            10 * ONE_XOR
+        );
     }
 }

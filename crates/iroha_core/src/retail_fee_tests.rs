@@ -1531,6 +1531,8 @@ fn seed_due_native_renewals(
 #[test]
 fn original_time_sns_sweep_uses_only_capacity_left_by_exact_retail_prefix() {
     use iroha_data_model::block::{BlockHeader, builder::BlockBuilder};
+    use iroha_data_model::fastpq::FastpqSourceExecutionKindV1;
+    use std::collections::BTreeSet;
     let mut now = START;
     for _ in 0..24 {
         now = honiara_month_bounds(now).unwrap().1;
@@ -1588,22 +1590,32 @@ fn original_time_sns_sweep_uses_only_capacity_left_by_exact_retail_prefix() {
                         .executed_entries,
                     0
                 );
+                let other_pools = block.fastpq_source_usage_for_testing();
                 process_idle_accounts(&mut block).unwrap();
+                assert_eq!(block.fastpq_source_usage_for_testing(), other_pools);
                 assert_eq!(
                     block
                         .native_maintenance_usage_for_testing()
                         .executed_entries,
                     u64::try_from(retail_count).unwrap()
                 );
-                let retail_receipts: usize = (2..=9)
+                let retail_receipts = (2..=9)
                     .map(account)
-                    .map(|owner| receipts(&block.world, &owner, None, 100).unwrap().len())
-                    .sum();
-                assert_eq!(retail_receipts, retail_count);
+                    .flat_map(|owner| receipts(&block.world, &owner, None, 100).unwrap())
+                    .map(|receipt| Hash::prehashed(receipt.receipt_id))
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(retail_receipts.len(), retail_count);
                 let cursor_key: StatePath = "sns/auto_renew_cursor/v1".parse().unwrap();
                 let cursor_before = block.world.smart_contract_state.get(&cursor_key).cloned();
                 let witness_before =
                     crate::exec_witness::snapshot_exec_witness().fastpq_transcripts;
+                assert_eq!(
+                    witness_before
+                        .iter()
+                        .map(|row| row.entry_hash)
+                        .collect::<BTreeSet<_>>(),
+                    retail_receipts
+                );
                 block.reserve_ordinary_execution_outputs(&source).unwrap();
                 block.execute_ordinary_output_plan(&source, None).unwrap();
                 for (index, (_, original)) in renewal_rows.iter().enumerate() {
@@ -1668,6 +1680,41 @@ fn original_time_sns_sweep_uses_only_capacity_left_by_exact_retail_prefix() {
                     &format!("{}.{:02}", remaining_minor / 100, remaining_minor % 100)
                         .parse::<Quantity>()
                         .unwrap()
+                );
+                // Only actual scheduled calls may spend ordinary capacity.
+                // Retail and SNS use the same native pool, separate from governance.
+                let calls = block.retained_execution_outputs_for_test().unwrap().len();
+                let (ordinary, governance) = block.fastpq_source_usage_for_testing();
+                assert_eq!(ordinary.executed_entries, u64::try_from(calls).unwrap());
+                assert_eq!(governance, other_pools.1);
+                let hashes = witness_after
+                    .iter()
+                    .map(|row| row.entry_hash)
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(hashes.len(), retail_count + sns_count);
+                assert!(retail_receipts.is_subset(&hashes));
+                block
+                    .finalize_sns_owned_sources_for_testing(&source)
+                    .unwrap();
+                let inventory = block.fastpq_source_inventory().unwrap().unwrap();
+                assert_eq!(inventory.source().height, height);
+                assert_eq!(inventory.transcript_entry_hashes(), &hashes);
+                assert_eq!(inventory.entries().len(), calls + hashes.len());
+                assert!(
+                    inventory
+                        .entries()
+                        .iter()
+                        .filter(|entry| entry.execution_kind
+                            == FastpqSourceExecutionKindV1::ProtocolPurpose)
+                        .map(|entry| entry.entry_hash)
+                        .eq(hashes)
+                );
+                assert_eq!(
+                    block
+                        .verified_fastpq_source_inventory_for_capture()
+                        .unwrap_err(),
+                    "FASTPQ witness capture refuses a poisoned carrier",
+                    "inspection must never gain publication authority"
                 );
             },
         );

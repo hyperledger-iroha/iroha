@@ -952,28 +952,34 @@ pub mod tests {
         let producer_budget = test_credential_budget();
         let budget = test_credential_budget();
         let network_id = network_id_v1(0xC1);
-        let mut peers = (1..=4_u8)
-            .map(|seed| {
-                iroha_model_base::peer::PeerId::new(
-                    iroha_crypto::KeyPair::try_from_seed(
-                        vec![seed; 32],
-                        iroha_crypto::Algorithm::BlsNormal,
-                    )
-                    .unwrap()
-                    .public_key()
-                    .clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        peers.sort();
-        let fixture = beacon_fixture_with_roster_hash_v1(
+        let peers = beacon_fixture_roster_v1(4);
+        let attempt_id = [0xC3; 32];
+        let dkg = iroha_data_model::consensus::GlobalThresholdBeaconDkgSessionV1 {
+            version: 1,
             network_id,
-            0x89,
-            4,
-            iroha_core::beacon::global_threshold_beacon_roster_hash_v1(&peers),
+            session_id: Hash::new_from_chunks(&[
+                b"iroha:validator-committee-beacon-session:v1",
+                &attempt_id,
+            ])
+            .into(),
+            attempt_id,
+            authority_generation: 1,
+            roster_hash: iroha_core::beacon::global_threshold_beacon_roster_hash_v1(&peers),
+            committee_size: 4,
+            threshold: 2,
+            start_height: 1,
+            commitments_end_height: 2,
+            deliveries_end_height: 3,
+            acceptances_end_height: 4,
+        };
+        let (record, components) =
+            iroha_core::beacon::complete_beacon_dkg_fixture_for_exact_session_v1(dkg, 1);
+        let session = validate_global_threshold_beacon_session_v1(
+            &record,
+            &beacon_binding_v1(&record),
             &producer_budget,
-        );
-        let session = fixture.validated.clone();
+        )
+        .unwrap();
         let authority = ValidatorGenerationV1 {
             network_id,
             generation: 1,
@@ -982,7 +988,7 @@ pub mod tests {
         let context = ValidatorSeatReadinessContextV1 {
             version: 1,
             network_id,
-            transition_id: [0xC3; 32],
+            transition_id: attempt_id,
             target_epoch: 2,
             authority_generation: 1,
             authority_id: authority.generation_id().unwrap(),
@@ -995,9 +1001,9 @@ pub mod tests {
             },
         };
         let provisioning = vec![RuntimeGlobalBeaconShareProvisioningV1::new(
-            fixture.validated.clone(),
+            session.clone(),
             1,
-            fixture.components,
+            components,
         )];
         let policy =
             global_beacon_partial_signer_inventory_digest_v1(network_id, &provisioning).unwrap();

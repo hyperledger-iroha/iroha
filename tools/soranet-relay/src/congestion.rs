@@ -135,7 +135,9 @@ impl CongestionInner {
             .checked_duration_since(entry.last_attempt)
             .unwrap_or_default();
         if since_last < self.cooldown {
-            entry.last_attempt = now;
+            // The cooldown starts at the last admission. A rejected retry
+            // cannot push it forward for unrelated clients behind the same NAT
+            // or rewind it if an earlier timestamp reaches the mutex late.
             return Err(CongestionError::HandshakeCooldown {
                 cooldown_millis: self.limits.handshake_cooldown_millis,
                 observed_gap_millis: since_last.as_millis() as u64,
@@ -367,6 +369,29 @@ mod tests {
         let state = controller.inner.state.lock().expect("congestion state");
         assert_eq!(state.active_circuits, 1);
         assert_eq!(state.clients.len(), 1);
+    }
+    #[test]
+    fn rejected_nat_retries_do_not_move_the_cooldown_boundary() {
+        let controller = controller(4);
+        let address = SocketAddr::from(([192, 0, 2, 2], 9000));
+        let start = Instant::now() + Duration::from_millis(1);
+        drop(controller.reserve(address, start).unwrap());
+        for at in [
+            start - Duration::from_micros(500),
+            start + Duration::from_micros(600),
+            start + Duration::from_micros(800),
+            start + Duration::from_micros(999),
+        ] {
+            let mut rotated = address;
+            rotated.set_port(9001);
+            assert!(matches!(
+                controller.reserve(rotated, at),
+                Err(CongestionError::HandshakeCooldown { .. })
+            ));
+        }
+        let _admitted = controller
+            .reserve(address, start + Duration::from_millis(1))
+            .unwrap();
     }
     #[test]
     fn source_port_rotation_does_not_bypass_client_limits() {

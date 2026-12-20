@@ -5,15 +5,10 @@
 //! (balance settlement, retail fee state, UID binding, enrollment and retail DAY
 //! keys in its prepare, check and apply phases), and consecutive transfers share
 //! their fee asset and accounts. Each digest is a pure function of its inputs, so
-//! every thread keeps its most recent results: a hit returns exactly the value the
-//! original formatting and hashing produce, a miss computes it that original way
-//! (including the original panic or refusal when formatting fails).
-//!
-//! Account text also depends on the chain discriminant in effect on the calling
-//! thread, which is part of every account entry. Only single-key accounts are
-//! kept: their size is one public key, so each table holds at most `RECENT`
-//! bounded identifiers per thread. Multisignature controllers are externally
-//! sized and are always formatted afresh, as before.
+//! every thread keeps its most recent results. Cache misses hash bounded text
+//! directly, including the exact I105 sentinel for the calling thread's chain.
+//! Single-key entries store the fixed account commitment inline. Multisignature
+//! and protocol accounts use the same streaming conversion without caching.
 
 use std::{cell::RefCell, io::Write as _};
 
@@ -71,54 +66,38 @@ thread_local! {
         const { RefCell::new(Recent::new()) };
 }
 
-/// `Hash::new(account.to_string().as_bytes())`.
-///
-/// # Panics
-/// Exactly when `account.to_string()` panics (its canonical text cannot be formed).
+/// `Hash::new(account.to_string().as_bytes())` with no intermediate String.
 pub(crate) fn account(account: &AccountId) -> Hash {
-    if account.class() != iroha_data_model::account::AccountClass::SingleKey {
-        return Hash::new(account.to_string().as_bytes());
-    }
     let discriminant = chain_discriminant();
-    let recent = ACCOUNTS.with(|recent| {
-        recent.borrow().lookup(|(entry_discriminant, entry)| {
-            *entry_discriminant == discriminant && entry == account
+    let cache = account.class() == iroha_data_model::account::AccountClass::SingleKey;
+    if cache
+        && let Some(digest) = ACCOUNTS.with(|recent| {
+            recent.borrow().lookup(|(entry_discriminant, entry)| {
+                *entry_discriminant == discriminant && entry == account
+            })
         })
-    });
-    if let Some(digest) = recent {
+    {
         return digest;
     }
-    let digest = Hash::new(account.to_string().as_bytes());
-    ACCOUNTS.with(|recent| {
-        recent
-            .borrow_mut()
-            .remember((discriminant, account.clone()), digest);
-    });
+    let digest = Hash::new_from_writer(|writer| {
+        account
+            .id_bytes()
+            .visit_i105(discriminant, |piece| writer.write_all(piece.as_bytes()))
+    })
+    .expect("the hash writer accepts every I105 symbol");
+    if cache {
+        ACCOUNTS.with(|recent| {
+            recent
+                .borrow_mut()
+                .remember((discriminant, account.clone()), digest);
+        });
+    }
     digest
 }
 
 /// `Hash::new(definition.to_string().as_bytes())`.
-///
-/// # Panics
-/// Exactly when `definition.to_string()` panics.
 pub(crate) fn definition(definition: &AssetDefinitionId) -> Hash {
-    if let Some(text) =
-        DEFINITIONS.with(|recent| recent.borrow().lookup(|entry| entry == definition))
-    {
-        return text.digest;
-    }
-    let text = definition.to_string();
-    let digest = Hash::new(text.as_bytes());
-    DEFINITIONS.with(|recent| {
-        recent.borrow_mut().remember(
-            definition.clone(),
-            DefinitionText {
-                digest,
-                len: text.len(),
-            },
-        );
-    });
-    digest
+    definition_within::<64>(definition).expect("the canonical 20-byte definition address fits")
 }
 
 /// The digest of `definition`'s canonical text when that text fits `N` bytes.
@@ -162,17 +141,17 @@ pub(super) fn has_prefix(
 /// Look up a digest-keyed row in the current overlay. Every key produced by
 /// `key` must begin with `prefix`.
 /// A hit still requires the exact canonical key, including for malformed rows.
-pub(crate) fn lookup<'a>(
+pub(crate) fn lookup<'a, K: AsRef<str>>(
     state: &'a impl mv::storage::StorageReadOnly<StatePath, Vec<u8>>,
     prefix: &str,
-    key: impl FnOnce() -> StatePath,
-) -> Option<(StatePath, &'a [u8])> {
+    key: impl FnOnce() -> K,
+) -> Option<(K, &'a [u8])> {
     if !has_prefix(state, prefix) {
         return None;
     }
     let key = key();
     debug_assert!(key.as_ref().starts_with(prefix));
-    state.get(&key).map(|bytes| (key, bytes.as_slice()))
+    state.get(key.as_ref()).map(|bytes| (key, bytes.as_slice()))
 }
 
 /// `compute(definition)` for the retail DAY activation marker path of `definition`.
@@ -209,7 +188,7 @@ mod tests {
         let prefix = "wallet/";
         let path = |key: &str| key.parse::<StatePath>().unwrap();
         let target = || path("wallet/b");
-        let absent = || panic!("did not need an account digest");
+        let absent = || -> StatePath { panic!("did not need an account digest") };
         assert_eq!(lookup(&block, prefix, absent), None);
         for other in ["wallet", "wallet.", "wallet0/x", "z"] {
             block.insert(path(other), vec![1]);
@@ -221,6 +200,10 @@ mod tests {
         assert_eq!(lookup(&tx, prefix, target), None);
         tx.insert(target(), vec![4]);
         assert_eq!(lookup(&tx, prefix, target), Some((target(), &[4][..])));
+        assert_eq!(
+            lookup(&tx, prefix, || "wallet/b"),
+            Some(("wallet/b", &[4][..]))
+        );
         drop(tx);
         assert_eq!(lookup(&block, prefix, absent), None);
         let mut tx = block.transaction();
@@ -279,6 +262,39 @@ mod tests {
                 .lookup(|entry| entry == definition)
                 .is_some()
         })
+    }
+
+    #[test]
+    fn sccp_account_and_definition_cache_misses_need_no_heap() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let members = keys(2)
+            .iter()
+            .map(|key| MultisigMember::new(key.public_key().clone(), 1).unwrap())
+            .collect();
+        let ids = [
+            accounts(1).remove(0),
+            AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap()),
+            iroha_data_model::sccp::escrow::sccp_route_escrow_account_id_v1(
+                &iroha_data_model::NetworkId::from_genesis_hash(
+                    iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"sccp")),
+                ),
+                "test",
+                "xor",
+            ),
+        ];
+        let def = definitions(1).remove(0);
+        let expected_definition = Hash::new(def.to_string());
+        let _guard = iroha_data_model::account::address::ChainDiscriminantGuard::enter(u16::MAX);
+        let expected = ids.each_ref().map(|id| Hash::new(id.to_string()));
+        let allocations = crate::test_allocations::allocations_during(|| {
+            for _ in 0..2 {
+                for (id, digest) in ids.iter().zip(&expected) {
+                    assert_eq!(account(id), *digest);
+                }
+                assert_eq!(definition(&def), expected_definition);
+            }
+        });
+        assert_eq!(allocations, 0);
     }
 
     #[test]

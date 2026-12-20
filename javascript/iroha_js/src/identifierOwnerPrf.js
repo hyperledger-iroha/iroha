@@ -1,6 +1,73 @@
 import { NetworkId } from "./networkId.js";
-import { ensureCanonicalAccountId } from "./normalizers.js";
+import { ensureCanonicalAccountId, parseCanonicalPublicKeyMultihash } from "./normalizers.js";
 import { blake2b256 } from "./blake2b.js";
+import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
+import { isStructurallyValidPublicKey } from "./authorityWitness.js";
+import { CurveId, getCurveEntryByPublicKeyMulticodec } from "./curveRegistry.js";
+
+export const ML_DSA_87_SIGNATURE_HEX_LENGTH = 2 * ml_dsa87.lengths.signature;
+
+function ramLfeAttestationKey(literal) {
+  // Both the ML-DSA-87 multicodec and its key length occupy two varint bytes.
+  if (literal?.length !== 2 * (4 + ml_dsa87.lengths.publicKey)) return null;
+  try {
+    const key = parseCanonicalPublicKeyMultihash(literal, "attestation public key");
+    const entry = getCurveEntryByPublicKeyMulticodec(key.multicodec);
+    if (entry?.id !== CurveId.MLDSA87 || !isStructurallyValidPublicKey(entry.algorithm, key.payload)) {
+      return null;
+    }
+    return key.payload;
+  } catch {
+    return null;
+  }
+}
+
+// Check each authority on the independently selected policy. This establishes
+// the suite and separation of the keys, without authenticating an opening.
+export function ramLfeResolverKey(policy) {
+  const resolver = ramLfeAttestationKey(policy.resolver_public_key);
+  const opener = ramLfeAttestationKey(policy.output_opening_public_key);
+  if (!resolver || !opener) return null;
+  if (policy.policy_id === undefined) return resolver; // Program execution.
+  const phone = policy.policy_id.startsWith("phone#") || policy.program_id === "phone_retail"
+    || policy.normalization === "phone_e164";
+  if (phone) {
+    if (policy.policy_id !== "phone#retail" || policy.program_id !== "phone_retail"
+        || policy.normalization !== "phone_e164") return null;
+    const attestor = ramLfeAttestationKey(policy.phone_retail_attestor_public_key);
+    if (!attestor || attestor.equals(resolver) || attestor.equals(opener)) return null;
+  } else if (policy.phone_retail_attestor_public_key !== undefined) {
+    return null;
+  }
+  return resolver;
+}
+
+// Mirrors RamLfeAttestationPayload. The domain and NUL are part of the message.
+// Pure ML-DSA-87 uses the empty FIPS 204 context for both roles.
+export function verifyResolverAttestation(policy, execution, signature, role, payload) {
+  let domain;
+  if (role === "resolution" && policy.policy_id !== undefined) {
+    domain = "iroha.identifier.resolution.v1";
+  } else if (role === "execution" && policy.policy_id === undefined && policy.verification_mode === "signed") {
+    domain = "iroha.ram_lfe.execution.v1";
+  } else {
+    return false;
+  }
+  if (policy.active !== true || policy.backend !== "hkdf-sha3-512-prf-v1" ||
+      execution.backend !== policy.backend || execution.verification_mode !== "signed" ||
+      execution.program_id !== policy.program_id || typeof signature !== "string" ||
+      signature.length !== ML_DSA_87_SIGNATURE_HEX_LENGTH || !/^[0-9A-F]+$/u.test(signature)) {
+    return false;
+  }
+  const resolver = ramLfeResolverKey(policy);
+  if (!resolver) return false;
+  try {
+    const message = Buffer.concat([Buffer.from(domain, "ascii"), Buffer.of(0), payload]);
+    return ml_dsa87.verify(Buffer.from(signature, "hex"), message, resolver);
+  } catch {
+    return false;
+  }
+}
 
 function fail(context, message) {
   throw new TypeError(`${context} ${message}`);
@@ -44,7 +111,7 @@ function exactHex(value, context, uppercase, bytes = null, maxBytes = null) {
   return value;
 }
 function signature(value, context) {
-  const result = exactHex(value, context, true, null, 16384);
+  const result = exactHex(value, context, true, null, ml_dsa87.lengths.signature);
   if (/^0+$/u.test(result)) fail(context, "must contain nonzero signature bytes");
   // A public key's genuine algorithm verifier owns canonical signature admission.
   return result;

@@ -157,6 +157,13 @@ where
         .get(&pool_key)
         .cloned()
         .ok_or(PrivateSettlementCommitteeErrorV1::Rejected)?;
+    if !world.private_settlement_padding_matches(
+        pool_key,
+        pool_governance.current_public_revision(),
+        material.policy.body.capsule_padding,
+    ) {
+        return Err(PrivateSettlementCommitteeErrorV1::Rejected);
+    }
     if material
         .payload
         .delta
@@ -597,6 +604,86 @@ mod tests {
                 .lifecycle,
             PrivateSettlementSidecarLifecycleV1::Prepared
         );
+    }
+
+    #[test]
+    fn private_settlement_padding_must_match_before_prepare_stages_any_lock() {
+        use crate::{
+            private_settlement::sidecar_store::tests::other_capsule_padding,
+            runtime::{
+                activate_additions_for_testing, catalog::additions::PRIVATE_SETTLEMENT_PADDING,
+            },
+        };
+        use iroha_data_model::nexus::{
+            PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1,
+        };
+        let fixture = align_fixture_with_governed_pool(sidecar_fixture());
+        let temp = tempfile::tempdir().unwrap();
+        let (store, digest) = open_and_audit(&fixture, temp.path());
+        let validator = &fixture.restricted.validator;
+        let world = World::default();
+        activate_additions_for_testing(&world, PRIVATE_SETTLEMENT_PADDING.module).unwrap();
+        let pool =
+            PrivateSettlementPoolKeyV1::new(fixture.pool.route(), fixture.pool.pool_id()).unwrap();
+        let governance = fixture.governance.current_public_revision();
+        let key = PrivateSettlementPaddingKeyV1 {
+            pool,
+            revision: governance.lifecycle.governance_revision,
+        };
+        let mut block = world.block();
+        block
+            .private_settlement_pools
+            .insert(pool, fixture.pool.clone());
+        block
+            .private_settlement_governance
+            .insert(pool, fixture.governance.clone());
+        // Keep the funded anchor valid in all three cases so only the
+        // declaration changes between refusal and successful Prepare.
+        block.private_settlement_roots.insert(
+            PrivateSettlementRootKeyV1 {
+                pool,
+                epoch: fixture.pool.epoch(),
+                root: fixture.pool.root(),
+            },
+            crate::private_settlement::global_state::PrivateSettlementRootProvenanceV1::Governance {
+                governance_digest: fixture.governance.governance_digest,
+                admitted_at_height: fixture.governance.lifecycle.activation_height,
+            },
+        );
+        block.commit();
+        let class = fixture.restricted.sidecar.policy.body.capsule_padding;
+        let before = store
+            .fetch_for_committee(digest, validator, 12)
+            .unwrap()
+            .lifecycle;
+        for declared in [None, Some(other_capsule_padding(class)), Some(class)] {
+            if let Some(capsule_padding) = declared {
+                let mut block = world.private_settlement_padding.block();
+                block.insert(
+                    key,
+                    PrivateSettlementPaddingRevisionV1 {
+                        governance,
+                        capsule_padding,
+                    },
+                );
+                block.commit();
+            }
+            let result = prepare_from_world(&fixture, &world, &store, digest, validator, 12);
+            let locks = store.staged_lock_evidence_v1().unwrap().counts.total;
+            let lifecycle = store
+                .fetch_for_committee(digest, validator, 12)
+                .unwrap()
+                .lifecycle;
+            if declared == Some(class) {
+                assert_eq!(result.unwrap().phase, PrivateSettlementPhaseV1::Prepare);
+                assert!(locks > 0);
+                assert_eq!(lifecycle, PrivateSettlementSidecarLifecycleV1::Prepared);
+            } else {
+                assert_eq!(result, Err(PrivateSettlementCommitteeErrorV1::Rejected));
+                assert_eq!(locks, 0);
+                assert_eq!(lifecycle, before);
+            }
+        }
     }
 
     #[test]

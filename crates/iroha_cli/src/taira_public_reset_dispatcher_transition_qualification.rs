@@ -319,16 +319,27 @@ pub(in super::super) fn validate_records(
     Ok(())
 }
 
+// Signature verification belongs to source import. Qualification also requires
+// the exact full fingerprint in every preparation and transfer record.
+fn valid_signer_fingerprint(value: &str) -> bool {
+    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+
+    if let Some(digest) = value.strip_prefix("SHA256:") {
+        return digest.len() == 43
+            && matches!(STANDARD_NO_PAD.decode_slice(digest, &mut [0; 32]), Ok(32));
+    }
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+}
+
 pub(super) fn admit(candidate: &PreparedCandidate) -> Result<Vec<Pin>> {
     validate_lower_hex("candidate commit", &candidate.commit, 40)?;
     validate_lower_hex("candidate tree", &candidate.tree, 40)?;
     need(
-        matches!(candidate.signer_fingerprint.len(), 40 | 64)
-            && candidate
-                .signer_fingerprint
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)),
-        "full signer required",
+        valid_signer_fingerprint(&candidate.signer_fingerprint),
+        "full OpenPGP or SSH SHA256 signer fingerprint required",
     )?;
     need(
         crate::compiled_build_identity()?.release_source_commit()? == candidate.commit,
@@ -411,4 +422,29 @@ pub(in super::super) fn valid_elf(header: &[u8], target: &str) -> bool {
         && header[..7] == *b"\x7fELF\x02\x01\x01"
         && matches!(u16::from_le_bytes([header[16], header[17]]), 2 | 3)
         && Some(u16::from_le_bytes([header[18], header[19]])) == linux_elf_machine(target)
+}
+
+#[cfg(test)]
+mod signer_tests {
+    use super::valid_signer_fingerprint;
+
+    #[test]
+    fn only_canonical_ssh_sha256_and_full_openpgp_fingerprints_are_accepted() {
+        for len in [40, 64] {
+            assert!(valid_signer_fingerprint(&"A".repeat(len)));
+            assert!(!valid_signer_fingerprint(&"a".repeat(len)));
+        }
+        let ssh = format!("SHA256:{}", "A".repeat(43));
+        assert!(valid_signer_fingerprint(&ssh));
+        for invalid in [
+            format!("{ssh}="),
+            format!("SHA256:{}B", "A".repeat(42)), // nonzero trailing bits
+            format!("SHA256:{}-", "A".repeat(42)),
+            ssh.to_ascii_lowercase(),
+            ssh[..ssh.len() - 1].into(),
+            "F".repeat(39),
+        ] {
+            assert!(!valid_signer_fingerprint(&invalid));
+        }
+    }
 }

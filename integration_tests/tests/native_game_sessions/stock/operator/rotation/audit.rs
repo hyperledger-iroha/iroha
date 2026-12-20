@@ -16,6 +16,7 @@ pub(super) struct Audit {
     incoming: Vec<ValidatorCommitteeMemberV1>,
     readers: Vec<SumeragiPqVerifierV1>,
     selected: Option<ValidatorCommitteePreparationV1>,
+    approved_vote: Option<Vec<u8>>,
 }
 
 fn roster(peers: &[NetworkPeer]) -> Result<Vec<ValidatorCommitteeMemberV1>> {
@@ -50,7 +51,7 @@ impl Audit {
             scope == SumeragiRootScope::Global
                 && epoch.mode == ConsensusMode::Npos
                 && epoch.committee == incumbent
-                && epoch.authorization.last_height == EPOCH
+                && epoch.authorization.last_height == homes.window.epoch
                 && epoch.authorization.beacon == BeaconEpochBindingV1::PqV1
                 && incoming
                     .iter()
@@ -86,6 +87,7 @@ impl Audit {
             incoming,
             readers: vec![initial; 8],
             selected: None,
+            approved_vote: None,
         })
     }
 
@@ -93,15 +95,56 @@ impl Audit {
         self.selected.as_ref()
     }
 
+    // Preserve the exact bytes observed before live approvals. The native
+    // proof needed to authenticate them is published with the later quorum.
+    pub(super) async fn capture_approved_vote(
+        &mut self,
+        network: &Network,
+        homes: &Homes,
+    ) -> Result<()> {
+        ensure!(
+            homes.live_approvals && self.approved_vote.is_none(),
+            "unexpected or duplicate vote capture"
+        );
+        let boundary = homes.window.boundary();
+        let archive = homes
+            .root(PREAPPROVED)
+            .open_child("export")?
+            .open_child("archive")?;
+        let name = format!("vote-{boundary:020}.norito");
+        timeout(network.sync_timeout(), async {
+            loop {
+                ensure!(
+                    network.validators()[PREAPPROVED].is_running(),
+                    "preapproved incumbent exited before its H{boundary} vote"
+                );
+                if let Some(frame) =
+                    archive.read_optional(&name, PqVoteCollectorV1::MAX_FRAME_BYTES)?
+                {
+                    self.approved_vote = Some(frame.to_vec());
+                    return Ok(());
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .map_err(|_| eyre!("missing preapproved vote at H{boundary}"))?
+    }
+
     pub(super) fn verify(
         &mut self,
         network: &Network,
         homes: &Homes,
-        admission: &Admission,
+        verify_paid: impl Fn(&SignedBlock) -> Result<()>,
         first: u64,
         last: u64,
     ) -> Result<()> {
-        // Keep only the eight authenticated cursors and the first selection.
+        let window = homes.window;
+        ensure!(
+            2 <= first && first <= last && last <= window.last(),
+            "invalid rotation audit range H{first}–H{last}"
+        );
+        // Keep only the eight authenticated cursors and the pending selection.
         // Different valid vote panels may be retained by each publisher.
         for at in first..=last {
             let mut digest = None;
@@ -126,17 +169,39 @@ impl Audit {
                 if index == 0 {
                     reject_stale_assignment(reader, &archive, &decision, homes, at)?;
                 }
+                if homes.live_approvals && at == window.boundary() && index == PREAPPROVED {
+                    let frame = self
+                        .approved_vote
+                        .take()
+                        .ok_or_else(|| eyre!("no vote captured before live approvals"))?;
+                    let slot = self
+                        .incumbent
+                        .iter()
+                        .position(|seat| seat.validator == peer.id())
+                        .ok_or_else(|| eyre!("missing preapproved incumbent"))?;
+                    let mut collector = PqVoteCollectorV1::new(
+                        reader,
+                        &decision.proof,
+                        Some(homes.successor_keys()),
+                    )?;
+                    collector.accept(&frame)?;
+                    ensure!(
+                        collector.has_verified_slot(u8::try_from(slot)?),
+                        "preapproval vote came from another seat"
+                    );
+                }
                 let block = decision.verify(reader)?;
                 let current = &block.commitment().schedule.current;
-                let (expected, keys) = if at < FIRST {
+                let (expected, keys) = if at < window.first() {
                     (&self.incumbent, homes.initial_keys())
                 } else {
                     (&self.incoming, homes.successor_keys())
                 };
                 ensure!(
                     block.height() == at
-                        && current.authorization.epoch == (at - 1) / EPOCH
-                        && current.authorization.authority_generation == u64::from(at >= FIRST)
+                        && current.authorization.epoch == (at - 1) / window.epoch
+                        && current.authorization.authority_generation
+                            == u64::from(at >= window.first())
                         && current.authorization.beacon == BeaconEpochBindingV1::PqV1
                         && &current.committee == expected
                         && reader.keys() == keys,
@@ -160,9 +225,9 @@ impl Audit {
                     );
                     voters += 1;
                 }
-                let bound = match at % EPOCH {
-                    6 => Some(MAX_FREEZE_BYTES),
-                    7 => Some(MAX_OPENING_BYTES),
+                let bound = match window.epoch - at % window.epoch {
+                    2 => Some(MAX_FREEZE_BYTES),
+                    1 => Some(MAX_OPENING_BYTES),
                     _ => None,
                 };
                 if let Some(bound) = bound {
@@ -181,8 +246,10 @@ impl Audit {
                     digest.replace(tip).is_none_or(|original| original == tip),
                     "divergent authenticated execution at H{at}, validator {index}"
                 );
-                admission.verify_paid(block.block())?;
-                if index == 0 && at % EPOCH == 0 {
+                // Inspect each replica's authenticated transaction, including
+                // application traffic in the funded handoff scenario.
+                verify_paid(block.block())?;
+                if index == 0 && at % window.epoch == 0 {
                     check_boundary(
                         &block,
                         reader,
@@ -217,37 +284,29 @@ fn check_boundary(
     let draw = reader
         .last_beacon_draw()
         .ok_or_else(|| eyre!("missing PQ draw"))?;
-    let keys = if at == EPOCH {
+    let window = homes.window;
+    let handoff = window.boundary();
+    let keys = if at == window.epoch {
         homes.initial_keys()
     } else {
         homes.successor_keys()
     };
     ensure!(
         next.authorization.first_height == at + 1
+            && next.authorization.last_height == at + window.epoch
             && next.authorization.beacon == BeaconEpochBindingV1::PqV1
             && next.leader_seed == draw.leader_seed()
             && decision.next_keys.as_deref() == Some(keys),
         "boundary ignored the draw or execution assignment at H{at}"
     );
     match at {
-        EPOCH => {
-            let preparation = boundary
-                .preparation
-                .as_ref()
-                .ok_or_else(|| eyre!("no election"))?;
-            ensure!(
-                next.authorization.decision == ValidatorEpochDecisionV1::Retain
-                    && next.committee == schedule.current.committee
-                    && preparation.election_seed == draw.election_seed()
-                    && preparation.target_epoch == 2
-                    && preparation.first_height == FIRST
-                    && preparation.last_height == LAST
-                    && preparation.committee == incoming,
-                "the four paid candidates were not selected"
-            );
-            *selected = Some(preparation.clone());
-        }
-        BOUNDARY => {
+        h if h == window.epoch => ensure!(
+            next.authorization.decision == ValidatorEpochDecisionV1::Retain
+                && next.authorization.authority_generation == 0
+                && next.committee == schedule.current.committee,
+            "incumbents must retain the first preparation epoch"
+        ),
+        h if h == handoff => {
             let frozen = selected
                 .as_ref()
                 .ok_or_else(|| eyre!("missing original preparation"))?;
@@ -260,12 +319,44 @@ fn check_boundary(
                 "handoff did not activate the original complete selection"
             );
         }
-        LAST => ensure!(
-            next.committee == incoming && next.authorization.authority_generation == 1,
-            "the new seats failed to finish their first independent election"
-        ),
+        h if h == window.last() => {
+            // The same four operators were selected again at the handoff.
+            // Their earlier readiness cannot renew this new preparation.
+            let pending = selected
+                .take()
+                .ok_or_else(|| eyre!("missing second preparation"))?;
+            ensure!(
+                next.authorization.decision == ValidatorEpochDecisionV1::RetainAndCancel
+                    && next.authorization.transition_id
+                        == pending.transition_id().map_err(eyre::Report::msg)?
+                    && next.authorization.authority_generation == 1
+                    && next.authorization.authority_id
+                        == schedule.current.authorization.authority_id
+                    && next.committee == incoming,
+                "H{at} must cancel the unacknowledged H{handoff} selection and retain its voters"
+            );
+            return Ok(());
+        }
         _ => return Err(eyre!("unexpected boundary")),
     }
+    // The first two boundaries each freeze an election for the epoch after the next.
+    // Save the exact preparation, including the draw, for the next boundary.
+    let preparation = boundary
+        .preparation
+        .as_ref()
+        .ok_or_else(|| eyre!("missing election at H{at}"))?;
+    ensure!(
+        preparation.selection_height == at
+            && preparation.selection_epoch == at / window.epoch - 1
+            && preparation.election_seed == draw.election_seed()
+            && preparation.target_epoch == at / window.epoch + 1
+            && preparation.first_height == at + window.epoch + 1
+            && preparation.last_height == at + 2 * window.epoch
+            && preparation.authority_generation == next.authorization.authority_generation + 1
+            && preparation.committee == incoming,
+        "wrong election interval, draw, generation or paid candidates at H{at}"
+    );
+    *selected = Some(preparation.clone());
     Ok(())
 }
 
@@ -276,7 +367,7 @@ fn reject_stale_assignment(
     homes: &Homes,
     at: u64,
 ) -> Result<()> {
-    if at == BOUNDARY {
+    if at == homes.window.boundary() {
         ensure!(
             reader
                 .clone()
@@ -284,8 +375,8 @@ fn reject_stale_assignment(
                 .is_err(),
             "accepted the retired assignment on a certified handoff"
         );
-    } else if at == FIRST {
-        let old = PqArchivedDecisionV1::read(archive.path(), BOUNDARY)?;
+    } else if at == homes.window.first() {
+        let old = PqArchivedDecisionV1::read(archive.path(), homes.window.boundary())?;
         ensure!(
             reader
                 .clone()

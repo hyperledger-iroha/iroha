@@ -51,6 +51,23 @@ export function canonicalizeMultihashHex(value, name) {
 
 /** Format a public key with lowercase varints and uppercase key bytes, as on the Rust wire. */
 export function canonicalPublicKeyMultihashHex(value, name) {
+  return publicKeyMultihashParts(value, name).canonical;
+}
+
+/** Read the exact Rust wire spelling, with minimal varints for both code and length. */
+export function parseCanonicalPublicKeyMultihash(value, name) {
+  const { canonical, bytes, fnEnd, lenEnd, payload } = publicKeyMultihashParts(value, name);
+  if (
+    canonical !== value ||
+    (fnEnd > 0 && bytes[fnEnd] === 0) ||
+    (lenEnd > fnEnd + 1 && bytes[lenEnd] === 0)
+  ) {
+    fail(ValidationErrorCode.INVALID_MULTIHASH, `${name} must be a canonical public key`, name);
+  }
+  return { multicodec: decodeVarint(bytes, 0, fnEnd, name), payload };
+}
+
+function publicKeyMultihashParts(value, name) {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length % 2 !== 0) {
     fail(
@@ -125,7 +142,7 @@ export function canonicalPublicKeyMultihashHex(value, name) {
   const lenHex = bytes.subarray(fnEnd + 1, lenEnd + 1).toString(HEX_ENCODING);
   const payloadHex = payload.toString(HEX_ENCODING).toUpperCase();
 
-  return `${fnHex}${lenHex}${payloadHex}`;
+  return { canonical: `${fnHex}${lenHex}${payloadHex}`, bytes, fnEnd, lenEnd, payload };
 }
 
 export function normalizeIdentifierInput(value, normalization, name = "identifier") {

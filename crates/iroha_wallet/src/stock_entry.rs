@@ -218,12 +218,13 @@ impl VerifiedStockReadV1<'_> {
             );
         } else {
             let join = self.approved_instruction::<JoinGameSessionV1>(expected, committed)?;
+            let terms_match = join.expected_manifest_hash == row.manifest_hash
+                && join.expected_asset_definition == row.asset_definition
+                && join.expected_stake == row.stake;
             ensure!(
                 height <= old.deadline_height
                     && join.session_id == row.session_id
-                    && join.expected_manifest_hash == row.manifest_hash
-                    && join.expected_asset_definition == row.asset_definition
-                    && join.expected_stake == row.stake
+                    && terms_match
                     && join.resources.is_empty()
                     && join.invitation.is_none()
                     && row.participants[old.participants.len()..]

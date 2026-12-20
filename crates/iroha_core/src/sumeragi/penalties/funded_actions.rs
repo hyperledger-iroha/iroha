@@ -18,6 +18,28 @@ impl FundedPenaltyActions {
         self.0.get()
     }
 
+    /// Keep the exact action backing and all nested charges until the last proposal clone drops.
+    pub(super) fn into_proposal(
+        self,
+        budget: &AllocationBudget,
+    ) -> Result<iroha_data_model::consensus::NposPenaltyActions, EvidencePreparationError> {
+        use iroha_allocation::PrepaidSharedError;
+        use iroha_data_model::consensus::{NposPenaltyActions, NposPenaltyActionsCustodyError};
+
+        if cfg!(all(test, sumeragi_core_mutation = "HC917")) {
+            return Ok(NposPenaltyActions::from_untrusted(self.as_slice().to_vec()));
+        }
+        NposPenaltyActions::try_from_retained(self.0, budget).map_err(|(_, error)| match error {
+            NposPenaltyActionsCustodyError::ControlAdmission(error) => {
+                EvidencePreparationError::Admission(error)
+            }
+            NposPenaltyActionsCustodyError::ControlAllocation(PrepaidSharedError::Allocator {
+                requested_bytes,
+            }) => EvidencePreparationError::Allocator { requested_bytes },
+            _ => EvidencePreparationError::Invariant,
+        })
+    }
+
     #[cfg(test)]
     fn belongs_to(&self, budget: &AllocationBudget) -> bool {
         self.0.belongs_to(budget)
@@ -371,15 +393,14 @@ impl ActionBuilder {
     }
 }
 
-/// Compute the same clamped basis-point amount using bounded stack arithmetic.
+/// Floor the clamped penalty in nano-XOR using bounded stack arithmetic.
 pub(super) fn slash_amount(
-    total: &Quantity,
+    mut amount: QuantityAccumulator,
     max_bps: u16,
     budget: &AllocationBudget,
 ) -> Result<ChargedQuantity, EvidencePreparationError> {
-    let mut amount = QuantityAccumulator::from_quantity(total);
     amount
-        .try_scale_basis_points(max_bps.min(10_000))
+        .try_scale_xor_basis_points(max_bps.min(10_000))
         .map_err(|_| EvidencePreparationError::Invariant)?;
     ChargedQuantity::try_from_accumulator(amount, budget).map_err(EvidencePreparationError::from)
 }

@@ -7,7 +7,7 @@
 //! - The stage copies at most a bounded number of old rows after the cursor
 //!   into the successor and returns the new cursor;
 //! - The barrier mirrors, at the end of every block, the old rows that block
-//!   touched at or before the cursor, so the staged part of the successor stays exact;
+//!   touched at or before the cursor, or every touched row once copying is complete;
 //! - The drain deletes a bounded number of old rows after the cutover;
 //! - The stale-write check reports a write to the old storage after the cutover.
 //!
@@ -112,12 +112,12 @@ pub mod test_migrations {
         let after = cursor_account(cursor)?;
         let limit = usize::try_from(limit).map_err(|error| error.to_string())?;
         // Borrow original source accounts: only fixed row slots are owned here.
-        let capacity = storage.source.scan_after(after.as_ref(), limit).count();
+        let capacity = storage.source.scan_after(after.as_ref(), limit)?.count();
         let mut batch = storage.scratch.buffer(capacity)?;
         let mut done = true;
         for (account, sequence) in storage
             .source
-            .scan_after(after.as_ref(), limit.saturating_add(1))
+            .scan_after(after.as_ref(), limit.saturating_add(1))?
         {
             if batch.as_slice().len() == limit {
                 done = false;
@@ -136,7 +136,7 @@ pub mod test_migrations {
         };
         let rows = u32::try_from(batch.as_slice().len()).map_err(|error| error.to_string())?;
         for (_, (key, value)) in batch.as_slice() {
-            storage.successor.insert(*key, *value);
+            storage.successor.insert(*key, *value)?;
         }
         Ok(StageOutcome { cursor, rows, done })
     }
@@ -145,29 +145,30 @@ pub mod test_migrations {
         mut storage: BarrierStorage<'_, '_, '_, AccountId, u64, Hash, bool>,
         cursor: &[u8],
     ) -> MigrationResult<()> {
-        let Some(staged) = cursor_account(cursor)? else {
-            return Ok(());
+        let staged = cursor_account(cursor)?;
+        let mirror = |key: &AccountId| {
+            storage.copy_complete || staged.as_ref().is_some_and(|last| key <= last)
         };
         // Every codec operation finishes before the first mutation. Neither malformed
         // cursor nor a locally unavailable transform becomes an ignored touched row.
         let capacity = storage
             .source
             .touched_entries()
-            .filter(|entry| *entry.key <= staged)
+            .filter(|entry| mirror(entry.key))
             .count();
         let mut mirrored = storage.scratch.buffer(capacity)?;
         for entry in storage
             .source
             .touched_entries()
-            .filter(|entry| *entry.key <= staged)
+            .filter(|entry| mirror(entry.key))
         {
             let (key, value) = successor(entry.key, entry.after.copied().unwrap_or(0))?;
             mirrored.push_reserved((key, entry.after.map(|_| value)));
         }
         for &(key, value) in mirrored.as_slice() {
             match value {
-                Some(value) => storage.successor.insert(key, value),
-                None => storage.successor.remove(key),
+                Some(value) => storage.successor.insert(key, value)?,
+                None => storage.successor.remove(key)?,
             }
         }
         Ok(())
@@ -177,11 +178,13 @@ pub mod test_migrations {
         mut source: SourceDrain<'_, '_, AccountId, u64>,
         limit: u32,
     ) -> MigrationResult<DrainOutcome> {
-        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
-        let batch: Vec<AccountId> = source.keys(limit).cloned().collect();
-        let rows = u32::try_from(batch.len()).unwrap_or(u32::MAX);
-        for account in batch {
-            source.remove(account);
+        let mut rows = 0;
+        while rows < limit {
+            let Some(account) = source.keys(1)?.next().cloned() else {
+                break;
+            };
+            source.remove(account)?;
+            rows += 1;
         }
         Ok(DrainOutcome {
             rows,

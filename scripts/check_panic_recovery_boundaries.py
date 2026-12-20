@@ -101,8 +101,19 @@ REQUIRED_SNIPPETS = {
         "ordinary_invariant_panics_remain_unsuppressed",
     ),
     "crates/iroha_torii/src/da/taikai.rs": (
-        "read_optional_regular_file",
+        'anchor_io("spool scan", move ||',
+        'anchor_io("request preparation", move ||',
+        'anchor_io("acknowledgement", move ||',
+        'anchor_io("acknowledgement cleanup", move ||',
+        "read_regular_taikai_file_bounded(path, label, maximum)",
+        "crate::panic_recovery::join_recoverable",
         "crate::panic_recovery::spawn_blocking_recoverable",
+    ),
+    "crates/iroha_torii/src/lib_pipeline_handlers.rs": (
+        "iroha_panic_hook::catch_unwind_suppressed(dispatch)",
+        "let shared = iroha_panic_hook::catch_unwind_suppressed(||",
+        "record_local_batch_entry(&mut complete, hash, ||",
+        "complete.push((hash, ordinary_transaction_admission_worker_failure()))",
     ),
     "crates/iroha_torii/src/private_settlement.rs": (
         "crate::panic_recovery::spawn_blocking_recoverable",
@@ -186,6 +197,7 @@ CORE_RECOVERY_SUPPORT_PATHS = tuple(
     Path("crates/iroha_core/src") / name
     for name in (
         "executor_tests.rs",
+        "executor_proved_refusal_tests.rs",
         "executor_formatting_tests.rs",
         "executor_custody_tests.rs",
         "executor_restricted_dataspace_read_tests.rs",

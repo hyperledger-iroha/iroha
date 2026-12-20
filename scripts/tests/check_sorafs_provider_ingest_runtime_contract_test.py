@@ -257,7 +257,9 @@ def _assert_quarantine_restart_contract(source: str, parent: str) -> None:
         "assert_ne!(manifest_id, shared_manifest_id);",
         'assert_eq!(node.stored_manifests().expect("stored manifests").len(), 2);',
         '''assert!(matches!(
-            current_staged_publisher_assignment_v1(&storage.state, &authorization, None),
+            provider_ingest_authority_callback_v1(
+                &storage.state, &authorization, provider_ingest_unix_now_v1
+            ),
             Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
         ), "historical authorization cannot admit staging without current durable native finality");''',
         "assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);",
@@ -333,6 +335,8 @@ def test_quarantine_restart_proof_is_connected_and_preserves_recovery_invariants
         ("#[tokio::test]", "#[tokio::test]\n#[ignore]"),
         ("#[tokio::test]", "#[tokio::test]\n#[cfg(any())]"),
         ("    let temp =", "    return;\n    let temp ="),
+        ("provider_ingest_authority_callback_v1(", "unrelated_authority_check("),
+        ("provider_ingest_unix_now_v1", "historical_time"),
         ("assert_eq!(fetch.calls.load(Ordering::SeqCst), 0);", ""),
         ("assert_eq!(outcome.source_jobs_claimed, 1);", "assert_eq!(outcome.source_jobs_claimed, 0);"),
         ("assert_eq!(outcome.manifests_stored, 0);", "assert_eq!(outcome.manifests_stored, 1);"),
@@ -681,9 +685,15 @@ def test_provider_ingest_uses_one_canonical_owned_completion_codec() -> None:
     assert "returnErr(Error::NonCanonicalEncoding);" in _code(canonical_header)
     assert exact_frame == _code(
         "let (encode_result, exact) = core::compare_typed_frame::<T, T>(value, expected, layout_code);"
-        "if exact.mismatched() { return Err(Error::NonCanonicalEncoding); }"
-        "encode_result?;"
-        "if !exact.is_complete() { return Err(Error::NonCanonicalEncoding); } Ok(())"
+        "exact.finish_exact(encode_result)"
+    )
+    # A differing byte is sticky even if serialization subsequently fails.
+    writers = _read(REPO_ROOT / "crates/norito/src/core/encode_writers.rs")
+    finish = _body(writers, r"\bfn\s+finish_exact\s*\(")
+    assert _code(finish) == _code(
+        "if self.mismatched() { return Err(Error::NonCanonicalEncoding); }"
+        "encoded?;"
+        "if !self.is_complete() { return Err(Error::NonCanonicalEncoding); } Ok(())"
     )
     assert "pub type FinalizedProviderIngestRuntimeResultV1<" in node_lib
     assert ") -> FinalizedProviderIngestRuntimeResultV1<" in node_lib
@@ -693,15 +703,18 @@ def test_provider_ingest_uses_one_canonical_owned_completion_codec() -> None:
     ("fn checked_canonical_header(", "core::validate_header_flags(header.flags).is_err()"),
     ("fn decode_canonical_with_scopes_into_slot<T>(", "verify_exact_frame_with_layout_code(slot.value()?, bytes, layout_code)"),
     ("fn verify_exact_frame_with_layout_code<T>(", "core::compare_typed_frame::<T, T>(value, expected, layout_code)"),
-    ("fn verify_exact_frame_with_layout_code<T>(", "if exact.mismatched()"),
-    ("fn verify_exact_frame_with_layout_code<T>(", "!exact.is_complete()"),
+    ("fn verify_exact_frame_with_layout_code<T>(", "exact.finish_exact(encode_result)"),
+    ("fn finish_exact(", "if self.mismatched()"),
+    ("fn finish_exact(", "encoded?;"),
+    ("fn finish_exact(", "!self.is_complete()"),
 ))
 def test_completion_guard_rejects_shared_canonical_decoder_bypasses(
     monkeypatch: pytest.MonkeyPatch, declaration: str, contract: str,
 ) -> None:
     """Removing the flag refusal or exact canonical re-encoding from its owner must fail."""
     test_provider_ingest_uses_one_canonical_owned_completion_codec()
-    path = REPO_ROOT / "crates/norito/src/lib.rs"
+    owner = "core/encode_writers.rs" if declaration == "fn finish_exact(" else "lib.rs"
+    path = REPO_ROOT / "crates/norito/src" / owner
     original_read = _read
     source = original_read(path)
     start = source.index(declaration)

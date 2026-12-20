@@ -111,6 +111,9 @@ REWARD_ACCOUNTING_SOURCE_TESTS = {
         'automatic_accrual_late_owner_failure_rolls_back_and_retries_exactly_once',
         'partial_validator_accrual_claim_and_recovery_preserve_repeated_funding',
     )),
+    'validation_fee_rewards/signed_claim_tests.rs': ('validation_fee_rewards::tests::', (
+        'beneficiary_sequence_rejects_same_amount_replay_after_new_funding',
+    )),
     'validation_fee_rewards.rs': ('validation_fee_rewards::tests::', (
         'conversion_reserves_once_preserves_earning_month_and_obeys_caps',
         'pending_sbd_and_reserved_xor_are_protected_but_unrelated_funds_are_spendable',
@@ -166,6 +169,7 @@ REWARD_ACCOUNTING_SOURCE_TESTS = {
     )),
     'validation_fee_rewards/settlement.rs': ('validation_fee_rewards::settlement::tests::', (
         'historical_pruning_round_robin_passes_blocked_month_and_preserves_cursor_on_rollback',
+        'late_idle_credits_stay_in_their_unserved_month_after_parent_capture',
         'historical_pruning_cursor_bounds_work_across_many_independent_months',
         'pruning_keeps_up_with_maximum_month_arrivals_behind_pending_funding',
     )),
@@ -187,7 +191,8 @@ REWARD_ACCOUNTING_SOURCE_TESTS = {
     'validation_fee/runtime_rewards_tests.rs': ('validation_fee::tests::runtime_wrapper_tests::reward_tests::', (
         'scheduled_production_conversion_automatically_funds_nominator_signed_claims',
         'scheduled_funded_pool_conversion_automatically_funds_nominator_signed_claims',
-        'signed_nominator_claim_batch_rolls_back_and_stale_parallel_quotes_cannot_pay',
+        'signed_nominator_claims_are_independent_and_failed_batches_roll_back',
+        'unserved_months_remain_reserved_across_replay_and_later_conversion',
         'scheduled_conversion_final_custody_transfer_failure_rolls_back_and_retries',
     )),
     'validation_fee/runtime_reward_crash_tests.rs': ('validation_fee::tests::runtime_wrapper_tests::reward_tests::crash_tests::', (
@@ -298,6 +303,9 @@ class BeaconGateTests(unittest.TestCase):
             'sumeragi::certified_chain::execution_read::prefix_construction_tests::prefix_physical_abandonment_refunds_original_pool_after_storage_guards_retire',
             'sumeragi::certified_chain::execution_read::prefix_construction_tests::prefix_constructor_preserves_capacity_and_keeps_layout_invariants_terminal',
             'kura::native_frame_continuation_tests::each_native_frame_boundary_validates_the_durable_marker_once',
+            'sumeragi::executor::decoded_custody_tests::original_evidence_owner_required_at_lend_and_validation_return',
+            'sumeragi::certified_chain::tests::prefix_tests::measured_receipts_still_compare_the_proposal_and_execution_to_the_certificate',
+            'sumeragi::executor::parent_service_custody_tests::sccp_worker_keeps_late_rollback_credit_until_external_release',
             'sumeragi::certified_chain::native_acquisition::tests::delivered_owned_acquisition_lends_its_original_slot_without_bytes_or_decoding',
             'sumeragi::executor::parent_service_custody_tests::leader_execution_continues_its_assembly_parent_service_without_new_reads',
             'sumeragi::executor::parent_service_custody_tests::prepared_publication_keeps_its_original_owner_and_credits_on_execution_refusal',
@@ -767,11 +775,58 @@ class BeaconGateTests(unittest.TestCase):
                         with self.assertRaisesRegex(selected_gate.CheckError, "required regressions missing"):
                             selected_gate.require_tests(listing, stages)
 
+    def test_validator_staking_controls_are_required_once_in_both_scopes(self):
+        controls = {
+            "core": (
+                "smartcontracts::isi::staking::tests::nomination_requires_bilateral_consent_minimum_and_capacity_including_pending",
+                "smartcontracts::isi::staking::tests::bond_preparation_respects_self_only_registration_and_closed_status",
+                "smartcontracts::isi::staking::tests::bond_preparation_counts_pending_nominations_only_toward_capacity",
+                "smartcontracts::isi::staking::tests::matured_nomination_returns_while_signed_incumbent_self_stake_remains_held",
+                "smartcontracts::isi::staking::tests::slash_first_loss_and_proportional_delegation_preserve_late_and_released_lots",
+                "state::stake_reserves::tests::restored_lots_obey_both_cut_heights_and_the_original_pending_window",
+                "state::validator_committee::tests::refusal::credentials_must_leave_a_full_seat_response_block",
+                "sumeragi::epoch_election::tests::cancelled_preparation_defers_only_its_unavailable_seats",
+                "sumeragi::lanes::custody::tests::stake_compaction_uses_last_retained_cut_of_original_registration",
+                "validation_fee_rewards::exposure::historical_operator_payment_changes_start_a_new_cohort",
+                "validation_fee_rewards::tests::reward_restore_binds_journal_and_checkpoint_to_their_block",
+                "validation_fee_rewards::reconciliation::tests::restore_accepts_claim_before_same_block_recovery_but_rejects_a_later_claim",
+                "validation_fee::tests::runtime_wrapper_tests::reward_tests::signed_reward_stake_uses_eligible_principal_and_original_nomination_lots",
+                "validation_fee::tests::runtime_wrapper_tests::reward_tests::scheduled_production_conversion_replays_two_validators_and_both_nominator_claims",
+                "state::deserialize::reward_service_clock_reconciles_activation_and_retired_policy_cuts",
+                "state::deserialize::unclaimed_reward_owner_is_bound_to_both_snapshot_heights",
+            ),
+            "cli": (
+                "staking::tests::delegation_flags_require_an_exact_pair_and_refuse_metadata_overrides",
+                "staking::tests::bond_rejects_matching_data_space_balances_before_submission",
+            ),
+            "torii-unit": ("routing::withdrawal_readback_preserves_the_original_lots_and_commitment",
+                           "openapi::tests::registration_metadata_requires_the_complete_delegation_contract"),
+            "data-model": (
+                "nexus::staking::lots::tests::withdrawal_preserves_exact_lots_across_wire_and_rejects_substitution",
+                "nexus::staking::monetary_codec_tests::monetary_plan_requires_global_balances_for_every_operation",
+                "nexus::staking::monetary_codec_tests::staking_plans_require_whole_xor_minor_units",
+            ),
+            "primitives-quantity": ("numeric::quantity_accumulator::tests::xor_basis_points_use_currency_precision_and_preserve_refused_inputs",),
+        }
+        for scope in gate.QUALIFICATION_SCOPES:
+            stages = gate.qualification_stages(scope)
+            for harness, required in controls.items():
+                names = [test for _, tests in stages[harness] for test in tests]
+                for regression in required:
+                    with self.subTest(scope=scope, harness=harness, regression=regression):
+                        self.assertEqual(names.count(regression), 1)
+                        focused = gate.focused_regression_stages(scope, (harness + "=" + regression,))
+                        self.assertEqual([test for _, tests in focused[harness] for test in tests],
+                                         [regression])
+                        listing = "\n".join(name + ": test" for name in names if name != regression)
+                        with self.assertRaisesRegex(gate.CheckError, "required regressions missing"):
+                            gate.require_tests(listing, stages[harness])
+
     def test_reward_accounting_repairs_are_required_once_in_both_scopes(self):
         required = [prefix + name for prefix, names in REWARD_ACCOUNTING_SOURCE_TESTS.values()
                     for name in names]
-        self.assertEqual(len(required), 63)
-        self.assertEqual(len(set(required)), 63)
+        self.assertEqual(len(required), 66)
+        self.assertEqual(len(set(required)), 66)
         for platform in ("darwin", "linux"):
             spec = importlib.util.spec_from_file_location("reward_accounting_gate", gate.__file__)
             selected_gate = importlib.util.module_from_spec(spec)
@@ -808,6 +863,7 @@ class BeaconGateTests(unittest.TestCase):
         self.assertRegex(staking, r'#\[cfg\(test\)\]\s*pub\(crate\) mod tests\s*\{')
         rewards = (root / "validation_fee_rewards.rs").read_text()
         self.assertIn('include!("validation_fee_rewards/automatic_tests.rs");', rewards)
+        self.assertIn('include!("validation_fee_rewards/signed_claim_tests.rs");', rewards)
         for child in ("beneficiary", "exposure", "history", "reconciliation"):
             self.assertIn('mod ' + child + ';', rewards)
         self.assertIn('#[cfg(test)]\nmod exposure_lifecycle_tests;', rewards)
@@ -3314,7 +3370,7 @@ class FocusedPrequalificationTests(unittest.TestCase):
             shipping.assert_not_called()
             network.assert_not_called()
             evidence.assert_not_called()
-            self.assertIn("379 focused regressions", output.getvalue())
+            self.assertIn(f"{len(requested)} focused regressions", output.getvalue())
             self.assertIn("Development diagnostic only; prepare builds without regression checks.", output.getvalue())
             self.assertNotIn("[taira-check] PASS:", output.getvalue())
 
@@ -5136,6 +5192,19 @@ class CargoQuietBuildProgressTests(unittest.TestCase):
                     with gate.native_artifact_guard(Path("/frozen"), target, env):
                         self.fail("unsafe existing lock was admitted")
                 self.assertEqual(stat.S_IMODE((target / "debug/.cargo-lock").stat().st_mode), 0o664)
+
+    def test_captured_native_guard_locks_ovh_and_local_artifacts(self):
+        import taira_cargo_cache as cache
+        target = Path("/target")
+        root = target / "source"
+        packages = {"iroha_cli"}
+        with patch.object(cache, "local_package_names", return_value=packages), \
+             patch.object(cache, "source_fingerprints") as lock:
+            with gate.native_artifact_guard(root, target, {}):
+                lock.assert_called_once_with(root, target, "x86_64-unknown-linux-gnu", packages, repair=False)
+                lock.return_value.__enter__.assert_called_once()
+                lock.return_value.__exit__.assert_not_called()
+            lock.return_value.__exit__.assert_called_once()
 
     def test_quiet_real_children_report_before_output_and_preserve_all_phase_outcomes(self):
         real_popen = subprocess.Popen

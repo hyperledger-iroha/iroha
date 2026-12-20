@@ -62,6 +62,23 @@ class ToriiClient extends BaseToriiClient {
     });
   }
 }
+function acceptingTransport(fetchImpl, hashSignedTransaction) {
+  return new ToriiClient(BASE_URL, {
+    fetchImpl,
+    [TORII_TEST_NATIVE_BINDING]: { ...CANONICAL_SIGNED_TRANSACTION_NATIVE, hashSignedTransaction },
+  });
+}
+
+function acceptedSubmission(hash) {
+  return new Response(null, {
+    status: 202,
+    headers: {
+      "x-iroha-entrypoint-hash": hash,
+      "x-iroha-signed-transaction-hash": hash,
+    },
+  });
+}
+
 const NODE_CAPABILITIES = {
   abi_version: 1,
   data_model_version: 5,
@@ -248,11 +265,7 @@ test("submitSignedTransaction submits payload and polls until exact Applied fina
   const txBytes = Buffer.from([0xaa]);
   const signedBytes = Buffer.from([0x01, 0xbb]);
   const hashBytes = Buffer.alloc(32, 0x11);
-  const submissionResponse = createResponse({
-    status: 202,
-    jsonData: { status: "Accepted" },
-    headers: { "content-type": "application/json" },
-  });
+  const submissionResponse = acceptedSubmission(hashBytes.toString("hex"));
   const statusQueue = [
     createResponse({
       status: 200,
@@ -287,7 +300,6 @@ test("submitSignedTransaction submits payload and polls until exact Applied fina
     }
     return statusQueue.shift() ?? statusQueue[statusQueue.length - 1];
   };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
   const binding = {
     hashSignedTransaction: () => hashBytes,
     signTransaction: (networkId, tx) => {
@@ -297,6 +309,7 @@ test("submitSignedTransaction submits payload and polls until exact Applied fina
     },
   };
 
+  const client = acceptingTransport(fetchImpl, binding.hashSignedTransaction);
   const result = await withTransactionApi(binding, (transaction) =>
     transaction.submitSignedTransaction(client, txBytes, {
       waitForCommit: true,
@@ -404,11 +417,7 @@ test("submitSignedTransaction times out without state-resolved Applied finality"
       });
     }
     if (url.endsWith("/v1/pipeline/transactions")) {
-      return createResponse({
-        status: 202,
-        jsonData: { status: "Accepted" },
-        headers: { "content-type": "application/json" },
-      });
+      return acceptedSubmission("43".repeat(32));
     }
     return createResponse({
       status: 200,
@@ -416,7 +425,7 @@ test("submitSignedTransaction times out without state-resolved Applied finality"
       headers: { "content-type": "application/json" },
     });
   };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
+  const client = acceptingTransport(fetchImpl, binding.hashSignedTransaction);
 
   await withTransactionApi(binding, async (transaction) => {
     await assert.rejects(
@@ -440,11 +449,7 @@ test("submitSignedTransaction rejects a deceptive non-canonical status envelope"
     hashSignedTransaction: () => Buffer.alloc(32, 0x33),
     signTransaction: () => signedBytes,
   };
-  const submissionResponse = createResponse({
-    status: 202,
-    jsonData: { status: "Accepted" },
-    headers: { "content-type": "application/json" },
-  });
+  const submissionResponse = acceptedSubmission("33".repeat(32));
   const statusPayload = pipelineTransactionStatus(
     Buffer.alloc(32, 0x33),
     "not_rejected_yet",
@@ -467,7 +472,7 @@ test("submitSignedTransaction rejects a deceptive non-canonical status envelope"
       headers: { "content-type": "application/json" },
     });
   };
-  const client = new ToriiClient(BASE_URL, { fetchImpl });
+  const client = acceptingTransport(fetchImpl, binding.hashSignedTransaction);
 
   await withTransactionApi(binding, async (transaction) => {
     await assert.rejects(

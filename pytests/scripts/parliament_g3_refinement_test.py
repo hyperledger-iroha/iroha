@@ -39,6 +39,24 @@ def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatc
         g3.lower({**source, "physical": extra})
 
 
+@pytest.mark.parametrize(("item", "before", "after"), [
+    ("prepare", "sccp::authenticate(&mut tx, &attempt, id, at)?", "untrusted()"),
+    ("prepare", "approved.enact(&mut tx)?", "approved.enact(&mut other)?"),
+    ("store_pass", "put_governance_proposal", "put_other_proposal"),
+    ("sccp_proposal", "ParliamentBallotPurposeV1::Qualified(_)", "ParliamentBallotPurposeV1::CandidateTesting(_)"),
+    ("authenticate", "policy_opening(tx, attempt, certificate)?", "at"),
+    ("sccp_enact", "governance::require_parliament_attempt(tx)", "Ok(())"),
+    ("sccp_enact", "tx.ensure_execution_ready().map_err(PassError::Execution)?;", ""),
+])
+def test_sccp_branch_requires_exact_original_authority(monkeypatch, item, before, after):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
+    g3 = importlib.import_module("parliament_g3_refinement")
+    source = g3.source_items(g3.ROOT)
+    assert source[item].count(before) == 1
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, item: source[item].replace(before, after)})
+
+
 def test_compiled_publisher_replays_in_lean(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
     importlib.import_module("parliament_g3_publication_replay").replay()

@@ -1046,6 +1046,50 @@ fn typed_direct_home_absence_requires_exact_native_key_at_complete_certified_cut
 }
 
 #[test]
+fn sccp_optional_accounting_authenticates_absence_only_for_the_exact_revision() {
+    use crate::{bridge::SccpNetworkV1, sccp::risk::risk_key};
+    let (mut snapshot, _, _, _) = snapshot();
+    let network = SccpNetworkV1::EthereumMainnet;
+    let other = SccpNetworkV1::BscMainnet;
+    for (field, key) in [
+        (
+            "world.sccp_pending_refund_amount",
+            world_state_value_hash_v1(&(network, 3_u32)).unwrap(),
+        ),
+        (
+            "world.sccp_risk",
+            world_state_value_hash_v1(&risk_key(network, 3)).unwrap(),
+        ),
+    ] {
+        snapshot.entries.push(WorldStateSnapshotEntryV1 {
+            field_id: field.into(),
+            kind: WorldStateElementKindV1::Table,
+            key_hash: Some(key),
+            value_hash: Hash::new(b"synthetic accounting row"),
+        });
+    }
+    snapshot.entries.sort_by(|x, y| x.field_id.cmp(&y.field_id));
+    let tip = certify(&snapshot);
+    let world = snapshot.authenticate(&tip).unwrap();
+    assert!(world.verify_sccp_risk_absent(network, 3).is_err());
+    assert!(
+        world
+            .verify_sccp_pending_refunds_absent(network, 3)
+            .is_err()
+    );
+    for (chain, revision) in [(network, 4), (other, 3)] {
+        world.verify_sccp_risk_absent(chain, revision).unwrap();
+        world
+            .verify_sccp_pending_refunds_absent(chain, revision)
+            .unwrap();
+    }
+    snapshot
+        .entries
+        .retain(|e| !e.field_id.starts_with("world.sccp_"));
+    assert!(snapshot.authenticate(&tip).is_err());
+}
+
+#[test]
 fn typed_direct_home_absence_rejects_incompatible_certified_field_kind() {
     let (mut snapshot, asset, _, _) = snapshot();
     snapshot.entries.insert(

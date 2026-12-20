@@ -29,12 +29,15 @@ def ordinary() -> dict:
     committee = [keys[offset:offset + 48].hex() for offset in range(0, len(keys), 48)]
     return {
         "version": 1,
-        "chain_id": "unit-test-structural-input",
+        "chain_id": "structural-test-only",
         "network_id": row["header_fields"]["network_id"],
-        "consensus_instance": vectors["verification_context"]["consensus_instance"],
+        # Global instance for this synthetic scope. Its raw Blake2b digest ends in 00.
+        "consensus_instance": "0x5a3baf2f085f10bc775a6e51de4e18260c12edb284e7f28a6ebc1b9190b22701",
         "signed_genesis_wire": [1],  # presence only; the adapter does not authenticate it
         "initial_generation": {
             **row["pin"], "keys": committee, "deadline_ms": row["pin"]["until_ms"],
+            "cause": {"cause": "heartbeat", "detail": None},
+            "start_timestamp_ms": row["pin"]["until_ms"] - 1_209_600_000, "validity_ms": 1_209_600_000, "end": None,
         },
         "certificate": {
             "height": row["header_fields"]["height"],
@@ -59,6 +62,18 @@ def heartbeat(ordinary: dict) -> dict:
     result["certificate_roles"] = list(replay.ROLES)
     result["certificates"] = [base, {**base, "height": beat.height, "header": beat.encode().hex()},
                               {**base, "height": successor.height, "header": successor.encode().hex()}]
+    result["heartbeat"] = {"height": beat.height, "signed_block_wire": [1]}
+    result["generations"] = [
+        {**copy.deepcopy(result["initial_generation"]), "end": {
+            "end_height": beat.height, "end_timestamp_ms": beat.timestamp_ms,
+            "next_committee_root": beat.next_committee_root.hex(), "successor_validity_ms": beat.validity_ms,
+        }},
+        {"keys": base["committee"], "committee_root": beat.next_committee_root.hex(),
+         "cause": {"cause": "heartbeat", "detail": None},
+         "generation": successor.generation, "start_height": successor.height,
+         "start_timestamp_ms": beat.timestamp_ms, "validity_ms": beat.validity_ms,
+         "deadline_ms": beat.timestamp_ms + beat.validity_ms, "end": None},
+    ]
     result["destination_latch"] = {
         "version": 1, "provenance": replay.LATCH_PROVENANCE, "rule": "V1",
         "certificate": {**base, "header": dataclasses.replace(first, timestamp_ms=first.timestamp_ms + 1).encode().hex()},
@@ -79,6 +94,7 @@ def key_change(heartbeat: dict) -> dict:
     boundary = dataclasses.replace(decoded.certificates[1].parsed, next_committee_root=root)
     successor = dataclasses.replace(decoded.certificates[2].parsed, committee_root=root)
     del result["destination_latch"]
+    del result["heartbeat"]
     result["certificate_roles"] = list(replay.KEY_CHANGE_ROLES)
     result["certificates"][1]["header"] = boundary.encode().hex()
     result["certificates"][2].update({"header": successor.encode().hex(), "committee": keys,
@@ -90,10 +106,8 @@ def key_change(heartbeat: dict) -> dict:
         "successor_height": successor.height,
         "original_boundary_wire": [1], "original_successor_wire": [1],
     }
-    result["generations"] = [copy.deepcopy(result["initial_generation"]), {
-        "keys": keys, "committee_root": root.hex(), "generation": successor.generation,
-        "start_height": successor.height, "deadline_ms": boundary.timestamp_ms + boundary.validity_ms,
-    }]
+    result["generations"][0]["end"]["next_committee_root"] = root.hex()
+    result["generations"][1].update(keys=keys, committee_root=root.hex(), cause={"cause": "key_change", "detail": None})
     return result
 
 
@@ -138,6 +152,10 @@ def test_decoder_rejects_foreign_scope_and_missing_genesis(ordinary: dict) -> No
     foreign["network_id"] = bytes(32).hex()
     with pytest.raises(ValueError, match="network/active"):
         replay.decode_bundle(foreign)
+    with pytest.raises(ValueError, match="consensus instance"):
+        replay.decode_bundle({**ordinary, "chain_id": "another-chain"})
+    with pytest.raises(ValueError, match="consensus instance"):
+        replay.decode_bundle({**ordinary, "consensus_instance": ordinary["consensus_instance"][:-1] + "0"})
     ordinary["signed_genesis_wire"] = []
     with pytest.raises(ValueError, match="signed genesis required"):
         replay.decode_bundle(ordinary)
@@ -153,6 +171,24 @@ def test_decoder_rejects_ambiguous_sequences_and_version_alias(ordinary: dict) -
         replay.decode_bundle(ordinary)
 
 
+@pytest.mark.parametrize("field", ["certificate_roles", "generations", "transition", "heartbeat", "idle", "destination_latch"])
+def test_ordinary_checkpoint_cannot_discard_handoff_history(ordinary: dict, field: str) -> None:
+    ordinary[field] = None
+    with pytest.raises(ValueError, match="ambiguous"):
+        replay.decode_bundle(ordinary)
+
+
+@pytest.mark.parametrize("field", ["validity_ms", "start_timestamp_ms", "deadline_ms", "end", "cause"])
+def test_ordinary_checkpoint_requires_original_open_pin(ordinary: dict, field: str) -> None:
+    pin = ordinary["initial_generation"]
+    if field in ("end", "cause"):
+        del pin[field]
+    else:
+        pin[field] += 1
+    with pytest.raises(ValueError):
+        replay.decode_bundle(ordinary)
+
+
 def test_named_heartbeat_sequence_and_generation_are_checked(heartbeat: dict) -> None:
     bundle = replay.decode_bundle(heartbeat)
     assert tuple(cert.role for cert in bundle.certificates) == replay.ROLES
@@ -165,6 +201,70 @@ def test_named_heartbeat_sequence_and_generation_are_checked(heartbeat: dict) ->
     bad["certificates"][2]["header"] = dataclasses.replace(successor, generation=successor.generation - 1).encode().hex()
     with pytest.raises(ValueError, match="current original-key generation"):
         replay.decode_bundle(bad)
+
+
+@pytest.mark.parametrize("source", ["heartbeat", "key_change"])
+def test_original_handoff_requires_matching_history(request, source: str) -> None:
+    original = request.getfixturevalue(source)
+    for mutate in (
+        lambda bundle: bundle.pop("generations"),
+        lambda bundle: bundle.update(certificate_roles=dict.fromkeys(bundle["certificate_roles"])),
+        lambda bundle: bundle["generations"].reverse(),
+        lambda bundle: bundle["generations"][0].update(end=None),
+        lambda bundle: bundle["generations"][0]["end"].update(end_height=1),
+        lambda bundle: bundle["generations"][0]["end"].update(next_committee_root="00" * 32),
+        lambda bundle: bundle["generations"][0].update(cause={"cause": "resync", "detail": None}),
+        lambda bundle: bundle["generations"][1].update(cause={"cause": "resync", "detail": None}),
+        lambda bundle: bundle["generations"][1].pop("cause"),
+        lambda bundle: bundle["generations"][1].update(validity_ms=1),
+        lambda bundle: bundle["generations"][1].update(end=bundle["generations"][0]["end"]),
+    ):
+        bad = copy.deepcopy(original)
+        mutate(bad)
+        with pytest.raises(ValueError):
+            replay.decode_bundle(bad)
+
+
+@pytest.mark.parametrize("source", ["heartbeat", "key_change"])
+def test_handoff_rejects_rewritten_generation_times_and_mixed_roles(request, source: str) -> None:
+    original = request.getfixturevalue(source)
+    for mutate in (
+        lambda bundle: bundle["generations"][0].update(start_timestamp_ms=1),
+        lambda bundle: bundle.update(chain_id="another-chain"),
+        lambda bundle: bundle["initial_generation"].update(end=bundle["generations"][0]["end"]),
+        lambda bundle: bundle.update({"heartbeat" if source == "key_change" else "transition": {}}),
+    ):
+        bad = copy.deepcopy(original)
+        mutate(bad)
+        with pytest.raises(ValueError):
+            replay.decode_bundle(bad)
+    for field in ("validity_ms", "deadline_ms"):
+        bad = copy.deepcopy(original)
+        bad["initial_generation"][field] += 1
+        bad["generations"][0][field] += 1
+        with pytest.raises(ValueError, match="initial deadline"):
+            replay.decode_bundle(bad)
+    bad = copy.deepcopy(original)
+    rotation, successor = replay.decode_bundle(original).certificates[1:]
+    bad["certificates"][2]["header"] = dataclasses.replace(
+        successor.parsed, timestamp_ms=rotation.parsed.timestamp_ms,
+    ).encode().hex()
+    with pytest.raises(ValueError, match="increasing"):
+        replay.decode_bundle(bad)
+
+
+def test_heartbeat_retains_its_original_block_and_predecessor(heartbeat: dict) -> None:
+    for change in ({"height": 1}, {"signed_block_wire": []}):
+        bad = copy.deepcopy(heartbeat)
+        bad["heartbeat"].update(change)
+        with pytest.raises(ValueError, match="heartbeat"):
+            replay.decode_bundle(bad)
+    normal = replay.decode_bundle(heartbeat).certificates[0].parsed
+    for row in (heartbeat["certificates"][0], heartbeat["destination_latch"]["certificate"]):
+        x = replay.parse_header(replay.raw_bytes(row["header"], 221, "X"))
+        row.update(height=normal.height - 1, header=dataclasses.replace(x, height=normal.height - 1).encode().hex())
+    with pytest.raises(ValueError, match="missing predecessor"):
+        replay.decode_bundle(heartbeat)
 
 
 def test_successor_must_be_first_height_and_deadline_live(heartbeat: dict) -> None:
@@ -189,6 +289,7 @@ def test_render_forces_full_verification_before_acceptance(heartbeat: dict) -> N
     assert "liveRefusal(env, cert2, SccpErrors.NothingToDo, null)" in rendered
     assert "deployWithInit(storage, deployer, REPLAY_VALUE)" in rendered
     assert "secrets: []" in rendered
+    assert rendered.count("profile: mainnetProfile()") == 2
     for forbidden in ("deployPinned(", "installPinned(", "setMinterStorage(", "seedCheckpoint(", "signCertificate("):
         assert forbidden not in rendered
     for cert in bundle.certificates:
@@ -216,6 +317,8 @@ def test_key_change_checks_new_keys_quorum_and_retained_generations(key_change: 
 
 
 def test_key_change_cannot_replace_boundary_signers_or_successor_root(key_change: dict) -> None:
+    with pytest.raises(ValueError, match="ambiguous"):
+        replay.decode_bundle({**key_change, "idle": {}})
     bad = copy.deepcopy(key_change)
     bad["certificates"][1]["committee"] = bad["transition"]["ordered_new_committee"]
     with pytest.raises(ValueError, match="retain original"):
@@ -341,6 +444,7 @@ def test_latch_render_requires_persistent_exact_state_and_refusal(latch_bundle: 
     assert rendered.count("get fun `test ") == 2
     assert decoded.latch.signature.hex() in rendered and decoded.latch.header[:109].hex() in rendered
     assert rendered.count("eventLatched(1,") == 1
+    assert "profile: mainnetProfile()" in replay.render_latch_test(decoded)
     assert "expected.equivocated = true;" in rendered and "expectedCommittee.untilMs = 0;" in rendered
     assert rendered.count("minterStorage(env).toCell().hash()).toEqual(expected.toCell().hash())") == 2
     assert "expectOutcome(later, SccpErrors.Equivocated)" in rendered

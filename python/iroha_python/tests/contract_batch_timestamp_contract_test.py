@@ -7,7 +7,11 @@ These checks do not qualify the native encoder, cryptography, or a live transact
 from __future__ import annotations
 
 import ast
+import hmac
+import math
+import re
 import sys
+import time
 import types
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,7 +59,7 @@ def boundary(monkeypatch):
     monkeypatch.setitem(sys.modules, crypto.__name__, crypto)
     signing_calls = []
     clock_calls = []
-    envelope = types.SimpleNamespace(hash="ab" * 32)
+    envelope = types.SimpleNamespace(hash="ab" * 32, signed_transaction_versioned=b"signed")
 
     def sign(*args, **kwargs):
         signing_calls.append((args, kwargs))
@@ -88,14 +92,22 @@ def boundary(monkeypatch):
     client_module = types.ModuleType(f"{PACKAGE}.client")
     client_module.__package__ = PACKAGE
     client_module.__dict__.update(
-        Mapping=Mapping, requests=requests,
+        Mapping=Mapping, requests=requests, math=math, time=time, hmac=hmac, re=re,
+        _PIPELINE_STATUS_KINDS=frozenset({"Applied"}),
+        _require_crypto=lambda: tx,
         _require_exact_non_empty_string=tx._require_exact_non_empty_string,
         _normalize_contract_call_metadata=lambda metadata, **kwargs: dict(metadata or {}),
-        _extract_pipeline_status_kind=lambda value: value["kind"],
     )
-    _load_source(client_module, "client.py", set(), {"ToriiClient": {
-        "_transaction_draft", "_submit_transaction_draft_result", "_sign_transaction_draft",
-        "call_contract_batch_and_wait", "_require_chain_discriminant",
+    _load_source(client_module, "torii_client_pipeline_status.py", {
+        "_validate_transaction_wait_options", "_extract_pipeline_status_kind",
+    })
+    _load_source(client_module, "client.py", {
+        "_wait_for_submitted_transaction", "_normalize_public_pipeline_status",
+        "_require_exact_pipeline_transaction_hash",
+    }, {"ToriiClient": {
+        "_transaction_draft", "_submit_transaction_draft_result", "_sign_transaction_draft", "_submission_waiter",
+        "call_contract_batch_and_wait", "_require_chain_discriminant", "submit_transaction_envelope_and_wait",
+        "submit_transaction_draft_and_wait", "build_and_submit_transaction",
     }})
     client = client_module.ToriiClient()
     client._chain_discriminant = 753
@@ -104,9 +116,21 @@ def boundary(monkeypatch):
     client._require_local_signing_context = lambda context: types.SimpleNamespace(network_id=network_id)
     client._envelope_hash_hex = lambda signed: signed.hash
     submissions = []
-    client.submit_transaction_envelope = lambda signed: submissions.append(signed) or {"accepted": True}
+    def submit(wire, expected_hash, *, return_pending_on_timeout=False):
+        assert wire == envelope.signed_transaction_versioned
+        assert expected_hash == envelope.hash
+        submissions.append(envelope)
+        return None
+
+    client._submit_signed_transaction = submit
     polls = []
-    client.wait_for_transaction_status = lambda hash_hex, **kwargs: polls.append(hash_hex) or {"kind": "Applied"}
+    def wait(hash_hex, **kwargs):
+        polls.append(hash_hex)
+        return {
+            "hash": hash_hex, "status": {"kind": "Applied", "block_height": 1},
+            "scope": "global", "resolved_from": "state",
+        }
+    client.wait_for_transaction_status = wait
     instruction = Instruction()
     binding = {"version": 1, "items": [{"index": 0, "kind": "instruction"}]}
     client.prepare_contract_call_batch = lambda entries: types.SimpleNamespace(
@@ -120,6 +144,32 @@ def boundary(monkeypatch):
         clock_calls=clock_calls, submissions=submissions, polls=polls, envelope=envelope,
         binding=binding, network_id=network_id,
     )
+
+
+@pytest.mark.parametrize("options", [
+    {"interval": float("nan")}, {"timeout": -1}, {"timeout": 0}, {"max_attempts": 0},
+    {"on_status": "callback"},
+])
+def test_invalid_wait_options_stop_before_signing_or_submitting(boundary, options):
+    with pytest.raises((TypeError, ValueError), match="wait_for_transaction_status"):
+        boundary.client.submit_transaction_draft_and_wait(
+            types.SimpleNamespace(sign=lambda key: pytest.fail("invalid wait reached signing")),
+            private_key=b"\x11" * 32, **options,
+        )
+    with pytest.raises((TypeError, ValueError), match="wait_for_transaction_status"):
+        boundary.client.build_and_submit_transaction(
+            boundary.network_id, "exact-account", b"\x11" * 32, fee_payment={}, **options,
+        )
+    with pytest.raises((TypeError, ValueError), match="wait_for_transaction_status"):
+        boundary.client.submit_transaction_envelope_and_wait(boundary.envelope, **options)
+    with pytest.raises((TypeError, ValueError), match="wait_for_transaction_status"):
+        boundary.client._submit_transaction_draft_result(
+            boundary.client._transaction_draft(authority="exact-account"),
+            private_key=b"\x11" * 32, **options,
+        )
+    assert boundary.signing_calls == []
+    assert boundary.submissions == []
+    assert boundary.polls == []
 
 
 @pytest.mark.parametrize("creation_time_ms", [None, 0, 1_725_000_000_123])

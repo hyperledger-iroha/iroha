@@ -1,8 +1,8 @@
-//! Native Darwin edge receiver inside the same authenticated host-request corridor.
+//! Native Linux edge receiver inside the same authenticated host-request corridor.
 //!
 //! Guest artifacts are never executed here. Native release files are prepared by
-//! the signed Mac producer and streamed uploads certify their exact public bytes.
-//! The persistent forwarding service remains owned by its original publisher.
+//! the signed Linux producer and streamed uploads certify their exact public bytes.
+//! Nginx reaches the four signed Torii sockets on this host over loopback.
 
 use super::super::{host_pair, native_edge_protocol as protocol, validate_lower_hex};
 use super::*;
@@ -32,24 +32,22 @@ pub(in crate::taira_public_reset) use adoption::{
 };
 
 /// The native OS account selects the guard; no inventory path or HOME value can do so.
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "linux")]
 #[allow(
     unsafe_code,
-    reason = "getpwuid_r is the native Darwin bounded account-home authority"
+    reason = "getpwuid_r is the native Linux bounded account-home authority"
 )]
 fn native_account() -> Result<(u32, u32, String, String)> {
+    // Linux getpwuid_r uses the seven-field passwd record from <pwd.h>.
     #[repr(C)]
     struct Passwd {
         name: *mut std::ffi::c_char,
         password: *mut std::ffi::c_char,
         uid: u32,
         gid: u32,
-        change: i64,
-        class: *mut std::ffi::c_char,
         gecos: *mut std::ffi::c_char,
         directory: *mut std::ffi::c_char,
         shell: *mut std::ffi::c_char,
-        expire: i64,
     }
     unsafe extern "C" {
         fn getpwuid_r(
@@ -94,23 +92,21 @@ fn native_account() -> Result<(u32, u32, String, String)> {
     if uid == 0
         || record.uid != uid
         || record.gid != rustix::process::getegid().as_raw()
-        || name.is_empty()
-        || !name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
-        })
-        || home != format!("/Users/{name}")
+        || record.gid == 0
+        || !host_pair::valid_edge_user(&name)
+        || home != format!("/home/{name}")
     {
         return Err(eyre!(
-            "native edge requires its canonical named Mac OS account"
+            "native edge requires its canonical named Linux account"
         ));
     }
     Ok((uid, record.gid, name, home))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_os = "linux"))]
 fn native_account() -> Result<(u32, u32, String, String)> {
     Err(eyre!(
-        "native edge custody requires the Darwin OS account authority"
+        "native edge custody requires the Linux OS account authority"
     ))
 }
 
@@ -142,8 +138,8 @@ const SOURCES: [(&str, &[u8]); 4] = [
         include_bytes!("../../../scripts/taira_native_nginx_apply.py"),
     ),
     (
-        "taira_native_validator_forwarding.py",
-        include_bytes!("../../../scripts/taira_native_validator_forwarding.py"),
+        "taira_native_validator_routes.py",
+        include_bytes!("../../../scripts/taira_native_validator_routes.py"),
     ),
     (
         "taira_native_edge_completion.py",
@@ -155,7 +151,7 @@ root, action, input_fd = sys.argv[1], sys.argv[2], int(sys.argv[3])
 runtime, runtime_fd = json.loads(sys.argv[4]), int(sys.argv[5])
 if list(sys.version_info[:3]) != runtime['version'] or sys.version_info[:2] < (3,11):
     raise RuntimeError('native_python_version_changed')
-names = ('taira_native_nginx_check','taira_native_nginx_apply','taira_native_validator_forwarding','taira_native_edge_completion')
+names = ('taira_native_nginx_check','taira_native_nginx_apply','taira_native_validator_routes','taira_native_edge_completion')
 for name, raw_fd in zip(names, sys.argv[6:], strict=True):
     fd = int(raw_fd)
     source = os.pread(fd, 1048577, 0)
@@ -167,7 +163,7 @@ for name, raw_fd in zip(names, sys.argv[6:], strict=True):
 native = sys.modules['taira_native_edge_completion']
 image = runtime['executable']
 def verify_runtime():
-    if sys.platform != 'darwin' or native.kernel_executable_path(os.getpid()) != image['file']['path']:
+    if sys.platform != 'linux' or native.kernel_executable_path(os.getpid(), runtime_fd) != image['file']['path']:
         raise RuntimeError('native_python_image_changed')
     if native.identity(os.fstat(runtime_fd)) != image['file']['identity'] or native.identity(os.stat(image['file']['path'], follow_symlinks=False)) != image['file']['identity']:
         raise RuntimeError('native_python_identity_changed')
@@ -213,7 +209,7 @@ elif action == 'validate-owner-inputs':
     if result.get('exit_code') != 0 or result.get('validation_files_removed') is not True:
         raise RuntimeError('native_owner_inputs_refused')
     result = {}
-elif action == 'forwarding': result = sys.modules['taira_native_validator_forwarding'].inspect_mac_forwarding(request['plan'], request['identity_receipt'])
+elif action == 'routes': result = sys.modules['taira_native_validator_routes'].check_routes(request)
 elif action == 'complete': result = sys.modules['taira_native_edge_completion'].complete(request)
 elif action == 'adopt': result = sys.modules['taira_native_edge_completion'].adopt(request)
 else: raise RuntimeError('native_action')
@@ -883,7 +879,7 @@ pub(super) fn dispatch(
     body: &mut impl Read,
 ) -> Result<HostReceiptV1> {
     let HostTarget::Edge(edge) = &admitted.target else {
-        return Err(eyre!("native edge dispatcher requires the Mac role"));
+        return Err(eyre!("native edge dispatcher requires the edge role"));
     };
     admit_native_platform(admitted)?;
     edge.native_capability.validate(&admitted.inventory.hosts)?;
@@ -895,7 +891,7 @@ pub(super) fn dispatch(
             false,
             0,
             0,
-            "native Darwin custody and prepared artifact preflight",
+            "native Linux custody and prepared artifact preflight",
         ));
     }
     if !matches!(
@@ -909,7 +905,7 @@ pub(super) fn dispatch(
             | HostAction::Cleanup
     ) {
         return Err(eyre!(
-            "the native Mac edge cannot execute a Linux validator action"
+            "the native Linux edge cannot execute a Linux validator action"
         ));
     }
     let mut operation = NativeOperation::acquire(admitted)?;
@@ -963,12 +959,12 @@ pub(super) fn dispatch(
 
 fn admit_native_platform(admitted: &HostAdmission) -> Result<()> {
     let native = &admitted.inventory.hosts.native_edge;
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64"))
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
         || rustix::process::geteuid().as_raw() != native.owner_uid
         || rustix::process::getegid().as_raw() != native.owner_gid
     {
         return Err(eyre!(
-            "native edge requires its actual Darwin/AArch64 named owner"
+            "native edge requires its actual Linux/x86_64 named owner"
         ));
     }
     if std::env::current_exe()? != Path::new(&native.dispatcher_path)
@@ -986,7 +982,7 @@ fn admit_native_platform(admitted: &HostAdmission) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 /// Native captures use the same retained interpreter and four-source capsule as effects.
 pub(in crate::taira_public_reset) fn inspect_native_owner_inputs(
     host: &host_pair::ResetHostV1,
@@ -1025,7 +1021,7 @@ fn verify_native_artifacts(edge: &EdgeV1) -> Result<()> {
             || selected.target != host_pair::NATIVE_EDGE_TARGET
         {
             return Err(eyre!(
-                "native prepared artifact differs from the signed Darwin closure"
+                "native prepared artifact differs from the signed Linux closure"
             ));
         }
     }
@@ -1098,8 +1094,8 @@ fn admit_apply_plan(plan: &json::Value, edge: &EdgeV1) -> Result<()> {
         .ok_or_else(|| eyre!("native destination lacks its basename"))?;
     if plan.get("schema").and_then(json::Value::as_str)
         != Some("iroha.taira.native-nginx-apply.plan.v1")
-        || plan.get("provider").and_then(json::Value::as_str) != Some("macstadium-dublin")
-        || plan.get("host_kind").and_then(json::Value::as_str) != Some("macos")
+        || plan.get("provider").and_then(json::Value::as_str) != Some("ovh")
+        || plan.get("host_kind").and_then(json::Value::as_str) != Some("linux")
         || candidate.get("path").and_then(json::Value::as_str)
             != Some(selected.remote_path.as_str())
         || candidate.get("sha256").and_then(json::Value::as_str) != Some(selected.sha256.as_str())
@@ -1470,7 +1466,7 @@ fn admit_owned_journal_successor(
 
 fn verify_ready(
     admitted: &HostAdmission,
-    edge: &EdgeV1,
+    _edge: &EdgeV1,
     capsule: &NativeCapsule,
     operation: &mut NativeOperation,
 ) -> Result<()> {
@@ -1498,40 +1494,33 @@ fn verify_ready(
         admitted.action_deadline,
     )?;
     operation.revalidate()?;
-    let mut plan_pin = PublicPin::expected(&edge.native_capability.forwarding_plan, true)?;
-    let plan = plan_pin.bytes(MAX_PLAN)?;
-    let mut identity_pin =
-        PublicPin::expected(&edge.native_capability.forwarding_identity_receipt, true)?;
-    let identity = identity_pin.bytes(MAX_PLAN)?;
-    let request = norito::json!({ "plan": (json::from_slice::<json::Value>(&plan)?), "identity_receipt": (json::from_slice::<json::Value>(&identity)?) });
-    let forwarding = capsule.run(
+    // The edge runs on the validator machine. Probe only the signed loopback
+    // origins, while the same owner locks and the pinned publication are held.
+    let origins = admitted
+        .inventory
+        .validator_clients
+        .iter()
+        .map(|client| client.probe_origin.as_str())
+        .collect::<Vec<_>>();
+    for origin in &origins {
+        super::super::validate_candidate_probe_origin(origin)?;
+    }
+    let request =
+        norito::json!({"origins": origins, "commit": (&admitted.inventory.revision.commit)});
+    let routes = capsule.run(
         &operation.root,
-        "forwarding",
+        "routes",
         json::to_json(&request)?.as_bytes(),
-        &[
-            &operation.lock,
-            &operation.host_lock,
-            plan_pin.retained.file(),
-            identity_pin.retained.file(),
-        ],
+        &[&operation.lock, &operation.host_lock],
         admitted.action_deadline,
     )?;
-    plan_pin.revalidate()?;
-    identity_pin.revalidate()?;
-    operation.revalidate()?;
-    let forwarding: json::Value = json::from_slice(&forwarding)?;
-    let journal: NativePublicFileV1 =
-        json::from_slice(
-            json::to_json(forwarding.get("journal").ok_or_else(|| {
-                eyre!("native forwarding inspection lacks its retained journal")
-            })?)?
-            .as_bytes(),
-        )?;
-    if journal != edge.native_capability.incumbent.claims.forwarding_journal {
+    let observed = json::from_slice::<Vec<String>>(&routes)?;
+    if observed != origins {
         return Err(eyre!(
-            "native forwarding inspection changed its signed incumbent journal"
+            "edge readiness differs from the signed OVH validator routes"
         ));
     }
+    operation.revalidate()?;
     operation.commit(
         admitted,
         "edge_ready_unqualified",
@@ -1908,22 +1897,6 @@ fn completion_packet(
         protocol::NativeFenceCustodyV1::Present { reference: next()? }
     };
     let native = &admitted.inventory.hosts.native_edge;
-    let started = run_host_command(
-        "/bin/ps",
-        &["-p", &std::process::id().to_string(), "-o", "lstart="],
-        admitted.action_deadline,
-    )?;
-    let started = canonical_parent_start(&started)?;
-    if started.len() < 20
-        || started.len() > 32
-        || !started
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b' '))
-    {
-        return Err(eyre!(
-            "native parent start identity is outside its exact public form"
-        ));
-    }
     Ok(protocol::NativeCompletionAdmissionV1 {
         schema: protocol::ADMISSION_SCHEMA.into(),
         action: match action {
@@ -1944,7 +1917,8 @@ fn completion_packet(
         parent: protocol::NativeParentV1 {
             pid: std::process::id(),
             uid: native.owner_uid,
-            started,
+            start_ticks: native_parent_start_ticks()?,
+            boot_id: host_boot_id()?,
             executable,
         },
         host_lock: protocol::NativeRetainedLockV1 {
@@ -2273,27 +2247,33 @@ fn complete(
     Ok(())
 }
 
-fn canonical_parent_start(bytes: &[u8]) -> Result<String> {
-    if bytes.len() > 64 {
-        return Err(eyre!(
-            "native parent start identity exceeds its fixed native extent"
-        ));
+fn native_parent_start_ticks() -> Result<u64> {
+    let mut bytes = Vec::new();
+    File::open("/proc/self/stat")?
+        .take(4097)
+        .read_to_end(&mut bytes)?;
+    parse_parent_start_ticks(&bytes, std::process::id())
+}
+
+fn parse_parent_start_ticks(bytes: &[u8], pid: u32) -> Result<u64> {
+    // proc_pid_stat(5) field 2 can contain spaces and closing parentheses.
+    // Read the suffix after its final delimiter, starting at field 3.
+    if bytes.len() > 4096 || !bytes.starts_with(format!("{pid} (").as_bytes()) {
+        return Err(eyre!("native parent stat has the wrong PID or extent"));
     }
-    let value = std::str::from_utf8(bytes)?
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if value.len() < 20
-        || value.len() > 32
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b' '))
-    {
-        return Err(eyre!(
-            "native parent start identity is outside its exact public form"
-        ));
-    }
-    Ok(value)
+    let close = bytes
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .ok_or_else(|| eyre!("native parent stat lacks its command terminator"))?;
+    let suffix = bytes[close + 1..]
+        .strip_prefix(b" ")
+        .ok_or_else(|| eyre!("malformed native parent stat"))?;
+    std::str::from_utf8(suffix)?
+        .split_ascii_whitespace()
+        .nth(19)
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ticks| *ticks != 0)
+        .ok_or_else(|| eyre!("native parent stat lacks its positive start time"))
 }
 
 #[cfg(test)]
@@ -2301,13 +2281,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_parent_start_uses_the_maintained_single_digit_day_wire() {
+    fn native_parent_ticks_require_the_kernel_pid_and_exact_start_field() {
+        let stat = format!("15 (nginx) worker) S {}123456 0\n", "1 ".repeat(18));
         assert_eq!(
-            canonical_parent_start(b"  Sun Oct  4 20:03:58 2026\n").unwrap(),
-            "Sun Oct 4 20:03:58 2026"
+            parse_parent_start_ticks(stat.as_bytes(), 15).unwrap(),
+            123456
         );
-        assert!(canonical_parent_start(b"Sun Oct 4 20:03:58 2026;evil").is_err());
-        assert!(canonical_parent_start(&[b' '; 65]).is_err());
+        assert!(parse_parent_start_ticks(stat.as_bytes(), 16).is_err());
+        assert!(parse_parent_start_ticks(b"15 (truncated) R 1 2", 15).is_err());
+        assert!(parse_parent_start_ticks(&[0; 4097], 15).is_err());
+        #[cfg(target_os = "linux")]
+        assert!(native_parent_start_ticks().unwrap() > 0);
     }
 
     #[test]
@@ -2447,7 +2431,7 @@ mod tests {
             .owned_publication;
         let mut plan = protocol::NativeNginxCompletionPlanV1 {
             schema: "iroha.taira.public-reset.native-nginx-completion-plan.v1".into(),
-            nginx: norito::json!({"schema":"iroha.taira.native-nginx-apply.plan.v1","provider":"macstadium-dublin","host_kind":"macos","operation_id":(&incumbent.operation_id),"publication":{"kind":"reconcile","prior":{"operation_id":(&incumbent.operation_id)}}}),
+            nginx: norito::json!({"schema":"iroha.taira.native-nginx-apply.plan.v1","provider":"ovh","host_kind":"linux","operation_id":(&incumbent.operation_id),"publication":{"kind":"reconcile","prior":{"operation_id":(&incumbent.operation_id)}}}),
             publication_effect: protocol::NativePublicationEffectV1::NotRequested {
                 intended_operation_id: "b".repeat(32),
                 incumbent,
@@ -2476,8 +2460,8 @@ mod tests {
         let destination = Path::new(&edge.nginx_config);
         let plan = norito::json!({
             "schema": "iroha.taira.native-nginx-apply.plan.v1",
-            "provider": "macstadium-dublin",
-            "host_kind": "macos",
+            "provider": "ovh",
+            "host_kind": "linux",
             "operation_id": ("a".repeat(32)),
             "candidate": {
                 "path": (&selected.remote_path),

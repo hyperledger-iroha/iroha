@@ -192,7 +192,33 @@ pub(super) fn commit<T, E>(
     let result = work();
     let flushed = Commit::flush();
     drop(commit);
+    // A partial write can leave earlier publications with uncertain durability.
+    // Notify their owner even when the caller will receive the work error.
+    let flushed = flushed.map_err(flush_error);
     let value = result?;
-    flushed.map_err(flush_error)?;
+    flushed?;
     Ok(value)
+}
+
+#[test]
+fn failed_work_still_reports_a_failed_flush_to_the_store() {
+    let mut poisoned = false;
+    let result = commit(
+        || {
+            // A pipe cannot be flushed with F_FULLFSYNC. Supply it at the flush
+            // boundary so the failure is independent of the host filesystem.
+            let (reader, _writer) = io::pipe().unwrap();
+            let fd = std::os::fd::OwnedFd::from(reader);
+            COMMIT.with_borrow_mut(|devices| {
+                devices.as_mut().unwrap().insert(0, File::from(fd));
+            });
+            Err::<(), _>("write failed")
+        },
+        |_| {
+            poisoned = true;
+            "flush failed"
+        },
+    );
+    assert_eq!(result, Err("write failed"));
+    assert!(poisoned);
 }

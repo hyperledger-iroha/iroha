@@ -52,9 +52,8 @@ fn native_amx_unrelated_begin_cannot_create_bank_debit_consent() {
         ),
         Quantity::from(1_000_u32),
     );
-    // This is precisely the service's current action: it signs the independently
-    // authenticated Begin's arbitrary requested terms using its configured bank key.
-    // There has been no local owner-issued, exact-intent permission transaction.
+    // Bypass the service's pre-signing check to exercise the independent execution
+    // gate. Even a valid bank signature cannot replace the owner's direct approval.
     let (_, instruction) = intent.into_parts();
     let relay = roots.participants[0].sign(&payer(), [instruction], 3_999);
     let outcomes = roots.participants[0].commit_at(4_000, vec![relay]);
@@ -75,6 +74,53 @@ fn native_amx_unrelated_begin_cannot_create_bank_debit_consent() {
         "unapproved principal remains with the original bank payer",
     );
     assert_eq!(roots.global.height(), final_source_height);
+}
+
+#[test]
+fn native_amx_owner_grant_rejects_recertified_changed_terms_before_escrow() {
+    let mut roots = Roots::new();
+    let original = roots.transaction(100, 0xD9);
+    let relay = account(&receiver());
+    roots.approve(0, &original, relay, 2_200);
+
+    // The local debit stays identical. Each changed request has a genuine Begin
+    // proof of its own, so rejection cannot be attributed to a mismatched proof.
+    let mut other_leg = original.clone();
+    other_leg.legs[1] = roots.transaction(101, 0xD9).legs.pop().unwrap();
+    let mut height = original.clone();
+    height.deadline -= 1;
+    let mut expiry = original.clone();
+    expiry.expires_at_ms -= 1;
+    for (transaction, expected) in [
+        (other_leg, false),
+        (height, false),
+        (expiry, false),
+        (original.clone(), true),
+    ] {
+        assert_eq!(transaction.leg(FIRST), original.leg(FIRST));
+        let id = transaction.id().unwrap();
+        assert_eq!(id == original.id().unwrap(), expected);
+        let time = 3_000 + roots.global.height() * 100;
+        let request = roots.global.sign(
+            &global_config().genesis_key,
+            [BeginAmxV1 { transaction }.into()],
+            time - 1,
+        );
+        assert_eq!(roots.global.commit_at(time, vec![request]), vec![true]);
+        let (_, prepare) = {
+            let view = roots.global.state().view();
+            let mut read = begin_amx_relay(&view, roots.global.height(), id, FIRST).unwrap();
+            read.complete().unwrap().into_parts()
+        };
+        let bank = &mut roots.participants[0];
+        let carrier = bank.sign(&receiver(), [prepare], time);
+        assert_eq!(bank.commit_at(time + 1, vec![carrier]), vec![expected]);
+        assert_eq!(native(bank).escrows.len(), usize::from(expected));
+        assert_eq!(
+            balance(bank, FIRST, principal(), account(&payer())),
+            Quantity::from(if expected { 900_u32 } else { 1_000_u32 }),
+        );
+    }
 }
 
 #[test]

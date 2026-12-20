@@ -19,8 +19,6 @@ mod adaptive_rows_neg;
 mod adaptive_telemetry;
 #[path = "../adaptive_telemetry_json.rs"]
 mod adaptive_telemetry_json;
-#[path = "../allocations.rs"]
-mod allocations;
 #[path = "../aos_ncb_more_golden.rs"]
 mod aos_ncb_more_golden;
 #[path = "../aos_trailing_bytes.rs"]

@@ -67,10 +67,12 @@ def registrationDelta (s : State) (l : Ledger) (auth : Authz) (a : AccountId)
   | some p => check (p.publicKey == x.peer && p.id.1 == roleFor x.key.1 && p.expiry.isNone && p.live h)
   | none => peerRegistered s x.key.1 x.peer h
   check (x.amount > 0)
-  let m ← s.monetary.read
-  check (x.amount >= m.minimum)
+  let _ ← delegationTerms s x.metadata
   let m ← s.monetary.read
   networkAsset s l m.asset
+  if x.key.1 == 0 then check (x.amount >= (← admissionPolicy s).minSelf)
+  let m ← s.monetary.read
+  check (x.amount >= m.minimum)
   let sp ← get (l.spec m.asset)
   check (sp.admits x.amount) .spec
   registrationRows s x
@@ -98,7 +100,7 @@ def publishRegistration (s : State) (x : Registration) (ca : Option CandidateAdm
   let rows := ((x.key,r.validator)::(s.validators.filter (·.1 != x.key))).mergeSort
     fun (k,_) (j,_) => k.1 < j.1 || (k.1 == j.1 && k.2.id <= j.2.id)
   let k : ShareKey := (x.key.1,x.key.2,x.stakeAccount)
-  publishPeer (storeShare {s with validators := rows} k ⟨k,x.amount,[],0⟩) ca
+  publishPeer (storeShare {s with validators := rows} k ⟨k,x.amount,[],0,[(r.validator.activation,x.amount)]⟩) ca
 
 def registerWith (a : AccountId) (x : Registration) (ca : Option CandidateAdmission) : Prog State Unit := do
   common x.key.1
@@ -147,6 +149,9 @@ theorem registerValidator_conservation (a x) {w v : World State}
 isi "iroha.instruction.v1::staking::RegisterPublicLaneValidator" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/staking.rs::impl Execute for RegisterPublicLaneValidator",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn register_public_lane_validator(",
+    "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_registration_minimum(",
+    "crates/iroha_core/src/smartcontracts/isi/staking_delegation.rs::pub(super) fn admission_policy(",
+    "crates/iroha_data_model/src/nexus/staking/delegation.rs::pub fn read(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn ensure_peer_binding_authority(",
     "crates/iroha_core/src/smartcontracts/isi/staking.rs::fn scheduled_validator_eligibility_height(",
     "crates/iroha_core/src/validation_fee_rewards/exposure.rs::pub fn ensure_validator_capacity(",

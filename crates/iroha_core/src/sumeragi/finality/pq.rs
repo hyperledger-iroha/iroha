@@ -403,14 +403,13 @@ fn current_proof(
     ready: &dyn Fn() -> bool,
 ) -> Result<SumeragiFinalityProof> {
     use iroha_data_model::sumeragi_finality::pq::{TAIRA_CHAIN_ID_V1, TAIRA_NETWORK_ID_V1};
-    if !verifier.uses_taira_archive(2) {
+    let Some(encoding) = verifier.taira_encoding_boundary() else {
         return original_proof(view, target, height, ready);
-    }
+    };
     if view.network_id().as_bytes() != &TAIRA_NETWORK_ID_V1
         || view.chain_id().as_ref() != TAIRA_CHAIN_ID_V1
-        || verifier
-            .taira_activation_height()
-            .is_none_or(|cut| height < cut)
+        || view.kura().taira_encoding_boundary() != Some(encoding)
+        || height <= encoding.last_archived
         || verifier
             .authenticated_height()
             .and_then(|h| h.checked_add(1))

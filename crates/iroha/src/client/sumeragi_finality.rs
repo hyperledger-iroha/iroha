@@ -3,6 +3,39 @@
 const SUMERAGI_FINALITY_RESPONSE_MAX_BYTES: usize =
     2 * iroha_data_model::sumeragi_finality::MAX_FINALITY_BLOCK_BYTES + 4 * 1024 * 1024;
 
+// Advance only a private candidate. Both payment observers keep the cursor
+// unpublished until durable custody accepts this exact checkpoint. A fresh
+// successor supplies both results from its own authenticated graph. A same-height
+// replacement must verify its own certificate. An enclosing decoder keeps both
+// original verification passes, including cumulative charges and refusals.
+fn verify_and_checkpoint(
+    candidate: &mut iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier,
+    proof: iroha_data_model::sumeragi_finality::SumeragiFinalityProof,
+) -> Result<
+    (
+        iroha_data_model::sumeragi_finality::VerifiedSumeragiBlock,
+        SumeragiFinalityCheckpoint,
+    ),
+    iroha_data_model::sumeragi_finality::FinalityReadError,
+> {
+    let retained = candidate.authenticated_height() == Some(proof.height());
+    if retained || norito::core::decode_limits_active() {
+        let block = if retained {
+            candidate.verify_retained_decision(&proof)?
+        } else {
+            candidate.verify(&proof)?
+        };
+        return Ok((block, candidate.export_checkpoint(&proof)?));
+    }
+
+    let witness = candidate.verify_checkpoint_witness(&proof)?;
+    drop(proof);
+    // Export must borrow this witness's original proof while it is alive.
+    // The verifier retains only a weak reference, so the graph can move out.
+    let checkpoint = candidate.export_checkpoint(witness.proof())?;
+    Ok((Arc::unwrap_or_clone(witness).into_verified(), checkpoint))
+}
+
 /// Torii returned its explicit 503 for a provider discovery proof at the requested height.
 #[derive(Clone, Copy, Debug, thiserror::Error)]
 #[error("current certified provider discovery is unavailable")]

@@ -330,7 +330,7 @@ fn native_binding_raw_capture_allocator_refusal_preserves_original_cause_and_pre
         let (result, refused) =
             crate::test_allocations::refuse_layout_occurrence_during(layout, 0, || {
                 invocation.read(
-                    Some((&path, &bytes)),
+                    Some((path.as_ref(), &bytes)),
                     &value.asset_definition_id,
                     &value.account_id,
                     &pool,
@@ -397,7 +397,7 @@ fn native_binding_finish_notifies_original_pool_only_after_bank_unlock() {
         .unwrap();
     let first = original.run(&pool).unwrap().transaction();
     let refused = first.read(
-        Some((&path, &bytes)),
+        Some((path.as_ref(), &bytes)),
         &value.asset_definition_id,
         &value.account_id,
         &pool,
@@ -444,7 +444,7 @@ fn native_binding_finish_notifies_original_pool_only_after_bank_unlock() {
     assert_eq!(
         retry
             .read(
-                Some((&path, &bytes)),
+                Some((path.as_ref(), &bytes)),
                 &value.asset_definition_id,
                 &value.account_id,
                 &pool,
@@ -509,7 +509,7 @@ fn captured_binding_preparation_completes_after_release_and_requires_the_actual_
         .unwrap();
     let first = original.run(&pool).unwrap().transaction();
     let Err(ExecutionAttemptError::Deferred(_)) = first.read(
-        Some((&path, &bytes)),
+        Some((path.as_ref(), &bytes)),
         &value.asset_definition_id,
         &value.account_id,
         &pool,
@@ -568,7 +568,7 @@ fn captured_binding_preparation_completes_after_release_and_requires_the_actual_
     assert_eq!(
         fresh
             .read(
-                Some((&path, &bytes)),
+                Some((path.as_ref(), &bytes)),
                 &value.asset_definition_id,
                 &value.account_id,
                 &pool
@@ -592,7 +592,7 @@ fn captured_binding_rejection_waits_for_the_matching_authoritative_row() {
     let first = original.run(&pool).unwrap().transaction();
     assert!(matches!(
         first.read(
-            Some((&path, &bytes)),
+            Some((path.as_ref(), &bytes)),
             &value.asset_definition_id,
             &value.account_id,
             &pool
@@ -632,7 +632,7 @@ fn captured_binding_rejection_waits_for_the_matching_authoritative_row() {
     let fresh = original.run(&pool).unwrap().transaction();
     assert!(matches!(
         fresh.read(
-            Some((&path, &bytes)),
+            Some((path.as_ref(), &bytes)),
             &value.asset_definition_id,
             &value.account_id,
             &pool
@@ -680,7 +680,7 @@ fn original_binding_capture_and_append_admission_survive_before_world_replay() {
         if stage == 2 {
             invocation
                 .read(
-                    Some((&path, &bytes)),
+                    Some((path.as_ref(), &bytes)),
                     &value.asset_definition_id,
                     &value.account_id,
                     &pool,
@@ -692,7 +692,7 @@ fn original_binding_capture_and_append_admission_survive_before_world_replay() {
             .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes() - available)
             .unwrap();
         let Err(ExecutionAttemptError::Deferred(_)) = invocation.read(
-            Some((&path, &bytes)),
+            Some((path.as_ref(), &bytes)),
             &value.asset_definition_id,
             &value.account_id,
             &pool,
@@ -732,7 +732,7 @@ fn original_binding_capture_and_append_admission_survive_before_world_replay() {
             assert_eq!(
                 invocation
                     .read(
-                        Some((&path, &bytes)),
+                        Some((path.as_ref(), &bytes)),
                         &value.asset_definition_id,
                         &value.account_id,
                         &pool

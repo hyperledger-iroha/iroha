@@ -11,10 +11,20 @@ verifier can authenticate the result but cannot establish its hiding properties.
 
 The mobile Poseidon2 permutation uses the gate implementation's deferred
 Goldilocks reductions for the linear layers. It combines seven sets of
-external round constants with the preceding matrix outputs. A row has
+external round constants with the preceding external matrix outputs.
+On AArch64 the remaining set enters the final internal mix. A row has
 weight seven, and each combined output uses four rows plus one constant.
 The bound of 29 times the largest 64-bit word fits the 96-bit reduction.
-The internal linear layer still uses the full 128-bit reduction.
+In the AArch64 S-box and internal mix the staged backend reduces 128-bit
+products using the Goldilocks identity B² = B − 1 with B = 2³². For
+a high word a + B b, the correction to the low word is B a − a − b.
+Carry and borrow are combined before a single correction by B − 1. The
+internal matrix diagonal is loaded outside the round loop. On AArch64 the
+last initial matrix multiplication adds the first internal constant.
+Each following internal mix adds the next round's constants before the
+128-bit reduction. Summing the other 11 lanes can proceed independently
+of the lane-zero S-box. Other targets use the pinned scalar S-box and
+internal mix.
 Constants, rounds, sponge modes and leaf lengths stay fixed. The staged tests compare every output
 lane to the pinned permutation, including noncanonical state words, then
 compare salted leaves and parents. The host verifier uses the stock backend.
@@ -274,8 +284,8 @@ For sorted distinct leaves of a height `h` binary tree the first path
 costs `h` siblings. Each next leaf sharing `p` high bits with its
 predecessor replaces one sibling with `h - p - 1` siblings. This applies
 to three height-21 trees and one each at heights 17 and 13. The tail is
-reconstructed. A singular interpolation matrix can still require eight
-more extension values independently of this score. The stock verifier
+reconstructed from exactly 128 points including the prior fold outputs.
+The stock verifier
 derives the actual queries and checks the complete proof. It enforces
 neither the search nor its extra filters. Report these measurements
 separately from ordinary prover timings and sizes.
@@ -355,7 +365,7 @@ be assumed to cover two sets of openings on the same witness. No extra
 claims, witness values or proof bytes from this diagnostic leave memory.
 Only counts and timings are reported.
 
-## Direct masked opening on the monetary circuit
+## Batched opening on the monetary circuit
 
 The optional `--direct-study` build measures a terminal proof with no FRI
 rounds. It is incompatible with the two other studies. The regular payment
@@ -371,90 +381,156 @@ python3 -B mobile.py "$OUT/direct" --direct-study
   cd "$OUT/direct/wallet"
   export CARGO_TARGET_DIR="$OUT/direct-target"
   cargo test --locked --release --lib -- --nocapture
+  cargo test --locked --release --lib prove_and_verify_batched_opening_in_circuit -- --ignored --nocapture
   cargo ndk -t arm64-v8a --platform 26 build --release --locked --bin kagemusha-pq-recursive
 )
 ```
 
 Use the same strip and USB procedure above with the separate executable
 and an unused output directory. Use only fresh test identities. Each
-`direct role=` line measures an in-memory Norito frame signed with a new
+`batched role=` line measures an in-memory Norito frame signed with a new
 ML-DSA-65 test key outside the grant. The verifier reconstructs the statement
 from the original request or the actual cyclic payment. It uses only the
 decoded frame and local verification parameters for the proof check. The
 measurement also requires the cyclic reader to reject the direct proof.
-The cyclic reader rejects it at its length bound, before circuit verification.
 A failed diagnostic stops the staged transfer. Only the standard records
-are exported. Timings for the surrounding wallet
-stages include two provers plus negative checks and cannot qualify latency.
+are exported. Timings for the surrounding wallet stages include two provers plus negative checks and cannot qualify latency.
 The `send_us` field covers fresh PLONK generation, direct opening, signing
-and packing for that role. It excludes witness assignment, authorization
-and key generation. The `verify_us` field covers frame decoding, signature
+and packing for that role. It includes witness generators inside the prover
+and excludes the initial input assignment, authorization and key generation.
+The separate algebra check is excluded from both
+opening and generation times. The `verify_us` field covers frame decoding, signature
 verification and the native proof check.
 
-### Protocol under test
+### Batched hiding commitment experiment
 
-For the pinned 32,768-row circuit, commit the 53 wires, 10 permutation
-columns and 16 quotient chunks in their original challenge order. Retain
-all 79 evaluations at z and the two shifted Z evaluations. The verifier
-replays the challenges, evaluates the fixed columns from its pinned setup
-and checks both PLONK quotient identities. No public column is supplied
-by the sender.
+The [prover split](direct-backend.patch) keeps the original polynomials
+for PLONK arithmetic. Only the separate measurement commits masked
+columns. Both sides use the same [transcript](direct/plonk.rs) and
+reconstruct fixed columns from the approved verifier. No masked material
+is needed to verify the ordinary exported proofs.
 
-For shift s, write each committed column as
-`f(X) = sum_r X^r p_r(X^4 / s^3)` for r from 0 through 3.
-Every p has at most 8,192 coefficients. Before drawing any batching weights,
-commit the two base-field components of a fresh random extension polynomial
-M of that length in a fourth salted tree. The signed response includes the
-coefficients of a single polynomial Q. It is the sum of M, an independently
-weighted sum of all p, and one independently weighted term for each claim
-`f(a) = y`. Each such term before weighting is
+Let N = 32,768, g be the Nth root of unity used for the shift and t = 68.
+Commit to 53 wire columns, ten product columns, and 16 quotient columns in
+that order, preserving the intervening challenges. Each [source](direct/source.rs)
+is B_j = f_j + X^N r_j, where r_j has t independently sampled base-field
+coefficients. The third commitment includes two extra columns encoding
 
 ```text
-(sum_r a^r p_r(T) - y) / (T - a^4 / s^3)
+M = L + X^N V,      length(L) = N − 1,    length(V) = t − 1.
 ```
 
-The prover checks the remainder. The verifier rejects base-field division
-points. After absorbing Q, draw 64 indices and open each distinct quartet
-once, in sorted order. The four rows at u, -u, iu and -iu recover the
-values of p at `T = u^4 / s^3`. The verifier checks the identity there
-and authenticates the quartets and mask against four distinct roots.
-The product and quotient salts derive from the wire salt at that position.
-Each tree transmits only the siblings outside the queried subtree.
-All field words are canonical little-endian Goldilocks values. The fixed
-`KPDIR001` transcript contains four roots and 81 extension claims. The
-opening contains Q, then 338 words per distinct query, then the four
-bottom-up Merkle frontiers in commitment order.
+L and V are independent random quadratic-extension polynomials. The
+coefficient at N − 1 of M is zero. Pad to 2N for the FFT. All three
+salted commitments use the same shifted domain of size 2^21. The
+[striped prover](striped.rs) stores one subtree root per quartet and
+recomputes bottom siblings when opening rows.
 
-This is a size and implementation experiment. The 64 draws have no assigned
-security level. The response mask and original blinding schedule require
-a joint hiding analysis for these disclosures. Proximity, Fiat–Shamir
-soundness and a cyclic verifier for this format remain open. Never export
-the direct transcript or use it to authorize a transfer.
+Absorb the three roots in their PLONK phases. At the resulting extension
+point z, restore the leading evaluation of each eight-term PLONK
+quotient group and check both identities. Absorb the full 79 local
+claims, two claims on the same Z columns at gz and all public evaluations
+at z in constants-then-sigmas order. Draw one extension weight per claim
+in that order. Let A and C be the weighted sums of the original local
+and shifted columns, a and c the corresponding sums of their tails. A
+includes public columns with zero tails. Both sides combine those
+columns locally from the pinned public oracle. Write y and w for the
+weighted claimed evaluations at z and gz.
 
-### Size check before another split
+The [batch reduction](direct/projection.rs) computes a single low quotient
+T and a high correction H. Here u = X − z and v = X − gz.
 
-For this family of encodings let R be the number of residue classes, N the
-trace length, and q the number of distinct cosets opened. With the entire
-masked response sent at quadratic-extension width, and one base-field word
-per residue of each of 79 private columns at each coset, the payload costs
-at least `16 ceil(N / R) + 8 q R × 79` bytes. This omits the signature,
-headers, salts, mask rows and authentication. Even allowing splits that
-the power-of-two domain cannot realize gives the following minima.
-
-```python
-n = 32768
-for q in [1, 22, 64]:
-    print(q, min((16 * ((n+r-1)//r) + 8*q*r*79, r) for r in range(1, n+1)))
+```text
+T = L + (A − y) / u + (C − w) / v
+H = uv V + v a + u c
 ```
 
-One coset costs at least 36,408 bytes at R = 29 in this relaxation.
-For 64 distinct cosets the minimum is 292,864 bytes at R = 4.
-This calculation only applies when sending both the full response and
-the sampled residue values. A new protocol must change one of those costs.
+Both divisions of the low coefficients must have zero remainder. T has
+length N − 1, padded with one zero. H has length t + 1. The receiver
+recovers M(x) from the sampled sums A' and C', the correction H and the
+component evaluation T(x), with u and v evaluated at x.
 
-Repeated draws are collapsed to a local sorted set *before* collecting
-paths. There is no peer-supplied position list. This implementation calls
-the striped backend's single-row API for each member of a quartet. The
-backend recomputes the quartet on each call, so the measured opening time
-includes that work. Coalescing those calls could reduce prover time without
-changing the bytes or the gate counts.
+```text
+uv (T(x) − M(x)) + x^N H(x) = v (A'(x) − y) + u (C'(x) − w).
+```
+
+Both denominators are nonzero because z is outside the base field. The
+two claims at the shifted point reuse the same source values as their
+local counterparts.
+
+### Projecting and authenticating the quotient
+
+[Deinterleave](direct/chunks.rs) the padded T into R = 32 components
+of length K = 1,024. With coset shift s, set P_j[i] = T[Ri+j] s^((R−1)i).
+Then U = x^R / s^(R−1) gives T(x) = sum_j x^j P_j(U).
+The last component has one fewer coefficient. Commit all 32 components
+as 64 salted base columns on a domain of size 2^16. Absorb H and this
+fourth root, then draw 33 independent extension weights.
+
+```text
+D(U) = sum_j rho_j P_j(U) + rho_32 U P_31(U).
+```
+
+The last term tests the shorter degree bound. Absorb the K coefficients
+of D before drawing 64 indices with replacement from the low 21 bits
+of canonical base-field challenges. The [opening](direct/rows.rs) contains
+one salted source row per tree for each distinct index i and one partial
+component row for each distinct i >> 5. The bit-reversed domain gives the
+correct U. When rho_0 is nonzero the receiver recovers P_0 from
+D(U) and the other 31 components. When it is zero the sender includes
+P_0 and the receiver checks D(U) directly. For every source position,
+including those sharing U, evaluate T(x) and recover both coordinates
+of M(x) before hashing the salted quotient leaf. Four
+[sparse frontiers](direct/paths.rs) authenticate the complete leaves.
+The transcript fixes the lengths and ordering without a mode byte.
+
+The tag is `KPBTQ001`. Four roots and 79 transmitted extension claims
+give a 1,400-byte header including that tag. The opening sends 1,104
+bytes for H, 16,384 for D, 91 base words per source position, 66 per
+component position (68 if rho_0 is zero) and the frontier digests. D alone exceeds the signed payment
+target. A rectangular split RK = N of this type with one recovered
+component still sends at least 16(K + c(R−1)) bytes for D and the
+component values at c distinct positions, excluding salts and paths.
+Even for c = 1, minimizing K + R − 1 over the power-of-two divisors
+of 32,768 gives 383 extension words. Those 6,128 bytes plus the header,
+H and signature already take 11,941 bytes. Changing only R cannot fit
+the payment target. This bound applies to this disclosure layout.
+
+### Privacy and recursion limits
+
+At fixed weights, points and unchanged claims, a change in one shared Z
+column can be offset by a tail translation. Interpolate at up to 64
+nonzero sample points and require the translation to vanish at z, gz
+and their conjugates. Compensating changes to L and V leave T, H and
+the sampled values invariant. The [coupling test](direct/coupling.rs)
+checks this identity. H still determines the two weighted tail
+evaluations at the opening points. The test does not establish hiding
+with adaptive challenges or changed commitments. The [independent
+coefficient check](direct/descent.rs) checks all 81 local and shifted
+claims on each actual transfer. The verifier checks sampled equations. Coefficient and padding checks run locally on the prover.
+
+The [component test](direct/cost.rs) measures a subset of the opening
+constraints. The [linked circuit](direct/linked.rs) constrains canonical
+query bits, domain points, both opening equations and authentication paths
+on every draw. Its standalone test starts at the private opening.
+
+The [payment test](direct/payment.rs) issues a disposable grant, proves
+two bootstraps and a load, and authorizes a payment to a signed request.
+It checks the encoded batched proof natively and populates a separate
+verifier circuit from the original commitments. The [PLONK prefix](direct/prefix.rs)
+binds the public statement and the eight constant key words, replays
+the challenges and checks both quotient identities. Each draw also
+authenticates the fixed row against the pinned constants and permutation
+root. Public rows and paths cost circuit gates and no payment bytes.
+The outer FRI proof exposes only the 147 statement words.
+
+Run the following in the staged direct wallet for the single-parent test.
+
+```sh
+cargo test --release --locked --lib -- prove_batched_payment_parent_in_circuit --ignored --nocapture
+```
+
+This test has no two-parent cycle or signed transfer authorization in
+the outer verifier. TODO: establish binding, proximity, adaptive hiding
+and post-quantum soundness and fit both complete parent verifications
+alongside the monetary relation before considering protocol use.

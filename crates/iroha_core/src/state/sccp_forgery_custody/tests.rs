@@ -1,5 +1,7 @@
 //! Storage controls; synthetic keys/ids do not authenticate a forgery or instruction.
 use super::*;
+use crate::smartcontracts::isi::sccp::test_support::publish_fixture_evidence;
+use crate::state::DEFAULT_TEST_NETWORK_ID;
 use mv::storage::StorageReadOnly as _;
 use norito::codec::Encode as _;
 
@@ -178,11 +180,7 @@ fn snapshot_claim() -> (String, String, [u8; 32]) {
         id.to_vec(),
         "snapshot value is canonical Norito, not raw bytes"
     );
-    {
-        let mut block = world.consensus_evidence.block();
-        block.insert(iroha_crypto::Hash::prehashed(id), record);
-        block.commit();
-    }
+    publish_fixture_evidence(&world, iroha_crypto::Hash::prehashed(id), record);
     world
         .sccp_forgery_offences
         .try_with_admitted_block(|b| b.try_insert_admitted(key, id).map_err(|(_, e)| e))
@@ -200,11 +198,7 @@ fn with_evidence(text: &str, id: [u8; 32]) -> crate::state::World {
         world.sccp_forgery_offences.allocation_budget(),
     )
     .unwrap();
-    {
-        let mut block = world.consensus_evidence.block();
-        block.insert(iroha_crypto::Hash::prehashed(id), record);
-        block.commit();
-    }
+    publish_fixture_evidence(&world, iroha_crypto::Hash::prehashed(id), record);
     world
 }
 #[test]
@@ -218,7 +212,7 @@ fn snapshot_requires_both_exact_offence_cuts_and_matching_maximum() {
         .clone();
     norito::json::from_json::<SnapshotSccpState>(&encoded)
         .unwrap()
-        .restore(&mut restored, &budget)
+        .restore(&mut restored, &budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap();
     let mut roundtrip = String::new();
     serialize_envelope(&restored, &mut roundtrip);
@@ -243,7 +237,7 @@ fn snapshot_requires_both_exact_offence_cuts_and_matching_maximum() {
     let error =
         norito::json::from_json::<SnapshotSccpState>(&norito::json::to_json(&malformed).unwrap())
             .unwrap()
-            .restore(&mut restored, &budget)
+            .restore(&mut restored, &budget, &DEFAULT_TEST_NETWORK_ID)
             .unwrap_err();
     assert!(
         error.to_string().contains("maximum does not match"),
@@ -272,11 +266,7 @@ fn snapshot_maximum_follows_records_without_offenders() {
         let original = world.sccp_forgery_offences.allocation_budget().clone();
         let record = parse_record(&mut norito::json::Parser::new(&text), &original).unwrap();
         let id = record.sccp_evidence_id().unwrap();
-        {
-            let mut block = world.consensus_evidence.block();
-            block.insert(iroha_crypto::Hash::prehashed(id), record);
-            block.commit();
-        }
+        publish_fixture_evidence(&world, iroha_crypto::Hash::prehashed(id), record);
         world.sccp_forgery_max_generation =
             initialize_max(maximum, MaxGenerationPredecessor::Value(None), &original).unwrap();
         let mut encoded = String::new();
@@ -291,7 +281,7 @@ fn snapshot_maximum_follows_records_without_offenders() {
         .clone();
     norito::json::from_json::<SnapshotSccpState>(&recorded)
         .unwrap()
-        .restore(&mut restored, &budget)
+        .restore(&mut restored, &budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap();
     assert!(restored.sccp_forgery_offences.view().is_empty());
     assert_eq!(*restored.sccp_forgery_max_generation.view().get(), Some(7));
@@ -304,7 +294,7 @@ fn snapshot_maximum_follows_records_without_offenders() {
         .clone();
     let error = norito::json::from_json::<SnapshotSccpState>(&released)
         .unwrap()
-        .restore(&mut restored, &budget)
+        .restore(&mut restored, &budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap_err();
     assert!(
         error.to_string().contains("maximum does not match"),
@@ -320,7 +310,10 @@ fn snapshot_rejects_each_mixed_predecessor_cut_and_keeps_original_world() {
         let mut world = with_evidence(&text, id);
         if mismatch {
             // Evidence existed before this cut, while offence claims it is new.
-            world.consensus_evidence.block().commit();
+            world
+                .consensus_evidence
+                .try_with_admitted_block(|_| Ok::<_, mv::storage::AdmittedStorageError>(()))
+                .expect("advance the evidence preimage without changing its current value");
         } else {
             // Offence claims it existed, while evidence was inserted in this cut.
             input
@@ -361,7 +354,9 @@ fn snapshot_rejects_each_mixed_predecessor_cut_and_keeps_original_world() {
             &if mismatch { Some(None) } else { Some(Some(7)) }
         );
         let budget = world.sccp_committee_generations.allocation_budget().clone();
-        let error = snapshot.restore(&mut world, &budget).unwrap_err();
+        let error = snapshot
+            .restore(&mut world, &budget, &DEFAULT_TEST_NETWORK_ID)
+            .unwrap_err();
         assert!(error.to_string().contains("current/undo cut"), "{error}");
         assert!(world.sccp_forgery_offences.view().is_empty());
         assert_eq!(*world.sccp_forgery_max_generation.view().get(), None);
@@ -383,12 +378,10 @@ fn snapshot_rejects_native_record_raw_id_payload_and_evidence_key_substitutions(
     let native =
         RetainedEvidenceRecord::from_fixture(data, world.sccp_forgery_offences.allocation_budget())
             .unwrap();
-    world
-        .consensus_evidence
-        .insert(iroha_crypto::Hash::prehashed(id), native);
+    publish_fixture_evidence(&world, iroha_crypto::Hash::prehashed(id), native);
     let error = norito::json::from_json::<SnapshotSccpState>(&encoded)
         .unwrap()
-        .restore(&mut world, &budget)
+        .restore(&mut world, &budget, &DEFAULT_TEST_NETWORK_ID)
         .unwrap_err();
     assert!(error.to_string().contains("native evidence cannot back"));
     let mut bad_id = id;
@@ -398,7 +391,7 @@ fn snapshot_rejects_native_record_raw_id_payload_and_evidence_key_substitutions(
     assert!(
         norito::json::from_json::<SnapshotSccpState>(&encoded)
             .unwrap()
-            .restore(&mut world, &budget)
+            .restore(&mut world, &budget, &DEFAULT_TEST_NETWORK_ID)
             .is_err()
     );
     // The maintained envelope emits a Norito array payload; raw32 bytes are not accepted.
@@ -409,7 +402,7 @@ fn snapshot_rejects_native_record_raw_id_payload_and_evidence_key_substitutions(
     assert!(
         norito::json::from_json::<SnapshotSccpState>(&malformed)
             .unwrap()
-            .restore(&mut world, &budget)
+            .restore(&mut world, &budget, &DEFAULT_TEST_NETWORK_ID)
             .is_err()
     );
 }

@@ -470,7 +470,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     let full = r;
     let mut bad: Vec<SafetyRecord> = Vec::new();
     let mut x = fresh.clone();
-    x.prepare_signature = full.prepare_signature.clone();
+    x.prepare_signature.clone_from(&full.prepare_signature);
     bad.push(x);
     let mut x = full.clone();
     x.lock.as_mut().unwrap().kind = VoteKind::Commit;
@@ -507,7 +507,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     x.prepare.as_mut().unwrap().result = Hash32([0x54; 32]);
     bad.push(x);
     let mut x = full.clone();
-    x.proposal_signature = x.prepare_signature.clone();
+    x.proposal_signature.clone_from(&x.prepare_signature);
     bad.push(x);
     let mut inputs: Vec<Vec<u8>> = good
         .iter()
@@ -610,12 +610,56 @@ fn main() {
 }
 
 #[test]
-fn missing_certificates_use_dash_in_wire_vectors() {
+fn tc_vectors_encode_optional_certificates() {
     let out = tempfile::tempdir().unwrap();
     let net = Net::new(4, out.path());
+    let formed = form_lines(&net, &mut Vec::new());
     let mut lines = Vec::new();
-    let formed = form_lines(&net, &mut lines);
     tc_lines(&net, &formed, &mut lines);
-    assert!(lines.iter().any(|line| line.starts_with("att 4 - - = ")));
-    assert!(lines.iter().any(|line| line == "justify 4 0 - = None"));
+
+    let tc = formed.iter().find(|tc| tc.high_pqc.is_some()).unwrap();
+    let parent = net.qc(VoteKind::Commit, H - 1, 0, 0, 0x16);
+    let justify = hex(&enc(tc));
+    let commit = hex(&enc(&parent));
+    for justification in ["-", justify.as_str()] {
+        for parent in ["-", commit.as_str()] {
+            let prefix = format!("att 4 {justification} {parent} = ");
+            assert!(lines.iter().any(|line| line.starts_with(&prefix)));
+        }
+    }
+    assert!(lines.contains(&"justify 4 0 - = None".to_owned()));
+    assert!(lines.contains(&format!("justify 4 {} {justify} = None", V + 1)));
+}
+
+#[test]
+fn record_vectors_reject_orphaned_and_substituted_signatures_at_each_tip() {
+    let out = tempfile::tempdir().unwrap();
+    let net = Net::new(4, out.path());
+    let formed = form_lines(&net, &mut Vec::new());
+    let mut lines = Vec::new();
+    record_lines(&net, &formed, &mut lines);
+
+    for tip in [H - 1, H, H - 3] {
+        let prefix = format!("record 4 {tip} ");
+        let mut orphaned = 0;
+        let mut substituted = 0;
+        for encoded in lines
+            .iter()
+            .filter_map(|line| line.strip_prefix(&prefix)?.strip_suffix(" = Inconsistent"))
+        {
+            let bytes = hex::decode(encoded).unwrap();
+            let (frame, _) = bytes.split_last_chunk::<32>().unwrap();
+            let Envelope { record, .. } = norito::decode_canonical(frame).unwrap();
+            if let Some(signature) = record.prepare_signature {
+                if record.prepare.is_none() {
+                    assert!(record.proposal_signature.is_none());
+                    orphaned += 1;
+                } else if record.proposal_signature == Some(signature) {
+                    assert!(record.proposal.is_some());
+                    substituted += 1;
+                }
+            }
+        }
+        assert_eq!((orphaned, substituted), (1, 1), "tip {tip}");
+    }
 }

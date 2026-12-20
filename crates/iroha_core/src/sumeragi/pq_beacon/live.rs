@@ -148,6 +148,17 @@ fn bad(_: impl std::fmt::Display) -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
+fn archived(inbox: &Inbox, packet: &Packet) -> Option<Packet> {
+    let (back, limit) = match packet.kind {
+        FREEZE => (2, MAX_FREEZE_BYTES),
+        OPENING => (1, MAX_OPENING_BYTES),
+        _ => return None,
+    };
+    let h = packet.boundary.checked_sub(back)?;
+    let original = inbox.archive.read_optional(beacon_name(h), limit).ok()??;
+    packet.reply(&original)
+}
+
 struct Session {
     round: RoundV1,
     me: Option<u8>,
@@ -159,6 +170,8 @@ struct Session {
     cached: Option<ProposalV1>,
     checked: BTreeSet<u8>,
     parts: BTreeMap<(u8, u8), Partial>,
+    public_pull: Option<PublicPull>,
+    last_public_peer: Option<PeerId>,
     producer: Option<ProducerV1>,
     rows: Option<Vec<u8>>,
     // The freeze fixes every (recipient, dealer) obligation. A partial
@@ -184,6 +197,8 @@ impl Session {
             cached: None,
             checked: BTreeSet::new(),
             parts: BTreeMap::new(),
+            public_pull: None,
+            last_public_peer: None,
             producer: None,
             rows: None,
             pending_rows: BTreeMap::new(),
@@ -211,6 +226,7 @@ impl Session {
     fn select(&mut self, control: Option<ControlWitness>) {
         if self.selected != control {
             self.selected = control;
+            self.public_pull = None;
             self.parts.retain(|(_, kind), _| *kind != FREEZE);
             self.checked.clear();
         }
@@ -243,7 +259,10 @@ impl Session {
     fn serve(&self, peer: Option<u8>, packet: &Packet) -> Option<Packet> {
         let bytes = match packet.kind {
             FREEZE => self.proposal.as_ref(),
-            ROWS => self.rows.as_ref(),
+            ROWS => {
+                peer?;
+                self.rows.as_ref()
+            }
             OPENING => self.opening.as_ref(),
             other => self.participant.as_ref()?.serve(peer?, other),
         }?;
@@ -307,6 +326,88 @@ impl Session {
         Some(())
     }
 
+    fn public_request<'a>(
+        &mut self,
+        peers: impl Iterator<Item = &'a PeerId>,
+        now: Instant,
+    ) -> Option<(PeerId, Packet)> {
+        let kind = if self.producer.is_some() && self.opening.is_none() {
+            OPENING
+        } else if self.producer.is_none() && self.selected.is_some() {
+            FREEZE
+        } else {
+            self.public_pull = None;
+            return None;
+        };
+        if self
+            .public_pull
+            .as_ref()
+            .is_none_or(|p| !p.active(kind, now))
+        {
+            let previous = self.last_public_peer.as_ref();
+            let peer = peers
+                .filter(|id| !self.round.keys().contains(id.public_key()))
+                .min_by_key(|id| (previous.is_some_and(|last| *id <= last), *id))?;
+            self.last_public_peer = Some(peer.clone());
+            self.public_pull = Some(PublicPull::new(peer.clone(), kind, now));
+        }
+        let pull = self.public_pull.as_ref()?;
+        let mut request = Packet::request(&self.round, kind, pull.partial.offset());
+        if kind == FREEZE {
+            request.body = self.selected?.as_slice().to_vec();
+        }
+        Some((pull.peer.clone(), request))
+    }
+
+    fn receive_public(
+        &mut self,
+        inbox: &Inbox,
+        peer: &PeerId,
+        packet: Packet,
+        now: Instant,
+    ) -> Option<()> {
+        if packet.slot != *self.round.slot() || packet.boundary != self.round.boundary() {
+            return None;
+        }
+        let kind = packet.kind;
+        let bytes = self.public_pull.as_mut()?.accept(peer, packet, now)?;
+        // A bad complete response also yields to the next peer.
+        self.public_pull = None;
+        match kind {
+            FREEZE if self.producer.is_none() && self.selected.is_some() => {
+                self.accept_freeze(inbox, bytes)?;
+            }
+            OPENING if self.opening.is_none() => self.accept_opening(bytes)?,
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn accept_freeze(&mut self, inbox: &Inbox, bytes: Vec<u8>) -> Option<()> {
+        let marker = self.round.freeze_marker(&bytes).ok()?;
+        let control = ControlWitness::try_from_slice(&marker).ok()?;
+        if self.selected.is_some_and(|expected| control != expected) {
+            return None;
+        }
+        inbox
+            .retain(self.round.boundary() - 2, &control, &bytes)
+            .ok()?;
+        if self.proposal.is_none() {
+            self.proposal = Some(bytes);
+        }
+        Some(())
+    }
+
+    fn accept_opening(&mut self, bytes: Vec<u8>) -> Option<()> {
+        self.producer
+            .as_ref()?
+            .frozen()
+            .verify_opening(&bytes)
+            .ok()?;
+        self.opening = Some(bytes);
+        Some(())
+    }
+
     fn receive(
         &mut self,
         inbox: &Inbox,
@@ -333,30 +434,11 @@ impl Session {
             }
             DEAL => self.admit_deal(peer, &bytes)?,
             FREEZE => {
-                let marker = self.round.freeze_marker(&bytes).ok()?;
-                let control = ControlWitness::try_from_slice(&marker).ok()?;
-                if self.selected.is_some_and(|expected| control != expected) {
-                    return None;
-                }
-                // A different valid quorum remains addressable by its exact control
-                // if a later view selects it. Only one offer per peer per live slot.
-                inbox
-                    .retain(self.round.boundary() - 2, &control, &bytes)
-                    .ok()?;
+                self.accept_freeze(inbox, bytes)?;
                 self.checked.insert(peer);
-                if self.proposal.is_none() {
-                    self.proposal = Some(bytes);
-                }
             }
             ROWS => self.accept_rows(peer, decode(&bytes)?)?,
-            OPENING => {
-                self.producer
-                    .as_ref()?
-                    .frozen()
-                    .verify_opening(&bytes)
-                    .ok()?;
-                self.opening = Some(bytes);
-            }
+            OPENING => self.accept_opening(bytes)?,
             _ => return None,
         }
         Some(())
@@ -423,6 +505,7 @@ impl Session {
         self.selected = Some(*control);
         self.proposal = Some(freeze.wire);
         self.parts.clear();
+        self.public_pull = None;
         self.deals.clear();
         for deal in producer.frozen().deals() {
             for receipt in &deal.receipts {
@@ -509,7 +592,11 @@ fn post(net: &IrohaNetwork, to: &PeerId, packet: Packet) {
         });
     }
 }
-fn applied(state: &State, instance: [u8; 32]) -> Option<(RoundV1, u64)> {
+pub(super) fn drive_applied_round(
+    state: &State,
+    instance: [u8; 32],
+    ready: &dyn Fn() -> bool,
+) -> Option<(RoundV1, u64)> {
     let view = state.try_view_once().ok()?;
     let tip = view.native_execution_tip()?;
     if tip.root_scope() != SumeragiRootScope::Global
@@ -519,7 +606,17 @@ fn applied(state: &State, instance: [u8; 32]) -> Option<(RoundV1, u64)> {
     }
     let height = tip.height().checked_add(1)?;
     let current = &view.world().consensus_schedule().ready(height).ok()?.epoch;
-    Some((RoundV1::new(instance, current).ok()?, height))
+    let round = RoundV1::new(instance, current).ok()?;
+    drop(view);
+    // An observer has no signing seat to drive application control at B.
+    // Its execution archive still needs the certified B-1 opening, even
+    // if the next transaction is waiting for that archive. Reuse the
+    // inbox's native certificate, control and applied-generation checks.
+    // A missing frame or busy view defers to the next tick.
+    if height == round.boundary() && ready() {
+        state.drive_pq_inbox(instance, height, None);
+    }
+    Some((round, height))
 }
 
 struct Worker {
@@ -569,7 +666,7 @@ impl Worker {
         ready: &dyn Fn() -> bool,
     ) -> io::Result<()> {
         let instance = node.instance();
-        let Some((round, height)) = applied(state, instance.0) else {
+        let Some((round, height)) = drive_applied_round(state, instance.0, ready) else {
             return Ok(());
         };
         let inbox = state
@@ -676,12 +773,7 @@ impl Worker {
                     && matches!(packet.kind, FREEZE | OPENING)
                 {
                     historical += 1;
-                    let h = packet.boundary - if packet.kind == FREEZE { 2 } else { 1 };
-                    if let Ok(Some(original)) = inbox
-                        .archive
-                        .read_optional(beacon_name(h), MAX_FREEZE_BYTES)
-                        && let Some(response) = packet.reply(&original)
-                    {
+                    if let Some(response) = archived(inbox, &packet) {
                         post(net, &peer, response);
                     }
                 }
@@ -699,6 +791,8 @@ impl Worker {
                 }
             } else if let Some(seat) = seat {
                 let _ = session.receive(inbox, key, seat, packet, can_sign());
+            } else {
+                let _ = session.receive_public(inbox, &peer, packet, Instant::now());
             }
         }
 
@@ -717,6 +811,15 @@ impl Worker {
                 partial.offset() != 0
             });
             self.next_poll = now + Duration::from_millis(250);
+            // After a complete rotation every old signer may be offline.
+            // Only solicit a specific locked freeze or a certified parent's opening.
+            if height >= freeze
+                && let Some((peer, packet)) = net.online_peers(|peers| {
+                    session.public_request(peers.iter().map(|peer| peer.id()), now)
+                })
+            {
+                post(net, &peer, packet);
+            }
             for (idx, k) in session.round.keys().iter().enumerate() {
                 let seat = idx as u8;
                 let peer = PeerId::new(k.clone());

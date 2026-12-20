@@ -312,7 +312,7 @@ Pass `--continuous` to `check_native_peer.py` to restart at a caught-up height, 
 
 The focused Torii test runs the checked-native Makoto peer against the stock signed ledger-block and keyed-row routes. A Rust test chain starts with its keyed State profile installed and certifies a Global height-2 execution with three of four BLS validators. The test exports the signed genesis checkpoint, original availability records and executed block. The native peer reopens the selected deployment bundle under the independent schema pin, compares the complete table directory with Rust, and uses it to authenticate a registered account and proven absence separately and in one 32-row batch. It compares the original stock responses and replays them offline from both genesis and a height-2 checkpoint. The negative cases substitute the bundle pin, change the selected schema, replace or truncate the block, swap or truncate the last batch rows, and request duplicate, reversed or excess positions. A failed batch must emit zero receipts.
 
-Run from the Rust workspace after building the native peer. The optional `MAKOTO_KEYED_PUBLIC_EVIDENCE` points to a new directory for the public evidence. The test keeps its reader seed in the temporary owner-only fixture.
+Run from the Rust workspace on Unix after building the native peer. The [Torii fixture](../../../crates/iroha_torii/src/tests/lib_runtime_handlers/makoto_keyed_cut.rs) creates its temporary reader seed with mode `0600`. Set `MAKOTO_KEYED_PUBLIC_EVIDENCE` to a new directory to retain public evidence.
 
 ```sh
 MAKOTO_KEYED_PEER_BIN="$PWD/../iroha-makoto/bins/iroha3_peer/target/debug/iroha3_peer" \
@@ -324,7 +324,11 @@ scripts/cargo_fast.sh --stable-local-metadata --incremental -- test --locked \
 
 ### Four-validator governance rehearsal
 
-The integration example runs the ordinary Global adoption proposal on four disposable Rust validators. It records the drafted kernel change set, opens the Parliament attempt, checks each validator’s support response and verifies the certified cuts through the proposed effective height. The current founded selection requires a binding Policy Jury decision. Its baseline producer cannot enact the proposal. The positive keyed-row HTTP test above uses a separately certified Rust test chain with the profile installed.
+The integration example proposes the adoption kernel on four disposable Global validators. The founded selection requires a binding Policy Jury decision that the baseline producer cannot supply. In this case the fixture records all four support refusals for the exact proposed change set, verifies that the selection stays unchanged past the effective height and checks cold replay from signed genesis. The positive keyed-row HTTP test above uses a separate chain with the profile already installed.
+
+Only a Parliament schedule permits the fixture to collect support attestations, activate the kernel and propose the keyed profile through the same process. After a governed cutover the fixture saves each validator’s five signed generation artifacts and canonical pointer in `keyed-seat-N/` before submitting a successor transaction. The stopped validator checks that exact copy with its own verification key and resource limits. For each seat, `storage-seat-N.json` must match the independently verified certified tip height and hash. Each `cold-seat-N.json` must reproduce that tip from genesis. The additional `snapshot-seat-N.json` reports must start at a positive keyed height below the tip with `source = snapshot`, `outcome = matched` and `replayed_to` equal to the tip. A successful refusal rehearsal provides no accelerated restoration evidence.
+
+If the exercise cannot establish a common certified tip, the fixture retains available stopped-store diagnostics with an `unverified-` prefix. These files cannot qualify a replay.
 
 Supply a fresh public output directory and the qualification artifact whose digest will be included in the proposal. Only use public data for that artifact. The test network manages the disposable private validator material outside the output directory.
 

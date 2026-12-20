@@ -148,18 +148,18 @@ pub fn classify_refund_sender(
     account: AccountId,
 ) -> Result<SccpRecipientClassV1, Error> {
     let record = kept_multisig_record(state_transaction, &account);
-    classify(state_transaction, account, record.as_ref())
+    classify(state_transaction, account.clone(), record)
 }
 
 /// The controller record an absent multisig `account` kept, which re-registers it as a refund
 /// sender; `None` for a registered account or another class.
-fn kept_multisig_record(
-    state_transaction: &StateTransaction<'_, '_>,
-    account: &AccountId,
-) -> Option<AccountController> {
+fn kept_multisig_record<'a>(
+    state_transaction: &'a StateTransaction<'_, '_>,
+    account: &'a AccountId,
+) -> Option<&'a AccountController> {
     let world = &*state_transaction.world;
     (account.class() == AccountClass::Multisig && world.account(account).is_err())
-        .then(|| world.account_controller(account).cloned())
+        .then(|| world.account_controller(account))
         .flatten()
 }
 
@@ -193,10 +193,10 @@ fn classify(
             controller,
         ) {
             Ok(()) => None,
-            // Only a refund sender's kept record reaches the revealed-controller checks.
-            Err(error) if controller.is_some() && state_transaction.is_execution_deferred() => {
-                return Err(error);
-            }
+            // Registration also reads shared policies (for instance the FX escrow
+            // registry) for an absent single-key recipient. Their local refusal
+            // cannot authorize a bounce or strand a refund.
+            Err(error) if state_transaction.is_execution_deferred() => return Err(error),
             Err(Error::AccountAdmission(AccountAdmissionError::AlgorithmNotAllowed(_)))
                 if controller.is_some() =>
             {
@@ -252,11 +252,11 @@ pub fn ensure_refund_sender_registered(
     state_transaction: &mut StateTransaction<'_, '_>,
     sender: &AccountId,
 ) -> Result<bool, Error> {
-    let Some(record) = kept_multisig_record(state_transaction, sender) else {
+    if kept_multisig_record(state_transaction, sender).is_none() {
         return ensure_registered(state_transaction, sender);
-    };
+    }
     register_account(
-        &Register::account(Account::new(sender.clone()).with_controller(Some(record))),
+        &Register::account(Account::new(sender.clone())),
         sender,
         state_transaction,
         RegistrationRecordGas::SccpRefund,
@@ -319,6 +319,70 @@ mod tests {
         assert!(stx.world.account(&authority(2)).is_ok());
     }
 
+    #[test]
+    fn multisig_refund_requires_the_senders_original_record_and_keeps_its_keys() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let mut stx = block.transaction();
+        let member = |seed| {
+            let pair = iroha_crypto::KeyPair::try_from_seed(
+                vec![seed; 32],
+                iroha_crypto::Algorithm::Ed25519,
+            )
+            .unwrap();
+            MultisigMember::new(pair.public_key().clone(), 1).unwrap()
+        };
+        let policy = MultisigPolicy::new(2, vec![member(10), member(11)]).unwrap();
+        let controller = AccountController::multisig(policy);
+        let sender = controller.account_id().unwrap();
+        let empty = Register::account(Account::new(sender.clone()));
+        let revealed = Register::account(
+            Account::new(sender.clone()).with_controller(Some(controller.clone())),
+        );
+        let gas = RegistrationRecordGas::SccpRefund;
+        // A caller cannot substitute a supplied controller, even a binding one,
+        // for a missing State record or restore another account as itself.
+        assert!(register_account(&empty, &sender, &mut stx, gas).is_err());
+        assert!(register_account(&revealed, &sender, &mut stx, gas).is_err());
+        assert!(stx.world.account_controller(&sender).is_none());
+        stx.world
+            .record_account_controller(&sender, &controller)
+            .unwrap();
+        assert!(register_account(&empty, &authority(12), &mut stx, gas).is_err());
+        assert!(stx.world.account(&sender).is_err());
+        let retained = stx.world.account_controller(&sender).unwrap();
+        let original = retained.multisig_policy().unwrap().members().as_ptr();
+        assert_eq!(
+            crate::test_allocations::allocations_during(|| {
+                let borrowed = kept_multisig_record(&stx, &sender).unwrap();
+                assert!(core::ptr::eq(borrowed, retained));
+                borrowed
+                    .multisig_policy()
+                    .unwrap()
+                    .validate_canonical()
+                    .unwrap();
+            }),
+            0
+        );
+        assert!(matches!(
+            classify_refund_sender(&stx, sender.clone()).unwrap(),
+            SccpRecipientClassV1::Creditable {
+                registered: false,
+                ..
+            }
+        ));
+        assert!(ensure_refund_sender_registered(&mut stx, &sender).unwrap());
+        assert!(!ensure_refund_sender_registered(&mut stx, &sender).unwrap());
+        let restored = stx.world.account_controller(&sender).unwrap();
+        assert_eq!(restored, &controller);
+        assert_eq!(
+            restored.multisig_policy().unwrap().members().as_ptr(),
+            original
+        );
+    }
+
     fn address_bytes(account: &AccountId) -> Vec<u8> {
         AccountAddress::from_account_id(account)
             .and_then(|address| address.canonical_bytes())
@@ -328,6 +392,7 @@ mod tests {
     #[test]
     fn recipients_are_decoded_and_classified() {
         let state = blank_state();
+        crate::smartcontracts::isi::sccp::test_support::initialize_route_escrows(&state);
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         assert_eq!(
@@ -346,7 +411,6 @@ mod tests {
                 registered: false
             }
         );
-        escrow::create_route_escrows(&mut stx).expect("escrows");
         let escrow = escrow::escrow_account(
             &stx.network_id,
             iroha_data_model::bridge::SccpNetworkV1::EthereumMainnet,
@@ -512,7 +576,21 @@ mod tests {
     fn recipient_decoder_refusal_retains_original_and_retries_unchanged_source() {
         use norito::core::{DecodeBudgetContext, DecodeLocalRefusalKind};
 
+        // The fixed ID itself allocates nothing. Its registration precheck decodes
+        // the FX escrow registry even for an absent single-key recipient.
         let state = blank_state();
+        {
+            let registry = iroha_data_model::isi::settlement::FxCorridorPolicyRegistry::default();
+            let mut parameters =
+                crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+            crate::state::set_parameter_cell_for_testing(
+                &mut parameters,
+                iroha_data_model::parameter::Parameter::Custom(registry.into_custom_parameter()),
+                state.world.sccp_committee_generations.allocation_budget(),
+            )
+            .unwrap();
+            parameters.commit();
+        }
         let account = authority(8);
         let source = address_bytes(&account);
         let bytes_before = source.clone();
@@ -529,11 +607,18 @@ mod tests {
             let mut stx = block.transaction();
             let error = context
                 .with(|| {
-                    norito::with_decode_limits_scope(allocation_limits(0), || {
-                        classify_recipient(&stx, &source)
-                    })
+                    norito::with_decode_limits_scope(
+                        norito::DecodeLimits::new(
+                            usize::MAX,
+                            usize::MAX,
+                            usize::MAX,
+                            usize::MAX,
+                            0,
+                        ),
+                        || classify_recipient(&stx, &source),
+                    )
                 })
-                .expect_err("actual canonical key allocation is locally refused");
+                .expect_err("a local FX decoder refusal is not a recipient bounce");
             assert!(matches!(error, Error::InvariantViolation(_)));
             let observed = stx
                 .borrow_execution_deferral()
@@ -544,7 +629,7 @@ mod tests {
             assert_eq!(observed.kind(), DecodeLocalRefusalKind::EnclosingLimit);
             assert!(matches!(
                 observed.resource_error(),
-                norito::core::DecodeResourceError::TotalAllocationExceeded { limit: 0, .. }
+                norito::core::DecodeResourceError::NestingDepthExceeded { limit: 0, .. }
             ));
             let original = stx.take_execution_deferral().expect("move once");
             assert_eq!(original.decode_refusal(), Some(&observed));
@@ -590,7 +675,8 @@ mod tests {
         use norito::core::{DecodeBudgetContext, classify_decode_attempt};
 
         let state = blank_state();
-        let source = address_bytes(&authority(9));
+        let account = authority(9);
+        let source = address_bytes(&account);
         let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
         let pool = iroha_allocation::AllocationBudget::new(
             DecodeBudgetContext::allocation_layout().size(),
@@ -601,20 +687,28 @@ mod tests {
             let stx = block.transaction();
             context.with(|| {
                 classify_decode_attempt(|| {
-                    let saved = classify_decode_attempt(|| {
-                        let AccountAddressError::ScopedDecodeResource(original) =
-                            AccountAddress::from_canonical_bytes(&source).unwrap_err()
-                        else { panic!("actual first parser refusal"); };
-                        Err::<(), _>(norito::Error::ScopedDecodeResource(original))
-                    }).unwrap_err().into_error();
-                    let norito::Error::ScopedDecodeResource(saved) = saved
+                    let saved = classify_decode_attempt(|| norito::core::reserve_decode_allocation(1))
+                        .unwrap_err();
+                    assert!(saved.local_refusal().is_some());
+                    let norito::Error::ScopedDecodeResource(saved) = saved.into_error()
                     else { panic!("retain original sibling report"); };
+                    // The fixed commitment parses under a zero allocation limit, even
+                    // after the sibling refusal. Malformed bytes remain malformed.
+                    assert_eq!(
+                        classify_recipient(&stx, &source).unwrap(),
+                        SccpRecipientClassV1::Creditable {
+                            account,
+                            registered: false
+                        }
+                    );
+                    assert_eq!(
+                        classify_recipient(&stx, &source[..source.len() - 1]).unwrap(),
+                        SccpRecipientClassV1::Undecodable
+                    );
                     let error = classify_recipient_attempt(&stx, || {
-                        // Exercise the actual current parser too; its report cannot grant
-                        // the retained sibling report this observer's authority.
-                        let AccountAddressError::ScopedDecodeResource(current) =
-                            AccountAddress::from_canonical_bytes(&source).unwrap_err()
-                        else { panic!("actual current parser refusal"); };
+                        let Err(norito::Error::ScopedDecodeResource(current)) =
+                            norito::core::reserve_decode_allocation(1)
+                        else { panic!("actual current decoder refusal"); };
                         assert_ne!(saved, current);
                         Err(AccountAddressError::ScopedDecodeResource(saved))
                     }).expect_err("foreign report is neither a bounce nor a retry");
@@ -659,7 +753,7 @@ mod tests {
     #[test]
     fn unavailable_recipient_key_implementation_is_not_a_permanent_bounce() {
         use iroha_crypto::{Algorithm, CryptoOperation};
-        use iroha_data_model::account::curve::CurveId;
+        use iroha_data_model::account::AccountIdBytes;
 
         let state = blank_state();
         let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
@@ -675,24 +769,33 @@ mod tests {
             .trim(),
         )
         .unwrap();
-        let sample = address_bytes(&authority(10));
-        let mut source = vec![
-            sample[0],
-            sample[1],
-            CurveId::from_algorithm(algorithm).as_u8(),
-            u8::try_from(key.len()).unwrap(),
-        ];
-        source.extend_from_slice(&key);
+        let account =
+            AccountId::from_id_bytes(AccountIdBytes::single_key(algorithm, &key).unwrap());
+        let source = address_bytes(&account);
         let original_source = source.clone();
-        let original = AccountAddress::from_canonical_bytes(&source).unwrap_err();
-        assert!(
-            matches!(original, AccountAddressError::UnsupportedImplementation(cause)
-            if cause == expected)
-        );
         {
             let mut block = state.block(header(2));
             let mut stx = block.transaction();
-            assert!(classify_recipient(&stx, &source).is_err());
+            // A committed ID reveals only the clear curve and digest. Crediting it
+            // requires the admitted algorithm, without decoding a public key.
+            assert_eq!(
+                classify_recipient(&stx, &source).unwrap(),
+                SccpRecipientClassV1::Creditable {
+                    account,
+                    registered: false
+                }
+            );
+            assert!(!stx.is_execution_deferred());
+            // If a decoder actually needs the backend, preserve the real refusal.
+            assert!(
+                classify_recipient_attempt(&stx, || {
+                    algorithm
+                        .require_implementation(CryptoOperation::ParsePublicKey)
+                        .map_err(AccountAddressError::UnsupportedImplementation)?;
+                    AccountAddress::from_canonical_bytes(&source)?.to_account_id()
+                })
+                .is_err()
+            );
             let owner = stx
                 .take_execution_deferral()
                 .expect("actual backend refusal");

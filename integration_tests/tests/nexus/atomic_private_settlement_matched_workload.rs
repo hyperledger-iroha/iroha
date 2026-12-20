@@ -355,7 +355,8 @@ impl MatchedBenchmarkWorkloadV1 {
 
     pub(super) fn genesis(&self) -> Result<Vec<Vec<InstructionBox>>> {
         self.validate()?;
-        // Account registration and XOR funding have a universal route.
+        // Account registration has a universal route. Keep per-attempt
+        // monetary instructions out of the bounded topology bootstrap.
         // Only genesis can register the domains. Each is handed to the sponsor
         // so it can issue the assets on their actual routes after activation.
         // The test network already grants Alice the complete ledger read permission.
@@ -372,16 +373,6 @@ impl MatchedBenchmarkWorkloadV1 {
             universal
                 .push(Register::account(Account::new(payment.source.account().clone())).into());
             universal.push(Register::account(Account::new(payment.recipient.clone())).into());
-            universal.push(
-                Mint::asset_quantity(
-                    NEXUS_FEE_SEED_BALANCE,
-                    AssetId::new(
-                        nexus_fee_asset_definition_id(),
-                        payment.source.account().clone(),
-                    ),
-                )
-                .into(),
-            );
             routes.push(vec![
                 Register::domain(Domain::new(domain.clone())).into(),
                 Transfer::domain(
@@ -396,15 +387,50 @@ impl MatchedBenchmarkWorkloadV1 {
     }
 }
 
-/// Pay for registration and synthetic prefunding on the asset's own data
-/// space. Genesis execution is global. Commit the definition before admitting
-/// the mint so the router resolves the actual registered balance scope.
+/// Each source signs at most one consent, including the source of the
+/// reimbursement. Fund its full signed maximum from the sponsor's own XOR.
+pub(super) fn payer_fee_transfer(payer: &AccountId) -> InstructionBox {
+    Transfer::asset_quantity(
+        AssetId::new(nexus_fee_asset_definition_id(), ALICE_ID.clone()),
+        NEXUS_FEE_SIGNED_MAXIMUM,
+        payer.clone(),
+    )
+    .into()
+}
+
+/// Every setup instruction uses its own signed, fee-bounded transaction.
+pub(super) fn paid_setup(network: &Network) -> impl FnMut(InstructionBox) -> Result<()> {
+    let sponsor = network.client();
+    move |instruction| {
+        let client = sponsor.account_client();
+        let transaction = client
+            .prepare_transaction(iroha::client::AccountTransactionDraft::new(
+                [instruction],
+                bounded_nexus_fee(),
+                Metadata::default(),
+            ))
+            .and_then(|payload| client.sign_transaction(payload))
+            .wrap_err("build matched setup transaction")?;
+        sponsor.submit_transaction_and_wait(&transaction)?;
+        Ok(())
+    }
+}
+
+/// Both profiles pay for the same setup before any timed request.
 pub(super) fn prepare_matched_assets(
     network: &Network,
     workloads: &[MatchedBenchmarkWorkloadV1],
 ) -> Result<()> {
-    let sponsor = network.client();
-    let client = sponsor.account_client();
+    commit_matched_setup(workloads, paid_setup(network))
+}
+
+/// Separate the global fee transfer from each routed definition and mint.
+/// Wait for the definition to commit before the router resolves the mint.
+fn commit_matched_setup(
+    workloads: &[MatchedBenchmarkWorkloadV1],
+    mut commit: impl FnMut(InstructionBox) -> Result<()>,
+) -> Result<()> {
+    ensure!(!workloads.is_empty(), "session workload set is empty");
     for workload in workloads {
         workload.validate()?;
         for (ordinal, payment) in workload.payments.iter().enumerate() {
@@ -421,7 +447,8 @@ pub(super) fn prepare_matched_assets(
                 AssetBalancePolicy::DataspaceRestricted,
                 Some(domain),
             );
-            let instructions: [InstructionBox; 2] = [
+            let instructions: [InstructionBox; 3] = [
+                payer_fee_transfer(payment.source.account()),
                 Register::asset_definition(definition).into(),
                 Mint::asset_quantity(
                     payment.amount + 8 + if ordinal == 0 { 5 } else { 0 },
@@ -430,19 +457,8 @@ pub(super) fn prepare_matched_assets(
                 .into(),
             ];
             for instruction in instructions {
-                let transaction = client
-                    .prepare_transaction(iroha::client::AccountTransactionDraft::new(
-                        [instruction],
-                        bounded_nexus_fee(),
-                        Metadata::default(),
-                    ))
-                    .and_then(|payload| client.sign_transaction(payload))
-                    .wrap_err("build matched data space funding")?;
-                sponsor
-                    .submit_transaction_and_wait(&transaction)
-                    .wrap_err_with(|| {
-                        format!("commit matched data space funding for leg {ordinal}")
-                    })?;
+                commit(instruction)
+                    .wrap_err_with(|| format!("commit matched setup for leg {ordinal}"))?;
             }
         }
     }
@@ -479,7 +495,7 @@ fn matched_genesis_batches(
 
 #[test]
 fn matched_genesis_keeps_single_routes_and_bounds_each_signed_entry() -> Result<()> {
-    for (participants, count) in [(2, 1), (3, 1), (4, 1), (8, 1), (3, 8)] {
+    for (participants, count) in [(2, 1), (3, 1), (4, 1), (8, 1), (2, 8), (3, 6), (3, 8)] {
         let shape = TopologyShape::new(participants);
         let entries = (0..shape.process_count())
             .map(|i| {
@@ -507,7 +523,7 @@ fn matched_genesis_keeps_single_routes_and_bounds_each_signed_entry() -> Result<
         original.push(routes.remove(0));
         let batches = pack_single_route_genesis(original.clone());
         assert!(batches.iter().flatten().eq(original.iter().flatten()));
-        if participants <= 3 && count == 1 {
+        if participants <= 3 {
             assert!(
                 batches.len() + routes.len() + 5
                     <= FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize
@@ -534,10 +550,67 @@ fn matched_genesis_keeps_single_routes_and_bounds_each_signed_entry() -> Result<
             assert!((1..=cap).contains(&count));
             total += count;
         }
-        assert_eq!(
-            total,
-            1 + 2 * shape.process_count() + participants * usize::try_from(count)?
-        );
+        assert_eq!(total, 1 + 2 * shape.process_count());
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_n3_genesis_and_paid_setup_cover_warmups_and_measured_payers() -> Result<()> {
+    let workloads = (0..8)
+        .map(|index| MatchedBenchmarkWorkloadV1::new(3, 7, index, index < 5))
+        .collect::<Result<Vec<_>>>()?;
+    let network =
+        matched_benchmark_builder(TopologyShape::new(3), &workloads, "retained-setup")?.build();
+    assert!(
+        network.genesis().0.external_transactions().count()
+            <= FastpqSourcePolicyV1::BOOTSTRAP_NETWORK_INPUTS as usize
+    );
+    assert!(prepare_matched_assets(&network, &[]).is_err());
+    let mut committed = Vec::new();
+    commit_matched_setup(&workloads, |instruction| {
+        committed.push(instruction);
+        Ok(())
+    })?;
+    let mut payers = BTreeSet::new();
+    let mut entries = committed.chunks_exact(3);
+    for workload in &workloads {
+        for (ordinal, payment) in workload.payments.iter().enumerate() {
+            let entry = entries.next().expect("one paid setup per source");
+            let payer = payment.source.account().clone();
+            assert!(payers.insert(payer.clone()));
+            let transfer: InstructionBox = Transfer::asset_quantity(
+                AssetId::new(nexus_fee_asset_definition_id(), workload.sponsor.clone()),
+                NEXUS_FEE_SIGNED_MAXIMUM,
+                payer,
+            )
+            .into();
+            assert_eq!(entry[0], transfer);
+            assert!(
+                entry[1]
+                    .as_any()
+                    .is::<iroha::data_model::isi::RegisterBox>()
+            );
+            let mint: InstructionBox = Mint::asset_quantity(
+                payment.amount + 8 + if ordinal == 0 { 5 } else { 0 },
+                payment.source.clone(),
+            )
+            .into();
+            assert_eq!(entry[2], mint);
+        }
+    }
+    assert!(entries.next().is_none() && entries.remainder().is_empty());
+    assert_eq!(payers.len(), 24);
+    for fail_at in [0, 1, 2, committed.len() - 1] {
+        let mut calls = 0;
+        let result = commit_matched_setup(&workloads, |instruction| {
+            assert_eq!(instruction, committed[calls]);
+            calls += 1;
+            ensure!(calls <= fail_at, "rejected paid setup");
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, fail_at + 1);
     }
     Ok(())
 }

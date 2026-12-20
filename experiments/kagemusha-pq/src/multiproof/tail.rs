@@ -3,17 +3,16 @@
 //! Just before this reduction the codeword evaluates a polynomial of degree
 //! less than d on a shifted subgroup. Each distinct output of the preceding
 //! fold supplies a point for free. Complete the interpolant with ordinary
-//! query openings and, where independent, the final polynomial coefficients.
-//! Rebuild the bit-reversed codeword, its Merkle tree and all its paths.
+//! query openings. The last commitment must be reconstructed before drawing
+//! its folding challenge, so the final coefficients are never inputs here.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use anyhow::{Context, Result, ensure};
 use plonky2::{
     field::{extension::flatten, polynomial::PolynomialCoeffs, types::Field},
-    fri::verifier::compute_evaluation,
+    fri::FriParams,
     hash::{merkle_tree::MerkleTree, path_compression::compress_merkle_proofs},
-    plonk::proof::CompressedProof,
     util::{reverse_bits, reverse_index_bits_in_place},
 };
 
@@ -28,7 +27,7 @@ const MAX_DOMAIN: usize = 8192;
 // Interpolate directly in the extension field. Construct Z(X) = ∏(X - x_i)
 // and Z'(x_i) = ∏_{j != i}(x_i - x_j) using each pair of roots once.
 // One batch inversion and linear scratch space suffice for the whole fold.
-fn interpolate(samples: &[(E, E)]) -> Result<(PolynomialCoeffs<E>, Vec<E>)> {
+fn interpolate(samples: &[(E, E)]) -> Result<PolynomialCoeffs<E>> {
     let n = samples.len();
     ensure!((1..=MAX_POINTS).contains(&n), "invalid FRI sample count");
     let mut product = vec![E::ZERO; n + 1];
@@ -68,17 +67,16 @@ fn interpolate(samples: &[(E, E)]) -> Result<(PolynomialCoeffs<E>, Vec<E>)> {
     }
     let mut polynomial = PolynomialCoeffs::new(coefficients);
     polynomial.trim();
-    Ok((polynomial, product))
+    Ok(polynomial)
 }
 
-// The final committed polynomial has 128 coefficients. Folding each block
-// of 16 at beta gives the eight coefficients already in the transcript.
-// Use the actual shifted points for this level so beta needs no rescaling.
+// In the selected profile each block of 16 coefficients folds to one
+// final coefficient. Use shifted points so beta needs no rescaling.
 const LAST: usize = 8;
 const BLOCK: usize = 16;
 const BOUND: usize = LAST * BLOCK;
 
-fn fold(coeffs: &[E; BOUND], beta: E) -> [E; LAST] {
+pub(super) fn fold(coeffs: &[E; BOUND], beta: E) -> [E; LAST] {
     let mut output = [E::ZERO; LAST];
     for (value, chunk) in output.iter_mut().zip(coeffs.as_chunks::<BLOCK>().0) {
         *value = chunk.iter().rev().fold(E::ZERO, |acc, &c| acc * beta + c);
@@ -86,131 +84,61 @@ fn fold(coeffs: &[E; BOUND], beta: E) -> [E; LAST] {
     output
 }
 
-// After 120 ordinary samples all compatible polynomials have the form
-// I + Z * A, where I interpolates the samples, Z vanishes at their points,
-// and deg A < 8. The columns of the system are fold(X^j Z). Only public
-// points and beta determine the pivots. A singular matrix requires the
-// remaining eight ordinary samples, regardless of the right-hand side.
-fn complete(
-    samples: &[(E, E)],
-    beta: E,
-    final_coeffs: &[E; LAST],
-) -> Result<Option<PolynomialCoeffs<E>>> {
-    ensure!(
-        samples.len() == BOUND - LAST,
-        "invalid final FRI sample count"
-    );
-    let (interpolant, product) = interpolate(samples)?;
-    let mut base = [E::ZERO; BOUND];
-    base[..interpolant.len()].copy_from_slice(&interpolant.coeffs);
-    let mut matrix = [[E::ZERO; LAST]; LAST];
-    for j in 0..LAST {
-        let mut column = [E::ZERO; BOUND];
-        column[j..j + product.len()].copy_from_slice(&product);
-        for (row, entry) in matrix.iter_mut().zip(fold(&column, beta)) {
-            row[j] = entry;
-        }
-    }
-    let known = fold(&base, beta);
-    let mut rhs: [E; LAST] = core::array::from_fn(|i| final_coeffs[i] - known[i]);
-    for j in 0..LAST {
-        let Some(pivot) = (j..LAST).find(|&k| matrix[k][j].is_nonzero()) else {
-            return Ok(None);
-        };
-        matrix.swap(j, pivot);
-        rhs.swap(j, pivot);
-        let inverse = matrix[j][j].inverse();
-        for entry in &mut matrix[j] {
-            *entry *= inverse;
-        }
-        rhs[j] *= inverse;
-        let row = matrix[j];
-        let value = rhs[j];
-        for k in 0..LAST {
-            if k != j {
-                let factor = matrix[k][j];
-                for (entry, a) in matrix[k].iter_mut().zip(row) {
-                    *entry -= factor * a;
-                }
-                rhs[k] -= factor * value;
-            }
-        }
-    }
-    for (j, a) in rhs.into_iter().enumerate() {
-        for (c, &z) in base[j..].iter_mut().zip(&product) {
-            *c += z * a;
-        }
-    }
-    ensure!(
-        fold(&base, beta) == *final_coeffs,
-        "inconsistent final FRI fold"
-    );
-    Ok(Some(PolynomialCoeffs::new(base.to_vec())))
+/// The transcript and query sections must agree on whether to omit the
+/// final coefficients. Only local parameters and the ordered indices decide.
+pub(crate) fn rebuild_final(common: &Common, indices: &[usize]) -> bool {
+    can_interpolate_final(&common.fri_params, indices)
 }
 
-// Query indices, caps and all fold challenges are already fixed. Only
-// completed, earlier rows may supply an inferred point. In particular, a
-// second query into the same leaf can identify a *different* usable slot.
+fn can_interpolate_final(params: &FriParams, indices: &[usize]) -> bool {
+    let Some((&bits, earlier)) = params.reduction_arity_bits.split_last() else {
+        return false;
+    };
+    let prior: usize = earlier.iter().sum();
+    if earlier.is_empty()
+        || params.config.cap_height != 0
+        || bits != BLOCK.ilog2() as usize
+        || params.degree_bits.checked_sub(prior) != Some(BOUND.ilog2() as usize)
+        || params.lde_bits().checked_sub(prior) != Some(MAX_DOMAIN.ilog2() as usize)
+    {
+        return false;
+    }
+    // A complete coset supplies all 16 samples, including the one inferred
+    // by the preceding fold. Eight distinct leaves suffice even at equality.
+    indices
+        .iter()
+        .map(|i| i >> (prior + bits))
+        .collect::<BTreeSet<_>>()
+        .len()
+        >= LAST
+}
+
+// Only completed, earlier rows may supply an inferred point. A second
+// query into the same leaf can identify a different usable slot.
 fn prior_values(
     proof: &Compressed,
-    common: &Common,
     level: usize,
     prior: usize,
-    direction: Direction<'_>,
+    arity: usize,
+    direction: &Direction<'_>,
 ) -> Result<BTreeMap<usize, E>> {
     let mut values = BTreeMap::new();
     if level == 0 {
         return Ok(values);
     }
-    let params = &common.fri_params;
-    let bits = params.reduction_arity_bits[level - 1];
-    let offset = prior.checked_sub(bits).context("invalid prior FRI fold")?;
-    let arity = 1 << params.reduction_arity_bits[level];
     let indices = &proof.proof.opening_proof.query_round_proofs.indices;
-    let expanded;
-    let source = match direction {
-        Direction::Encode(p, _) => p,
-        Direction::Decode { digest, .. } => {
-            // The backend restores the missing input in each prior leaf
-            // from the initial oracles and exact transcript. Its API takes
-            // ownership. Keep our partially filled maps for continued input.
-            // Never use the unfilled suffix of this temporary expansion.
-            let p = &proof.proof;
-            let prefix = Compressed {
-                public_inputs: proof.public_inputs.clone(),
-                proof: CompressedProof {
-                    wires_cap: p.wires_cap.clone(),
-                    plonk_zs_partial_products_cap: p.plonk_zs_partial_products_cap.clone(),
-                    quotient_polys_cap: p.quotient_polys_cap.clone(),
-                    openings: p.openings.clone(),
-                    opening_proof: p.opening_proof.clone(),
-                },
-            };
-            expanded = prefix.decompress(&digest, common)?;
-            &expanded
-        }
-    };
-    let log_n = params.lde_bits();
-    let root = F::primitive_root_of_unity(log_n);
-    for (&query, round) in indices
-        .iter()
-        .zip(&source.proof.opening_proof.query_round_proofs)
-    {
+    for (round, &query) in indices.iter().enumerate() {
         let index = query >> prior;
         let Entry::Vacant(entry) = values.entry(index) else {
             continue;
         };
         let value = match direction {
-            // This proof has already been produced and verified locally.
-            // The reconstructed codeword must match every copy below.
-            Direction::Encode(_, _) => round.steps[level].evals[index % arity],
-            Direction::Decode { betas, .. } => {
-                let beta = *betas.get(level - 1).context("missing FRI fold challenge")?;
-                let x = F::coset_shift() * root.exp_u64(reverse_bits(query, log_n) as u64);
-                let slot = (query >> offset) % (1 << bits);
-                let inputs = &round.steps[level - 1].evals;
-                ensure!(inputs.len() == 1 << bits, "invalid prior FRI leaf");
-                compute_evaluation::<F, 2>(x.exp_power_of_2(offset), slot, bits, inputs, beta)
+            // Encode checks every copy against the reconstructed codeword.
+            Direction::Encode(p, _) => {
+                p.proof.opening_proof.query_round_proofs[round].steps[level].evals[index % arity]
+            }
+            Direction::Decode { known, .. } => {
+                *known.get(&index).context("missing prior FRI evaluation")?
             }
         };
         entry.insert(value);
@@ -224,7 +152,7 @@ pub(super) fn project(
     proof: &mut Compressed,
     common: &Common,
     level: usize,
-    direction: Direction<'_>,
+    mut direction: Direction<'_>,
     words: &mut impl FnMut(&mut [F]) -> Result<()>,
 ) -> Result<bool> {
     let params = &common.fri_params;
@@ -238,12 +166,15 @@ pub(super) fn project(
     let degree = 1 << degree_bits;
     let domain = 1 << domain_bits;
     let arity = 1 << bits;
-    let count = proof.proof.opening_proof.query_round_proofs.steps[level].len();
-    if degree > MAX_POINTS || domain > MAX_DOMAIN || count * (arity - 1) <= degree {
+    let rounds = &proof.proof.opening_proof.query_round_proofs;
+    let count = rounds.steps[level].len();
+    let last =
+        level + 1 == params.reduction_arity_bits.len() && rebuild_final(common, &rounds.indices);
+    if degree > MAX_POINTS || domain > MAX_DOMAIN || (!last && count * (arity - 1) <= degree) {
         return Ok(false);
     }
 
-    let known = prior_values(proof, common, level, prior, direction)?;
+    let known = prior_values(proof, level, prior, arity, &direction)?;
     let fri = &mut proof.proof.opening_proof;
     let queries = &mut fri.query_round_proofs;
     let cosets = &mut queries.steps[level];
@@ -261,13 +192,6 @@ pub(super) fn project(
     }
     ensure!(order.len() == cosets.len(), "inconsistent FRI tail cosets");
 
-    // Only the final commitment of the selected geometry can use the
-    // eight transmitted coefficients. Earlier levels retain the ordinary
-    // interpolation rule. Neither case consumes a mode byte.
-    let last = level + 1 == params.reduction_arity_bits.len()
-        && degree == BOUND
-        && domain == 8192
-        && arity == BLOCK;
     let shift: E = if last {
         F::coset_shift().exp_power_of_2(prior).into()
     } else {
@@ -279,25 +203,17 @@ pub(super) fn project(
     for (&index, &value) in known.iter().take(degree) {
         samples.push((x(index), value));
     }
-    let mut slots = Vec::with_capacity(degree);
-    for (&leaf, &skip) in &omitted {
+    // Keep canonical leaf and slot order, excluding values supplied by the
+    // preceding fold. Every additional sample is an existing query opening.
+    'leaves: for (&leaf, &skip) in &omitted {
         for (pos, slot) in (0..arity).filter(|&j| j != skip).enumerate() {
-            let index = leaf * arity + slot;
-            if !known.contains_key(&index) {
-                slots.push((leaf, pos, index));
+            if samples.len() == degree {
+                break 'leaves;
             }
-        }
-    }
-    if last {
-        // Opening all 16 points of a coset already determines one
-        // equation on the final polynomial. Spread the samples across
-        // cosets first to avoid those linear dependencies.
-        slots.sort_unstable_by_key(|&(leaf, pos, _)| (pos, leaf));
-    }
-    let mut slots = slots.into_iter();
-    let mut read = |samples: &mut Vec<(E, E)>, target: usize| -> Result<()> {
-        while samples.len() < target {
-            let (leaf, pos, index) = slots.next().context("short FRI tail samples")?;
+            let index = leaf * arity + slot;
+            if known.contains_key(&index) {
+                continue;
+            }
             let y = cosets
                 .get_mut(&leaf)
                 .and_then(|s| s.evals.get_mut(pos))
@@ -305,37 +221,27 @@ pub(super) fn project(
             words(&mut y.0)?;
             samples.push((x(index), *y));
         }
-        Ok(())
-    };
-    let mut recovered = None;
-    let mut check = None;
-    if last {
-        let betas = match direction {
-            Direction::Encode(_, betas) | Direction::Decode { betas, .. } => betas,
-        };
-        let beta = *betas.get(level).context("missing last FRI challenge")?;
-        let coefficients: &[E; LAST] = fri.final_poly.coeffs.as_slice().try_into()?;
-        check = Some((beta, coefficients));
-        if samples.len() <= BOUND - LAST {
-            read(&mut samples, BOUND - LAST)?;
-            recovered = complete(&samples, beta, coefficients)?;
-        }
     }
-    let mut poly = match recovered {
-        Some(poly) => poly,
-        None => {
-            read(&mut samples, degree)?;
-            let mut poly = interpolate(&samples)?.0;
-            if let Some((beta, coefficients)) = check {
-                poly.coeffs.resize(BOUND, E::ZERO);
+    ensure!(samples.len() == degree, "short FRI tail samples");
+    let mut poly = interpolate(&samples)?;
+    if last {
+        poly.coeffs.resize(BOUND, E::ZERO);
+        let coeffs: &[E; BOUND] = poly.coeffs.as_slice().try_into()?;
+        match direction {
+            Direction::Encode(_, betas) => {
+                let beta = *betas.get(level).context("missing last FRI challenge")?;
                 ensure!(
-                    fold(poly.coeffs.as_slice().try_into()?, beta) == *coefficients,
+                    fold(coeffs, beta).as_slice() == fri.final_poly.coeffs,
                     "inconsistent final FRI fold"
                 );
             }
-            poly
+            Direction::Decode {
+                ref mut polynomial, ..
+            } => {
+                **polynomial = Some(Box::new(*coeffs));
+            }
         }
-    };
+    }
     poly.coeffs.resize(domain, E::ZERO);
     let mut codeword = if last {
         poly.coset_fft(shift)
@@ -353,10 +259,15 @@ pub(super) fn project(
     let leaves = codeword.chunks_exact(arity).map(flatten::<F, 2>).collect();
     let height = params.config.cap_height;
     let tree = MerkleTree::<F, H>::new(leaves, height);
-    ensure!(
-        Some(&tree.cap) == fri.commit_phase_merkle_caps.get(level),
-        "reconstructed FRI tail cap mismatch"
-    );
+    let cap = fri
+        .commit_phase_merkle_caps
+        .get_mut(level)
+        .context("missing FRI tail cap")?;
+    if height == 0 && matches!(direction, Direction::Decode { .. }) {
+        cap.clone_from(&tree.cap);
+    } else {
+        ensure!(*cap == tree.cap, "reconstructed FRI tail cap mismatch");
+    }
 
     if let Direction::Encode(p, _) = direction {
         // Do not canonicalize inconsistent original data, even the element
@@ -417,7 +328,7 @@ mod tests {
                     (x, t + E::POWER_OF_TWO_GENERATOR * t * t)
                 })
                 .collect::<Vec<_>>();
-            let (recovered, _) = interpolate(&samples)?;
+            let recovered = interpolate(&samples)?;
             assert_eq!(recovered.coeffs, interpolant(&samples).coeffs);
             for &(x, y) in &samples {
                 assert_eq!(recovered.eval(x), y);
@@ -426,8 +337,8 @@ mod tests {
         let zeros = (0..MAX_POINTS)
             .map(|i| (E::from_canonical_usize(i), E::ZERO))
             .collect::<Vec<_>>();
-        assert_eq!(interpolate(&zeros)?.0.coeffs, interpolant(&zeros).coeffs);
-        assert_eq!(interpolate(&[(E::ZERO, E::ONE)])?.0.coeffs, [E::ONE]);
+        assert_eq!(interpolate(&zeros)?.coeffs, interpolant(&zeros).coeffs);
+        assert_eq!(interpolate(&[(E::ZERO, E::ONE)])?.coeffs, [E::ONE]);
         Ok(())
     }
 
@@ -445,29 +356,65 @@ mod tests {
     }
 
     #[test]
-    fn last_fold_recovers_all_coefficients_and_detects_dependent_equations() -> Result<()> {
-        let coefficients: [E; BOUND] =
-            core::array::from_fn(|i| E::from_canonical_usize(i + 1) + E::POWER_OF_TWO_GENERATOR);
-        let polynomial = PolynomialCoeffs::new(coefficients.to_vec());
-        let shift: E = F::coset_shift().exp_power_of_2(8).into();
-        let root = E::primitive_root_of_unity(13);
-        let sample = |i: usize| {
-            let point = shift * root.exp_u64(i as u64);
-            (point, polynomial.eval(point))
-        };
-        let beta = E::POWER_OF_TWO_GENERATOR + E::TWO;
-        let final_coeffs = fold(&coefficients, beta);
-        let mut points: Vec<_> = (0..BOUND - LAST).map(sample).collect();
-        let exact = complete(&points, beta, &final_coeffs)?.context("unexpected rank loss")?;
-        assert_eq!(exact.coeffs, coefficients);
-        assert!(complete(&points[1..], beta, &final_coeffs).is_err());
-        // One whole coset determines a final evaluation on its own.
-        // Even a forged right-hand side cannot change this rank choice.
-        for (j, point) in points[..BLOCK].iter_mut().enumerate() {
-            *point = sample(j * 512);
+    fn final_projection_requires_exact_geometry_and_eight_distinct_leaves() {
+        let params = crate::suite::config().fri_config.fri_params(15, true);
+        let indices: Vec<_> = (0..8).map(|i| i << 12).collect();
+        assert!(can_interpolate_final(&params, &indices));
+        let mut repeated = indices[..7].to_vec();
+        repeated.extend([0, 1, 255, 256, 4095]);
+        assert!(!can_interpolate_final(&params, &repeated));
+        repeated.push(7 << 12);
+        assert!(can_interpolate_final(&params, &repeated));
+        for bits in [vec![], vec![4], vec![4, 4, 3], vec![4, 3, 4]] {
+            let mut other = params.clone();
+            other.reduction_arity_bits = bits;
+            if other.reduction_arity_bits.len() == 1 {
+                other.degree_bits = 7;
+            }
+            assert!(!can_interpolate_final(&other, &indices));
         }
-        for values in [final_coeffs, [E::ZERO; LAST]] {
-            assert!(complete(&points, beta, &values)?.is_none());
+        let mut other = params.clone();
+        other.config.cap_height = 1;
+        assert!(!can_interpolate_final(&other, &indices));
+        other = params;
+        other.config.rate_bits -= 1;
+        assert!(!can_interpolate_final(&other, &indices));
+    }
+
+    #[test]
+    fn shifted_interpolation_precedes_and_matches_backend_fold() -> Result<()> {
+        use plonky2::fri::verifier::compute_evaluation;
+        let shift = F::coset_shift().exp_power_of_2(8);
+        let root = F::primitive_root_of_unity(13);
+        let point = |i| shift * root.exp_u64(reverse_bits(i, 13) as u64);
+        for length in [0, 37, BOUND] {
+            let coefficients: [E; BOUND] = core::array::from_fn(|i| {
+                if i < length {
+                    E::from_canonical_usize(i + 1) + E::POWER_OF_TWO_GENERATOR
+                } else {
+                    E::ZERO
+                }
+            });
+            let polynomial = PolynomialCoeffs::new(coefficients.to_vec());
+            let samples: Vec<_> = (0..BOUND)
+                .map(|i| {
+                    let x = point(i).into();
+                    (x, polynomial.eval(x))
+                })
+                .collect();
+            let mut recovered = interpolate(&samples)?;
+            recovered.coeffs.resize(BOUND, E::ZERO);
+            assert_eq!(recovered.coeffs, coefficients);
+            for beta in [E::ZERO, E::POWER_OF_TWO_GENERATOR + E::TWO] {
+                let folded = PolynomialCoeffs::new(fold(&coefficients, beta).to_vec());
+                for (leaf, chunk) in samples.chunks_exact(BLOCK).enumerate() {
+                    let slot = leaf + 1;
+                    let x = point(leaf * BLOCK + slot);
+                    let inputs: Vec<_> = chunk.iter().map(|&(_, y)| y).collect();
+                    let y = compute_evaluation::<F, 2>(x, slot, 4, &inputs, beta);
+                    assert_eq!(folded.eval(x.exp_power_of_2(4).into()), y);
+                }
+            }
         }
         Ok(())
     }

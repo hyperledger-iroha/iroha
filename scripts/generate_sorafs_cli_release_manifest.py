@@ -13,6 +13,11 @@ import sys
 from pathlib import Path
 from typing import BinaryIO
 
+if __package__:
+    from .check_sorafs_release_version_map import is_release_version
+else:
+    from check_sorafs_release_version_map import is_release_version
+
 try:
     import tomllib
 except ModuleNotFoundError:  # Python 3.10 uses the pinned backport.
@@ -47,14 +52,9 @@ COMMON_TARGET_FILES = (
     "sorafs-release-vulnerabilities.sarif",
 )
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
-VERSION_RE = re.compile(
-    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
-)
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 REPOSITORY_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-REF_RE = re.compile(r"refs/(?:heads|tags)/[A-Za-z0-9._/-]{1,240}")
+BRANCH_RE = re.compile(r"refs/heads/[A-Za-z0-9._/-]{1,240}")
 
 
 class ManifestError(RuntimeError):
@@ -108,13 +108,16 @@ def required_candidate_payload_paths(version: str, target: str) -> set[str]:
 
 
 def _validate_metadata(version: str, commit: str, repository: str, ref: str) -> None:
-    if VERSION_RE.fullmatch(version) is None:
-        raise ManifestError("version must be canonical SemVer")
+    if not is_release_version(version):
+        raise ManifestError("version must be canonical SemVer of at most 128 bytes")
     if COMMIT_RE.fullmatch(commit) is None:
         raise ManifestError("commit must be a full lowercase 40-hex Git commit")
     if REPOSITORY_RE.fullmatch(repository) is None:
         raise ManifestError("repository must be an owner/name pair")
-    if REF_RE.fullmatch(ref) is None or "//" in ref or ref.endswith("/"):
+    if ref.startswith("refs/tags/"):
+        if ref != f"refs/tags/sorafs-cli-v{version}":
+            raise ManifestError("release tag must match the exact candidate version")
+    elif BRANCH_RE.fullmatch(ref) is None or "//" in ref or ref.endswith("/"):
         raise ManifestError("ref must be a canonical branch or tag reference")
 
 

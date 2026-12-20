@@ -42,6 +42,11 @@ Right now it exposes:
   and returns typed evidence only after every source and bundle transcript is
   bound. Failures expose only a closed, payload-free integrity surface.
 
+Taikai publishers enable `da-ipa` and call `taikai_publication::prepare_publication`
+to commit to the ordered chunk inventory. Torii enables the same implementation
+through `ipa-commitment`. CAR tools and storage clients can use `cli` and
+`manifest` without linking the full proof engine.
+
 ## First-release safety contract
 
 - Every externally supplied `CarBuildPlan` is validated before payload I/O or
@@ -90,6 +95,15 @@ cargo run -p sorafs_car --features cli,dev-tools --bin sorafs_manifest_chunk_sto
 ```
 
 ## CLI examples
+
+`sorafs_manifest_builder --manifest-signatures-out=PATH` requires an explicit
+`--council-signing-key-file=PATH` containing an owner-only 32-byte Ed25519 seed.
+The builder signs the embedded manifest proof over the unsigned manifest, then
+creates a separate approval-envelope signature over the final canonical manifest
+digest. Detached embedded signatures cannot produce an approval envelope. The
+Norito JSON envelope is bounded to one MiB and is an approval submission:
+`ApprovePinManifest` still checks the configured active signer roster and quorum.
+Keep its exact bytes for gateways that require the approved envelope digest.
 
 Ingest a payload, emit a CAR plan report, and persist both the main summary,
 the PoR tree, and sampled proofs in JSON:

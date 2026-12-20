@@ -800,6 +800,7 @@ fn fee_decoder_refusal_preserves_original_attempt_and_fresh_retry(sccp: bool) {
     let work_after_refusal;
     {
         let (mut block, _recording) = recorded_network_block(&state, &source);
+        // Both attempts must account for the same first-use controller write.
         let record_gas = alice_controller_record_gas(&block.world);
         let fragments = block.committed_fragment_count();
         let probe = fee_decode_test_scope::refuse_actual_fee_decode();
@@ -848,6 +849,7 @@ fn fee_decoder_refusal_preserves_original_attempt_and_fresh_retry(sccp: bool) {
     let (mut retry, _recording) = recorded_network_block(&state, &source);
     let fragments = retry.committed_fragment_count();
     assert_eq!(retry.gas_used_in_block, 0);
+    assert!(retry.world.account_controller(&ALICE_ID).is_none());
     assert_fee_tail_state(&retry, &asset, 10);
     execute(&mut retry, &source).expect("same source completes after the fee decoder recovers");
     assert_eq!(source.hash(), source_hash);

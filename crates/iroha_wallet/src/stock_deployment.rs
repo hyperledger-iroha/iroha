@@ -8,6 +8,7 @@ use eyre::{Result, WrapErr as _, ensure, eyre};
 use iroha_data_model::{
     block::decode_framed_signed_block,
     sumeragi_finality::pq::{TAIRA_CHAIN_ID_V1, TAIRA_NETWORK_ID_V1},
+    sumeragi_finality::taira_history::TairaEncodingBoundaryV1,
 };
 
 // The existing strict frame stays byte-for-byte identical. A separately
@@ -23,6 +24,8 @@ pub struct TairaStockFinalityPolicyV1 {
     /// H+1 execution keys, keyed State and
     /// ordered voting/witness pairs for the selected ML-DSA race interval.
     pub pins: StockFinalityPolicyV1,
+    /// Foundation and body-format pins, independent of the voting handoff.
+    pub encoding: TairaEncodingBoundaryV1,
     /// Last native-only BLS decision H, authorizing ML-DSA from H+1.
     pub activation_height: u64,
     /// Externally authenticated result digest of the original decision at H.
@@ -49,6 +52,7 @@ impl std::ops::Deref for StockDeploymentPolicyV1 {
 }
 
 pub(super) struct TairaBinding {
+    encoding: TairaEncodingBoundaryV1,
     height: u64,
     result: [u8; 32],
     execution: Vec<PublicKey>,
@@ -150,7 +154,15 @@ impl StockDeploymentPolicyV1 {
             ensure!(
                 self.network.as_bytes() == &TAIRA_NETWORK_ID_V1
                     && self.chain == TAIRA_CHAIN_ID_V1
-                    && policy.activation_height > 1
+                    && policy.encoding.last_archived < policy.activation_height
+                    && policy
+                        .encoding
+                        .validate(
+                            self.network,
+                            policy.encoding.foundation_height,
+                            policy.encoding.foundation_block
+                        )
+                        .is_ok()
                     && self.first > policy.activation_height
                     && policy.activation_result != [0; 32]
                     && matches!(self.schema, StockStatePolicyV1::Keyed(hash) if hash != [0; 32]),
@@ -204,12 +216,13 @@ impl StockDeploymentPolicyV1 {
                     self.network,
                     &self.chain,
                     self.initial.clone(),
-                    policy.activation_height,
-                    policy.activation_result,
+                    policy.encoding,
+                    (policy.activation_height, policy.activation_result),
                     self.initial_keys.clone(),
                 )
                 .map_err(|_| eyre!("invalid Taira Stock trust anchors"))?;
                 trust.taira = Some(TairaBinding {
+                    encoding: policy.encoding,
                     height: policy.activation_height,
                     result: policy.activation_result,
                     execution: self.initial_keys.clone(),
@@ -238,7 +251,8 @@ impl StockTrustV1 {
     fn check_binding(&self, verifier: &SumeragiPqVerifierV1) -> Result<()> {
         if let Some(cut) = &self.taira {
             ensure!(
-                verifier.taira_activation_height() == Some(cut.height)
+                verifier.taira_encoding_boundary() == Some(&cut.encoding)
+                    && verifier.taira_activation_height() == Some(cut.height)
                     && verifier.taira_activation_result() == Some(cut.result)
                     && verifier.taira_initial_execution_keys() == Some(cut.execution.as_slice()),
                 "wrong Taira Stock handoff or execution assignment"
@@ -369,6 +383,22 @@ mod tests {
                 last: 33,
                 schema: StockStatePolicyV1::Keyed([2; 32]),
             },
+            encoding: TairaEncodingBoundaryV1 {
+                network: TESTNET.parse::<NetworkId>().unwrap(),
+                foundation_height: 2,
+                foundation_block: iroha_crypto::HashOf::from_untyped_unchecked(
+                    iroha_crypto::Hash::new(b"foundation"),
+                ),
+                last_archived: 20,
+                archived_block: iroha_crypto::HashOf::from_untyped_unchecked(
+                    iroha_crypto::Hash::new(b"archive"),
+                ),
+                archived_result: [1; 32],
+                current_block: iroha_crypto::HashOf::from_untyped_unchecked(
+                    iroha_crypto::Hash::new(b"current"),
+                ),
+                current_result: [2; 32],
+            },
             activation_height: 30,
             activation_result: [3; 32],
         }
@@ -423,7 +453,7 @@ mod tests {
                 .to_string()
         };
         assert!(error(valid.clone()).contains("invalid Stock genesis"));
-        let invalid: [fn(&mut TairaStockFinalityPolicyV1); 7] = [
+        let invalid: [fn(&mut TairaStockFinalityPolicyV1); 9] = [
             |p| p.pins.chain.push('x'),
             |p| {
                 p.pins.network =
@@ -433,6 +463,8 @@ mod tests {
             },
             |p| p.activation_height = p.pins.first,
             |p| p.activation_height = 1,
+            |p| p.encoding.last_archived = p.activation_height,
+            |p| p.encoding.current_result = [0; 32],
             |p| p.activation_result = [0; 32],
             |p| p.pins.schema = StockStatePolicyV1::Keyed([0; 32]),
             |p| p.pins.schema = StockStatePolicyV1::World(iroha_crypto::Hash::new(b"world")),

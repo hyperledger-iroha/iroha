@@ -125,8 +125,8 @@ pub fn sync_file(file: &File) -> io::Result<()> {
 ///
 /// Every sync that `work` makes on this thread through this crate, by [`sync_file`] or a directory
 /// owner, keeps its place in the sequence. A power failure during `work` therefore leaves a prefix
-/// of the sequence, the same states that separately durable steps leave. When this function
-/// returns, also with an error, everything synced by `work` is durable. On Apple the steps are
+/// of the sequence, the same states that separately durable steps leave. A successful final
+/// flush makes everything synced by `work` durable even if `work` failed. On Apple the steps are
 /// ordered with write barriers and one `F_FULLFSYNC` per device ends the commit, where each step
 /// would otherwise flush the device's whole cache. Elsewhere every step is durable by itself.
 ///
@@ -134,8 +134,8 @@ pub fn sync_file(file: &File) -> io::Result<()> {
 /// durable. A nested commit joins the outermost one of its thread.
 ///
 /// # Errors
-/// Returns the error of `work`, or else `flush_error` of the native error of the final flush; the
-/// durability of everything `work` synced is then unknown.
+/// If the final flush fails, durability is unknown and `flush_error` always receives the
+/// native error. The error from `work` takes precedence over the mapped flush error.
 pub fn durable_commit<T, E>(
     work: impl FnOnce() -> Result<T, E>,
     flush_error: impl FnOnce(io::Error) -> E,

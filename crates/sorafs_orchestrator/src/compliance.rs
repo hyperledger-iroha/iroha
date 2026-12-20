@@ -2,8 +2,8 @@
 //! policy constraints within the orchestrator.
 //!
 //! The roadmap item SNNet-9 introduces jurisdictional carve-outs and blinded-CID opt-out lists that
-//! require the orchestrator to force direct mode fetches even when SoraNet transports are otherwise
-//! available. This module centralises the data model so configuration surfaces can ingest
+//! require direct transport. The orchestrator refuses a conflicting strict SoraNet request
+//! before gateway access. This module centralises the data model so configuration surfaces can ingest
 //! governance policies and the fetch pipeline can make deterministic decisions.
 //!
 //! The compliance helpers now surface operator attestation artefacts alongside an auditable

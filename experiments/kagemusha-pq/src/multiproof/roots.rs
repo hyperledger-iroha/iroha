@@ -1,4 +1,4 @@
-//! Reconstruct the three height-zero private PLONK caps from the query rows.
+//! Reconstruct height-zero PLONK and FRI caps from sparse query paths.
 //! Positions only direct reconstruction. The caller must derive the challenges
 //! from the recovered transcript and compare the entire ordered query sequence.
 
@@ -70,24 +70,41 @@ pub(super) fn recover(proof: &Compressed, common: &Common) -> Result<[HashOut<F>
         nodes.len() == queries.initial_trees_proofs.len(),
         "unrequested private opening"
     );
+    ascend(depth, nodes, &mut paths)
+}
 
+type Path<'a, const N: usize> = (usize, [&'a [HashOut<F>]; N]);
+
+/// Fold N trees sharing the same sparse geometry. The caller supplies one
+/// path per distinct leaf in first-query order, including empty paths.
+pub(super) fn ascend<const N: usize>(
+    depth: usize,
+    mut nodes: BTreeMap<usize, [HashOut<F>; N]>,
+    paths: &mut [Path<'_, N>],
+) -> Result<[HashOut<F>; N]> {
+    ensure!(
+        depth < usize::BITS as usize
+            && nodes.len() == paths.len()
+            && paths.iter().all(|(i, _)| *i < 1 << depth),
+        "invalid sparse Merkle geometry"
+    );
     // Retain only the current and next levels. A supplied sibling is consumed
     // exactly when its subtree contains no query and this parent is new.
     for _ in 0..depth {
         let mut parents = BTreeMap::new();
-        for (index, path) in &mut paths {
+        for (index, path) in paths.iter_mut() {
             let i = *index;
             *index >>= 1;
             let Entry::Vacant(parent) = parents.entry(*index) else {
                 continue;
             };
-            let node = nodes.get(&i).context("missing private subtree")?;
+            let node = nodes.get(&i).context("missing Merkle subtree")?;
             let sibling = if let Some(known) = nodes.get(&(i ^ 1)) {
                 *known
             } else {
-                let mut branch = [HashOut::ZERO; 3];
+                let mut branch = [HashOut::ZERO; N];
                 for (hash, words) in branch.iter_mut().zip(path) {
-                    let (value, rest) = words.split_first().context("missing private sibling")?;
+                    let (value, rest) = words.split_first().context("missing Merkle sibling")?;
                     *hash = *value;
                     *words = rest;
                 }
@@ -106,9 +123,9 @@ pub(super) fn recover(proof: &Compressed, common: &Common) -> Result<[HashOut<F>
         paths
             .iter()
             .all(|(_, path)| path.iter().all(|p| p.is_empty())),
-        "unused private sibling"
+        "unused Merkle sibling"
     );
-    nodes.remove(&0).context("missing private root")
+    nodes.remove(&0).context("missing Merkle root")
 }
 
 #[cfg(test)]

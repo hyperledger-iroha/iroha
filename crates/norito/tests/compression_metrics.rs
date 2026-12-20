@@ -35,11 +35,11 @@ fn compression_metrics_snapshot_records_usage() {
         id: 42,
         payload: (0..64).map(|v| (v as u8).wrapping_mul(3)).collect(),
     };
-    let before = compression_metrics_snapshot();
-    let compressed = to_compressed_bytes(&sample, Some(CompressionConfig { level: 1 }))
-        .expect("compress sample");
     let bare_len = to_bytes(&sample).expect("encode sample").len() - Header::SIZE;
-    let body_len = compressed.len() - Header::SIZE;
+    let config = cfg!(feature = "compression").then_some(CompressionConfig { level: 1 });
+    let before = compression_metrics_snapshot();
+    let frame = to_compressed_bytes(&sample, config).expect("encode sample");
+    let body_len = frame.len() - Header::SIZE;
     let after = compression_metrics_snapshot();
     assert!(
         after.calls > before.calls,
@@ -47,12 +47,11 @@ fn compression_metrics_snapshot_records_usage() {
         before.calls,
         after.calls
     );
-    assert!(
-        after.zstd_selected > before.zstd_selected,
-        "zstd counter did not increase: before={}, after={}",
-        before.zstd_selected,
-        after.zstd_selected
-    );
+    if cfg!(feature = "compression") {
+        assert!(after.zstd_selected > before.zstd_selected);
+    } else {
+        assert!(after.none_selected > before.none_selected);
+    }
     assert!(
         after.bytes_in_total >= before.bytes_in_total + bare_len as u64,
         "bytes_in_total missing bare payload: before={}, after={}, bare_len={}",
@@ -62,7 +61,7 @@ fn compression_metrics_snapshot_records_usage() {
     );
     assert!(
         after.bytes_out_total >= before.bytes_out_total + body_len as u64,
-        "bytes_out_total missing compressed payload: before={}, after={}, body_len={}",
+        "bytes_out_total missing encoded payload: before={}, after={}, body_len={}",
         before.bytes_out_total,
         after.bytes_out_total,
         body_len

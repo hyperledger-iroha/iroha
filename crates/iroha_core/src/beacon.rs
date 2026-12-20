@@ -1311,7 +1311,7 @@ impl GlobalThresholdBeaconDkgStateV1 {
         session_owner::validate_dkg_recipient_bounds(&self.session, key)?;
         // A partial graph must already have one identity suite, even before the
         // final seat arrives and the full ordered roster hash can be checked.
-        if !cfg!(all(test, sumeragi_core_mutation = "HC819"))
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1002"))
             && self.recipient_keys.values().next().is_some_and(|first| {
                 dkg_identity_algorithm(first.validator.public_key())
                     != dkg_identity_algorithm(key.validator.public_key())

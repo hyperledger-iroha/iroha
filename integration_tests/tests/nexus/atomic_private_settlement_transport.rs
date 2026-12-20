@@ -463,13 +463,9 @@ mod tests {
         let log = valid();
         let partial = &log[..log.len() - 1];
         std::fs::write(&path, partial)?;
-        ensure!(
-            verify(
-                &partial.as_bytes()[..partial.rfind('\n').unwrap() + 1],
-                &expected()
-            )
-            .is_err()
-        );
+        let complete_lines = &partial.as_bytes()[..=partial.rfind('\n').unwrap()];
+        ensure!(complete_lines.ends_with(b"\n"));
+        ensure!(verify(complete_lines, &expected()).is_err());
         let mut attempts = 0;
         let (bytes, verified) = verify_live(&path, &expected(), || {
             attempts += 1;

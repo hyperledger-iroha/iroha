@@ -29,6 +29,7 @@ use iroha_data_model::{
     isi::{error::InstructionExecutionError, sccp::SubmitSccpForgeryEvidenceV1},
     sumeragi_finality::certified_result::SccpFinalityHeaderV1,
 };
+#[cfg(test)]
 use mv::storage::StorageReadOnly as _;
 
 mod event_graph;
@@ -335,7 +336,14 @@ fn publish(
     if stx
         .world
         .consensus_evidence
-        .insert(Hash::prehashed(evidence_id), record)
+        .try_insert_admitted(Hash::prehashed(evidence_id), record)
+        .map_err(|(_, error)| {
+            // Keep the exact late refusal even when earlier offence keys and
+            // the maximum generation were already staged in the child.
+            let error = ForgeryStorageError::Storage(error);
+            stx.arm_local_storage_refusal(StateStorageAdmissionError::SccpForgery(error.clone()));
+            error
+        })?
         .is_some()
     {
         stx.arm_local_storage_refusal(StateStorageAdmissionError::SccpForgery(

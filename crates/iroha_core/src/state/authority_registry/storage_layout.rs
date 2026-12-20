@@ -26,9 +26,10 @@ mod structure;
 
 const HEADER: &str = "# Baseline installed storage; local structural evidence only. Never a definition or commitment input.\n# namespace\tposition\tdeclared_codec\tsha256_recursive_structure\n";
 
-// Bind the comparison to the exact pre-PQ local capture (f6b3044dd2). A new genesis does
-// not grant permission to replace this file or to reuse a predecessor network's State.
-const PINNED_SHA256: &str = "a01267bdf1843c74069247ebc13b4c78d7d05b51ab34949c988b2f3b7d183168";
+// Bind the comparison to the exact pre-PQ local capture (f6b3044dd2), with the private
+// settlement and change-set rows reviewed in 5046773326. A new genesis does not grant
+// permission to replace this file or to reuse a predecessor network's State.
+const PINNED_SHA256: &str = "fcb556195d097f633f34bf8fa97e368ac53e0adec86479359da1d7d6dab8c475";
 const FRESH_GENESIS_DELTA: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../specs/runtime_pq_genesis_storage_layouts.tsv"
@@ -48,7 +49,7 @@ struct ChangedSincePin {
 /// and all reachable changed Rust types in the fresh-genesis evidence.
 const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
     ChangedSincePin {
-        // Signed replay prefix added in f75448594b.
+        // f75448594b added the Stock replay prefix to the signed checkpoint.
         name: "iroha_data_model::game::SignedGameCheckpointV1",
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::game::SignedGameCheckpointV1,
@@ -66,6 +67,20 @@ const CHANGED_SINCE_PIN: &[ChangedSincePin] = &[
         name: "iroha_data_model::nexus::ValidatorCommitteeTransitionV1",
         reached_by: iroha_schema::MetaMap::contains_key::<
             iroha_data_model::nexus::ValidatorCommitteeTransitionV1,
+        >,
+    },
+    ChangedSincePin {
+        // Historical liability starts survive unbonding.
+        name: "iroha_data_model::nexus::staking::PublicLaneStakeShare",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::PublicLaneStakeShare,
+        >,
+    },
+    ChangedSincePin {
+        // Missing proof of custody suspends future selection.
+        name: "iroha_data_model::nexus::staking::PublicLaneValidatorStatus",
+        reached_by: iroha_schema::MetaMap::contains_key::<
+            iroha_data_model::nexus::PublicLaneValidatorStatus,
         >,
     },
 ];
@@ -294,6 +309,11 @@ fn printer_reproduces_every_pinned_row_outside_the_types_changed_since_the_pin()
     let mut unchanged = 0;
     let mut reached_changes = BTreeSet::<&str>::new();
     for ((namespace, position), (codec, structure)) in rows {
+        assert_eq!(
+            structure.contains_key::<iroha_data_model::game::SignedGameCheckpointV1>(),
+            (namespace, position) == ("world.game_sessions", "value"),
+            "only the game session value stores the signed checkpoint"
+        );
         let changes = changed_types(&structure);
         if changes.is_empty() {
             let digest = structure::digest(structure);

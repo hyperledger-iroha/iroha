@@ -32,7 +32,7 @@ from .errors import DecodeError, NoritoError, UnsupportedCompressionError
 from .header import WireLayout
 from .result import Err, Ok
 from .schema import SchemaDescriptor
-from .varint import VarintError, decode_varint, encode_varint
+from .varint import VarintError, append_varint, decode_varint
 
 T = TypeVar("T")
 E = TypeVar("E")
@@ -147,7 +147,7 @@ class NoritoEncoder:
         if not 0 <= value <= 0xFFFF_FFFF_FFFF_FFFF:
             raise ValueError("length must fit in u64")
         if compact or self.layout is WireLayout.DENSE:
-            self.buffer.extend(encode_varint(value))
+            append_varint(self.buffer, value)
         else:
             self.buffer.extend(value.to_bytes(8, "little"))
 
@@ -160,7 +160,7 @@ class NoritoEncoder:
         if not 0 <= value <= 0xFFFF_FFFF:
             raise ValueError("enum tag must fit in u32")
         if self.layout is WireLayout.DENSE:
-            self.buffer.extend(encode_varint(value))
+            append_varint(self.buffer, value)
         else:
             self.write_uint(value, 32)
 
@@ -234,17 +234,10 @@ class NoritoDecoder:
 
     def read_length(self, *, compact: bool) -> int:
         if compact or self.layout is WireLayout.DENSE:
-            start = self.offset
             try:
-                value, end = decode_varint(self.data, start)
+                value, self.offset = decode_varint(self.data, self.offset)
             except VarintError as exc:
                 raise DecodeError(str(exc), cause=exc) from exc
-            if self.layout is WireLayout.DENSE and (
-                value > 0xFFFF_FFFF_FFFF_FFFF
-                or self.data[start:end] != encode_varint(value)
-            ):
-                raise DecodeError("non-canonical dense varint")
-            self.offset = end
             return value
         return self.read_uint(64)
 

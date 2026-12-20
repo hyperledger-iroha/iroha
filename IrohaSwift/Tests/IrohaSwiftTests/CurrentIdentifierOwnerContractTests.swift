@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import IrohaSwift
 
-/// SOURCE controls only until the current genuine Rust DATA fixture has been generated.
+/// Owner request validation and cross-language verification of the Rust execution fixture.
 final class CurrentIdentifierOwnerContractTests: XCTestCase {
     private let marked = String(repeating: "ab", count: 32)
     private let nonce = String(repeating: "12", count: 32)
@@ -96,10 +96,54 @@ final class CurrentIdentifierOwnerContractTests: XCTestCase {
         let response = try JSONDecoder().decode(ToriiRamLfeExecuteResponse.self, from: ramLfeExecuteResponseJSON())
         let bytes = try ToriiIdentifierReceiptCanonicalEncoder.encodeExecutionPayload(response.execution)
         XCTAssertEqual(bytes, Data(hexString: try XCTUnwrap(fixture["canonical_execution_payload_hex"] as? String)))
-        XCTAssertEqual(ToriiIdentifierReceiptVerifier.prehash(bytes), Data(hexString: try XCTUnwrap(fixture["execution_prehash_hex"] as? String)))
+        let message = try XCTUnwrap(Data(hexString: XCTUnwrap(fixture["execution_message_hex"] as? String)))
+        XCTAssertEqual(message, Data("iroha.ram_lfe.execution.v1\0".utf8) + bytes)
+        XCTAssertEqual(ToriiIdentifierReceiptVerifier.AttestationDomain.execution.message(bytes), message)
         let policy = try programPolicy(key: XCTUnwrap(fixture["resolver_public_key"] as? String))
         XCTAssertTrue(try response.verifyExecutionResolverAttestation(using: policy))
         XCTAssertThrowsError(try response.verifyExecutionResolverAttestation(using: programPolicy(key: policy.resolverPublicKey, active: false)))
+        let key = try ToriiIdentifierReceiptVerifier.parsePublicKey(policy.resolverPublicKey)
+        XCTAssertEqual(key.algorithm, .mlDsa87)
+        let signature = try XCTUnwrap(Data(hexString: XCTUnwrap(response.attestation.signature)))
+        XCTAssertFalse(try ToriiIdentifierReceiptVerifier.verifyAttestation(
+            key: key, domain: .resolution, payload: bytes, signature: signature
+        ))
+        let weak = CanonicalNorito.publicKeyMultihash(algorithm: .mlDsa, payload: key.publicKey)
+        XCTAssertFalse(try response.verifyExecutionResolverAttestation(using: programPolicy(key: weak)))
+    }
+    func testPolicyRequiresMlDsa87ForEachAttestationRoleAndIndependentPhoneAuthority() throws {
+        let fixture = try currentOwnerExecuteFixture()
+        let approved = try XCTUnwrap(fixture["resolver_public_key"] as? String)
+        let phoneKey = try MlDsaKeypair.generate(suite: .mlDsa87)
+        let independent = CanonicalNorito.publicKeyMultihash(algorithm: .mlDsa87, payload: phoneKey.publicKey)
+        let weak = "ed012043046BFE4092B3E94994EADA15DCC20D8AAA07B658FD3954EB8E0EFB8BDCA5DE"
+        let zero = CanonicalNorito.publicKeyMultihash(
+            algorithm: .mlDsa87, payload: Data(repeating: 0, count: MlDsaSuite.mlDsa87.parameters().publicKeyLength)
+        )
+        let owner = try account()
+        func prepare(_ resolver: String, _ opener: String, _ attestor: String?) throws {
+            let policy = ToriiIdentifierPolicySummary(
+                policyId: "phone#retail", programId: "phone_retail", owner: owner, active: true,
+                normalization: .phoneE164, resolverPublicKey: resolver, outputOpeningPublicKey: opener,
+                backend: "hkdf-sha3-512-prf-v1", inputEncryption: nil, inputEncryptionPublicParameters: nil,
+                inputEncryptionPublicParametersDecoded: nil, ramFheProfile: nil, proofVerifier: nil, note: nil,
+                phoneRetailAttestorPublicKey: attestor
+            )
+            _ = try policy.prepareRequest(normalizedInput: "+6771234567", inputNonceHex: nonce)
+        }
+        XCTAssertNoThrow(try prepare(approved, approved, independent))
+        XCTAssertThrowsError(try prepare(weak, approved, independent))
+        XCTAssertThrowsError(try prepare(approved, weak, independent))
+        XCTAssertThrowsError(try prepare(approved, approved, weak))
+        XCTAssertThrowsError(try prepare(approved, zero, independent))
+        XCTAssertThrowsError(try prepare(approved, approved, approved))
+        XCTAssertThrowsError(try prepare(approved, independent, independent))
+        XCTAssertThrowsError(try prepare(approved, approved, nil))
+    }
+    func testResolverMultihashRejectsNoncanonicalAndOverflowingLengths() {
+        for hex in ["92920000", "92248000", "9224ffffffffffffffffff01", "922480808080808080808002"] {
+            XCTAssertThrowsError(try ToriiIdentifierReceiptVerifier.parsePublicKey(hex))
+        }
     }
     func testExecuteRejectsAlteredOpaqueFrameHashAndOriginalReceipt() throws {
         let fixture = try currentOwnerExecuteFixture()

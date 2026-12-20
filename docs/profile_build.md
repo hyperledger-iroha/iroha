@@ -12,25 +12,70 @@ python3 scripts/profile_cargo_build.py --local \
 Choose a new external report path for each run; existing reports are never
 overwritten. Local mode uses `cargo_fast.sh --stable-local-metadata --incremental`,
 preserves Cargo's native parallelism unless `--jobs N` is requested, and records
-the Git source snapshot, maintained native census when applicable, pinned
-toolchain, command environment, exact command,
-Cargo unit features/profiles, competing compiler processes and cache growth.
-End-to-end time, complete source-preflight time, lock wait and Cargo time are
-reported separately. Warm-up samples are retained but excluded from the median.
-Only successful samples with unchanged source and zero rebuilt artifacts qualify
-as warm no-op measurements. Source drift or a failed build leaves an invalid
-report and its transcripts for diagnosis.
+the Git source snapshot, pinned toolchain, command environment, exact command,
+Cargo unit features and profiles, competing compiler processes and cache growth.
+The [native input audit](../scripts/audit_native_source_inputs.py) runs separately.
+Warm-ups are excluded from the median. For a warm no-op require a valid report,
+the requested sample count, zero compiled artifacts and a stable workload.
+Source or toolchain drift and failed builds invalidate the report.
+If you pass `--manifest-path`, its directory and the manifest itself must
+resolve inside the checkout selected by `--root`. The source inventory must
+include the selected manifest and any symlink destination. A Git-ignored
+project under `target/` cannot supply a measured workload.
+
+For the direct comparison, add `--direct` before the Cargo separator and use
+a fresh report path. This times the pinned Cargo executable with incremental
+compilation and `VERGEN_GIT_SHA=local-fast-build`. Both modes check output
+ownership before creating profiler state and again for each invocation. The
+wrapper includes its own check in `elapsed_seconds`. Direct mode checks ownership
+outside the timer, so its elapsed time equals `cargo_seconds`. Keep the target,
+features, profile, jobs, build environment and instrumentation matched. Both
+profiler modes set incremental compilation before invoking the guard and
+preserve caller job and codegen limits, including a single-worker environment.
+
+`source_check_seconds` records both full source captures for the series.
+`profiler_lock_wait_seconds` measures acquisition of the profiler lock. Both
+are outside the per-command timer. Each sample reports `cargo_lock_notices`
+from Cargo's stderr. Cargo includes any such waits in its wall time and does
+not give their duration. Inspect the logs and competing processes before
+comparing runs.
+
+Cache counts cover the selected target tree, including any nested build slots.
+If temporary files or directories disappear during a scan, the profiler counts
+them in `vanished_entries`. Treat growth as approximate when either scan reports
+removals or another writer uses the tree. A missing or replaced target or a read error
+invalidates the run. These cache observations never relax source checks.
 
 Add `--measure-compiler` for edit-to-check experiments. It uses the maintained
 per-child `wait4` instrumentation at a stable path within the target and records
 compiler-unit time and peak RSS; use that same option for both comparison arms.
 The initial instrumented run may need warming. Cached units receive no invented
 compiler measurements. Custom compiler/wrapper overrides must be unset so the
-reported Cargo and rustc binaries are the ones executed. Local reports have the separate
+reported Cargo and rustc binaries are the ones executed. Both local modes use
+a private outer wrapper that runs only the selected compiler or measurement
+launcher. The wrapper refuses a nested workspace wrapper, whose path Cargo
+uses in artifact hashes and whose flags may change the output. Remove any
+`build.rustc-workspace-wrapper` setting for a pinned local run.
+The private wrapper's content hash appears
+in `compiler_wrapper_sha256`. Cargo can reuse its own rustc discovery cache
+across unchanged commands. Discovery probes and compiled artifacts are counted
+separately. Keep `CARGO_CACHE_RUSTC_INFO` and Cargo configuration identical
+across comparisons.
+
+Both local modes check the selected manifest against the source inventory
+and enforce target ownership. This includes Cargo's `-m PATH`, `-m=PATH`,
+`-mPATH` and clustered forms such as `-qmPATH`. The isolated profiler maps
+the selected manifest into its private snapshot and owns both the artifact
+and intermediate build directories. Specify one manifest at most. If the
+manifest is a symlink, Cargo still finds sources relative to the directory
+containing the link. The profiler preserves that directory.
+
+Local reports have the separate
 `iroha-local-build-diagnostic-v1` schema and do not establish release resource or
 authenticated artifact qualification. The wrapper's `CARGO_FAST_TIMINGS=1`
-diagnostic switch emits phase timings without changing source capture or Cargo
-fingerprints.
+diagnostic switch uses Bash's timer with millisecond resolution. Cargo inherits
+the same native search paths as in an untimed invocation. This avoids injecting
+an SDK launcher's `CPATH` and `SDKROOT` into native dependency fingerprints.
 
 The default isolated mode of `scripts/profile_cargo_build.py` keeps Cargo artifacts
 and its report outside the checkout and never gives the
@@ -66,6 +111,13 @@ On macOS, select Xcode's actual Git binary on PATH (locate it with
 `xcrun --find git`). The `/usr/bin/git` system launcher may be terminated by
 macOS when copied for private execution. The selected Git path and bytes must
 match between baseline and candidate.
+
+The macOS system shell can clear Cargo's dynamic loader paths. When the
+fallback path is empty, the measurement helper supplies the pinned Rust
+toolchain's library directory to the compiler child if it contains
+`libLLVM.dylib`. This lets `rust-objcopy` apply the requested stripping
+options. Check the compiler diagnostics as well as the exit code. A failed
+strip can leave a runnable executable and only a warning.
 
 Before measuring, the profiler creates an inode-independent source snapshot
 from Git's tracked and non-ignored untracked path list. This preserves dirty

@@ -1,5 +1,5 @@
 //! Read-only authentication of the original global lane state through native certified history.
-use super::{State, WorldReadOnly};
+use super::{State, StateReadOnly as _, WorldReadOnly};
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
 use iroha_crypto::HashOf;
 use iroha_data_model::{
@@ -57,11 +57,20 @@ impl State {
     pub fn verified_sumeragi_lane_state(
         &self,
     ) -> Result<Option<VerifiedSumeragiLaneState<'_>>, Attempt<String>> {
+        self.inspect_sumeragi_lane_history(|_| Ok(()))
+    }
+
+    /// Visit each certified successor in order. Observations are provisional until the
+    /// complete prefix joins the original native tip and the publication is still current.
+    pub(crate) fn inspect_sumeragi_lane_history(
+        &self,
+        mut visit: impl FnMut(&super::VerifiedNativeExecutionCarrier) -> Result<(), String>,
+    ) -> Result<Option<VerifiedSumeragiLaneState<'_>>, Attempt<String>> {
         let generation = self.state_view_generation();
         if !generation.is_multiple_of(2) {
             return Ok(None);
         }
-        let (height, carrier, network, expected) = {
+        let (height, carrier, network, expected, tip) = {
             let view = self.view();
             let Some(carrier) = view.block_hashes.last().copied() else {
                 return Ok(None);
@@ -73,7 +82,13 @@ impl State {
                 view.world().sumeragi_lanes(),
             )
             .map_err(|error| error.to_string())?;
-            (height, carrier, view.network_id, expected)
+            (
+                height,
+                carrier,
+                view.network_id,
+                expected,
+                view.native_execution_tip(),
+            )
         };
         if height < 2
             || !super::is_stable_state_view_generation(generation, self.state_view_generation())
@@ -124,7 +139,14 @@ impl State {
                         format!("required historical native lane state source {next}: {error}")
                     })
                 })?;
-                verifier.push_height(block, bytes.as_slice())?;
+                if let Some(verified) = verifier.push_height(block, bytes.as_slice())? {
+                    if next == height && tip.is_none_or(|tip| !verified.matches_original_tip(tip)) {
+                        return Err(
+                            "native lane history differs from original execution result".into()
+                        );
+                    }
+                    visit(&verified)?;
+                }
             }
             archive.recheck_namespace().map_err(archive_attempt)?;
             let lanes = verifier.into_current_lanes()?;

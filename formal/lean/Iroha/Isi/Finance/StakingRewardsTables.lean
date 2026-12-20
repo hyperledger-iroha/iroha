@@ -36,6 +36,14 @@ structure ClaimReceipt where
   lifecycleSeal : Nat
   deriving DecidableEq
 
+/-- The original beneficiary owns this counter across changes of controller.
+Only receipt archival advances the compacted prefix. -/
+structure ClaimSequence where
+  original : AccountId
+  next : Nat
+  compacted : Nat
+  deriving DecidableEq
+
 structure Rewards where
   feeState : Oracle.Fee.State
   feeCodec : Oracle.Fee.Codec
@@ -45,6 +53,7 @@ structure Rewards where
   owners : Nat × AccountId × Nat → Except Err (Option Beneficiary)
   service : Nat × Nat → Except Err (Option (Nat × List AccountId))
   credits : Nat × AccountId → Except Err (Option Nat)
+  sequences : Nat × AccountId → Except Err (Option ClaimSequence)
   /-- RewardsState.reserved_xor and next_claim indexed by the immutable state prefix. -/
   reserves : Nat → Except Err (Option (Nat × Nat))
   receipts : Nat × Nat → Option ClaimReceipt
@@ -82,6 +91,12 @@ def Rewards.authenticatedOwner (r : Rewards) (b : Binding) (original : AccountId
   if v.account != original then
     check ((← r.aliases (b.coordinates,original)) == some (original,original))
   return v
+
+/-- A missing row means no previous claim. Stored rows must identify their original beneficiary. -/
+def Rewards.claimSequence (r : Rewards) (key : Nat × AccountId) : Except Err (Nat × Nat) := do
+  let some c ← r.sequences key | return (0,0)
+  check (c.original == key.2 && c.next > 0 && c.compacted <= c.next)
+  return (c.next,c.compacted)
 
 def earningMonth (t : Nat) : Except Err Nat := do
   let (lo,_) ← Iroha.Isi.Asset.Maintenance.selectBounds Iroha.Isi.Asset.Maintenance.epoch t

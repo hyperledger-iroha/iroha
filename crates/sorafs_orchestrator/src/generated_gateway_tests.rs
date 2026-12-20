@@ -661,7 +661,7 @@ impl Drop for Server {
     }
 }
 
-fn payload_manifest(payload: &[u8], plan: &CarBuildPlan) -> ManifestV1 {
+pub(super) fn payload_manifest(payload: &[u8], plan: &CarBuildPlan) -> ManifestV1 {
     let stats = CarWriter::new(plan, payload)
         .unwrap()
         .write_to(std::io::sink())
@@ -808,6 +808,14 @@ async fn fetch_via_gateway_streams_chunks() {
     )
     .unwrap();
     // The context-taking facade must retain every guard before any HTTP request.
+    let strict =
+        OrchestratorConfig::default().with_transport_policy(super::TransportPolicy::SoranetStrict);
+    assert!(matches!(
+        fetch_via_gateway_with_context(strict, &plan, context.clone(), None, None).await,
+        Err(super::GatewayOrchestratorError::Orchestrator(
+            super::OrchestratorError::EstablishedRouteRequired
+        ))
+    ));
     let mut disabled = OrchestratorConfig::default();
     disabled.fetch.verify_digests = false;
     assert!(matches!(

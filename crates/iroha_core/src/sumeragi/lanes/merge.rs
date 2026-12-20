@@ -23,7 +23,9 @@ use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     block::{ExternalExecutionContext, SignedBlock},
     parameter::execution_output::MERGED_INPUT_OVERHEAD_BYTES,
-    sumeragi_lanes::{SumeragiLaneMerge, SumeragiLanePolicy, SumeragiLaneState},
+    sumeragi_lanes::{
+        SumeragiLaneMerge, SumeragiLanePolicy, SumeragiLaneRecord, SumeragiLaneState,
+    },
     transaction::{SignedTransaction, TransactionEntrypoint},
 };
 use iroha_model_base::topology::LaneId;
@@ -880,6 +882,13 @@ fn merge_buffer_refusal(error: ChargedBufferError) -> MergeError {
     })
 }
 
+/// The original retirement carrier may still merge a prefix. A settlement hold
+/// keeps the record visible beyond that carrier without extending the window.
+fn merge_window_closed(record: &SumeragiLaneRecord, height: u64) -> bool {
+    !cfg!(all(test, sumeragi_core_mutation = "HC894"))
+        && record.retirement_height().is_some_and(|end| height > end)
+}
+
 /// The merges a leader proposes at global height `height` over the committed state `view`
 /// (§4.2): per active lane, the next contiguous blocks its local store has committed, up to
 /// `max_merge_blocks` and the block's input slots ([`MergeBudget`]), and the slots they
@@ -910,7 +919,7 @@ pub fn propose<V: StateReadOnly>(
     let active = lanes
         .lanes
         .iter()
-        .filter(|record| height > record.active_from)
+        .filter(|record| height > record.active_from && !merge_window_closed(record, height))
         .collect::<Vec<_>>();
     if active.is_empty() {
         return Ok(MergeProposal::default());
@@ -922,10 +931,28 @@ pub fn propose<V: StateReadOnly>(
     let capacity = budget.capacity;
     request.admit(&view.execution_budget())?;
     let start = usize::try_from(height % u64::try_from(active.len()).unwrap_or(1)).unwrap_or(0);
+    // Each authenticated frame costs a read even when its inputs have gone stale.
+    // Growing the backlog on every retry can exhaust the fixed build deadline
+    // indefinitely. A fresh replacement narrows the total prefix, preserving
+    // the rotating first lane's full input capacity for at least one frame.
+    // Never change the prefix budget on a retry of the same build request.
+    let per_lane = u64::from(policy.max_merge_blocks);
+    let mut remaining =
+        if request.build_view == 0 || cfg!(all(test, sumeragi_core_mutation = "HC883")) {
+            u64::MAX
+        } else {
+            per_lane
+                .checked_shr(u32::try_from(request.build_view).unwrap_or(u32::MAX))
+                .unwrap_or(0)
+                .max(1)
+        };
     let mut used = 0usize;
     let mut time_floor_ms = 0u64;
     let mut merges = Vec::new();
     for offset in 0..active.len() {
+        if remaining == 0 {
+            break;
+        }
         let record = active[(start + offset) % active.len()];
         let Some(from) = record.merged.height.checked_add(1) else {
             continue;
@@ -933,12 +960,7 @@ pub fn propose<V: StateReadOnly>(
         let Some(tip) = source.tip(record.lane, &record.incarnation)? else {
             continue;
         };
-        let last = tip.min(
-            record
-                .merged
-                .height
-                .saturating_add(u64::from(policy.max_merge_blocks)),
-        );
+        let last = tip.min(record.merged.height.saturating_add(per_lane.min(remaining)));
         let mut end = None;
         for lane_height in from..=last {
             let Some(block) =
@@ -967,6 +989,7 @@ pub fn propose<V: StateReadOnly>(
             end = Some((lane_height, block));
         }
         if let Some((to, block)) = end {
+            remaining -= to - record.merged.height;
             merges.push(SumeragiLaneMerge {
                 lane: record.lane,
                 incarnation: record.incarnation,
@@ -1008,8 +1031,9 @@ fn load(
 ) -> Result<Vec<(LaneId, bool, CommittedLaneBlock)>, MergeError> {
     let invalid =
         |lane: LaneId, reason: &str| MergeError::Invalid(format!("lane {lane}: {reason}"));
+    // Check the entire list before consulting storage. A missing earlier
+    // prefix must not mask a later reference past its retirement carrier.
     let mut previous: Option<LaneId> = None;
-    let mut blocks = Vec::new();
     for merge in merges {
         let lane = merge.lane;
         if previous.is_some_and(|previous| previous >= lane) {
@@ -1025,6 +1049,9 @@ fn load(
         if height <= record.active_from {
             return Err(invalid(lane, "the lane is not active yet"));
         }
+        if merge_window_closed(record, height) {
+            return Err(invalid(lane, "the lane merge window has closed"));
+        }
         if record.merged.height.checked_add(1) != Some(merge.from) || merge.is_empty() {
             return Err(invalid(
                 lane,
@@ -1034,6 +1061,13 @@ fn load(
         if merge.len() > u64::from(policy.max_merge_blocks) {
             return Err(invalid(lane, "the range exceeds max_merge_blocks"));
         }
+    }
+    let mut blocks = Vec::new();
+    for merge in merges {
+        let lane = merge.lane;
+        let record = lanes
+            .lane(lane)
+            .ok_or_else(|| invalid(lane, "no such lane"))?;
         if !source
             .execution_wait_for(lane, &merge.incarnation, merge.to, wait, request)
             .map_err(MergeError::Storage)?
@@ -1191,6 +1225,10 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use tests::with_original_lane_merge_fixture;
+#[cfg(test)]
+pub(in crate::sumeragi) use tests::{
+    advance_retirement, assert_original_burn, paid_instruction, retirement_fixture,
+};
 
 #[cfg(test)]
 #[path = "merge_storage_tests.rs"]

@@ -56,7 +56,7 @@ def releaseCheck (x : Observations) : Option Bool :=
 
 def checks (x : Observations) : Checks :=
   ⟨x.predecessorEncodes, publications x.descriptors, x.resolved,
-    encoded x.descriptors && x.capacity && x.transitions && x.migration,
+    encoded x.descriptors && x.capacity && x.transitions && x.migration && x.sccpVerifiers,
     x.stranded.isSome, releaseCheck x⟩
 
 theorem checks_known (x : Observations) : (checks x).predecessorKnown = x.predecessorEncodes := rfl
@@ -191,14 +191,27 @@ theorem completed_row {b id r s x row} (ok : runRow b id r s x = some row) :
     obtain ⟨o, t⟩ := pair
     cases o <;> cases ins : x.installs <;> simp [step, observe, ins] at ok <;> cases ok <;> rfl
 
+private theorem supported_activation_native_pass {b id r s x row}
+    (ok : runRow b id r s x = some row) (activated : row.outcome = .activated)
+    (support : x.support = .supported) : nativePass x.native = true := by
+  have settled := completed_row ok
+  rw [activated] at settled
+  simpa [checks, releaseCheck, support] using (Upgrade.activated_iff.mp settled).1.checked
+
+/-- An activated row on a supporting release passed the catalog-dependent SCCP
+accounting check, including the completion paths of outstanding obligations. -/
+theorem supported_activation_checked_sccp {b id r s x row}
+    (ok : runRow b id r s x = some row) (activated : row.outcome = .activated)
+    (support : x.support = .supported) : x.native .sccpAccounting = true := by
+  have passed := supported_activation_native_pass ok activated support
+  cases hp : x.native .sccpAccounting <;> simp [nativePass, hp] at *
+
 /-- Supported local activation passed the actual Parliament family's transition check. -/
 theorem supported_activation_checked_parliament {b id r s x row}
     (ok : runRow b id r s x = some row) (activated : row.outcome = .activated)
     (support : x.support = .supported) : x.native .parliament = true := by
-  have settled := completed_row ok
-  rw [activated] at settled
-  have checked := (Upgrade.activated_iff.mp settled).1.checked
-  cases hp : x.native .parliament <;> simp [checks, releaseCheck, support, nativePass, hp] at *
+  have passed := supported_activation_native_pass ok activated support
+  cases hp : x.native .parliament <;> simp [nativePass, hp] at *
 
 def modelWork (w : Work) : Upgrade.Work := ⟨w.id, w.record, fun s => checks (w.observations s)⟩
 

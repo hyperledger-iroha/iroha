@@ -2,11 +2,16 @@ package org.hyperledger.iroha.sdk.client
 
 import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.concurrent.CompletableFuture
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
 import org.hyperledger.iroha.sdk.client.transport.TransportRequest
 import org.hyperledger.iroha.sdk.client.transport.TransportResponse
 import org.hyperledger.iroha.sdk.core.model.NetworkId
+import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
+import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
@@ -121,6 +126,43 @@ class CurrentIdentifierOwnerContractTest {
     }
 
     @Test
+    fun phonePolicyRequiresAnIndependentMlDsa87AuthorityAndFullDomainMessage() {
+        val resolver = currentOwnerExecuteFixture()["resolver_public_key"] as String
+        val classical = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x41))
+        val algorithm = SigningAlgorithm.ML_DSA_87
+        val (secret, key) = NativeSignerBridge.keypairFromSeed(algorithm, ByteArray(32) { 0x23 })
+        val attestor = encodePublicKeyMultihash(0x10, key)
+        fun policy(pin: String?, opener: String = resolver) = IdentifierPolicySummary(
+            "phone#retail", "phone_retail", beneficiary, true, IdentifierNormalization.PHONE_E164,
+            resolver, IdentifierOwnerInputV1.BACKEND, null, null, null, null, opener,
+            phoneRetailAttestorPublicKey = pin,
+        )
+        try {
+            for (invalid in listOf(policy(null), policy(classical), policy(resolver), policy(attestor, attestor))) {
+                assertFailsWith<IllegalArgumentException> { invalid.prepareRequest("+819012345678", "12".repeat(32)) }
+            }
+            assertEquals("prepare", policy(attestor).prepareRequest("+819012345678", "12".repeat(32)).phase)
+            val payload = phone()
+            val message = payload.attestationMessage()
+            // SHA-256 compares the Rust RamLfeAttestationPayload bytes only. Sign the full message.
+            assertContentEquals(
+                dataBytes("58f4db503b12240c25ce0f1c43f321bdedfe25ffeb86a8603f163d6585811e03"),
+                MessageDigest.getInstance("SHA-256").digest(message),
+            )
+            val signature = NativeSignerBridge.signDetached(algorithm, secret, message)
+            val original = PhoneRetailCanonicalityAttestationV1(payload, signature.joinToString("") { "%02x".format(it) })
+            val carrier = NoritoDecoder(IdentifierReceiptCanonicalEncoder.encodePhoneCarrier(original), NoritoCodec.DEFAULT_FLAGS)
+            val length = carrier.readLength((carrier.flags and NoritoHeader.COMPACT_LEN) != 0)
+            val bare = carrier.readBytes(length.toInt())
+            assertContentEquals("iroha.identifier.phone_retail_canonicality.v1\u0000".toByteArray(Charsets.US_ASCII) + bare, message)
+            assertTrue(NativeSignerBridge.verifyDetached(algorithm, key, message, signature))
+            assertFalse(NativeSignerBridge.verifyDetached(algorithm, key, bare, signature))
+        } finally {
+            secret.fill(0)
+        }
+    }
+
+    @Test
     fun phoneStatementCannotReplaceAnyOriginalOpeningField() {
         val signed = PhoneRetailCanonicalityAttestationV1(phone(), "aa".repeat(64))
         val original = opening().payload
@@ -196,9 +238,9 @@ class CurrentIdentifierOwnerContractTest {
         assertEquals(exact, signature(network, "POST", uri, body))
     }
 
-    private fun executePolicy(key: String, active: Boolean = true) = RamLfeProgramPolicySummary(
+    private fun executePolicy(key: String, active: Boolean = true, openingKey: String = key) = RamLfeProgramPolicySummary(
         "identifier_lookup_retail", beneficiary, active, key, IdentifierOwnerInputV1.BACKEND, "signed",
-        null, null, null, null, key,
+        null, null, null, null, openingKey,
     )
     @Suppress("UNCHECKED_CAST")
     private fun executeResponseMap() = (currentOwnerExecuteFixture()["response"] as Map<String, Any?>).toMutableMap()
@@ -206,14 +248,18 @@ class CurrentIdentifierOwnerContractTest {
     private fun dataBytes(value: String) = ByteArray(value.length / 2) { index -> value.substring(index * 2, index * 2 + 2).toInt(16).toByte() }
 
     @Test
-    fun genuineExecuteFixtureMatchesNativeFullPayloadPrehashAndIndependentResolver() {
+    fun genuineExecuteFixtureMatchesNativeMlDsa87MessageAndIndependentResolver() {
         val fixture = currentOwnerExecuteFixture()
         val response = decodeExecute(executeResponseMap())
         val encoded = IdentifierReceiptCanonicalEncoder.encodeExecution(response.execution)
         assertContentEquals(dataBytes(fixture["canonical_execution_payload_hex"] as String), encoded)
-        assertContentEquals(dataBytes(fixture["execution_prehash_hex"] as String), org.hyperledger.iroha.sdk.crypto.IrohaHash.prehash(encoded))
+        assertContentEquals(dataBytes(fixture["execution_message_hex"] as String), IdentifierReceiptVerifier.executionMessage(response.execution))
+        assertEquals(2 * SignatureAdmission.ML_DSA_87_SIGNATURE_LENGTH, requireNotNull(response.attestation.signature).length)
         val policy = executePolicy(fixture["resolver_public_key"] as String)
         assertTrue(response.verifyResolverSignature(policy))
+        val classicalKey = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x41))
+        assertFalse(response.verifyResolverSignature(executePolicy(classicalKey)))
+        assertFalse(response.verifyResolverSignature(executePolicy(policy.resolverPublicKey, openingKey = classicalKey)))
         assertFailsWith<IllegalArgumentException> { response.verifyResolverSignature(executePolicy(policy.resolverPublicKey, false)) }
     }
 

@@ -161,7 +161,7 @@ fn penalty_action_owner_preserves_sole_wire_schema_json_and_original_shared_grap
                 parent_service_commit_qc: Some(
                     crate::consensus::NposParentServiceCommitQc::from_untrusted(vec![1, 2, 3]),
                 ),
-                evidence_admissions: vec![],
+                evidence_admissions: crate::consensus::NposEvidenceAdmissions::default(),
                 penalty_actions: shared,
             };
             let wire = SoleEffectsWire {
@@ -190,7 +190,9 @@ fn penalty_action_owner_preserves_sole_wire_schema_json_and_original_shared_grap
                 parent_service_commit_qc: wire
                     .parent_service_commit_qc
                     .map(crate::consensus::NposParentServiceCommitQc::from_untrusted),
-                evidence_admissions: wire.evidence_admissions,
+                evidence_admissions: crate::consensus::NposEvidenceAdmissions::from_untrusted(
+                    wire.evidence_admissions,
+                ),
                 penalty_actions: NposPenaltyActions::from_untrusted(wire.penalty_actions),
             }));
             assert_eq!(ordinary.encode_wire().unwrap(), framed);

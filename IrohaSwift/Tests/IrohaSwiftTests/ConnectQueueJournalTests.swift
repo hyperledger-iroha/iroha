@@ -3,6 +3,8 @@ import XCTest
 @testable import IrohaSwift
 
 final class ConnectQueueJournalTests: XCTestCase {
+    private static let payloadHashHex = "0c9013aace0ce95d2142a591dac6a41e84b9723221ef528768652f724aa75ba3"
+
     func testAppendAndReadRecords() throws {
         try requireBlake3()
         let tmp = makeTemporaryDirectory()
@@ -56,6 +58,90 @@ final class ConnectQueueJournalTests: XCTestCase {
         XCTAssertEqual(records.map(\.sequence), [2, 3])
     }
 
+    func testOversizedLiveAppendLeavesJournalUnchanged() throws {
+        let tmp = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sessionID = Data("oversized-append".utf8)
+        let storage = ConnectQueueStorage(sessionID: sessionID,
+                                          configuration: .init(rootDirectory: tmp),
+                                          fileManager: .default)
+        try storage.ensureSessionDirectory()
+        let retained = try ConnectJournalRecord(direction: .appToWallet,
+                                                sequence: 1,
+                                                payloadHash: Data(repeating: 0x11, count: 32),
+                                                ciphertext: Data([1]),
+                                                receivedAtMs: 1,
+                                                expiresAtMs: 100)
+        let bytes = try retained.encodeEnvelope()
+        try bytes.write(to: storage.appQueueURL)
+        let journal = ConnectQueueJournal(sessionID: sessionID,
+                                          configuration: .init(rootDirectory: tmp,
+                                                               maxRecordsPerQueue: 1,
+                                                               maxBytesPerQueue: bytes.count))
+        XCTAssertThrowsError(try journal.append(direction: .appToWallet,
+                                                 sequence: 2,
+                                                 ciphertext: Data([2, 2]),
+                                                 receivedAtMs: 2)) { error in
+            guard case ConnectQueueError.overflow(let limit) = error else {
+                return XCTFail("expected a byte limit error, got \(error)")
+            }
+            XCTAssertEqual(limit, bytes.count)
+        }
+        XCTAssertEqual(try Data(contentsOf: storage.appQueueURL), bytes)
+        XCTAssertEqual(try journal.records(direction: .appToWallet, nowMs: 2), [retained])
+    }
+
+    func testByteLimitAllowsExactFitAndPrunesExpiryBeforeEviction() throws {
+        try requireBlake3()
+        let tmp = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let empty = try ConnectJournalRecord(direction: .walletToApp,
+                                             sequence: 0,
+                                             payloadHash: Data(count: 32),
+                                             ciphertext: Data(),
+                                             receivedAtMs: 0,
+                                             expiresAtMs: 1)
+        let overhead = try empty.encodeEnvelope().count
+        let limit = 2 * (overhead + 1)
+        let journal = ConnectQueueJournal(sessionID: Data("byte-limit".utf8),
+                                          configuration: .init(rootDirectory: tmp,
+                                                               maxRecordsPerQueue: 2,
+                                                               maxBytesPerQueue: limit))
+        try journal.append(direction: .walletToApp, sequence: 1, ciphertext: Data([1]), receivedAtMs: 1)
+        try journal.append(direction: .walletToApp, sequence: 2, ciphertext: Data([2]),
+                           receivedAtMs: 2, ttlOverrideMs: 1)
+        try journal.append(direction: .walletToApp, sequence: 3, ciphertext: Data([3]), receivedAtMs: 3)
+        let retained = try journal.records(direction: .walletToApp, nowMs: 3)
+        XCTAssertEqual(retained.map(\.sequence), [1, 3])
+        try journal.append(direction: .walletToApp, sequence: 4, ciphertext: Data(count: limit),
+                           receivedAtMs: 4, ttlOverrideMs: 0)
+        XCTAssertEqual(try journal.records(direction: .walletToApp, nowMs: 4), retained)
+        try journal.append(direction: .walletToApp, sequence: 5,
+                           ciphertext: Data(count: limit - overhead),
+                           receivedAtMs: 5)
+        let records = try journal.records(direction: .walletToApp, nowMs: 5)
+        XCTAssertEqual(records.map(\.sequence), [5])
+        XCTAssertEqual(try records.first?.encodeEnvelope().count, limit)
+    }
+
+    func testNonpositiveRecordLimitRejectsLiveAppendWithoutCreatingAQueue() throws {
+        let tmp = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        for limit in [-1, 0] {
+            let journal = ConnectQueueJournal(sessionID: Data("no-slots".utf8),
+                                              configuration: .init(rootDirectory: tmp,
+                                                                   maxRecordsPerQueue: limit))
+            XCTAssertThrowsError(try journal.append(direction: .appToWallet, sequence: 1,
+                                                     ciphertext: Data([1]), receivedAtMs: 1)) { error in
+                guard case ConnectQueueError.overflow(let reported) = error else {
+                    return XCTFail("expected a record limit error, got \(error)")
+                }
+                XCTAssertEqual(reported, limit)
+            }
+            XCTAssertTrue(try journal.records(direction: .appToWallet, nowMs: 1).isEmpty)
+        }
+    }
+
     func testPopOldestRemovesRecords() throws {
         try requireBlake3()
         let tmp = makeTemporaryDirectory()
@@ -80,6 +166,77 @@ final class ConnectQueueJournalTests: XCTestCase {
         XCTAssertEqual(remaining.map(\.sequence), [12])
     }
 
+    func testConcurrentPopsAcrossAliasedJournalHandlesConsumeEachFrameOnce() throws {
+        final class Results: @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var sequences: [UInt64] = []
+
+            func record(_ records: [ConnectJournalRecord]) {
+                lock.lock()
+                defer { lock.unlock() }
+                sequences.append(contentsOf: records.map(\.sequence))
+            }
+        }
+
+        let tmp = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let root = tmp.appendingPathComponent("root", isDirectory: true)
+        let alias = tmp.appendingPathComponent("alias", isDirectory: true)
+        let sessionID = Data("concurrent-pops".utf8)
+        let storage = ConnectQueueStorage(sessionID: sessionID,
+                                          configuration: .init(rootDirectory: root),
+                                          fileManager: .default)
+        try storage.ensureSessionDirectory()
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+        let count = 16
+        var seed = Data()
+        for index in 0...count {
+            let record = try ConnectJournalRecord(direction: .appToWallet,
+                                                  sequence: UInt64(index),
+                                                  payloadHash: Data(count: 32),
+                                                  ciphertext: Data([UInt8(index)]),
+                                                  receivedAtMs: 1,
+                                                  expiresAtMs: 100)
+            seed.append(try record.encodeEnvelope())
+        }
+        try seed.write(to: storage.appQueueURL)
+        let results = Results()
+        DispatchQueue.concurrentPerform(iterations: count) { index in
+            let directory = index.isMultiple(of: 2) ? root : alias
+            let journal = ConnectQueueJournal(sessionID: sessionID, configuration: .init(rootDirectory: directory))
+            do {
+                results.record(try journal.popOldest(direction: .appToWallet, count: 1, nowMs: 2))
+            } catch {
+                XCTFail("concurrent pop failed with \(error)")
+            }
+        }
+        XCTAssertEqual(results.sequences.sorted(), (0..<count).map(UInt64.init))
+        let journal = ConnectQueueJournal(sessionID: sessionID, configuration: .init(rootDirectory: root))
+        XCTAssertEqual(try journal.records(direction: .appToWallet, nowMs: 2).map(\.sequence), [UInt64(count)])
+    }
+
+    func testConcurrentAppendsAcrossJournalHandlesKeepEveryFrame() throws {
+        try requireBlake3()
+        let tmp = makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sessionID = Data("concurrent-appends".utf8)
+        let count = 16
+        DispatchQueue.concurrentPerform(iterations: count) { index in
+            let journal = ConnectQueueJournal(sessionID: sessionID, configuration: .init(rootDirectory: tmp))
+            do {
+                try journal.append(direction: .walletToApp,
+                                   sequence: UInt64(index),
+                                   ciphertext: Data([UInt8(index)]),
+                                   receivedAtMs: 1)
+            } catch {
+                XCTFail("concurrent append failed with \(error)")
+            }
+        }
+        let journal = ConnectQueueJournal(sessionID: sessionID, configuration: .init(rootDirectory: tmp))
+        let records = try journal.records(direction: .walletToApp, nowMs: 2)
+        XCTAssertEqual(records.map(\.sequence).sorted(), (0..<count).map(UInt64.init))
+    }
+
     func testPopOldestRejectsNonPositiveCount() throws {
         try requireBlake3()
         let tmp = makeTemporaryDirectory()
@@ -98,11 +255,77 @@ final class ConnectQueueJournalTests: XCTestCase {
         }
     }
 
+    private func journalRecordFixture() throws -> Data {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<4 { root.deleteLastPathComponent() }
+        let fixture = root.appendingPathComponent("fixtures/sdk/connect_journal_record_v1.hex")
+        let hex = try String(contentsOf: fixture, encoding: .utf8).trimmingCharacters(in: .newlines)
+        return try XCTUnwrap(Data(hexString: hex))
+    }
+
+    func testJournalRecordMatchesSharedEnvelope() throws {
+        let bytes = try journalRecordFixture()
+        let record = try ConnectJournalRecord(direction: .appToWallet,
+                                              sequence: 1,
+                                              payloadHash: XCTUnwrap(Data(hexString: Self.payloadHashHex)),
+                                              ciphertext: Data("payload-hash".utf8),
+                                              receivedAtMs: 0,
+                                              expiresAtMs: 60_000)
+        XCTAssertEqual(try record.encodeEnvelope(), bytes)
+        let decoded = try ConnectJournalRecord.decode(from: bytes, offset: 0)
+        XCTAssertEqual(decoded.record, record)
+        XCTAssertEqual(decoded.bytes, bytes.count)
+    }
+
+    func testJournalRecordRejectsMismatchedCiphertextLengthWithValidChecksum() throws {
+        let bytes = try journalRecordFixture()
+        let lengthOffset = 1 + 8 + 8 + 8
+        for length in [UInt32(11), 13, .max] {
+            var payload = Data(bytes.dropFirst(ConnectJournalRecord.headerLength))
+            withUnsafeBytes(of: length.littleEndian) {
+                payload.replaceSubrange(lengthOffset..<(lengthOffset + 4), with: $0)
+            }
+            // Recompute the outer checksum over the altered inner length.
+            let malformed = noritoEncode(typeName: ConnectJournalRecord.schemaName, payload: payload)
+            XCTAssertThrowsError(try ConnectJournalRecord.decode(from: malformed + bytes, offset: 0)) { error in
+                guard case ConnectQueueError.corrupted = error else {
+                    return XCTFail("expected ciphertext length rejection, got \(error)")
+                }
+            }
+        }
+    }
+
+    func testJournalRecordConsumesOnlyOneEnvelopeFromSlicedData() throws {
+        let bytes = try journalRecordFixture()
+        let stream = (Data([0xff]) + bytes + bytes).dropFirst()
+        let first = try ConnectJournalRecord.decode(from: stream, offset: 0)
+        XCTAssertEqual(first.bytes, bytes.count)
+        let second = try ConnectJournalRecord.decode(from: stream, offset: first.bytes)
+        XCTAssertEqual(second.record, first.record)
+        XCTAssertEqual(first.bytes + second.bytes, stream.count)
+    }
+
+    func testJournalRecordRejectsExtremeOffsetsAndPayloadLengths() throws {
+        let bytes = try journalRecordFixture()
+        for offset in [Int.min, -1, bytes.count - ConnectJournalRecord.headerLength + 1, bytes.count, Int.max] {
+            XCTAssertThrowsError(try ConnectJournalRecord.decode(from: bytes, offset: offset))
+        }
+        let lengthOffset = 4 + 2 + 16 + 1
+        for length in [UInt64(Int.max), .max] {
+            var malformed = bytes
+            withUnsafeBytes(of: length.littleEndian) {
+                malformed.replaceSubrange(lengthOffset..<(lengthOffset + 8), with: $0)
+            }
+            XCTAssertThrowsError(try ConnectJournalRecord.decode(from: malformed, offset: 0))
+        }
+    }
+
     func testPayloadHashUsesBlake3() throws {
         try requireBlake3()
         let payload = Data("payload-hash".utf8)
         let expected = try XCTUnwrap(NoritoNativeBridge.shared.blake3Hash(data: payload),
                                      "NoritoBridge blake3 hashing is unavailable")
+        XCTAssertEqual(expected.hexEncodedString(), Self.payloadHashHex)
 
         let tmp = makeTemporaryDirectory()
         let journal = ConnectQueueJournal(sessionID: Data("session-blake3".utf8),

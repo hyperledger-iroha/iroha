@@ -8,9 +8,11 @@
 //! Pending observation, canonical block admission, pristine finality effects and restored
 //! evidence use this original-history verifier. TODO(S8 release blocker): retain all decoded
 //! evidence/context allocations in the original preparation pool; source-read accounting alone
-//! does not fund that graph. Native lane evidence retains its original source and branch owner;
-//! completed offender vectors/compact keys move funded into admission. World record/COW
-//! clones, decoded proofs and cryptographic context allocations remain unfunded TODOs.
+//! does not fund that graph. Root demotion slots move their header owners into an exact
+//! execution-pool buffer. Native lane evidence retains its original source and branch owner;
+//! completed offender vectors/compact keys move funded into admission. World current/undo
+//! nodes are prepaid and retain the original immutable record body. Decoded proofs
+//! and cryptographic context allocations remain unfunded TODOs.
 
 use std::num::NonZeroUsize;
 
@@ -31,7 +33,7 @@ use iroha_sumeragi::{
 };
 
 use super::{crypto::BlsCrypto, schedule::ScheduledSlot, startup::GENESIS_HEIGHT};
-use crate::state::{NativeExecutionTip, StateReadOnly, WorldReadOnly};
+use crate::state::{EvidencePreparationError, NativeExecutionTip, StateReadOnly, WorldReadOnly};
 
 /// Authentication failure keeps local source failures distinct from invalid signed reports.
 #[derive(Debug, thiserror::Error)]
@@ -42,7 +44,7 @@ pub enum NativeEvidenceError {
     /// Retained lane source I/O or local capacity refusal; never blame the signed report.
     #[error("native lane evidence source: {0}")]
     Source(crate::execution_attempt::ExecutionAttemptError<std::io::Error>),
-    /// Exact local capacity/allocator refusal while retaining the offender graph.
+    /// Exact local capacity/allocator refusal for demotion history or offender storage.
     #[error(transparent)]
     Preparation(#[from] crate::state::EvidencePreparationError),
     /// The requested subject or its authenticated schedule is inconsistent.
@@ -231,7 +233,19 @@ pub fn verify_from_state(
         .min(grandparent_height.unwrap_or(parent_height));
     let mut parent = None;
     let mut grandparent = None;
-    let mut headers = Vec::new();
+    let count = interval
+        .map_or(Some(0), |(first, last)| {
+            last.checked_sub(first)?.checked_add(1)
+        })
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or(EvidencePreparationError::Invariant)?;
+    let budget = state.execution_budget();
+    #[cfg(all(test, sumeragi_core_mutation = "HC923"))]
+    let header_budget = &iroha_allocation::AllocationBudget::new(budget.limit_bytes());
+    #[cfg(not(all(test, sumeragi_core_mutation = "HC923")))]
+    let header_budget = &budget;
+    let mut headers = iroha_allocation::ChargedBuffer::new(count, header_budget)
+        .map_err(EvidencePreparationError::from)?;
     state
         .canonical_history()
         .visit_executed_backwards(
@@ -240,26 +254,38 @@ pub fn verify_from_state(
             before_read,
             |receipt| {
                 let source_height = receipt.height();
+                // The parent is strictly above the demotion interval. Its certified
+                // identity and schedule suffice even for an invalid-proposal report.
+                if source_height == parent_height {
+                    parent = Some(receipt);
+                    return Ok(());
+                }
+                let (header, result) = receipt.into_demotion_parts();
                 if interval
                     .is_some_and(|(first, last)| first <= source_height && source_height <= last)
                 {
-                    let header = receipt.header().ok_or_else(|| {
+                    let header = header.ok_or_else(|| {
                         QueryExecutionFail::Conversion(
                             "native demotion interval contains no header".into(),
                         )
                     })?;
-                    headers.push(header.clone());
+                    headers.try_push(header).map_err(|_| {
+                        QueryExecutionFail::Conversion(
+                            "native demotion interval contains excess headers".into(),
+                        )
+                    })?;
                 }
-                if source_height == parent_height {
-                    parent = Some(receipt);
-                } else if Some(source_height) == grandparent_height {
-                    grandparent = Some(receipt);
+                if Some(source_height) == grandparent_height {
+                    grandparent = Some(result);
                 }
                 Ok(())
             },
         )
         .map_err(NativeEvidenceError::History)?;
-    headers.reverse();
+    if headers.as_slice().len() != count {
+        return Err(invalid("native demotion interval is incomplete"));
+    }
+    headers.as_mut_slice().reverse();
     let parent = parent.ok_or_else(|| invalid("original parent is absent"))?;
     let ScheduledSlot::Ready(scheduled) = &parent.commitment().schedule.next else {
         return Err(invalid("subject authority was not certified by its parent"));
@@ -315,7 +341,7 @@ pub fn verify_from_state(
         height: parent_height,
         block_hash: parent.core_hash(),
         result: parent.result(),
-        header: parent.header().cloned(),
+        header: None,
         commit_qc: None,
     };
     let context = EvidenceContext {
@@ -326,12 +352,11 @@ pub fn verify_from_state(
         parent: &parent_tip,
         parent_config: parent_config.as_ref(),
         demotion_window: window,
-        demotion_headers: &headers,
+        demotion_headers: headers.as_slice(),
     };
     // Every native parent certificate requires an exact authenticated BLS quorum.
-    // cannot authorize a proposal; independently signed conflicting values still prove safety.
     let attribution = verify_evidence(&crypto, &context, evidence)?;
-    let budget = state.execution_budget();
+    drop(headers);
     let offenders = FundedOffenders::collect(
         attribution.offenders().ones().count(),
         attribution.offenders().ones(),

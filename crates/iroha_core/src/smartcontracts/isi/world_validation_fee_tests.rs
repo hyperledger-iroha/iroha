@@ -81,71 +81,58 @@ fn sorafs_provider_governance_proposer_must_be_a_fully_bonded_citizen() {
         .expect("a fully bonded citizen may propose provider governance");
 }
 #[test]
-fn post_genesis_contract_subject_requires_its_validated_deployment() {
-    use iroha_data_model::isi::error::AccountAdmissionError;
-    let state = component_state_with_crypto_policy(State::new_for_testing(
-        World::default(),
-        Kura::blank_kura_for_testing(),
-        LiveQueryStore::start_test(),
-    ));
-    let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, 0, 0);
-    let mut block = state.block(header);
-    let mut stx = block.transaction();
+fn contract_subject_creation_after_genesis_requires_the_exact_lifecycle_binding() {
+    use crate::smartcontracts::code::ContractSubjectBinding;
+    use iroha_data_model::{events::data::DataEvent, isi::error::AccountAdmissionError};
+
+    original_alice_state_transaction!(state, header, block, stx);
     assert!(!crate::executor::is_initial_genesis_context(&stx));
-    let address = ContractAddress::derive(
-        &"hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
-            .parse()
-            .unwrap(),
-        &ALICE_ID,
-        7,
-        DataSpaceId::UNIVERSAL,
-    )
-    .unwrap();
+    let address = ContractAddress::derive(stx.network_id(), &ALICE_ID, 41, DataSpaceId::UNIVERSAL)
+        .expect("valid payout contract address");
     let subject = address.subject_id();
-    let public = Register::account(Account::new(subject.clone()));
+    stx.world.internal_event_buf.clear();
     assert!(matches!(
-        public.execute(&ALICE_ID, &mut stx),
+        Register::account(Account::new(subject.clone())).execute(&ALICE_ID, &mut stx),
         Err(InstructionExecutionError::AccountAdmission(
             AccountAdmissionError::ProtocolAccountRegistration
         ))
     ));
-    let binding =
-        crate::smartcontracts::code::ContractSubjectBinding::new_direct(&address, ALICE_ID.clone());
-    let mut invalid = binding.clone();
-    invalid.subject = ALICE_ID.clone();
+    let binding = ContractSubjectBinding::new_direct(&address, ALICE_ID.clone());
+    let mut substituted = binding.clone();
+    substituted.subject = BOB_ID.clone();
     assert!(
-        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, Some(invalid))
+        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, Some(substituted))
             .is_err()
     );
-    assert!(stx.world.account(&subject).is_err());
     assert!(stx.world.contract_subject_bindings.get(&address).is_none());
+    assert!(stx.world.account(&subject).is_err());
     assert!(stx.world.contract_subject_addresses.get(&subject).is_none());
+    assert!(stx.world.internal_event_buf.is_empty());
 
-    let before = stx.world.internal_event_buf.len();
-    let installed =
-        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, Some(binding))
-            .expect("deployment creates its own subject");
-    assert_eq!(installed, subject);
-    // Creating the subject emits exactly one account event; reactivation emits none.
-    assert_eq!(stx.world.internal_event_buf.len(), before + 1);
-    assert!(stx.world.account(&subject).is_ok());
-    assert!(stx.world.account_controller(&subject).is_none());
-    assert_eq!(
-        stx.world.contract_subject_addresses.get(&subject),
-        Some(&address)
-    );
-    let replay =
-        crate::smartcontracts::code::ContractSubjectBinding::new_direct(&address, ALICE_ID.clone());
+    for new_binding in [Some(binding), None] {
+        assert_eq!(
+            super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, new_binding)
+                .expect("the lifecycle owns this protocol subject"),
+            subject
+        );
+        assert!(stx.world.account(&subject).is_ok());
+        assert_eq!(
+            stx.world.contract_subject_addresses.get(&subject),
+            Some(&address)
+        );
+        assert!(stx.world.account_controller(&subject).is_none());
+        assert_eq!(stx.world.internal_event_buf.len(), 1);
+        assert!(matches!(
+            stx.world.internal_event_buf[0].as_ref(),
+            DataEvent::Account(AccountEvent::Created(_))
+        ));
+    }
+
+    let replay = ContractSubjectBinding::new_direct(&address, ALICE_ID.clone());
     assert!(
         super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, Some(replay))
             .is_err()
     );
-    assert_eq!(
-        super::ensure_contract_subject_binding(&ALICE_ID, &mut stx, &address, None)
-            .expect("reactivation reuses the retained binding"),
-        subject
-    );
-    assert_eq!(stx.world.internal_event_buf.len(), before + 1);
     stx.world
         .accounts
         .remove(subject.clone())
@@ -1913,6 +1900,47 @@ fn post_genesis_authority_cannot_bootstrap_another_sponsors_program() {
     .expect_err("height-two authority must not manage another sponsor's program");
     assert!(format!("{error:?}").contains("cannot manage fee sponsor program"));
 }
+#[test]
+fn replayed_genesis_header_cannot_restore_root_fee_bootstrap_exceptions() {
+    use iroha_data_model::{
+        block::{BlockHeader, consensus::SumeragiRootScope},
+        isi::SetParameter,
+        parameter::Parameter,
+    };
+
+    let state = State::new_for_testing(
+        World::default(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    seed_committed_world_test_block(&state);
+    let mut block = state.block(BlockHeader::new(NonZeroU64::MIN, None, None, 0, 0));
+    let mut stx = block.transaction();
+    assert!(stx._curr_block.is_genesis());
+    assert!(!crate::executor::is_initial_genesis_context(&stx));
+    let original = stx.root_fee_policy().unwrap().clone();
+    let mut replacement = original.clone();
+    replacement.sponsor_vault_custody_account_id = ALICE_ID.clone();
+    assert_ne!(replacement, original);
+    let update = Parameter::Custom(replacement.into_custom_parameter().unwrap());
+
+    // The synthetic committed history deliberately has no signed root metadata.
+    let error = SetParameter::new(update.clone())
+        .execute(&ALICE_ID, &mut stx)
+        .expect_err("a height-one header cannot invent Global scope");
+    assert!(format!("{error:?}").contains("root fee update requires signed root scope"));
+    // Exercise the publication guard independently, even with a valid scope.
+    let error = stx
+        .prepare_parameter_change(&update, None, Some(SumeragiRootScope::Global))
+        .err()
+        .expect("a height-one header cannot reassign the sponsor vault");
+    assert_eq!(
+        error.to_string(),
+        "root fee currency and sponsor custody are immutable after genesis"
+    );
+    assert_eq!(stx.world.parameters.get().root_fees(), Some(&original));
+}
+
 #[test]
 fn replayed_genesis_header_cannot_regain_fee_sponsor_bootstrap_authority() {
     use iroha_data_model::{

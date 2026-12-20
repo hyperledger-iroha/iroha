@@ -23,16 +23,16 @@ Metal helper:
 2. `gpuzstd_cuda_count_sequences` stages the input through pinned host memory,
    copies it to device memory on a non-blocking stream, and launches one
    deterministic scanner per chunk to count zstd sequences.
-3. The host computes chunk sequence offsets.
+3. The shared host code bounds each device count by the chunk length and
+   minimum match size, then computes disjoint output offsets.
 4. `gpuzstd_cuda_write_sequences` launches the same scanner and writes
    `(literal length, match length, offset)` records into a device sequence
    buffer, then copies them back to pinned host memory after a bounded event
    wait.
-5. The shared zstd frame encoder assembles literals, Huffman/FSE data, block
-   headers, and the frame header. Both GPU backends link the Rust-only
-   `gpuzstd_codec` owner. It has no device code or C exports, so selecting both
-   backend packages in one workspace build cannot import Metal's implementation
-   or duplicate C exports into the CUDA plugin.
+5. The shared `gpuzstd_codec` crate verifies the sequence ranges and matches
+   against the input, then assembles the literal, sequence, block and frame
+   sections. It owns no device code or plugin C exports. The CUDA plugin can
+   link it without importing Metal.
 
 The CUDA kernels do not use atomics or scheduling-dependent reductions for
 output bytes. Each chunk owns its hash table and sequence range, so launch order
@@ -49,10 +49,10 @@ self-test to prove CUDA availability; it does not require `nvidia-smi` to be in
 
 ## Decoding Pipeline
 
-The helper decodes with the shared frame decoder and falls back to the
-CPU zstd decoder for standard frames not covered by that decoder. This keeps the
-C ABI useful for Norito roundtrips while preserving the rule that compression is
-only registered as a GPU backend when CUDA compression succeeds.
+Both plugins use the standard CPU Zstd decoder in `gpuzstd_codec`. It accepts
+one dictionary-free frame and checks the output against the caller's capacity
+before copying any bytes. Only a successful CUDA compression self-test can
+register the CUDA backend with Norito.
 
 ## JSON Stage-1 CUDA Helper
 

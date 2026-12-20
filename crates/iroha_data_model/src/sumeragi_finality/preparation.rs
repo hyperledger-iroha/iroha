@@ -34,7 +34,7 @@ pub(super) fn validate_outcome(
     )?;
     let Some(frozen) = preparation else {
         return need(
-            cfg!(all(test, sumeragi_model_mutation = "DM62"))
+            cfg!(all(test, sumeragi_model_mutation = "DM66"))
                 || outcome.decision == ValidatorEpochDecisionV1::Retain,
             "epoch transition lacks an incumbent-certified preparation",
         );

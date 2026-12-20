@@ -15,6 +15,9 @@ use std::{cell::RefCell, path::PathBuf};
 
 #[path = "atomic_private_settlement_onecall/child.rs"]
 mod child;
+#[cfg(unix)]
+#[path = "atomic_private_settlement_onecall/pool_reuse.rs"]
+pub(super) mod pool_reuse;
 #[path = "atomic_private_settlement_onecall/wallet.rs"]
 mod wallet;
 

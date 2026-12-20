@@ -17,13 +17,23 @@ private def replay (input : String) : Except String String := do
   let mode :: cap :: count :: rest := words | throw "expected mode, capacity, inventory length"
   unless count ≤ rest.length && rest.all (· < 19) do throw "invalid input"
   let inv := (rest.take count).map key
-  let request := (rest.drop count).map key
+  let raw := rest.drop count
+  let request := raw.map key
   let parsed := parse request
   if mode == 1 && parsed.isNone then return "binding"
   let some before := inv.foldlM (admit cap) [] | return "snapshot"
   let result ← match mode, request, parsed with
     | 0, [k], _ => pure (admit cap before k)
     | 1, _, some r => pure (stage cap before r)
+    | 2, [k, _, next], _ =>
+      -- A matched pre-sign refusal followed by another admission. The three
+      -- checkpoint kinds carry opaque bytes and never count as Reserved.
+      let observed ← match raw[1]? with
+        | some 0 => pure (Record.reserved 0)
+        | some 1 => pure (Record.signed ⟨1,1⟩ 1)
+        | some n => if n ≤ 4 then pure (Record.checkpoint n) else throw "invalid progress"
+        | none => throw "missing progress"
+      pure (admit cap (deferInventory before k observed) next)
     | _, _, _ => throw "invalid replay mode"
   let some after := result | return "capacity"
   let membership := (List.range 19).filter (fun i => after.contains (key i))

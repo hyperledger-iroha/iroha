@@ -640,6 +640,19 @@ fn sealed_private_list_checks_type_addresses_and_publication() {
             payload: vec![],
         });
         unsupported(exec.write_slot(&mut short, i, count.clone(), 16, &invalid));
+        let mut slot = short.clone();
+        slot.set(3, Word::Slot(i, count.clone(), 24));
+        slot.set(4, key.clone());
+        let store = |offset| Op::Store {
+            base: 3,
+            value: 4,
+            offset,
+        };
+        assert!(matches!(
+            exec.step(&mut slot, store(i64::MAX)),
+            Err(Stop::Unsupported(reason)) if reason == "an address overflows"
+        ));
+        assert!(matches!(exec.step(&mut slot, store(-8)), Ok(Flow::Next)));
         exec.write_slot(&mut short, i, count.clone(), 16, &key)
             .unwrap_or_else(|_| panic!("unexpected verifier failure"));
         unsupported(exec.store(&mut short, region, 0, Word::Number(increment.clone())));

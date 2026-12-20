@@ -4,20 +4,12 @@
 
 # Taikai Policy & Crypto Plan
 
-_Status: Completed_ — Owners: Governance Council / Security Engineering / Media Platform WG  
-Roadmap item: **SN13-E — Policy/crypto (GAR v2, CEK rotation, RPT)** — GAR v2
-payloads (licensing/moderation/metrics + RPT digests) are live in
-`iroha_data_model`/`sorafs_manifest`, `iroha app taikai cek-rotate` +
-`rpt-attest` emit deterministic receipts/attestations (covered by
-`crates/iroha_cli/bins/tests/taikai_policy.rs`), and `cargo xtask taikai-rpt-verify`
-verifies bundles for rollout gates.
-
-Taikai’s broadcast stack already ships the deterministic
-`TaikaiSegmentEnvelopeV1` ingest primitive plus the governance surface that
-ties manifests, encryption, and attestation artefacts together. Viewer
-retrieval uses normal bounded multi-provider SoraFS fetch; V1 has no dedicated
-Taikai cache, queue, gossip profile, configuration, or dashboard. This note
-remains the canonical reference for the shipped policy/crypto behaviour.
+[Opening a stream](taikai_segment_envelope.md#opening-and-publishing-a-stream)
+is permissionless. The publishing account signs a fee-bearing transaction.
+Torii checks the committed charge and the signed media. The gateway policies,
+content encryption keys and replication evidence below apply to their
+respective delivery services. None is a prerequisite for opening or publishing
+a stream.
 
 ## Objectives
 
@@ -38,23 +30,23 @@ land alongside fixtures/tests so CI can gate future changes.
 
 ## GAR v2 (Licensing, Moderation, Telemetry)
 
-GAR remains a compact JWS with Ed25519 signatures; v2 adds schema fields and
-validation rules rather than inventing a new envelope. The payload extensions
-until all issuers migrate.
+Gateways offering a licensed distribution service can apply a GAR to the
+manifests they serve. The GAR is a compact JWS with an Ed25519 signature.
+The gateway checks the following fields when that service is in use.
 
 ### Payload extensions
 
 | Field | Type | Purpose |
 |-------|------|---------|
-| `license_sets` | array<`LicenseSetV1`> | Declares the legal basis (jurisdiction, holder, expiry) for distributing the referenced manifest. Required for public events; optional for private pilots. |
+| `license_sets` | array<`LicenseSetV1`> | Identifies the jurisdiction, holder and expiry for distribution through the licensed gateway. |
 | `moderation_directives` | array<`ModerationDirectiveV1`> | Enumerates policy hints (allowlist, denylist, sensitivity classes) that gateways must enforce before serving a segment. |
 | `metrics_policy` | `MetricsPolicyV1` | Specifies which audience metrics may be collected, sampling ceilings, and retention periods. |
 | `telemetry_labels` | array<string> | Canonical labels emitted with `torii_sorafs_gar_violations_total` so alerts remain searchable. |
 | `rpt_digest` | `[u8; 32]` | Optional BLAKE3 digest of the latest RPT attestation bundle, enabling gateways to assert that the operational evidence matches governance intent. |
 
 All new structs live in `iroha_data_model::sorafs::gar` and use Norito codecs.
-Issuers MUST include at least one license set whenever the manifest references
-public audiences. Moderation directives support escalation levels (e.g.,
+Issuers include at least one license set in a public distribution GAR.
+Moderation directives support escalation levels (e.g.,
 `Block`, `Warn`, `Quarantine`); gateways that lack a corresponding toggle must
 refuse the request and emit `SorafsGarPolicyDetail::GatewayComplianceDenied`.
 
@@ -69,18 +61,10 @@ refuse the request and emit `SorafsGarPolicyDetail::GatewayComplianceDenied`.
 - **Telemetry:** `iroha_telemetry::privacy::SoranetGarAbuse*` gains label/value
   pairs for `license_slug`, `moderation_directive`, and `metrics_policy_id`.
   Alert pack updates mirror these additions so incidents stay actionable.
-- **Docs & fixtures:** `specs/taikai_segment_envelope.md` references GAR
-  v2 when describing SoraNS anchoring, and fixtures under
-  `fixtures/sorafs_manifest/gateway_v2/` cover good/bad payloads plus
-  downgrade paths.
 
-### Migration plan
-
-1. **Pilot:** Accept optional v2 fields; keep them opaque in telemetry.
-2. **Validation gate:** Upgrade `ci/check_sorafs_gateway_conformance.sh` to
-   require GAR v2 payloads for public manifests.
-3. **Default:** Remove v1-only fixtures; reject records lacking licensing data.
-   Target date: Q1 2027 per SN13-E.
+Gateway acceptance and rejection tests concern distribution through that
+gateway. A gateway decision cannot assign a stream identity, authorize a
+publisher, or change Torii's stream replay cursor.
 
 ## CEK Rotation & Qualified Key Custody
 

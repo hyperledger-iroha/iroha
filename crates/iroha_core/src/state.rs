@@ -4,13 +4,14 @@ use crate::private_settlement::global_state::PrivateSettlementPoolKeyExtV1 as _;
 /// Original finite allocation pool passed from startup into State and restore.
 pub use iroha_allocation::AllocationBudget;
 use iroha_data_model::nexus::{
-    PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1,
-    PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolKeyV1,
-    PrivateSettlementPoolStateV1,
+    PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1, PrivateSettlementPaddingKeyV1,
+    PrivateSettlementPaddingRevisionV1, PrivateSettlementPoolGovernanceProjectionV1,
+    PrivateSettlementPoolKeyV1, PrivateSettlementPoolStateV1,
 };
 /// Read-only access to the original storage views exposed by [`WorldReadOnly`].
 pub use mv::storage::StorageReadOnly;
 
+use crate::sumeragi::evidence::record::{EvidenceMode, EvidenceStorage};
 /// Immutable original-pool evidence value used by World current/undo generations.
 pub use crate::sumeragi::evidence::record::{
     EvidenceRecordBodyFields, EvidenceRecordRestoreError, RetainedEvidenceRecord,
@@ -377,6 +378,7 @@ pub(crate) mod parliament_registration;
 mod parliament_runtime;
 pub use parliament_registration::{CredentialHistoryErrorV1, resolve_credential_registration_v1};
 mod privacy_transaction_intent;
+mod private_settlement_padding;
 pub(crate) mod private_swap_execution;
 mod sccp_forgery_entrypoint;
 pub(crate) mod sccp_pause_entrypoint;
@@ -702,7 +704,7 @@ pub(crate) fn lifecycle_public_state_limit(
 
     // Without a certified voting upgrade the target must use the incumbent
     // suite. Public-state bytes supplied in a certificate cannot select a suite.
-    if !cfg!(all(test, sumeragi_core_mutation = "HC820"))
+    if !cfg!(all(test, sumeragi_core_mutation = "HC1003"))
         && action == FinalizeGlobalBeaconKey
         && (4..=iroha_data_model::sumeragi::epoch::MAX_VALIDATORS).contains(&ordered_roster.len())
         && (ordered_roster.len() - 1).is_multiple_of(3)
@@ -809,7 +811,7 @@ impl FrozenLifecycleTarget {
             && certificate.network_id == self.network_id
             && certificate.roster_hash == self.roster_hash
             && certificate.expected_active_session_id == Some(self.incumbent)
-            && (cfg!(all(test, sumeragi_core_mutation = "HC822"))
+            && (cfg!(all(test, sumeragi_core_mutation = "HC1005"))
                 || certificate.session_id == self.target)
             && self.selection_height < certificate.effective_height
             && certificate.effective_height < self.cutoff
@@ -1651,8 +1653,11 @@ macro_rules! with_world_overlay_fields {
             account_signing_keys,
             account_signing_key_reservations,
             private_swap_pools,
+            sccp_risk,
+            sccp_release_at,
             priced_settlement_bundles,
             private_swap_head_locks,
+            private_settlement_padding,
             private_swap_transitions,
             runtime_obligations,
             runtime_deferred_consents,
@@ -2004,13 +2009,16 @@ pub(crate) mod sccp_forgery_custody;
 #[cfg(test)]
 use scalar_cell_custody::ScalarCellFixtureBlock;
 
-// Execution-pool cells reserve their original capacity; other fields start empty.
+// Execution-pool cells and prepaid tables reserve their original capacity.
 macro_rules! initial_world_field {
     (runtime_generic_artifacts, $execution:ident) => {
         ArtifactStorage::try_new_admitted($execution.clone())?
     };
     (runtime_generic_values, $execution:ident) => {
         CarrierStorage::try_new_admitted($execution.clone())?
+    };
+    (consensus_evidence, $execution:ident) => {
+        EvidenceStorage::try_new_admitted($execution.clone())?
     };
     (parameters, $execution:ident) => {{
         let controls =
@@ -2128,6 +2136,9 @@ macro_rules! world_field_transaction {
     ($field:expr, runtime_generic_values) => {
         $field.try_transaction_admitted()?
     };
+    ($field:expr, consensus_evidence) => {
+        $field.try_transaction_admitted()?
+    };
     ($field:expr, runtime_selection) => {
         crate::runtime::execution::SelectionTransaction::new($field.transaction())
     };
@@ -2241,34 +2252,28 @@ macro_rules! build_world_transaction {
 }
 macro_rules! build_world_view_from_fields {
     (
-        $state:expr, $releases:expr;
-        [$($prefix:ident,)*]
-        [$($_privacy:ident,)*]
-        [$($suffix:ident,)*]
-    ) => {
-        build_world_view_from_fields! {
-            $state, $releases, iroha_data_model::nexus::DataSpaceCatalog::default();
-            [$($prefix,)*] [$($_privacy,)*] [$($suffix,)*]
-        }
-    };
-    (
         $state:expr, $releases:expr, $catalog:expr;
         [$($prefix:ident,)*]
         [$($_privacy:ident,)*]
         [$($suffix:ident,)*]
-    ) => {
+    ) => {{
+        // Binding readers in acquisition order lets rustc share cleanup paths
+        // across the fallible reads. On refusal, only acquired readers drop,
+        // in reverse order. The caller still owns all deferred notifications.
+        let dataspace_catalog = $catalog;
+        $(let $prefix = view_acquisition::StateFieldReader::try_read_field(&$state.$prefix, &mut $releases.$prefix)?;)*
+        let privacy_commitments = view_acquisition::StateFieldReader::try_read_field(
+            &$state.privacy_commitments,
+            &mut $releases.privacy_commitments,
+        )?;
+        $(let $suffix = view_acquisition::StateFieldReader::try_read_field(&$state.$suffix, &mut $releases.$suffix)?;)*
         Ok(WorldView {
-            dataspace_catalog: $catalog,
-            $($prefix: view_acquisition::StateFieldReader::try_read_field(&$state.$prefix, &mut $releases.$prefix)?,)*
-            privacy_commitments: view_acquisition::StateFieldReader::try_read_field(&$state.privacy_commitments, &mut $releases.privacy_commitments)?,
-            $($suffix: view_acquisition::StateFieldReader::try_read_field(&$state.$suffix, &mut $releases.$suffix)?,)*
+            dataspace_catalog,
+            $($prefix,)*
+            privacy_commitments,
+            $($suffix,)*
         })
-    };
-}
-macro_rules! build_world_view {
-    ($state:expr, $releases:expr) => {
-        with_world_overlay_fields!(build_world_view_from_fields, $state, $releases)
-    };
+    }};
 }
 /// Shared immutable generations of the canonical block-hash journal.
 /// Opening a view retains its original tree; appending or replacing a tip copies
@@ -4524,6 +4529,8 @@ impl From<String> for WorldConstructionError {
 #[derive(Default)]
 pub struct World(Box<WorldData>);
 
+#[cfg(test)]
+mod evidence_table_tests;
 #[cfg(any(test, feature = "iroha-core-tests"))]
 mod parameter_fixture;
 #[cfg(test)]
@@ -4783,12 +4790,19 @@ pub struct WorldData {
     /// Swap pools of priced private settlement: owner, immutable configuration, initial and
     /// current head (`iroha.private_swap.v1` addition, `specs/private_swap.md`).
     pub(crate) private_swap_pools: Storage<SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Per-revision SCCP claim and gross release accounting.
+    pub(crate) sccp_risk: Storage<u64, iroha_data_model::sccp::risk::SccpRiskV1>,
+    /// SCCP liability-clock unlock by complete, lowercase message ID.
+    pub(crate) sccp_release_at: Storage<String, u64>,
     /// Priced private-settlement bundles: the live registration with its recorded Commit
     /// certificates, or the terminal receipt or release.
     pub(crate) priced_settlement_bundles: Storage<PricedBundleIdV1, PricedBundleStateV1>,
     /// The live priced registration that holds each swap pool; the exclusion key an LP update
     /// and a registration compare against.
     pub(crate) private_swap_head_locks: Storage<SwapPoolIdV1, SwapHeadLockV1>,
+    /// Class-bound pool revisions installed by the governed padding addition.
+    pub(crate) private_settlement_padding:
+        Storage<PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1>,
     /// Every swap-pool transition, keyed by the pool and the epoch it left.
     pub(crate) private_swap_transitions: Storage<SwapTransitionKeyV1, SwapTransitionRecordV1>,
     /// Obligations registered through the kernel, each with its captured completion closure
@@ -5114,8 +5128,8 @@ pub struct WorldData {
     pub(crate) merge_hint_roots: Cell<Vec<Hash>>,
     /// Retained canonical reduced merge-root value; not the World state root.
     pub(crate) merge_global_state_root: Cell<Option<Hash>>,
-    /// Persisted consensus evidence records keyed by deterministic digest.
-    pub(crate) consensus_evidence: Storage<Hash, RetainedEvidenceRecord>,
+    /// Consensus evidence in the original execution pool, keyed by deterministic digest.
+    pub(crate) consensus_evidence: EvidenceStorage,
     /// Registry of contract manifests by exact dataspace artifact identity (on-chain).
     pub(crate) contract_manifests:
         Storage<ContractArtifactId, iroha_data_model::smart_contract::manifest::ContractManifest>,
@@ -5922,11 +5936,18 @@ pub struct WorldBlockFields<'world> {
         StorageField<'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: StorageField<'world, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Per-revision SCCP claim and gross release accounting.
+    pub(crate) sccp_risk: StorageField<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
+    /// SCCP liability-clock unlock by complete, lowercase message ID.
+    pub(crate) sccp_release_at: StorageField<'world, String, u64>,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         StorageField<'world, PricedBundleIdV1, PricedBundleStateV1>,
     /// The live priced registration that holds each swap pool.
     pub(crate) private_swap_head_locks: StorageField<'world, SwapPoolIdV1, SwapHeadLockV1>,
+    /// Class-bound pool revisions installed by the governed padding addition.
+    pub(crate) private_settlement_padding:
+        StorageField<'world, PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1>,
     /// Every swap-pool transition.
     pub(crate) private_swap_transitions:
         StorageField<'world, SwapTransitionKeyV1, SwapTransitionRecordV1>,
@@ -6265,7 +6286,7 @@ pub struct WorldBlockFields<'world> {
     #[norito(skip)]
     pub(crate) proofs_by_tag: StorageField<'world, ([u8; 4], iroha_data_model::proof::ProofId), ()>,
     /// Consensus-owned evidence keyed by deterministic digest; staged serialization must retain it.
-    pub(crate) consensus_evidence: StorageField<'world, Hash, RetainedEvidenceRecord>,
+    pub(crate) consensus_evidence: StorageField<'world, Hash, RetainedEvidenceRecord, EvidenceMode>,
     /// Contract manifests
     pub(crate) contract_manifests: StorageField<
         'world,
@@ -7045,6 +7066,7 @@ impl WorldBlock<'_> {
         collect_reverts!(self.global_beacon_active_session, GlobalBeaconActiveSession);
         collect_reverts!(self.global_beacon_latest_pulse, GlobalBeaconLatestPulse);
         collect_reverts!(self.global_beacon_pulses, GlobalBeaconPulse);
+        collect_reverts!(self.private_settlement_padding, PrivateSettlementPadding);
         diff
     }
     fn tiered_snapshot_payload(&self) -> TieredSnapshotPayload {
@@ -7151,6 +7173,7 @@ impl WorldBlock<'_> {
         collect_payload!(self.global_beacon_active_session, GlobalBeaconActiveSession);
         collect_payload!(self.global_beacon_latest_pulse, GlobalBeaconLatestPulse);
         collect_payload!(self.global_beacon_pulses, GlobalBeaconPulse);
+        collect_payload!(self.private_settlement_padding, PrivateSettlementPadding);
         payload
     }
     /// Canonical encoding of every staged WSV key/value change.
@@ -7285,8 +7308,11 @@ impl WorldBlock<'_> {
             account_signing_keys,
             account_signing_key_reservations,
             private_swap_pools,
+            sccp_risk,
+            sccp_release_at,
             priced_settlement_bundles,
             private_swap_head_locks,
+            private_settlement_padding,
             private_swap_transitions,
             runtime_obligations,
             runtime_deferred_consents,
@@ -7565,6 +7591,8 @@ impl WorldBlock<'_> {
             sccp_light_client_checkpoints,
             sccp_light_client_stride_index,
             sccp_light_client_profiles,
+            sccp_risk,
+            sccp_release_at,
         );
         Ok(())
     }
@@ -7872,11 +7900,18 @@ pub struct WorldTransaction<'block, 'world> {
         WorldMap<'block, 'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: WorldMap<'block, 'world, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Per-revision SCCP claim and gross release accounting.
+    pub(crate) sccp_risk: WorldMap<'block, 'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
+    /// SCCP liability-clock unlock by complete, lowercase message ID.
+    pub(crate) sccp_release_at: WorldMap<'block, 'world, String, u64>,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         WorldMap<'block, 'world, PricedBundleIdV1, PricedBundleStateV1>,
     /// The live priced registration that holds each swap pool.
     pub(crate) private_swap_head_locks: WorldMap<'block, 'world, SwapPoolIdV1, SwapHeadLockV1>,
+    /// Class-bound pool revisions installed by the governed padding addition.
+    pub(crate) private_settlement_padding:
+        WorldMap<'block, 'world, PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1>,
     /// Every swap-pool transition.
     pub(crate) private_swap_transitions:
         WorldMap<'block, 'world, SwapTransitionKeyV1, SwapTransitionRecordV1>,
@@ -8237,7 +8272,8 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) proofs_by_tag:
         WorldMap<'block, 'world, ([u8; 4], iroha_data_model::proof::ProofId), ()>,
     /// Persisted consensus evidence records keyed by deterministic digest.
-    pub(crate) consensus_evidence: WorldMap<'block, 'world, Hash, RetainedEvidenceRecord>,
+    pub(crate) consensus_evidence:
+        StorageTransaction<'block, Hash, RetainedEvidenceRecord, EvidenceMode>,
     /// Contract manifests
     pub(crate) contract_manifests: WorldMap<
         'block,
@@ -10337,11 +10373,18 @@ pub struct WorldView<'world> {
         StorageView<'world, AccountId, AccountSigningKeyReservationV1>,
     /// Swap pools of priced private settlement.
     pub(crate) private_swap_pools: StorageView<'world, SwapPoolIdV1, SwapPoolRecordV1>,
+    /// Per-revision SCCP claim and gross release accounting.
+    pub(crate) sccp_risk: StorageView<'world, u64, iroha_data_model::sccp::risk::SccpRiskV1>,
+    /// SCCP liability-clock unlock by complete, lowercase message ID.
+    pub(crate) sccp_release_at: StorageView<'world, String, u64>,
     /// Priced private-settlement bundles.
     pub(crate) priced_settlement_bundles:
         StorageView<'world, PricedBundleIdV1, PricedBundleStateV1>,
     /// The live priced registration that holds each swap pool.
     pub(crate) private_swap_head_locks: StorageView<'world, SwapPoolIdV1, SwapHeadLockV1>,
+    /// Class-bound pool revisions installed by the governed padding addition.
+    pub(crate) private_settlement_padding:
+        StorageView<'world, PrivateSettlementPaddingKeyV1, PrivateSettlementPaddingRevisionV1>,
     /// Every swap-pool transition.
     pub(crate) private_swap_transitions:
         StorageView<'world, SwapTransitionKeyV1, SwapTransitionRecordV1>,
@@ -10811,7 +10854,7 @@ pub struct WorldView<'world> {
         iroha_data_model::sccp::light_client::SccpLcProfileActivationV1,
     >,
     /// Persisted consensus evidence records keyed by deterministic digest.
-    pub(crate) consensus_evidence: StorageView<'world, Hash, RetainedEvidenceRecord>,
+    pub(crate) consensus_evidence: StorageView<'world, Hash, RetainedEvidenceRecord, EvidenceMode>,
     /// Contract manifests
     pub(crate) contract_manifests: StorageView<
         'world,
@@ -15953,6 +15996,8 @@ pub struct StateTransaction<'block, 'state> {
     direct_parliament_runtime: Option<parliament_runtime::DirectRuntimeCapture>,
     /// Canonical hash of the current signed transaction, when executing a transaction.
     pub current_tx_hash: Option<HashOf<SignedTransaction>>,
+    /// Sole payer-signed native payment in the original external carrier, never a callback.
+    pub(crate) direct_payment_id: Option<SettlementId>,
     /// One-shot binding to the exact standalone ballot in the signed payload.
     governance_ballot_entrypoint_binding: Option<GovernanceBallotEntrypointBindingV1>,
     /// Immutable Load instructions from the exact external signed transaction.
@@ -16001,6 +16046,9 @@ pub struct StateTransaction<'block, 'state> {
     pub(crate) current_direct_final_promotion_operation_origin: Option<
         iroha_data_model::sorafs::final_promotion_authority::FinalPromotionOperationOriginV1,
     >,
+    /// Original buyer signature over one provider-signed delivery. Never persisted in State.
+    pub(crate) direct_orderbook_ack:
+        Option<crate::smartcontracts::isi::sorafs_orderbook::DirectOrderbookAck>,
     /// One-use original sole signed native pin-outbox operation; never serialized into State.
     pub(crate) current_direct_musubi_pin_outbox_origin:
         Option<crate::smartcontracts::isi::musubi::PinOutboxOperationOrigin>,
@@ -17570,9 +17618,9 @@ mod stake_snapshot_tests {
             PublicLaneValidatorStatus::Exiting(_)
             | PublicLaneValidatorStatus::Exited
             | PublicLaneValidatorStatus::Slashed(_) => Some(2),
-            PublicLaneValidatorStatus::PendingActivation(_) | PublicLaneValidatorStatus::Active => {
-                None
-            }
+            PublicLaneValidatorStatus::PendingActivation(_)
+            | PublicLaneValidatorStatus::AwaitingReadiness(_)
+            | PublicLaneValidatorStatus::Active => None,
         };
         PublicLaneValidatorRecord {
             lane_id,
@@ -17676,6 +17724,7 @@ mod stake_snapshot_tests {
             lane_id: key.0,
             validator: validator.clone(),
             staker: staker.clone(),
+            lots: [(1, iroha_primitives::numeric::Quantity::from(100_u32))].into(),
             bonded: iroha_primitives::numeric::Quantity::from(100_u32),
             pending_unbonds: BTreeMap::new(),
             metadata: Metadata::default(),
@@ -20652,52 +20701,8 @@ impl World {
                     validator.stake_account
                 )).into());
             }
-            if validator.activation_height == 0 {
-                return Err((format!(
-                    "lane {lane_id} validator {validator_id} activation height must be positive"
-                ))
-                .into());
-            }
-            if validator
-                .deactivation_height
-                .is_some_and(|height| height < validator.activation_height)
-            {
-                return Err((format!(
-                    "lane {lane_id} validator {validator_id} deactivation height precedes activation height {}",
-                    validator.activation_height
-                )).into());
-            }
-            match validator.status {
-                PublicLaneValidatorStatus::PendingActivation(height) => {
-                    if height != validator.activation_height {
-                        return Err((format!(
-                            "lane {lane_id} validator {validator_id} pending height {height} does not match activation height {}",
-                            validator.activation_height
-                        )).into());
-                    }
-                    if validator.deactivation_height.is_some() {
-                        return Err((format!(
-                            "lane {lane_id} validator {validator_id} pending tenure already has a deactivation height"
-                        )).into());
-                    }
-                }
-                PublicLaneValidatorStatus::Active => {
-                    if validator.deactivation_height.is_some() {
-                        return Err((format!(
-                            "lane {lane_id} validator {validator_id} active tenure already has a deactivation height"
-                        )).into());
-                    }
-                }
-                PublicLaneValidatorStatus::Exiting(_)
-                | PublicLaneValidatorStatus::Exited
-                | PublicLaneValidatorStatus::Slashed(_) => {
-                    if validator.deactivation_height.is_none() {
-                        return Err((format!(
-                            "lane {lane_id} validator {validator_id} terminal tenure has no deactivation height"
-                        )).into());
-                    }
-                }
-            }
+            stake_reserves::validate_validator_tenure(validator)
+                .map_err(|message| format!("lane {lane_id} validator {validator_id} {message}"))?;
             bonded_totals.insert(
                 (*lane_id, validator_id.clone()),
                 (Quantity::zero(), Quantity::zero()),
@@ -22234,6 +22239,7 @@ impl World {
     }
     fn validate_identifier_claims(&self) -> Result<(), String> {
         let identifier_policies = self.identifier_policies.view();
+        let programs = self.ram_lfe_program_policies.view();
         for (policy_id, policy) in identifier_policies.iter() {
             if policy_id != &policy.id {
                 return Err(format!(
@@ -22241,6 +22247,13 @@ impl World {
                     policy.id
                 ));
             }
+            // Carry the same attestor checks through restore, even for inactive
+            // policies or a policy whose final claim has already expired.
+            crate::smartcontracts::isi::identifier::isi::validate_phone_retail_policy(
+                policy,
+                programs.get(&policy.program_id),
+            )
+            .map_err(|error| format!("Identifier policy {policy_id} is invalid: {error}"))?;
         }
         let identifier_claims = self.identifier_claims.view();
         let opaque_uaids = self.opaque_uaids.view();
@@ -22273,21 +22286,6 @@ impl World {
                     .ok_or_else(|| {
                         format!("Phone retail claim {opaque_id} lacks its pinned policy")
                     })?;
-                let program = self
-                    .ram_lfe_program_policies
-                    .view()
-                    .get(&policy.program_id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        format!("Phone retail claim {opaque_id} lacks its pinned program")
-                    })?;
-                crate::smartcontracts::isi::identifier::isi::validate_phone_retail_policy(
-                    &policy,
-                    Some(&program),
-                )
-                .map_err(|error| {
-                    format!("Phone retail claim {opaque_id} has untrusted policy or program metadata: {error}")
-                })?;
                 let program_id_bytes = norito::encode_canonical(&policy.program_id)
                     .map_err(|err| format!("Phone retail program encoding failed: {err}"))?;
                 let (expected_id, expected_receipt_hash) =
@@ -23004,6 +23002,10 @@ macro_rules! world_ro_accessors {
             storage account_signing_key_reservations: AccountId => AccountSigningKeyReservationV1;
             /// Swap pools of priced private settlement.
             storage private_swap_pools: SwapPoolIdV1 => SwapPoolRecordV1;
+            /// SCCP per-revision exposure accounting.
+            storage sccp_risk: u64 => iroha_data_model::sccp::risk::SccpRiskV1;
+            /// Liability-clock release time for each registered burn.
+            storage sccp_release_at: String => u64;
             /// Priced private-settlement bundles.
             storage priced_settlement_bundles: PricedBundleIdV1 => PricedBundleStateV1;
             /// The live priced registration that holds each swap pool.
@@ -23433,6 +23435,10 @@ macro_rules! world_ro_accessors {
             cell_ref soradns_history_len: u64;
             /// Authoritative singleton privacy policy (read-only).
             cell_ref privacy_consensus_policy: iroha_data_model::privacy::PrivacyConsensusPolicyV1;
+            /// Public governance projections, including all predecessor revisions.
+            storage private_settlement_governance: PrivateSettlementPoolKeyV1 => PrivateSettlementPoolGovernanceProjectionV1;
+            /// Public class and governance commitments of each padded revision.
+            storage private_settlement_padding: PrivateSettlementPaddingKeyV1 => PrivateSettlementPaddingRevisionV1;
             /// Outstanding original native private-settlement custody in this exact World cut.
             storage private_settlement_staged_locks:
                 crate::private_settlement::global_state::PrivateSettlementStagedLockKeyV1 =>
@@ -24820,8 +24826,8 @@ impl<'world> WorldBlock<'world> {
     /// Create struct to apply transaction's changes
     ///
     /// # Errors
-    /// Returns the original storage admission refusal if the SCCP offence, committee
-    /// generation, or anchor checkpoint cannot be acquired.
+    /// Returns the original storage admission refusal if a prepaid table
+    /// checkpoint cannot be acquired.
     pub fn try_transaction(
         &mut self,
         #[cfg(feature = "telemetry")] telemetry: Option<&'world StateTelemetry>,
@@ -26999,8 +27005,11 @@ impl WorldTransaction<'_, '_> {
             account_signing_keys: _,
             account_signing_key_reservations: _,
             private_swap_pools: _,
+            sccp_risk: _,
+            sccp_release_at: _,
             priced_settlement_bundles: _,
             private_swap_head_locks: _,
+            private_settlement_padding: _,
             private_swap_transitions: _,
             runtime_obligations: _,
             runtime_deferred_consents: _,
@@ -27487,8 +27496,11 @@ impl WorldTransaction<'_, '_> {
         self.account_signing_keys.apply();
         self.account_signing_key_reservations.apply();
         self.private_swap_pools.apply();
+        self.sccp_risk.apply();
+        self.sccp_release_at.apply();
         self.priced_settlement_bundles.apply();
         self.private_swap_head_locks.apply();
+        self.private_settlement_padding.apply();
         self.private_swap_transitions.apply();
         self.runtime_obligations.apply();
         self.runtime_deferred_consents.apply();
@@ -29749,6 +29761,28 @@ impl State {
     pub fn metrics(&self) -> &StateTelemetry {
         &self.telemetry
     }
+    /// Validate route leases at the two authenticated ledger times. Checking
+    /// undo at today's tip would allow a still-live route in the predecessor
+    /// to lose its key during restoration.
+    fn rebuild_kaigi_dependency_layers(
+        &mut self,
+        current_ms: Option<u64>,
+    ) -> core::result::Result<(), ExecutionAttemptError<String>> {
+        let previous_ms = (*self.native_execution_tip.predecessor_view().get())
+            .flatten()
+            .map(NativeExecutionTip::creation_time_ms);
+        crate::smartcontracts::isi::kaigi::rebuild_kaigi_account_dependencies_at(
+            &mut self.world,
+            current_ms,
+            previous_ms,
+        )
+        .map_err(|error| {
+            error.map_rejection(|error| {
+                format!("failed to rebuild Kaigi account dependencies: {error}")
+            })
+        })
+    }
+
     pub(crate) fn rebuild_derived_state_indexes(
         &mut self,
     ) -> core::result::Result<(), ExecutionAttemptError<String>> {
@@ -29760,15 +29794,7 @@ impl State {
                 })
             },
         )?;
-        crate::smartcontracts::isi::kaigi::rebuild_kaigi_account_dependencies_at(
-            &mut self.world,
-            kaigi_retained_timestamp_ceiling,
-        )
-        .map_err(|error| {
-            error.map_rejection(|error| {
-                format!("failed to rebuild Kaigi account dependencies: {error}")
-            })
-        })?;
+        self.rebuild_kaigi_dependency_layers(kaigi_retained_timestamp_ceiling)?;
         let nexus = self.nexus_snapshot();
         let world = self.world_view_with_nexus(&nexus);
         crate::smartcontracts::isi::kaigi::validate_rebuilt_kaigi_relay_registry(&world).map_err(
@@ -29838,7 +29864,10 @@ impl State {
         &mut self,
         emergency_fast: bool,
     ) -> core::result::Result<(), ExecutionAttemptError<String>> {
-        // Two small tables: checked on every restore path, the emergency one included.
+        // The staged World had no authenticated clock. Complete both
+        // time-dependent route checks even on the emergency restore path.
+        let kaigi_retained_timestamp_ceiling = self.latest_block_creation_time_ms_fast();
+        self.rebuild_kaigi_dependency_layers(kaigi_retained_timestamp_ceiling)?;
         self.validate_private_swap_network_binding()?;
         if emergency_fast {
             iroha_logger::warn!(
@@ -29846,7 +29875,6 @@ impl State {
             );
             return Ok(());
         }
-        let kaigi_retained_timestamp_ceiling = self.latest_block_creation_time_ms_fast();
         let nexus = self.nexus_snapshot();
         let world = self.world_view_with_nexus(&nexus);
         crate::smartcontracts::isi::kaigi::validate_rebuilt_kaigi_relay_registry(&world).map_err(
@@ -34052,7 +34080,9 @@ impl State {
             let native_execution_tip_predecessor = self.native_execution_tip.predecessor_view();
             let nexus_wait = nexus_start.elapsed();
             let world_start = Instant::now();
-            let mut world = self.world.try_view_retaining(&mut releases.world)?;
+            let mut world = self
+                .world
+                .try_view_retaining(&mut releases.world, DataSpaceCatalog::default())?;
             let baseline = releases.manifests.try_read_or_wait()?.clone();
             let projection = Self::project_canonical_runtime_from_inputs(
                 canonical_runtime.get(),
@@ -39548,6 +39578,8 @@ pub(crate) fn consensus_owned_custom_parameter_ids()
         iroha_data_model::parameter::sccp_operator::parameter_id().clone(),
         iroha_data_model::governance::anonymous_ballot::ParliamentCandidateTestingPolicyV1::parameter_id()
             .clone(),
+        iroha_data_model::parameter::ParliamentBallotParametersV1::parameter_id().clone(),
+        iroha_data_model::parameter::ParliamentLifecycleParametersV1::parameter_id().clone(),
         ReputationFinalizedArchiveRetentionRequestV1::parameter_id(),
         iroha_data_model::privacy::PrivateSettlementPolicyV1::parameter_id().clone(),
     ];
@@ -39599,6 +39631,8 @@ pub(crate) fn is_consensus_owned_custom_parameter(
             PublicLaneStakingPolicy::PARAMETER_ID_STR,
             iroha_data_model::parameter::sccp_operator::PARAMETER_ID_STR,
             "parliament_candidate_testing_v1",
+            iroha_data_model::parameter::ParliamentBallotParametersV1::PARAMETER_ID_STR,
+            iroha_data_model::parameter::ParliamentLifecycleParametersV1::PARAMETER_ID_STR,
             "private_settlement_policy_v1",
             iroha_data_model::sorafs::reputation::REPUTATION_FINALIZED_ARCHIVE_RETENTION_REQUEST_PARAMETER_ID_V1,
         ].contains(&name)
@@ -39664,6 +39698,8 @@ mod consensus_owned_parameter_tests {
             "nexus_dataspace_retirement_v1",
             "nexus_dataspace_retirements_v1",
             "parliament_candidate_testing_v1",
+            "parliament_ballot_v1",
+            "parliament_lifecycle_v1",
         ] {
             let id: CustomParameterId = name.parse().expect("parameter identifier");
             assert!(is_consensus_owned_custom_parameter(&id), "{name}");
@@ -41795,6 +41831,7 @@ impl<'state> StateBlock<'state> {
             direct_parliament_registration: None,
             direct_parliament_runtime: None,
             current_tx_hash: None,
+            direct_payment_id: None,
             governance_ballot_entrypoint_binding: None,
             kagemusha_load_entrypoint_binding: None,
             sccp_forgery_entrypoint_binding: None,
@@ -41815,6 +41852,7 @@ impl<'state> StateBlock<'state> {
             current_direct_stream_token_reputation_payload: None,
             current_direct_reputation_policy_origin: None,
             current_direct_final_promotion_operation_origin: None,
+            direct_orderbook_ack: None,
             current_direct_musubi_pin_outbox_origin: None,
             current_direct_sorafs_admission_initialization: false,
             rwa_generated_id_ordinal: 0,
@@ -41921,7 +41959,7 @@ impl<'state> StateBlock<'state> {
     /// # Errors
     /// Returns an error for a latched storage refusal, staged block-level effects,
     /// failed AXT incarnation or counter finalization, or failed World accumulator
-    /// preparation.
+    /// preparation under the World-only commitment profile.
     pub fn commit_world_overlay_for_testing(self) -> Result<(), TransactionsBlockError> {
         self.require_storage_admission()
             .map_err(TransactionsBlockError::LocalStateStorage)?;
@@ -41952,11 +41990,14 @@ impl<'state> StateBlock<'state> {
             current_axt_slot,
             this.nexus.axt.replay_retention_slots.get(),
         );
-        // Fixture World edits stay inside the complete World state commitment.
-        let genesis = this._curr_block.is_genesis();
-        this.world
-            .advance_state_accumulator(genesis)
-            .map_err(|_| TransactionsBlockError::WorldCommitPreparation)?;
+        // Fixture World edits stay inside the complete World state commitment. As in block
+        // publication, a root that selects keyed State has no World-only accumulator to advance.
+        if !crate::runtime::keyed_state::selected(this.world.runtime_selection.get()) {
+            let genesis = this._curr_block.is_genesis();
+            this.world
+                .advance_state_accumulator(genesis)
+                .map_err(|_| TransactionsBlockError::WorldCommitPreparation)?;
+        }
         let _state_commit_lock = commit_fence.lock();
         let _state_write_lock = write_fence.lock();
         this.world.prepare_publication();
@@ -44539,9 +44580,33 @@ impl StateTransaction<'_, '_> {
         PrivateSettlementGlobalStateOutcomeV1,
         PrivateSettlementGlobalStateErrorV1,
     > {
+        self.bootstrap_padded_private_settlement_pool_v1(governance, initial_commitments, None)
+    }
+
+    /// Shared planner for the original binding and the class-bound governance addition.
+    pub(crate) fn bootstrap_padded_private_settlement_pool_v1(
+        &mut self,
+        governance: PrivateSettlementPoolGovernanceProjectionV1,
+        initial_commitments: &[iroha_data_model::privacy::PrivacyCommitmentV1],
+        padding: Option<iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1>,
+    ) -> core::result::Result<
+        PrivateSettlementGlobalStateOutcomeV1,
+        PrivateSettlementGlobalStateErrorV1,
+    > {
         let current_height = self.block_height();
         self.ensure_private_settlement_admitted_v1()?;
         self.ensure_private_settlement_route_active_v1(governance.route)?;
+        if crate::runtime::private_settlement_padding_enabled(self.world.runtime_selection.get())
+            .map_err(|_| PrivateSettlementGlobalStateErrorV1::Capability)?
+            != padding.is_some()
+        {
+            return Err(PrivateSettlementGlobalStateErrorV1::Capability);
+        }
+        let incoming = governance.current_public_revision();
+        let pool_key = PrivateSettlementPoolKeyV1 {
+            route: governance.route,
+            pool_id: governance.pool_id,
+        };
         let plan = plan_private_settlement_pool_bootstrap_v1(
             &self.world.private_settlement_governance,
             &self.world.private_settlement_pools,
@@ -44551,8 +44616,19 @@ impl StateTransaction<'_, '_> {
             current_height,
         )?;
         let Some(plan) = plan else {
+            if let Some(class) = padding {
+                self.check_private_settlement_padding_retry_v1(pool_key, incoming, class)?;
+            }
             return Ok(PrivateSettlementGlobalStateOutcomeV1::Idempotent);
         };
+        if let Some(class) = padding {
+            let (key, row) = self.ensure_private_settlement_padding_allowed_v1(
+                plan.key,
+                &plan.governance,
+                class,
+            )?;
+            self.world.private_settlement_padding.insert(key, row);
+        }
         self.world
             .private_settlement_governance
             .insert(plan.key, plan.governance);
@@ -44569,6 +44645,23 @@ impl StateTransaction<'_, '_> {
         &mut self,
         expected_governance_digest: Hash,
         replacement: PrivateSettlementPoolGovernanceProjectionV1,
+    ) -> core::result::Result<
+        PrivateSettlementGlobalStateOutcomeV1,
+        PrivateSettlementGlobalStateErrorV1,
+    > {
+        self.rotate_padded_private_settlement_pool_policy_v1(
+            expected_governance_digest,
+            replacement,
+            None,
+        )
+    }
+
+    /// Shared planner for the original binding and the class-bound governance addition.
+    pub(crate) fn rotate_padded_private_settlement_pool_policy_v1(
+        &mut self,
+        expected_governance_digest: Hash,
+        replacement: PrivateSettlementPoolGovernanceProjectionV1,
+        padding: Option<iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1>,
     ) -> core::result::Result<
         PrivateSettlementGlobalStateOutcomeV1,
         PrivateSettlementGlobalStateErrorV1,
@@ -44590,6 +44683,13 @@ impl StateTransaction<'_, '_> {
         {
             return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
         }
+        if crate::runtime::private_settlement_padding_enabled(self.world.runtime_selection.get())
+            .map_err(|_| PrivateSettlementGlobalStateErrorV1::Capability)?
+            != padding.is_some()
+        {
+            return Err(PrivateSettlementGlobalStateErrorV1::Capability);
+        }
+        let incoming = replacement.current_public_revision();
         let plan = plan_private_settlement_pool_rotation_v1(
             &self.world.private_settlement_governance,
             &self.world.private_settlement_pools,
@@ -44599,6 +44699,21 @@ impl StateTransaction<'_, '_> {
             current_height,
         )?;
         let Some(plan) = plan else {
+            if let Some(class) = padding {
+                // The original planner matches only the replacement on a retry.
+                // Bind the signed predecessor too, including when the mask has changed.
+                let predecessor = self
+                    .world
+                    .private_settlement_governance
+                    .get(&replacement_key)
+                    .and_then(|current| current.prior_revisions.last());
+                if predecessor.map(|revision| revision.governance_digest)
+                    != Some(expected_governance_digest)
+                {
+                    return Err(PrivateSettlementGlobalStateErrorV1::Substitution);
+                }
+                self.check_private_settlement_padding_retry_v1(replacement_key, incoming, class)?;
+            }
             return Ok(PrivateSettlementGlobalStateOutcomeV1::Idempotent);
         };
         // A priced completion releases its output rows. As with an ordinary receipt,
@@ -44612,6 +44727,14 @@ impl StateTransaction<'_, '_> {
             current_height,
         ) {
             return Err(PrivateSettlementGlobalStateErrorV1::Governance);
+        }
+        if let Some(class) = padding {
+            let (key, row) = self.ensure_private_settlement_padding_allowed_v1(
+                plan.key,
+                &plan.governance,
+                class,
+            )?;
+            self.world.private_settlement_padding.insert(key, row);
         }
         self.world
             .private_settlement_governance

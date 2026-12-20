@@ -99,11 +99,11 @@ end CatalogCommands
 section CommitteeCommands
 open Committee
 
-def kenv : Env := ⟨fun p => some p, fun _ _ => true, fun _ _ => true⟩
+def kenv : Env := ⟨fun p => some p, fun _ _ => true, fun _ t => t.credentials.isSome⟩
 
 def kstate : State :=
-  ⟨10, some (1, 100), fun i => if i = 7 then some ⟨1, [10, 11], none, [], false⟩ else none,
-    [⟨true, ⟨1⟩, 10, 5⟩], fun s => if s = 3 then some false else none⟩
+  ⟨98, some (1, 100), fun i => if i = 7 then some ⟨1, [10, 11], none, [], false⟩ else none,
+    [⟨true, 0, ⟨1⟩, 10, 5⟩], fun s => if s = 3 then some false else none⟩
 
 def kworld : World State := ⟨ledger, authz, kstate⟩
 
@@ -111,8 +111,19 @@ theorem prepare_succeeds : (prepareCredentials kenv ⟨1⟩ ⟨7, 1⟩ ⟨3, 0, 
   decide +kernel
 witness "iroha.set_parameter" / "Custom.ValidatorCommittee.PrepareCredentials" := prepare_succeeds
 
-theorem seat_succeeds : (admitSeat kenv ⟨1⟩ ⟨7, 1⟩ 0 9).succeeds kworld = true := by decide +kernel
+theorem late_credentials_refused :
+    (prepareCredentials kenv ⟨1⟩ ⟨7, 1⟩ ⟨3, 0, 0⟩).succeeds
+      {kworld with fam := {kstate with height := 99}} = false := by decide +kernel
+
+def kprepared : World State :=
+  {kworld with fam := {prepareAfter ⟨7, 1⟩ ⟨3, 0, 0⟩ kstate with height := 99}}
+
+theorem seat_succeeds : (admitSeat kenv ⟨1⟩ ⟨7, 1⟩ 0 9).succeeds kprepared = true := by decide +kernel
 witness "iroha.set_parameter" / "Custom.ValidatorCommittee.AdmitSeat" := seat_succeeds
+
+theorem seat_requires_positive_global_custody :
+    owns {kstate with validators := [⟨true,1,⟨1⟩,10,5⟩,⟨true,0,⟨1⟩,10,0⟩]} ⟨1⟩ 10 = false := by
+  decide +kernel
 
 end CommitteeCommands
 

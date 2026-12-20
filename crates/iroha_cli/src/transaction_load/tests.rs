@@ -947,6 +947,53 @@ fn root_command_routes_load_through_the_existing_transaction_surface() {
 }
 
 #[test]
+fn prepared_offer_precedes_unrelated_status_work_at_its_exact_slot() {
+    struct BusyStatus(Arc<TestClock>);
+    impl Recorder for BusyStatus {
+        fn record(&self, event: Value) -> Result<()> {
+            // A previous request's read completes exactly at the next offer.
+            // Processing it consumes time even though no capacity is needed.
+            if event.get("event").and_then(Value::as_str) == Some("status") {
+                self.0.timer_reached(self.0.now() + 25_000_000);
+            }
+            Ok(())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = arguments(dir.path());
+    args.max_submission_lag_ms = "0".to_owned();
+    let schedule = Schedule::from_args(&args).unwrap();
+    let bounds = Bounds::from_args(&args).unwrap();
+    let clock = TestClock::new(-NS);
+    let mut backend = FakeBackend::new(clock.clone());
+    backend.state_delay = NS / 2;
+    let backend = Arc::new(backend);
+    let mut rows = schedule.plan(&args.seed, 1).unwrap();
+    runtime()
+        .block_on(collect_phase(
+            backend.clone(),
+            clock.clone(),
+            Arc::new(BusyStatus(clock)),
+            PhaseRun {
+                schedule: &schedule,
+                bounds: &bounds,
+                range: 0..rows.len(),
+                records: &mut rows,
+                cohort: Cohort::Measurement,
+            },
+            &mut BTreeSet::new(),
+        ))
+        .expect("ready submissions must not wait for unrelated status work");
+    let offers = backend.offers.lock().unwrap();
+    assert_eq!(offers.len(), rows.len());
+    for row in &rows {
+        assert_eq!(row.offer_ns, Some(row.plan.scheduled_offset_ns));
+        assert_eq!(offers[&row.hash.unwrap()], row.plan.scheduled_offset_ns);
+        assert!(row.trace_value().is_ok());
+    }
+}
+
+#[test]
 fn full_engine_releases_completed_capacity_at_the_next_exact_offer_boundary() {
     let dir = tempfile::tempdir().expect("temporary directory");
     let mut args = arguments(dir.path());

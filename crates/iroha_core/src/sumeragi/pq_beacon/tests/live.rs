@@ -8,58 +8,14 @@ use crate::{
     sumeragi::{
         certified_chain::SuccessorContextPreparation,
         epoch_beacon::producer::{NativeBeaconError, NativeBeaconProducer, NativeControlFailure},
-        pq_beacon::test_support::{control, receipt, replicas},
-        test_chain::{CertifiedTestChain, Signers, TestChainConfig},
+        pq_beacon::test_support::{control, native_config, receipt, replicas},
+        test_chain::{CertifiedTestChain, Signers},
     },
 };
 use iroha_allocation::AllocationBudget;
-use iroha_crypto::{Algorithm, KeyPair};
-use iroha_data_model::{
-    asset::{AssetBalancePolicy, AssetDefinition},
-    crypto_admission_policy::CryptoAdmissionPolicyV1,
-    isi::Register,
-    parameter::{
-        Parameter,
-        system::{SumeragiConsensusMode, SumeragiNposParameters, SumeragiParameter},
-    },
-    sumeragi_finality::pq_beacon_parameter_v1,
-};
-use iroha_primitives::numeric::NumericSpec;
-use std::num::NonZeroU64;
 
 fn native_replicas() -> (CertifiedTestChain, CertifiedTestChain) {
-    let mut config = TestChainConfig::new(World::new(), 1_000);
-    let key = KeyPair::from_seed(vec![0x51; 32], Algorithm::MlDsa);
-    config.genesis_key = key;
-    config.validator_keys = Some(fixture::validators());
-    config.consensus_mode = SumeragiConsensusMode::Npos;
-    let policy = SumeragiNposParameters {
-        epoch_length_blocks: NonZeroU64::new(4).unwrap(),
-        max_validators: 4,
-        finality_margin_blocks: 1,
-        evidence_horizon_blocks: 4,
-        activation_lag_blocks: 1,
-        slashing_delay_blocks: 4,
-        ..Default::default()
-    };
-    config.genesis_instructions.push(
-        Register::asset_definition(AssetDefinition::new(
-            policy.xor_asset_definition_id.clone(),
-            "Network XOR",
-            NumericSpec::fractional(9),
-            AssetBalancePolicy::Global,
-            None,
-        ))
-        .into(),
-    );
-    config.genesis_parameters.extend([
-        Parameter::Sumeragi(SumeragiParameter::EpochLengthBlocks(
-            policy.epoch_length_blocks,
-        )),
-        Parameter::Custom(policy.into_custom_parameter()),
-        Parameter::Custom(pq_beacon_parameter_v1()),
-    ]);
-    let crypto = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::MlDsa]).unwrap();
+    let (config, crypto) = native_config();
     replicas(config, crypto, World::new())
 }
 

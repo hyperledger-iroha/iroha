@@ -95,6 +95,10 @@ impl<E: std::fmt::Debug> ForeignPassOwnerV1 for SccpPassOwnerV1<E> {
                     },
                 ),
         );
+        // Overdue ends precede today's conclusions. Truncate only after merging using
+        // the same time, network, kind and role/revision order as the shared cursor.
+        GovernancePassItemV1::order(&mut items);
+        items.truncate(limit);
         Ok(items)
     }
 
@@ -144,8 +148,20 @@ impl<E: std::fmt::Debug> ForeignPassOwnerV1 for SccpPassOwnerV1<E> {
         item: GovernancePassItemV1,
         at: GovernanceAnchorV1,
     ) -> Result<(), Self::Error> {
+        if at.height != state._curr_block.height().get()
+            || at.timestamp_ms != state._curr_block.creation_time_ms
+        {
+            return unavailable();
+        }
         match item {
-            GovernancePassItemV1::PauseConclusion { network, role, .. } => {
+            GovernancePassItemV1::PauseConclusion {
+                network,
+                role,
+                due_ms,
+            } => {
+                if due_ms != at.timestamp_ms {
+                    return unavailable();
+                }
                 if let Some(certified) = certification::certify(state, network, role)? {
                     let Some(slot) = self.certified.iter_mut().find(|slot| slot.is_none()) else {
                         return Err(StateBlockStartError::Policy(
@@ -156,14 +172,26 @@ impl<E: std::fmt::Debug> ForeignPassOwnerV1 for SccpPassOwnerV1<E> {
                 }
             }
             GovernancePassItemV1::Reconciliation {
-                network, revision, ..
+                network,
+                revision,
+                due_ms,
             } => {
+                if reconciliation_store::get(&state.world, &(network, revision))
+                    .is_none_or(|record| record.closes_at_ms != due_ms)
+                {
+                    return unavailable();
+                }
                 let mut tx = state
                     .try_transaction()
                     .map_err(StateBlockStartError::Storage)?;
                 let result = super::reconciliation::end_one(&mut tx, network, revision);
                 tx.require_storage_admission()
                     .map_err(StateBlockStartError::Storage)?;
+                // A verifier can return an instruction error while retaining a local
+                // refusal in the child. Export its original owner before classifying
+                // a deterministic verdict or consuming the positioned occurrence.
+                tx.ensure_execution_ready()
+                    .map_err(StateBlockStartError::ExecutionDeferred)?;
                 match result {
                     Ok(true) => tx.apply(),
                     Ok(false) => return unavailable(),
@@ -271,6 +299,77 @@ mod tests {
             owner.apply(&mut block, foreign, at),
             Err(StateBlockStartError::GovernanceDueUnavailable(_))
         ));
+    }
+
+    #[test]
+    fn sccp_prefix_merges_before_truncation_and_rejects_a_replaced_deadline() {
+        use crate::smartcontracts::isi::sccp::{
+            pause_record::RetainedSccpFastPauseRound, test_support::sample_fast_pause_round,
+        };
+        use iroha_data_model::sccp::reconciliation::SccpReconciliationStateV1;
+        let state = blank_state();
+        let mut block = state.block(header(2));
+        let now = block._curr_block.creation_time_ms;
+        let network = SccpNetworkV1::TonMainnet;
+        let role = SccpPanelRoleV1::Primary;
+        let mut round = sample_fast_pause_round(1);
+        round.certify_due = true;
+        let retained = RetainedSccpFastPauseRound::admit(
+            &round,
+            &iroha_allocation::AllocationBudget::new(1 << 20),
+        )
+        .unwrap();
+        block
+            .world
+            .sccp_fast_pause_rounds
+            .insert((network, role), retained);
+        let mut tx = block.transaction();
+        for (revision, closes_at_ms) in [(1, now), (2, now - 2)] {
+            reconciliation_store::put(
+                &mut tx,
+                (network, revision),
+                SccpReconciliationStateV1 {
+                    opened_at_ms: 1,
+                    closes_at_ms,
+                    forged_supply: 0,
+                    rho: None,
+                    settled_face: 0,
+                },
+            )
+            .unwrap();
+        }
+        tx.apply();
+        let mut owner = Owner::default();
+        let overdue = GovernancePassItemV1::Reconciliation {
+            due_ms: now - 2,
+            network,
+            revision: 2,
+        };
+        let pause = GovernancePassItemV1::PauseConclusion {
+            due_ms: now,
+            network,
+            role,
+        };
+        assert!(owner.g2a_items(&block, 0).unwrap().is_empty());
+        assert_eq!(owner.g2a_items(&block, 1).unwrap(), vec![overdue]);
+        assert_eq!(owner.g2a_items(&block, 2).unwrap(), vec![overdue, pause]);
+        let at = GovernanceAnchorV1 {
+            height: 2,
+            position: 0,
+            timestamp_ms: now,
+        };
+        let stale = GovernancePassItemV1::Reconciliation {
+            due_ms: now - 1,
+            network,
+            revision: 2,
+        };
+        assert!(owner.apply(&mut block, stale, at).is_err());
+        assert!(
+            owner
+                .apply(&mut block, overdue, GovernanceAnchorV1 { height: 1, ..at })
+                .is_err()
+        );
+        assert!(owner.is_live(&block, overdue).unwrap());
     }
 
     #[test]

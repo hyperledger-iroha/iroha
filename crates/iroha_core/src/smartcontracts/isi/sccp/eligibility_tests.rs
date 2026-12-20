@@ -24,7 +24,7 @@ use crate::state::{State, StateReadOnly, StateTransaction};
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::{
     NetworkId,
-    account::{Account, AccountAddress, AccountId},
+    account::{Account, AccountAddress, AccountId, AuthorityWitness},
     bridge::SccpNetworkV1,
     isi::{
         InstructionBox, Register,
@@ -215,6 +215,29 @@ fn parent() -> Parent {
 }
 
 #[test]
+fn release_time_lookup_borrows_the_first_preimage_even_after_a_sibling_removal() {
+    use super::eligibility::{BlockParent, Current, EligibilityRead, TransactionParent};
+    let parent = parent();
+    let mut block = parent.state.block(header(2));
+    let id = parent.settleable;
+    let key = (ETH, 1);
+    let permits = |source: &dyn EligibilityRead| source.permits_release(key, &id, 100, 1);
+    assert!(permits(&Current(&block.world)));
+    let mut tx = block.transaction();
+    tx.world.sccp_release_at.remove(hex::encode(id)).unwrap();
+    tx.apply();
+    assert!(!permits(&Current(&block.world)));
+    assert!(permits(&BlockParent(&block.world)));
+    let tx = block.transaction();
+    let original = TransactionParent(&*tx.world);
+    assert!(permits(&original));
+    assert_eq!(
+        crate::test_allocations::allocations_during(|| assert!(permits(&original))),
+        0
+    );
+}
+
+#[test]
 fn reconciliation_self_claim_eligibility_uses_original_rate_and_refund_reserve() {
     use super::{reconciliation, reconciliation_store};
     use iroha_data_model::sccp::native::SccpQuarantineV1;
@@ -238,9 +261,23 @@ fn reconciliation_self_claim_eligibility_uses_original_rate_and_refund_reserve()
         block.commit_world_overlay_for_testing().unwrap();
     }
     {
-        let mut block = parent.state.block(header(3));
+        let mut block = parent.state.block(header(500_000));
         let mut stx = block.transaction();
-        assert!(reconciliation::end_one(&mut stx, ETH, 1).unwrap());
+        reconciliation::tests::close_with_source(&mut stx);
+        let late_proof = signed(
+            &ed25519(RECIPIENT),
+            vec![submit(ETH, ONE_XOR, address_bytes(&account(RECIPIENT)))],
+        );
+        assert_eq!(
+            fees::exempt_class(&*stx.world, late_proof.payload(), None, 0),
+            None,
+            "a new claim cannot enroll after closure"
+        );
+        assert_eq!(
+            fees::exempt_class_in_block(&stx, late_proof.payload()).unwrap(),
+            Some(SccpExemptClassV1::SelfClaim),
+            "the original parent still had an open enrollment window"
+        );
         assert_eq!(
             fees::exempt_class(&*stx.world, transaction.payload(), None, 0),
             Some(SccpExemptClassV1::SelfClaim),
@@ -254,7 +291,7 @@ fn reconciliation_self_claim_eligibility_uses_original_rate_and_refund_reserve()
         stx.apply();
         block.commit_world_overlay_for_testing().unwrap();
     }
-    let mut block = parent.state.block(header(4));
+    let mut block = parent.state.block(header(500_001));
     let mut stx = block.transaction();
     // Test data reserves all remaining backing; the production classifier reads the
     // indexed sum without scanning or copying the pending-refund history.
@@ -522,7 +559,7 @@ fn every_inbound_shape_and_authority_is_classified_quoted_counted_and_executed_a
             &pipeline,
             &view.zk().gas,
             payload,
-            &iroha_test_samples::sample_account_witness(&payload.authority),
+            &AuthorityWitness::try_from_key(signer.public_key()).expect("fixture signer"),
             0,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture time"),
@@ -598,7 +635,7 @@ fn set_fee_sink(state: &State, sink: &AccountId) {
 
 #[test]
 fn only_an_exempt_settle_makes_the_self_claim_fee_due() {
-    let state = funded_xor_state(&account(RELAYER), 1_000 * ONE_XOR);
+    let state = super::test_support::funded_route_state(&account(RELAYER), 1_000 * ONE_XOR);
     set_fee_sink(&state, &account(0x30));
     let mut block = state.block(header(4));
     let mut stx = block.transaction_for_fastpq_testing(Hash::new(b"exempt-settle-fee"));
@@ -661,8 +698,9 @@ fn only_an_exempt_settle_makes_the_self_claim_fee_due() {
 #[test]
 fn a_relayer_proof_is_charged_once_and_owes_no_self_claim_fee() {
     let parent = parent();
+    let relayer = ed25519(RELAYER);
     let transaction = signed(
-        &ed25519(RELAYER),
+        &relayer,
         vec![submit(
             ETH,
             10 * ONE_XOR,
@@ -684,7 +722,7 @@ fn a_relayer_proof_is_charged_once_and_owes_no_self_claim_fee() {
         &iroha_config::parameters::actual::Pipeline::default(),
         &view.zk().gas,
         transaction.payload(),
-        &iroha_test_samples::sample_account_witness(&transaction.payload().authority),
+        &AuthorityWitness::try_from_key(relayer.public_key()).expect("relayer witness"),
         0,
         crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
             .expect("original committed fixture time"),
@@ -755,8 +793,9 @@ fn self_claim_pause_eligibility_uses_parent_time_not_fee_observation_horizon() {
     let mut stx = block.transaction();
     let now = stx.block_unix_timestamp_ms();
     install_consumer_fast_pause(&mut stx, ETH, true, vec![2], now + 1);
+    let recipient = ed25519(RECIPIENT);
     let transaction = signed(
-        &ed25519(RECIPIENT),
+        &recipient,
         vec![SettleSccpV1::inbound(parent.settleable).into()],
     );
     let payload = transaction.payload();
@@ -781,7 +820,7 @@ fn self_claim_pause_eligibility_uses_parent_time_not_fee_observation_horizon() {
                 &iroha_config::parameters::actual::Pipeline::default(),
                 &stx.zk.gas,
                 payload,
-                &iroha_test_samples::sample_account_witness(&payload.authority),
+                &AuthorityWitness::try_from_key(recipient.public_key()).expect("recipient witness"),
                 fee_observation_ms,
                 parent_time,
                 3,

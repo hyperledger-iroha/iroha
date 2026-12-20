@@ -618,11 +618,8 @@ pub fn governance_proposal(
         return Err(not_found());
     };
     let content = ProposalContentId::new(content_id);
-    let latest_attempt =
-        crate::governance::parliament::canonical_governance_attempt_ids_v1(content)
-            .map_while(|attempt_id| world.parliament_attempts().get(&attempt_id))
-            .last()
-            .map(|attempt| *attempt.attempt());
+    let latest_attempt = super::native::governance_metadata::latest_attempt(world, content)
+        .expect("test-only owned attempt view");
     let mut activation_diff = Vec::with_capacity(sccp.proposal.actions.len() * 2);
     let stop = std::sync::atomic::AtomicBool::new(false);
     let control = super::native::SccpNativeReadControl {
@@ -651,7 +648,11 @@ pub fn governance_proposal(
         admissible: super::super::governance::preflight_attempt_in(world, &sccp.proposal).is_ok(),
         latest_attempt,
         attempts: super::native::governance_metadata::diagnostics::attempts(world, content)
-            .map(super::native::governance_metadata::diagnostics::attempt_view)
+            .map(|row| {
+                super::native::governance_metadata::diagnostics::attempt_view(
+                    row.expect("test-only owned attempt view"),
+                )
+            })
             .collect(),
         parameters_before: super::native::governance_metadata::diagnostics::parameters_before(
             world,

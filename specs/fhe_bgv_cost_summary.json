@@ -15219,7 +15219,7 @@
    "workload": "bgv.tape_instruction_profile.bounded.n16"
   }
  ],
- "schema": "iroha.fhe.bgv_cost_summary.v2",
+ "schema": "iroha.fhe.bgv_cost_summary.v3",
  "scope": "Cost model and host measurements of the RNS-BGV starting candidates. It qualifies no profile, establishes no security level and grants no runtime permission.",
  "security_estimate": {
   "core_svp_sanity": "primal uSVP on the largest modulus Q*P with error sigma = sqrt(10.5) and a ternary secret, geometric series assumption, 2016 estimate. Reported: the block size beta, the core-SVP exponents 0.292*beta (classical) and 0.265*beta (quantum), and 0.292*beta + 16.4 + log2(8*d) in the style of the BDGL16 reduction cost model. Not a substitute for the Lattice Estimator: no dual, hybrid or algebraic attack is costed. The estimator block compares these numbers with its own primal uSVP result for every profile.",
@@ -15232,14 +15232,20 @@
     },
     "draft_source": "https://eprint.iacr.org/2024/463",
     "outcomes": {
-     "inconclusive": "No completed classical attack falls below the floor and required costs are missing.",
-     "meets_floor": "Every required classical attack completed and all costs reach the floor.",
-     "rejected": "At least one completed classical attack falls below the floor."
+     "inconclusive": "No completed attack falls below the floor and required costs are missing.",
+     "meets_floor": "Every required attack completed and all costs reach the floor.",
+     "rejected": "At least one completed attack falls below the floor."
     },
-    "rationale": "Iroha retains the BDGL16 model used in the March 2024 Security Guidelines for Implementing Homomorphic Encryption draft, sections 3.2\u20133.4, and additionally requires classical ADPS16 as a conservative margin. Quantum costs are reported separately.",
+    "quantum_bits": {
+     "class": "parameter",
+     "unit": "bits",
+     "value": 128
+    },
+    "rationale": "Iroha retains the BDGL16 model used in the March 2024 Security Guidelines for Implementing Homomorphic Encryption draft, sections 3.2\u20133.4, and additionally requires classical ADPS16 and quantum ADPS16. Every required model must clear the same floor.",
     "required_cost_models": [
      "BDGL16",
-     "ADPS16"
+     "ADPS16",
+     "ADPS16-quantum"
     ],
     "required_instances": [
      "Q:n",
@@ -15662,7 +15668,6 @@
    "output_record_sha256": "0e3ec2c119c91e47c793b75d13f97b77b465b495efcb2bf23d6b49c278d38af7",
    "profiles": {
     "bgv.derive.n14.t257.q13x50.p2x60.d2": {
-     "classical_screen": "rejected",
      "core_svp_sanity_comparison": {
       "agrees_within_one_bit": true,
       "attack": "usvp",
@@ -16662,11 +16667,13 @@
        "samples": "unlimited"
       }
      },
+     "joint_screen": "rejected",
      "lwe_dimension": {
       "class": "parameter",
       "unit": "count",
       "value": 16384
      },
+     "profile_identity": "91d2b128b165b5c3cc4fde3e82a3e6f44a4aa3545e4e67b08e6de05e29ed6bfe",
      "published_samples": {
       "one_fresh_ciphertext_modulo_Q_under_its_own_mask": {
        "class": "projection",
@@ -16730,6 +16737,12 @@
         "QP:oo arora-gb (not_attempted)",
         "QP:oo bkw (not_attempted)"
        ],
+       "margin_bits": {
+        "class": "estimator",
+        "unit": "bits",
+        "value": -92.755
+       },
+       "meets_design_target_on_the_attacks_with_a_cost": false,
        "minimum_attack": "dual",
        "minimum_instance": "QP:n",
        "minimum_log2_cost": {
@@ -16770,7 +16783,6 @@
      }
     },
     "bgv.derive.n16.t786433.q25x60.p3x60.d2": {
-     "classical_screen": "rejected",
      "core_svp_sanity_comparison": {
       "agrees_within_one_bit": true,
       "attack": "usvp",
@@ -17770,11 +17782,13 @@
        "samples": "unlimited"
       }
      },
+     "joint_screen": "rejected",
      "lwe_dimension": {
       "class": "parameter",
       "unit": "count",
       "value": 65536
      },
+     "profile_identity": "2abc766fdf4a3c905119c608bb453120eeb82d49dde4ec4a12a8bdd6a9324fbe",
      "published_samples": {
       "one_fresh_ciphertext_modulo_Q_under_its_own_mask": {
        "class": "projection",
@@ -17838,6 +17852,12 @@
         "QP:oo arora-gb (not_attempted)",
         "QP:oo bkw (not_attempted)"
        ],
+       "margin_bits": {
+        "class": "estimator",
+        "unit": "bits",
+        "value": -35.515
+       },
+       "meets_design_target_on_the_attacks_with_a_cost": false,
        "minimum_attack": "dual",
        "minimum_instance": "QP:n",
        "minimum_log2_cost": {
@@ -17878,7 +17898,6 @@
      }
     },
     "bgv.f257.n14.q6x50.p2x60": {
-     "classical_screen": "rejected",
      "core_svp_sanity_comparison": {
       "agrees_within_one_bit": true,
       "attack": "usvp",
@@ -19062,11 +19081,13 @@
        "samples": "unlimited"
       }
      },
+     "joint_screen": "rejected",
      "lwe_dimension": {
       "class": "parameter",
       "unit": "count",
       "value": 16384
      },
+     "profile_identity": "4cf0499f36a25168946861e6b79c12899cea0b95d5c43c310b3b70fa88e2d19e",
      "published_samples": {
       "one_fresh_ciphertext_modulo_Q_under_its_own_mask": {
        "class": "projection",
@@ -19123,6 +19144,12 @@
         "QP:oo arora-gb (memory_limit)",
         "QP:oo bkw (timeout)"
        ],
+       "margin_bits": {
+        "class": "estimator",
+        "unit": "bits",
+        "value": -34.9848
+       },
+       "meets_design_target_on_the_attacks_with_a_cost": false,
        "minimum_attack": "dual_hybrid",
        "minimum_instance": "QP:n",
        "minimum_log2_cost": {
@@ -19158,7 +19185,6 @@
      }
     },
     "bgv.f257.n16.q22x50.p2x60": {
-     "classical_screen": "inconclusive",
      "core_svp_sanity_comparison": {
       "agrees_within_one_bit": true,
       "attack": "usvp",
@@ -20311,11 +20337,13 @@
        "samples": "unlimited"
       }
      },
+     "joint_screen": "inconclusive",
      "lwe_dimension": {
       "class": "parameter",
       "unit": "count",
       "value": 65536
      },
+     "profile_identity": "f3f7fbc6865c0458a5a61564646b4466f5e81073dd3af03d0933e4ff3ac17d86",
      "published_samples": {
       "one_fresh_ciphertext_modulo_Q_under_its_own_mask": {
        "class": "projection",
@@ -20375,6 +20403,12 @@
         "QP:oo arora-gb (memory_limit)",
         "QP:oo bkw (timeout)"
        ],
+       "margin_bits": {
+        "class": "estimator",
+        "unit": "bits",
+        "value": 18.81
+       },
+       "meets_design_target_on_the_attacks_with_a_cost": true,
        "minimum_attack": "bdd",
        "minimum_instance": "QP:n",
        "minimum_log2_cost": {
@@ -20413,7 +20447,6 @@
      }
     },
     "bgv.f257.n16.q32x50.p2x60": {
-     "classical_screen": "rejected",
      "core_svp_sanity_comparison": {
       "agrees_within_one_bit": true,
       "attack": "usvp",
@@ -21566,11 +21599,13 @@
        "samples": "unlimited"
       }
      },
+     "joint_screen": "rejected",
      "lwe_dimension": {
       "class": "parameter",
       "unit": "count",
       "value": 65536
      },
+     "profile_identity": "63b39a10ee05c7344cb7fe3d136c83811c0821d6613ee8cae4e00c475c48b798",
      "published_samples": {
       "one_fresh_ciphertext_modulo_Q_under_its_own_mask": {
        "class": "projection",
@@ -21630,6 +21665,12 @@
         "QP:oo arora-gb (memory_limit)",
         "QP:oo bkw (timeout)"
        ],
+       "margin_bits": {
+        "class": "estimator",
+        "unit": "bits",
+        "value": -38.165
+       },
+       "meets_design_target_on_the_attacks_with_a_cost": false,
        "minimum_attack": "bdd",
        "minimum_instance": "QP:n",
        "minimum_log2_cost": {
@@ -21669,9 +21710,13 @@
     }
    },
    "proposals": {
+    "review_profiles": {
+     "bgv.f257.n14.q6x50.p2x60": "bgv.derive.n15.t257.q6x50.p2x60",
+     "bgv.f257.n16.q22x50.p2x60": "bgv.f257.n16.q22x50.p2x60",
+     "bgv.f257.n16.q32x50.p2x60": "bgv.derive.n17.t257.q32x50.p2x60"
+    },
     "shapes": {
      "bgv.derive.n14.t257.q4x50.p2x60": {
-      "classical_screen": "inconclusive",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -22563,11 +22608,13 @@
         "samples": "unlimited"
        }
       },
+      "joint_screen": "inconclusive",
       "lwe_dimension": {
        "class": "parameter",
        "unit": "count",
        "value": 16384
       },
+      "profile_identity": "61a5644248b7da97ce06cbd2e620281404c2292ed01c18808055e1d8ac3f5535",
       "published_samples": {
        "one_fresh_ciphertext_modulo_Q_under_its_own_mask": {
         "class": "projection",
@@ -22682,6 +22729,12 @@
          "QP:oo arora-gb (not_attempted)",
          "QP:oo bkw (not_attempted)"
         ],
+        "margin_bits": {
+         "class": "estimator",
+         "unit": "bits",
+         "value": 9.005
+        },
+        "meets_design_target_on_the_attacks_with_a_cost": true,
         "minimum_attack": "dual_hybrid",
         "minimum_instance": "QP:n",
         "minimum_log2_cost": {
@@ -22724,7 +22777,6 @@
       }
      },
      "bgv.derive.n14.t257.q5x50.p2x60": {
-      "classical_screen": "rejected",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -23544,11 +23596,13 @@
         "samples": "unlimited"
        }
       },
+      "joint_screen": "rejected",
       "lwe_dimension": {
        "class": "parameter",
        "unit": "count",
        "value": 16384
       },
+      "profile_identity": "f52291454ab89e7636cc6d4b0a1158a68e70e8cd3560962c5c810941ecdc7337",
       "published_samples": {
        "one_fresh_ciphertext_modulo_Q_under_its_own_mask": {
         "class": "projection",
@@ -23665,6 +23719,12 @@
          "QP:oo arora-gb (not_attempted)",
          "QP:oo bkw (not_attempted)"
         ],
+        "margin_bits": {
+         "class": "estimator",
+         "unit": "bits",
+         "value": -16.17
+        },
+        "meets_design_target_on_the_attacks_with_a_cost": false,
         "minimum_attack": "dual_hybrid",
         "minimum_instance": "QP:n",
         "minimum_log2_cost": {
@@ -23709,7 +23769,6 @@
       }
      },
      "bgv.derive.n15.t257.q6x50.p2x60": {
-      "classical_screen": "inconclusive",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -24529,11 +24588,13 @@
         "samples": "unlimited"
        }
       },
+      "joint_screen": "inconclusive",
       "lwe_dimension": {
        "class": "parameter",
        "unit": "count",
        "value": 32768
       },
+      "profile_identity": "7ac15e5ec2f612b7cf5002c27a5c5aa64dc3001ffd9d304ceae02dc309a9022e",
       "published_samples": {
        "one_fresh_ciphertext_modulo_Q_under_its_own_mask": {
         "class": "projection",
@@ -24650,6 +24711,12 @@
          "QP:oo arora-gb (not_attempted)",
          "QP:oo bkw (not_attempted)"
         ],
+        "margin_bits": {
+         "class": "estimator",
+         "unit": "bits",
+         "value": 114.475
+        },
+        "meets_design_target_on_the_attacks_with_a_cost": true,
         "minimum_attack": "dual_hybrid",
         "minimum_instance": "QP:n",
         "minimum_log2_cost": {
@@ -24694,7 +24761,6 @@
       }
      },
      "bgv.derive.n16.t257.q26x50.p2x60": {
-      "classical_screen": "inconclusive",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -25514,11 +25580,13 @@
         "samples": "unlimited"
        }
       },
+      "joint_screen": "rejected",
       "lwe_dimension": {
        "class": "parameter",
        "unit": "count",
        "value": 65536
       },
+      "profile_identity": "3299eb3dcdd58b67b930f990f56f2d37968aa4e77c344dcdde703e4baa853b69",
       "published_samples": {
        "one_fresh_ciphertext_modulo_Q_under_its_own_mask": {
         "class": "projection",
@@ -25635,6 +25703,12 @@
          "QP:oo arora-gb (not_attempted)",
          "QP:oo bkw (not_attempted)"
         ],
+        "margin_bits": {
+         "class": "estimator",
+         "unit": "bits",
+         "value": -9.545
+        },
+        "meets_design_target_on_the_attacks_with_a_cost": false,
         "minimum_attack": "dual_hybrid",
         "minimum_instance": "QP:n",
         "minimum_log2_cost": {
@@ -25679,7 +25753,6 @@
       }
      },
      "bgv.derive.n16.t257.q27x50.p2x60": {
-      "classical_screen": "rejected",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -26499,11 +26572,13 @@
         "samples": "unlimited"
        }
       },
+      "joint_screen": "rejected",
       "lwe_dimension": {
        "class": "parameter",
        "unit": "count",
        "value": 65536
       },
+      "profile_identity": "21a55445ab1bf5be24a37314c30fbf93f60e1988aaa5197dfe17d75471f3a549",
       "published_samples": {
        "one_fresh_ciphertext_modulo_Q_under_its_own_mask": {
         "class": "projection",
@@ -26620,6 +26695,12 @@
          "QP:oo arora-gb (not_attempted)",
          "QP:oo bkw (not_attempted)"
         ],
+        "margin_bits": {
+         "class": "estimator",
+         "unit": "bits",
+         "value": -15.11
+        },
+        "meets_design_target_on_the_attacks_with_a_cost": false,
         "minimum_attack": "bdd",
         "minimum_instance": "QP:n",
         "minimum_log2_cost": {
@@ -26664,7 +26745,6 @@
       }
      },
      "bgv.derive.n17.t257.q32x50.p2x60": {
-      "classical_screen": "inconclusive",
       "core_svp_sanity_comparison": {
        "agrees_within_one_bit": true,
        "attack": "usvp",
@@ -27404,11 +27484,13 @@
         "samples": "unlimited"
        }
       },
+      "joint_screen": "inconclusive",
       "lwe_dimension": {
        "class": "parameter",
        "unit": "count",
        "value": 131072
       },
+      "profile_identity": "e35223db1579f3165699b7966c13c863588d5fad26b049c79f832fbe25fac669",
       "published_samples": {
        "one_fresh_ciphertext_modulo_Q_under_its_own_mask": {
         "class": "projection",
@@ -27533,6 +27615,12 @@
          "QP:oo arora-gb (not_attempted)",
          "QP:oo bkw (not_attempted)"
         ],
+        "margin_bits": {
+         "class": "estimator",
+         "unit": "bits",
+         "value": 107.85
+        },
+        "meets_design_target_on_the_attacks_with_a_cost": true,
         "minimum_attack": "dual",
         "minimum_instance": "QP:n",
         "minimum_log2_cost": {
@@ -27579,48 +27667,34 @@
       }
      }
     },
-    "shortfalls_and_smallest_changes": {
+    "shortfall_bits_by_model": {
      "bgv.f257.n14.q6x50.p2x60": {
       "ADPS16": {
-       "larger_degree_clearing_this_model_on_completed_attacks": "bgv.derive.n15.t257.q6x50.p2x60",
-       "longest_chain_clearing_this_model_on_completed_attacks_at_the_same_degree": {
-        "main_primes": {
-         "class": "estimator",
-         "unit": "count",
-         "value": 4
-        },
-        "shape": "bgv.derive.n14.t257.q4x50.p2x60",
-        "the_next_longer_chain_is_recorded_and_fails": true
-       },
-       "shortfall_bits": {
-        "class": "estimator",
-        "unit": "bits",
-        "value": 25.508
-       }
+       "class": "estimator",
+       "unit": "bits",
+       "value": 25.508
+      },
+      "ADPS16-quantum": {
+       "class": "estimator",
+       "unit": "bits",
+       "value": 34.9848
       }
      },
      "bgv.f257.n16.q22x50.p2x60": {},
      "bgv.f257.n16.q32x50.p2x60": {
       "ADPS16": {
-       "larger_degree_clearing_this_model_on_completed_attacks": "bgv.derive.n17.t257.q32x50.p2x60",
-       "longest_chain_clearing_this_model_on_completed_attacks_at_the_same_degree": {
-        "main_primes": {
-         "class": "estimator",
-         "unit": "count",
-         "value": 26
-        },
-        "shape": "bgv.derive.n16.t257.q26x50.p2x60",
-        "the_next_longer_chain_is_recorded_and_fails": true
-       },
-       "shortfall_bits": {
-        "class": "estimator",
-        "unit": "bits",
-        "value": 29.012
-       }
+       "class": "estimator",
+       "unit": "bits",
+       "value": 29.012
+      },
+      "ADPS16-quantum": {
+       "class": "estimator",
+       "unit": "bits",
+       "value": 38.165
       }
      }
     },
-    "status": "Proposals for the task C.3 owner, not changes: no pinned parameter set was altered. A shape here is estimated under the same assumptions as the candidates and is as unqualified as they are."
+    "status": "These parameter sets are for review. Each retains its own evidence and joint screen. A proposal confers no production qualification."
    },
    "provenance": "Every number of class estimator is copied from a RESULT, RUN or END line of the output record, or is a minimum, a count or a difference of such values. The record is the raw output of the script; `--check` holds this block to it and holds the record to the code of the script.",
    "python": "3.14.3",

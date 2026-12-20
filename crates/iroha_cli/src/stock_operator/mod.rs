@@ -71,6 +71,8 @@ enum Command {
     },
     /// Check independently obtained public enrollments and build the deployment pins.
     Policy(commissioning::Policy),
+    /// Compare adjacent PQ policy pins offline. Wallet history replay is still required.
+    VerifyRenewal(commissioning::Renewal),
     /// Pin Taira's original NPoS genesis and its certified change to ML-DSA-65 voters.
     TairaPolicy(commissioning::TairaPolicy),
     /// Publish verified genesis and successor pages through an exact height.
@@ -181,6 +183,7 @@ fn run(command: Command) -> Result<()> {
         } => commissioning::init(&home, network_id, validator),
         Command::WitnessExport { home } => commissioning::export(&home),
         Command::Policy(options) => options.create(),
+        Command::VerifyRenewal(options) => options.verify(),
         Command::TairaPolicy(options) => options.create(),
         Command::History { source, mirror } => publication::history(&source, &mirror),
         Command::Witness { read, home } => publication::witness(&read, &home),

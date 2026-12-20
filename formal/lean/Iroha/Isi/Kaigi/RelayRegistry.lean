@@ -11,7 +11,8 @@ def State.registered (f : State) (a : AccountId) : Option Nat :=
 def relayStored (ctx : Ctx) (f : State) (d : Nat) (a : AccountId) : Option (Option Relay) :=
   match f.relays d a with
   | none => some none
-  | some r => if ctx.pure_.keyOk r.key = true ∧ r.bandwidth ≠ 0 then some (some r) else none
+  | some r => if ctx.pure_.keyOk r.key = true ∧ r.bandwidth ≠ 0 ∧
+      relayLeaseMs ≤ r.leaseExpiry ∧ r.leaseExpiry ≤ ctx.now + relayLeaseMs then some (some r) else none
 
 /-- Calls of the dependency index of an account. -/
 def callDeps (f : State) (a : AccountId) : List CallId :=
@@ -37,13 +38,14 @@ structure RelayArgs where
   bandwidth : Nat
   deriving DecidableEq
 
-def RelayArgs.value (a : RelayArgs) : Relay := ⟨a.key, a.bandwidth⟩
+def RelayArgs.value (a : RelayArgs) (ctx : Ctx) : Relay := ⟨a.key, a.bandwidth, ctx.now + relayLeaseMs⟩
 
 def registerGuards (ctx : Ctx) (w : World State) (who : AccountId) (a : RelayArgs) : Guards :=
   [ (who == a.relay, .unauthorized),
     (w.ledger.account who, .notFound),
     (ctx.pure_.keyOk a.key && a.bandwidth != 0, .malformed),
-    (w.fam.lineage.graphOk [a.relay], .policy) ]
+    (w.fam.lineage.graphOk [a.relay], .policy),
+    (decide (ctx.now + relayLeaseMs ≤ u64Max), .policy) ]
 
 /-- Checks of a changed or new descriptor in its home domain. -/
 def changeGuards (ctx : Ctx) (w : World State) (a : RelayArgs) (d : Nat) (old : Option Relay) :
@@ -51,25 +53,25 @@ def changeGuards (ctx : Ctx) (w : World State) (a : RelayArgs) (d : Nat) (old : 
   [ (old.all (fun r => r.key == a.key) || unreferenced ctx w.fam a.relay, .policy),
     (allowed w.fam w.ledger d a.relay, .unauthorized),
     (old.isSome || decide (w.fam.registry.length < maxRelays), .policy),
-    (decide (ctx.pure_.relaySize a.relay a.value ≤ w.fam.metadataLimit), .policy) ]
+    (decide (ctx.pure_.relaySize a.relay (a.value ctx) ≤ w.fam.metadataLimit), .policy) ]
 
 /-- Accounts indexed before the change. -/
 def prior (old : Option Relay) (a : AccountId) : List AccountId := old.elim [] fun _ => [a]
 
-def registeredState (f : State) (a : RelayArgs) (d : Nat) (old : Option Relay) : State :=
+def registeredState (ctx : Ctx) (f : State) (a : RelayArgs) (d : Nat) (old : Option Relay) : State :=
   { f with
-    relays := put f.relays d (put (f.relays d) a.relay (some a.value))
+    relays := put f.relays d (put (f.relays d) a.relay (some (a.value ctx)))
     registry := if old.isSome then f.registry else f.registry ++ [(a.relay, d)]
     deps := replaceDeps f.deps (.registration d a.relay) (prior old a.relay)
       [a.relay] }
 
-/-- Registration, with the identical descriptor accepted without effect. -/
+/-- Only an identical descriptor and lease in the same block is a no-op. -/
 def registered (ctx : Ctx) (w : World State) (a : RelayArgs) (d : Nat) (old : Option Relay) :
     Option State :=
   if depsConsistent w.fam (.registration d a.relay) (prior old a.relay) [a.relay] = false
   then none
-  else if old = some a.value then some w.fam
-  else if (changeGuards ctx w a d old).all (·.1) then some (registeredState w.fam a d old) else none
+  else if old = some (a.value ctx) then some w.fam
+  else if (changeGuards ctx w a d old).all (·.1) then some (registeredState ctx w.fam a d old) else none
 
 def registerRelay (ctx : Ctx) (who : AccountId) (a : RelayArgs) : Prog State Unit := do
   let w ← view
@@ -136,6 +138,7 @@ theorem registerRelay_authority {ctx : Ctx} {who : AccountId} {a : RelayArgs} {w
 isi "iroha.instruction.v1::kaigi::RegisterKaigiRelay" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kaigi.rs::impl Execute for RegisterKaigiRelay",
     "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn relay_domain_with_graph",
+    "crates/iroha_core/src/smartcontracts/isi/kaigi.rs::fn decode_relay_lease",
     "crates/iroha_core/src/smartcontracts/isi/kaigi/relay_lifecycle_guard_v1.rs::pub(super) fn ensure_no_active_manifest_reference"]
   model := registerRelay
   characterization := [registerRelay_ok]

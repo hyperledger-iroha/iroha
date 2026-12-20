@@ -6,7 +6,7 @@ use crate::{
         epoch_beacon::producer::NativeBeaconProducer,
         finality::pq::archive::{beacon_name, publish_beacon},
         pq_beacon::{
-            live::tests::Committee,
+            live::{drive_applied_round, tests::Committee},
             test_support::{control, receipt, replicas},
         },
         test_chain::{CertifiedTestChain, Signers, TestChainConfig, staking_fixture_policy},
@@ -312,6 +312,28 @@ fn run_epoch_step(
                 .map(|(i, key)| ready(chain, &selected, i, key))
                 .collect()
         }
+        h if h == LAST + 1 => {
+            use iroha_data_model::isi::staking::{
+                PublicLanePeerBindingAuthorization, RebindPublicLaneValidatorPeer,
+            };
+            let signer = &replacement[0];
+            let owner = account(&operator(0));
+            let peer = PeerId::new(signer.public_key().clone());
+            let consent = PublicLanePeerBindingAuthorization::renew_readiness(
+                chain.network_id(),
+                owner.clone(),
+                peer.clone(),
+                FIRST,
+                chain.committed(LAST).block_hash(),
+            );
+            let renew = RebindPublicLaneValidatorPeer::new(
+                LaneId::SINGLE,
+                owner,
+                peer,
+                SignatureOf::try_new(signer.private_key(), &consent).unwrap(),
+            );
+            vec![paid(chain, 0, renew.into())]
+        }
         _ => vec![paid(
             chain,
             4,
@@ -423,6 +445,32 @@ fn rotate() {
         if height == 2 {
             assert_bonds(&chain, &replacement);
         }
+        if height == EPOCH - 1 {
+            // No B transaction or signing capability. A running observer
+            // must make the certified opening available to its publisher.
+            let name = beacon_name(height);
+            let poll = |ready| {
+                let (round, next) =
+                    drive_applied_round(chain.state(), chain.instance().0, &|| ready).unwrap();
+                assert_eq!((round.boundary(), next), (EPOCH, EPOCH));
+                assert_eq!(chain.height(), height);
+            };
+            poll(false);
+            assert!(
+                archive
+                    .read_optional(&name, MAX_FREEZE_BYTES)
+                    .unwrap()
+                    .is_none()
+            );
+            let original = inbox.read(&name, MAX_FREEZE_BYTES).unwrap();
+            for _ in 0..2 {
+                poll(true);
+                assert_eq!(
+                    archive.read(&name, MAX_FREEZE_BYTES).unwrap().as_slice(),
+                    original.as_slice()
+                );
+            }
+        }
     }
     let election = transition(&chain);
     assert!(election.outcome.is_none() && election.pq_readiness.is_empty());
@@ -484,4 +532,38 @@ fn rotate() {
         assert_eq!(original.result(), replay.result());
     }
     publication::observe_handoff(&chain, &restart, &recovered, &replacement);
+
+    // H12 selected the same set for a new challenge. Nobody renewed it,
+    // so H18 retains service but suspends selection on the live and cold paths.
+    use iroha_data_model::nexus::PublicLaneValidatorStatus::{Active, AwaitingReadiness};
+    let check = |chain: &CertifiedTestChain, renewed: bool| {
+        let view = chain.state().view();
+        let world = view.world();
+        let attempt = world.validator_committee_transitions().get(&3).unwrap();
+        assert!(attempt.pq_readiness.is_empty());
+        assert_eq!(
+            attempt.outcome.unwrap().decision,
+            ValidatorEpochDecisionV1::RetainAndCancel
+        );
+        assert!(world.validator_committee_transitions().get(&4).is_none());
+        for i in 0..4 {
+            let record = world
+                .public_lane_validators()
+                .get(&(LaneId::SINGLE, account(&operator(i))))
+                .unwrap();
+            let status = if renewed && i == 0 {
+                Active
+            } else {
+                AwaitingReadiness(3)
+            };
+            assert_eq!(record.status, status);
+        }
+    };
+    check(&chain, false);
+    check(&restart, false);
+    // Only the fee-paying owner with that exact peer's fresh signature
+    // over the cancellation block may restore eligibility for future draws.
+    run_epoch_step(&mut chain, &mut producer, &inbox, &replacement);
+    check(&chain, true);
+    assert_bonds(&chain, &replacement);
 }

@@ -10,13 +10,27 @@ canaries — is owned by the same-revision `iroha taira public-reset preflight` 
 `iroha taira public-reset apply` workflow (`skills/sora-taira-testnet/SKILL.md`). This runbook
 states what that reset must satisfy for consensus; it does not replace it.
 
-The compiled public-reset/build/transfer corridor described here currently requires the
-MacStadium Dublin AArch64 Linux guest and its independently admitted native Mac edge. It does
-not support an OVH x86_64 target. Reconcile the actual serving deployment and operator's
-retained completion records before selecting this corridor or proposing a new reset; an
-already completed reset is not a reason to execute these commands again. A different host or
-architecture requires its own reviewed operator authority and supported current workflow,
-not changed provider labels, target hashes or copied signatures.
+Taira runs four validator units and the nginx edge on **one OVH Linux x86_64
+host**. The signed inventory uses `provider = "ovh"`. Both routes log in as
+`ubuntu@51.161.218.175` on port 2222 and pin the same Ed25519 host key.
+The endpoint user names the effective account selected by non-interactive
+`sudo`. Use `root` for validator administration and a separate named,
+unprivileged account for nginx. The edge has its own guard, dispatcher,
+capture key and operation journal. It checks the four signed Torii loopback
+sockets and the running build identity.
+
+Reconcile the serving deployment and signed completion records first. A
+changed SSH key needs independent verification against the OVH console or
+another trusted operator record. Keep the existing pin until it is verified.
+[Transfer](../../docs/source/taira_release_transfer.md) authenticates the
+controller and payload separately. Public reset also binds the compiled CLI
+revision to the signed release. A new controller signature cannot bless a
+different release's CLI.
+
+For the [account ID cutover](../account_id_commitment.md#92-owner-decision-and-taira),
+preserve the incumbent history as evidence and use a fresh signed genesis.
+Check the live network identity before applying the authorization. Never
+repeat a completed reset.
 
 ## 1. Deployment policy and optional fault diagnostics
 

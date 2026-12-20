@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     smartcontracts::isi::staking::tests::{
         fixture_bond_plan, fixture_registration_plan, fixture_slash_plan, fixture_unbond_plan,
-        rebind_for_test, register_peer_for_account, staking_test_lane_catalog,
+        rebind_for_test, register_participant_peer_for_key, staking_test_lane_catalog,
     },
     state::State,
     validation_fee_rewards::tests::{account, fund_test_conversion, signed_claim_all},
@@ -71,11 +71,18 @@ fn run_historical_reward_lifecycle() {
     let late_nominator = account(4);
     let replacement = iroha_test_samples::sample_account_of(replacement_key.public_key());
     let escrow = account(7);
-    let slash_sink = account(8);
+    // Account 8 is the funded reward pool in the signed payout fixture.
+    let slash_sink = account(9);
     let fee_sink = account(6);
     let deployer = account(55);
     let genesis_policy = SumeragiNposParameters::default();
     let mut nexus = iroha_config::parameters::actual::Nexus::default();
+    // Deliberately disagree with the paid H1 below. Neither preparing the two
+    // deployments nor charging the prefix may infer exemption from local rates.
+    nexus.fees.base_fee = Quantity::zero();
+    nexus.fees.per_byte_fee = Quantity::zero();
+    nexus.fees.per_instruction_fee = Quantity::zero();
+    nexus.fees.per_gas_unit_fee = Quantity::zero();
     nexus.lane_catalog = staking_test_lane_catalog();
     nexus.lane_config =
         iroha_config::parameters::actual::LaneConfig::from_catalog(&nexus.lane_catalog);
@@ -298,8 +305,11 @@ fn run_historical_reward_lifecycle() {
         },
     };
     crate::validation_fee::tests::install_policy_registry_fixture(&registry, &mut stx);
-    let peer = register_peer_for_account(&mut stx, &validator);
-    let replacement_peer = register_peer_for_account(&mut stx, &replacement);
+    let validator_key = KeyPair::try_from_seed(vec![2; 32], Algorithm::Ed25519).unwrap();
+    let replacement_key = KeyPair::try_from_seed(vec![5; 32], Algorithm::Ed25519).unwrap();
+    let peer = register_participant_peer_for_key(&mut stx, &validator, &validator_key);
+    let replacement_peer =
+        register_participant_peer_for_key(&mut stx, &replacement, &replacement_key);
     for staker in [&validator, &nominator, &late_nominator] {
         Mint::asset_quantity(
             Quantity::from(10_000_u32),
@@ -315,7 +325,7 @@ fn run_historical_reward_lifecycle() {
         validator: validator.clone(),
         stake_account: validator.clone(),
         initial_stake: Quantity::from(1_000_u32),
-        metadata: Metadata::default(),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&validator, &mut stx)
     .unwrap();
@@ -331,7 +341,7 @@ fn run_historical_reward_lifecycle() {
         validator: validator.clone(),
         staker: nominator.clone(),
         amount: Quantity::from(500_u32),
-        metadata: Metadata::default(),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&nominator, &mut stx)
     .unwrap();
@@ -560,7 +570,7 @@ fn run_historical_reward_lifecycle() {
         validator: validator.clone(),
         stake_account: validator.clone(),
         initial_stake: Quantity::from(1_000_u32),
-        metadata: Metadata::default(),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&validator, &mut stx)
     .unwrap();
@@ -576,10 +586,25 @@ fn run_historical_reward_lifecycle() {
         validator: validator.clone(),
         staker: late_nominator.clone(),
         amount: Quantity::from(1_000_u32),
-        metadata: Metadata::default(),
+        metadata: crate::smartcontracts::isi::staking::tests::delegation_fixture_terms(),
     }
     .execute(&late_nominator, &mut stx)
     .unwrap();
+    let rejected = rebind_for_test(&stx, lane, &validator, &replacement_peer, &validator_key)
+        .execute(&validator, &mut stx)
+        .expect_err("the operator cannot consent on behalf of the replacement peer");
+    assert!(
+        rejected.to_string().contains("replacement peer signature"),
+        "unexpected refusal: {rejected}"
+    );
+    assert_eq!(
+        stx.world
+            .public_lane_validators
+            .get(&identity)
+            .unwrap()
+            .peer_id,
+        peer
+    );
     rebind_for_test(&stx, lane, &validator, &replacement_peer, &replacement_key)
         .execute(&validator, &mut stx)
         .unwrap();
@@ -610,6 +635,13 @@ fn run_historical_reward_lifecycle() {
     let mut stx = funding.transaction_for_callback_testing();
     let custody_asset = AssetId::new(binding.xor_asset_id.clone(), escrow);
     let sink_asset = AssetId::new(binding.xor_asset_id.clone(), slash_sink);
+    let pool_asset = AssetId::new(
+        binding.xor_asset_id.clone(),
+        binding.reward_pool_account_id.clone(),
+    );
+    assert_ne!(pool_asset, custody_asset);
+    assert_ne!(pool_asset, sink_asset);
+    assert!(stx.world.assets.get(&pool_asset).is_none());
     let custody_before = stx
         .world
         .assets
@@ -623,6 +655,10 @@ fn run_historical_reward_lifecycle() {
     // This component supplies exactly the XOR receipt of the independently
     // authenticated conversion suite; reserve/accrual/claims all run unchanged.
     let offer = fund_test_conversion(&mut stx, &binding, period, 150 * XOR);
+    assert_eq!(
+        stx.world.assets.get(&pool_asset).unwrap().as_ref(),
+        &Quantity::from(150_u32)
+    );
     assert!(reserve_conversion(&mut stx, &binding, &offer, 150 * XOR).is_err());
     assert!(settlement::accrue_next_page(&mut stx, &binding).unwrap());
     assert!(!settlement::accrue_next_page(&mut stx, &binding).unwrap());
@@ -657,6 +693,13 @@ fn run_historical_reward_lifecycle() {
     assert_eq!(
         stx.world.assets.get(&sink_asset).unwrap().as_ref(),
         &sink_before
+    );
+    assert!(
+        stx.world
+            .assets
+            .get(&pool_asset)
+            .is_none_or(|value| value.as_ref().is_zero()),
+        "the two historical claims spend only the funded conversion"
     );
     let rewards = read_state(&stx, &binding).unwrap();
     assert_eq!(

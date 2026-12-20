@@ -1,6 +1,8 @@
 package org.hyperledger.iroha.sdk.client.queue
 
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -15,14 +17,15 @@ import org.hyperledger.iroha.sdk.tx.norito.NoritoException
  *
  * Each line contains a Base64-encoded canonical pending-transaction record.
  *
- * The queue preserves insertion order and deletes the underlying file when drained.
+ * The queue preserves insertion order and truncates the file after decoding all entries.
  */
 @OptIn(ExperimentalEncodingApi::class)
 class FilePendingTransactionQueue @Throws(IOException::class) constructor(
-    private val queueFile: Path
+    queueFile: Path
 ) : PendingTransactionQueue {
 
-    private val lock = Any()
+    private val lock: PendingQueueStorage
+    private val queueFile: Path
 
     init {
         val parent = queueFile.parent
@@ -35,6 +38,8 @@ class FilePendingTransactionQueue @Throws(IOException::class) constructor(
             } catch (_: java.nio.file.FileAlreadyExistsException) {
             }
         }
+        lock = PendingQueueStorage.forPath(queueFile)
+        this.queueFile = lock.path
     }
 
     @Throws(IOException::class)
@@ -46,13 +51,41 @@ class FilePendingTransactionQueue @Throws(IOException::class) constructor(
             throw IOException("Failed to encode pending transaction record", ex)
         }
         synchronized(lock) {
-            Files.write(
+            FileChannel.open(
                 queueFile,
-                (line + System.lineSeparator()).toByteArray(StandardCharsets.UTF_8),
                 StandardOpenOption.CREATE,
-                StandardOpenOption.APPEND
-            )
+                StandardOpenOption.READ,
+                StandardOpenOption.WRITE,
+            ).use { channel ->
+                val end = channel.size()
+                val separator = System.lineSeparator()
+                val prefix = if (needsSeparator(channel, end)) separator else ""
+                val bytes = (prefix + line + separator).toByteArray(StandardCharsets.UTF_8)
+                channel.position(end)
+                try {
+                    channel.writePendingRecord(bytes)
+                } catch (failure: IOException) {
+                    try {
+                        channel.truncate(end)
+                    } catch (rollback: IOException) {
+                        failure.addSuppressed(rollback)
+                    }
+                    throw failure
+                }
+            }
         }
+    }
+
+    // A crash can leave a complete record without its newline. Check the exceptional
+    // tail before appending, or the next Base64 record will merge with it.
+    private fun needsSeparator(channel: FileChannel, end: Long): Boolean {
+        if (end == 0L) return false
+        val last = ByteBuffer.allocate(1)
+        if (channel.read(last, end - 1) != 1) throw IOException("Cannot read the pending queue tail")
+        if (last.get(0) == '\n'.code.toByte() || last.get(0) == '\r'.code.toByte()) return false
+        val tail = Files.newBufferedReader(queueFile, StandardCharsets.UTF_8).useLines { it.lastOrNull() }
+        if (!tail.isNullOrBlank()) decodeEntry(tail)
+        return true
     }
 
     @Throws(IOException::class)

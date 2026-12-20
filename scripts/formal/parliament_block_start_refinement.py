@@ -75,12 +75,14 @@ FRAGMENTS = {
         ("_curr_block: curr_block", ",", "_curr_block: curr_block,"),
     ],
     "phase": [
+        # None keeps the committed World data space catalog. The lane map is
+        # still selected at the original block height before opening the child.
         ("let sb = sb.fields.as_mut()", "current_slot,\n            axt_lane_map,\n        )?;",
          """let sb = sb.fields.as_mut().expect("original executing State");
             let transitions = collect_confidential_transitions(&sb.world, now_h);
             let axt_lane_map = axt_active_lane_map_at_height(&sb.nexus, now_h);
             let mut wtx = sb.world.try_transaction_with_axt_lane_map(#[cfg(feature = "telemetry")]
-              Some(sb.telemetry), sb.nexus.lane_config.clone(), current_slot, axt_lane_map,)?;"""),
+              Some(sb.telemetry), None, current_slot, axt_lane_map,)?;"""),
         ("let committee =", "&committee)?;",
          """let committee = crate::runtime::change_set::activation_committee(&wtx, now_h)
                 .map_err(|error| { match error {
@@ -120,7 +122,7 @@ CONTEXT = {
     "carrier": "55fdaeff19109e313d2a31920bac29856b54edd29530ebed2664a81d3e6fb07d",
     "start": "a787ba1476ce47dcdefc57f62bea27a888e50357c2baaefb3dc76e53b7ccf54e",
     "construct": "48f3bde18bee6ce0681cd898db9e03359b14c8f9746616a958159235e000c862",
-    "phase": "25c6025cc524f118cb6d664de5d0f08e21bfa8f053945b288406b097f5684f0e",
+    "phase": "6f842cdd9bd58e041d980a50814c5c1d79f19f3bab944cf9e96e65c985c4dffd",
     "error": "4b0ab03bccfd055832ed218f0f4cd85df2e3ac8418aad2290da1f49644b048e4",
 }
 

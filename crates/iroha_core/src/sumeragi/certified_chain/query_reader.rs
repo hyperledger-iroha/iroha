@@ -94,13 +94,9 @@ pub(super) fn authority_retention_bytes(
         .ok_or_else(|| iroha_allocation::AllocationRefusal::DemandOverflow.into())
 }
 
-/// Maximum retained backing of one successfully validated native query authority.
-///
-/// The closed owner has only epoch material, core keys and the crypto constructor's
-/// backing; its inline fields live in the Arc shell. Geometric Vec allowances
-/// include spare `PoP` capacity. The post-validation gate checks actual material
-/// capacities before escape; this bound grants no protocol or allocation authority.
-pub fn native_finality_authority_bytes() -> Option<usize> {
+// Maximum native committee backing including Vec growth and the key's tag.
+// The guard below checks actual capacities before any projected material escapes.
+fn committee_backing_bytes() -> Option<usize> {
     use iroha_data_model::sumeragi::epoch::{MAX_VALIDATORS, ValidatorCommitteeMemberV1};
     let committee = vector_capacity_series(MAX_VALIDATORS)?
         .checked_mul(std::mem::size_of::<ValidatorCommitteeMemberV1>())?;
@@ -109,8 +105,41 @@ pub fn native_finality_authority_bytes() -> Option<usize> {
         .checked_add(vector_capacity_series(
             iroha_crypto::ML_DSA_65_SIGNATURE_BYTES,
         )?)?;
+    committee.checked_add(MAX_VALIDATORS.checked_mul(member)?)
+}
+
+/// Maximum deep backing retained across native finality decode stages.
+///
+/// Signed genesis holds one committee. Each of the target and gap outcomes
+/// can hold five (current, two ready slots, boundary successor and preparation).
+/// Only the two eligibility quantities in a preparation have additional backing.
+/// Their canonical decoder allocates at most one bounded mantissa each.
+/// The old and new prefix each own exactly three slots cloned from checked
+/// outcomes. The reverse walk's two validated epochs fit the same reservation.
+/// Inline cursor fields belong to the source pool.
+pub(crate) fn native_finality_metadata_bytes() -> Option<usize> {
+    let committee = committee_backing_bytes()?;
+    let outcome = committee
+        .checked_mul(5)?
+        .checked_add(2 * iroha_primitives::numeric::MAX_MANTISSA_BYTES)?;
+    let prefix = committee
+        .checked_add(std::mem::size_of::<ScheduledSlot>())?
+        .checked_mul(3)?;
     committee
-        .checked_add(MAX_VALIDATORS.checked_mul(member)?)?
+        .checked_add(outcome.checked_mul(2)?)?
+        .checked_add(prefix.checked_mul(2)?)?
+        .checked_add(native_finality_authority_bytes()?.checked_mul(2)?)
+}
+
+/// Maximum retained backing of one successfully validated native query authority.
+///
+/// The closed owner has only epoch material, core keys and the crypto constructor's
+/// backing; its inline fields live in the Arc shell. Geometric Vec allowances
+/// include spare `PoP` capacity. The post-validation gate checks actual material
+/// capacities before escape; this bound grants no protocol or allocation authority.
+fn native_finality_authority_bytes() -> Option<usize> {
+    use iroha_data_model::sumeragi::epoch::MAX_VALIDATORS;
+    committee_backing_bytes()?
         .checked_add(
             core_key_controls(MAX_VALIDATORS)?.checked_add(
                 MAX_VALIDATORS.checked_mul(iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES)?,
@@ -130,6 +159,12 @@ fn epoch_owned_bytes(epoch: &ValidatorEpochContextV1) -> Option<usize> {
         leader_seed: _,
         da_layout: _,
     } = epoch;
+    committee_owned_bytes(committee)
+}
+
+fn committee_owned_bytes(
+    committee: &Vec<iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1>,
+) -> Option<usize> {
     committee.iter().try_fold(
         committee.capacity().checked_mul(std::mem::size_of::<
             iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1,
@@ -146,6 +181,45 @@ fn epoch_owned_bytes(epoch: &ValidatorEpochContextV1) -> Option<usize> {
                 .checked_add(member.proof_of_possession.capacity())
         },
     )
+}
+
+fn check_committee_backing(
+    owned: Option<usize>,
+) -> Result<(), ExecutionAttemptError<ChainReadError>> {
+    if owned
+        .zip(committee_backing_bytes())
+        .is_none_or(|(actual, maximum)| actual > maximum)
+    {
+        return Err(ExecutionAttemptError::Deferred(
+            retained_query_authority::invariant(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_schedule_backing(
+    outcome: &schedule::ScheduleOutcome,
+) -> Result<(), ExecutionAttemptError<ChainReadError>> {
+    let schedule::ScheduleOutcome {
+        height: _,
+        current,
+        boundary,
+        next,
+        after_next,
+    } = outcome;
+    check_committee_backing(epoch_owned_bytes(current))?;
+    for slot in [next, after_next] {
+        if let ScheduledSlot::Ready(config) = slot {
+            check_committee_backing(epoch_owned_bytes(&config.epoch))?;
+        }
+    }
+    if let Some(boundary) = boundary {
+        check_committee_backing(epoch_owned_bytes(&boundary.next))?;
+        if let Some(preparation) = &boundary.preparation {
+            check_committee_backing(committee_owned_bytes(&preparation.committee))?;
+        }
+    }
+    Ok(())
 }
 
 fn checked_authority_retention(
@@ -350,6 +424,7 @@ impl<'v> QueryCertifiedChain<'v> {
         admit_genesis_root(&genesis, chain_id)?;
         let (genesis_epoch, instance, root_scope) =
             authenticate_genesis(&genesis, network, chain_id)?;
+        check_committee_backing(epoch_owned_bytes(&genesis_epoch))?;
         let proof_source_genesis = genesis.canonical_wire_identity().ok();
         // The authenticated epoch and source identity are sufficient for all later
         // reads. No decoded transaction body survives this constructor stage.

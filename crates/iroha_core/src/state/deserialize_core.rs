@@ -176,6 +176,186 @@ fn validate_resource_policy_versions(
     Ok(())
 }
 
+/// Check both stake ledgers at the heights of their actual World cuts. A
+/// pre-genesis snapshot has no earlier height, but can still retain undo.
+fn validate_staking_versions(
+    world: &World,
+    committed_height: u64,
+    execution_budget: &iroha_allocation::AllocationBudget,
+) -> Result<(), StateRestoreError> {
+    fn validate(
+        cut: &impl WorldReadOnly,
+        height: u64,
+        field: &str,
+    ) -> Result<(), StateRestoreError> {
+        let latest_right =
+            validate_public_lane_stake_reserves_for_restore(cut).map_err(|error| {
+                error.map_rejection(|message| json::Error::InvalidField {
+                    field: format!("public_lane_stake_reserves.{field}"),
+                    message,
+                })
+            })?;
+        if latest_right > height {
+            return Err(json::Error::InvalidField {
+                field: format!("validation_fee_rewards.rights.{field}"),
+                message: format!("reward right at {latest_right} exceeds restored height {height}"),
+            }
+            .into());
+        }
+        crate::validation_fee_rewards::validate_service_height_at_cut(cut, height).map_err(
+            |error| {
+                error.map_rejection(|error| json::Error::InvalidField {
+                    field: format!("validation_fee_rewards.service_height.{field}"),
+                    message: error.to_string(),
+                })
+            },
+        )?;
+        stake_reserves::validate_stake_lot_heights_at_cut(cut, height).map_err(|message| {
+            json::Error::InvalidField {
+                field: format!("public_lane_stake_shares.{field}"),
+                message,
+            }
+        })?;
+        Ok(())
+    }
+    validate(&world.view(), committed_height, "blocks")?;
+    let previous = world.try_block_and_revert(execution_budget)?;
+    validate(&previous, committed_height.saturating_sub(1), "revert")
+}
+
+#[test]
+fn unclaimed_reward_owner_is_bound_to_both_snapshot_heights() {
+    use iroha_data_model::validation_fee_rewards::{
+        ValidationFeeRewardBeneficiaryAlias, ValidationFeeRewardBeneficiaryRevision,
+        validation_fee_beneficiary_alias_key, validation_fee_beneficiary_revision_key,
+        validation_fee_reward_state_key,
+    };
+
+    let chain = crate::validation_fee::policy_history::tests::archived_revision_fixture();
+    let world = &chain.state().world;
+    let height = chain.height();
+    let binding = crate::validation_fee::retained_payout_custody_binding(&world.view())
+        .unwrap()
+        .unwrap();
+    let owner = iroha_test_samples::ALICE_ID.clone();
+    let alias = ValidationFeeRewardBeneficiaryAlias {
+        account_id: owner.clone(),
+        beneficiary_id: owner.clone(),
+    };
+    let mut revision = ValidationFeeRewardBeneficiaryRevision {
+        beneficiary_id: owner.clone(),
+        revision: 0,
+        account_id: owner.clone(),
+        previous_account_id: None,
+        authorized_at_height: height,
+    };
+    let current = validation_fee_reward_state_key(
+        &binding,
+        &format!(
+            "BeneficiaryCurrent/{}",
+            hex::encode(iroha_crypto::Hash::new(owner.to_string().as_bytes()).as_ref())
+        ),
+    )
+    .unwrap();
+    let historical = validation_fee_beneficiary_revision_key(&binding, &owner, 0).unwrap();
+    let check = || {
+        validate_staking_versions(
+            world,
+            height,
+            world.sccp_committee_generations.allocation_budget(),
+        )
+    };
+    let mut block = world.block();
+    block.smart_contract_state.insert(
+        validation_fee_beneficiary_alias_key(&binding, &owner).unwrap(),
+        norito::to_bytes(&alias).unwrap(),
+    );
+    block
+        .smart_contract_state
+        .insert(current, norito::to_bytes(&0_u64).unwrap());
+    block
+        .smart_contract_state
+        .insert(historical.clone(), norito::to_bytes(&revision).unwrap());
+    block.commit();
+    check().unwrap();
+
+    // A current owner is never in the retirement journal. Restoring the same
+    // authorization on the earlier undo cut must still fail, even without a claim.
+    for (at, expected) in [
+        (height, "validation_fee_rewards.rights.revert"),
+        (height + 1, "validation_fee_rewards.rights.blocks"),
+        (0, "public_lane_stake_reserves.blocks"),
+    ] {
+        revision.authorized_at_height = at;
+        let mut block = world.block();
+        block
+            .smart_contract_state
+            .insert(historical.clone(), norito::to_bytes(&revision).unwrap());
+        block.commit();
+        let error = check().unwrap_err();
+        assert!(
+            matches!(&error, StateRestoreError::Serialization(json::Error::InvalidField {
+                field, ..
+            }) if field == expected),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn reward_service_clock_reconciles_activation_and_retired_policy_cuts() {
+    use iroha_data_model::validation_fee_rewards::{
+        ValidationFeeRewardsState, validation_fee_reward_state_key,
+    };
+
+    let mut chain = crate::validation_fee::policy_history::tests::archived_revision_fixture();
+    let state = std::sync::Arc::clone(chain.state());
+    let world = &state.world;
+    let check = |height| {
+        validate_staking_versions(
+            world,
+            height,
+            world.sccp_committee_generations.allocation_budget(),
+        )
+    };
+    // Both revisions were enacted at 20. At 21 neither cut has service to
+    // fold yet. At 22 compaction retires the first revision while the undo
+    // cut still has both. Each must use its own parent's eligibility.
+    assert_eq!(chain.height(), 21);
+    check(chain.height()).unwrap();
+    chain.commit(Vec::new());
+    let height = chain.height();
+    check(height).unwrap();
+    let binding = crate::validation_fee::retained_payout_custody_binding(&world.view())
+        .unwrap()
+        .unwrap();
+    let key = validation_fee_reward_state_key(&binding, "State").unwrap();
+    let mut rewards: ValidationFeeRewardsState =
+        norito::decode_canonical(world.smart_contract_state.view().get(&key).unwrap()).unwrap();
+    assert_eq!(rewards.service_height, height - 1);
+
+    // A forged cursor can skip the next authenticated parent. Once repaired,
+    // that same value remains invalid on the independent undo cut.
+    for (service, expected) in [
+        (height, "validation_fee_rewards.service_height.blocks"),
+        (height - 1, "validation_fee_rewards.service_height.revert"),
+    ] {
+        rewards.service_height = service;
+        let mut block = world.block();
+        block
+            .smart_contract_state
+            .insert(key.clone(), norito::to_bytes(&rewards).unwrap());
+        block.commit();
+        let error = check(height).unwrap_err();
+        assert!(
+            matches!(&error, StateRestoreError::Serialization(json::Error::InvalidField {
+                field, ..
+            }) if field == expected),
+            "{error}"
+        );
+    }
+}
+
 /// Apply L1 to the committed monetary policy of each complete original World cut.
 /// Current and undo generations each retain their own policy; replay configuration
 /// is not monetary authority and cannot substitute for a missing committed owner.
@@ -210,7 +390,10 @@ impl From<mv::storage::AdmittedStorageError> for StateRestoreError {
 impl From<storage_transactions::MembershipRestoreError> for StateRestoreError {
     fn from(error: storage_transactions::MembershipRestoreError) -> Self {
         match error {
-            storage_transactions::MembershipRestoreError::Json(error) => Self::Serialization(error),
+            storage_transactions::MembershipRestoreError::Json(error) => {
+                crate::execution_attempt::json_decode_attempt_error(error, std::convert::identity)
+                    .into()
+            }
             storage_transactions::MembershipRestoreError::Admission(error) => {
                 Self::Admission(StateAdmissionError::Membership(error))
             }
@@ -309,10 +492,14 @@ impl<'a> SnapshotJsonField<'a> {
         let decoded: Result<TransactionsStorage, StateRestoreError> = (|| match self {
             Self::Borrowed { raw } => {
                 let value = TransactionsStorage::from_json_with_budget(raw, budget)?;
-                // As for other snapshot fields, the snapshot owner retains this
-                // comparison buffer. It is not a transaction-history allocation.
-                // TODO: Compare through a bounded Norito serialization sink.
-                if json::to_json(&value)?.as_bytes() != raw.as_bytes() {
+                // Stream the restored pair against the original bytes without a second
+                // history map or a transaction-history-sized comparison string.
+                if !snapshot_json_matches(&value, raw).map_err(|error| {
+                    crate::execution_attempt::norito_decode_attempt_error(
+                        error.into_core_error(),
+                        |error| json::Error::Message(error.to_string()),
+                    )
+                })? {
                     return Err(json::Error::Message(
                         "snapshot field is not canonically encoded".to_owned(),
                     )
@@ -338,63 +525,60 @@ impl<'a> SnapshotJsonField<'a> {
     fn decode_evidence(
         self,
         budget: &iroha_allocation::AllocationBudget,
-    ) -> Result<Storage<iroha_crypto::Hash, RetainedEvidenceRecord>, StateRestoreError> {
-        let decoded: Result<
-            Storage<iroha_crypto::Hash, RetainedEvidenceRecord>,
-            StateRestoreError,
-        > = (|| {
-            let (raw, has_original_bytes) = match &self {
-                Self::Borrowed { raw } => (std::borrow::Cow::Borrowed(*raw), true),
-                #[cfg(test)]
-                Self::Owned(value) => (std::borrow::Cow::Owned(json::to_json(value)?), false),
-            };
-            let value = crate::sumeragi::evidence::record::restore_storage(&raw, budget).map_err(
-                |error| match error {
-                    crate::sumeragi::evidence::record::EvidenceRecordRestoreError::Json(error) => {
-                        StateRestoreError::Serialization(error)
-                    }
-                    local => StateRestoreError::Evidence(local),
-                },
-            )?;
-            // Production borrows the original bytes and requires their exact canonical
-            // representation. The test-only DOM adapter has already discarded field
-            // order, just like decode_canonical's owned path above. Neither path grants
-            // authority to restored claims.
-            let canonical = if has_original_bytes {
-                snapshot_json_matches(&value, &raw).map_err(|error| {
-                    use crate::sumeragi::evidence::record::EvidenceRecordRestoreError;
-                    use json::BoundedJsonError;
-                    let original = match error {
-                        error @ (BoundedJsonError::DecodeResource(_)
-                        | BoundedJsonError::ScopedDecodeResource(_)) => {
-                            EvidenceRecordRestoreError::Logical(json::Error::from_decode_resource(
-                                error.into_core_error(),
-                            ))
-                        }
-                        BoundedJsonError::AllocationFailed => {
-                            EvidenceRecordRestoreError::Preparation(
-                                EvidencePreparationError::Allocator { requested_bytes: 0 },
-                            )
-                        }
-                        _ => EvidenceRecordRestoreError::Preparation(
-                            EvidencePreparationError::Invariant,
-                        ),
-                    };
-                    StateRestoreError::Evidence(original)
-                })?
-            } else {
-                true
-            };
-            if !canonical {
-                return Err(StateRestoreError::Serialization(json::Error::WithPos {
-                    msg: "consensus_evidence snapshot field is not canonically encoded",
-                    byte: 0,
-                    line: 1,
-                    col: 1,
-                }));
-            }
-            Ok(value)
-        })();
+    ) -> Result<crate::sumeragi::evidence::record::EvidenceStorage, StateRestoreError> {
+        let decoded: Result<crate::sumeragi::evidence::record::EvidenceStorage, StateRestoreError> =
+            (|| {
+                let (raw, has_original_bytes) = match &self {
+                    Self::Borrowed { raw } => (std::borrow::Cow::Borrowed(*raw), true),
+                    #[cfg(test)]
+                    Self::Owned(value) => (std::borrow::Cow::Owned(json::to_json(value)?), false),
+                };
+                let value = crate::sumeragi::evidence::record::restore_storage(&raw, budget)
+                    .map_err(|error| match error {
+                        crate::sumeragi::evidence::record::EvidenceRecordRestoreError::Json(
+                            error,
+                        ) => StateRestoreError::Serialization(error),
+                        local => StateRestoreError::Evidence(local),
+                    })?;
+                // Production borrows the original bytes and requires their exact canonical
+                // representation. The test-only DOM adapter has already discarded field
+                // order, just like decode_canonical's owned path above. Neither path grants
+                // authority to restored claims.
+                let canonical = if has_original_bytes {
+                    snapshot_json_matches(&value, &raw).map_err(|error| {
+                        use crate::sumeragi::evidence::record::EvidenceRecordRestoreError;
+                        use json::BoundedJsonError;
+                        let original = match error {
+                            error @ (BoundedJsonError::DecodeResource(_)
+                            | BoundedJsonError::ScopedDecodeResource(_)) => {
+                                EvidenceRecordRestoreError::Logical(
+                                    json::Error::from_decode_resource(error.into_core_error()),
+                                )
+                            }
+                            BoundedJsonError::AllocationFailed => {
+                                EvidenceRecordRestoreError::Preparation(
+                                    EvidencePreparationError::Allocator { requested_bytes: 0 },
+                                )
+                            }
+                            _ => EvidenceRecordRestoreError::Preparation(
+                                EvidencePreparationError::Invariant,
+                            ),
+                        };
+                        StateRestoreError::Evidence(original)
+                    })?
+                } else {
+                    true
+                };
+                if !canonical {
+                    return Err(StateRestoreError::Serialization(json::Error::WithPos {
+                        msg: "consensus_evidence snapshot field is not canonically encoded",
+                        byte: 0,
+                        line: 1,
+                        col: 1,
+                    }));
+                }
+                Ok(value)
+            })();
         decoded
     }
     fn into_object(
@@ -1643,7 +1827,15 @@ impl KuraSeed {
             ivm: &ivm_runtime,
             _marker: PhantomData,
         };
-        let mut world = parse_world(&self.execution_budget, world_map, &ivm_seed)?;
+        // Apply the same profile admission rule as live execution using the
+        // signed State envelope. No node-local setting can enable test profiles.
+        let chain_id: ChainId = take_required(&mut map, "chain_id")?;
+        let mut world = parse_world_for_chain(
+            &self.execution_budget,
+            world_map,
+            &ivm_seed,
+            Some(&chain_id),
+        )?;
         world.public_lane_validators =
             take_required::<snapshot_storage::SnapshotStorage>(&mut map, "public_lane_validators")?
                 .decode(
@@ -1674,21 +1866,13 @@ impl KuraSeed {
             "public_lane_stake_reserves",
             |_: &AssetId, value: &Quantity| !value.is_zero(),
         )?;
-        validate_public_lane_stake_reserves_for_restore(&world.view()).map_err(|error| {
-            error.map_rejection(|message| json::Error::InvalidField {
-                field: "public_lane_stake_reserves.blocks".to_owned(),
-                message,
-            })
-        })?;
-        {
-            let previous_world = world.try_block_and_revert(&self.execution_budget)?;
-            validate_public_lane_stake_reserves_for_restore(&previous_world).map_err(|error| {
-                error.map_rejection(|message| json::Error::InvalidField {
-                    field: "public_lane_stake_reserves.revert".to_owned(),
-                    message,
-                })
+        let block_hashes: Vec<HashOf<BlockHeader>> = take_required(&mut map, "block_hashes")?;
+        let committed_height =
+            u64::try_from(block_hashes.hash_count()).map_err(|_| json::Error::InvalidField {
+                field: "state.block_hashes".to_owned(),
+                message: "committed height does not fit u64".to_owned(),
             })?;
-        }
+        validate_staking_versions(&world, committed_height, &self.execution_budget)?;
 
         world.space_directory_manifests = take_required::<snapshot_storage::SnapshotStorage>(
             &mut map,
@@ -1718,22 +1902,15 @@ impl KuraSeed {
             soradns_history_len: take_required(&mut map, "soradns_history_len")?,
         }
         .restore(&mut world)?;
-        take_required_scoped::<sccp_snapshot_state::SnapshotSccpState>(
+        let network_id = restore_sccp_at_height(
             &mut map,
-            sccp_snapshot_state::SCCP_SNAPSHOT_MEMBER,
-        )?
-        .restore(&mut world, &self.execution_budget)?;
+            &mut world,
+            &self.execution_budget,
+            committed_height,
+        )?;
         let canonical_runtime: Cell<SnapshotNexusRuntime> =
             take_required(&mut map, "nexus_runtime")?;
         let snapshot_nexus_runtime = canonical_runtime.view().get().clone();
-        let chain_id: ChainId = take_required(&mut map, "chain_id")?;
-        let network_id: NetworkId = take_required(&mut map, "network_id")?;
-        let block_hashes: Vec<HashOf<BlockHeader>> = take_required(&mut map, "block_hashes")?;
-        let committed_height =
-            u64::try_from(block_hashes.hash_count()).map_err(|_| json::Error::InvalidField {
-                field: "state.block_hashes".to_owned(),
-                message: "committed height does not fit u64".to_owned(),
-            })?;
         // Committee progress of this World and of its predecessor is checked against the
         // same certified walk as the native tip. Revert the original World rather than
         // reconstructing H-1 from the current lane policy. A no-op Cell legitimately has no
@@ -2374,6 +2551,53 @@ fn restore_snapshot_nexus_owner_policy(
     nexus.autoscale.enabled = policy.autoscale_enabled;
     Ok(())
 }
+/// Bind messages, block commitments and peaks to the enclosing network
+/// and chain tip while both World images are private.
+fn restore_sccp_at_height(
+    map: &mut SnapshotJsonMap<'_>,
+    world: &mut World,
+    budget: &iroha_allocation::AllocationBudget,
+    height: u64,
+) -> Result<NetworkId, StateRestoreError> {
+    let network_id: NetworkId = take_required(map, "network_id")?;
+    take_required_scoped::<sccp_snapshot_state::SnapshotSccpState>(
+        map,
+        sccp_snapshot_state::SCCP_SNAPSHOT_MEMBER,
+    )?
+    .restore(world, budget, &network_id)?;
+    sccp_snapshot_state::transfers::validate(world, &network_id, height)?;
+    sccp_snapshot_state::history::validate(world, height)?;
+    Ok(network_id)
+}
+
+/// Decode the governed tables and their separate SCCP envelope together at
+/// the fixture's execution height. This grants no State or native tip.
+#[cfg(test)]
+pub(crate) fn decode_sccp_projection_for_testing(
+    input: &str,
+    height: u64,
+    budget: &iroha_allocation::AllocationBudget,
+) -> Result<World, StateRestoreError> {
+    let mut map = SnapshotJsonMap::parse_admitted(input, "state", STATE_SNAPSHOT_FIELDS, budget)?;
+    map.require_source_order(STATE_SNAPSHOT_FIELDS, "state")?;
+    let mut fields = map
+        .remove("world")
+        .ok_or_else(|| json::Error::missing_field("world"))?
+        .into_object("world", canonical_world_field_order(), budget)?;
+    fields.omit_uninstalled_world_members()?;
+    fields.require_source_order(canonical_world_field_order(), "world")?;
+    let ivm = IVM::try_new(0).map_err(StateRestoreError::VmInitialization)?;
+    let seed = IvmSeed {
+        ivm: &ivm,
+        _marker: PhantomData,
+    };
+    let chain_id: ChainId = take_required(&mut map, "chain_id")?;
+    let mut world = parse_world_for_chain(budget, fields, &seed, Some(&chain_id))?;
+    restore_sccp_at_height(&mut map, &mut world, budget, height)?;
+    validate_sccp_policy_versions(&world, budget)?;
+    Ok(world)
+}
+
 /// Decode typed World and external lane projection fields against an independently
 /// supplied reference prefix. This test-only component validator grants no State,
 /// authenticated native tip, committed root or snapshot restoration authority.
@@ -2402,7 +2626,8 @@ pub(in crate::state) fn decode_world_snapshot_projection_for_testing(
             ivm: &ivm,
             _marker: PhantomData,
         };
-        let mut world = parse_world(execution_budget, world_map, &seed)?;
+        let chain_id: ChainId = take_required(&mut map, "chain_id")?;
+        let mut world = parse_world_for_chain(execution_budget, world_map, &seed, Some(&chain_id))?;
         world.public_lane_validators =
             take_required::<snapshot_storage::SnapshotStorage>(&mut map, "public_lane_validators")?
                 .decode(
@@ -2433,21 +2658,11 @@ pub(in crate::state) fn decode_world_snapshot_projection_for_testing(
             "public_lane_stake_reserves",
             |_: &AssetId, value: &Quantity| !value.is_zero(),
         )?;
-        validate_public_lane_stake_reserves_for_restore(&world.view()).map_err(|error| {
-            error.map_rejection(|message| json::Error::InvalidField {
-                field: "public_lane_stake_reserves.blocks".to_owned(),
-                message,
-            })
-        })?;
-        {
-            let previous_world = world.try_block_and_revert(execution_budget)?;
-            validate_public_lane_stake_reserves_for_restore(&previous_world).map_err(|error| {
-                error.map_rejection(|message| json::Error::InvalidField {
-                    field: "public_lane_stake_reserves.revert".to_owned(),
-                    message,
-                })
-            })?;
-        }
+        validate_staking_versions(
+            &world,
+            u64::try_from(reference_block_hashes.len()).expect("test history fits u64"),
+            execution_budget,
+        )?;
 
         validate_replication_order_completion_anchors(&world, reference_block_hashes)?;
         validate_musubi_resolver_checkpoint_anchors(&world, reference_block_hashes)?;
@@ -3053,6 +3268,7 @@ fn validate_replication_order_completion_anchors(
     Ok(())
 }
 fn validate_automatic_replication_capacity_state(
+    indexed: bool,
     declarations: &Storage<ProviderId, CapacityDeclarationRecord>,
     provider_owners: &Storage<ProviderId, AccountId>,
     completion_authorities: &Storage<ProviderId, ProviderIngestCompletionAuthorityV1>,
@@ -3069,22 +3285,38 @@ fn validate_automatic_replication_capacity_state(
     let pin_manifests = pin_manifests.view();
     let mut allocations = BTreeMap::<(ProviderId, String), u64>::new();
     for (order_id, order) in replication_orders.view().iter() {
-        if !order_id.is_auto() {
-            continue;
-        }
         let order_label = hex::encode(order_id.as_bytes());
         let pin = pin_manifests.get(&order.manifest_digest).ok_or_else(|| {
             invalid(format!(
-                "automatic replication order {order_label} references a missing pin manifest"
+                "replication order {order_label} references a missing pin manifest"
             ))
         })?;
-        let payload =
+        let recovery =
+            crate::smartcontracts::isi::sorafs::reliability::recovery::payload(pin, order)
+                .map_err(|error| invalid(error.to_string()))?;
+        if !order_id.is_auto() && recovery.is_none() {
+            continue;
+        }
+        if !indexed && recovery.is_some() {
+            return Err(invalid(format!(
+                "manual order {order_label} below its original replica requirement"
+            )));
+        }
+        if !indexed && order.assignment_revision != 1 {
+            return Err(invalid(format!(
+                "unselected automatic reassignment for order {order_label}"
+            )));
+        }
+        let payload = if let Some(payload) = recovery {
+            payload
+        } else {
             crate::smartcontracts::isi::sorafs::validate_stored_automatic_replication_order(
                 pin,
                 order,
                 &order_label,
             )
-            .map_err(|error| invalid(error.to_string()))?;
+            .map_err(|error| invalid(error.to_string()))?
+        };
         if !matches!(pin.status, PinStatus::Approved(_))
             || !matches!(
                 order.status,
@@ -3106,7 +3338,11 @@ fn validate_automatic_replication_capacity_state(
                     declaration,
                     pin,
                     order.issued_epoch,
-                    order.deadline_epoch,
+                    if indexed {
+                        pin.policy.retention_epoch
+                    } else {
+                        order.deadline_epoch
+                    },
                 )
                 .map_err(|error| invalid(error.to_string()))?
             else {
@@ -3136,14 +3372,21 @@ fn validate_automatic_replication_capacity_state(
             let allocated = allocations
                 .entry((provider_id, payload.chunking_profile.clone()))
                 .or_default();
-            *allocated = allocated.checked_add(assignment.slice_gib).ok_or_else(|| {
+            let debit = if indexed {
+                pin.content_length
+            } else {
+                assignment.slice_gib
+            };
+            *allocated = allocated.checked_add(debit).ok_or_else(|| {
                 invalid(format!(
                     "automatic replication allocation overflowed for provider {provider_label}"
                 ))
             })?;
-            if *allocated > profile_capacity {
+            let unit = if indexed { "bytes" } else { "GiB" };
+            let limit = u128::from(profile_capacity) * if indexed { 1_u128 << 30 } else { 1 };
+            if u128::from(*allocated) > limit {
                 return Err(invalid(format!(
-                    "automatic replication allocations oversubscribe provider {provider_label} profile `{}`: allocated {} GiB, committed {profile_capacity} GiB",
+                    "automatic replication allocations oversubscribe provider {provider_label} profile `{}`: allocated {} {unit}, committed {profile_capacity} GiB",
                     payload.chunking_profile, *allocated
                 )));
             }
@@ -3153,6 +3396,7 @@ fn validate_automatic_replication_capacity_state(
 }
 pub(super) fn validate_ram_lfe_program_policies(
     policies: &Storage<RamLfeProgramId, RamLfeProgramPolicy>,
+    chain_id: Option<&ChainId>,
 ) -> Result<(), json::Error> {
     for (program_id, policy) in policies.view().iter() {
         if program_id != &policy.program_id {
@@ -3164,11 +3408,14 @@ pub(super) fn validate_ram_lfe_program_policies(
                 ),
             });
         }
-        crate::smartcontracts::isi::ram_lfe::validate_program_policy(policy).map_err(|err| {
-            json::Error::InvalidField {
-                field: format!("world.ram_lfe_program_policies.{program_id}"),
-                message: err.to_string(),
-            }
+        use crate::smartcontracts::isi::ram_lfe;
+        match chain_id {
+            Some(id) => ram_lfe::validate_program_policy_for_chain(policy, id),
+            None => ram_lfe::validate_program_policy(policy),
+        }
+        .map_err(|err| json::Error::InvalidField {
+            field: format!("world.ram_lfe_program_policies.{program_id}"),
+            message: err.to_string(),
         })?;
     }
     Ok(())
@@ -3340,7 +3587,8 @@ pub fn validate_musubi_location_reverse_indices(
             || pin.digest != record.manifest_digest
             || pin.root_cid != record.manifest_root_cid
             || canonical_order.chunking_profile != pin.chunker.to_handle()
-            || canonical_order.target_replicas < pin.policy.min_replicas
+            || (canonical_order.target_replicas < pin.policy.min_replicas
+                && canonical_order.recovery_ticket().is_none())
             || record.deadline_epoch >= pin.policy.retention_epoch
         {
             return Err(invalid(
@@ -3710,7 +3958,7 @@ mod evidence_record_restore_adapter_tests {
     use super::*;
     use crate::snapshot::TryReadError;
     use crate::state::EvidencePreparationError;
-    use crate::sumeragi::evidence::record::EvidenceRecordRestoreError;
+    use crate::sumeragi::evidence::record::{EvidenceRecordRestoreError, EvidenceStorage};
     use iroha_allocation::{AllocationBudget, AllocationRefusal};
 
     #[test]
@@ -3758,7 +4006,8 @@ mod evidence_record_restore_adapter_tests {
 
     #[test]
     fn evidence_snapshot_requires_canonical_borrowed_bytes_but_restores_owned_projection() {
-        let storage = Storage::<iroha_crypto::Hash, RetainedEvidenceRecord>::default();
+        let source = AllocationBudget::new(1 << 20);
+        let storage = EvidenceStorage::try_new_admitted(source).unwrap();
         let canonical = json::to_json(&storage).unwrap();
         let projection = json::to_value(&storage).unwrap();
         let reordered = json::to_json(&projection).unwrap();
@@ -3766,11 +4015,14 @@ mod evidence_record_restore_adapter_tests {
             canonical, reordered,
             "the DOM has discarded declaration order"
         );
-        let budget = AllocationBudget::new(1024);
+        let budget = AllocationBudget::new(1 << 20);
         let restored = SnapshotJsonField::Borrowed { raw: &canonical }
             .decode_evidence(&budget)
             .expect("canonical native snapshot bytes restore");
         assert_eq!(json::to_json(&restored).unwrap(), canonical);
+        assert!(restored.allocation_budget().same_pool(&budget));
+        drop(restored);
+        assert_eq!(budget.reserved_bytes(), 0);
         let rejected = SnapshotJsonField::Borrowed { raw: &reordered }
             .decode_evidence(&budget)
             .err()
@@ -3808,31 +4060,72 @@ mod evidence_record_restore_adapter_tests {
             json::to_json(&iroha_crypto::Hash::new(b"original partial restore claim")).unwrap();
         // The original discriminator control is admitted before inspecting record keys.
         // This malformed record needs no fabricated certificate or retired proof envelope;
-        // its short unknown key fits the unchanged 64-byte pool after control admission.
+        // its short unknown key fits the 64 bytes left after admitting both map writers.
         format!("{{\"revert\":{{}},\"blocks\":{{{key}:{{\"late\":null}}}}}}")
+    }
+
+    fn evidence_table_backing() -> usize {
+        EvidenceStorage::initial_allocation_demand()
+            .unwrap()
+            .bytes()
+            + EvidenceStorage::writer_start_allocation_demand()
+                .unwrap()
+                .bytes()
     }
 
     #[test]
     fn borrowed_evidence_restore_adapter_preserves_original_capacity_before_late_syntax() {
         let source = partial_original_record();
-        let budget = AllocationBudget::new(64);
+        let budget = AllocationBudget::new(evidence_table_backing() + 64);
         let occupied = budget.try_reserve_bytes(budget.limit_bytes()).unwrap();
-        let layout = norito::core::DecodeBudgetContext::allocation_layout();
-        let expected = budget.try_reserve(layout).unwrap_err();
+        let expected = budget
+            .try_reserve_bytes(
+                EvidenceStorage::initial_allocation_demand()
+                    .unwrap()
+                    .bytes(),
+            )
+            .unwrap_err();
         assert!(matches!(&expected, AllocationRefusal::Capacity { .. }));
         let Err(error) = SnapshotJsonField::Borrowed { raw: &source }.decode_evidence(&budget)
         else {
             panic!("the actual snapshot adapter must preserve original physical refusal");
         };
-        let TryReadError::StateEvidence(EvidenceRecordRestoreError::Preparation(
-            EvidencePreparationError::Admission(actual),
-        )) = TryReadError::from(error)
+        let error = TryReadError::from(error);
+        assert!(error.halts_restore());
+        let TryReadError::StateEvidence(EvidenceRecordRestoreError::Storage(
+            mv::storage::AdmittedStorageError::Allocation(actual),
+        )) = error
         else {
             panic!("actual adapter must not erase original Capacity into snapshot syntax");
         };
         assert_eq!(actual, expected);
         assert_eq!(budget.reserved_bytes(), budget.limit_bytes());
         drop(occupied);
+
+        // Admit both trees and their original writer shells but no record decoder.
+        let held = budget.try_reserve_bytes(64).unwrap();
+        let refused = SnapshotJsonField::Borrowed { raw: &source }
+            .decode_evidence(&budget)
+            .err()
+            .expect("the record needs capacity in the same pool");
+        let TryReadError::StateEvidence(EvidenceRecordRestoreError::Preparation(
+            EvidencePreparationError::Admission(AllocationRefusal::Capacity {
+                requested_bytes,
+                limit_bytes,
+                reserved_bytes,
+                ..
+            }),
+        )) = TryReadError::from(refused)
+        else {
+            panic!("the decoder refusal must survive unwinding the original maps");
+        };
+        assert_eq!(
+            requested_bytes,
+            norito::core::DecodeBudgetContext::allocation_layout().size()
+        );
+        assert_eq!(reserved_bytes, limit_bytes);
+        assert_eq!(budget.reserved_bytes(), 64);
+        drop(held);
         let Err(error) = SnapshotJsonField::Borrowed { raw: &source }.decode_evidence(&budget)
         else {
             panic!("after original credit returns the later canonical syntax error is reached");
@@ -3852,7 +4145,7 @@ mod evidence_record_restore_adapter_tests {
     #[test]
     fn borrowed_evidence_restore_adapter_preserves_actual_active_logical_refusal() {
         let source = partial_original_record();
-        let budget = AllocationBudget::new(64);
+        let budget = AllocationBudget::new(evidence_table_backing() + 64);
         let limits = norito::core::DecodeLimits::new(1024, 1024, 1024, 0, 32);
         let Err(error) = norito::core::with_decode_limits_scope(limits, || {
             SnapshotJsonField::Borrowed { raw: &source }.decode_evidence(&budget)

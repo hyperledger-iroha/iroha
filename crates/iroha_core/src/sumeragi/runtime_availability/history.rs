@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod source_refusal_tests;
 
+pub(in crate::sumeragi) mod retired;
 pub mod sccp;
 
 use crate::execution_attempt::{
@@ -31,7 +32,7 @@ use crate::{
 use iroha_allocation::{AllocationBudget, ChargedBuffer};
 use iroha_crypto::HashOf;
 use iroha_data_model::{
-    block::{BlockHeader, consensus::LaneEvidenceScope},
+    block::{BlockHeader, SharedSignedBlock, consensus::LaneEvidenceScope},
     sumeragi_finality::MAX_FINALITY_BLOCK_BYTES,
 };
 use iroha_model_base::topology::LaneId;
@@ -176,7 +177,7 @@ pub(in crate::sumeragi) struct HistoryScan {
     verifier: NativeExecutionEvidenceVerifier,
     selected: LaneSelection,
     next: u64,
-    current: Option<iroha_data_model::block::SharedSignedBlock>,
+    current: Option<SharedSignedBlock>,
     current_bytes: Option<ChargedBuffer<u8>>,
     artifacts: Option<PrefixArtifactsRead>,
     genesis_bytes: Option<ChargedBuffer<u8>>,
@@ -359,10 +360,33 @@ impl HistoryScan {
     // Local archive admission refusal leaves the verified prefix, selected original record,
     // exact current carrier and retained directory descriptor untouched for the next call.
     pub(in crate::sumeragi) fn complete(&mut self) -> Result<(), Attempt<io::Error>> {
-        self.progress().map_err(original_history_attempt)
+        self.progress(None).map_err(original_history_attempt)
     }
 
-    fn progress(&mut self) -> Result<(), Attempt<io::Error>> {
+    // Kura can decline to publish a recent cache entry if its length changed
+    // between locks. Growth permits another read of this same index only.
+    // It cannot prove inclusion, change our captured tip or supply authority.
+    fn require_carrier(
+        &self,
+        before: usize,
+        block: Option<SharedSignedBlock>,
+    ) -> io::Result<SharedSignedBlock> {
+        block.ok_or_else(|| {
+            if !cfg!(all(test, sumeragi_core_mutation = "HC895"))
+                && before as u64 >= self.next
+                && self.kura.blocks_count() > before
+            {
+                pending("Global append raced the historical carrier read")
+            } else {
+                invalid("native carrier is missing from the captured committed prefix")
+            }
+        })
+    }
+
+    fn progress(
+        &mut self,
+        mut lookup: Option<&mut retired::Lookup>,
+    ) -> Result<(), Attempt<io::Error>> {
         self.completed = false;
         while self.next <= self.height {
             if self.current.is_none() {
@@ -370,13 +394,12 @@ impl HistoryScan {
                     .ok()
                     .and_then(NonZeroUsize::new)
                     .ok_or_else(|| invalid("native carrier height overflow"))?;
+                let before = self.kura.blocks_count();
                 let block = self
                     .kura
                     .get_block(index, &self.budget)
-                    .map_err(|error| error.map_rejection(io::Error::other))?
-                    .ok_or_else(|| {
-                        invalid("native carrier is missing from the captured committed prefix")
-                    })?;
+                    .map_err(|error| error.map_rejection(io::Error::other))?;
+                let block = self.require_carrier(before, block)?;
                 let length = norito::canonical_frame_len(block.as_ref())
                     .map_err(invalid)?
                     .checked_add(1)
@@ -446,6 +469,12 @@ impl HistoryScan {
             let bytes = self.current_bytes.take().expect("original context bytes");
             let selected_height = self.selected_height();
             let selected = &mut self.selected;
+            let mut observe = |receipt: &crate::state::VerifiedNativeExecutionCarrier| {
+                if let Some(lookup) = lookup.as_deref_mut() {
+                    return lookup.observe(receipt, selected);
+                }
+                selected.observe(receipt.block().header().height().get(), receipt.lanes())
+            };
             let authority = &mut self.authority;
             let budget = &self.budget;
             let network = self.network;
@@ -454,10 +483,7 @@ impl HistoryScan {
                 let bytes = genesis_bytes
                     .take()
                     .ok_or("original genesis archive owner is missing")?;
-                if selected
-                    .observe(1, genesis.lanes())
-                    .map_err(|error| error.to_string())?
-                {
+                if observe(&genesis).map_err(|error| error.to_string())? {
                     *authority = Some(AuthorityRead::Payload(LanePayloadRead::from_verified(
                         bytes,
                         budget.clone(),
@@ -501,7 +527,7 @@ impl HistoryScan {
                     )
                     .into());
                 }
-                if selected.observe(receipt.block().header().height().get(), receipt.lanes())? {
+                if observe(&receipt)? {
                     *authority = Some(AuthorityRead::Payload(LanePayloadRead::from_verified(
                         bytes,
                         budget.clone(),
@@ -521,6 +547,21 @@ impl HistoryScan {
                 .next
                 .checked_add(1)
                 .ok_or_else(|| invalid("native authority height exhausted"))?;
+            // The retired reader serves multiple peers on one thread. Yield between
+            // carriers without dropping the original archive, verifier or partial reads.
+            if lookup.is_some() && self.next <= self.height {
+                return Ok(());
+            }
+        }
+        if let Some(lookup) = lookup {
+            let Some((lane, incarnation, instance)) = lookup.retired() else {
+                self.authority = None;
+                self.completed = true;
+                return Ok(());
+            };
+            self.lane = lane;
+            self.incarnation = incarnation;
+            self.instance = instance;
         }
         self.archive
             .as_ref()
@@ -1127,6 +1168,47 @@ mod artifact_tests {
 #[cfg(test)]
 mod capture_tests {
     use super::*;
+
+    #[test]
+    fn concurrent_append_retries_the_original_carrier_but_stable_absence_fails() {
+        let (mut chain, record, _epoch) = super::super::tests::fixed_lane_chain();
+        let mut scan = HistoryScan::open(chain.state(), record.lane, record.incarnation)
+            .unwrap()
+            .unwrap();
+        let original = scan.original_tip;
+        let before = scan.kura.blocks_count();
+        assert!(before > 0);
+        assert_eq!(
+            scan.require_carrier(before, None).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Reproduce the cache miss with a real append between the two observations.
+        chain.commit(Vec::new());
+        let after = scan.kura.blocks_count();
+        assert!(after > before);
+        let charged = scan.budget.reserved_bytes();
+        assert_eq!(
+            scan.require_carrier(before, None).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock,
+            "a concurrent append must preserve the original history scan"
+        );
+        for count in [0, after, after + 1] {
+            assert_eq!(
+                scan.require_carrier(count, None).err().unwrap().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(scan.budget.reserved_bytes(), charged);
+        assert_eq!(scan.next, 1);
+        assert!(!scan.completed && scan.authority.is_none());
+        scan.complete().unwrap();
+        assert_eq!(scan.original_tip, original);
+        let Some(TipPayloadRead::Ready(payload)) = &scan.tip_payload else {
+            panic!("original carrier required after retry");
+        };
+        assert_eq!(payload.carrier().1, original.height());
+        assert_eq!(payload.carrier().2, original.iroha_hash());
+    }
 
     #[test]
     fn original_cut_capture_does_not_open_the_archive_and_never_upgrades_to_a_successor() {

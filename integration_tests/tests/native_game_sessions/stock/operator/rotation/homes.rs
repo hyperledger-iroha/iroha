@@ -1,13 +1,14 @@
 //! Separate execution and Stock witness custody per process. The test owns
 //! transport and public approvals. It never opens a validator's signing key.
 use super::super::*;
-use super::{BOUNDARY, FIRST, LAST};
+use super::Window;
 use std::collections::BTreeMap;
 
-const SCHEMA: [u8; 32] = [0x51; 32];
-
 pub(super) struct Homes {
-    deployment: Deployment,
+    pub(super) deployment: Deployment,
+    pub(super) window: Window,
+    pub(super) live_approvals: bool,
+    schema: [u8; 32],
     initial: Vec<PublicKey>,
     successor: Vec<PublicKey>,
     approved: Vec<u8>,
@@ -24,9 +25,16 @@ impl Homes {
         &self.successor
     }
 
-    pub(super) fn commission(network: &Network) -> Result<Self> {
+    pub(super) fn commission(
+        network: &Network,
+        window: Window,
+        schema: [u8; 32],
+        first: u64,
+        live_approvals: bool,
+    ) -> Result<Self> {
         ensure!(network.validators().len() == 4 && network.committee_validators().len() == 4);
-        let mut deployment = Deployment::commission(network, SCHEMA, 2, Schedule::PqNpos)?;
+        let mut deployment =
+            Deployment::commission(network, schema, first..=window.boundary(), Schedule::PqNpos)?;
         let pins = deployment
             .policy
             .read("pins.norito", StockFinalityPolicyV1::MAX_POLICY_BYTES)?;
@@ -62,15 +70,18 @@ impl Homes {
             .into_iter()
             .map(|(peer, key)| (peer.public_key().clone(), key))
             .collect::<Vec<_>>();
-        let approved = norito::encode_canonical(&BTreeMap::from([(BOUNDARY, seats)]))?;
-        // Three incumbent voters start without a successor assignment. One
-        // incumbent and all incoming observers start with the conditional plan.
-        for root in &deployment.roots[3..] {
+        let approved = norito::encode_canonical(&BTreeMap::from([(window.boundary(), seats)]))?;
+        // The live-approval drill withholds three assignments until the
+        // boundary. For a browser race every operator approves up front.
+        let withheld = if live_approvals { 3 } else { 0 };
+        for root in &deployment.roots[withheld..] {
             root.write_atomic("transitions.norito", &approved, PublishMode::CreateNew)?;
         }
-        deployment.policy = deployment.policy.create_child("successor")?;
         Ok(Self {
             deployment,
+            window,
+            live_approvals,
+            schema,
             initial: original.initial_keys,
             successor,
             approved,
@@ -78,48 +89,67 @@ impl Homes {
     }
 
     pub(super) async fn replicate(&self, first: u64, last: u64) -> Result<()> {
-        ensure!(2 <= first && first <= last && last <= LAST);
+        ensure!(2 <= first && first <= last && last <= self.window.last());
         let roots = &self.deployment.roots;
         let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/native_game_sessions/stock/operator/votes.py");
         let network = self.deployment.network;
-        if first < BOUNDARY {
+        if first < self.window.boundary() {
             Deployment::relay(
                 script.clone(),
                 network,
                 roots.iter(),
                 first,
-                last.min(BOUNDARY - 1),
+                last.min(self.window.boundary() - 1),
             )
             .await?;
         }
-        if (first..=last).contains(&BOUNDARY) {
+        if (first..=last).contains(&self.window.boundary()) {
+            ensure!(
+                self.live_approvals,
+                "preapproved race uses entry replication at handoff"
+            );
             // Only install the local approval after the original freeze and
             // opening are archived. No key plan can arrive over the relay.
             for root in &roots[..3] {
                 let output = root.open_child("export")?.open_child("archive")?;
-                PqArchivedDecisionV1::read(output.path(), BOUNDARY - 1)?;
+                PqArchivedDecisionV1::read(output.path(), self.window.boundary() - 1)?;
                 ensure!(
                     output
-                        .read_optional(format!("vote-{BOUNDARY:020}.norito"), 8192)?
+                        .read_optional(format!("vote-{:020}.norito", self.window.boundary()), 8192)?
                         .is_none()
                 );
                 root.write_atomic("transitions.norito", &self.approved, PublishMode::CreateNew)?;
             }
-            Deployment::relay(script.clone(), network, roots.iter(), BOUNDARY, BOUNDARY).await?;
+            Deployment::relay(
+                script.clone(),
+                network,
+                roots.iter(),
+                self.window.boundary(),
+                self.window.boundary(),
+            )
+            .await?;
         }
-        if last >= FIRST {
+        if last >= self.window.first() {
             let rotated = roots[4..].iter().chain(&roots[..4]);
-            Deployment::relay(script, network, rotated, first.max(FIRST), last).await?;
+            Deployment::relay(
+                script,
+                network,
+                rotated,
+                first.max(self.window.first()),
+                last,
+            )
+            .await?;
         }
         Ok(())
     }
 
-    // This gate exercises the witness assignment and full lineage, without
-    // claiming a keyed State row or making a Stock payment on this network.
-    pub(super) fn verify_handoff(&self, network: &Network) -> Result<()> {
+    // Preserve the original policy and publish a separate pinned interval
+    // only after independently replaying the handoff from signed genesis.
+    pub(super) fn successor(&self, network: &Network) -> Result<Deployment> {
         let wire = network.genesis().0.encode_wire()?;
         let deployment = &self.deployment;
+        let policy = deployment.policy.create_child("successor")?;
         let release =
             OwnerDirectory::open(network.env_dir())?.open_private_child("stock-release")?;
         let mut make = Command::new(&deployment.cli);
@@ -135,16 +165,16 @@ impl Homes {
             "--genesis-sha256",
             &hex::encode(Sha256::digest(&wire)),
             "--schema",
-            &hex::encode(SCHEMA),
+            &hex::encode(self.schema),
             "--first",
-            &FIRST.to_string(),
+            &self.window.first().to_string(),
             "--last",
-            &LAST.to_string(),
+            &self.window.last().to_string(),
         ])
         .arg("--genesis")
         .arg(release.path().join("genesis.norito"))
         .arg("--output")
-        .arg(deployment.policy.path())
+        .arg(policy.path())
         .arg("--handoff-export")
         .arg(self.root(3).path().join("export"));
         for root in &deployment.roots[..4] {
@@ -160,23 +190,25 @@ impl Homes {
                 .arg(home.join("stock-witness/export/enrollment.norito"));
         }
         launch(&mut make)?;
-        let bytes = deployment
-            .policy
-            .read("policy.norito", StockFinalityPolicyV1::MAX_POLICY_BYTES)?;
+        let bytes = policy.read("policy.norito", StockFinalityPolicyV1::MAX_POLICY_BYTES)?;
         let reader = StockHistoryV1::new(&bytes, network.network_id(), None)?;
-        ensure!(reader.witness_heights() == (FIRST..=LAST));
-        Ok(())
-    }
-
-    pub(super) fn verify_successor(self) -> Result<()> {
-        // Verify all eight archives and replay the fresh policy from H1
-        // against the incoming operator that was restarted at the boundary.
-        let published = self.deployment.with_test_mirror()?;
-        published.verify(LAST, 7)?;
-        println!(
-            "\nSTOCK_ROTATION_NETWORK={}",
-            hex::encode(published.network.as_bytes())
-        );
-        Ok(())
+        ensure!(reader.witness_heights() == (self.window.first()..=self.window.last()));
+        // The first four roots supply votes and witnesses. Retired operators
+        // follow all decisions as observers, including their original archive.
+        let roots = deployment.roots[4..]
+            .iter()
+            .chain(&deployment.roots[..4])
+            .map(|root| PrivateDirectory::open(root.path()).map_err(eyre::Report::from))
+            .collect::<Result<Vec<_>>>()?;
+        Deployment {
+            cli: deployment.cli.clone(),
+            roots,
+            policy,
+            public: release.create_child("successor-public")?,
+            network: deployment.network,
+            replay_timeout: deployment.replay_timeout,
+            interval: self.window.first()..=self.window.last(),
+        }
+        .with_test_mirror()
     }
 }

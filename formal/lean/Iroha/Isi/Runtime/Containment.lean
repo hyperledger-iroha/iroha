@@ -85,6 +85,15 @@ structure State where
   installed : Bool
   /-- `live_orderbook_count`. -/
   orderbooks : Nat
+  /-- Required post-genesis hook IDs, independent of instruction bindings. The projection
+  assumes the committed network, version, hash and services identify the executing and
+  newest authorized verifier for each network, including a pending activation. -/
+  sccpVerifiers : List Nat
+  /-- Projection of `risk::preserves_obligations` on the unchanged selection and committed
+  SCCP obligations. An inconsistent selection gives `none`. A valid selection with no
+  required wires gives `some []`. Deriving the wire list from route and custody state is
+  an input assumption of this containment model. -/
+  sccpCompletions : Option (List Nat)
   records : Nat → Option Record
 
 structure Crypto where
@@ -152,6 +161,18 @@ def gap (c : Crypto) (s : State) (t : Nat → Option Restriction) : Bool :=
     | some b => [b.interface, b.implementation].any fun d =>
         (t d).any fun r => r.level == .closed || r.level == .completionOnly
 
+/-- Verifier selection requires an active hook with no restriction of any kind. -/
+def verifiersAvailable (s : State) (t : Nat → Option Restriction) : Bool :=
+  s.sccpVerifiers.all fun d => s.active.contains d && (t d).isNone
+
+/-- Both endpoints of every required SCCP binding must be active. Obligations have no
+fixed completion height, so even a scheduled restriction must permit completion. -/
+def sccpAvailable (s : State) (t : Nat → Option Restriction) : Bool :=
+  s.sccpCompletions.any fun wires => wires.all fun wire =>
+    (s.bindings.find? (fun b => b.wire == wire)).any fun b =>
+      [b.interface, b.implementation].all fun d =>
+        s.active.contains d && (t d).all fun r => r.level == .deprecated
+
 /-! ## Handler -/
 
 /-- The active containment of the incident, over the finite enumeration `index` of the table. -/
@@ -182,7 +203,9 @@ def renewGuards (q : Request) (r : Record) (s : State) : Guards :=
 
 def freshGuards (c : Crypto) (q : Request) (s : State) : Guards :=
   [(q.targets.all (targetOk c s q.kind), .policy), (!(fresh s q).isEmpty, .policy),
-   (s.orderbooks == 0 || !gap c s (restrict s.restrictions (fresh s q)), .policy)]
+   (s.orderbooks == 0 || !gap c s (restrict s.restrictions (fresh s q)), .policy),
+   (verifiersAvailable s (restrict s.restrictions (fresh s q)), .policy),
+   (sccpAvailable s (restrict s.restrictions (fresh s q)), .policy)]
 
 def guards (c : Crypto) (index : List Nat) (q : Request) (es : List Endorsement) (s : State) : Guards :=
   commonGuards c q es s ++ match renewing s index q.incident with

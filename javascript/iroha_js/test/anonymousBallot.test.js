@@ -5,6 +5,61 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { AnonymousBallotClientV1, AnonymousBallotRefusal } from "../src/anonymousBallot.js";
 
+test("fragmented anonymous boards respect the smaller of route and declared lengths", async (t) => {
+  const limit = 1048576;
+  const chunk = new Uint8Array(1024).fill(0x5b);
+  let length, remaining, cancelled;
+  t.mock.method(globalThis, "fetch", async (url) => ({
+    url, status: 200, ok: true, redirected: false,
+    headers: new Headers({
+      "content-type": "application/x-norito",
+      ...(length === undefined ? {} : { "content-length": String(length) }),
+    }),
+    body: new ReadableStream({
+      pull(controller) {
+        if (!remaining) return controller.close();
+        const n = Math.min(chunk.length, remaining);
+        controller.enqueue(chunk.subarray(0, n));
+        remaining -= n;
+      },
+      cancel() { cancelled = true; },
+    }, { highWaterMark: 0 }),
+  }));
+  const client = new AnonymousBallotClientV1("https://torii.example");
+  const read = () => client.getAnonymousBallotBoard(new Uint8Array(64));
+  remaining = limit;
+  assert.deepEqual(await read(), new Uint8Array(limit).fill(0x5b));
+  for (const declared of [undefined, 17]) {
+    length = declared;
+    cancelled = false;
+    remaining = (length ?? limit) + 1;
+    await assert.rejects(read(), /exceeds its bound/u);
+    assert.equal(cancelled, true);
+  }
+  length = 17;
+  remaining = 16;
+  await assert.rejects(read(), /Truncated/u);
+});
+
+test("anonymous ballot board preserves each chunk when the transport reuses its buffer", async (t) => {
+  const chunk = Buffer.from([1, 2]);
+  t.mock.method(globalThis, "fetch", async (url) => ({
+    url, status: 200, ok: true, redirected: false,
+    headers: new Headers({ "content-type": "application/x-norito" }),
+    body: new ReadableStream({
+      start(controller) { controller.enqueue(chunk); },
+      pull(controller) {
+        chunk.set([3, 4]);
+        controller.enqueue(chunk);
+        controller.close();
+      },
+    }, { highWaterMark: 0 }),
+  }));
+  const client = new AnonymousBallotClientV1("https://torii.example");
+  const board = await client.getAnonymousBallotBoard(new Uint8Array(64));
+  assert.deepEqual(board, Uint8Array.of(1, 2, 3, 4));
+});
+
 test("anonymous ballot transport preserves whole records and carries no caller credentials", async (t) => {
   const requests = [];
   const fixture = (name) => readFileSync(new URL("../../../fixtures/governance/anonymous_ballot_http_v1/" + name, import.meta.url));

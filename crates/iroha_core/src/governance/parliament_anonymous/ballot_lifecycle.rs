@@ -25,7 +25,7 @@ use super::{
 
 impl AnonymousParliamentAttemptStateV1 {
     /// Bind the typed board to the sealed body, purpose, proposal and frozen policy.
-    fn check_board_identity(
+    pub(super) fn check_board_identity(
         &self,
         board: &BallotBoardV1,
         network_id: &NetworkId,

@@ -2,7 +2,7 @@
 
 _Last refreshed via `python3 scripts/inventory_env_toggles.py --json specs/agents/env_var_inventory.json --md specs/agents/env_var_inventory.md`_
 
-Total references: **1391** · Unique variables: **393**
+Total references: **1390** · Unique variables: **393**
 
 ## ACCOUNT_QR_PROOF_CLASSES (test: 1)
 
@@ -1259,10 +1259,9 @@ Total references: **1391** · Unique variables: **393**
 - test: crates/iroha_js_host/src/lib.rs — `option_env!("IROHA_GIT_COMMIT_HASH").unwrap_or("unknown")`
 - prod: crates/iroha_kagami/src/main.rs — `const BUILD_SOURCE_ID: Option<&str> = option_env!("IROHA_GIT_COMMIT_HASH");`
 
-## IROHA_INROU_PORTABLE_INITRD_IMAGE (test: 1, tool: 1)
+## IROHA_INROU_PORTABLE_INITRD_IMAGE (test: 1)
 
 - test: crates/irohad/src/soracloud_runtime/tests/part_06.rs — `let initrd_image = std::env::var("IROHA_INROU_PORTABLE_INITRD_IMAGE")`
-- tool: xtask/src/soracloud_inrou.rs — `if let Ok(value) = env::var("IROHA_INROU_PORTABLE_INITRD_IMAGE")`
 
 ## IROHA_IVM_NATIVE_CALL_RUNTIME_CAPTURE (test: 2)
 

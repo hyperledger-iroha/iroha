@@ -119,7 +119,12 @@ fn queue_teu_backlog_matches_metering() -> Result<()> {
     let state = Arc::clone(chain.state());
     let network_id = chain.network_id();
     let (events_sender, _) = broadcast::channel(16);
-    let queue_cfg = QueueConfig::default();
+    let mut queue_cfg = QueueConfig {
+        capacity: nonzero!(3_usize),
+        capacity_per_user: nonzero!(3_usize),
+        ..QueueConfig::default()
+    };
+    queue_cfg.anonymous_ballots.pending_limit = nonzero!(1_usize);
     let queue = Arc::new(Queue::from_config_with_router_and_limits(
         queue_cfg,
         events_sender,
@@ -180,11 +185,28 @@ fn queue_teu_backlog_matches_metering() -> Result<()> {
     .into_iter()
     .sum::<Result<_, _>>()
     .expect("scheduler fixture instructions must admit gas metering");
-    for tx in txs.clone() {
+    for (index, tx) in txs.iter().cloned().enumerate() {
         if let Err(failure) = queue.push(tx, state.view()) {
             return Err(eyre::eyre!(failure.err.to_string()));
         }
+        if index == 0 {
+            // Repeated offers for the same resident must leave room for the next
+            // admissions, including when every ordinary slot will be occupied.
+            queue.requeue_gossip_hashes([txs[0].hash_as_entrypoint(); 4]);
+        }
     }
+    let hashes = txs
+        .iter()
+        .map(AcceptedTransaction::hash_as_entrypoint)
+        .collect::<Vec<_>>();
+    let batch = queue.gossip_batch_with_state(4, &state);
+    assert_eq!(
+        batch.iter().map(|entry| entry.hash).collect::<Vec<_>>(),
+        hashes,
+        "repeated gossip hints must preserve every admitted input exactly once"
+    );
+    assert!(queue.gossip_batch_with_state(4, &state).is_empty());
+    queue.requeue_gossip_hashes(hashes);
     let lane_label = LaneId::SINGLE.as_u32().to_string();
     let dataspace_label = DataSpaceId::UNIVERSAL.as_u64().to_string();
     let backlog = metrics
