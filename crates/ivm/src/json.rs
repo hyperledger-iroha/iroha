@@ -119,6 +119,19 @@ impl Drop for StackSafeJsonValues {
         drain_json_values_stack_safe(&mut self.0);
     }
 }
+// The enclosing decoder may refuse a valid JSON parse or checked write. Keep
+// that local cause separate from invalid guest data, just as for the frame.
+pub(crate) fn json_attempt<T>(
+    operation: impl FnOnce() -> Result<T, norito::Error>,
+) -> Result<T, VMError> {
+    norito::core::classify_decode_attempt(operation).map_err(|error| {
+        match error.into_local_refusal() {
+            Ok(cause) => VMError::Deferred(crate::error::VmDeferral::DecodeDeferred(cause)),
+            Err(_) => VMError::Trap(VmTrap::DecodeError),
+        }
+    })
+}
+
 fn json_from_value_ref(value: &njson::Value) -> Result<Json, VMError> {
     enum Task<'a> {
         Value {
@@ -197,7 +210,7 @@ fn json_from_value_ref(value: &njson::Value) -> Result<Json, VMError> {
     // `Value`; the only otherwise-invalid payloads (non-finite numbers and
     // excessive depth) were rejected explicitly. Avoid reparsing into another
     // deeply nested owned `Value` merely to validate and recursively drop it.
-    Json::from_raw_json(output).map_err(|_| VMError::Trap(VmTrap::DecodeError))
+    json_attempt(|| Json::from_raw_json(output))
 }
 fn load_tlv<'a>(
     vm: &'a dyn crate::host::SyscallContext,
@@ -377,8 +390,7 @@ fn convert_leaf(
         StateValueKindV1::Json => {
             let payload = pointer_leaf(vm, word, PointerType::Json, resolver, stats)?;
             let json: Json = decode_canonical(payload)?;
-            json.try_into_any_norito()
-                .map_err(|_| VMError::Trap(VmTrap::DecodeError))?
+            json_attempt(|| json.try_into_any_norito())?
         }
         StateValueKindV1::Bytes => {
             let payload = pointer_leaf(vm, word, PointerType::Blob, resolver, stats)?;
@@ -940,10 +952,6 @@ enum GetterPayload {
 fn getter_value(number: u32, field: &njson::Value) -> Option<GetterPayload> {
     use GetterPayload::{Pointer, Word};
     Some(match number {
-        syscalls::SYSCALL_JSON_GET_JSON => {
-            let json = json_from_value_ref(field).ok()?;
-            Pointer(PointerType::Json, encode_canonical_norito(&json).ok()?)
-        }
         syscalls::SYSCALL_JSON_GET_NAME => {
             let raw = field.as_str()?;
             let value = Name::from_str(raw).ok()?;
@@ -1012,14 +1020,17 @@ pub fn typed_getter(
     let key_tlv = load_tlv(vm, vm.public_register(11)?, PointerType::Name, resolver)?;
     let json: Json = decode_canonical(json_tlv.payload)?;
     let key: Name = decode_canonical(key_tlv.payload)?;
-    let value = StackSafeJsonValue::new(
-        json.try_into_any_norito()
-            .map_err(|_| VMError::Trap(VmTrap::DecodeError))?,
-    );
+    let value = StackSafeJsonValue::new(json_attempt(|| json.try_into_any_norito())?);
     let converted = match value.value().as_object() {
         None => Err(VMError::Trap(VmTrap::DecodeError)),
         Some(object) => match object.get(key.as_ref()) {
             None => Ok(None),
+            Some(field) if number == syscalls::SYSCALL_JSON_GET_JSON => {
+                let json = json_from_value_ref(field)?;
+                let bytes = encode_canonical_norito(&json)
+                    .map_err(crate::error::trap_unless_deferred(VmTrap::DecodeError))?;
+                Ok(Some(GetterPayload::Pointer(PointerType::Json, bytes)))
+            }
             Some(field) => getter_value(number, field)
                 .map(Some)
                 .ok_or(VMError::Trap(VmTrap::DecodeError)),

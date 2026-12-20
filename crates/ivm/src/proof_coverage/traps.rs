@@ -602,6 +602,7 @@ pub const VM_ERROR_PRODUCERS: &[ProducerFile] = &[
     producer!(
         "crates/ivm/src/json.rs",
         SyscallTrap: [DecodeError, NoritoInvalid, UnknownSyscall],
+        LocalDeferral: [DecodeDeferred],
     ),
     producer!(
         "crates/ivm/src/list.rs",
