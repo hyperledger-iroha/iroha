@@ -731,21 +731,21 @@ fn signed_checkpoint_publication_restarts_without_double_issuance_or_balance_dri
         let definition = verified.target().definition.id().clone();
         let root = vectors();
         let original = &list(&root, "positive")[2];
-        let owner = AccountId::from_id_bytes(
+        let beneficiary = AccountId::from_id_bytes(
             AccountIdBytes::parse(&bytes(original, "new_id_hex")).unwrap(),
         );
         let (_, AccountController::Multisig(policy)) = verified
             .target()
             .controllers
             .iter()
-            .find(|(account, _)| account == &owner)
+            .find(|(account, _)| account == &beneficiary)
             .expect("the approved image must retain the unpaid beneficiary")
         else {
             panic!("the approved controller must be multisig")
         };
         let mint = ApprovedMint {
             issuer: verified.target().signing.issuer.clone(),
-            destination: AssetId::new(definition.clone(), owner),
+            destination: AssetId::new(definition.clone(), beneficiary),
             heads: FinalizedHeads {
                 minamoto: anchor.checkpoint,
                 minamoto_hash: anchor.checkpoint_hash,
