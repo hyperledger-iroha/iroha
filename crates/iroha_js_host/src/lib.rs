@@ -53,12 +53,12 @@ pub use settlement_lifecycle::{
     canonical_settle_atomic_instruction_json, canonical_stock_session_v1,
     clear_stock_history_review_v1, create_stock_history_v1, decode_transaction_payload_json,
     derive_stock_settlement_v1, fork_stock_history_v1, inspect_stock_lobby_v1,
-    instruction_json_from_wire_pair, receipt_stock_history_v1, repo_intent_hashes_json,
-    review_stock_history_v1, settle_atomic_intent_hash_json, split_stock_evidence_v1,
-    transaction_payload_signing_hash, verify_account_faucet_prepared_transaction_json,
-    verify_stock_checkpoint_v1, verify_stock_claim_v1, verify_stock_finality_v1,
-    verify_stock_open_receipt_v1, verify_stock_pq_beacon_policy_v1, verify_stock_receipt_v1,
-    verify_stock_settlement_v1,
+    inspect_stock_recovery_v1, instruction_json_from_wire_pair, receipt_stock_history_v1,
+    repo_intent_hashes_json, review_stock_history_v1, settle_atomic_intent_hash_json,
+    split_stock_evidence_v1, transaction_payload_signing_hash,
+    verify_account_faucet_prepared_transaction_json, verify_stock_checkpoint_v1,
+    verify_stock_claim_v1, verify_stock_finality_v1, verify_stock_open_receipt_v1,
+    verify_stock_pq_beacon_policy_v1, verify_stock_receipt_v1, verify_stock_settlement_v1,
 };
 mod sorafs_orderbook_submission;
 macro_rules! norito_json {

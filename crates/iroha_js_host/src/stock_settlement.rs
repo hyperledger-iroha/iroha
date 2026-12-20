@@ -263,11 +263,17 @@ pub fn verify_stock_claim_v1(
     }
     let slot = slot as u8;
     let session = source(session_record_bytes.as_ref())?;
-    if session.phase != GamePhaseV1::Settled {
-        return Err(invalid("Stock claim requires a settled session"));
+    match session.phase {
+        GamePhaseV1::Settled => execution_proofs::validate_retained_stock_history_v1(&session)
+            .map_err(|error| invalid(error.to_string()))?,
+        GamePhaseV1::Cancelled => iroha_wallet::stock::validate_stock_refund_v1(&session)
+            .map_err(|error| invalid(error.to_string()))?,
+        _ => {
+            return Err(invalid(
+                "Stock claim requires a settled or refunded session",
+            ));
+        }
     }
-    execution_proofs::validate_retained_stock_history_v1(&session)
-        .map_err(|error| invalid(error.to_string()))?;
     let claim = session
         .payout_claims
         .iter()
@@ -521,6 +527,11 @@ pub fn inspect_stock_lobby_v1(
     let _network = network_guard(network_prefix)?;
     let row = source(session_record_bytes.as_ref())?;
     iroha_wallet::stock::validate_stock_lobby_v1(&row).map_err(|e| invalid(e.to_string()))?;
+    norito::json::to_json(&stock_terms(&row)?).map_err(|e| invalid(e.to_string()))
+}
+
+fn stock_terms(row: &GameSessionRecordV1) -> napi::Result<Lobby> {
+    use iroha_data_model::game::GamePhaseV1;
     let entrants = row
         .participants
         .iter()
@@ -530,7 +541,7 @@ pub fn inspect_stock_lobby_v1(
             car: p.application_data[0],
         })
         .collect();
-    norito::json::to_json(&Lobby {
+    Ok(Lobby {
         network_id: row.network_id.to_string(),
         session_id: hash_literal(&row.session_id)?,
         manifest_hash: hash_literal(&row.manifest_hash)?,
@@ -539,13 +550,76 @@ pub fn inspect_stock_lobby_v1(
         stake: row.stake.to_string(),
         revision: row.revision.to_string(),
         deadline_height: row.deadline_height.to_string(),
-        phase: if row.phase == iroha_data_model::game::GamePhaseV1::Lobby {
-            "lobby"
-        } else {
-            "playing"
+        phase: match row.phase {
+            GamePhaseV1::Lobby => "lobby",
+            GamePhaseV1::Playing => "playing",
+            GamePhaseV1::SelectingCheckpoint => "selecting_checkpoint",
+            GamePhaseV1::ForcedCommit => "forced_commit",
+            GamePhaseV1::ForcedReveal => "forced_reveal",
+            _ => return Err(invalid("unexpected Stock review phase")),
         }
         .to_owned(),
         entrants,
+    })
+}
+
+#[derive(norito::derive::JsonSerialize)]
+struct RecoveryReview {
+    lobby: Lobby,
+    epoch: String,
+    next_tick: u32,
+    missing_slots: Vec<u8>,
+}
+
+/// Validate the exact proposed forced-input or refund operation at a wallet's
+/// authenticated tip. No unverified endpoint projection enters this review.
+#[napi(js_name = "inspectStockRecoveryV1")]
+pub fn inspect_stock_recovery_v1(
+    session_record_bytes: Uint8Array,
+    operation: String,
+    instruction: Uint8Array,
+    height: String,
+    network_prefix: f64,
+) -> napi::Result<String> {
+    use iroha_data_model::game::GamePhaseV1;
+    use iroha_wallet::stock::StockRecoveryV1;
+    let _network = network_guard(network_prefix)?;
+    let row = source(session_record_bytes.as_ref())?;
+    let tip: u64 = height.parse().map_err(|_| invalid("invalid Stock tip"))?;
+    if tip == 0 || tip.to_string() != height {
+        return Err(invalid("invalid Stock height"));
+    }
+    let bytes = instruction.as_ref();
+    let action = match operation.as_str() {
+        "ChallengeGameSessionV1" => StockRecoveryV1::Challenge(canonical(bytes, 8192)?),
+        "CommitGameInputsV1" => StockRecoveryV1::Commit(canonical(bytes, 8192)?),
+        "RevealGameInputsV1" => StockRecoveryV1::Reveal(canonical(bytes, 8192)?),
+        "ExpireGameSessionV1" => StockRecoveryV1::Expire(canonical(bytes, 8192)?),
+        "AdvanceGameDeadlineV1" => StockRecoveryV1::Advance(canonical(bytes, 8192)?),
+        _ => return Err(invalid("unknown Stock recovery action")),
+    };
+    action
+        .validate(&row, tip)
+        .map_err(|e| invalid(e.to_string()))?;
+    let missing_slots = row
+        .participants
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, p)| {
+            (p.dnf_at_tick.is_none()
+                && match row.phase {
+                    GamePhaseV1::ForcedCommit => row.input_commitments[slot].is_none(),
+                    GamePhaseV1::ForcedReveal => row.input_reveals[slot].is_none(),
+                    _ => false,
+                })
+            .then_some(slot as u8)
+        })
+        .collect();
+    norito::json::to_json(&RecoveryReview {
+        lobby: stock_terms(&row)?,
+        epoch: row.epoch.to_string(),
+        next_tick: row.next_tick,
+        missing_slots,
     })
     .map_err(|e| invalid(e.to_string()))
 }

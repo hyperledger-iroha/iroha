@@ -392,12 +392,18 @@ impl VerifiedStockReadV1<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::tests::{forced_source, key};
-    use iroha_data_model::{game::{GameInputCommitmentV1, GameInputRevealV1}, sumeragi_finality::test_fixtures::NativeFinalityFixture};
+    use super::*;
+    use iroha_data_model::{
+        game::{GameInputCommitmentV1, GameInputRevealV1},
+        sumeragi_finality::test_fixtures::NativeFinalityFixture,
+    };
 
     fn started() -> GameSessionRecordV1 {
-        let mut row = forced_source(NativeFinalityFixture::start_pq("stock-dispute").network_id(), &[1]);
+        let mut row = forced_source(
+            NativeFinalityFixture::start_pq("stock-dispute").network_id(),
+            &[1],
+        );
         row.phase = GamePhaseV1::Playing;
         row.next_tick = 0;
         row.epoch = 0;
@@ -416,42 +422,80 @@ mod tests {
         let session_id = row.session_id;
         let sign = |digest: Hash| Signature::new(key(16).private_key(), digest.as_ref());
         let challenge = StockRecoveryV1::Challenge(ChallengeGameSessionV1 {
-            session_id, epoch: 0, slot: 0,
-            signature: sign(game_message_hash_v1(&row.network_id, "challenge", &(session_id, 0_u64, 0_u8))),
+            session_id,
+            epoch: 0,
+            slot: 0,
+            signature: sign(game_message_hash_v1(
+                &row.network_id,
+                "challenge",
+                &(session_id, 0_u64, 0_u8),
+            )),
         });
         challenge.validate(&row, 1).unwrap();
         row = challenge.successor(&row, 2, false).unwrap();
         assert!(challenge.validate(&row, 2).is_err());
         let advance = StockRecoveryV1::Advance(AdvanceGameDeadlineV1 { session_id });
         assert!(advance.validate(&row, row.deadline_height - 1).is_err());
-        row = advance.successor(&row, row.deadline_height + 1, false).unwrap();
+        row = advance
+            .successor(&row, row.deadline_height + 1, false)
+            .unwrap();
         let mut reveal = GameInputRevealV1 {
-            session_id, slot: 0, epoch: 0, start_tick: 0,
-            payload: [1, 0].repeat(6), salt: Hash::new(b"salt"),
+            session_id,
+            slot: 0,
+            epoch: 0,
+            start_tick: 0,
+            payload: [1, 0].repeat(6),
+            salt: Hash::new(b"salt"),
         };
         let mut input = GameInputCommitmentV1 {
-            session_id, slot: 0, epoch: 0, start_tick: 0, commitment: game_input_commitment_v1(&row.network_id, &reveal),
+            session_id,
+            slot: 0,
+            epoch: 0,
+            start_tick: 0,
+            commitment: game_input_commitment_v1(&row.network_id, &reveal),
             signature: Signature::from_bytes(&[]),
         };
-        assert!(StockRecoveryV1::Commit(CommitGameInputsV1::new(input.clone())).validate(&row, 33).is_err());
+        assert!(
+            StockRecoveryV1::Commit(CommitGameInputsV1::new(input.clone()))
+                .validate(&row, 33)
+                .is_err()
+        );
         input.signature = sign(game_input_message_hash_v1(&row.network_id, &input));
         let commit = StockRecoveryV1::Commit(CommitGameInputsV1::new(input));
         row = commit.successor(&row, 34, false).unwrap();
         assert!(commit.validate(&row, 34).is_err());
-        row = advance.successor(&row, row.deadline_height + 1, false).unwrap();
-        let opening = StockRecoveryV1::Reveal(RevealGameInputsV1 { reveal: reveal.clone() });
+        row = advance
+            .successor(&row, row.deadline_height + 1, false)
+            .unwrap();
+        let opening = StockRecoveryV1::Reveal(RevealGameInputsV1 {
+            reveal: reveal.clone(),
+        });
         reveal.payload[0] = 3;
-        assert!(StockRecoveryV1::Reveal(RevealGameInputsV1 {reveal}).validate(&row, 49).is_err());
+        assert!(
+            StockRecoveryV1::Reveal(RevealGameInputsV1 { reveal })
+                .validate(&row, 49)
+                .is_err()
+        );
         row = opening.successor(&row, 50, false).unwrap();
-        row = advance.successor(&row, row.deadline_height + 1, false).unwrap();
+        row = advance
+            .successor(&row, row.deadline_height + 1, false)
+            .unwrap();
         assert_eq!(row.participants[1].dnf_at_tick, Some(0));
-        assert_eq!(execution_proofs::derive_stock_settlement_v1(&row).unwrap().1.winner_slots, vec![0]);
+        assert_eq!(
+            execution_proofs::derive_stock_settlement_v1(&row)
+                .unwrap()
+                .1
+                .winner_slots,
+            vec![0]
+        );
     }
 
     #[test]
     fn only_unstartable_lobby_can_expire_and_refund_original_owner() {
         let mut row = started();
-        let expire = StockRecoveryV1::Expire(ExpireGameSessionV1 { session_id: row.session_id });
+        let expire = StockRecoveryV1::Expire(ExpireGameSessionV1 {
+            session_id: row.session_id,
+        });
         assert!(expire.validate(&row, row.deadline_height).is_err());
         row.phase = GamePhaseV1::Lobby;
         row.participants.pop();
@@ -463,19 +507,30 @@ mod tests {
         row.input_reveals.clear();
         row.dispute_root = game_dispute_root_v1(&row);
         assert!(expire.validate(&row, row.deadline_height - 1).is_err());
-        let mut refunded = expire.successor(&row, row.deadline_height + 1, true).unwrap();
+        let mut refunded = expire
+            .successor(&row, row.deadline_height + 1, true)
+            .unwrap();
         assert!(refunded.liability.is_zero());
         refunded.payout_claims[0].slot = 1;
         assert!(validate_stock_refund_v1(&refunded).is_err());
-        let pending = expire.successor(&row, row.deadline_height + 1, false).unwrap();
+        let pending = expire
+            .successor(&row, row.deadline_height + 1, false)
+            .unwrap();
         assert_eq!(pending.liability, row.stake);
         let mut claimed = pending.clone();
         claimed.revision += 1;
         claimed.liability = Quantity::zero();
         claimed.payout_claims[0].remaining = Quantity::zero();
-        verify_claim_transition(&pending, &claimed, &ClaimGamePayoutV1 {
-            session_id: row.session_id, slot: 0, amount: row.stake,
-            destination: row.participants[0].account.clone()
-        }).unwrap();
+        verify_claim_transition(
+            &pending,
+            &claimed,
+            &ClaimGamePayoutV1 {
+                session_id: row.session_id,
+                slot: 0,
+                amount: row.stake,
+                destination: row.participants[0].account.clone(),
+            },
+        )
+        .unwrap();
     }
 }
