@@ -74,10 +74,20 @@ impl ReleaseCatalog {
             true,
         )?;
         if !self.child_admin_compositions.is_empty() {
-            self.child_foundation = Some(self.build_foundation(&[
+            let foundation = self.build_foundation(&[
                 additions::RUNTIME_LIFECYCLE.module,
                 additions::CHILD_ADMIN.module,
-            ])?);
+            ])?;
+            // The child service rebinds the permission bundle. Compile this
+            // exact predecessor once when constructing the release catalog.
+            if self
+                .additions
+                .iter()
+                .any(|addition| addition.module == additions::RESTRICTED_DATASPACE_READ.module)
+            {
+                super::super::restricted_dataspace_read::compile_predecessor(self, &foundation.0)?;
+            }
+            self.child_foundation = Some(foundation);
         }
         Ok(())
     }

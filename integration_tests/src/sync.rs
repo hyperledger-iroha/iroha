@@ -99,6 +99,30 @@ pub fn sumeragi_statuses_reach_height(
     }
     Ok(reached)
 }
+
+/// Check that each peer applied its committed tip at or above the target height.
+///
+/// A validator can report a commit before local application finishes. Keep the full
+/// observation pending in that interval, even when the submitting peer has applied it.
+///
+/// # Errors
+/// Returns an error for an empty observation, a halted peer or application past commit.
+pub fn sumeragi_statuses_applied_through_commit(
+    statuses: &[Result<SumeragiStatus>],
+    height: u64,
+) -> Result<bool> {
+    let mut ready = sumeragi_statuses_reach_height(statuses, height)?;
+    // Failed queries already make the complete observation pending above.
+    for status in statuses.iter().flatten() {
+        eyre::ensure!(
+            status.applied_height <= status.committed_height,
+            "Sumeragi applied past the committed tip: {status:?}"
+        );
+        ready &= status.applied_height == status.committed_height;
+    }
+    Ok(ready)
+}
+
 /// Create a fresh blocking context from an explicitly configured client builder.
 ///
 /// This keeps integration-test configuration changes from mutating or escaping
@@ -450,6 +474,30 @@ mod tests {
             sumeragi_statuses_reach_height(&[Ok(native_status(4)), Ok(native_status(5))], 4,)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn native_application_waits_for_every_committed_validator() -> Result<()> {
+        let mut lagging = native_status(2);
+        lagging.applied_height = 1;
+        let mut peers = [
+            Ok(native_status(2)),
+            Ok(native_status(2)),
+            Ok(native_status(2)),
+            Ok(lagging),
+        ];
+        assert!(sumeragi_statuses_reach_height(&peers, 2)?);
+        assert!(!sumeragi_statuses_applied_through_commit(&peers, 2)?);
+        peers[3] = Ok(native_status(2));
+        assert!(sumeragi_statuses_applied_through_commit(&peers, 2)?);
+        assert!(!sumeragi_statuses_applied_through_commit(&peers, 3)?);
+        peers[3] = Err(eyre::eyre!("missing validator"));
+        assert!(!sumeragi_statuses_applied_through_commit(&peers, 2)?);
+        let mut invalid = native_status(2);
+        invalid.applied_height = 3;
+        peers[3] = Ok(invalid);
+        assert!(sumeragi_statuses_applied_through_commit(&peers, 2).is_err());
+        Ok(())
     }
 
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();

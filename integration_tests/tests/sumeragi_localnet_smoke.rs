@@ -28,15 +28,15 @@ use iroha::{
         },
         prelude::{Action, FindAssetById, Quantity, Repeats},
         ram_lfe::{
-            RamLfeExecutionReceiptPayload, RamLfeOutputOpening, RamLfeOutputOpeningPayload,
-            RamLfeProgramId, RamLfeReceiptAttestation,
+            RamLfeAttestationPayload, RamLfeExecutionReceiptPayload, RamLfeOutputOpening,
+            RamLfeOutputOpeningPayload, RamLfeProgramId, RamLfeReceiptAttestation,
         },
         trigger::Trigger,
     },
 };
 use iroha_crypto::{
-    Hash, RamLfeBackend, RamLfeVerificationMode, Signature, SignatureOf,
-    identifier_hashes_from_output_hash, ram_lfe_output_hash,
+    Hash, RamLfeBackend, RamLfeVerificationMode, identifier_hashes_from_output_hash,
+    ram_lfe_output_hash,
 };
 use iroha_data_model::HasMetadata;
 use iroha_model_base::domain::DomainId;
@@ -600,8 +600,8 @@ fn realistic_ram_lfe_email_address(index: u64, rng_seed: u64) -> String {
 fn diagnostic_identifier_receipt(
     context: &DiagnosticIdentifierContext,
     resolver: &KeyPair,
-    account_id: &AccountId,
-    uaid: UniversalAccountId,
+    opening_authority: &KeyPair,
+    account: &DiagnosticIdentifierAccount,
     index: u64,
     rng_seed: u64,
 ) -> IdentifierResolutionReceipt {
@@ -640,9 +640,9 @@ fn diagnostic_identifier_receipt(
         expires_at_ms: None,
     };
     let opening = RamLfeOutputOpening {
-        signature: SignatureOf::try_new(resolver.private_key(), &opening_payload)
-            .expect("sign RAM-LFE output opening fixture")
-            .into(),
+        signature: opening_payload
+            .sign_attestation(opening_authority.private_key())
+            .expect("sign RAM-LFE output opening fixture"),
         payload: opening_payload,
     };
     let payload = IdentifierResolutionReceiptPayload {
@@ -657,12 +657,12 @@ fn diagnostic_identifier_receipt(
         opening,
         opaque_id: OpaqueAccountId::from(opaque_id),
         receipt_hash,
-        uaid,
-        account_id: account_id.clone(),
+        uaid: account.uaid,
+        account_id: account.id.clone(),
     };
-    let signature: Signature = SignatureOf::try_new(resolver.private_key(), &payload)
-        .expect("sign RAM-LFE identifier receipt fixture")
-        .into();
+    let signature = payload
+        .sign_attestation(resolver.private_key())
+        .expect("sign RAM-LFE identifier receipt fixture");
     IdentifierResolutionReceipt {
         payload,
         attestation: RamLfeReceiptAttestation::Signed(signature),
@@ -5696,14 +5696,18 @@ fn realistic_npos_fee_funding_instruction_chunks_target_fee_asset() {
 fn diagnostic_identifier_receipt_preserves_signature_and_account_bindings() {
     let resolver = checked_localnet_smoke_keypair(
         b"integration_tests::realistic-ram-lfe-email-receipt-test".to_vec(),
-        Algorithm::Ed25519,
+        Algorithm::MlDsa87,
     );
-    // Synthetic metadata exercises typed signature bindings only; it is never
+    let opening_authority = checked_localnet_smoke_keypair(
+        b"integration_tests::realistic-ram-lfe-email-opening-test".to_vec(),
+        Algorithm::MlDsa87,
+    );
+    // Synthetic metadata exercises the two attestation roles only. It is never
     // registered, submitted, or presented as successful encrypted execution.
     let program_id = realistic_ram_lfe_email_program_id();
     let context = DiagnosticIdentifierContext {
         policy_id: realistic_ram_lfe_email_policy_id(),
-        program_id_bytes: norito::to_bytes(&program_id).expect("encode program id"),
+        program_id_bytes: norito::encode_canonical(&program_id).expect("encode program id"),
         program_id,
         program_digest: Hash::new(b"diagnostic program"),
         parameter_digest: Hash::new(b"diagnostic parameters"),
@@ -5711,9 +5715,10 @@ fn diagnostic_identifier_receipt_preserves_signature_and_account_bindings() {
         backend: RamLfeBackend::BfvProgrammedV1,
         verification_mode: RamLfeVerificationMode::Signed,
     };
-    let account = diagnostic_identifier_accounts(1, 9).pop().expect("account");
+    let accounts = diagnostic_identifier_accounts(2, 9);
+    let account = &accounts[0];
     let receipt =
-        diagnostic_identifier_receipt(&context, &resolver, &account.id, account.uaid, 7, 9);
+        diagnostic_identifier_receipt(&context, &resolver, &opening_authority, account, 7, 9);
     assert_ne!(
         receipt.payload.opening.payload.opened_output_hash,
         receipt.payload.execution.output_ciphertext_hash
@@ -5721,6 +5726,12 @@ fn diagnostic_identifier_receipt_preserves_signature_and_account_bindings() {
     receipt
         .verify(resolver.public_key())
         .expect("receipt signature should verify");
+    let opening = &receipt.payload.opening;
+    opening
+        .verify_signature(opening_authority.public_key())
+        .expect("opening signature should verify");
+    assert!(opening.verify_signature(resolver.public_key()).is_err());
+    assert!(receipt.verify(opening_authority.public_key()).is_err());
     assert_eq!(receipt.payload.policy_id, context.policy_id);
     assert_eq!(receipt.payload.account_id, account.id);
     assert_eq!(receipt.payload.uaid, account.uaid);
@@ -5729,6 +5740,22 @@ fn diagnostic_identifier_receipt_preserves_signature_and_account_bindings() {
         receipt.payload.execution.associated_data_hash,
         Hash::new(&context.program_id_bytes)
     );
+    let mut changed = receipt.clone();
+    changed.payload.account_id = accounts[1].id.clone();
+    assert!(changed.verify(resolver.public_key()).is_err());
+    let mut changed = receipt.clone();
+    changed.payload.uaid = accounts[1].uaid;
+    assert!(changed.verify(resolver.public_key()).is_err());
+    let mut changed = receipt;
+    changed.payload.opening.payload.opened_output_hash = Hash::new(b"changed opening");
+    assert!(
+        changed
+            .payload
+            .opening
+            .verify_signature(opening_authority.public_key())
+            .is_err()
+    );
+    assert!(changed.verify(resolver.public_key()).is_err());
 }
 #[test]
 fn localnet_smoke_fixture_keypairs_use_checked_seed_derivation() {

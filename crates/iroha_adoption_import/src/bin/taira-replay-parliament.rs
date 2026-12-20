@@ -75,12 +75,10 @@ fn audit(root: &Path, tip: &Path, suffix: &[std::path::PathBuf]) -> Result<Strin
         destination: &read("destination.norito", 1_533)?,
         tip: &read_original(tip, "tip.norito", 236_981)
             .ok_or_else(|| "expected a private regular original for tip.norito".to_owned())?,
+        wallet: &read_original(tip, "immutable.norito", 482_086)
+            .ok_or_else(|| "expected a private regular original for immutable.norito".to_owned())?,
     };
     let result = replay(&input).map_err(|reason| reason.to_string())?;
-    let wallet = read_original(tip, "immutable.norito", 482_086)
-        .ok_or_else(|| "expected a private regular original for immutable.norito".to_owned())?;
-    iroha_adoption_import::bpng::verify_immutable_wallet_records(&wallet)
-        .map_err(|reason| reason.to_string())?;
     let mut report = format!("{} immutable_wallet_originals=2", result.summary());
     // The 22416 pair has six distinct selections. These cannot stand in
     // for another complete 26-position continuation or skip a height.
@@ -98,7 +96,7 @@ fn audit(root: &Path, tip: &Path, suffix: &[std::path::PathBuf]) -> Result<Strin
                 .ok_or_else(|| "expected the private wallet continuation".to_owned())?;
             next.push((latest, retained));
         }
-        let mut responses = vec![(input.tip, wallet.as_slice())];
+        let mut responses = vec![(input.tip, input.wallet)];
         responses.extend(next.iter().map(|(a, b)| (a.as_slice(), b.as_slice())));
         result
             .check_continuation(&responses)

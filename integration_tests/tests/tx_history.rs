@@ -4,6 +4,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use integration_tests::{sandbox, sync::run_on_dedicated_thread};
 use iroha::{
     blocking::Client,
+    client::{canonical_request_account_header_value, canonical_request_public_key_header_value},
     collections::{Collection, ListQuery},
     data_model::{
         parameter::SumeragiParameter,
@@ -23,8 +24,7 @@ use iroha_test_network::*;
 use iroha_test_samples::ALICE_ID;
 use iroha_torii::{
     HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
-    Uri, canonical_network_request_signature_message, canonical_public_key_header_value,
-    signature_header_value,
+    Uri, canonical_network_request_signature_message, signature_header_value,
 };
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -398,6 +398,74 @@ fn assert_duplicate_reveal_outcome(
     }
     Ok(())
 }
+async fn sealed_reveal_starting_height(client: &Client) -> Result<u64> {
+    let status = crate::status_poll::read_once(client.client().torii_request_timeout(), || async {
+        client.client().status().get().await.map_err(Into::into)
+    })
+    .await
+    .wrap_err("read the initial sealed reveal height")?;
+    Ok(status.blocks)
+}
+
+// Only a successful observation below the target permits another height tick.
+// No submission callback participates in a busy status retry.
+async fn height_needing_tick<F, Fut>(target: u64, deadline: Instant, read: F) -> Result<Option<u64>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<iroha_torii_shared::status::Status>>,
+{
+    let height = crate::status_poll::read_until(deadline, read).await?.blocks;
+    Ok((height < target).then_some(height))
+}
+
+#[tokio::test(start_paused = true)]
+async fn sealed_reveal_busy_status_cannot_schedule_a_height_tick() {
+    use iroha::{Error, StatusFailureReason};
+    use iroha_torii_shared::status::Status;
+    use std::future::ready;
+
+    let busy = || Error::StatusUnavailable {
+        reason: Some(StatusFailureReason::StateBusy),
+        retry_after: Some(Duration::from_secs(1)),
+    };
+    for (blocks, tick) in [(6, Some(6)), (7, None), (8, None)] {
+        let start = Instant::now();
+        let mut reads = [
+            Err(busy().into()),
+            Ok(Status {
+                blocks,
+                ..Status::default()
+            }),
+        ]
+        .into_iter();
+        let observed = height_needing_tick(7, start + Duration::from_secs(2), || {
+            ready(reads.next().expect("unexpected status read"))
+        })
+        .await
+        .unwrap();
+        assert_eq!(observed, tick);
+        assert_eq!(reads.len(), 0);
+        assert_eq!(Instant::now() - start, Duration::from_secs(1));
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut reads = 0;
+    let error = height_needing_tick(7, deadline, || {
+        reads += 1;
+        ready(Err(busy().into()))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(reads, 1);
+    assert_eq!(Instant::now(), deadline);
+    assert!(matches!(
+        error.downcast_ref::<Error>(),
+        Some(Error::StatusUnavailable {
+            reason: Some(StatusFailureReason::StateBusy),
+            ..
+        })
+    ));
+}
+
 async fn advance_to_height(network: &Network, target: u64) -> Result<()> {
     let client = network.client();
     let mut tick_clients = network
@@ -412,10 +480,16 @@ async fn advance_to_height(network: &Network, target: u64) -> Result<()> {
     let mut next_tick_client = 0usize;
     let mut last_tick_error = None;
     loop {
-        let blocks = client.client().status().get().await?.blocks;
-        if blocks >= target {
+        let Some(blocks) = height_needing_tick(target, deadline, || async {
+            client.client().status().get().await.map_err(Into::into)
+        })
+        .await
+        .wrap_err_with(|| {
+            format!("observe sealed reveal height for target {target} (last tick error={last_tick_error:?})")
+        })?
+        else {
             return Ok(());
-        }
+        };
         if Instant::now() >= deadline {
             bail!(
                 "timed out advancing chain to height {target}; last height={blocks}; last tick error={last_tick_error:?}"
@@ -546,7 +620,7 @@ async fn sealed_commitment_reveal_gossips_and_explorer_lookup_uses_entrypoint_ha
     };
     let client = network.client();
     let http = integration_tests::http::client();
-    let starting_height = client.client().status().get().await?.blocks;
+    let starting_height = sealed_reveal_starting_height(&client).await?;
     let reveal_after_height = starting_height + 2;
     let reveal_deadline_height = starting_height + 100;
     let marker = "sealed_reveal_marker".parse::<Name>()?;
@@ -689,7 +763,7 @@ async fn sealed_reveal_adversarial_cases_hold_on_multi_peer_network() -> Result<
         }
     })
     .await?;
-    let starting_height = client.client().status().get().await?.blocks;
+    let starting_height = sealed_reveal_starting_height(&client).await?;
     let reveal_after_height = starting_height + 3;
     let reveal_deadline_height = starting_height + 30;
     let timeout = network.sync_timeout();
@@ -860,13 +934,37 @@ fn authenticated_get(
         .get(url)
         .header(
             HEADER_ACCOUNT,
-            client.account_client().authority().to_canonical_hex()?,
+            canonical_request_account_header_value(client.account_client().authority())?,
         )
         .header(
             HEADER_PUBLIC_KEY,
-            canonical_public_key_header_value(client.client().key_pair().public_key())?,
+            canonical_request_public_key_header_value(client.client().key_pair().public_key())?,
         )
         .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
         .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
         .header(HEADER_NONCE, nonce))
+}
+
+#[test]
+fn history_request_carries_the_selected_signers_key() -> Result<()> {
+    use iroha_test_samples::{BOB_ID, BOB_KEYPAIR};
+    let network = NetworkBuilder::new().with_peers(4).build();
+    let client = network
+        .peer()
+        .client_for(&BOB_ID, BOB_KEYPAIR.private_key().clone());
+    let url = client
+        .client()
+        .endpoint()
+        .join("/v1/explorer/transactions?limit=5")?;
+    let request = authenticated_get(&reqwest::Client::new(), &client, url.clone())?.build()?;
+    assert_eq!(request.url(), &url);
+    assert_eq!(
+        request.headers()[HEADER_ACCOUNT].to_str()?,
+        BOB_ID.to_canonical_hex()?
+    );
+    assert_eq!(
+        request.headers()[HEADER_PUBLIC_KEY].to_str()?,
+        iroha_torii::canonical_public_key_header_value(BOB_KEYPAIR.public_key())?
+    );
+    Ok(())
 }

@@ -225,7 +225,7 @@ unchanged. Neither network metadata nor evidence can select an exception.
 
 The cold publisher, witness signer and incremental reader use the same
 checks. A policy file cannot replace the validator upgrade, the separate
-keyed State qualification or BPNG continuity checks. No public activation
+keyed State qualification or ledger continuity checks. No public activation
 height or result is embedded in this software.
 
 #### Check the original Taira archive
@@ -271,31 +271,12 @@ itself requires a fully decoded current block, an explicit preparation and
 the pinned activation result. No historical body can supply a Stock receipt.
 
 A proof archive does not restore account state. Verify the original signed
-snapshot, complete account mapping, BPNG authority and asset reconciliation,
+snapshot, complete account mapping, application authority and asset reconciliation,
 candidate state root, successor and rollback copy before a switch.
 
-For a predecessor-format cut, the offline BPNG importer takes the verified
-history through H. Call `TairaCheckpoint::verify_published` with the selected
-result at H, the original successor proof and the independent block and result
-pins at H+1. Match the full donor World to the approved root separately.
-Then `PublishedTairaCut::stage_bpng` checks the complete donor projection,
-account table, authority manifest and wallet registration before returning
-any rows. Write the definition owner, controllers, aliases, Global holdings
-and original wallet entries to an unpublished store. Keep the checkpoint
-returned by `BpngImport::into_checkpoint`. Reopen the restored World and
-call `BpngCheckpoint::reconcile` with independent reads of its rows and
-controllers before allowing any new transaction. The staged rows cannot
-serve as that read-back.
-
-For the retained Taira backups at 22,397 and 22,411, use
-`PublishedTairaCut::stage_bpng_recovery`. These cuts additionally bind the
-signed 19-alias authority manifest, all 899 BPNG and MiBank alias bindings,
-the definition owner, supply, all nine Global balances and the entire
-164-row wallet inventory. The immutable registration and installation come
-from the original successful instructions at 47 and 48. The holder comparison
-uses exact integer hundredths and the full canonical predecessor literals.
-The operator produced the aggregate pins on both retained snapshot payloads.
-No per-account balances or wallet data belong in the repository.
+Each application owner reconciles the restored balances, controllers, aliases
+and wallet entries against the independently verified donor state. Read the
+candidate back before accepting writes. Staged rows cannot serve as read-back.
 
 ### Reconstruct the two closed Taira Parliament decisions
 
@@ -348,10 +329,13 @@ The signed parent at 22,414 commits to the published World at 22,413.
 Use that root when comparing a restored backup at 22,413. Keep the directory
 of original signed proofs separate from the converted archive.
 
-Call `ArchivedExecution::reconcile` on an independent scan of the original
-and restored historical tables at the same verified published cut. The
-complete scan must contain exactly two attempts, two boards, ten registration
-rows and no due entries. Never populate this scan from the lookup replies.
+Use `taira_parliament::PublishedTairaCut::from_history` with the verified
+history through 22,411, the successor proof at 22,412 and the World root
+computed independently from the donor snapshot. Call
+`ArchivedExecution::reconcile` on separate scans of the original and restored
+historical tables at that cut. Each complete scan must contain exactly two
+attempts, two boards, ten registration rows and no due entries. Never
+populate either scan from the lookup replies.
 Keep the archived three-field purpose out of current governance dispatch.
 The replay checks two enacted outcomes. It cannot qualify the original
 purpose policy, TON V2 consensus rules, a successor World, a voting handoff
@@ -623,7 +607,7 @@ receipt. Preserve the original approval and position for recovery.
 Keep the [historical Taira transition](../../specs/runtime/taira_keyed_state_v1.md)
 separate. The [account ID cutover](../../specs/account_id_commitment.md#92-owner-decision-and-taira)
 direction of 16 December preserves the original Taira genesis, NPoS elections,
-BPNG ledger and signatures. The [release catalog](../../specs/runtime_baseline_catalog.json)
+the entire ledger and signatures. The [release catalog](../../specs/runtime_baseline_catalog.json)
 added `world.account_controllers` and changed `iroha.baseline` and `abi.v1`,
 moving the baseline selection from `56c23286…` to `618f1b7d…`. Core derives
 the repair, Time and Ironwood selections from that baseline. The 15 December
@@ -633,7 +617,7 @@ Both mismatches reproduced with the 14 December test binary.
 
 Keep the historical pins unchanged. Verify the predecessor with its
 original definitions. Require a governed successor for every affected
-definition, a complete restore, independent read-back, BPNG reconciliation
+definition, a complete restore, independent read-back, application reconciliation
 and a rollback and restart rehearsal before switching. The disposable
 Stock network cannot qualify this transition.
 

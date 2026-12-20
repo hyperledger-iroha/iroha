@@ -1,8 +1,8 @@
 //! Retained governance source allowance before custody changes and on restore.
 //!
 //! Every retained record occupies the global corpus, including zero/slashed and
-//! failed overdue releases. Variable controller identities are measured from the
-//! actual record; the supported source profile is not a global controller bound.
+//! failed overdue releases. Release transcripts carry fixed-width account
+//! commitments. Controller membership is stored separately.
 
 use mv::storage::StorageReadOnly;
 
@@ -44,7 +44,7 @@ fn future_release(
     custody: &GovernanceLockCustody,
     ceiling: FastpqSourceLimitsV1,
 ) -> Result<FastpqSourceLimitsV1, String> {
-    // Reject oversized variable identities before cloning them into a frame.
+    // Check that the account and asset identities fit before building the transcript.
     let identity_bytes = [
         norito::canonical_frame_len(owner),
         norito::canonical_frame_len(&custody.bond_escrow_account),
@@ -200,7 +200,7 @@ impl StateTransaction<'_, '_> {
         Ok(())
     }
 
-    /// Preflight owner identity growth before rekey changes any State field.
+    /// Preflight the prospective owner and retained obligations before changing State.
     pub(crate) fn validate_fastpq_governance_rekey(
         &self,
         old: &AccountId,

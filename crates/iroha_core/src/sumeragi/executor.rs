@@ -1412,6 +1412,16 @@ fn run(context: &ExecutorContext, requests: &mpsc::Receiver<Request>) {
                 Err(_) => break,
             },
         };
+        #[cfg(test)]
+        match &request {
+            Request::Prepare(body, qc, CommitTelemetryOrigin::Forward, _) => {
+                super::driver::exec::native_append::preparing(&state, body, qc);
+            }
+            Request::Commit(body, qc, _) => {
+                super::driver::exec::native_append::publishing(&state, body, qc);
+            }
+            _ => {}
+        }
         worker.serve(request);
     }
 }
@@ -3812,6 +3822,7 @@ impl<'s> Worker<'s> {
             .expect("published execution pinned by pending commit");
         let height = live.height;
         let block_hash = live.block_hash;
+        let mut retirement = None;
         let capture = (|| -> Result<(), PublicationError> {
             let view = self.state.view();
             let current = u64::try_from(view.height()).map_err(|_| "State height exceeds u64")?;
@@ -3889,6 +3900,14 @@ impl<'s> Worker<'s> {
             if let Some(archives) = &self.archives {
                 archives.capture(&view)?;
             }
+            // Carry only the K5 deadline across the State view boundary.
+            if let Some(queue) = self
+                .pending_commit
+                .as_ref()
+                .and_then(|pending| pending.queue.as_ref())
+            {
+                retirement = queue.keepalive_retirement(&view, self.context.root_scope);
+            }
             Ok(())
         })();
         capture?;
@@ -3912,6 +3931,9 @@ impl<'s> Worker<'s> {
                 pending.hashes.as_slice().iter().copied(),
                 self.state,
             );
+            if let Some(tip) = retirement {
+                queue.retire_obsolete_keepalives(tip);
+            }
         }
         self.admit_scheduled(height.saturating_add(1));
         self.admit_scheduled(height.saturating_add(2));
@@ -4024,6 +4046,9 @@ impl<'s> Worker<'s> {
             .1;
         reads.reserve_direct_inputs(|| {
             self.queue.as_ref().map_or(0, |queue| {
+                // A full mandatory prefix skips direct selection entirely.
+                // Retire due expirations before freezing the request's offer.
+                let _ = queue.cull_expired_entries_if_due();
                 queue.reserved_ballot_slots(current_view.world().parameters())
             })
         });

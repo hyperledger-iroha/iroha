@@ -322,6 +322,22 @@ mod tests {
         ];
         assert!(archive.start_walk(&hashes).is_ok());
         assert!(archive.start_walk(&hashes[..4]).is_err());
+        for height in [3, 4, 5] {
+            let replacement = UpgradeCheckpointV1 {
+                height,
+                block_hash: hashes[height as usize - 1],
+            };
+            assert!(
+                TairaArchiveV1::open(
+                    network,
+                    TAIRA_CHAIN_ID_V1,
+                    origin.authority(),
+                    replacement,
+                    &public
+                )
+                .is_err()
+            );
+        }
         assert!(archive.match_slot(3, hashes[2], &third.block_wire).is_ok());
         assert!(archive.match_slot(4, hashes[3], &third.block_wire).is_err());
         assert!(

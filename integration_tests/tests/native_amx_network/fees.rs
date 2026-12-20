@@ -36,30 +36,37 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = iroha::client::QueryResult<T>>,
 {
-    loop {
-        ensure!(
-            tokio::time::Instant::now() < deadline,
-            "fee definition read deadline elapsed"
-        );
-        match read().await {
-            Err(error)
-                if matches!(
-                    &error,
+    use tokio::time::Instant;
+    let mut last = None;
+    while Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, read()).await {
+            Ok(Ok(value)) if Instant::now() < deadline => return Ok(value),
+            Ok(Err(error))
+                if matches!(&error,
                     QueryError::Http { status, code, message }
                         if *status == reqwest::StatusCode::TOO_MANY_REQUESTS
                             && code == "query_validation_failed"
-                            && *message == QueryExecutionFail::CapacityLimit.to_string()
+                            && message == &QueryExecutionFail::CapacityLimit.to_string()
                 ) =>
             {
-                let wake = tokio::time::Instant::now() + Duration::from_secs(1);
+                let wake = Instant::now() + Duration::from_secs(1);
+                // A request cannot begin at the deadline. Preserve the actual
+                // refusal immediately if another full interval will not fit.
                 if wake >= deadline {
                     return Err(error.into());
                 }
+                last = Some(error);
                 tokio::time::sleep_until(wake).await;
             }
-            result => return Ok(result?),
+            Ok(Err(error)) => return Err(error.into()),
+            Ok(Ok(_)) | Err(_) => break,
         }
     }
+    const EXHAUSTED: &str = "fee definition read deadline elapsed";
+    Err(match last {
+        Some(error) => eyre::Report::from(error).wrap_err(EXHAUSTED),
+        None => eyre!(EXHAUSTED),
+    })
 }
 
 pub async fn audit(root: &Root, height: u64, deadline: tokio::time::Instant) -> Result<FeeCut> {
@@ -556,37 +563,98 @@ mod definition_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn stalled_or_late_retry_cannot_replace_the_original_refusal() {
+        for stalled in [true, false] {
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            let mut attempts = 0;
+            let error = tokio::time::timeout_at(
+                deadline,
+                read_definition_until(deadline, || {
+                    attempts += 1;
+                    let first = attempts == 1;
+                    async move {
+                        if first {
+                            return Err(capacity());
+                        }
+                        if stalled {
+                            std::future::pending::<()>().await;
+                        }
+                        tokio::time::sleep_until(deadline).await;
+                        Ok(())
+                    }
+                }),
+            )
+            .await
+            .expect("inner read keeps the original refusal")
+            .unwrap_err();
+            assert_eq!(attempts, 2);
+            assert_eq!(Instant::now(), deadline);
+            assert_eq!(
+                error.downcast_ref::<QueryError>().unwrap().to_string(),
+                capacity().to_string()
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_fee_read_never_dispatches() {
+        let mut dispatched = false;
+        let result = read_definition_until(Instant::now(), || {
+            dispatched = true;
+            ready(Ok(()))
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(!dispatched);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn other_refusals_and_untyped_capacity_text_are_terminal() {
-        let busy = QueryExecutionFail::CapacityLimit.to_string();
-        for error in [
-            QueryError::Http {
-                status: StatusCode::FORBIDDEN,
-                code: "query_validation_failed".into(),
-                message: busy.clone(),
-            },
-            QueryError::Http {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                code: "proof_rate_limited".into(),
-                message: busy,
-            },
-            QueryError::Http {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                code: "query_validation_failed".into(),
-                message: "permanent validation failure".into(),
-            },
-            QueryError::Other(eyre!(capacity().to_string())),
-        ] {
-            let start = Instant::now();
-            let mut once = Some(error);
-            let result = read_definition_until(start + Duration::from_secs(2), || {
-                ready(Err::<(), _>(
-                    once.take().expect("terminal refusal was retried"),
-                ))
-            })
-            .await;
-            assert!(result.is_err());
-            assert!(once.is_none());
-            assert_eq!(start.elapsed(), Duration::ZERO);
+        for after_capacity in [false, true] {
+            let busy = QueryExecutionFail::CapacityLimit.to_string();
+            for error in [
+                QueryError::Http {
+                    status: StatusCode::UNAUTHORIZED,
+                    code: "query_validation_failed".into(),
+                    message: busy.clone(),
+                },
+                QueryError::Http {
+                    status: StatusCode::FORBIDDEN,
+                    code: "query_validation_failed".into(),
+                    message: busy.clone(),
+                },
+                QueryError::Http {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    code: "proof_rate_limited".into(),
+                    message: busy,
+                },
+                QueryError::Http {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    code: "query_validation_failed".into(),
+                    message: "permanent validation failure".into(),
+                },
+                QueryError::Other(eyre!(capacity().to_string())),
+            ] {
+                let expected = error.to_string();
+                let mut errors = after_capacity.then(capacity).into_iter().chain([error]);
+                let start = Instant::now();
+                let error = read_definition_until(start + Duration::from_secs(2), || {
+                    ready(Err::<(), _>(
+                        errors.next().expect("terminal refusal was retried"),
+                    ))
+                })
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<QueryError>().unwrap().to_string(),
+                    expected
+                );
+                assert!(errors.next().is_none());
+                assert_eq!(
+                    start.elapsed(),
+                    Duration::from_secs(u64::from(after_capacity))
+                );
+            }
         }
     }
 }

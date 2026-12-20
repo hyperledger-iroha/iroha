@@ -91100,7 +91100,7 @@
               "application/x-norito": {
                 "schema": {
                   "format": "binary",
-                  "maxLength": 262144,
+                  "maxLength": 1048576,
                   "minLength": 1,
                   "type": "string"
                 }
@@ -91276,7 +91276,7 @@
         "tags": [
           "Contracts"
         ],
-        "x-iroha-max-response-bytes": 262144,
+        "x-iroha-max-response-bytes": 1048576,
         "x-iroha-route-auth": {
           "admission": "authenticated_account",
           "authentication": "canonical_account_signature",
@@ -91394,7 +91394,7 @@
               "application/x-norito": {
                 "schema": {
                   "format": "binary",
-                  "maxLength": 1327104,
+                  "maxLength": 2113536,
                   "minLength": 1,
                   "type": "string"
                 }
@@ -91570,7 +91570,7 @@
         "tags": [
           "Contracts"
         ],
-        "x-iroha-max-response-bytes": 1327104,
+        "x-iroha-max-response-bytes": 2113536,
         "x-iroha-route-auth": {
           "admission": "authenticated_account",
           "authentication": "canonical_account_signature",
@@ -91994,7 +91994,7 @@
               "application/x-norito": {
                 "schema": {
                   "format": "binary",
-                  "maxLength": 262144,
+                  "maxLength": 1048576,
                   "minLength": 1,
                   "type": "string"
                 }
@@ -92170,7 +92170,7 @@
         "tags": [
           "Contracts"
         ],
-        "x-iroha-max-response-bytes": 262144,
+        "x-iroha-max-response-bytes": 1048576,
         "x-iroha-route-auth": {
           "admission": "authenticated_account",
           "authentication": "canonical_account_signature",

@@ -95,8 +95,8 @@ final class KagemushaWalletEnrollmentV1Tests: XCTestCase {
   }
   func testSessionTransportAllowsEmptyProofWithoutWeakeningTokenOrRootBounds() throws {
     let token = Data(repeating: 1, count: 16_384), root = Data(repeating: 2, count: 16_384)
-    let bpng = try KagemushaWalletEnrollmentSessionOriginalsV1(accessToken: token, dpopProof: Data(), attestationRootDER: root)
-    XCTAssertEqual(bpng.originals, [token, Data(), root])
+    let boi = try KagemushaWalletEnrollmentSessionOriginalsV1(accessToken: token, dpopProof: Data(), attestationRootDER: root)
+    XCTAssertEqual(boi.originals, [token, Data(), root])
     let proof = Data(repeating: 3, count: 4096)
     XCTAssertEqual(try KagemushaWalletEnrollmentSessionOriginalsV1(accessToken: token, dpopProof: proof, attestationRootDER: root).originals[1], proof)
     for values in [[Data(),Data(),root],[token,Data(),Data()],[token + Data([1]),Data(),root],[token,proof + Data([1]),root],[token,Data(),root + Data([1])]] {

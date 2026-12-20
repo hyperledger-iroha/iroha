@@ -383,10 +383,35 @@ struct CompletedRootScopeRead {
     scope: Option<SumeragiRootScope>,
 }
 
+/// An admission can retain one completed metadata read between fee quotes.
+/// No quote, balance, policy decision or refusal survives its original call.
+#[derive(Default)]
+pub(crate) struct IngressFeeReads(Option<CompletedRootScopeRead>);
+
+impl IngressFeeReads {
+    /// Each quote keeps its ordinary read scope. Only an unmetered quote may
+    /// import a prior completion or export its own to the next input.
+    pub(crate) fn quote<R>(&mut self, operation: impl FnOnce() -> R) -> R {
+        if !norito::core::unmetered_encode_root() {
+            return with_reused_root_scope_reads(RootScopeReadScope::FeeQuote, operation);
+        }
+        with_root_scope_reads(
+            RootScopeReadScope::IngressQuote { first: true },
+            &mut self.0,
+            operation,
+        )
+    }
+}
+
 /// The operation that owns a completed metadata decode.
 pub(crate) enum RootScopeReadScope {
     /// Reuse the completed decode across the policy steps of this single fee quote.
     FeeQuote,
+    /// A batch quote can use a prior completion only on an unmetered first read.
+    IngressQuote {
+        /// Whether the quote has yet to attempt its first metadata read.
+        first: bool,
+    },
     /// Share unmetered reads across ordered block inputs. A scoped read still pays its charges.
     NetworkExecution,
 }
@@ -415,6 +440,14 @@ pub(crate) fn with_reused_root_scope_reads<R>(
     scope: RootScopeReadScope,
     operation: impl FnOnce() -> R,
 ) -> R {
+    with_root_scope_reads(scope, &mut None, operation)
+}
+
+fn with_root_scope_reads<R>(
+    scope: RootScopeReadScope,
+    completed: &mut Option<CompletedRootScopeRead>,
+    operation: impl FnOnce() -> R,
+) -> R {
     struct RestoreOuterScope(Option<RootScopeReads>);
     impl Drop for RestoreOuterScope {
         fn drop(&mut self) {
@@ -424,10 +457,21 @@ pub(crate) fn with_reused_root_scope_reads<R>(
         }
     }
     let outer = ROOT_SCOPE_READS.with(|reads| {
-        core::mem::replace(&mut *reads.borrow_mut(), RootScopeReads::Reuse(scope, None))
+        core::mem::replace(
+            &mut *reads.borrow_mut(),
+            RootScopeReads::Reuse(scope, completed.take()),
+        )
     });
     let _restore = RestoreOuterScope(Some(outer));
-    operation()
+    let result = operation();
+    ROOT_SCOPE_READS.with(|reads| {
+        if let RootScopeReads::Reuse(RootScopeReadScope::IngressQuote { .. }, latest) =
+            &mut *reads.borrow_mut()
+        {
+            *completed = latest.take();
+        }
+    });
+    result
 }
 
 /// Return the reused decode of `payload` inside a reuse scope, otherwise run `decode`.
@@ -436,21 +480,40 @@ fn reuse_or_decode_root_scope(
     payload: &Json,
     decode: impl FnOnce() -> Result<Option<SumeragiRootScope>, norito::json::Error>,
 ) -> Result<Option<SumeragiRootScope>, norito::json::Error> {
-    let (remember, reused) = ROOT_SCOPE_READS.with(|reads| match &*reads.borrow() {
-        RootScopeReads::Decode => (false, None),
-        RootScopeReads::Reuse(RootScopeReadScope::NetworkExecution, _)
-            if norito::core::decode_limits_active()
-                || norito::core::encode_work_accounting_active() =>
+    let (remember, reused) = ROOT_SCOPE_READS.with(|reads| {
+        let mut reads = reads.borrow_mut();
+        if let RootScopeReads::Reuse(
+            scope @ RootScopeReadScope::IngressQuote { first: true },
+            latest,
+        ) = &mut *reads
         {
-            (false, None)
+            if norito::core::unmetered_encode_root() {
+                *scope = RootScopeReadScope::IngressQuote { first: false };
+            } else {
+                // A meter installed after quote entry must see the initial
+                // decode. Retain only the usual reuse within this one quote.
+                *latest = None;
+                *scope = RootScopeReadScope::FeeQuote;
+            }
         }
-        RootScopeReads::Reuse(_, latest) => (
-            true,
-            latest
-                .as_ref()
-                .filter(|read| read.payload.ptr_eq(payload) || read.payload.get() == payload.get())
-                .map(|read| read.scope),
-        ),
+        match &*reads {
+            RootScopeReads::Decode => (false, None),
+            RootScopeReads::Reuse(RootScopeReadScope::NetworkExecution, _)
+                if norito::core::decode_limits_active()
+                    || norito::core::encode_work_accounting_active() =>
+            {
+                (false, None)
+            }
+            RootScopeReads::Reuse(_, latest) => (
+                true,
+                latest
+                    .as_ref()
+                    .filter(|read| {
+                        read.payload.ptr_eq(payload) || read.payload.get() == payload.get()
+                    })
+                    .map(|read| read.scope),
+            ),
+        }
     });
     if let Some(scope) = reused {
         return Ok(scope);
@@ -1138,6 +1201,87 @@ mod tests {
             refused_read(&global_view).is_err(),
             "the reuse scope ends with its operation"
         );
+    }
+
+    #[test]
+    fn ingress_fee_reads_carry_only_completed_byte_identical_metadata_between_quotes() {
+        let payload = Json::new("original");
+        let equal = Json::new("original");
+        let changed = Json::new("replacement");
+        let global = Some(SumeragiRootScope::Global);
+        let hit = || panic!("re-decoded the completed root scope");
+        let mut reads = IngressFeeReads::default();
+        assert_eq!(
+            reads.quote(|| reuse_or_decode_root_scope(&payload, || Ok(global)).unwrap()),
+            global
+        );
+        for exact in [&payload, &equal] {
+            assert_eq!(
+                reads.quote(|| reuse_or_decode_root_scope(exact, hit).unwrap()),
+                global
+            );
+        }
+        assert_eq!(
+            reads.quote(|| reuse_or_decode_root_scope(&changed, || Ok(None)).unwrap()),
+            None
+        );
+        assert_eq!(
+            reads.quote(|| reuse_or_decode_root_scope(&changed, hit).unwrap()),
+            None
+        );
+        assert_eq!(
+            reads.quote(|| reuse_or_decode_root_scope(&payload, || Ok(global)).unwrap()),
+            global
+        );
+        // A fresh admission cannot inherit the earlier admission's successful decode.
+        let mut fresh = IngressFeeReads::default();
+        assert!(
+            fresh
+                .quote(|| reuse_or_decode_root_scope(&payload, || {
+                    norito::json::from_str::<ConsensusHandshakeMetadata>("invalid")
+                        .map(|metadata| Some(metadata.sumeragi_context.root_scope))
+                }))
+                .is_err()
+        );
+        assert_eq!(
+            fresh.quote(|| reuse_or_decode_root_scope(&payload, || Ok(global)).unwrap()),
+            global
+        );
+    }
+
+    #[test]
+    fn ingress_fee_reads_preserve_metered_first_reads_and_restore_after_unwind() {
+        let world = test_support::world(SumeragiRootScope::Global);
+        let view = world.view();
+        let global = Some(SumeragiRootScope::Global);
+        let mut reads = IngressFeeReads::default();
+        let refusing = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        let read = || read_routing_root_scope(&view);
+        assert_eq!(reads.quote(read).unwrap(), global);
+        assert!(norito::with_decode_limits_scope(refusing, || reads.quote(read)).is_err());
+        assert!(
+            reads
+                .quote(|| norito::with_decode_limits_scope(refusing, read))
+                .is_err()
+        );
+        assert_eq!(reads.quote(read).unwrap(), global);
+        let outer = Json::new("outer");
+        with_reused_root_scope_reads(RootScopeReadScope::NetworkExecution, || {
+            reuse_or_decode_root_scope(&outer, || Ok(global)).unwrap();
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reads.quote(|| {
+                    assert_eq!(read().unwrap(), global);
+                    panic!("abandoned quote");
+                });
+            }));
+            assert!(failed.is_err());
+            assert!(reads.0.is_none());
+            assert_eq!(
+                reuse_or_decode_root_scope(&outer, || panic!("lost the outer scope")).unwrap(),
+                global
+            );
+        });
+        assert!(norito::with_decode_limits_scope(refusing, read).is_err());
     }
 
     #[test]

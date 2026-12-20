@@ -29,6 +29,14 @@
 //!   and that signed nothing at (4, 1) yet crashes. Neither leads the next view. Each restarts
 //!   300 ms later.
 //! - `G-happy`, n = 4: no faults.
+//! - `H-store-tail-loss`, n = 4: a replica restarts with its record of height 3 above a block
+//!   store that lost its last block, another with its locked record of height 6 likewise (R5),
+//!   a third with its locked record of height 9 one above an intact store (R4).
+//! - `I-store-behind-record`, n = 4: a replica restarts with its record of height 6 above a
+//!   store that lost two blocks (R6), and catches up by block sync.
+//! - `J-record-tampered`, n = 4: one restart as in `H` whose record has one retained
+//!   certificate or signature altered (by seed: the parent CommitQC under R5, the lock under R5,
+//!   the lock under R4, the Prepare signature under R5); the replica halts.
 //!
 //! The example's network adversary (drops, rewrites, replays) acts at the honest replicas' ingress
 //! and only before the scenario's heal time. Dropped messages do not appear in the traces.
@@ -95,7 +103,7 @@ use std::{
 
 use iroha_sumeragi::{
     Core,
-    api::{Action, Event, ExecOutcome, LocalParams},
+    api::{Action, Event, ExecOutcome, HaltReason, LocalParams},
     crypto::{Signer, SigningError, Verifier},
     message::{BlockHeader, Evidence, Qc, TimeoutCert, TrafficClass, VoteKind, WireMessage},
     pacemaker,
@@ -177,6 +185,9 @@ struct Sink {
     /// Highest `(height, view)` of a round message each machine signed.
     last_signed: BTreeMap<usize, (u64, u64)>,
     crash_clock: Option<Millis>,
+    /// The record a `Tamper` crash left on each machine, for the replay's copy of a record
+    /// that Rust's `read_record` refuses at the restart.
+    tampered: BTreeMap<usize, SafetyRecord>,
 }
 
 thread_local! {
@@ -973,7 +984,10 @@ impl Host for TraceHost {
                 ),
                 _ => ("- -".to_owned(), None),
             };
-            let wide = restored.as_ref().map_or_else(
+            // A tampered record Rust refuses (R1) still reaches the replay, which must refuse
+            // it too.
+            let tampered = SINK.with(|sink| sink.borrow_mut().tampered.remove(&machine));
+            let wide = restored.as_ref().or(tampered.as_ref()).map_or_else(
                 || "-".to_owned(),
                 |r| {
                     let wide = SafetyRecord {
@@ -1115,6 +1129,26 @@ enum Moment {
     /// its next signature), every record it wrote is durable, the last with its timeout of view
     /// `v − 1`, and it has signed nothing at `(h, v)`.
     AfterTc,
+    /// Its record of height `h` is durable, its block store ends at `h − 1`, and the crash
+    /// then drops the last `k` blocks of that store (Kura tail loss): with `k = 1` the record is
+    /// at `tip + 2` and the restart recommits `h − 1` from the record's parent (R5); with
+    /// `k ≥ 2` the record is above that and the key abstains below `h` (R6).
+    NewHeight(usize, Tamper),
+    /// As `NewHeight`, once the record of height `h` also holds the lock of `h` (the replica's
+    /// Commit vote is durable).
+    Locked(usize, Tamper),
+}
+
+/// The alteration of the durable record a `NewHeight` or `Locked` crash makes before the restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tamper {
+    None,
+    /// One byte of the parent CommitQC's aggregate signature.
+    ParentAggregate,
+    /// One byte of the lock's aggregate signature.
+    LockAggregate,
+    /// One byte of the retained Prepare signature.
+    PrepareSignature,
 }
 
 /// Crashes the first honest replica that reaches the next `(height, moment)` and restarts it
@@ -1177,7 +1211,15 @@ fn poll(ctl: &RefCell<Controller>, w: &mut World) {
                 rec.and_then(|rec| rec.record.clone()),
             )
         });
+        let stored = replica.store.last().map(|(_, qc)| qc.height);
         let due = match moment {
+            Moment::NewHeight(..) => durable.is_some() && stored == Some(height - 1),
+            Moment::Locked(_, change) => {
+                durable.is_some_and(|d| {
+                    d.lock.is_some()
+                        && (change != Tamper::PrepareSignature || d.prepare_signature.is_some())
+                }) && stored == Some(height - 1)
+            }
             Moment::AfterTimeout => {
                 durable
                     .and_then(|d| d.timeout.as_ref())
@@ -1209,7 +1251,73 @@ fn poll(ctl: &RefCell<Controller>, w: &mut World) {
         let local = w.machines[m].clock.local(w.now);
         SINK.with(|sink| sink.borrow_mut().crash_clock = Some(local));
         w.crash(m);
+        let (lost, tamper) = match moment {
+            Moment::NewHeight(lost, tamper) | Moment::Locked(lost, tamper) => (lost, tamper),
+            _ => (0, Tamper::None),
+        };
+        if let Some(r) = w.replica_of(m, 0) {
+            if lost > 0 {
+                let store = &mut w.replicas[r].store;
+                store.truncate(store.len().saturating_sub(lost));
+                ctl.log
+                    .push(format!("truncate m{m} by {lost} to {}", store.len()));
+            }
+            if tamper != Tamper::None {
+                if !tamper_record(w, r, tamper) {
+                    return w.fail(format!("missing {tamper:?} on machine {m}"));
+                }
+                // The victim is selected at the injection point. Only this machine may
+                // halt, and the simulator must observe the exact refusal on restart.
+                w.checks.may_halt = vec![m];
+                let expected = if tamper == Tamper::PrepareSignature {
+                    HaltReason::SafetyRecordCorrupt
+                } else {
+                    HaltReason::SafetyRecordInconsistent
+                };
+                w.checks.required_halt = Some((m, 0, expected));
+                ctl.log.push(format!("tamper m{m} {tamper:?}"));
+            }
+        }
     }
+}
+
+/// Flip one byte of the field `tamper` names in replica `r`'s durable record and re-encode it
+/// as the replica would have written it; `false` if the record has no such field.
+fn tamper_record(w: &mut World, r: usize, tamper: Tamper) -> bool {
+    let Some(key) = w.replicas[r].keys.first().cloned() else {
+        return false;
+    };
+    let Some(durable) = w.replicas[r].records.get(&key) else {
+        return false;
+    };
+    let mut record = durable.record.clone();
+    let altered = match tamper {
+        Tamper::None => false,
+        Tamper::ParentAggregate => record
+            .parent_commit_qc
+            .as_mut()
+            .map(|qc| qc.agg_sig.0[47] ^= 1)
+            .is_some(),
+        Tamper::LockAggregate => record
+            .lock
+            .as_mut()
+            .map(|qc| qc.agg_sig.0[47] ^= 1)
+            .is_some(),
+        Tamper::PrepareSignature => record
+            .prepare_signature
+            .as_mut()
+            .map(|sig| sig.0[47] ^= 1)
+            .is_some(),
+    };
+    if altered {
+        let bytes = record.encode(&w.hasher).expect("encode a tampered record");
+        let m = w.replicas[r].machine;
+        SINK.with(|sink| sink.borrow_mut().tampered.insert(m, record.clone()));
+        let durable = w.replicas[r].records.get_mut(&key).expect("present above");
+        durable.record = record;
+        durable.bytes = bytes;
+    }
+    altered
 }
 
 /// One scenario run with its example-level adversary and crash controller.
@@ -1298,8 +1406,14 @@ fn scenario_f(seed: u64) -> Run {
     let mut sc = Scenario::base("F-crash-in-view-change", seed, 4);
     sc.heal_at = 22_000;
     sc.duration = 30_000;
+    let mut run = controlled(sc, 'F', &[(2, Moment::AfterTimeout), (4, Moment::AfterTc)]);
+    run.adversary.drop = vec![(2, 0), (4, 0)];
+    run
+}
+
+fn controlled(mut sc: Scenario, letter: char, steps: &[(u64, Moment)]) -> Run {
     let controller = Rc::new(RefCell::new(Controller {
-        steps: VecDeque::from([(2, Moment::AfterTimeout), (4, Moment::AfterTc)]),
+        steps: steps.iter().copied().collect(),
         down: 300,
         restart: None,
         log: Vec::new(),
@@ -1311,10 +1425,56 @@ fn scenario_f(seed: u64) -> Run {
             .push((t, Fault::Custom(Box::new(move |w| poll(&ctl, w)))));
         t += 2;
     }
-    let mut run = Run::new('F', sc);
-    run.adversary.drop = vec![(2, 0), (4, 0)];
+    let mut run = Run::new(letter, sc);
     run.controller = Some(controller);
     run
+}
+
+/// `H-store-tail-loss`, n = 4: a replica crashes once its record of height 3 is durable and
+/// loses its last block, another once its record of height 6 holds a lock (R5: the restart
+/// verifies the record's certificates, recommits the lost height from the record's parent and
+/// resumes the record's height); a third crashes once its record of height 9 holds a lock and
+/// keeps its store (R4).
+fn scenario_h(seed: u64) -> Run {
+    tail_loss(
+        Scenario::base("H-store-tail-loss", seed, 4),
+        'H',
+        &[
+            (3, Moment::NewHeight(1, Tamper::None)),
+            (6, Moment::Locked(1, Tamper::None)),
+            (9, Moment::Locked(0, Tamper::None)),
+        ],
+    )
+}
+
+/// `J-record-tampered`, n = 4: one restart of `H` with an altered record, which the replica
+/// must refuse (it halts): by `seed % 4`, the parent CommitQC under R5, the lock under R5, the
+/// lock under R4, or the retained Prepare signature under R5.
+fn scenario_j(seed: u64) -> Run {
+    let step = match seed % 4 {
+        1 => (3, Moment::NewHeight(1, Tamper::ParentAggregate)),
+        2 => (6, Moment::Locked(1, Tamper::LockAggregate)),
+        3 => (5, Moment::Locked(0, Tamper::LockAggregate)),
+        _ => (4, Moment::Locked(1, Tamper::PrepareSignature)),
+    };
+    tail_loss(Scenario::base("J-record-tampered", seed, 4), 'J', &[step])
+}
+
+/// `I-store-behind-record`, n = 4: a replica crashes once its record of height 6 is durable
+/// and loses its last two blocks (R6: it abstains below height 6 until block sync brings its
+/// store back, then resumes height 6 from the record).
+fn scenario_i(seed: u64) -> Run {
+    tail_loss(
+        Scenario::base("I-store-behind-record", seed, 4),
+        'I',
+        &[(6, Moment::NewHeight(2, Tamper::None))],
+    )
+}
+
+fn tail_loss(mut sc: Scenario, letter: char, steps: &[(u64, Moment)]) -> Run {
+    sc.heal_at = 24_000;
+    sc.duration = 40_000;
+    controlled(sc, letter, steps)
 }
 
 fn scenario_g(seed: u64) -> Run {
@@ -1332,7 +1492,57 @@ fn runs(seed: u64) -> Vec<Run> {
         scenario_e(seed),
         scenario_f(seed),
         scenario_g(seed),
+        scenario_h(seed),
+        scenario_i(seed),
+        scenario_j(seed),
     ]
+}
+
+fn setup_trace(sc: &mut Scenario, adversary: &Adversary) {
+    let honest: Vec<usize> = (0..sc.n).filter(|m| !sc.is_byz(*m)).collect();
+    SINK.with(|sink| {
+        let mut sink = sink.borrow_mut();
+        *sink = Sink::default();
+        for &m in &honest {
+            let clock = sc.clocks.get(m).copied().unwrap_or_default();
+            let adversary = Adversary {
+                until: clock.local(sc.heal_at),
+                ..(*adversary).clone()
+            };
+            let rec = Recorder::new(m, adversary);
+            sink.recorders.insert(m, Rc::new(RefCell::new(rec)));
+        }
+    });
+    sc.host = trace_host;
+}
+
+#[test]
+fn restart_traces_inject_each_planned_loss_and_check_the_selected_victim() {
+    for run in [
+        scenario_h(1),
+        scenario_i(1),
+        scenario_j(1),
+        scenario_j(2),
+        scenario_j(3),
+        scenario_j(4),
+    ] {
+        let Run {
+            letter,
+            mut sc,
+            adversary,
+            controller,
+        } = run;
+        setup_trace(&mut sc, &adversary);
+        let world = sim::run(sc).unwrap_or_else(|report| panic!("{report}"));
+        let controller = controller.expect("scripted crash");
+        let ctl = controller.borrow();
+        assert!(
+            ctl.steps.is_empty() && ctl.restart.is_none(),
+            "{letter}: {:?}",
+            ctl.log
+        );
+        assert_eq!(world.checks.required_halt.is_some(), letter == 'J');
+    }
 }
 
 fn main() {
@@ -1340,7 +1550,7 @@ fn main() {
     let dir = PathBuf::from(args.next().expect("output directory"));
     let seeds: u64 = args.next().map_or(1, |s| s.parse().expect("seed count"));
     let first: u64 = args.next().map_or(1, |s| s.parse().expect("first seed"));
-    let only: String = args.next().unwrap_or_else(|| "ABCDEFG".to_owned());
+    let only: String = args.next().unwrap_or_else(|| "ABCDEFGHIJ".to_owned());
     fs::create_dir_all(&dir).expect("create output directory");
     for seed in first..first + seeds {
         for run in runs(seed) {
@@ -1353,21 +1563,7 @@ fn main() {
                 controller,
                 ..
             } = run;
-            let honest: Vec<usize> = (0..sc.n).filter(|m| !sc.is_byz(*m)).collect();
-            SINK.with(|sink| {
-                let mut sink = sink.borrow_mut();
-                *sink = Sink::default();
-                for &m in &honest {
-                    let clock = sc.clocks.get(m).copied().unwrap_or_default();
-                    let adversary = Adversary {
-                        until: clock.local(sc.heal_at),
-                        ..adversary.clone()
-                    };
-                    let rec = Recorder::new(m, adversary);
-                    sink.recorders.insert(m, Rc::new(RefCell::new(rec)));
-                }
-            });
-            sc.host = trace_host;
+            setup_trace(&mut sc, &adversary);
             let (name, n) = (sc.name.clone(), sc.n);
             let verdict = match sim::run(sc) {
                 Ok(_) => "ok".to_owned(),

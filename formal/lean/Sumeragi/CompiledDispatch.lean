@@ -30,7 +30,8 @@ theorem handle_eq (tag : EventTag) (stopped : Bool) :
 theorem finish_eq (atEntry afterSync : Bool) :
     finish atEntry afterSync =
       [.observe] ++ (if atEntry then [] else [.processSync,.requestSync]) ++
-      [.observe] ++ (if afterSync then [] else [.requestProposal,.driveControl]) := by
+      [.observe] ++ (if afterSync then [] else [.requestProposal,.driveControl]) ++
+      [.retirePrepareReplay] := by
   cases atEntry <;> cases afterSync <;> rfl
 
 /-- Handlers can change the halt state. Read the second guard from the state
@@ -46,7 +47,8 @@ def maintained {σ : Type} (stopped : σ → Bool) (call : Maintenance → σ �
 theorem maintained_eq {σ} (stopped : σ → Bool) (call : Maintenance → σ → σ) (s : σ) :
     let synced := if stopped s then s else call .requestSync (call .processSync s)
     (maintained stopped call s).2 =
-      if stopped synced then synced else call .driveControl (call .requestProposal synced) := by
+      call .retirePrepareReplay
+        (if stopped synced then synced else call .driveControl (call .requestProposal synced)) := by
   cases a : stopped s with
   | true => simp [maintained,a,finish]
   | false =>
@@ -72,7 +74,7 @@ theorem repeatHalt (first next : ρ) (wrap : ρ → α) (pending : List α) :
 
 /-- An irreversible worker report records its own height exactly once.
 The post-handler guard suppresses sync, proposal and control work on that
-return. All subsequent events enter the halted serving path. -/
+return. Replay cleanup still runs. All subsequent events enter the halted serving path. -/
 theorem terminalReturn (fault : Failure) (height : UInt64) (pending : List α)
     (wrap : Failure × UInt64 → α) (later : EventTag) :
     let tag : EventTag := match fault with
@@ -81,7 +83,7 @@ theorem terminalReturn (fault : Failure) (height : UInt64) (pending : List α)
     let stopped := record wrap (fault,height) ⟨none,pending⟩
     handle tag false = [.clock,.observe,.reject fault 0,.finish,.take] ∧
     stopped.reason = some (fault,height) ∧ stopped.pending = pending ++ [wrap (fault,height)] ∧
-    finish stopped.reason.isSome stopped.reason.isSome = [.observe,.observe] ∧
+    finish stopped.reason.isSome stopped.reason.isSome = [.observe,.observe,.retirePrepareReplay] ∧
     handle later stopped.reason.isSome = [.clock,.observe,.serve,.take] := by
   cases fault <;> simp [handle_eq,dispatch,firstHalt,finish]
 

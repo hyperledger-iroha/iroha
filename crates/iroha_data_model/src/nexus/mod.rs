@@ -3283,7 +3283,7 @@ mod tests {
         }
     }
     /// The fresh Taira layout: three public universal lanes, restricted dpn (3), is2 (4),
-    /// cbsi (6) and is (7), and public bpng (5), one dataspace per participant lane.
+    /// cbsi (6) and is (7), and the public data space (5), one data space per participant lane.
     fn taira_reset_catalog_lanes() -> Vec<LaneConfig> {
         let dataspace = |seed: u64| DataSpaceId::new(0x7a1a_0000_0000_0000 | seed);
         let mut lanes = vec![
@@ -3299,7 +3299,7 @@ mod tests {
         for (id, alias, visibility) in [
             (3, "dpn", LaneVisibility::Restricted),
             (4, "is2", LaneVisibility::Restricted),
-            (5, "bpng", LaneVisibility::Public),
+            (5, "public", LaneVisibility::Public),
             (6, "cbsi", LaneVisibility::Restricted),
             (7, "is", LaneVisibility::Restricted),
         ] {
@@ -3353,7 +3353,7 @@ mod tests {
         let addition = LaneLifecyclePlan {
             additions: vec![visibility_lane(
                 8,
-                "bpng-restricted",
+                "public-restricted",
                 catalog.lanes()[5].dataspace_id,
                 LaneVisibility::Restricted,
             )],
@@ -3366,7 +3366,7 @@ mod tests {
         let same_class = LaneLifecyclePlan {
             additions: vec![visibility_lane(
                 8,
-                "bpng-second",
+                "public-second",
                 catalog.lanes()[5].dataspace_id,
                 LaneVisibility::Public,
             )],

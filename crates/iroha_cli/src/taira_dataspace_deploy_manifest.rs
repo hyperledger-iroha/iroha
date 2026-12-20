@@ -161,6 +161,7 @@ pub(super) fn test_trust() -> finality::TrustV1 {
     let (block, key) = crate::deployment_genesis_fixture::deployment_lane_genesis_fixture();
     let validators = iroha_genesis::signed_genesis_validator_pops(&block).unwrap();
     finality::TrustV1 {
+        parent_tls: None,
         chain: "fc56984b-2be7-431d-840e-21514d1883f0".into(),
         account_chain_discriminant: 369,
         genesis_public_key: key.public_key().clone(),

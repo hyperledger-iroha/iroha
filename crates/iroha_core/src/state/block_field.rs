@@ -126,6 +126,9 @@ enum Phase<B, P, C, F, R, S, T, U> {
 /// Freezing retains the original private generations in this same inline field;
 /// it creates no view, wrapper allocation or substitute execution authority.
 /// Its enclosing original shell must cover this complete type before execution.
+// Every child borrow checks release and execution phase. Keep them together
+// ahead of the much larger publication and resumption cleanup slots.
+#[repr(C)]
 pub struct BlockField<
     B,
     P = <B as OriginalPublicationBlock>::Publication,
@@ -150,8 +153,8 @@ pub struct BlockField<
     S: mv::BlockSuspension<Block = B, Suspended = T>,
     U: mv::BlockResumption<Block = B, Suspended = T>,
 {
-    phase: Option<Phase<B, P, C, F, R, S, T, U>>,
     released: bool,
+    phase: Option<Phase<B, P, C, F, R, S, T, U>>,
     // Normal recovery restores Frozen above while retaining the actual attempt
     // cleanup here until every sibling and enclosing fence has unlocked.
     retry_cleanup: Option<P>,

@@ -12,7 +12,7 @@ use crate::{
 };
 use norito::{
     Archived, DeserializePayload, Error as NoritoError, NoritoSerialize, SerializePayload,
-    json::{self, FastJsonWrite, JsonDeserialize},
+    json::{self, JsonDeserialize},
 };
 /// Nominal schema name of a V1 integer frame.
 pub const INT_SCHEMA_NAME_V1: &str = "iroha.numeric.IntValueV1";
@@ -436,49 +436,18 @@ fn validated_int_mantissa_len(value: &BigInt) -> Result<usize, NumericAbiError> 
     }
     Ok(mantissa_len)
 }
-impl FastJsonWrite for IntValueV1 {
-    fn write_json(&self, out: &mut String) {
-        json::write_json_string(&self.0.to_string(), out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        json::write_json_string_to(&self.0.to_string(), out)
-    }
-}
+crate::numeric::impl_numeric_json_writer!(IntValueV1);
 impl JsonDeserialize for IntValueV1 {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let source = parser.parse_string()?;
-        let value = source
-            .parse::<BigInt>()
-            .map_err(|error| json::Error::InvalidField {
-                field: "int".into(),
-                message: format!("invalid int `{source}`: {error}"),
-            })?;
-        if value.to_string() != source {
-            return Err(json::Error::InvalidField {
-                field: "int".into(),
-                message: format!("noncanonical int `{source}`"),
-            });
-        }
+        let value = crate::json::parse_canonical_number(&source, "int")?;
         Self::try_new(value).map_err(|error| json::Error::InvalidField {
             field: "int".into(),
             message: format!("invalid int `{source}`: {error}"),
         })
     }
 }
-impl FastJsonWrite for DecimalValueV1 {
-    fn write_json(&self, out: &mut String) {
-        self.0.write_json(out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        self.0.write_json_to(out)
-    }
-}
+crate::numeric::impl_numeric_json_writer!(DecimalValueV1);
 impl JsonDeserialize for DecimalValueV1 {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let value = Numeric::json_deserialize(parser)?;
@@ -488,17 +457,7 @@ impl JsonDeserialize for DecimalValueV1 {
         })
     }
 }
-impl FastJsonWrite for QuantityValueV1 {
-    fn write_json(&self, out: &mut String) {
-        self.0.write_json(out);
-    }
-    fn write_json_to(
-        &self,
-        out: &mut dyn json::JsonWriteSink,
-    ) -> Result<(), json::BoundedJsonError> {
-        self.0.write_json_to(out)
-    }
-}
+crate::numeric::impl_numeric_json_writer!(QuantityValueV1);
 impl JsonDeserialize for QuantityValueV1 {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         Ok(Self(Quantity::json_deserialize(parser)?))

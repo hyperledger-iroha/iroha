@@ -14,7 +14,7 @@ use iroha_model_base::metadata::Metadata;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::sorafs_network::{prepare_transaction, submit_instruction, submit_transaction};
-use eyre::{Result, ensure, eyre};
+use eyre::{Result, WrapErr, ensure, eyre};
 use integration_tests::sandbox;
 use iroha::{
     blocking::Client,
@@ -72,7 +72,7 @@ use sorafs_manifest::{
 };
 use tokio::{
     task::JoinSet,
-    time::{Instant, sleep, timeout, timeout_at},
+    time::{Instant, timeout, timeout_at},
 };
 
 const PROVIDER: ProviderId = ProviderId::new([0xB6; 32]);
@@ -243,20 +243,25 @@ fn observe(
 ) -> Result<Observation> {
     let orders = client
         .client()
-        .query_single(FindSorafsOrderbookOrders::new(None, None, None, 8))?;
+        .query_single(FindSorafsOrderbookOrders::new(None, None, None, 8))
+        .wrap_err("order list query failed")?;
     let anchor = Some(orders.finalized_cursor);
     let trades = client
         .client()
-        .query_single(FindSorafsOrderbookTrades::new(anchor, None, 8))?;
+        .query_single(FindSorafsOrderbookTrades::new(anchor, None, 8))
+        .wrap_err("trades query failed")?;
     let channels = client
         .client()
-        .query_single(FindSorafsOrderbookChannels::new(anchor, None, None, 8))?;
+        .query_single(FindSorafsOrderbookChannels::new(anchor, None, None, 8))
+        .wrap_err("channels query failed")?;
     let receipts = client
         .client()
-        .query_single(FindSorafsOrderbookReceipts::new(anchor, None, None, 8))?;
+        .query_single(FindSorafsOrderbookReceipts::new(anchor, None, None, 8))
+        .wrap_err("receipts query failed")?;
     let events = client
         .client()
-        .query_single(FindSorafsOrderbookEvents::new(anchor, None, 16))?;
+        .query_single(FindSorafsOrderbookEvents::new(anchor, None, 16))
+        .wrap_err("events query failed")?;
     ensure!(
         trades.finalized_cursor == orders.finalized_cursor
             && channels.finalized_cursor == orders.finalized_cursor
@@ -274,7 +279,8 @@ fn observe(
     );
     let parent = auditor
         .client()
-        .query_single(FindAssetEscrowById::new(orderbook_order_escrow_id(bid_id)))?;
+        .query_single(FindAssetEscrowById::new(orderbook_order_escrow_id(bid_id)))
+        .wrap_err("order escrow query failed")?;
     let child =
         channels
             .channels
@@ -284,22 +290,31 @@ fn observe(
                     orderbook_settlement_escrow_id(channel.channel_id),
                 ))
             })
-            .transpose()?;
+            .transpose()
+            .wrap_err("settlement escrow query failed")?;
     let mut balances = vec![];
     for account in [&*ALICE_ID, &*BOB_ID, treasury, manager, &parent.custody] {
-        balances.push(asset_balance(auditor, definition, account)?);
+        balances.push(
+            asset_balance(auditor, definition, account).wrap_err("account balance query failed")?,
+        );
     }
     balances.push(match child.as_ref() {
-        Some(child) => asset_balance(auditor, definition, &child.custody)?,
+        Some(child) => asset_balance(auditor, definition, &child.custody)
+            .wrap_err("custody balance query failed")?,
         None => Quantity::zero(),
     });
-    let status = client.client().query_single(FindSorafsOrderbookStatus)?;
+    let status = client
+        .client()
+        .query_single(FindSorafsOrderbookStatus)
+        .wrap_err("orderbook status query failed")?;
     let provider_owner = client
         .client()
-        .query_single(FindSorafsProviderOwner::new(PROVIDER))?;
+        .query_single(FindSorafsProviderOwner::new(PROVIDER))
+        .wrap_err("provider owner query failed")?;
     let after = client
         .client()
-        .query_single(FindSorafsOrderbookEvents::new(None, None, 16))?;
+        .query_single(FindSorafsOrderbookEvents::new(None, None, 16))
+        .wrap_err("finalized cursor recheck query failed")?;
     ensure!(
         after.finalized_cursor == orders.finalized_cursor,
         "finalized state advanced during custody observation"
@@ -318,6 +333,61 @@ fn observe(
     })
 }
 
+type OrderbookCounts = (usize, u64, u64, usize);
+
+fn check_orderbook_wait(
+    peers: [(&str, bool); 4],
+    expected: OrderbookCounts,
+    last: &[String; 4],
+    expired: bool,
+) -> Result<()> {
+    let reason = if peers.iter().any(|(_, running)| !running) {
+        "validator exited during orderbook convergence"
+    } else if expired {
+        "orderbook convergence deadline elapsed"
+    } else {
+        return Ok(());
+    };
+    let reports = peers
+        .iter()
+        .enumerate()
+        .map(|(index, (name, running))| {
+            let state = if *running { "running" } else { "exited" };
+            format!("peer {index} ({name}, {state}) {}", last[index])
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Err(eyre!(
+        "{reason}, expected (orders, book revision, receipts, events) = {expected:?}\n{reports}"
+    ))
+}
+
+#[test]
+fn orderbook_wait_reports_exits_and_deadlines_with_every_peer_observation() {
+    let mut peers = [("a", true), ("b", true), ("c", true), ("d", true)];
+    let expected = (2, 3, 1, 5);
+    let last = [
+        "height 17, counts (2, 3, 1, 5)",
+        "height 16, counts (2, 3, 0, 4)",
+        "query failed, status_state_busy",
+        "no completed observation",
+    ]
+    .map(str::to_owned);
+    check_orderbook_wait(peers, expected, &last, false).unwrap();
+    let timeout = check_orderbook_wait(peers, expected, &last, true).unwrap_err();
+    assert!(timeout.to_string().contains("deadline elapsed"));
+    peers[2].1 = false;
+    let exit = check_orderbook_wait(peers, expected, &last, false).unwrap_err();
+    assert!(exit.to_string().contains("peer 2 (c, exited)"));
+    for error in [timeout, exit] {
+        let report = error.to_string();
+        assert!(
+            report.contains("expected (orders, book revision, receipts, events) = (2, 3, 1, 5)")
+        );
+        assert!(last.iter().all(|detail| report.contains(detail.as_str())));
+    }
+}
+
 async fn converged(
     network: &Network,
     definition: &AssetDefinitionId,
@@ -325,10 +395,30 @@ async fn converged(
     manager_keys: &KeyPair,
     treasury: &AccountId,
     bid_id: [u8; 32],
-    counts: (usize, u64, u64, usize),
+    counts: OrderbookCounts,
 ) -> Result<Observation> {
+    const POLL: Duration = Duration::from_millis(100);
     let deadline = Instant::now() + DEADLINE;
+    let mut last = std::array::from_fn(|_| "no completed observation".to_owned());
+    let check = |last: &[String; 4]| {
+        let peers = std::array::from_fn(|i| {
+            let peer = &network.peers()[i];
+            (peer.mnemonic(), peer.is_running())
+        });
+        check_orderbook_wait(peers, counts, last, Instant::now() >= deadline)
+    };
+    let observed_counts = |observation: &Observation| {
+        (
+            observation.orders.orders.len(),
+            observation.status.book_revision,
+            observation.status.settlement_receipts,
+            observation.events.events.len(),
+        )
+    };
+    let mut round = 0_u64;
     loop {
+        check(&last)?;
+        round += 1;
         let mut tasks = JoinSet::new();
         for peer in 0..4 {
             let client = reader(network, peer, manager, manager_keys);
@@ -337,34 +427,47 @@ async fn converged(
             let manager = manager.clone();
             let treasury = treasury.clone();
             tasks.spawn(async move {
-                read_on_dedicated_thread(move || {
+                let result = read_on_dedicated_thread(move || {
                     observe(&client, &auditor, &definition, &manager, &treasury, bid_id)
                 })
-                .await
+                .await;
+                (peer, result)
             });
         }
         let mut observations = vec![];
-        while let Some(result) = timeout_at(deadline, tasks.join_next()).await? {
-            if let Ok(observation) = result? {
-                observations.push(observation);
+        while !tasks.is_empty() {
+            check(&last)?;
+            // Poll the child flags even while a read is outstanding. A timed-out
+            // join_next leaves the original tasks in the set, with no duplicate reads.
+            let next = (Instant::now() + POLL).min(deadline);
+            let Ok(Some(result)) = timeout_at(next, tasks.join_next()).await else {
+                continue;
+            };
+            let (peer, result) = result?;
+            match result {
+                Ok(observation) => {
+                    let actual = observed_counts(&observation);
+                    last[peer] = format!(
+                        "round {round}, height {}, counts {actual:?}",
+                        observation.orders.finalized_cursor.height
+                    );
+                    observations.push(observation);
+                }
+                // Each read in observe supplies a static context. Keep nested
+                // response bodies and transport details out of failure output.
+                Err(error) => last[peer] = format!("round {round}, {error}"),
             }
         }
+        check(&last)?;
         if observations.len() == 4
-            && observations.iter().all(|observation| {
-                observation.orders.orders.len() == counts.0
-                    && observation.status.book_revision == counts.1
-                    && observation.status.settlement_receipts == counts.2
-                    && observation.events.events.len() == counts.3
-            })
+            && observations
+                .iter()
+                .all(|row| observed_counts(row) == counts)
             && observations.windows(2).all(|pair| pair[0] == pair[1])
         {
             return Ok(observations.remove(0));
         }
-        ensure!(
-            Instant::now() < deadline,
-            "four peers did not converge to orderbook counts {counts:?}"
-        );
-        sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep_until((Instant::now() + POLL).min(deadline)).await;
     }
 }
 

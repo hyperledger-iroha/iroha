@@ -127,9 +127,10 @@ impl<'world> CheckedAssetDefinitions<'world> {
     }
 }
 
-/// Both images of one definition with a 50-byte owner, a 126-byte domain and a pending window.
-/// Quadratic cuts can need more local work. This reference sets no ledger or gas limit.
-pub(in super::super) const ASSET_DEFINITION_WORK_PER_ROW: u64 = 3984;
+/// One definition with a 126-byte domain and pending conversion window.
+/// Each image covers references, the fixed commitment owner, domain and
+/// policy indexes. Dense histories can require a larger local allowance.
+pub(in super::super) const ASSET_DEFINITION_WORK_PER_ROW: u64 = 2 * (831 + 268 + 575 + 318);
 
 /// Prepay the existing fixed sixteen UUID bytes before copying/comparing them.
 /// The callback preserves the caller's exact local refusal and never reparses an id.

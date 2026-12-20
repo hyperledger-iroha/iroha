@@ -299,6 +299,10 @@ RULES = {
                 } else { None };
                 if let Some(original) = support_refusal { return Err(original); }
                 let event = if let Some(applied) = applied {
+                    super::lifecycle_support::projected_output_support(&*wtx, &applied.selection)
+                        .map_err(|reason| crate::state::StateStorageAdmissionError::UnsupportedRuntime {
+                            height, reason: format!($output_message:literal, record.change_set.successor),
+                        },)?;
                     for (key, value) in replication_index {
                         wtx.smart_contract_state.insert(key, value);
                     }
@@ -420,6 +424,9 @@ def native_checks():
     check("sorafsInventory", "let Err(reason) = crate::smartcontracts::isi::sorafs_authority::validate_activation_inventory(&*wtx)",
           "(!n .sorafsNewlyEnabled || n .sorafsInventory)")
     parts.append("}")
+    check("redemptionTransition", """let Err(reason) = crate::kagemusha_wallet_v1::redemption::check_transition(
+        &*wtx, &applied.selection, record.change_set.effective_height)""",
+          "n .redemptionTransition")
     names.append("spartanCutover")
     check("spartanTransition", """let Err(reason) = crate::kagemusha_wallet_v1::spartan::validate_cutover(
         &current, &applied.selection, record.change_set.effective_height)
@@ -724,7 +731,7 @@ structure Observations where
   is true for Ok(None) (including no installation) and false for Ok(Some(reason)). -/
   support : Support
   native : NativeCheck → Bool
-  /-- All three fallible activated-branch World writes return successfully. -/
+  /-- The successor output check and all three fallible activated-branch World writes succeed. -/
   installs : Bool
 
 /-- Check each encoded identity before inserting its descriptor in the fresh BTreeMap. -/

@@ -372,9 +372,6 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
         "https://bokolo-bsp.soramitsu.io",
         "https://bokolo-m-selen.soramitsu.io",
         "https://bokolo-ezipei.soramitsu.io",
-        "https://bpng.soramitsu.io",
-        "https://mibank.soramitsu.io",
-        "https://explorer-bpng.soramitsu.io",
         "https://bokolo-explorer.soramitsu.io",
         "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org",
     }
@@ -407,10 +404,10 @@ def test_public_torii_cors_matches_runtime_policy_and_browser_sdk_headers() -> N
     ]
     for rejected_origin in (
         "https://not-allowed.example",
-        "https://mibank.soramitsu.io.attacker.example",
-        "https://explorer-bpng.soramitsu.io.attacker.example",
-        "http://mibank.soramitsu.io",
-        "http://explorer-bpng.soramitsu.io",
+        "https://test.soraswap.org.attacker.example",
+        "https://taira-explorer.sora.org.attacker.example",
+        "http://test.soraswap.org",
+        "http://taira-explorer.sora.org",
         # A retained content route must not confer access to Torii.
         f"https://{TEST_SITE_CID}.sorafs.taira.sora.org",
         "https://*.sorafs.taira.sora.org",
@@ -1022,8 +1019,8 @@ def test_verification_request_allowlist_covers_native_reads_and_rejects_writes()
         "GET:/v1/pipeline/transactions/status?hash=abc&scope=global",
         "GET:/v1/bridge/finality/1",
         "GET:/v1/bridge/finality/attestation/31?challenge=abc&node_id=def",
-        "GET:/v1/sns/names/dataspace/bpng",
-        "GET:/v1/sns/names/account-alias/owner@bpng",
+        "GET:/v1/sns/names/dataspace/paynet",
+        "GET:/v1/sns/names/account-alias/owner@paynet",
         "POST:/v1/pipeline/transactions/details",
         "POST:/v1/aliases/resolve", "POST:/v1/aliases/by-account",
     ]
@@ -1037,7 +1034,7 @@ def test_verification_request_allowlist_covers_native_reads_and_rejects_writes()
         "POST:/query", "GET:/v1/bridge/finality/0",
         "GET:/v1/bridge/finality/01", "GET:/v1/bridge/finality/1/extra",
         "GET:/v1/sns/names/dataspace/..",
-        "GET:/v1/sns/names/domain/unsupported", "POST:/v1/sns/names/dataspace/bpng",
+        "GET:/v1/sns/names/domain/unsupported", "POST:/v1/sns/names/dataspace/paynet",
     ]
     for request in reads:
         assert sum(bool(pattern.fullmatch(request)) for pattern in patterns) == 1, request

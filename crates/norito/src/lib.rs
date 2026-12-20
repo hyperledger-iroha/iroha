@@ -1114,7 +1114,7 @@ pub mod json {
     pub mod native {
         use super::ValueIndex;
         use core::mem;
-        use std::{collections::BTreeMap, ops::Index};
+        use std::{borrow::Cow, collections::BTreeMap, ops::Index};
         #[derive(Debug, Clone, Copy)]
         pub enum Number {
             I64(i64),
@@ -1231,9 +1231,9 @@ pub mod json {
             }
         }
         pub type Map = BTreeMap<String, Value>;
-        fn decode_pointer_segment(segment: &str) -> Option<String> {
+        fn decode_pointer_segment(segment: &str) -> Option<Cow<'_, str>> {
             if !segment.contains('~') {
-                return Some(segment.to_owned());
+                return Some(Cow::Borrowed(segment));
             }
             let mut out = String::with_capacity(segment.len());
             let mut chars = segment.chars();
@@ -1248,8 +1248,25 @@ pub mod json {
                     out.push(ch);
                 }
             }
-            Some(out)
+            Some(Cow::Owned(out))
         }
+
+        // Split before unescaping so a ~1 stays within its object key. The
+        // empty path selects the root, while "/" selects an empty key.
+        fn walk_pointer<T>(
+            mut current: T,
+            path: &str,
+            mut step: impl FnMut(T, &str) -> Option<T>,
+        ) -> Option<T> {
+            if path.is_empty() {
+                return Some(current);
+            }
+            for segment in path.strip_prefix('/')?.split('/') {
+                current = step(current, &decode_pointer_segment(segment)?)?;
+            }
+            Some(current)
+        }
+
         /// One owned native JSON value.
         ///
         /// Parsing and parse-error cleanup are iterative, but the public derived `Clone`, `Debug`,
@@ -1368,51 +1385,21 @@ pub mod json {
                     None
                 }
             }
+            /// Resolve a JSON pointer, returning `None` for an invalid or missing path.
             pub fn pointer(&self, pointer: &str) -> Option<&Value> {
-                if pointer.is_empty() {
-                    return Some(self);
-                }
-                if !pointer.starts_with('/') {
-                    return None;
-                }
-                let mut current = self;
-                for segment in pointer.split('/').skip(1) {
-                    let key = decode_pointer_segment(segment)?;
-                    match current {
-                        Value::Object(map) => {
-                            current = map.get(key.as_str())?;
-                        }
-                        Value::Array(arr) => {
-                            let idx = key.parse::<usize>().ok()?;
-                            current = arr.get(idx)?;
-                        }
-                        _ => return None,
-                    }
-                }
-                Some(current)
+                walk_pointer(self, pointer, |value, key| match value {
+                    Value::Object(map) => map.get(key),
+                    Value::Array(items) => items.get(key.parse::<usize>().ok()?),
+                    _ => None,
+                })
             }
+            /// Mutably borrow the value selected by [`Self::pointer`].
             pub fn pointer_mut(&mut self, pointer: &str) -> Option<&mut Value> {
-                if pointer.is_empty() {
-                    return Some(self);
-                }
-                if !pointer.starts_with('/') {
-                    return None;
-                }
-                let mut current = self;
-                for segment in pointer.split('/').skip(1) {
-                    let key = decode_pointer_segment(segment)?;
-                    match current {
-                        Value::Object(map) => {
-                            current = map.get_mut(key.as_str())?;
-                        }
-                        Value::Array(arr) => {
-                            let idx = key.parse::<usize>().ok()?;
-                            current = arr.get_mut(idx)?;
-                        }
-                        _ => return None,
-                    }
-                }
-                Some(current)
+                walk_pointer(self, pointer, |value, key| match value {
+                    Value::Object(map) => map.get_mut(key),
+                    Value::Array(items) => items.get_mut(key.parse::<usize>().ok()?),
+                    _ => None,
+                })
             }
             pub fn take(&mut self) -> Value {
                 mem::replace(self, Value::Null)
@@ -1507,21 +1494,13 @@ pub mod json {
         impl Index<&str> for Value {
             type Output = Value;
             fn index(&self, index: &str) -> &Self::Output {
-                if let Value::Object(map) = self {
-                    map.get(index).unwrap_or(&NULL)
-                } else {
-                    &NULL
-                }
+                self.get(index).unwrap_or(&NULL)
             }
         }
         impl Index<usize> for Value {
             type Output = Value;
             fn index(&self, idx: usize) -> &Self::Output {
-                if let Value::Array(a) = self {
-                    a.get(idx).unwrap_or(&NULL)
-                } else {
-                    &NULL
-                }
+                self.get(idx).unwrap_or(&NULL)
             }
         }
     }
@@ -1531,50 +1510,26 @@ pub mod json {
     }
     impl ValueIndex for &str {
         fn index_into<'a>(&self, value: &'a Value) -> Option<&'a Value> {
-            if let Value::Object(map) = value {
-                map.get(*self)
-            } else {
-                None
-            }
+            value.as_object()?.get(*self)
         }
         fn index_into_mut<'a>(&self, value: &'a mut Value) -> Option<&'a mut Value> {
-            if let Value::Object(map) = value {
-                map.get_mut(*self)
-            } else {
-                None
-            }
+            value.as_object_mut()?.get_mut(*self)
         }
     }
     impl ValueIndex for String {
         fn index_into<'a>(&self, value: &'a Value) -> Option<&'a Value> {
-            if let Value::Object(map) = value {
-                map.get(self.as_str())
-            } else {
-                None
-            }
+            self.as_str().index_into(value)
         }
         fn index_into_mut<'a>(&self, value: &'a mut Value) -> Option<&'a mut Value> {
-            if let Value::Object(map) = value {
-                map.get_mut(self.as_str())
-            } else {
-                None
-            }
+            self.as_str().index_into_mut(value)
         }
     }
     impl ValueIndex for usize {
         fn index_into<'a>(&self, value: &'a Value) -> Option<&'a Value> {
-            if let Value::Array(arr) = value {
-                arr.get(*self)
-            } else {
-                None
-            }
+            value.as_array()?.get(*self)
         }
         fn index_into_mut<'a>(&self, value: &'a mut Value) -> Option<&'a mut Value> {
-            if let Value::Array(arr) = value {
-                arr.get_mut(*self)
-            } else {
-                None
-            }
+            value.as_array_mut()?.get_mut(*self)
         }
     }
     pub type Map = native::Map;
@@ -2883,17 +2838,28 @@ pub mod json {
             assert_eq!(rendered, "\"a\\u000bb\"");
         }
         #[test]
+        fn hex_digits_accept_only_ascii_hexadecimal_bytes() {
+            for byte in 0..=u8::MAX {
+                assert_eq!(
+                    hex_digit(byte).map(u32::from),
+                    char::from(byte).to_digit(16)
+                );
+            }
+        }
+        #[test]
         fn unicode_escapes_preserve_write_boundaries_and_error_positions() {
             let input = r#""A\u0062\uD83D\uDE80\u0000Z""#;
             let mut parser = Parser::new(input);
             let chunks = parser
-                .parse_string_with_output(
-                    |_| Ok(Vec::new()),
-                    |chunks, offset, bytes| {
-                        chunks.push((offset, bytes.to_vec()));
-                        Ok::<_, Error>(())
-                    },
-                )
+                .read_string(|text| {
+                    text.write(
+                        |_| Ok(Vec::new()),
+                        |chunks, offset, bytes| {
+                            chunks.push((offset, bytes.to_vec()));
+                            Ok::<_, Error>(())
+                        },
+                    )
+                })
                 .unwrap();
             assert_eq!(
                 chunks,
@@ -3438,12 +3404,16 @@ pub mod json {
                 self.bump();
                 return Ok(false);
             }
+            Err(self.err_expected_separator_or_end(end))
+        }
+        #[cold]
+        fn err_expected_separator_or_end(&self, end: u8) -> Error {
             let (byte, line, col) = self.pos_meta(self.i);
-            Err(if end == b']' {
+            if end == b']' {
                 Error::ExpectedCommaOrArrayEnd { byte, line, col }
             } else {
                 Error::ExpectedCommaOrObjectEnd { byte, line, col }
-            })
+            }
         }
         /// Parse a JSON `null` token.
         pub fn parse_null(&mut self) -> Result<(), Error> {
@@ -3531,10 +3501,7 @@ pub mod json {
                 match self.bump() {
                     Some(b',') => continue,
                     Some(b']') => break,
-                    _ => {
-                        let (byte, line, col) = self.pos_meta(self.i);
-                        return Err(Error::ExpectedCommaOrArrayEnd { byte, line, col }.into());
-                    }
+                    _ => return Err(self.err_expected_separator_or_end(b']').into()),
                 }
             }
             Ok(out)
@@ -3570,6 +3537,10 @@ pub mod json {
             maximum_decoded_bytes: usize,
         ) -> Result<usize, Error> {
             self.expect(b'"')?;
+            self.skip_string_body(maximum_decoded_bytes)
+        }
+        // The opening quote has already been consumed.
+        fn skip_string_body(&mut self, maximum_decoded_bytes: usize) -> Result<usize, Error> {
             let mut decoded = 0;
             loop {
                 // Stop at the first byte over budget. A refusal must still
@@ -3664,16 +3635,11 @@ pub mod json {
                     let (byte, line, col) = self.pos_meta(self.i);
                     Error::EofHex { byte, line, col }
                 })?;
-                value = (value << 4)
-                    | match hex {
-                        b'0'..=b'9' => u32::from(hex - b'0'),
-                        b'a'..=b'f' => u32::from(hex - b'a' + 10),
-                        b'A'..=b'F' => u32::from(hex - b'A' + 10),
-                        _ => {
-                            let (byte, line, col) = self.pos_meta(self.i.saturating_sub(1));
-                            return Err(Error::InvalidHex { byte, line, col });
-                        }
-                    };
+                let nibble = hex_digit(hex).ok_or_else(|| {
+                    let (byte, line, col) = self.pos_meta(self.i - 1);
+                    Error::InvalidHex { byte, line, col }
+                })?;
+                value = (value << 4) | u32::from(nibble);
             }
             Ok(value)
         }
@@ -4013,78 +3979,6 @@ pub mod json {
                 }
                 return Ok(());
             }
-        }
-        /// Parse a JSON object key and return a borrowed `&str` when no escapes are present,
-        /// or an owned `String` otherwise. This avoids allocating in the common fast path.
-        ///
-        /// After reading the key string, this function also consumes the mandatory colon `:`
-        /// delimiter (with optional surrounding whitespace), positioning the parser at the start of
-        /// the value. This matches the typical caller contract used across tests and benches.
-        pub fn parse_key(&mut self) -> Result<KeyRef<'a>, Error> {
-            self.parse_key_with_owned(|parser| parser.parse_string())
-        }
-        /// Read a key with an exact caller-owned destination for its escaped text.
-        ///
-        /// Unescaped keys remain original input borrows and never invoke `allocate`.
-        /// Escaped keys use the sole string/escape decoder and its logical charge
-        /// before the typed allocation callback. The same key/colon kernel preserves
-        /// syntax order; no ordinary String or intermediate Value is constructed.
-        /// The caller funds and retains its original destination and decoder context,
-        /// and scopes any refunds beyond enclosing State or storage guards.
-        ///
-        /// # Errors
-        /// Preserves original JSON errors and the callback's exact typed refusal.
-        /// The destination must expose exactly the decoded length. Refusal retains
-        /// no key progress across calls; the enclosing record/source owner controls retry.
-        pub fn parse_key_with_buffer<B, E>(
-            &mut self,
-            allocate: impl FnOnce(usize) -> Result<B, E>,
-        ) -> Result<KeyRef<'a, B>, E>
-        where
-            B: AsMut<[u8]>,
-            E: From<Error>,
-        {
-            self.parse_key_with_owned(|parser| parser.parse_string_with_buffer(allocate))
-        }
-        fn parse_key_with_owned<B, E: From<Error>>(
-            &mut self,
-            parse_owned: impl FnOnce(&mut Parser<'a>) -> Result<B, E>,
-        ) -> Result<KeyRef<'a, B>, E> {
-            self.expect(b'"')?;
-            let start = self.i;
-            let end = start + preflight::plain_string_prefix(&self.s[start..]);
-            if self.s.get(end) == Some(&b'"') {
-                self.i = end + 1;
-                self.consume_key_colon()?;
-                // Both endpoints adjoin ASCII quotes in the original UTF-8 input.
-                let key = &self.input()[start..end];
-                check_json_string_length(key.len())?;
-                return Ok(KeyRef::Borrowed(key));
-            }
-            // Slow path: re-parse from the opening quote using the general string parser
-            let mut tmp = Parser::new_at(self.input(), start - 1);
-            let s = parse_owned(&mut tmp)?;
-            self.i = tmp.i;
-            self.consume_key_colon()?;
-            Ok(KeyRef::Owned(s))
-        }
-        fn consume_key_colon(&mut self) -> Result<(), Error> {
-            // Compact JSON places the colon immediately after the closing quote.
-            if self.peek() == Some(b':') {
-                self.i += 1;
-                return Ok(());
-            }
-            self.skip_ws();
-            if self.bump() == Some(b':') {
-                return Ok(());
-            }
-            let (byte, line, col) = self.pos_meta(self.i);
-            Err(Error::WithPos {
-                msg: "expected :",
-                byte,
-                line,
-                col,
-            })
         }
     }
     /// Trait for types that can be deserialized from JSON using the simple parser.
@@ -4837,6 +4731,15 @@ pub mod json {
         fn parse<'b>(w: &mut TapeWalker<'a>, arena: &'b mut Arena) -> Result<Self, FastPathError>;
     }
 
+    fn hex_digit(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+
     // JSON values and persisted keys accept the same digits but report
     // malformed input differently. Keep the first invalid byte and its offset.
     enum HexError {
@@ -4848,11 +4751,9 @@ pub mod json {
         if text.len() != N * 2 {
             return Err(HexError::Length);
         }
-        let digit = |offset: usize| match text.as_bytes()[offset] {
-            b @ b'0'..=b'9' => Ok(b - b'0'),
-            b @ b'a'..=b'f' => Ok(b - b'a' + 10),
-            b @ b'A'..=b'F' => Ok(b - b'A' + 10),
-            byte => Err(HexError::Digit { byte, offset }),
+        let digit = |offset: usize| {
+            let byte = text.as_bytes()[offset];
+            hex_digit(byte).ok_or(HexError::Digit { byte, offset })
         };
         let mut out = [0; N];
         for (i, slot) in out.iter_mut().enumerate() {

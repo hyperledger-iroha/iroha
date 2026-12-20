@@ -72,6 +72,82 @@ test("submitSignedTransaction retains the original wait options across the POST"
   assert.deepEqual(calls, ["hash", "submit", { id: hash, intervalMs: 0, timeoutMs: 1200 }]);
 });
 
+test("submitSignedTransaction checks cancellation before signing and before dispatch", async () => {
+  const signing = {
+    waitForCommit: true,
+    networkId: NetworkId.fromBytes(new Uint8Array(32).fill(1)),
+    privateKey: Buffer.alloc(32, 1),
+  };
+  for (const phase of ["before signing", "waiter lookup", "submitter lookup", "key lookup"]) {
+    const { client, calls, submit } = fixture();
+    const controller = new AbortController();
+    const reason = new Error(phase);
+    const options = { ...signing, signal: controller.signal };
+    if (phase === "before signing") {
+      controller.abort(reason);
+    } else if (phase === "key lookup") {
+      Object.defineProperty(options, "privateKey", {
+        get() {
+          controller.abort(reason);
+          return signing.privateKey;
+        },
+      });
+    } else {
+      const key = phase === "waiter lookup" ? "waitForTransactionStatus" : "submitTransaction";
+      const method = client[key];
+      Object.defineProperty(client, key, {
+        get() {
+          controller.abort(reason);
+          return method;
+        },
+      });
+    }
+    await assert.rejects(submit(options), (error) => error === reason);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("submitSignedTransaction cancels a stalled submission or wait without another operation", async () => {
+  for (const phase of ["submit", "submit and wait", "wait"]) {
+    const { client, calls, submit } = fixture();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const ready = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const block = (_value, options) => {
+      options?.signal?.addEventListener("abort", (event) => event.stopImmediatePropagation());
+      ready.resolve(options?.signal);
+      return pending.promise;
+    };
+    if (phase === "wait") client.waitForTransactionStatus = block;
+    else client.submitTransaction = block;
+    const result = submit({ waitForCommit: phase !== "submit", signal }).catch((reason) => reason);
+    const delegated = await ready.promise;
+    controller.abort(null);
+    try {
+      assert.equal(await Promise.race([result, new Promise((resolve) => setImmediate(resolve))]), null, phase);
+      assert.equal(delegated.aborted, true);
+      assert.equal(delegated.reason, null);
+    } finally {
+      pending.reject(new Error("late failure"));
+      await result;
+    }
+    assert.deepEqual(calls, phase === "wait" ? ["hash", "submit"] : ["hash"]);
+  }
+});
+
+test("submitSignedTransaction keeps an explicit null deadline when waiting for finality", async (t) => {
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const { client, submit } = fixture();
+  client.waitForTransactionStatus = (_hash, { timeoutMs }) => {
+    elapsed += 30_001;
+    assert.equal(timeoutMs, null);
+    return applied;
+  };
+  assert.deepEqual((await submit({ waitForCommit: true, timeoutMs: null })).status, applied);
+});
+
 test("submitSignedTransaction checks and retains its waiter before dispatch", async () => {
   const { client, calls, submit } = fixture();
   const wait = client.waitForTransactionStatus;

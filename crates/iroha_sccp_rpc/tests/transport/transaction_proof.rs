@@ -488,14 +488,12 @@ fn transaction_trie_acquisition_shares_one_deadline_across_all_requests() {
     let replies = raws
         .iter()
         .enumerate()
-        .map(|(index, raw)| Reply::Drip {
-            body: format!(
-                r#"{{"jsonrpc":"2.0","id":{},"result":"{}"}}"#,
+        .map(|(index, raw)| {
+            Reply::split_result(
                 index + 1,
-                format_data(raw)
+                &format!(r#""{}""#, format_data(raw)),
+                Duration::from_millis(350),
             )
-            .into_bytes(),
-            interval: Duration::from_millis(2),
         })
         .collect();
     let server = MockServer::start(replies);
@@ -565,6 +563,7 @@ fn raw_transaction_stream_enforces_whole_body_ceiling_and_attempt_deadline() {
     )
     .into_bytes();
     let server = MockServer::start(vec![Reply::Drip {
+        chunk_size: 1,
         body,
         interval: Duration::from_millis(20),
     }]);

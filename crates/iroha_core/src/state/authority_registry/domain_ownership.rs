@@ -7,7 +7,10 @@
 
 use super::original_images::RawStorageImages;
 use crate::state::World;
-use iroha_data_model::{account::AccountId, domain::Domain};
+use iroha_data_model::{
+    account::{AccountId, commitment::ACCOUNT_ID_LEN},
+    domain::Domain,
+};
 use iroha_model_base::domain::DomainId;
 #[cfg(test)]
 use mv::storage::StorageReadOnly;
@@ -113,7 +116,7 @@ impl<'world> CheckedDomainOwnership<'world> {
 
 /// Local reference for one 50-byte owner ID and two maximum-length domain labels.
 /// Quadratic scans may need a larger local allowance.
-pub(super) const DOMAIN_OWNER_WORK_PER_ROW: u64 = 8 + 8 * (50 + 2 * 63);
+pub(super) const DOMAIN_OWNER_WORK_PER_ROW: u64 = 8 + 8 * (ACCOUNT_ID_LEN as u64 + 2 * 63);
 
 struct Work(u64);
 impl Work {

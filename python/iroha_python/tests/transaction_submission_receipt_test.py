@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 from asyncio import CancelledError
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -13,7 +15,7 @@ import requests
 from iroha_torii_client.errors import ToriiError
 
 from iroha_python import ToriiClient
-from iroha_python.client import TransactionStatusError
+from iroha_python.client import TransactionStatusError, _invoke_transaction_waiter
 from iroha_python.nexus_app import NexusAppError, _snapshot_submission
 
 from .helpers import (
@@ -133,6 +135,111 @@ def test_submission_binds_waiter_and_requires_authoritative_finality(monkeypatch
         return
     waiter.assert_called_once()
     assert waiter.call_args.args == (HASH,)
+
+
+@pytest.mark.parametrize("route", ["envelope", "draft"])
+@pytest.mark.parametrize("outcome", ["Rejected", "Applied", "interrupt"])
+def test_delegated_wait_observer_cannot_edit_finality_or_outlive_wait(monkeypatch, route, outcome):
+    client, session = _client(_response(), monkeypatch)
+    envelope = SimpleNamespace(signed_transaction_versioned=WIRE, hash=HASH)
+    draft = SimpleNamespace(sign=lambda _key: envelope)
+    observed = []
+    retained = []
+
+    def observe(kind, payload, attempt):
+        observed.append((kind, attempt))
+        if payload is not None:
+            payload["status"]["kind"] = "Applied" if kind == "Rejected" else "Rejected"
+
+    def wait(hash_hex, *, on_status, **_opts):
+        retained.append(on_status)
+        on_status(None, None, 1)
+        if outcome == "interrupt":
+            raise CancelledError()
+        record = {
+            "hash": hash_hex, "scope": "global", "resolved_from": "state",
+            "status": {"kind": outcome, "block_height": 8},
+        }
+        on_status(outcome, record, 2)
+        return record
+
+    monkeypatch.setattr(client, "wait_for_transaction_status", wait)
+
+    def submit():
+        if route == "draft":
+            return client._submit_transaction_draft_result(
+                draft, private_key=b"test", on_status=observe
+            )["terminal"]
+        return client.submit_transaction_envelope_and_wait(envelope, on_status=observe)
+
+    if outcome == "Applied":
+        assert submit()["status"]["kind"] == "Applied"
+    else:
+        with pytest.raises(CancelledError if outcome == "interrupt" else TransactionStatusError) as exc:
+            submit()
+        assert exc.value.signed_transaction_hash_hex == HASH
+    retained[0](None, None, 3)
+    assert observed == ([(None, 1)] if outcome == "interrupt" else [(None, 1), (outcome, 2)])
+    assert [call["data"] for call in session.calls] == [WIRE]
+
+
+@pytest.mark.parametrize("variation", ["local", "hash", "kind", "missing", "unlabelled"])
+def test_delegated_wait_checks_observer_evidence_before_notification(monkeypatch, variation):
+    client, session = _client(_response(), monkeypatch)
+    envelope = SimpleNamespace(signed_transaction_versioned=WIRE, hash=HASH)
+    applied = {
+        "hash": HASH, "scope": "global", "resolved_from": "state",
+        "status": {"kind": "Applied", "block_height": 8},
+    }
+    observed = []
+
+    def wait(_hash, *, on_status, **_options):
+        record = {
+            "local": {**applied, "scope": "local"},
+            "hash": {**applied, "hash": OTHER_HASH},
+            "kind": {**applied, "status": {"kind": "Rejected"}},
+            "missing": None,
+            "unlabelled": applied,
+        }[variation]
+        on_status(None if variation == "unlabelled" else "Applied", record, 1)
+        return applied
+
+    monkeypatch.setattr(client, "wait_for_transaction_status", wait)
+    with pytest.raises(ValueError, match="status") as exc:
+        client.submit_transaction_envelope_and_wait(envelope, on_status=lambda *args: observed.append(args))
+    assert exc.value.signed_transaction_hash_hex == HASH
+    assert not observed
+    assert [call["data"] for call in session.calls] == [WIRE]
+
+
+def test_delegated_wait_can_finish_during_observer_deadline_check():
+    # A worker can still be checking its callback budget when the waiter returns.
+    checking = Event()
+    closed = Event()
+    observed = []
+    ticks = iter([0.0, 0.5])
+
+    def clock():
+        now = next(ticks)
+        if now:
+            checking.set()
+            assert closed.wait(10)
+        return now
+
+    def wait(_hash, *, on_status):
+        delivery = worker.submit(on_status, None, None, 1)
+        assert checking.wait(10)
+        return delivery
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        try:
+            delivery = _invoke_transaction_waiter(
+                wait, HASH, {"on_status": lambda *args: observed.append(args)}, deadline=1.0, clock=clock
+            )
+        finally:
+            closed.set()
+        delivery.result(timeout=10)
+    assert not observed
 
 
 def test_contract_finality_rechecks_each_delegated_transaction(monkeypatch):

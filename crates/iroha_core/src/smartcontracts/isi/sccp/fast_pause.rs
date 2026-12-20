@@ -355,6 +355,100 @@ pub(super) fn execute_accept(
     Ok(())
 }
 
+/// Latch restored quorums in the final Global overlay. Eligibility and reserve
+/// assignments can change without another signature. Only the next positioned
+/// G2/G3 pass may conclude a latched round.
+pub(super) fn latch_restored_quorums(state: &mut StateTransaction<'_, '_>) -> Result<(), Error> {
+    // SPEC: §13.4 HC1022 — a returning endorser cannot sign a second time.
+    if cfg!(all(test, sumeragi_core_mutation = "HC1022")) {
+        return Ok(());
+    }
+    let world = &*state.world;
+    let (Some(parameters), Some(panel)) = (
+        store::parameters::get(world).as_ref(),
+        store::pause_panel::get(world).as_ref(),
+    ) else {
+        return Ok(());
+    };
+    let k = parameters.fast_pause_panel_seats as usize;
+    let time = state.block_unix_timestamp_ms();
+    if !panel_fits(panel, k) || time < panel.seated_at_ms {
+        return Ok(());
+    }
+    let quorum = parameters.fast_pause_panel_quorum() as usize;
+    let mut projection = None;
+    // At most one original round for each external network and role.
+    const ROUNDS: usize = 2 * iroha_data_model::sccp::registry::SCCP_ROUTE_NETWORKS_V1.len();
+    let mut updates = [const { None }; ROUNDS];
+    for (index, (&(network, role), round)) in store::fast_pause_rounds::iter(world).enumerate() {
+        let Some(slot) = updates.get_mut(index) else {
+            return Err(refuse("panel round key bound exceeded"));
+        };
+        if round.certify_due
+            || round.endorsers.len() < quorum
+            || !(round.opened_at_ms..round.closes_at_ms).contains(&time)
+            || panel.panel_seq != round.panel_seq
+            || role_of(panel, &round.panel_id) != Some(role)
+            || store::governance_revision(world, &SccpGovernanceSubjectV1::FastHold(network))
+                != round.head
+        {
+            continue;
+        }
+        if projection.is_none() {
+            let eligible = parliament_iface::pause_eligibility(
+                world,
+                panel,
+                time,
+                &state.gov.citizenship_bond_amount,
+            )?
+            .for_original(world, panel, time)?;
+            projection = Some((eligible, seats(panel, k, time, eligible)?));
+        }
+        let (eligible, owners) = projection.as_ref().expect("computed for this panel");
+        if round
+            .endorsers
+            .iter()
+            .filter(|(account, _)| counts(panel, owners, role, k, *eligible, account))
+            .count()
+            >= quorum
+        {
+            *slot = Some(((network, role), round.clone()));
+        }
+    }
+    // Rebuild only changed retained graphs. Admit every replacement before
+    // modifying the original transaction, even on a late local refusal.
+    for (_, round) in updates.iter_mut().flatten() {
+        let (first, fact) = round
+            .endorsers
+            .first()
+            .ok_or_else(|| refuse("empty quorum"))?;
+        let mut entries = [(first, *fact); MAX_DRAW];
+        let entries = entries
+            .get_mut(..round.endorsers.len())
+            .ok_or_else(|| refuse("endorsement capacity exceeded"))?;
+        for (entry, (member, fact)) in entries.iter_mut().zip(&round.endorsers) {
+            *entry = (member, *fact);
+        }
+        *round = RetainedSccpFastPauseRound::admit_draft(
+            &FastPauseRoundDraft {
+                panel_id: round.panel_id,
+                panel_seq: round.panel_seq,
+                head: round.head,
+                opened_at_ms: round.opened_at_ms,
+                closes_at_ms: round.closes_at_ms,
+                endorsers: entries,
+                certify_due: true,
+            },
+            state.sccp_evidence_preparation_budget(),
+        )
+        .map_err(|error| construction_error(state, error))?;
+    }
+    for (key, next) in updates.into_iter().flatten() {
+        store::fast_pause_rounds::insert(state, key, next)?;
+    }
+    Ok(())
+}
+
 /// Record a current seat holder's exact chain/head-bound public endorsement.
 pub(super) fn execute_endorse(
     instruction: EndorseSccpFastPauseV1,

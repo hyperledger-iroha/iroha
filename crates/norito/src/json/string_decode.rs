@@ -1,6 +1,6 @@
 //! One decoder for borrowed strings, arena strings, raw token text and key hashes.
 use super::{
-    Arena, Error, Parser, StrRef, TapeWalker, check_json_string_length, exact_string,
+    Arena, Error, KeyRef, Parser, StrRef, TapeWalker, check_json_string_length, exact_string,
     key_hash::KeyHasher, pos_from_offset, preflight,
 };
 
@@ -153,36 +153,32 @@ impl<'a> Body<'a> {
     }
 }
 
-impl<'a> Parser<'a> {
-    /// Parse a JSON string with escaping support.
-    pub fn parse_string(&mut self) -> Result<String, Error> {
-        let bytes = self.parse_string_with_output(exact_string::allocate, |bytes, _, chunk| {
+/// A validated token body and its exact decoded UTF-8 length.
+pub(super) struct MeasuredString<'a> {
+    raw: &'a str,
+    length: usize,
+}
+
+impl MeasuredString<'_> {
+    fn is_plain(&self) -> bool {
+        // Every JSON escape, including a surrogate pair, shortens the spelling.
+        self.length == self.raw.len()
+    }
+
+    fn into_string(self) -> Result<String, Error> {
+        let bytes = self.write(exact_string::allocate, |bytes, _, chunk| {
             bytes.extend_from_slice(chunk);
             Ok(())
         })?;
         // SAFETY: the shared parser consumes UTF-8 input and validates every escape.
         Ok(unsafe { String::from_utf8_unchecked(bytes) })
     }
-    /// Decode a string into an exact caller-owned initialized byte destination.
-    ///
-    /// The ordinary string's exact length and active logical allocation charge are
-    /// determined in the same order before `allocate` runs. The callback may refuse
-    /// with its original typed local cause. Every byte is initialized through the
-    /// shared string decoder; the destination must expose exactly `length` bytes.
-    /// This funds no enclosing source, control, key or diagnostic allocation.
-    ///
-    /// # Errors
-    /// Preserves original JSON syntax/resource errors and callback refusals. A caller
-    /// destination with a different length is rejected before any copied byte.
-    pub fn parse_string_with_buffer<B, E>(
-        &mut self,
+
+    fn into_buffer<B: AsMut<[u8]>, E: From<Error>>(
+        self,
         allocate: impl FnOnce(usize) -> Result<B, E>,
-    ) -> Result<B, E>
-    where
-        B: AsMut<[u8]>,
-        E: From<Error>,
-    {
-        self.parse_string_with_output(
+    ) -> Result<B, E> {
+        self.write(
             |length| {
                 let mut buffer = allocate(length)?;
                 if buffer.as_mut().len() != length {
@@ -208,41 +204,145 @@ impl<'a> Parser<'a> {
             },
         )
     }
-    pub(super) fn parse_string_with_output<B, E: From<Error>>(
-        &mut self,
+
+    pub(super) fn write<B, E: From<Error>>(
+        self,
         allocate: impl FnOnce(usize) -> Result<B, E>,
         mut write: impl FnMut(&mut B, usize, &[u8]) -> Result<(), E>,
     ) -> Result<B, E> {
-        self.expect(b'"')?;
-        let start = self.i;
-        let plain_end = start + preflight::plain_string_prefix(&self.s[start..]);
-        let plain = self.s.get(plain_end) == Some(&b'"');
-        let (end, length) = if plain {
-            // The two ASCII quotes delimit a valid slice of the original UTF-8.
-            self.i = plain_end + 1;
-            (plain_end, plain_end - start)
-        } else {
-            // Validate before funding the destination. On refusal the public
-            // cursor remains just after the opening quote for escaped text.
-            let mut check = Parser::new_at(self.input(), start - 1);
-            let length = check.skip_string_bounded(usize::MAX)?;
-            (check.i - 1, length)
-        };
+        let length = self.length;
         check_json_string_length(length)?;
         crate::core::reserve_decode_allocation(length).map_err(Error::from_decode_resource)?;
         let mut buffer = allocate(length)?;
-        if plain {
-            write(&mut buffer, 0, &self.s[start..end])?;
+        if self.is_plain() {
+            write(&mut buffer, 0, self.raw.as_bytes())?;
         } else {
-            let body = Body::content(&self.input()[..end], start);
+            let body = Body::content(self.raw, 0);
             let written =
                 body.try_decode(|offset, chunk| write(&mut buffer, offset, chunk.as_bytes()))?;
             if written != length {
                 return Err(Error::Message("JSON string preflight length differs".into()).into());
             }
-            self.i = end + 1;
         }
         Ok(buffer)
+    }
+}
+
+impl<'a> Parser<'a> {
+    // Measure once for both keys and values. Plain text consumes its closing
+    // quote before admission. An escaped token commits only on success.
+    pub(super) fn read_string<T, E: From<Error>>(
+        &mut self,
+        decode: impl FnOnce(MeasuredString<'a>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.expect(b'"')?;
+        let mut check = *self;
+        let length = check.skip_string_body(usize::MAX)?;
+        let text = MeasuredString {
+            raw: &self.input()[self.i..check.i - 1],
+            length,
+        };
+        if text.is_plain() {
+            self.i = check.i;
+        }
+        let result = decode(text)?;
+        self.i = check.i;
+        Ok(result)
+    }
+
+    /// Parse a JSON string with escaping support.
+    pub fn parse_string(&mut self) -> Result<String, Error> {
+        self.read_string(MeasuredString::into_string)
+    }
+
+    /// Decode a string into an exact caller-owned initialized byte destination.
+    ///
+    /// The ordinary string's exact length and active logical allocation charge are
+    /// determined in the same order before `allocate` runs. The callback may refuse
+    /// with its original typed local cause. Every byte is initialized through the
+    /// shared string decoder; the destination must expose exactly `length` bytes.
+    /// This funds no enclosing source, control, key or diagnostic allocation.
+    ///
+    /// # Errors
+    /// Preserves original JSON syntax/resource errors and callback refusals. A caller
+    /// destination with a different length is rejected before any copied byte.
+    pub fn parse_string_with_buffer<B, E>(
+        &mut self,
+        allocate: impl FnOnce(usize) -> Result<B, E>,
+    ) -> Result<B, E>
+    where
+        B: AsMut<[u8]>,
+        E: From<Error>,
+    {
+        self.read_string(|text| text.into_buffer(allocate))
+    }
+
+    /// Parse a JSON object key and return a borrowed `&str` when no escapes are present,
+    /// or an owned `String` otherwise. This avoids allocating in the common fast path.
+    ///
+    /// Consumes whitespace before the colon and stops immediately after it.
+    pub fn parse_key(&mut self) -> Result<KeyRef<'a>, Error> {
+        self.parse_key_with_owned(MeasuredString::into_string)
+    }
+    /// Read a key with an exact caller-owned destination for its escaped text.
+    ///
+    /// Unescaped keys remain original input borrows and never invoke `allocate`.
+    /// Escaped keys use the sole string/escape decoder and its logical charge
+    /// before the typed allocation callback. The same key/colon kernel preserves
+    /// syntax order; no ordinary String or intermediate Value is constructed.
+    /// The caller funds and retains its original destination and decoder context,
+    /// and scopes any refunds beyond enclosing State or storage guards.
+    ///
+    /// # Errors
+    /// Preserves original JSON errors and the callback's exact typed refusal.
+    /// The destination must expose exactly the decoded length. Refusal retains
+    /// no key progress across calls; the enclosing record/source owner controls retry.
+    pub fn parse_key_with_buffer<B, E>(
+        &mut self,
+        allocate: impl FnOnce(usize) -> Result<B, E>,
+    ) -> Result<KeyRef<'a, B>, E>
+    where
+        B: AsMut<[u8]>,
+        E: From<Error>,
+    {
+        self.parse_key_with_owned(|text| text.into_buffer(allocate))
+    }
+    fn parse_key_with_owned<B, E: From<Error>>(
+        &mut self,
+        parse_owned: impl FnOnce(MeasuredString<'a>) -> Result<B, E>,
+    ) -> Result<KeyRef<'a, B>, E> {
+        let key = self.read_string(|text| {
+            if text.is_plain() {
+                Ok::<_, E>(KeyRef::Borrowed(text.raw))
+            } else {
+                parse_owned(text).map(KeyRef::Owned)
+            }
+        })?;
+        self.consume_key_colon()?;
+        // Borrowed keys validate the colon before length admission. Escaped
+        // keys already paid for their destination before reading the colon.
+        if let KeyRef::Borrowed(raw) = &key {
+            check_json_string_length(raw.len())?;
+        }
+        Ok(key)
+    }
+    fn consume_key_colon(&mut self) -> Result<(), Error> {
+        // Compact JSON places the colon immediately after the closing quote.
+        if self.peek() == Some(b':') {
+            self.i += 1;
+            return Ok(());
+        }
+        self.skip_ws();
+        if self.bump() == Some(b':') {
+            return Ok(());
+        }
+        let (byte, line, col) = self.pos_meta(self.i);
+        Err(Error::WithPos {
+            msg: "expected :",
+            byte,
+            line,
+            col,
+        })
     }
 
     /// Decode one string, borrowing unescaped text from the input.

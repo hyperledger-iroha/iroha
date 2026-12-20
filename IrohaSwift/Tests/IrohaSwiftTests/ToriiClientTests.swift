@@ -15,10 +15,16 @@ func testFeePaymentObject(_ intent: FeePaymentIntent) -> [String: Any] {
     return try! JSONSerialization.jsonObject(with: data) as! [String: Any]
 }
 
-func pipelineStatusAbsenceResponse(for request: URLRequest, hash: String) -> (HTTPURLResponse, Data) {
+func pipelineStatusAbsenceResponse(
+    for request: URLRequest,
+    hash: String,
+    rejectCode: String? = nil
+) -> (HTTPURLResponse, Data) {
+    var headers = ["Content-Type": "application/json"]
+    headers["X-Iroha-Reject-Code"] = rejectCode
     let response = HTTPURLResponse(
         url: request.url!, statusCode: 404, httpVersion: nil,
-        headerFields: ["Content-Type": "application/json"]
+        headerFields: headers
     )!
     let body = """
     {"code":"pipeline_transaction_status_not_found","message":"No transaction status is available for the exact requested hash and scope.",
@@ -17472,6 +17478,26 @@ data: {"category":"Pipeline","event":"Transaction","hash":"\(Self.pipelineHash)"
             expectation.fulfill()
         }
         waitForExpectations(timeout: 1)
+    }
+
+    @available(iOS 15.0, macOS 12.0, *)
+    func testGetTransactionStatusRequiresConsistent404RejectionHeader() async throws {
+        let client = makeClient()
+        let code = "pipeline_transaction_status_not_found"
+        StubURLProtocol.handler = { request in
+            pipelineStatusAbsenceResponse(for: request, hash: Self.pipelineHash, rejectCode: code)
+        }
+        let absent = try await client.getTransactionStatus(hashHex: Self.pipelineHash)
+        XCTAssertNil(absent)
+
+        for conflicting in ["", "route_unavailable", "\(code), \(code)"] {
+            StubURLProtocol.handler = { request in
+                pipelineStatusAbsenceResponse(for: request, hash: Self.pipelineHash, rejectCode: conflicting)
+            }
+            await assertToriiInvalidPayload(contains: "x-iroha-reject-code") {
+                _ = try await client.getTransactionStatus(hashHex: Self.pipelineHash)
+            }
+        }
     }
 
     @available(iOS 15.0, macOS 12.0, *)

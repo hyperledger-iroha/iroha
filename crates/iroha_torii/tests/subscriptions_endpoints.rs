@@ -248,7 +248,41 @@ fn build_harness_with_invoice(
         [],
         [nft],
     );
-    let native_chain = fixtures::commit_signed_genesis(&mut cfg, world, Vec::new());
+    // Alice owns the domain. Holding the NFT alone grants Bob neither
+    // permission to update its metadata nor to register the second NFT.
+    use iroha_data_model::isi::Grant;
+    use iroha_executor_data_model::permission::nft::{CanModifyNftMetadata, CanRegisterNft};
+    let subscriber_grants = vec![
+        Grant::account_permission(
+            CanModifyNftMetadata {
+                nft: subscription_id.clone(),
+            },
+            BOB_ID.clone(),
+        )
+        .into(),
+        Grant::account_permission(
+            CanModifyNftMetadata {
+                nft: "second-subscription$wonderland.universal".parse().unwrap(),
+            },
+            BOB_ID.clone(),
+        )
+        .into(),
+        Grant::account_permission(
+            CanModifyNftMetadata {
+                nft: "new-subscription$wonderland.universal".parse().unwrap(),
+            },
+            BOB_ID.clone(),
+        )
+        .into(),
+        Grant::account_permission(
+            CanRegisterNft {
+                domain: subscription_id.domain().clone(),
+            },
+            BOB_ID.clone(),
+        )
+        .into(),
+    ];
+    let native_chain = fixtures::commit_signed_genesis(&mut cfg, world, subscriber_grants);
     let state = native_chain.state().clone();
     let (kiso, _child) = KisoHandle::start(cfg.clone());
     {
@@ -467,13 +501,23 @@ fn assert_revision_change(
         norito::json::from_value(response["details"]["resulting_subscription"].clone())
             .expect("draft subscription");
     let id = &harness.subscription_id;
+    let view = harness.state.view();
+    let nft = view.world().nft(id).expect("committed subscription");
+    let mut before = Nft {
+        id: id.clone(),
+        content: nft.content.clone(),
+        owned_by: nft.owned_by.clone(),
+    };
+    assert_eq!(
+        before.content.remove(&current.key()),
+        Some(IrohaJson::new(true))
+    );
+    let guard = iroha_torii_shared::subscriptions::owner::build(&before, &row).unwrap();
+    let guard_id = guard.id.clone();
     let mut expected = vec![
-        InstructionBox::from(SetKeyValue::nft(
-            id.clone(),
-            SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
-            IrohaJson::new(row),
-        )),
+        InstructionBox::from(Register::trigger(guard)),
         InstructionBox::from(RemoveKeyValue::nft(id.clone(), current.key())),
+        InstructionBox::from(iroha_data_model::isi::ExecuteTrigger::new(guard_id)),
     ];
     if let Some(next) = successor {
         expected.push(SetKeyValue::nft(id.clone(), next.key(), IrohaJson::new(true)).into());
@@ -483,8 +527,6 @@ fn assert_revision_change(
         instructions.iter().map(decode_draft).collect::<Vec<_>>(),
         expected
     );
-    let view = harness.state.view();
-    let nft = view.world().nft(id).expect("committed subscription");
     assert_eq!(nft.content.get(&current.key()), Some(&IrohaJson::new(true)));
     if let Some(next) = successor {
         assert!(nft.content.get(&next.key()).is_none());
@@ -547,10 +589,12 @@ fn sign_draft(
 
 // Execute the signed HTTP draft in one Core transaction. A failed guard must
 // discard preceding writes, including the proposed subscription row.
-fn apply_draft(
-    state: &State,
-    signed: &SignedTransaction,
-) -> Result<(), (usize, InstructionExecutionError)> {
+fn apply_draft(state: &State, signed: &SignedTransaction) -> Result<(), InstructionExecutionError> {
+    use iroha_core::{
+        smartcontracts::ivm::cache::IvmCache,
+        tx::{AcceptedTransaction, execute_component_transaction_for_testing},
+    };
+    use iroha_data_model::{ValidationFail, transaction::error::TransactionRejectionReason};
     signed.verify_signature().unwrap();
     assert_eq!(signed.authority(), &*BOB_ID);
     let height = u64::try_from(state.view().height()).unwrap() + 1;
@@ -561,16 +605,105 @@ fn apply_draft(
         0,
         0,
     ));
-    let mut tx = block.transaction();
-    for (index, instruction) in signed.instructions().explicit_instructions().enumerate() {
-        instruction
-            .clone()
-            .execute(signed.authority(), &mut tx)
-            .map_err(|error| (index, error))?;
-    }
-    tx.apply();
+    // Execute the whole signed entrypoint so Core owns the pre-body callback
+    // journal and applies the overlay only after the by-call guard completes.
+    execute_component_transaction_for_testing(
+        &mut block,
+        AcceptedTransaction::new_unchecked(std::borrow::Cow::Borrowed(signed)),
+        &mut IvmCache::new(),
+        None,
+    )
+    .map_err(|reason| match reason {
+        TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(error)) => error,
+        other => panic!("unexpected draft rejection: {other:?}"),
+    })?;
     block.commit_world_overlay_for_testing().unwrap();
     Ok(())
+}
+
+fn assert_snapshot_rejected(state: &State, signed: &SignedTransaction) {
+    let error = apply_draft(state, signed).unwrap_err();
+    assert!(
+        matches!(&error, InstructionExecutionError::Conversion(reason) if reason.contains("AssertionFailed")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn subscription_signed_pause_cannot_overwrite_usage_or_invoice_at_same_revision() {
+    for update_invoice in [false, true] {
+        let harness = build_subscription_harness(SubscriptionStatus::Active);
+        let state = &harness.state;
+        let id = &harness.subscription_id;
+        let pause = action_draft(&harness, "pause", None, None).await;
+        let stale = sign_draft(&harness, &pause, 1);
+        let mut current = subscription_metadata(&harness, id);
+        let (key, value) = if update_invoice {
+            let mut invoice: SubscriptionInvoice = current
+                .get(SUBSCRIPTION_INVOICE_METADATA_KEY)
+                .unwrap()
+                .try_into_any_norito()
+                .unwrap();
+            invoice.attempted_at_ms += 1;
+            (SUBSCRIPTION_INVOICE_METADATA_KEY, IrohaJson::new(invoice))
+        } else {
+            let mut row: SubscriptionState = current
+                .get(SUBSCRIPTION_METADATA_KEY)
+                .unwrap()
+                .try_into_any_norito()
+                .unwrap();
+            row.usage_accumulated
+                .insert("seconds".parse().unwrap(), Quantity::from(7_u32));
+            (SUBSCRIPTION_METADATA_KEY, IrohaJson::new(row))
+        };
+        let key: Name = key.parse().unwrap();
+        current.insert(key.clone(), value.clone());
+        let height = u64::try_from(state.view().height()).unwrap() + 1;
+        let mut block = state.block(BlockHeader::new(
+            NonZeroU64::new(height).unwrap(),
+            None,
+            None,
+            0,
+            0,
+        ));
+        let mut tx = block.transaction();
+        SetKeyValue::nft(id.clone(), key.clone(), value)
+            .execute(&BOB_ID, &mut tx)
+            .unwrap();
+        tx.apply();
+        block.commit_world_overlay_for_testing().unwrap();
+
+        let trigger = billing_action(&harness);
+        assert_snapshot_rejected(state, &stale);
+        assert_eq!(subscription_metadata(&harness, id), current);
+        assert_eq!(billing_action(&harness), trigger);
+        let fresh = action_draft(&harness, "pause", None, None).await;
+        apply_draft(state, &sign_draft(&harness, &fresh, 3)).unwrap();
+        let after = subscription_metadata(&harness, id);
+        let mut paused: SubscriptionState = current
+            .get(SUBSCRIPTION_METADATA_KEY)
+            .unwrap()
+            .try_into_any_norito()
+            .unwrap();
+        paused.status = SubscriptionStatus::Paused;
+        assert_eq!(
+            after.get(SUBSCRIPTION_METADATA_KEY),
+            Some(&IrohaJson::new(paused))
+        );
+        assert_eq!(
+            after.get(SUBSCRIPTION_INVOICE_METADATA_KEY),
+            current.get(SUBSCRIPTION_INVOICE_METADATA_KEY)
+        );
+        assert!(
+            state
+                .view()
+                .world()
+                .triggers()
+                .by_call_triggers()
+                .is_empty()
+        );
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -639,10 +772,7 @@ async fn subscription_signed_resume_cannot_restore_billing_after_immediate_cance
     apply_draft(&harness.state, &canceled).unwrap();
     assert_eq!(
         apply_draft(&harness.state, &stale).unwrap_err(),
-        (
-            1,
-            InstructionExecutionError::Find(FindError::MetadataKey(paused.key()))
-        )
+        InstructionExecutionError::Find(FindError::MetadataKey(paused.key())),
     );
 
     {
@@ -696,10 +826,7 @@ async fn subscription_second_pause_does_not_revalidate_a_signed_resume_at_the_sa
     let second = first.next(false).unwrap().next(true).unwrap();
     assert_eq!(
         apply_draft(state, &stale).unwrap_err(),
-        (
-            1,
-            InstructionExecutionError::Find(FindError::MetadataKey(first.key()))
-        )
+        InstructionExecutionError::Find(FindError::MetadataKey(first.key())),
     );
     let fresh = action_draft(&harness, "resume", Some(5_000), None).await;
     assert_revision_change(
@@ -834,13 +961,7 @@ async fn subscription_signed_keep_cannot_reopen_a_closed_period() {
     let id = &harness.subscription_id;
     let trigger = &harness.billing_trigger_id;
     let (row, invoice) = apply_period_end_closure(&harness);
-    assert_eq!(
-        apply_draft(state, &stale).unwrap_err(),
-        (
-            3,
-            InstructionExecutionError::Find(FindError::Trigger(trigger.clone()))
-        )
-    );
+    assert_snapshot_rejected(state, &stale);
     {
         let view = state.view();
         let nft = view.world().nft(id).unwrap();
@@ -914,10 +1035,7 @@ async fn subscription_charge_now_and_immediate_cancel_consume_the_same_live_revi
     apply_draft(&harness.state, &sign_draft(&harness, &cancel, 2)).unwrap();
     assert_eq!(
         apply_draft(&harness.state, &stale).unwrap_err(),
-        (
-            1,
-            InstructionExecutionError::Find(FindError::MetadataKey(live.key()))
-        )
+        InstructionExecutionError::Find(FindError::MetadataKey(live.key())),
     );
     harness.shutdown().await;
 }
@@ -1006,13 +1124,10 @@ async fn subscription_paused_resume_and_cancel_leave_a_reused_trigger_intact() {
     // second subscription. A new resume must refuse even to draft that change.
     assert_eq!(
         apply_draft(&harness.state, &stale).unwrap_err(),
-        (
-            3,
-            InstructionExecutionError::Repetition(RepetitionError {
-                instruction: InstructionType::Register,
-                id: harness.billing_trigger_id.clone().into(),
-            })
-        ),
+        InstructionExecutionError::Repetition(RepetitionError {
+            instruction: InstructionType::Register,
+            id: harness.billing_trigger_id.clone().into(),
+        }),
     );
     assert_eq!(
         post_action(&harness, "resume", Some(5_000), None)
@@ -1061,32 +1176,24 @@ async fn subscription_signed_live_actions_cannot_touch_a_reused_trigger_after_cl
     .await;
     apply_draft(&harness.state, &sign_draft(&harness, &cancel, 1)).unwrap();
     let mut pending = Vec::new();
-    for (action, charge, mode, index) in [
-        ("keep", None, None, 3),
-        ("cancel", None, Some(SubscriptionCancelMode::PeriodEnd), 3),
-        ("pause", None, None, 3),
-        ("charge-now", Some(5_000), None, 3),
-        ("cancel", None, Some(SubscriptionCancelMode::Immediate), 2),
+    for (action, charge, mode) in [
+        ("keep", None, None),
+        ("cancel", None, Some(SubscriptionCancelMode::PeriodEnd)),
+        ("pause", None, None),
+        ("charge-now", Some(5_000), None),
+        ("cancel", None, Some(SubscriptionCancelMode::Immediate)),
     ] {
         let draft = action_draft(&harness, action, charge, mode).await;
         let signed = sign_draft(&harness, &draft, 2 + pending.len() as u64);
-        pending.push((action, index, signed));
+        pending.push(signed);
     }
     apply_period_end_closure(&harness);
     let closed = subscription_metadata(&harness, &harness.subscription_id);
     let second = reuse_billing_id(&harness).await;
     let second_row = subscription_metadata(&harness, &second);
     let trigger = billing_action(&harness);
-    let binding = subscription_billing_binding_key(&harness.subscription_id);
-    for (action, index, signed) in pending {
-        assert_eq!(
-            apply_draft(&harness.state, &signed).unwrap_err(),
-            (
-                index,
-                InstructionExecutionError::Find(FindError::MetadataKey(binding.clone()))
-            ),
-            "{action}",
-        );
+    for signed in pending {
+        assert_snapshot_rejected(&harness.state, &signed);
         assert_eq!(
             subscription_metadata(&harness, &harness.subscription_id),
             closed
@@ -1341,8 +1448,8 @@ async fn subscription_cancel_and_keep_preserve_the_outstanding_invoice() {
     );
     assert_eq!(billing_action(&harness), trigger);
 
-    // Both signatures spend the same revision. A stale cancellation writes
-    // a different status before its revision guard and must roll that back.
+    // Both signatures spend the same revision. A stale cancellation must
+    // roll back its temporary trigger and preserve the winning status.
     let immediate = action_draft(
         &harness,
         "cancel",
@@ -1362,12 +1469,9 @@ async fn subscription_cancel_and_keep_preserve_the_outstanding_invoice() {
     assert_eq!(billing_action(&harness), trigger);
     assert_eq!(
         apply_draft(&harness.state, &stale).unwrap_err(),
-        (
-            1,
-            InstructionExecutionError::Find(FindError::MetadataKey(
-                SubscriptionRevision::INITIAL.next(false).unwrap().key(),
-            ))
-        ),
+        InstructionExecutionError::Find(FindError::MetadataKey(
+            SubscriptionRevision::INITIAL.next(false).unwrap().key(),
+        )),
     );
     assert_eq!(subscription_metadata(&harness, id), kept);
     assert_eq!(billing_action(&harness), trigger);

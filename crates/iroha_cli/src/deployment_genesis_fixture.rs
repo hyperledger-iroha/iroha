@@ -452,10 +452,14 @@ pub fn deployment_lane_genesis_fixture() -> (SignedBlock, KeyPair) {
             isi::{ActivatePublicLaneValidator, Mint, Register, RegisterPublicLaneValidator},
         };
         use iroha_model_base::{domain::DomainId, metadata::Metadata, topology::LaneId};
-        use iroha_primitives::numeric::{NumericSpec, Quantity};
+        use iroha_primitives::numeric::NumericSpec;
 
         let _profile = ChainDiscriminantGuard::enter(CHAIN_DISCRIMINANT);
         let staking = fixture_staking_policy();
+        // Lane zero must satisfy both the staking policy and the global election floor.
+        let bond = staking.min_validator_stake.max(
+            iroha_data_model::parameter::system::SumeragiNposParameters::default().min_self_bond,
+        );
         let escrow = staking.stake_escrow_account_id;
         let stake_asset = staking.stake_asset_id;
         let mut instructions: Vec<iroha_data_model::isi::InstructionBox> = vec![
@@ -478,19 +482,22 @@ pub fn deployment_lane_genesis_fixture() -> (SignedBlock, KeyPair) {
             let peer = PeerId::new(key(seed, Algorithm::BlsNormal).public_key().clone());
             instructions.extend([
                 Register::account(Account::new(validator.clone())).into(),
-                Mint::asset_quantity(1_u64, AssetId::new(stake_asset.clone(), validator.clone()))
-                    .into(),
+                Mint::asset_quantity(
+                    bond.clone(),
+                    AssetId::new(stake_asset.clone(), validator.clone()),
+                )
+                .into(),
                 RegisterPublicLaneValidator::new(
                     LaneId::SINGLE,
                     validator.clone(),
                     peer,
                     validator.clone(),
-                    Quantity::from(1_u64),
+                    bond.clone(),
                     Metadata::default(),
                     iroha_data_model::nexus::PublicLaneMonetaryPlanV1::genesis_registration(
                         AssetId::new(stake_asset.clone(), validator.clone()),
                         AssetId::new(stake_asset.clone(), escrow.clone()),
-                        Quantity::from(1_u64),
+                        bond.clone(),
                     ),
                 )
                 .into(),
@@ -500,6 +507,53 @@ pub fn deployment_lane_genesis_fixture() -> (SignedBlock, KeyPair) {
         Fixture::build_with_epoch_and_instructions(20, instructions)
     });
     (fixture.block.clone(), fixture.genesis.clone())
+}
+
+#[test]
+fn executed_lane_genesis_bonds_every_global_validator_at_the_required_minimum() {
+    use iroha_data_model::{
+        asset::AssetId, isi::RegisterPublicLaneValidator, nexus::PublicLaneMonetaryPlanV1,
+        parameter::system::SumeragiNposParameters, transaction::Executable,
+    };
+    use iroha_model_base::topology::LaneId;
+
+    let (block, _) = deployment_lane_genesis_fixture();
+    let policy = fixture_staking_policy();
+    let election = SumeragiNposParameters::default();
+    let mut peers = std::collections::BTreeSet::new();
+    for transaction in block.external_transactions() {
+        let Executable::Instructions(instructions) = transaction.instructions() else {
+            continue;
+        };
+        for instruction in instructions.iter() {
+            let Some(registration) = instruction
+                .as_any()
+                .downcast_ref::<RegisterPublicLaneValidator>()
+            else {
+                continue;
+            };
+            assert_eq!(registration.lane_id, LaneId::SINGLE);
+            assert!(peers.insert(registration.peer_id.clone()));
+            let stake = &registration.initial_stake;
+            assert!(stake >= &policy.min_validator_stake && stake >= &election.min_self_bond);
+            assert!(stake == &policy.min_validator_stake || stake == &election.min_self_bond);
+            assert_eq!(
+                registration.monetary_plan,
+                PublicLaneMonetaryPlanV1::genesis_registration(
+                    AssetId::new(
+                        policy.stake_asset_id.clone(),
+                        registration.validator.clone()
+                    ),
+                    AssetId::new(
+                        policy.stake_asset_id.clone(),
+                        policy.stake_escrow_account_id.clone()
+                    ),
+                    stake.clone(),
+                )
+            );
+        }
+    }
+    assert_eq!(peers.len(), 4);
 }
 
 #[test]

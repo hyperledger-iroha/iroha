@@ -394,12 +394,6 @@ into the output directory.
   scripts emit only exact mode-`0600` process records and reject legacy
   pidfiles; `kagami sora-network validate-beacon-launch` validates one isolated
   post-DKG Taira peer launch for them
-- `--profile dataspace --private-dataspace bpng` generates the isolated BPNG
-  physical dataspace `8648377547929788715` on local lane `5`, its
-  four-validator restricted manifest, and paid `bpng` and `mibank.bpng`
-  namespaces in genesis before signing. The preset assigns no public Taira
-  allocation. BPNG application contracts, fee sponsorship and application
-  service provisioning remain separate unfinished work.
 - Names its files like `kagami localnet generate` (`peerN.toml` beside the
   signed genesis artifacts), so `kagami docker` accepts either. Its validator
   configs are flat: they keep inline identities and explicit state paths

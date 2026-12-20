@@ -6,7 +6,10 @@ use iroha_data_model::{
     NetworkId,
     account::AccountId,
     asset::AssetDefinitionId,
-    block::consensus::{ExecKv, ExecWitness},
+    block::{
+        BlockHeader, SignedBlock,
+        consensus::{ExecKv, ExecWitness},
+    },
     fee_evidence::*,
     governance::types::*,
     oracle::{
@@ -27,11 +30,11 @@ use iroha_model_base::{
     state_path::StatePath,
     topology::{DataSpaceId, LaneId},
 };
-use iroha_primitives::numeric::Quantity;
+use iroha_primitives::numeric::{Quantity, XOR_QUANTITY_SCALE};
 use std::collections::BTreeMap;
 
 pub(super) const NOW: u64 = 1_793_451_600_000;
-fn keypair(seed: u8) -> KeyPair {
+pub(super) fn keypair(seed: u8) -> KeyPair {
     KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
 }
 pub(super) fn account(seed: u8) -> AccountId {
@@ -247,7 +250,7 @@ fn custody(
             treasury_sbd_minor: state.pending_sbd_total,
             reward_pool_xor_minor: state.reserved_xor,
             state,
-            xor_scale: 2,
+            xor_scale: XOR_QUANTITY_SCALE,
         }),
     )
 }
@@ -306,7 +309,8 @@ pub(super) fn vectors(
                 connector_id: "signed_xor_per_sbd".into(),
                 connector_version: 1,
                 request_hash: Hash::new(b"automatic reward evidence"),
-                outcome: ObservationOutcome::Value(ObservationValue::new(1, 0)),
+                // One SBD buys 100 minor units of scale-nine network XOR.
+                outcome: ObservationOutcome::Value(ObservationValue::new(1, 7)),
                 timestamp_ms: Some(NOW),
             };
             ValidationFeeReferenceObservation {
@@ -317,7 +321,15 @@ pub(super) fn vectors(
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        reference_minimum(binding, &reference_observations, NOW + 1, 17, 100, 2).unwrap(),
+        reference_minimum(
+            binding,
+            &reference_observations,
+            NOW + 1,
+            17,
+            100,
+            XOR_QUANTITY_SCALE
+        )
+        .unwrap(),
         Some(99)
     );
     let allocation = ValidationFeeRewardAllocation {
@@ -450,6 +462,56 @@ pub(super) fn vectors(
     vec![opening, converted, accrued, claimed]
 }
 
+/// Credit the newest page at height 18 and its predecessor before the claims at 19.
+pub(super) fn two_page_vectors(
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+) -> Vec<Vec<FeeEvidenceRecordV1>> {
+    use FeeEvidencePayloadV1::*;
+    let mut blocks = vectors(binding);
+    for row in blocks.iter_mut().flatten() {
+        match &mut row.payload {
+            RewardAllocation(a) | RewardAllocationSource(a) => {
+                a.service_blocks.insert(account(1), 2);
+            }
+            RewardService(s) => {
+                s.service_blocks.insert(account(1), 2);
+            }
+            _ => (),
+        }
+    }
+    let mut previous = Vec::new();
+    for row in &mut blocks[2] {
+        match &mut row.payload {
+            RewardExposure(page) => {
+                previous.push(record(19, row.key.clone(), RewardExposure(page.clone())));
+                page.page_index = 1;
+                row.key = validation_fee_exposure_page_key(
+                    binding,
+                    page.earning_period_start_ms,
+                    &page.validator,
+                    1,
+                )
+                .unwrap();
+            }
+            RewardEntitlement(e) => {
+                for amount in e.shares.values_mut() {
+                    *amount /= 2;
+                }
+                let mut first = e.clone();
+                first.recorded_at_height = 19;
+                previous.push(record(19, row.key.clone(), RewardEntitlement(first)));
+                e.page_index = 1;
+                e.service_start = 1;
+                e.service_end = 2;
+                row.key = validation_fee_entitlement_key(binding, 0, &e.validator, 1).unwrap();
+            }
+            _ => (),
+        }
+    }
+    blocks[3].extend(previous);
+    blocks
+}
+
 // Independent three-leaf sparse-tree construction. All writes are genuinely
 // included in the exact native finality commitment created by the public fixture.
 fn siblings(writes: &[ExecKv], key: &[u8]) -> Vec<Hash> {
@@ -509,10 +571,26 @@ pub(super) fn prefix() -> NativeFinalityFixture {
     fixture
 }
 pub(super) fn prove(
-    mut fixture: NativeFinalityFixture,
+    fixture: NativeFinalityFixture,
     records: Vec<Vec<FeeEvidenceRecordV1>>,
 ) -> (FeeEvidenceWindowProofV1, FeeEvidenceTrustAnchorV1) {
-    let registry = registry(&binding(&fixture.network_id()));
+    let binding = binding(&fixture.network_id());
+    prove_with_blocks(
+        fixture,
+        records,
+        &binding,
+        NativeFinalityFixture::block_with_submitted_work,
+    )
+}
+
+/// Certify caller-selected signed work and synthetic results against the supplied policy.
+pub(super) fn prove_with_blocks(
+    mut fixture: NativeFinalityFixture,
+    records: Vec<Vec<FeeEvidenceRecordV1>>,
+    binding: &ValidationFeeTreasuryPayoutBindingV1,
+    mut build: impl FnMut(&NativeFinalityFixture, BlockHeader) -> SignedBlock,
+) -> (FeeEvidenceWindowProofV1, FeeEvidenceTrustAnchorV1) {
+    let registry = registry(binding);
     let mut blocks = Vec::new();
     let mut checkpoint = None;
     for (index, mut records) in records.into_iter().enumerate() {
@@ -562,7 +640,7 @@ pub(super) fn prove(
         };
         let mut header = fixture.next_header();
         header.creation_time_ms = at_ms;
-        let block = fixture.block_with_submitted_work(header);
+        let block = build(&fixture, header);
         let finality = fixture.certify_with_witness(
             block,
             &ExecWitness {

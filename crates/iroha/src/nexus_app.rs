@@ -1089,11 +1089,13 @@ mod tests {
         let client = NexusAppClient::new(
             NexusAppConfig::new("test-chain".into(), test_network_id()),
             UnsupportedConnectTransport,
-            FakeSubmitter::default(),
+            // Resolving the missing key must precede even an invalid quote.
+            MismatchedQuoteSubmitter,
         );
         let error = client
             .build_transfer_draft(sample_input(account))
             .expect_err("an account ID alone does not provide its signing key");
+        assert!(matches!(error, NexusAppError::MissingSigningPublicKey));
         assert_eq!(error.code(), "missing_signing_public_key");
     }
     #[test]

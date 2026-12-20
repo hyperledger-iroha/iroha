@@ -247,9 +247,11 @@ in box `flp`; the checksum recomputed independently):
 | Payload | `32 00 00 00 00 00 00 00` ID |
 
 The JSON form, as a value and as an object key, stays the I105 literal
-(`canonical_i105`). Every other byte carrier (Torii hex headers, off-chain
-envelopes, SCCP codec 3, IVM pointer-ABI payloads) uses the 50 bytes alone, with
-no count. The vectors of section 10 do not pin these frames yet (section 11 item
+(`canonical_i105`). Raw ID carriers such as Torii hex headers, off-chain
+envelopes and SCCP codec 3 use the 50 bytes alone, with no count. An IVM
+`AccountId` pointer carries the canonical Norito frame described above.
+Its 98-byte payload consists of the 40-byte header, the 8-byte length and
+the 50-byte commitment. The enclosing TLV adds 39 bytes (section 6.6). The vectors of section 10 do not pin these frames yet (section 11 item
 10).
 
 A `PublicKey` is framed differently, and its bytes depend on the frame around
@@ -1768,8 +1770,11 @@ payload to the witness.
 
 ### 6.6 IVM and Kotodama
 
-- Pointer types are unchanged: `AccountId` (0x0001) and `AssetId` (0x0007)
-  payloads carry the 50-byte ID. No pointer type is added, so
+- `AccountId` (0x0001) and `AssetId` (0x0007) retain their pointer types.
+  Each TLV payload is a canonical Norito frame of the named type. The
+  `AccountId` frame in section 2 is also the result of `JSON_GET_ACCOUNT_ID`
+  for a present canonical address. An `AssetId` embeds the commitment as
+  its account component. No pointer type is added, so
   `pointer_type_ids_golden.rs` and `is_type_allowed_for_policy` do not change.
 - `ACCOUNT_RECOVERY_PROPOSE` (0x01_0210): r11 becomes
   `&NoritoBytes(AccountController)`, the canonical Norito controller. The host
@@ -2467,7 +2472,7 @@ members' encoded lengths. `record_account_controller` re-checks it before the
 insert (`AccountAdmissionError::InvalidAccountController`). So registration with
 a controller, `MultisigRegister`, `ReplaceAccountController`, `AddSignatory`,
 `RemoveSignatory`, `SetAccountQuorum`, `FinalizeAccountRecovery`, their fee
-quotes, genesis (Taira's fresh genesis included) and snapshot restore all meet
+quotes, genesis and snapshot restore all meet
 it, and a transaction's witness meets it at step W3 (section 5.3). Consequences:
 `/v1/multisig/spec` and `FindAccountController` answer at most 262,144 encoded
 bytes (about 330 KB of JSON); inspection's 64 KiB is still smaller than the
@@ -2671,10 +2676,9 @@ symbols).
     selection, with `AccountControllerMismatch` before registration writes
     anything, and the foreign-anchor path and its rekey are deleted, so no
     registration rekeys. The successor selection keeps only its TTL rule
-    (below). Deleting the path changes no definition that a running network
-    keeps: no series commit is deployable to Taira's current chain, Taira takes
-    a fresh genesis and Minamoto adopts this layout at its import (sections 9.2
-    to 9.4). `CanRegisterAccount { domain }` stays the
+    (below). Taira needs a governed successor for each affected definition
+    before deployment. Minamoto adopts this layout at its import (sections
+    9.2 to 9.4). `CanRegisterAccount { domain }` stays the
     domain-scoped token it is and is not consulted.
   - Tests at series step 4: the baseline expectation that a foreign anchor's
     lease moves to the derived ID (handler, executor and certified-chain
@@ -2842,7 +2846,7 @@ Per [`first_release_history_cutover.md`](first_release_history_cutover.md):
 | `execution_root` | `fresh_genesis` | World keys, order and root |
 | `genesis` | `fresh_genesis` | Signed genesis manifests and profile literals name accounts by I105 |
 | `execution_semantics` | `fresh_genesis` | Account work geometry in the frozen relations (section 7.1); the per-byte fee basis, payload plus witness (section 5.8); the controller-record gas (section 7.1); the admission order and its multisig member rule (section 5.3); the refusal of implicit protocol and multisig creation and of permissionless multisig registration, the removal of `MultisigRegister`'s foreign-anchor rekey, and the `Register<Account>` refusal order (section 7.3); the stream-token gateway Check's refusal of two accounts that share a key, moved from the stateless check (`Invalid`) to `roles()` (`BindingMismatch`) (section 6.2, gateway Check rule) |
-| `abi` | `contract_redeployment`, inside Taira's fresh genesis and Minamoto's adoption (section 9.3.3, I10) | Pointer-ABI `AccountId`/`AssetId` payloads, Kotodama literals, the `ACCOUNT_RECOVERY_PROPOSE` signature and so the ABI hash (section 6.6); native bridge ABI 33 to 34 (section 6.7) |
+| `abi` | `contract_redeployment`, under Taira's governed transition and Minamoto's adoption (section 9.3.3, I10) | Pointer-ABI `AccountId`/`AssetId` payloads, Kotodama literals, the `ACCOUNT_RECOVERY_PROPOSE` signature and so the ABI hash (section 6.6); native bridge ABI 33 to 34 (section 6.7) |
 | `proof` | `fresh_genesis_when_stored` | KAGEMUSHA account digests and enrollment originals digests change value, circuit shapes unchanged (section 6.5); FASTPQ public transfer statements and balance keys encode `AccountId` (`fastpq_prover` `gadgets/public_transfer_statement.rs` `balance_key` and `digest.rs`, through `iroha_data_model::fastpq::transfer_balance_key`), so their values change |
 
 Regenerate in phase 4 (section 9.4), except the carriers of the ABI hash,
@@ -2872,8 +2876,8 @@ literals in `iroha_config/src/parameters/defaults.rs`
 (`pipeline::GAS_TECH_ACCOUNT_ID`, which `nexus::fees::FEE_SINK_ACCOUNT_ID`
 reuses, and `nexus::fees::SPONSOR_VAULT_CUSTODY_ACCOUNT_ID`), the Lean
 instruction catalog anchors for changed handlers (`scripts/formal/isi_catalog.py`),
-and `specs/sumeragi.md` Appendix E. Section 9.2's inventory lists what else
-Taira's fresh genesis invalidates.
+and `specs/sumeragi.md` Appendix E. Section 9.2 gives the requirements
+for preserving Taira's signed history.
 
 Generate `fixtures/account/address_vectors.json` with the data-model test
 `account_id_commitment_vectors::frames::regenerate_address_frames` and
@@ -2987,20 +2991,20 @@ Networks:
 
 | Network | Foundation today | Cutover for this change | Pending |
 | --- | --- | --- | --- |
-| Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | fresh genesis, entering the foundation by genesis (section 9.2) | open items 25 and 26 |
+| Taira (testnet) | adopted at its upgrade checkpoint (a660d601da) | governed successors preserving the signed genesis and complete ledger (section 9.2) | open items 25 and 26 |
 | Minamoto (mainnet) | not adopted | adopts the foundation and this layout at its own checkpoint, preserving XOR balances and claimability (section 9.3) | items 13, 14, 17, 19, 20, 24, 27 and 47 |
 
 ### 9.2 Owner decision and Taira
 
 **Taira deployment direction, 2026-12-16.** Preserve the original genesis,
-NPoS elections, BPNG ledger and historical signatures. The proposed reset
+NPoS elections, the complete ledger and historical signatures. The proposed reset
 of 2026-12-09 is superseded for this deployment. This direction does not
 ratify a block, authorize any new State root or change a live definition.
 
 Almost every deployed interface contains `AccountId`. The candidate must
 identify each affected immutable definition, provide its governed successor
 and migrate every dependent obligation at the selected boundary. Keep all
-source data until a complete restore, independent read-back, BPNG
+source data until a complete restore, independent read-back, application
 reconciliation and recovery rehearsal succeed. A candidate that lacks any
 required definition, source proof or controller must leave the network on
 its deployed release. Do not reinterpret an existing definition in place.
@@ -3204,13 +3208,29 @@ digest and its binding to the governance authorization.
   A source with 18 decimal places must be exact at nine decimal places.
   Keep any unrepresentable amount intact for reconciliation and refuse the
   import. Never round, truncate or combine rows.
+- **Usability.** Core and the issuer use global network XOR at scale nine.
+  Keep scoped holdings in the audit and refuse activation while any such
+  holding remains. Require the approved definition to support ongoing
+  claim mints without a finite operation budget. Require transparent
+  balances and mints at adoption and after any scheduled transition.
+  Reject malformed rules, mandatory subject bindings and restrictions
+  on the domains or data spaces that owners may use. Independently verify
+  ownership, account access and the issuer's mint authorization. The importer
+  cannot change scope, relax a policy or grant permissions.
 - **Conservation.** Use checked addition. Reject a foreign definition,
   duplicate key, overflow or mismatch with the independent supply. Compare
   every key and amount on read-back, including missing or extra holdings.
   An equal aggregate can hide a transfer between holders or scopes.
 - **I6. Signing access.** Write and verify the controller record for each
   mapped single-key or multisig account. Preserve the keys, weights and
-  quorum. Reject a mapped policy above `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`
+  quorum. Bind the successor's explicit `crypto_admission_policy_v1` and
+  authorized single-key claim issuer to the export, target and approval.
+  Check exact equality on read-back. Require the policy to admit that issuer,
+  every mapped signing controller, every member of each mapped multisig and
+  the assigned curves of outstanding version 2 single-key claim recipients.
+  A version 2 multisig commitment alone reveals no members. The claim remains
+  outstanding until its registered policy can be verified at issuance.
+  Reject a mapped policy above `MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`
   (262,144 bytes, section 7.1). An unresolved burn stays in the review
   inventory under section 9.3.5.
 - **I10. Custody.** For derived accounts, prove the authority, release
@@ -3239,11 +3259,33 @@ Resolve the burn with the same table used for unpaid claims. Compare its
 exact amount and the mapped mint destination with the verified entitlement.
 An unmatched, duplicate, ambiguous or misdirected payment blocks adoption.
 Keep it excluded from payment while investigating. A rejected mint consumes
-no right. A service reservation remains on hold until reconciled.
+no right. Preserve each rejected attempt in the offline evidence and
+compare that archive on read-back. Never install predecessor envelopes
+or their decoders in the issuer. A service reservation remains on hold
+until reconciled.
 
 These checks require an authenticated source and an independently verified
-target. The offline crate neither reads the live ledger nor certifies roots,
-proves custody access or issues payments. Preserve predecessor signatures
+target. The offline crate never accesses a live ledger. The application adapter
+must verify finality before calling the issuer. Every issuer instance uses
+the same durable reservation row keyed by network and normalized burn
+hash. Before signing or retransmitting, `CertifiedHistory::verify_issuance`
+must authenticate mint permission and access for this issuer, asset,
+destination and quantity at the same certified heads. Check the current
+crypto policy and any registered multisig opening against the recipient.
+Keep a blocked entitlement outstanding. A policy change cannot erase a
+certified payment or release a hold.
+Before returning any signed bytes, including a retry, compare and
+reserve the exact envelope atomically against the approved inventory,
+certified tips, payment history and previous reservation. Recover that
+envelope after restart. A competing update requires a fresh read. Local
+journal locks alone cannot establish exclusivity across instances.
+Every new hold advances the operator's durable generation for that burn.
+A release must prove resolution of that generation. A restarted issuer
+can advance past missed cycles, but rejects an earlier proof or conflicting
+evidence for the same generation. A certified rejection can retire
+only its exact signed envelope. A different witness over the same intent
+keeps the reservation until verified expiry without payment. An uncertain
+submission cannot be replaced on a local timeout. Preserve predecessor signatures
 and receipts as historical evidence. Only archived predecessor tools verify
 their original bytes. Do not rewrite signed history or replay old envelopes.
 
@@ -3291,7 +3333,10 @@ only):
   - A claim names only the SORA 2 transaction hash, not a burn within it.
   - Minamoto's build (`00583776df`, open item 19) reads claims with the same
     functions as this tree.
-  - The claim application signs claims, not the recipient.
+  - The claim application directly signs one ordinary mint. Provision
+    a permitted single-key issuer. Core restricts multisig authorities to
+    multisig envelopes. Both single-key and multisig accounts may receive
+    claims.
   - The repository's Nexus genesis template lists no exempt authority
     (`configs/soranexus/nexus/genesis.template.json`). Minamoto's live list is
     not readable through its public routes (open item 19).
@@ -3305,19 +3350,14 @@ only):
 
 **Plan of record:**
 
-1. **Version 1 remarks.** Every version 1 recipient is a retired literal, and
-   `R` maps it, so the same keys control the new ID.
-   - The claim path resolves a version 1 remark with a parser of that remark
-     format. The parser is selected by the remark's explicit `version` and used
-     for nothing else. It decodes the predecessor literal, validates the
-     controller and applies `R` (section 9.3.2).
+1. **Version 1 remarks.** Only the one-time importer handles the retired
+   literal. It selects the parser by the explicit remark version, validates
+   the controller and applies `R` (section 9.3.2).
    - These are listed for manual review and not paid automatically:
      - a recipient in `D`, which is a derived account and maps to a protocol ID
        that nobody can spend from;
-     - a remark the parser refuses. The page lets through a non-canonical
-       header, an invalid key and a multisig policy that breaks section 3.2.
-       An unassigned curve, a malformed literal and a commitment-form literal
-       are possible only in remarks written outside the page;
+     - a malformed or noncanonical literal, an unassigned curve, an invalid
+       key or policy, or a commitment inside a version 1 remark;
      - a version 1 literal longer than 65,536 I105 symbols after its chain
        sentinel, or than 65,542 in all, as a resource refusal
        (`resource_limit`) before any symbol is decoded, because the retired
@@ -3334,10 +3374,14 @@ only):
      (`ClaimRefusal::NoBurn`), neither paid nor reviewed.
    - `decide_claims` derives the burn count, original remark and exact amount
      from verified SORA 2 history. A request cannot supply that evidence.
+     A burn hash alone suffices. If the request states a recipient, require
+     the exact current Minamoto commitment address even for an earlier burn.
+     Keep the original remark solely as evidence.
      Normalize hashes before grouping burns and reject ambiguous evidence.
      A burn before SORA 2 block 25,867,650 requires eligibility review. Keep
-     every digit of the source amount. An amount outside `XorQuantity` goes
-     to review without rounding.
+     every digit of the source amount. A zero amount or an amount outside
+     `XorQuantity` goes to review without rounding. Neither can authorize
+     a mint or reconcile as a payment.
    - Require independently authenticated evidence of `D` at `H` before
      marking any version 1 row payable. Reject unknown remark versions and
      duplicate JSON keys. Bound work before decoding, including nested JSON.
@@ -3351,10 +3395,10 @@ only):
      Preserve the historical consumed flag separately. Only eligible requests
      compete for payment within a batch. A wrong recipient cannot block a
      correct request, and a normalized hash can pay at most once.
-   - The claim service must reserve the normalized hash durably before
-     signing any mint and reconcile retries or crashes against the
-     reservation and certified history. An offline decision cannot make
-     issuance atomic across requests.
+   - Before signing, record the normalized hash durably in the local journal.
+     Before broadcast, atomically reserve the signed transaction with the
+     shared operator store as specified in section 9.3.4. Reconcile retries
+     or crashes against that reservation and certified history.
    - `scripts/sora2_claim_recipient_table.py` checks exact amounts using
      ASCII digits with an optional fraction, no sign or exponent and at
      most 1,024 characters. Rust and Python check the same recipient vectors,
@@ -3442,12 +3486,13 @@ vectors come from `fixtures/account/rekey_vectors.json`. No node, Torii
 route, SDK or other workspace crate depends on the import. Delete it and
 its predecessor types after adoption.
 
-Version 1 names a SORA 2 historical remark format. Only its explicit
-version selects that parser. Until the issuance end the external claim
-service may need to process such records. Freeze verified mappings as
-claim evidence, then delete the parser (section 9.3.5, step 6). No
-compatibility decoder, fallback, alias or parallel account implementation
-enters Iroha.
+The standalone `iroha_claim_issuer` library uses the authenticated frozen
+table and current version 2 burns. Its operator directory retains
+`recipients.nrt` beside the journal so a restart requires neither the import
+image nor its decoder. Its certified-history adapter must reconcile the application's
+reservations and payments with archived and current certified transactions.
+Retain the approved table, journal and evidence through the application's
+handoff. The issuer must remain usable after deletion of the importer.
 
 ### 9.4 Landing order
 
@@ -3744,8 +3789,8 @@ history leaves behind the signed history root and in the assignment IDs, roster
 root and credential authorization. Their original signatures remain historical
 evidence.
 
-Owner decisions are recorded where they apply, in the owner's words: the
-scoping and Taira's fresh genesis (section 9.2, 2026-12-09) and Minamoto's
+The deployment decisions cover preservation of Taira's signed history
+(section 9.2, 2026-12-16) and Minamoto's
 XOR holdings and claimability (section 9.3, 2026-12-13). Everything in
 the "Decided during implementation" lists below was ruled by the coordinator, a
 lane or this record's spec lane, is applied provisionally, and awaits the
@@ -5064,13 +5109,14 @@ Decisions and open items in detail
     `null`, which would read as no record; `FindAccountController`, added in
     series step 6, returns the record (section 6.3).
  Account reads carry the same object (section 7.1).
-24. Where Minamoto's adoption names `T`'s digest (section 9.3.1): through the
-    governance record that `AdoptionRecordV1.authorization` names, or a new
-    `AdoptionRecordV1` field. Either way `adoption_record` and `attest_anchor`
-    (`iroha_core/src/runtime/checkpoint.rs`) change, because both require
-    `authorization` to be zero today. `T`'s serialization and digest function
-    are decided with it. Bind the scoped inventory, custody evidence and
-    claim reconciliation to the same checkpoint (section 9.3.1).
+24. The offline importer proposes an `AdoptionRecordV1.authorization`
+    digest over the source export, ordered mapping, frozen claim inventory
+    and canonical target bytes. See `xor_checkpoint::publication` for the
+    digest domains. A caller must authenticate the complete approved
+    record and committee independently before reopening a staged image.
+    Minamoto still requires a governed runtime binding. The installed
+    `adoption_record` and `attest_anchor` functions currently require zero
+    authorization, so the staged record alone cannot authorize adoption.
 25. The 499-case capture at anchor `77600a4840` remains historical evidence
     in version control. It does not define the current IVM release. The Taira
     chain ID and BOI lab network remain separate operator decisions.
@@ -5402,10 +5448,11 @@ Decisions and open items in detail
     step 4. Owner decision: confirm, or choose (b) with its stored constant.
 46. Faucet markers are outside the owner's Minamoto scope. The SORA 2
     consumed set, holds and reservations remain mandatory (section 9.3.5).
-47. The offline checks require an authenticated checkpoint reader, target
-    writer and independent read-back. Assign their implementation and
-    operation, verify source completeness and rehearse against the
-    predecessor's root rule before adoption (section 9.3.1).
+47. The offline importer verifies a pinned export, stages the target
+    and compares an independent read-back. The predecessor owner must
+    prove the export under the certified root rule. The target owner
+    must restore real State and the issuer ledger, verify custody and
+    rehearse the handoff with the claim operator (section 9.3.1).
 48. **Decode limits and caller ownership.** A malformed frame can exceed
     an input-derived ceiling that happens to equal a node's outer budget.
     If a decoder classifies the error after dropping the inner scope, the

@@ -147,6 +147,35 @@ impl AdmissionBudget {
         })
     }
 
+    /// Only the read-only current-context route can repeat this exact refusal.
+    /// A later tip is never a substitute for the requested cut.
+    pub(in crate::client) fn context_delay(
+        &mut self,
+        response: &Response<Vec<u8>>,
+    ) -> Option<Duration> {
+        const CODE: &str = "private_settlement_context_unavailable";
+        self.deadline?;
+        if response.status() != StatusCode::SERVICE_UNAVAILABLE
+            || response.body().len() > 4096
+            || exact_single_response_header_bytes(response, "x-iroha-reject-code").ok()?
+                != CODE.as_bytes()
+            || exact_single_response_header_bytes(response, "content-type").ok()?
+                != APPLICATION_NORITO.as_bytes()
+        {
+            return None;
+        }
+        let delay = crate::error::retry_after(response.headers())?;
+        let envelope: ErrorEnvelope = norito::decode_canonical(response.body()).ok()?;
+        let mut details = envelope.details?;
+        if envelope.code != CODE
+            || details.retry_after_seconds.take() != Some(delay.as_secs())
+            || !details.is_empty()
+        {
+            return None;
+        }
+        self.reserve_delay(delay)
+    }
+
     /// Return the exact sleep or the typed refusal. Never shorten a server delay.
     pub(in crate::client) fn delay(
         &mut self,

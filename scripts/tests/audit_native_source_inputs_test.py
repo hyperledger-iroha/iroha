@@ -13,6 +13,40 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import audit_native_source_inputs as audit
 
 
+@pytest.mark.parametrize('authority', [
+    'BoiTairaV1', 'CbsiReleaseV1', 'ApplicationReleaseV1', 'BpngTairaV7',
+])
+def test_generated_runtime_trust_matches_supported_build_authorities(tmp_path, monkeypatch, authority):
+    monkeypatch.setattr(audit, 'ROOT', tmp_path)
+    root = tmp_path / 'crates' / 'connect_norito_bridge'
+    root.mkdir(parents=True)
+    census = {root / 'Cargo.toml', root / 'build.rs'}
+    for path in census:
+        path.touch()
+    out = tmp_path / 'target/debug/build/connect_norito_bridge-aabbccdd/out'
+    out.mkdir(parents=True)
+    output = out / 'kagemusha_wallet_runtime_trust.rs'
+    output.write_text(
+        '// Immutable public authority and key selected by the native artifact build owner.\n'
+        'const INSTALLED_RUNTIME_TRUST: Option<(RuntimeAuthority, [u8; 32])> = '
+        f'Some((RuntimeAuthority::{authority}, {[3] * 32}));\n'
+    )
+    package_id = f'path+file://{root}#connect_norito_bridge@1'
+    events = [
+        dict(reason='build-script-executed', package_id=package_id, out_dir=str(out), cfgs=[], env=[]),
+        dict(reason='compiler-artifact', package_id=package_id, manifest_path=str(root / 'Cargo.toml'),
+             target=dict(kind=['custom-build'], src_path=str(root / 'build.rs')), features=[], filenames=[]),
+    ]
+    if authority == 'BpngTairaV7':
+        with pytest.raises(ValueError, match='Unknown canonical runtime trust selection'):
+            audit.canonical_generated_inputs(events, census)
+    else:
+        recorded = audit.canonical_generated_inputs(events, census)[output]
+        assert recorded['publicInputSelectionFromGeneratedOutput'] == {
+            'authority': authority, 'publicKeyHex': '03' * 32,
+        }
+
+
 @pytest.mark.parametrize('stem', ['build', 'main'])
 @pytest.mark.parametrize('mutation', [None, 'target', 'alias', 'hash', 'bytes', 'output', 'source', 'symlink'])
 def test_custom_build_mapping_binds_only_selected_source_owner_and_bytes(tmp_path, stem, mutation):

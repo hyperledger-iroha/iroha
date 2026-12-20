@@ -18,13 +18,15 @@ use iroha_data_model::sumeragi_finality::keyed_state::StateKeyV1;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::bpng::PublishedTairaCut;
-
 mod checkpoint;
 mod effects;
-use crate::taira_proofs as proofs;
-pub use proofs::ProofError;
+mod proofs;
+mod publication;
 mod records;
+mod wallet;
+
+pub use proofs::ProofError;
+pub use publication::PublishedTairaCut;
 
 #[cfg(test)]
 mod tests;
@@ -72,7 +74,7 @@ pub enum Error {
     ReadBack,
 }
 
-/// Seven immutable inputs. All byte slices are untrusted until [`replay`] succeeds.
+/// Original inputs. All byte slices are untrusted until [`replay`] succeeds.
 /// Never expose row contents in logs or include them in a release image.
 pub struct Originals<'a> {
     /// Adaptive encoding of the approved keyed State certificate at 17,188.
@@ -89,6 +91,8 @@ pub struct Originals<'a> {
     pub destination: &'a [u8],
     /// Joint Parliament and SCCP lookup after the last light-client advance.
     pub tip: &'a [u8],
+    /// Registration and installation proofs from the same 22,412 execution.
+    pub wallet: &'a [u8],
 }
 
 /// A checked historical transcript. Retains only the inert historical table
@@ -114,6 +118,7 @@ pub fn replay(input: &Originals<'_>) -> Result<ArchivedExecution> {
     let sccp = proofs::SCCP.authenticate(input.sccp)?;
     let destination = proofs::DESTINATION.authenticate(input.destination)?;
     let tip = proofs::TIP.authenticate(input.tip)?;
+    wallet::verify(input.wallet)?;
     if parliament.rows[16].position != sccp.rows[0].position
         || parliament.rows[16].value != sccp.rows[0].value
     {
@@ -262,13 +267,7 @@ impl ArchivedExecution {
         cut: &PublishedTairaCut,
         rows: impl IntoIterator<Item = (&'a StateKeyV1, &'a [u8])>,
     ) -> Result<()> {
-        let anchor = cut.anchor();
-        if anchor.height != 22_411
-            || hex::encode(anchor.block_hash) != proofs::BLOCK
-            || hex::encode(anchor.world_root) != proofs::PUBLISHED
-        {
-            return Err(Error::Anchor);
-        }
+        cut.check_parliament_snapshot()?;
         compare(&self.records, rows)
     }
 }

@@ -76,8 +76,16 @@ fn authority_registry_declares_every_owner_and_typed_canonical_schema() {
     assert_eq!(super::runtime::RUNTIME_FIELDS.len(), 10);
     assert_eq!(
         STATE_FIELDS.len(),
-        68 + usize::from(cfg!(feature = "telemetry"))
+        66 + usize::from(cfg!(feature = "telemetry"))
     );
+    assert_eq!(
+        fields().contains_key("state.telemetry"),
+        cfg!(feature = "telemetry")
+    );
+    assert!(matches!(
+        fields()["world.account_controllers"].role,
+        Role::Canonical(Canonical::Table { .. })
+    ));
     assert_eq!(
         crate::smartcontracts::isi::triggers::set::AUTHORITY_FIELDS.len(),
         10

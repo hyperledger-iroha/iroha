@@ -1353,7 +1353,7 @@ mod tests {
     ];
     const ACCOUNTS_ONLY: &[Field] = &[TWO_TABLES[1]];
     const DUPLICATE_TABLE: &[Field] = &[ONE_TABLE[0], ONE_TABLE[0]];
-    const FIRST_THREE_TABLES: &[Field] = &[
+    const FIRST_FOUR_TABLES: &[Field] = &[
         Field::new(
             "world.domains",
             Role::Canonical(Canonical::Table {
@@ -1362,6 +1362,15 @@ mod tests {
             }),
         ),
         TWO_TABLES[1],
+        Field::new(
+            "world.account_controllers",
+            Role::Canonical(Canonical::Table {
+                key: crate::state::authority_registry::schema::<AccountId>(),
+                value: crate::state::authority_registry::schema::<
+                    iroha_data_model::account::AccountController,
+                >(),
+            }),
+        ),
         ONE_TABLE[0],
     ];
 
@@ -2690,11 +2699,11 @@ mod tests {
     #[test]
     fn actual_reader_nodes_bind_identity_rows_and_generation_without_authority() {
         let mut state = state();
-        let owner = AccountId::new(
-            KeyPair::from_seed(b"table-owner-alias".to_vec(), Algorithm::Ed25519)
-                .public_key()
-                .clone(),
-        );
+        let key = KeyPair::from_seed(b"table-owner-alias".to_vec(), Algorithm::Ed25519);
+        let owner = AccountId::new(key.public_key().clone());
+        state.world.record_account_controllers_for_tests([
+            iroha_data_model::account::AccountController::single(key.public_key().clone()),
+        ]);
         let alias = AccountAlias::domainless(
             "captured".parse().expect("alias label"),
             DataSpaceId::UNIVERSAL,
@@ -2715,38 +2724,47 @@ mod tests {
         assert_eq!(before.generation, state.state_view_generation());
         assert_eq!(before.nodes()[0].table_id(), "world.account_aliases");
         assert_eq!(before.nodes()[0].row_count(), 1);
-        let first_three = capture_tables_once(
+        let four_tables = LeafLimits {
+            max_tables: 4,
+            ..limits()
+        };
+        let first_four = capture_tables_once(
             &state,
-            FIRST_THREE_TABLES,
-            &TABLE_MATERIALIZERS[..3],
-            policy(limits()),
+            FIRST_FOUR_TABLES,
+            &TABLE_MATERIALIZERS[..4],
+            policy(four_tables),
         )
-        .expect("three bounded actual tables")
+        .expect("four bounded actual tables")
         .expect("stable generation");
         assert_eq!(
-            first_three
+            first_four
                 .nodes()
                 .iter()
                 .map(CanonicalTablePairedSnapshot::table_id)
                 .collect::<Vec<_>>(),
-            ["world.domains", "world.accounts", "world.account_aliases"]
+            [
+                "world.domains",
+                "world.accounts",
+                "world.account_controllers",
+                "world.account_aliases"
+            ]
         );
         assert_eq!(
-            first_three
+            first_four
                 .nodes()
                 .iter()
                 .map(CanonicalTablePairedSnapshot::row_count)
                 .collect::<Vec<_>>(),
-            [0, 1, 1]
+            [0, 1, 1, 1]
         );
         assert!(matches!(
             capture_tables_once(
                 &state,
-                FIRST_THREE_TABLES,
-                &TABLE_MATERIALIZERS[..3],
+                FIRST_FOUR_TABLES,
+                &TABLE_MATERIALIZERS[..4],
                 policy(LeafLimits {
                     max_rows: 1,
-                    ..limits()
+                    ..four_tables
                 }),
             )
             .err()
@@ -2774,11 +2792,11 @@ mod tests {
             Err(LeafError::RootMismatch)
         ));
 
-        let alternate = AccountId::new(
-            KeyPair::from_seed(b"table-owner-replacement".to_vec(), Algorithm::Ed25519)
-                .public_key()
-                .clone(),
-        );
+        let key = KeyPair::from_seed(b"table-owner-replacement".to_vec(), Algorithm::Ed25519);
+        let alternate = AccountId::new(key.public_key().clone());
+        state.world.record_account_controllers_for_tests([
+            iroha_data_model::account::AccountController::single(key.public_key().clone()),
+        ]);
         state.world.accounts.insert(
             alternate.clone(),
             crate::state::AccountValue::new(AccountDetails::default()),

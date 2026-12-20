@@ -141,7 +141,7 @@ mod tests {
         let issuer = KeyPair::try_from_seed(vec![0x61; 32], Algorithm::Ed25519).unwrap();
         let reserve = KeyPair::try_from_seed(vec![0x62; 32], Algorithm::Ed25519).unwrap();
         let definition = AssetDefinitionId::derive_from_components(
-            DomainId::try_new("kina", "bpng").unwrap(),
+            DomainId::try_new("kina", "bank").unwrap(),
             "pgk".parse().unwrap(),
         );
         let policy = RetailDailyLimitPolicyV1 {

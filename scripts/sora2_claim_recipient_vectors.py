@@ -38,8 +38,9 @@ Review codes
     `resource_limit` for the literal bound); `derived_account`;
     `commitment:<ERR_*>` (a version 2 refusal of section 2's parser);
     `non_canonical_spelling`; `protocol_account`; `unassigned_curve`; and for
-    rows `remark` (unknown version), `several_burns`, `before_reservation_start`, `amount_not_xor_quantity`
-    and `derived_inventory_unattested`. Holds: `claimed_after_height`,
+    rows `remark` (unknown version), `several_burns`, `before_reservation_start`,
+    `zero_amount`, `amount_not_xor_quantity` and `derived_inventory_unattested`.
+    Hold codes include `claimed_after_height`,
     `store_claimed_not_consumed_at_height`, `store_has_unparseable_claimed_hash`,
     `unparseable_applied_claim_hash`.
 
@@ -498,6 +499,10 @@ def burn_cases(rekey: Dict[str, Any], vectors: Dict[str, Any]) -> List[Dict[str,
              claims=[{**claim(22, CHECKPOINT + 1, "R2"), "sora2_tx_hash": "unknown"}]),
         case("B18", "an unknown version has no parser even with a valid commitment recipient",
              [burn(23, start, v1, version=3)], [row(23, review("remark"), payable=False)]),
+        case("B19", "a zero burn reserves no XOR for either recipient version",
+             [burn(24, start, r1, amount="0"), burn(25, start, v1, version=2, amount="0")],
+             [row(24, review("zero_amount"), payable=False, amount="0"),
+              row(25, review("zero_amount"), payable=False, amount="0")]),
     ]
 
 

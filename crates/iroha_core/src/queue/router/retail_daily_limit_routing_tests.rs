@@ -28,7 +28,7 @@ fn fixture() -> (State, Nexus, KeyPair, RetailDailyLimitPolicyV1) {
             .public_key()
             .clone(),
     );
-    let domain = DomainId::try_new("retail", "bpng").unwrap();
+    let domain = DomainId::try_new("retail", "bank").unwrap();
     let definition =
         AssetDefinitionId::derive_from_components(domain.clone(), "kina".parse().unwrap());
     let policy = RetailDailyLimitPolicyV1 {
@@ -78,7 +78,7 @@ fn fixture() -> (State, Nexus, KeyPair, RetailDailyLimitPolicyV1) {
         DataSpaceMetadata::default(),
         DataSpaceMetadata {
             id: policy.physical_dataspace,
-            alias: "bpng".into(),
+            alias: "bank".into(),
             description: None,
             fault_tolerance: 1,
         },
@@ -90,7 +90,7 @@ fn fixture() -> (State, Nexus, KeyPair, RetailDailyLimitPolicyV1) {
             LaneConfig::default(),
             LaneConfig {
                 id: LaneId::new(2),
-                alias: "bpng".into(),
+                alias: "bank".into(),
                 dataspace_id: policy.physical_dataspace,
                 ..LaneConfig::default()
             },
@@ -128,7 +128,7 @@ fn instructions(key: &KeyPair, policy: &RetailDailyLimitPolicyV1) -> [Instructio
                 "Kina",
                 NumericSpec::fractional(2),
                 AssetBalancePolicy::DataspaceRestricted,
-                Some(DomainId::try_new("retail", "bpng").unwrap()),
+                Some(DomainId::try_new("retail", "bank").unwrap()),
             ),
             policy: policy.clone(),
         }
@@ -279,7 +279,7 @@ fn retail_declared_scope_substitution_cannot_escape_catalog_or_native_source() {
         DataSpaceMetadata::default(),
         DataSpaceMetadata {
             id: policy.physical_dataspace,
-            alias: "bpng".into(),
+            alias: "bank".into(),
             description: None,
             fault_tolerance: 1,
         },
@@ -297,7 +297,7 @@ fn retail_declared_scope_substitution_cannot_escape_catalog_or_native_source() {
             LaneConfig::default(),
             LaneConfig {
                 id: LaneId::new(2),
-                alias: "bpng".into(),
+                alias: "bank".into(),
                 dataspace_id: policy.physical_dataspace,
                 ..LaneConfig::default()
             },

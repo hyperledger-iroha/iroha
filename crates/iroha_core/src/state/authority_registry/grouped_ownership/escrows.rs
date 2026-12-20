@@ -79,9 +79,15 @@ impl<'world> CheckedEscrows<'world> {
     }
 }
 
-/// A 50-byte seller and buyer with three singleton groups on both images and no undo.
-/// This local scheduling reference is neither a validity limit nor a worst-case bound.
-pub(in crate::state) const ESCROW_WORK_PER_ROW: u64 = 1604;
+/// One escrow with a seller, a buyer and a status in both images without undo.
+/// Each group pays eight advances and eight complete pair widths. Four buyer
+/// projections also pay for the option. This is a local scheduling reference.
+pub(in crate::state) const ESCROW_WORK_PER_ROW: u64 = {
+    let account = iroha_data_model::account::commitment::ACCOUNT_ID_LEN as u64;
+    let participant = 8 + 8 * (account + 32);
+    let status = 8 + 8 * (1 + 32);
+    2 * participant + status + 4
+};
 
 struct EscrowWork(u64);
 impl EscrowWork {

@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.sdk.crypto
 
+import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -7,6 +8,9 @@ import kotlin.test.assertTrue
 import org.hyperledger.iroha.sdk.address.AccountAddress
 import org.hyperledger.iroha.sdk.address.AccountAddressErrorCode
 import org.hyperledger.iroha.sdk.address.AccountAddressException
+import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
+import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
+import org.hyperledger.iroha.sdk.address.NativeAccountFixtures
 import org.hyperledger.iroha.sdk.address.PublicKeyPayload
 import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
@@ -54,6 +58,44 @@ class NativeAccountKeyAdmissionTest {
             )
         }
         assertEquals("native account permission prehash rejected input (-4)", error.message)
+    }
+
+    @Test
+    fun permissionPrehashAndFinalizationBindTheSameWalletAndChange() {
+        // Rust checks this exact frame against fixture_key_pair(72) in the bridge tests.
+        val file = generateSequence(File(".").canonicalFile) { it.parentFile }
+            .map { File(it, "fixtures/account/read_permission_policy_v1.hex") }.first(File::isFile)
+        val policy = NativeAccountFixtures.bytes(file.readText(Charsets.US_ASCII).trim())
+        val seed = ByteArray(32)
+        "connect-accel-test-seed".toByteArray().copyInto(seed)
+        seed[31] = 72
+        val algorithm = SigningAlgorithm.ED25519
+        val (privateKey, publicKey) = NativeSignerBridge.keypairFromSeed(algorithm, seed)
+        fun wallet(key: ByteArray): String = AccountAddress.fromMultisigPolicy(
+            MultisigPolicyPayload.of(1, 1, listOf(MultisigMemberPayload(1, 1, key))),
+        ).toI105Default()
+        val authorityId = wallet(publicKey)
+        val other = TestEd25519Keys.publicKey(73)
+        val otherWallet = wallet(other)
+        val reporterId = AccountAddress.fromAccount(other, "ed25519").toI105Default()
+        val fees = """{"payer":"authority","value":{"charge_limits":[{"kind":{"kind":"nexus","value":null},"asset_definition_id":"4ZrjxJnU1jgnW1yRYdDEyMH8dCEi","max_amount":"10"}],"gas_limit":null}}""".toByteArray()
+        val time = 1_700_000_000_000L
+        fun prehash(id: String, change: Int) = NativeSignerBridge.accountReadPermissionMultisigPayloadHash(
+            network, id, policy, reporterId, change, time, fees,
+        )
+        fun finalize(id: String, change: Int, signature: ByteArray) =
+            NativeSignerBridge.finalizeAccountReadPermissionMultisig(
+                network, id, policy, reporterId, change, time, fees, signature,
+            )
+        for (change in 1..2) {
+            val hash = prehash(authorityId, change)
+            val signature = NativeSignerBridge.signDetached(algorithm, privateKey, hash)
+            val signed = finalize(authorityId, change, signature)
+            assertTrue(signed.versionedSignedTransaction.isNotEmpty())
+            assertFailsWith<IllegalArgumentException> { prehash(otherWallet, change) }
+            assertFailsWith<IllegalArgumentException> { finalize(otherWallet, change, signature) }
+            assertFailsWith<IllegalArgumentException> { finalize(authorityId, 3 - change, signature) }
+        }
     }
 
     @Test

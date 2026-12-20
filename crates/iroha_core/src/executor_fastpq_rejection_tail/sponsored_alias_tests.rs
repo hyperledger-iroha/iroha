@@ -267,6 +267,7 @@ fn sponsored_tail_sizes_original_custody_across_local_and_pending_substitution()
                 .sponsor_vault_custody_account_id,
             pending
         );
+        assert_eq!(tx.nexus.fees.sponsor_vault_custody_account_id, local);
         assert_eq!(
             crate::executor::root_fees::sponsor_vault_custody(&tx).unwrap(),
             &original
@@ -278,7 +279,7 @@ fn sponsored_tail_sizes_original_custody_across_local_and_pending_substitution()
             assert!(
                 matches!(result, Err(ValidationFail::NotPermitted(ref reason))
                     if reason == SOURCE_INTRINSIC_REJECTION),
-                "one byte below the original account must refuse before work: {result:?}"
+                "one byte below the original transcript must refuse before work: {result:?}"
             );
         } else {
             result.expect("the exact bound fits with distinct local and pending accounts");

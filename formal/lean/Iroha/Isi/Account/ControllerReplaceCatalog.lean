@@ -50,6 +50,20 @@ theorem replace_guards {c who old target} {w v : World State}
   obtain ⟨_,_,_,hr,hc⟩ := scan_ok hp.scan
   exact ⟨ha.quiet,ha.changes,ha.fresh,hc,hr⟩
 
+/-- Successful controller replacement excludes a retained anonymous Parliament bond. -/
+theorem replace_anonymous_clear {c who old target} {w v : World State}
+    (h : (replace c who old target).run w = .ok ((),v)) :
+    w.fam.parliament.anonymousRetained old ≠ true := by
+  obtain ⟨_,⟨_,_,_,_,⟨_,hp,_⟩,_⟩,_⟩ := replace_replaced h
+  have scan := hp.scan
+  simp only [Preflight.scan] at scan
+  obtain ⟨⟨⟩,_,next⟩ := bind_ok scan
+  obtain ⟨_,guarded,_⟩ := bind_ok next
+  have clear : Parliament.clear w.fam.parliament old = true := check_ok guarded
+  intro retained
+  rw [Parliament.anonymous_retained_member_blocks _ _ retained] at clear
+  contradiction
+
 theorem replace_backed {c who old target} {w v : World State} {ks : List AssetKey}
     (h : (replace c who old target).run w = .ok ((),v))
     (covers : ∀ k ∈ touchedKeys ((replace c who old target).trace w), k ∈ ks) (nd : ks.Nodup)
@@ -136,6 +150,8 @@ isi "iroha.account.controller.replace" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_governance(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_oracle(",
     "crates/iroha_core/src/smartcontracts/isi/multisig/parliament_rekey.rs::pub(super) fn ensure_account_rekey_preserves_bindings(",
+    "crates/iroha_core/src/state/parliament_anonymous_tables.rs::pub(crate) fn retains_citizenship_bond(",
+    "crates/iroha_core/src/governance/parliament_anonymous/election.rs::pub(crate) fn retains_citizenship_bond(",
     "crates/iroha_core/src/sns.rs::fn prepare_all_account_alias_lease_rekeys(",
     "crates/iroha_core/src/smartcontracts/isi/bond.rs::pub(crate) fn rekey_bond_references(",
     "crates/iroha_core/src/smartcontracts/isi/triggers/mod.rs::pub(crate) fn preflight_c10_rekey(",
@@ -152,7 +168,7 @@ isi "iroha.account.controller.replace" where
   effects := [replace_within]
   authority := [replace_authority]
   conservation := [replace_balances]
-  invariant := [replace_objects, replace_guards, replace_backed]
+  invariant := [replace_objects, replace_guards, replace_anonymous_clear, replace_backed]
   property := [stranded_counterexample, reserve_escape_counterexample, fee_sink_counterexample,
     removed_account_refuses_credit]
 

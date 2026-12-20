@@ -719,6 +719,31 @@ serviced vote. It assumes open receive gates, successful decoding and aggregatio
 of the actual batch in signer order. BLS authentication, original signing history,
 network arrival and scheduling are interfaces.
 
+Delayed Prepare recovery keeps the first acknowledged local view and, for
+a committee with a positive fault allowance, the latest newer one.
+The driver can attach the first local vote to the outgoing record at dispatch.
+`PrepareReplay.retainedHead` and `dispatchPreserves` describe its origin and
+preservation of the signing reservation. `DriverPrepare.loadedRecordBound`
+checks any earlier signature with the same key and domain, requires a strictly
+later reservation and leaves the latest signature check in force. On an
+eligible R4 restart, `PrepareReplay.validRevive` and `packedRestart` cover
+independent filtering of each original vote and the resulting collector order.
+They assume an intact store, correct verification of the signed fields, an
+unchanged local seat and the per-vote body and certificate checks.
+`CompiledRecordCheck.decodedPrepares` instantiates the compiled decoder’s
+signature check with the two exact Prepare preimages. Cryptographic
+verification remains an input. The driver check matches source tokens
+for these methods and the dispatch branch.
+`PrepareReplay.packedSeed`, `packedIntake`, `packedReplace` and `packedFilter`
+relate the interleaved vote vector to two separate collectors. `flatGlobal`
+bounds the vector at 42 votes for the largest global committee, plus one
+dispatched write. `pairQuorum` requires exactly one view and one value.
+If both collectors are short, `pairCadence` alternates eligible local votes.
+With a pending request, a short first collector, an eligible full newer
+collector and successful aggregation and verification, `latestProgress`
+shows that the next rebroadcast can send the newer QC without a restart.
+Delivery and the survival of a common signed quorum remain assumptions.
+
 `CertificateBitmap.checked` starts with the original signer bytes. For a
 supported committee of up to 1024 members it checks width and padding,
 derives signer positions in committee order and connects them to the key
@@ -937,7 +962,10 @@ retry, successful primitive operations and delivery to a receptive Core.
   `verifyWitness_nodes` supplies `PreparedIdentity.nodes` on either route. The
   laws assume a single seal mint after `set_execution_outputs` accepted the value
   under write-once limits, and checks that read only certificate-free wire
-  values. They also assume a measurement that rechecks every cached internal
+  values. The driver checks pin the block-start capacity capture and both C10
+  helpers. The frozen limits must cover C10 results while the service is
+  selected or any registered C10 contract profile or trigger remains.
+  The laws also assume a measurement that rechecks every cached internal
   node and the current archive cap, and collision resistance of the executed
   wire hash.
   `NativeApply.Ready.checked` derives the frame checks from
@@ -1341,6 +1369,13 @@ Each target audits its theorems' transitive axiom dependencies. The source check
 
 The transform replay compiles the Rust FFT and checks every bit-reversed index and every forward and inverse output on nine domains of 1 through 8,192 rows. The AMX reservation replay compares the compiled shape, quota and unsigned Prepare deferral checks on 17,220 inputs and tests nine mutations. It checks handoff admission when ordinary capacity is full and tests all five native progress variants before another admission. The carrier search replay varies the status locator and the applied height independently across 14,820 inputs, including pending, stale and failed observations. It compares each search bound and retry decision with Lean and tests HC880 and HC897. The decision replay compares Rust and Lean with an independent enumeration of required heights on 7,872 histories. It checks the restore coverage verdict and the exact list of retained epochs across gaps, changes of witness, settled votes and saturating deadlines. It also runs the original Prepare capacity check and hold method against the Lean guards on 144 cases around the 4,096-row limit. `prepare_space_iff` and `hold_space_iff` characterize exactly when the incoming certificate frees a slot. A deadline at the watermark or an open Yes stays protected. DM61 restores the premature full-table refusal.
 
+The same replay checks 32 handoffs from the current and previous epochs. It compares
+the native code following certificate verification with Lean's `participantHandoff`
+and an independent verdict. It covers early blocks, missing or invalid boundaries,
+the installed successor and conflicting successors. DM62 accepts any prior-epoch
+certificate as a stale replay. Certification and successor validation are inputs to
+these cases. The signed Rust tests exercise those checks with actual certificates.
+
 The degree replay compiles the Rust hash gadget and checks each emitted register's structural degree and masked width, followed by every hash output slot's width, against Lean. The public-column replay compiles the checkout's Rust projection and SMT constructor. It compares both index tables and all 512 phases to Lean and checks the schedule across 65,536 physical rows. Two distinct statements exercise all 704 stored addresses and all 49 values per address. Clearing each of the six digest markers independently checks the rejection path. The field fixture checks six scalar operand pairs, six full-width reductions and five quartic products. The protocol fixture pairs six q77 tapes with their expected outputs and 27 AMX block closures with their expected decision writes and row retention. It exercises both signed boundaries and prior Commit, Abort and pending states. Check the expectations in Lean and replay the checked-in fixtures against Rust with the following commands.
 
 ```sh
@@ -1400,11 +1435,13 @@ cargo test --locked -p fastpq_prover --lib -- backend::compact_transfer_air::tes
 | `RelayDelivery.extend_matches_verifier`, `RelayDelivery.rewind_clears_election` | A lower target restarts the proof walk under the original genesis trust. The restart clears the contiguous decisions and any older retained election evidence. |
 | `RelayDelivery.earlier_execution_survives`, `RelayRestart.propose_checkpoint`, `RelayRestart.early_checkpoint_reopens` | When the walk finds the carrier before the locator's hint, the checkpoint records the actual height. This effective target is an admissible advance of the same identity. The restart and publication histories use the effective target for each advance. Their fixed-target progress results require that target to stabilize. |
 | `RelayDelivery.custody_invariant`, `RelayDelivery.unique_application`, `RelayDelivery.prepare_requires_consent`, `RelayDelivery.fair_funded_replacement`, `RelayDelivery.exhausted_stays_unpaid` | For ordinary funded delivery, every superseded carrier has a certified rejection. Under consistent destination finality, at most one selected identity can have applied. A fresh Prepare requires consent. A durably selected replacement with certified execution is eventually recorded delivered when its locator stabilizes and reads and persistence succeed repeatedly. A certified rejection at the third ordinal leaves delivery unfulfilled permanently. |
+| `RelayDelivery.pending_observation_step`, `pending_ack_iff` | For an admitted handoff with a pending carrier, one more observation within the remaining cadence preserves the selected identity and ordinal. Acknowledgement requires that same completed identity and a freshly verified execution receipt. This models the decision after prefix reads under the original lease and budget, assuming successful persistence. It establishes no timing guarantee. |
 | `RelayRestart.restart_selects_named`, `RelayRestart.interrupted_retry`, `RelayRestart.fair_restart_recovery` | Reopening a previously durable Unix custody slot selects the authenticated original or its authorized replacement. Partial staging writes and stale comparisons cannot advance its cursor. After a rename and before directory sync, system recovery can retain either complete version. Once enough verified publications survive and the locator stays correct, the restarted relay reaches the original carrier's certified execution. |
 | `RelayRestartWindow.observed_complete_then_rollback`, `RelayRestartWindow.reconciled_permanent`, `RelayRestartWindow.fair_sealed_recovery` | A read-only reopen can see a complete cursor after rename. A later system crash before directory sync can restore the previous cursor. Successful reconciliation makes the observed version durable across further crashes in that replacement window. Repeated visits reach certified execution when enough verified cursor advances survive and are synced. |
 | `RelayReservation.visit_quota`, `RelayReservation.visit_preserves_obligation`, `RelayReservation.fair_reservation`, `RelayReservation.handoff_without_ack`, `RelayReservation.from_absence_to_history` | An ordinary slot consumes ordinary capacity. The exact carrier and handoff pair has a separate quota. Interrupted reservation can leave a partial group. Both recoverable directory images respect the quota. Repair preserves the exact contents of existing signed and in-progress records. Under the observation lease, one completed eligible visit makes the group durable. Even if each creator loses its acknowledgement, the next successful inventory sync makes both records durable when both names survive. A newly reserved ordinary slot can enter the authenticated replacement history. |
 | `RelayReservation.can_defer_iff`, `RelayReservation.defer_preserves`, `RelayReservation.single_slot_progress` | Under the workflow runner and original observation leases, a Prepare grant refusal before signing can return only the exact identity-free ordinary reservation. Both recoverable images preserve the journals, approval floor, handoff members, signed carriers and proof checkpoints. With a single ordinary slot, confirmed removal lets the next completed visit reserve it for another source. Retrying the unsigned Prepare requires fresh admission. |
 | `RelayHistory.history_window`, `RelayHistory.stale_writer_seals`, `RelayHistory.fair_durable_windows` | Before comparing the file digest, each publication syncs the custody directory. Across any sequence of replacements and crashes, the visible checkpoint is at most one authorized transition ahead of the durable one. Even a failed stale comparison can make the prior visible checkpoint durable. For a stable carrier with certified execution, recurring service eventually makes its completed cursor permanent when each counted advance survives to a directory sync. A later inventory or publication can supply that sync even if the writer lost its acknowledgement. |
+| `RelayHistoricalHandoff.publication_gate`, `observation_requires_effect`, `check_sound`, `split_budget`, `occupied_cold_recovery` | A failed native proof check precedes file publication. When a later pair fills the handoff quota, a cold predecessor scan can advance the schedule only with a verified successful execution of the requested effect. Fixed-source visits compose across read budgets. Progress assumes stable trust and lease, an adequate height bound, successful successor reads and no shutdown. The volatile cursor confers no carrier acknowledgement, signing authority or durable checkpoint. |
 | `ready_closes`, `Trace.all_serviced_settle`, `Trace.eventual_atomic_resolution` | Starting from a pending Begin, eventual execution of a due global block and service of every outstanding funded leg imply a common time after which the global decision and all those settlements agree permanently. A matching admissible settlement attempt pays or refunds its escrow. |
 
 Names in this table are under `Amx`. The trace reuses the native ISI models for the global coordinator and independent data space roots. Assumptions include consistent initial state, transaction identity binding, authenticated inclusion and finality, original custody, and representable block heights and times. Settlement also depends on fees, available funds, and the asset policy admitting the movement at execution. Restore relies on the enclosing authenticated State or replay of certified handoffs for the provenance of each committee. Relay recovery assumes a stable finalized Global prefix and access to the original source. Ready permits an expiry submission. A subsequent decision or a destination policy can still determine the outcome of execution.

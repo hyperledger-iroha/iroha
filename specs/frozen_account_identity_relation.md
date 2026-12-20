@@ -27,6 +27,7 @@ share `borrowed_controller_work::prepay_account_id`, which charges `ACCOUNT_ID_L
 (50) once per account operand and preserves the caller's typed refusal. Each
 account comparison costs 100 even when the classes differ. Equality reads only
 the stored commitments and requires no signing key or multisig member list.
+The same check applies when the controller for a commitment is unknown.
 
 One account with one UAID and one opaque identifier costs 296 for the forward
 scan, 166 for the reverse UAID scan and 232 for the reverse opaque scan per image.
@@ -55,10 +56,9 @@ Local work/pool/row/payload refusal leaves the same original block available for
 retry. Last snapshot owner refunds retained charges after final backing retirement.
 Later target publication cannot refresh any original; Replace keeps rewound images.
 
-This scoped adapter advances the closed 217-output catalog to 192 native callbacks,
-six completed checked outputs and 19 explicit missing adapters. These are encoder
-coverage counts only. It returns no complete State root, joint predecessor
-coherence, private disclosure, execution anchor, finality or release qualification.
+The frozen adapter checks `world.accounts`. It returns no complete State root,
+joint predecessor coherence, private disclosure, execution anchor, finality or
+release qualification.
 Existing paired schema-name/selection/serializer scratch funding remains open.
 TODO: join every remaining checked output, canonical cell/frontier and authenticated
 history with all original owners/modes/predecessors in the sole StatePublication

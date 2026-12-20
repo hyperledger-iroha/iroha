@@ -10664,7 +10664,8 @@ test("submitTransactionAndWait captures a rejection after opening the event subs
   client.submitTransaction = async () => { assert.equal(opened, true); release(); };
   client.waitForTransactionStatus = async () => {
     throw new TransactionStatusError(finalHash, "Rejected", {
-      hash: finalHash, status: { kind: "Rejected", block_height: 27 },
+      hash: finalHash, scope: "global", resolved_from: "state",
+      status: { kind: "Rejected", block_height: 27 },
     });
   };
   await assert.rejects(client.submitTransactionAndWait(Buffer.from([1]), { captureRejection: true }),

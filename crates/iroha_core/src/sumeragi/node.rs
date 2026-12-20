@@ -853,6 +853,25 @@ struct IsolatedSource {
     fastpq_target: Option<u64>,
 }
 
+impl IsolatedSource {
+    // Only the copied current-format suffix is executable. The immutable
+    // foundation F was independently checked by the archive before this
+    // call. A snapshot at the encoding cut A or at the tip has no usable
+    // current-format prefix/successor pair.
+    fn admits_archived_suffix(
+        &self,
+        copied_root: &std::path::Path,
+        last_archived: u64,
+        restored: u64,
+        stored: usize,
+    ) -> bool {
+        self.fastpq_target.is_none()
+            && self.lanes == copied_root.join("lanes")
+            && last_archived < restored
+            && usize::try_from(restored).is_ok_and(|height| height < stored)
+    }
+}
+
 // One original signed-genesis/bootstrap and executor owner. Isolated replay changes
 // only physical destinations and local observations; all execution checks are shared.
 #[expect(
@@ -876,6 +895,11 @@ fn prepare_genesis(
     if startup::applied_height(&state) != 0 {
         return Err(NodeError::Input(
             "the state must be empty: Sumeragi applies genesis only to an empty State".into(),
+        ));
+    }
+    if state.kura().taira_origin().is_some() {
+        return Err(NodeError::Input(
+            "Taira adoption cannot replay from genesis".into(),
         ));
     }
     // Genesis: re-execute the stored one, or apply the supplied one.
@@ -1118,9 +1142,23 @@ fn prepare_restored(
             .map_err(|error| NodeError::Input(error.to_string()))?;
     }
     let identity = if let Some(origin) = inputs.state.kura().taira_origin() {
-        if isolated_source.is_some() {
+        // The same authenticated keyed claim and ratified foundation as
+        // live startup are mandatory. Isolated replay additionally requires
+        // a private copy, its own lanes and a nonempty current-format suffix.
+        let kura = inputs.state.kura();
+        if let Some(source) = isolated_source.as_ref()
+            && (!kura.is_temporary_staging()
+                || !kura.taira_encoding_boundary().is_some_and(|pins| {
+                    source.admits_archived_suffix(
+                        &kura.store_root(),
+                        pins.last_archived,
+                        height,
+                        kura.blocks_count(),
+                    )
+                }))
+        {
             return Err(NodeError::Input(
-                "Taira adoption cannot replay from genesis".into(),
+                "Taira replay requires a copied authenticated current snapshot and its certified successor".into(),
             ));
         }
         restored_taira_identity(&inputs, height, origin)?
@@ -1816,6 +1854,22 @@ mod tests {
     #[path = "root_owner_tests.rs"]
     mod root_owner_tests;
     #[test]
+    fn isolated_taira_replay_requires_a_current_snapshot_and_copied_successor() {
+        let root = std::path::Path::new("temporary");
+        let mut source = super::IsolatedSource {
+            lanes: root.join("lanes"),
+            fastpq_target: None,
+        };
+        // F=2, A=3. Only the current snapshot at 4 has a successor in this copy.
+        assert!(source.admits_archived_suffix(root, 3, 4, 5));
+        for height in [0, 2, 3, 5, 6, u64::MAX] {
+            assert!(!source.admits_archived_suffix(root, 3, height, 5));
+        }
+        assert!(!source.admits_archived_suffix(std::path::Path::new("other"), 3, 4, 5));
+        source.fastpq_target = Some(5);
+        assert!(!source.admits_archived_suffix(root, 3, 4, 5));
+    }
+    #[test]
     fn configuration_fingerprint_binds_effective_runtime_settings() {
         use super::{DriverConfig, SumeragiLocalOverrides, configuration_fingerprint};
         let local = SumeragiLocalOverrides::default();
@@ -1879,7 +1933,7 @@ mod tests {
     };
     use iroha_data_model::{
         isi::Log,
-        transaction::{FeePaymentIntent, TransactionEntrypoint},
+        transaction::{FeeChargeKind, FeePaymentIntent, TransactionEntrypoint},
     };
     use iroha_genesis::{GenesisBuilder, GenesisTopologyEntry};
     use iroha_model_base::{chain::ChainId, peer::PeerId};
@@ -2677,7 +2731,7 @@ mod tests {
                 .quote
                 .charges
                 .iter()
-                .any(|charge| !charge.max_bound.is_zero()),
+                .any(|charge| charge.kind == FeeChargeKind::Nexus && !charge.max_bound.is_zero()),
             "ordinary fixture input must pay its positive committed fee"
         );
         drop(view);

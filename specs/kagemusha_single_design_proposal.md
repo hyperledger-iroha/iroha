@@ -2151,8 +2151,8 @@ change, and the release driver builds and releases it:
 2. **`firstDeviceAuthentication` is removed everywhere at once.** That selection
    carries a Google OAuth client, a Play Integrity cloud project and a second
    attested sign-up key. It goes from the signed v7 runtime the release driver
-   composes; from Native installed selection (`installed/selection.rs` and
-   `selection/bpng.rs`); from BPNG Core's runtime projection, together with its
+   composes, from Native installed selection (`installed/selection.rs`),
+   from the application runtime projection, together with its
    Play Integrity secret; from the Android app's first-device bootstrap and
    schema; and from the iOS runtime decode. Removing one alone breaks startup,
    because all current consumers require the same closed runtime field roster.
@@ -2162,7 +2162,7 @@ change, and the release driver builds and releases it:
    issuer worker, its configuration and the Python verifier admitting under §2.2
    with no Play Integrity token or hardware selector; the E5 `PlatformEvidenceV1`
    and E6 `IssuerEvidenceV1` Android arms carrying the chain only; the closed
-   §2.4 refusal codes, exported by Native and relayed unchanged by BPNG Core and
+   §2.4 refusal codes, exported by Native and relayed unchanged by applications and
    the Kotlin and Swift SDKs, which also keep a withheld E6 delivery distinct
    from a terminal Refused outcome (§2.4); and an issuer that never sets fact
    bit 9; native evidence validation and credential circuits reject that reserved bit.

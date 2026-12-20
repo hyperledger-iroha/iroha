@@ -29,9 +29,13 @@ ARG FEATURES=""
 
 WORKDIR /iroha
 COPY . .
-RUN for input in aes.ptx bitonic_sort.ptx bn254.ptx poseidon.ptx sha256.ptx sha256_leaves.ptx sha256_pairs_reduce.ptx sha3.ptx signature.ptx vector.ptx provenance.v1 provenance.v1.pub provenance.v1.sig; do \
-    test -f "crates/ivm/cuda/${input}" && test ! -L "crates/ivm/cuda/${input}" || exit 1; \
-done; \
+RUN cuda_inputs=0; \
+    for input in aes.ptx bitonic_sort.ptx bn254.ptx poseidon.ptx sha256.ptx sha256_leaves.ptx sha256_pairs_reduce.ptx sha3.ptx signature.ptx vector.ptx provenance.v1 provenance.v1.pub provenance.v1.sig; do \
+        if [ ! -e "crates/ivm/cuda/${input}" ] && [ ! -L "crates/ivm/cuda/${input}" ]; then continue; fi; \
+        test -f "crates/ivm/cuda/${input}" && test ! -L "crates/ivm/cuda/${input}" || exit 1; \
+        cuda_inputs=$((cuda_inputs + 1)); \
+    done; \
+    case "$cuda_inputs" in 0|13) ;; *) echo "Incomplete IVM CUDA bundle" >&2; exit 1 ;; esac; \
     cargo build --locked --features "${FEATURES}" \
     --bin iroha3d \
     --bin sorafs_governance_dag \

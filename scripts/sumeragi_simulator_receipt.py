@@ -34,6 +34,7 @@ REGRESSIONS = {
     "sim::tests::det_s32e_f24_restarts_from_the_forged_parent_at_r5",
     "sim::tests::det_s32f_f24_distinguishes_proposal_corruption_from_parent_recommit",
     "sim::tests::det_s32g_f24_rejects_a_halt_only_on_a_later_restart",
+    "sim::tests::det_s32h_f24_forges_an_existing_durable_parent",
     "sim::world::clock_guard::tests::clock_guard_committed_parent_wait_retains_work_until_clock_recovery",
     "sim::world::clock_guard::tests::clock_guard_completed_payload_waits_after_build_latency_backstep",
     "sim::world::clock_guard::tests::clock_guard_fresh_proposal_waits_after_authored_queue_backstep",

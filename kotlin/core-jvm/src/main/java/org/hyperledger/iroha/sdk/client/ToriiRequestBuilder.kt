@@ -41,10 +41,9 @@ internal object ToriiRequestBuilder {
         val builder = TransportRequest.builder()
             .setUri(target)
             .setMethod("POST")
-            .addHeader("Content-Type", "application/x-norito")
             .addHeader("Accept", acceptHeader)
             .setBody(norito)
-        applyHeaders(builder, extraHeaders)
+        applyHeaders(builder, extraHeaders, "application/x-norito")
         applyTimeout(builder, timeout)
         return builder.build()
     }
@@ -94,10 +93,9 @@ internal object ToriiRequestBuilder {
         val builder = TransportRequest.builder()
             .setUri(target)
             .setMethod("POST")
-            .addHeader("Content-Type", "application/x-norito")
             .addHeader("Accept", acceptHeader)
             .setBody(body)
-        applyHeaders(builder, extraHeaders)
+        applyHeaders(builder, extraHeaders, "application/x-norito")
         applyTimeout(builder, timeout)
         return builder.build()
     }
@@ -173,10 +171,9 @@ internal object ToriiRequestBuilder {
         val builder = TransportRequest.builder()
             .setUri(target)
             .setMethod("POST")
-            .addHeader("Content-Type", "application/json")
             .addHeader("Accept", acceptHeader)
             .setBody(body)
-        applyHeaders(builder, extraHeaders)
+        applyHeaders(builder, extraHeaders, "application/json")
         applyTimeout(builder, timeout)
         return builder.build()
     }
@@ -189,15 +186,28 @@ internal object ToriiRequestBuilder {
     }
 
     private fun resolve(baseUri: URI, path: String): URI {
+        // Joining after '?' or '#' would put the entire route in the query or fragment.
+        require(baseUri.rawQuery == null && baseUri.rawFragment == null) {
+            "Torii pipeline base URI must not contain a query or fragment"
+        }
         val base = baseUri.toString()
         val normalizedPath = if (path.startsWith("/")) path.substring(1) else path
         val joined = if (base.endsWith("/")) base + normalizedPath else "$base/$normalizedPath"
         return URI.create(joined)
     }
 
-    private fun applyHeaders(builder: TransportRequest.Builder, headers: Map<String, String>?) {
+    private fun applyHeaders(
+        builder: TransportRequest.Builder,
+        headers: Map<String, String>?,
+        contentType: String? = null,
+    ) {
+        if (contentType != null) builder.addHeader("Content-Type", contentType)
         if (headers.isNullOrEmpty()) return
         for ((key, value) in headers) {
+            require(!key.equals("Accept", ignoreCase = true)) { "Torii pipeline requests set their own Accept header" }
+            require(contentType == null || !key.equals("Content-Type", ignoreCase = true)) {
+                "Torii pipeline submissions set their own Content-Type header"
+            }
             builder.addHeader(key, value)
         }
     }

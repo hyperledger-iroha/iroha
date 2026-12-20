@@ -41,6 +41,7 @@ fn reject_truncated_and_fabricated_responses_before_decoding() {
         sccp: &[],
         destination: &[],
         tip: &[],
+        wallet: &[],
     };
     assert!(matches!(
         replay(&blank),

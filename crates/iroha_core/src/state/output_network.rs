@@ -15,7 +15,7 @@ use crate::{
     state::network_policy_routes::CapturedNetworkPolicyRoute,
     sumeragi::lanes::routing::{RootScopeReadScope, with_reused_root_scope_reads},
     tx::{
-        AcceptedTransaction, execution_attempt_from_admission_failure,
+        AdmittedEntrypoint, execution_attempt_from_admission_failure,
         rejected_transaction_gas_is_accountable,
     },
 };
@@ -25,12 +25,11 @@ use iroha_data_model::{
     events::{EventBox, trigger_completed::TriggerCompletedEvent},
     transaction::{TransactionResult, error::TransactionRejectionReason},
 };
-use std::borrow::Cow;
 
 struct FrozenNetworkSource<'source> {
     pub(super) routing: RoutingDecision,
     admission: Option<
-        Result<AcceptedTransaction<'source>, ExecutionAttemptError<TransactionRejectionReason>>,
+        Result<AdmittedEntrypoint<'source>, ExecutionAttemptError<TransactionRejectionReason>>,
     >,
     genesis: Option<crate::block::AuthenticatedGenesisTransaction>,
     quarantine: QuarantineAdmission,
@@ -52,6 +51,30 @@ pub(super) struct FrozenNetworkSources<'source> {
     sources: Vec<FrozenNetworkSource<'source>>,
     pub(super) order: Option<Vec<usize>>,
     quarantine_policy: FrozenQuarantinePolicy,
+}
+
+// At least two independent admission chunks. Below this, a scoped job
+// cannot split the work with the current minimum Rayon grain.
+const ADMISSION_GRAIN: usize = 32;
+const PARALLEL_INPUTS: usize = 2 * ADMISSION_GRAIN;
+
+/// Split only on a boundary where the ordered executor already has to
+/// change phases. A small block can cover digest work with its observation
+/// prefix even when it has no complete numeric window.
+fn execution_runs(order: &[usize]) -> (usize, usize) {
+    use crate::state::fastpq_quantity_capture::ordered::WINDOW;
+
+    let count = order.len();
+    if count < 8 || !order.iter().copied().eq(0..count) {
+        return (count, count);
+    }
+    let prefix = (count / 2).min(128);
+    let lead = if count >= PARALLEL_INPUTS && norito::core::unmetered_encode_root() {
+        prefix + (count / (6 * WINDOW)) * WINDOW
+    } else {
+        count
+    };
+    (prefix, lead)
 }
 
 impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
@@ -130,28 +153,10 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
         order: &[usize],
         cache: &mut IvmCache,
     ) -> Result<(), ExecutionAttemptError<String>> {
-        use crate::state::fastpq_quantity_capture::ordered::WINDOW as PAYMENT_WINDOW;
         self.state
             .fastpq_quantity_candidate
             .plan_network(order.len());
-        let prefix = if order.len() >= 8 && order.iter().copied().eq(0..order.len()) {
-            // Exercise enough of a medium block to see recurring senders
-            // before projecting the remainder.
-            (order.len() / 2).min(128)
-        } else {
-            order.len()
-        };
-        // The lead ends at a window boundary. Never split a scan or let a
-        // worker read a partially applied predecessor. Reordered blocks and
-        // short inputs use one run. The split affects local CPU scheduling only.
-        let lead = if order.len() >= PAYMENT_WINDOW
-            && prefix < order.len()
-            && norito::core::unmetered_encode_root()
-        {
-            prefix + (order.len() / (6 * PAYMENT_WINDOW)) * PAYMENT_WINDOW
-        } else {
-            order.len()
-        };
+        let (prefix, lead) = execution_runs(order);
         let pool = self.state.state_ref.pipeline_parallelism().pool();
         let sources = self
             .network_sources
@@ -294,7 +299,7 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
 
         let source = self.source.block();
         let inputs = source.external_entrypoints_slice();
-        if inputs.len() < 256
+        if inputs.len() < PARALLEL_INPUTS
             || receipts.len() != inputs.len()
             || !norito::core::unmetered_encode_root()
             || !inputs.iter().all(|input| matches!(
@@ -331,12 +336,12 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             inputs
                 .par_iter()
                 .zip_eq(receipts.par_iter())
-                .with_min_len(32)
+                .with_min_len(ADMISSION_GRAIN)
                 .map(|(input, receipt)| {
                     let _observations = isolate.then(crate::status::isolate_replay_observations);
                     let _profile = ChainDiscriminantGuard::enter(profile);
                     let admission = norito::core::unmetered_encode_root().then(|| {
-                        AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+                        AdmittedEntrypoint::validate(
                             input,
                             network,
                             drift,
@@ -405,19 +410,16 @@ impl<'source> ExecutionOutputProducer<'_, '_, 'source> {
             {
                 prepared
             } else if let Some(account) = genesis_account {
-                let TransactionEntrypoint::External(signed) = input else {
-                    return Err("authenticated genesis contains a non-signed Network source".into());
-                };
-                AcceptedTransaction::validate_genesis_with_now(
-                    signed,
+                AdmittedEntrypoint::validate_genesis(
+                    input,
                     parameters.sumeragi().max_clock_drift(),
                     account,
                     validation_time,
                 )
-                .map(|()| AcceptedTransaction::new_unchecked_entrypoint(Cow::Borrowed(input)))
+                .ok_or("authenticated genesis contains a non-signed Network source")?
                 .map_err(execution_attempt_from_admission_failure)
             } else {
-                AcceptedTransaction::accept_borrowed_entrypoint_at_time(
+                AdmittedEntrypoint::validate(
                     input,
                     &self.state.network_id,
                     parameters.sumeragi().max_clock_drift(),
@@ -701,7 +703,7 @@ pub(super) fn execute_network_attempt_with_amx<'attempt>(
     height: u64,
     routing: RoutingDecision,
     policy_route: &CapturedNetworkPolicyRoute,
-    admitted: Result<AcceptedTransaction<'_>, TransactionRejectionReason>,
+    admitted: Result<AdmittedEntrypoint<'_>, TransactionRejectionReason>,
     genesis: Option<&crate::block::AuthenticatedGenesisTransaction>,
     quarantine_overflow: bool,
     mut reservation: iroha_data_model::block::output_budget::ExecutionOutputReservation<'_>,
@@ -1539,6 +1541,37 @@ pub(super) mod penalty_decode_test_scope {
 #[cfg(test)]
 mod same_entrypoint_tests {
     use super::*;
+
+    #[test]
+    fn execution_runs_split_only_at_existing_pass_boundaries() {
+        for (count, expected) in [
+            (0, (0, 0)),
+            (7, (7, 7)),
+            (8, (4, 8)),
+            (63, (31, 63)),
+            (64, (32, 32)),
+            (127, (63, 63)),
+            (128, (64, 64)),
+            (255, (127, 127)),
+            (256, (128, 128)),
+            (1023, (128, 128)),
+            (1024, (128, 128)),
+            (6144, (128, 1152)),
+            (20_000, (128, 3200)),
+        ] {
+            let mut order: Vec<_> = (0..count).collect();
+            assert_eq!(execution_runs(&order), expected);
+            if count >= 8 {
+                let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32);
+                norito::core::with_decode_limits_scope(limits, || {
+                    assert_eq!(execution_runs(&order), (expected.0, count));
+                });
+                order.swap(0, count - 1);
+                assert_eq!(execution_runs(&order), (count, count));
+            }
+        }
+    }
+
     use iroha_data_model::{isi::Log, transaction::TransactionBuilder};
     use iroha_logger::Level;
 

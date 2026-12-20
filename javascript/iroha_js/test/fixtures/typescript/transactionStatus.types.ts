@@ -1,4 +1,5 @@
 import type {
+  submitSignedTransaction,
   ToriiAppliedTransactionStatus,
   ToriiBrowserClient,
   ToriiBrowserRequestOptions,
@@ -33,6 +34,12 @@ const genericBrowserHttpRequest: ToriiBrowserRequestOptions = {
 const nodePoll: TransactionStatusPollOptions = {
   intervalMs: 10,
 };
+const signedWait: Parameters<typeof submitSignedTransaction>[2] = {
+  waitForCommit: true,
+  timeoutMs: null,
+  signal: new AbortController().signal,
+};
+void signedWait;
 const browserPoll: ToriiBrowserTransactionStatusPollOptions = {
   intervalMs: 10,
   timeoutMs: null,

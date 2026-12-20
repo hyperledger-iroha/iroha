@@ -83,6 +83,16 @@ test("creation rejects reordered triggers, detached grants, and actions for anot
   }
 });
 
+test("usage programs must bind the exact requested NFT even with a matching trigger and grant", () => {
+  for (const provider of ["owner", "provider"]) {
+    const draft = subscriptionDraft("owner", "create", { usage: true, provider });
+    draft.summaries.usage.subscription_id = "sub-1$other.universal";
+    assert.throws(() => check(draft), /registered trigger action/);
+    delete draft.summaries.usage.subscription_id;
+    assert.throws(() => check(draft), /registered trigger action/);
+  }
+});
+
 test("owner actions reject wrong principals, missing guards and reused or malformed revision keys", () => {
   for (const [action, mutate] of [
     ["pause", ({ state }) => { state.subscriber = "other"; }],
@@ -90,19 +100,27 @@ test("owner actions reject wrong principals, missing guards and reused or malfor
     ["resume", ({ response }) => { response.details.effective_charge_ms += 1; }],
     ["resume", ({ decoded }) => { decoded[1].RemoveKeyValue.Nft.key = "subscription_live_7"; }],
     ["resume", ({ decoded }) => { decoded[1].RemoveKeyValue.Nft.key = "subscription_pause_07"; }],
-    ["resume", ({ decoded }) => { decoded[2].SetKeyValue.Nft.key = "subscription_live_7"; }],
-    ["resume", ({ decoded }) => { decoded[0].SetKeyValue.Nft.value.provider = "other"; }],
+    ["resume", ({ decoded }) => { decoded[3].SetKeyValue.Nft.key = "subscription_live_7"; }],
+    ["resume", ({ summaries }) => { summaries.owner.resulting_subscription.provider = "other"; }],
+    ["resume", ({ summaries }) => { summaries.owner.subscription_id = "other"; }],
+    ["resume", ({ summaries }) => { summaries.owner.actions = ["charge_now"]; }],
+    ["resume", ({ summaries }) => { summaries.owner.paused = false; }],
+    ["resume", ({ decoded }) => { decoded[0].Register.Trigger.id = "other"; }],
+    ["resume", ({ decoded }) => { decoded[0].Register.Trigger.action = "billing"; }],
+    ["resume", ({ decoded }) => { decoded[2].ExecuteTrigger.trigger = "other"; }],
+    ["pause", ({ decoded }) => { decoded[2].ExecuteTrigger.args.extra = true; }],
+    ["cancel", ({ summaries }) => { summaries.owner.paused = true; }],
     ["resume", ({ response }) => { response.tx_instructions.push(response.tx_instructions[0]); }],
     ["pause", ({ decoded }) => { decoded[1].RemoveKeyValue.Nft.object = "other"; }],
     ["pause", ({ response }) => { response.tx_instructions.splice(3, 1); }],
     ["cancel", ({ response }) => { response.details.cancel_mode.mode = "period_end"; }],
-    ["cancel", ({ decoded }) => { decoded[2].RemoveKeyValue.Trigger.key = "subscription_ref"; }],
+    ["cancel", ({ decoded }) => { decoded[3].RemoveKeyValue.Trigger.key = "subscription_ref"; }],
     ["cancel", ({ decoded }) => {
-      decoded[2].RemoveKeyValue.Trigger.key = `subscription_binding_${"f".repeat(64)}`;
+      decoded[3].RemoveKeyValue.Trigger.key = `subscription_binding_${"f".repeat(64)}`;
     }],
-    ["charge_now", ({ decoded }) => { decoded[4].Unregister.Trigger = "other"; }],
-    ["keep", ({ decoded }) => { decoded[3].RemoveKeyValue.Trigger.object = "other"; }],
-    ["keep", ({ decoded }) => { decoded[4].SetKeyValue.Trigger.value = false; }],
+    ["charge_now", ({ decoded }) => { decoded[5].Unregister.Trigger = "other"; }],
+    ["keep", ({ decoded }) => { decoded[4].RemoveKeyValue.Trigger.object = "other"; }],
+    ["keep", ({ decoded }) => { decoded[5].SetKeyValue.Trigger.value = false; }],
     ["keep", ({ response }) => { response.details.billing_trigger_operation = "unregister"; }],
     ["keep", ({ response }) => { response.tx_instructions.reverse(); }],
   ]) {
@@ -117,11 +135,11 @@ test("pause, resume and charge-now cannot discard a pending retry", () => {
   for (const action of ["pause", "resume", "charge_now"]) {
     const draft = subscriptionDraft("owner", action);
     draft.state.failure_count = 1;
-    draft.decoded[0].SetKeyValue.Nft.value.failure_count = 1;
+    draft.summaries.owner.resulting_subscription.failure_count = 1;
     assert.throws(() => check(draft), /state/);
     draft.state.failure_count = 0;
     draft.state.status.status = "past_due";
-    draft.decoded[0].SetKeyValue.Nft.value = structuredClone(draft.state);
+    draft.summaries.owner.resulting_subscription = structuredClone(draft.state);
     assert.throws(() => check(draft), /state/);
   }
 });
@@ -131,7 +149,7 @@ test("cancellation and Keep preserve the pending retry count", () => {
     const draft = subscriptionDraft("owner", action, { periodEnd });
     draft.state.failure_count = 2;
     if (action === "keep" || periodEnd) draft.state.status.status = "past_due";
-    draft.decoded[0].SetKeyValue.Nft.value = structuredClone(draft.state);
+    draft.summaries.owner.resulting_subscription = structuredClone(draft.state);
     check(draft);
   }
 });

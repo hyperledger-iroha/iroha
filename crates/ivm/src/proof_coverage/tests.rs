@@ -210,6 +210,11 @@ fn opcode_inventory_names_exactly_the_admitted_opcodes() {
             opcode_entry(opcode).map(|entry| entry.opcode),
             wide::is_valid_opcode(opcode).then_some(opcode)
         );
+        assert_eq!(
+            crate::gas::cost_of(u32::from(opcode) << 24).is_some(),
+            wide::is_valid_opcode(opcode),
+            "opcode 0x{opcode:02x} gas/admission mismatch"
+        );
     }
     assert_eq!(summary().opcodes, 58);
 }
@@ -1132,6 +1137,87 @@ fn completion_decision_isolates_every_blocker() {
     assert_eq!(ids.len(), Blocker::COUNT);
 }
 
+#[test]
+fn completion_rejects_missing_or_substituted_inventory_rows() {
+    use CompletionBlocker as Blocker;
+
+    let mut obligations: Vec<_> = INVOCATION_OBLIGATIONS
+        .iter()
+        .map(|entry| InvocationObligation {
+            status: CoverageStatus::Complete,
+            ..*entry
+        })
+        .collect();
+    obligations.reverse();
+    let closed = closed_inputs(&obligations);
+    assert!(completion_blockers(&closed).is_empty());
+    let check = |blocker, edit: fn(&mut InventorySummary)| {
+        let mut input = closed;
+        edit(&mut input.summary);
+        assert_eq!(completion_blockers(&input), [blocker]);
+    };
+    // Dropping a row along with its completion count leaves both counts
+    // equal. A completely omitted category similarly has zero of zero.
+    check(Blocker::SyscallsIncomplete, |c| {
+        c.syscalls = 0;
+        c.syscalls_complete = 0;
+    });
+    check(Blocker::OpcodesIncomplete, |c| {
+        c.opcodes -= 1;
+        c.opcodes_complete -= 1;
+    });
+    check(Blocker::OpcodesIncomplete, |c| {
+        c.opcodes += 1;
+        c.opcodes_complete += 1;
+    });
+    check(Blocker::OpcodesIncomplete, |c| c.opcodes_component_only = 1);
+    check(Blocker::OpcodesIncomplete, |c| c.opcodes_uncovered = 1);
+    check(Blocker::TrapKindsIncomplete, |c| {
+        c.trap_kinds = 0;
+        c.trap_kinds_complete = 0;
+    });
+    check(Blocker::TrapKindsIncomplete, |c| c.vm_errors -= 1);
+    check(Blocker::FaultCodesIncomplete, |c| {
+        c.numeric_faults = 0;
+        c.numeric_faults_complete = 0;
+    });
+    check(Blocker::FaultCodesIncomplete, |c| {
+        c.pointer_abi_faults = 0;
+        c.pointer_abi_faults_complete = 0;
+    });
+    check(Blocker::OpenSemantics, |c| c.open_semantics = 1);
+    for name in ["", " \t"] {
+        assert_eq!(
+            completion_blockers(&CompletionInputs {
+                relation: Some(name),
+                ..closed
+            }),
+            [Blocker::NoRegisteredRelation]
+        );
+    }
+    let require_open = |rows: &[InvocationObligation]| {
+        assert_eq!(
+            completion_blockers(&closed_inputs(rows)),
+            [Blocker::InvocationObligationsIncomplete]
+        );
+    };
+    require_open(&[]);
+    require_open(&obligations[1..]);
+    let original = obligations[0];
+    obligations[0] = obligations[1];
+    require_open(&obligations);
+    obligations[0] = InvocationObligation {
+        id: "unknown",
+        ..original
+    };
+    require_open(&obligations);
+    obligations[0] = InvocationObligation {
+        requirement: "different rule",
+        ..original
+    };
+    require_open(&obligations);
+}
+
 /// Compare the variants of an enum declared by `source` with inventory names.
 fn check_enum_variants(source: &str, header: &str, inventory: &[&str]) -> Result<(), String> {
     let declared = scan::enum_variants(source, header);
@@ -1436,6 +1522,27 @@ fn carrier_origins_keep_post_run_verdicts_and_local_refusals_out_of_execution_tr
             origins(path, "PermissionDenied"),
             vec![TrapOrigin::HostInvariant]
         );
+    }
+}
+
+#[test]
+fn argument_record_decode_local_refusal_is_never_a_preparation_trap() {
+    let file = VM_ERROR_PRODUCERS
+        .iter()
+        .find(|file| file.path == "crates/ivm_abi/src/arguments.rs")
+        .expect("argument preparation has a reviewed producer");
+    for (variant, expected) in [
+        ("DecodeDeferred", TrapOrigin::LocalDeferral),
+        ("DecodeError", TrapOrigin::PrepareRejection),
+        ("NoritoInvalid", TrapOrigin::PrepareRejection),
+    ] {
+        let origins: Vec<_> = file
+            .groups
+            .iter()
+            .filter(|group| group.variants.contains(&variant))
+            .map(|group| group.origin)
+            .collect();
+        assert_eq!(origins, [expected], "argument record {variant}");
     }
 }
 
@@ -2140,6 +2247,15 @@ fn mutated_sources_fail_every_completeness_check() {
             code.replace("VmTrap::CallDepthExceeded", "other_error()")
         }),
         "crates/ivm/src/contract_return_stack.rs no longer constructs VMError::CallDepthExceeded",
+    );
+    rejects(
+        with("crates/ivm_abi/src/arguments.rs", &|code| {
+            code.replace(
+                "VmDeferral::DecodeDeferred(original)",
+                "other_error(original)",
+            )
+        }),
+        "crates/ivm_abi/src/arguments.rs no longer constructs VMError::DecodeDeferred",
     );
     passes(with("crates/ivm/src/gas.rs", &|code| {
         format!(

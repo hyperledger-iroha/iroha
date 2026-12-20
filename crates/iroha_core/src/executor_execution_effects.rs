@@ -84,31 +84,94 @@ struct BoundedByteCount {
     exceeded: bool,
 }
 
+// Bind one lookup to both the cache key and the actual measurement. A registry
+// replacement cannot associate a count made with one wire ID with another.
+struct BoundTransfer<'a> {
+    instruction: &'a TransferBox,
+    wire_id: &'a str,
+}
+
+impl norito::SerializePayload for BoundTransfer<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        iroha_data_model::isi::Instruction::dyn_write_pair(self.instruction, writer, self.wire_id)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TransferShape {
+    wire_bytes: usize,
+    amount_bytes: usize,
+    scoped: bool,
+}
+
+thread_local! {
+    // Only a successful length survives a call. No transaction, bytes or authorizations.
+    static LAST_TRANSFER_COUNT: std::cell::Cell<Option<(TransferShape, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+impl BoundTransfer<'_> {
+    fn measure(&self, allowance: usize) -> Option<usize> {
+        use norito::core as ncore;
+        let TransferBox::Asset(transfer) = self.instruction else {
+            return None;
+        };
+        let _layout = ncore::DecodeFlagsGuard::enter(ncore::default_encode_flags());
+        if ncore::default_encode_flags() != ncore::header_flags::COMPACT_LEN
+            || transfer.object.mantissa().try_to_u64().is_none()
+            || !ncore::unmetered_encode_root()
+        {
+            return ncore::encoded_payload_len_bounded(self, allowance).ok();
+        }
+        // The boxed asset variant has fixed account IDs, UUID and decimal
+        // scale. The optional data space ID also has fixed width. As for
+        // signed transfer fee sizing, equal leaf lengths fix every prefix.
+        let shape = TransferShape {
+            wire_bytes: self.wire_id.len(),
+            amount_bytes: transfer.object.mantissa().twos_byte_len(),
+            scoped: match transfer.source.scope() {
+                AssetBalanceScope::Global => false,
+                AssetBalanceScope::Dataspace(_) => true,
+            },
+        };
+        if let Some((previous, length)) = LAST_TRANSFER_COUNT.get()
+            && previous == shape
+        {
+            return (length <= allowance).then_some(length);
+        }
+        let length = ncore::encoded_payload_len_bounded(self, allowance).ok()?;
+        LAST_TRANSFER_COUNT.set(Some((shape, length)));
+        Some(length)
+    }
+}
+
 impl BoundedByteCount {
-    /// Count a closed asset transfer with the fixed V1 serializer. A length-only
-    /// destination traverses the real instruction (including its current registry
-    /// binding and frame), without checksumming or replaying the embedded bytes.
-    /// Only a complete fit advances this group. On every miss the original writer
-    /// owns both the first failing write and its classification.
+    /// Count the fixed V1 transfer tuple under its live registry binding.
+    /// Only a complete fit advances this group. On every refusal the original
+    /// writer owns both the first failing write and its classification.
     fn try_count_transfer(&mut self, instruction: &InstructionBox) -> bool {
         use norito::core as ncore;
 
-        if !ncore::unmetered_encode_root()
-            || !matches!(
-                instruction.as_any().downcast_ref::<TransferBox>(),
-                Some(TransferBox::Asset(_))
-            )
-        {
+        if !ncore::unmetered_encode_root() {
             return false;
         }
+        let Some(transfer @ TransferBox::Asset(_)) = instruction.as_any().downcast_ref() else {
+            return false;
+        };
+        let Some(wire_id) = iroha_data_model::isi::instruction_wire_id(instruction) else {
+            return false;
+        };
+        let bound = BoundTransfer {
+            instruction: transfer,
+            wire_id,
+        };
         let ceiling = if self.maximum == 0 {
             u64::MAX
         } else {
             self.maximum
         };
         let allowance = usize::try_from(ceiling.saturating_sub(self.bytes)).unwrap_or(usize::MAX);
-        let _layout = ncore::DecodeFlagsGuard::enter(ncore::default_encode_flags());
-        let Ok(length) = ncore::encoded_payload_len_bounded(instruction, allowance) else {
+        let Some(length) = bound.measure(allowance) else {
             return false;
         };
         let Some(next) = u64::try_from(length)
@@ -535,6 +598,68 @@ mod byte_tests {
             artifact_groups: 0,
             closed: false,
             fault: None,
+        }
+    }
+
+    #[test]
+    fn transfer_count_matches_boxed_writes_across_widths_and_registry_bindings() {
+        let asset = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "rose".parse().unwrap(),
+        );
+        let mut count = BoundedByteCount {
+            bytes: 0,
+            maximum: 0,
+            exceeded: false,
+        };
+        for scope in [
+            AssetBalanceScope::Global,
+            AssetBalanceScope::Dataspace(DataSpaceId::new(77)),
+        ] {
+            for amount in std::iter::once(0_u64)
+                .chain((7..64).step_by(8).flat_map(|bit| {
+                    let edge = 1_u64 << bit;
+                    [edge - 1, edge, edge + 1]
+                }))
+                .chain([u64::MAX])
+            {
+                let payment: InstructionBox = Transfer::asset_quantity(
+                    AssetId::with_scope(asset.clone(), ALICE_ID.clone(), scope),
+                    Quantity::from(amount),
+                    iroha_test_samples::BOB_ID.clone(),
+                )
+                .into();
+                let expected = u64::try_from(payment.encode().len()).unwrap();
+                let start = count.bytes;
+                count.maximum = start + 2 * expected;
+                for _ in 0..2 {
+                    assert!(count.try_count_transfer(&payment));
+                }
+                assert_eq!(count.bytes, start + 2 * expected);
+                count.maximum += expected - 1;
+                assert!(!count.try_count_transfer(&payment));
+                assert_eq!(count.bytes, start + 2 * expected);
+            }
+        }
+
+        // Synthetic bindings exercise both prefix boundaries without
+        // replacing the registry of concurrently executing tests.
+        let transfer = TransferBox::Asset(Transfer::asset_quantity(
+            AssetId::of(asset, ALICE_ID.clone()),
+            Quantity::from(1_u32),
+            iroha_test_samples::BOB_ID.clone(),
+        ));
+        let _layout = ncore::DecodeFlagsGuard::enter(ncore::default_encode_flags());
+        for bytes in [1, 126, 127, 128, 129, 1] {
+            let id = "x".repeat(bytes);
+            let bound = BoundTransfer {
+                instruction: &transfer,
+                wire_id: &id,
+            };
+            let exact = ncore::encoded_payload_len(&bound).unwrap();
+            assert_eq!(bound.measure(exact), Some(exact));
+            assert_eq!(bound.measure(exact - 1), None);
+            assert_eq!(bound.measure(exact), Some(exact));
         }
     }
 

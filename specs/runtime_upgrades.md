@@ -85,7 +85,11 @@ The proof guide names the storage, native execution and cryptographic assumption
    `Lapsed` records the identity and height. The keyed State rehearsal names missing signers when
    support is the first unmet condition.
 5. **Stop the unsupported.** Check each successor before staging its writes, even if a later
-   change in the same block removes the definition. Check the final selection as well.
+   change in the same block removes the definition. After deterministic lapse checks, verify
+   that the committed output limits cover that successor and retained C10 registrations.
+   Check the final selection again against the resulting World. Insufficient capacity stops
+   block start with `UnsupportedRuntime` and leaves the scheduled changes unpublished.
+   Restore and the committed release read enforce the same capacity check.
    If a checked selection names a definition this release does not
    implement, block start fails with `StateStorageAdmissionError::UnsupportedRuntime`, which
    consensus classifies as recovery-required: the node halts with
@@ -614,10 +618,11 @@ are refused as before.
   --step start|cut-over|retire --effective-height <height> --qualification <hex>`), and endorses,
   proposes and attests it like any change set.
 
-The typed migration and mutable-suspension paths are now one source candidate; their combined
-compiled execution tests remain pending. No production migration is declared. TODO: qualify the
-combined MV and State retry owners and fund each concrete adapter's callback and scratch graph
-before claiming migration readiness.
+The Core migration tests exercise bounded copying, cutover, draining and retirement with
+a fixture adapter. The State publication tests cover suspension and retry of the same
+barrier journal, including rollback of partial writes and preservation of completed
+callbacks. No production migration is declared. Each production adapter still needs
+qualified retry handling and a resource budget for its callbacks and scratch space.
 
 A storage definition names the definition a release founded or added the field with. A field
 whose definition an identity cutover replaced is migrated by a migration compiled against the
@@ -744,6 +749,8 @@ inventory and buffers before creating a fresh private directory. It creates and 
 Kura store lock through publication so the stopped store can first open read-only for copied
 replay. The lock stays outside the transfer inventory. The receiver checks lengths and digests,
 rechecks the sealed destination bytes, and waits for the source's final inventory check.
+The receiver checks the original deadline around each request and between verification
+chunks. A late response cannot authorize another write. The transport bounds blocking I/O.
 Before publishing the original transfer marker it checks every sealed file identity again,
 the local lock and the receiver's original deadline.
 Substitution, truncation, an unavailable source or original resource refusal cannot complete it.
@@ -1088,8 +1095,9 @@ changes, role creation and role deletion retain the same owner check; a native h
 enforces it when a user executor dispatches the instruction. Ownership alone grants no read
 access, and existing tokens remain effective until revoked.
 
-The catalog compiles distinct successors for its exact baseline, lifecycle, Ironwood and
-Ironwood/lifecycle bundles. Each preserves its predecessor's interfaces, storage, services,
+The catalog compiles distinct successors for the exact baseline, lifecycle, Ironwood,
+Ironwood/lifecycle and signed child foundation bundles. The child composition retains
+the installed administrator service. Each preserves its predecessor's interfaces, storage, services,
 and containment. An unknown or partially rebound predecessor fails drafting. No storage is
 installed, no token is issued by activation, and a binary upgrade does not select the addition.
 Use the ordinary authenticated runtime draft, governance notice, provenance, validator

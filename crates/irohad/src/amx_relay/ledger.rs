@@ -36,6 +36,14 @@ use super::pending_custody::{
 };
 use iroha_version::codec::DecodeVersioned as _;
 
+/// A prior pending classification can only reopen that exact group. Ordinary
+/// fresh admission and the authenticated boundary pass may reserve a new one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Observation {
+    Admit,
+    Reopen,
+}
+
 // Status selects a locator only. Its success/rejection/expiry text is never an outcome.
 #[derive(Clone, Copy)]
 enum Location {
@@ -61,6 +69,28 @@ impl ProofInput {
             #[cfg(test)]
             Self::Fixture(proof) => Ok(*proof),
         }
+    }
+
+    // Both durable walks and read-only predecessor confirmation must check the
+    // exact requested height, authenticated prefix and successful native execution.
+    fn verify_step(
+        self,
+        candidate: &mut SumeragiFinalityVerifier,
+        height: u64,
+        network: &NetworkId,
+        handoff: Option<Hash>,
+    ) -> Result<(SumeragiFinalityProof, VerifiedSumeragiBlock, bool)> {
+        let proof = self.decode_checked()?;
+        if proof.height() != height {
+            return Err(eyre!("AMX destination proof differs from requested height"));
+        }
+        let block = candidate.verify(&proof)?;
+        let found = handoff
+            .map(|effect| successful_handoff(&block, network, effect))
+            .transpose()?
+            .unwrap_or(false);
+        candidate.retain_recent_decisions(3);
+        Ok((proof, block, found))
     }
 }
 
@@ -154,6 +184,123 @@ pub(super) struct RelayLedger {
     #[cfg(test)]
     test_lease: Arc<Mutex<Option<PendingObservationLease>>>,
 }
+// Cold restart can find the sole handoff group occupied by a later, still
+// unsigned reservation. The earlier effect must be reauthenticated without
+// competing for that group. One route retains one prefix, never a block or proof.
+#[derive(Default)]
+pub(super) struct HistoricalHandoff(Option<Box<HistoricalPrefix>>);
+
+struct HistoricalPrefix {
+    key: PendingKey,
+    through: u64,
+    verifier: SumeragiFinalityVerifier,
+}
+
+impl HistoricalHandoff {
+    // Only a scheduling answer. Never installs an observation in the ledger,
+    // signs, transmits, acknowledges a carrier or publishes a checkpoint.
+    pub(super) async fn applied(
+        &mut self,
+        ledger: &RelayLedger,
+        source_plan: [u8; 32],
+        expected: &InstructionBox,
+    ) -> Result<bool> {
+        if cfg!(all(test, sumeragi_daemon_mutation = "DAMX102")) {
+            return Ok(false);
+        }
+        let instruction = instruction_digest(expected)?;
+        let effect = handoff_effect(expected)?
+            .ok_or_else(|| eyre!("AMX historical observation requires a boundary"))?;
+        let key = PendingKey {
+            source_plan,
+            instruction,
+            kind: PendingKind::Handoff(effect),
+        };
+        let lease = ledger
+            .custody
+            .acquire_observation(source_plan, instruction, Some(effect))?;
+        // Recheck after admission refusal and lock acquisition. If another owner
+        // admitted this original, its durable workflow is again the only reader.
+        if ledger.has_pending(source_plan, instruction, Some(effect))? {
+            self.0 = None;
+            return Ok(false);
+        }
+        if self.0.as_ref().is_none_or(|walk| {
+            walk.key != key
+                || walk.verifier.instance() != ledger.original.instance()
+                || walk.verifier.root_scope() != ledger.original.root_scope()
+                || walk.verifier.chain_id() != ledger.original.chain_id()
+        }) {
+            self.0 = Some(Box::new(HistoricalPrefix {
+                key,
+                through: 0,
+                verifier: ledger.original.clone().into_genesis_verifier(),
+            }));
+        }
+        let walk = self
+            .0
+            .as_mut()
+            .ok_or_else(|| eyre!("historical handoff prefix unavailable"))?;
+        let inspected = walk.verifier.authenticated_height().unwrap_or(0);
+        if inspected >= walk.through {
+            // A remote tip is only a finite upper bound. Absence grants nothing.
+            walk.through = inspected.max(ledger.source.applied_height().await?);
+        }
+        for _ in 0..ledger.max_reads {
+            let walk = self
+                .0
+                .as_ref()
+                .ok_or_else(|| eyre!("historical handoff prefix unavailable"))?;
+            let next = walk
+                .verifier
+                .authenticated_height()
+                .unwrap_or(0)
+                .checked_add(1)
+                .and_then(NonZeroU64::new)
+                .ok_or_else(|| eyre!("historical handoff height overflow"))?;
+            if next.get() > walk.through {
+                return Ok(false);
+            }
+            let response = ledger.source.proof(next).await?;
+            let (permit, custody) = ledger.custody.native_custody()?;
+            if custody.source_plan != source_plan
+                || custody.instruction != instruction
+                || custody.handoff_effect != Some(effect)
+            {
+                return Err(eyre!("historical handoff observation changed"));
+            }
+            let network = ledger.network;
+            let mut walk = self
+                .0
+                .take()
+                .ok_or_else(|| eyre!("historical handoff prefix unavailable"))?;
+            // Move the only verifier into the existing bounded worker. Its original
+            // native lease survives cancellation. Never reuse a partially checked step.
+            let (verified, _guard) = Box::pin(iroha::client::run_native_worker(
+                permit,
+                custody,
+                move || {
+                    let (_, _, found) = response.verify_step(
+                        &mut walk.verifier,
+                        next.get(),
+                        &network,
+                        (next.get() >= 2).then_some(effect),
+                    )?;
+                    Ok::<_, eyre::Report>((walk, found))
+                },
+            ))
+            .await?;
+            let (walk, found) = verified?;
+            ledger.custody.check_observation(&lease)?;
+            if found {
+                return Ok(true);
+            }
+            self.0 = Some(walk);
+        }
+        Ok(false)
+    }
+}
+
 fn locked<T>(owner: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     owner
         .lock()
@@ -327,10 +474,19 @@ impl RelayLedger {
         instruction: Hash,
         approval: Option<AmxDebitApprovalV1>,
         handoff_effect: Option<Hash>,
+        observation: Observation,
     ) -> Result<PendingObservationLease> {
         let lease = self
             .custody
             .acquire_observation(source_plan, instruction, handoff_effect)?;
+        // A different owner can retire this exact group after discovery and
+        // before the lease is acquired. Do not turn stale presence into fresh
+        // admission. Keep repair of interrupted handoff pairs under the lease.
+        if observation == Observation::Reopen
+            && !self.has_pending(source_plan, instruction, handoff_effect)?
+        {
+            return Err(super::pending_custody::CustodyError::Conflict.into());
+        }
         let carrier = PendingKey {
             source_plan,
             instruction,
@@ -407,11 +563,8 @@ impl RelayLedger {
         bool,
     )> {
         self.native(move |ledger| {
-            let proof = response.decode_checked()?;
-            if proof.height() != height {
-                return Err(eyre!("AMX destination proof differs from requested height"));
-            }
-            let block = candidate.verify(&proof)?;
+            let (proof, block, found) =
+                response.verify_step(&mut candidate, height, &ledger.network, handoff)?;
             // A locator may point beyond the execution. Publish the actual height
             // with the proof in one checkpoint, even on the last permitted read.
             // Matching the input only stops the walk. Execution is checked separately.
@@ -432,15 +585,8 @@ impl RelayLedger {
                         true,
                     )
                 }
-                _ => (
-                    progress,
-                    handoff
-                        .map(|effect| successful_handoff(&block, &ledger.network, effect))
-                        .transpose()?
-                        .unwrap_or(false),
-                ),
+                _ => (progress, found),
             };
-            candidate.retain_recent_decisions(3);
             let digest = ledger.custody.compare_and_publish(
                 &slot,
                 expected.as_ref(),
@@ -545,7 +691,13 @@ impl RelayLedger {
         handoff: Option<Hash>,
     ) -> Result<()> {
         *self.test_lease.lock().unwrap() = None;
-        let lease = self.begin_observation(source_plan, instruction, approval, handoff)?;
+        let lease = self.begin_observation(
+            source_plan,
+            instruction,
+            approval,
+            handoff,
+            Observation::Admit,
+        )?;
         *self.test_lease.lock().unwrap() = Some(lease);
         Ok(())
     }

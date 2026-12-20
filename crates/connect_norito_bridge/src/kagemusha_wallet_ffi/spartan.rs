@@ -1,6 +1,8 @@
 //! Authenticated experimental backend on the installed runtime's exclusive provider.
 use super::*;
-use iroha_core_zk::kagemusha_spartan_native::{FutureRuntime, native};
+use iroha_core_zk::kagemusha_spartan_native::{
+    FutureRuntime, PreparedReview, ReviewCapsule, native,
+};
 
 #[cfg(any(test, target_os = "ios"))]
 mod apple_confirmation;
@@ -164,7 +166,7 @@ pub(super) trait FutureSession: Send {
 }
 struct Review {
     slot: advance::KagemushaWalletSlotIdV1,
-    capsule: native::RecoveryCapsule,
+    capsule: ReviewCapsule,
     digest: [u8; 32],
     bytes: Vec<u8>,
     last_confirmation: Option<([u8; 32], Vec<u8>)>,
@@ -183,7 +185,7 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S> Session<P, S> {
     fn hold_review(
         &mut self,
         slot: advance::KagemushaWalletSlotIdV1,
-        prepared: &native::PreparedOperation,
+        prepared: PreparedReview,
     ) -> Result<Response> {
         if let Some((token, old)) = self
             .reviews
@@ -199,8 +201,8 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S> Session<P, S> {
         let bytes = prepared.review_bytes()?;
         let token = self.reviews.insert(Review {
             slot,
-            capsule: prepared.capsule().clone(),
             digest: *prepared.capsule_digest(),
+            capsule: prepared.into_review_capsule(),
             bytes: bytes.clone(),
             last_confirmation: None,
         })?;
@@ -256,7 +258,7 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
             } => {
                 let slot = advance::KagemushaWalletSlotIdV1(slot);
                 let prepared = self.runtime.prepare(&slot, witness, head)?;
-                self.hold_review(slot, &prepared)
+                self.hold_review(slot, prepared)
             }
             Action::PreparePq {
                 slot,
@@ -281,7 +283,7 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
                         .runtime
                         .prepare_pq_receive(&slot, &pins, &id, request, payment)?,
                 };
-                self.hold_review(slot, &prepared)
+                self.hold_review(slot, prepared)
             }
             Action::CreditStatus {
                 slot,

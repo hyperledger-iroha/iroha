@@ -857,6 +857,10 @@ pub fn activate_due(
                             return false;
                         }
                     }
+                    if let Err(reason) = crate::kagemusha_wallet_v1::redemption::check_transition(&*wtx, &applied.selection, record.change_set.effective_height) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set violates ordinary redemption accounting");
+                        return false;
+                    }
                     if let Err(reason) = crate::kagemusha_wallet_v1::spartan::validate_cutover(&current, &applied.selection, record.change_set.effective_height)
                         .and_then(|()| crate::kagemusha_wallet_v1::spartan::check_transition(&*wtx, &applied.selection))
                     {
@@ -940,6 +944,14 @@ pub fn activate_due(
             return Err(original);
         }
         let event = if let Some(applied) = applied {
+            // A later change can close this service in the same block. Check this
+            // successor after the lapse checks and before installing any of its rows.
+            super::lifecycle_support::projected_output_support(&*wtx, &applied.selection).map_err(
+                |reason| crate::state::StateStorageAdmissionError::UnsupportedRuntime {
+                    height,
+                    reason: format!("selection {}: {reason}", record.change_set.successor),
+                },
+            )?;
             for (key, value) in replication_index {
                 wtx.smart_contract_state.insert(key, value);
             }
@@ -1072,6 +1084,13 @@ pub fn lapse_reason(
         super::obligations::stranded(&current, &applied.selection, &published, &live)
     {
         return Some(reason);
+    }
+    if let Err(reason) = crate::kagemusha_wallet_v1::redemption::check_transition(
+        wtx,
+        &applied.selection,
+        record.change_set.effective_height,
+    ) {
+        return Some(reason.to_string());
     }
     let catalog = super::release_catalog().ok()?;
     match super::attestation::release_support_with_definitions(catalog, &applied.selection, &staged)

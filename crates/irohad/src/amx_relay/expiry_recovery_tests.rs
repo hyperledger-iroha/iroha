@@ -57,8 +57,11 @@ async fn independently_decided_expiry_recovers_only_the_existing_exact_carrier_w
         "applied",
         "rejected",
         "stale_completed",
+        "replacement_prepared",
+        "replacement_unavailable",
     ] {
-        let (ledger, identity, _) = super::proof_tests::fixture(state == "rejected");
+        let replacing = matches!(state, "replacement_prepared" | "replacement_unavailable");
+        let (ledger, identity, _) = super::proof_tests::fixture(state == "rejected" || replacing);
         let proof = ledger
             .source
             .proof(NonZeroU64::new(2).unwrap())
@@ -70,7 +73,10 @@ async fn independently_decided_expiry_recovers_only_the_existing_exact_carrier_w
         let transaction = block.external_transactions().next().unwrap();
         let bytes = transaction.encode_wire_v1().unwrap();
         let payload = norito::encode_canonical(transaction.payload()).unwrap();
-        if matches!(state, "unknown" | "stale_completed") {
+        if matches!(
+            state,
+            "unknown" | "stale_completed" | "replacement_unavailable"
+        ) {
             // The exact original execution cannot currently be authenticated. Neither the
             // business Decision nor a decoded completed journal can replace that read.
             *ledger.instruction.lock().unwrap() = None;
@@ -91,9 +97,10 @@ async fn independently_decided_expiry_recovers_only_the_existing_exact_carrier_w
             instance: state.into(),
             driver: super::super::driver_identity(),
             request_context_digest: [55; 32],
-            steps: vec![iroha::workflow::StepDescriptorV1::transaction(
-                "relay", [55; 32],
-            )],
+            steps: vec![
+                iroha::workflow::StepDescriptorV1::transaction("relay", [55; 32])
+                    .with_max_transaction_identities(super::super::MAX_CARRIER_IDENTITIES),
+            ],
         };
         let handle = engine.workflow(plan.clone()).unwrap();
         if state != "never_started" {
@@ -116,6 +123,18 @@ async fn independently_decided_expiry_recovers_only_the_existing_exact_carrier_w
                         retransmission_after_exact_absence: false,
                     },
                     TransactionInputV1::DispatchAmbiguous,
+                ] {
+                    journal.apply_transaction(0, input).unwrap();
+                }
+            }
+            if replacing {
+                // The first carrier was rejected. Restart after its replacement
+                // attempt opened but before any new signature was produced.
+                for input in [
+                    TransactionInputV1::ReconciledRejected {
+                        detail: "fee funding unavailable".into(),
+                    },
+                    TransactionInputV1::OpenAttempt,
                 ] {
                     journal.apply_transaction(0, input).unwrap();
                 }
@@ -143,7 +162,10 @@ async fn independently_decided_expiry_recovers_only_the_existing_exact_carrier_w
         .await;
         assert_eq!(
             result.is_ok(),
-            matches!(state, "never_started" | "unsigned" | "applied" | "rejected"),
+            matches!(
+                state,
+                "never_started" | "unsigned" | "applied" | "rejected" | "replacement_prepared"
+            ),
             "read-only carrier recovery must preserve independently authenticated outcomes: {state}"
         );
         if state == "never_started" {
@@ -160,13 +182,14 @@ async fn independently_decided_expiry_recovers_only_the_existing_exact_carrier_w
             "unsigned" => TransactionStateV1::ReadyToSign,
             "unknown" => TransactionStateV1::OutcomeUnknown,
             "rejected" => TransactionStateV1::Rejected,
+            "replacement_prepared" | "replacement_unavailable" => TransactionStateV1::Prepared,
             "applied" | "stale_completed" => TransactionStateV1::Finalized,
             _ => unreachable!(),
         };
         assert_eq!(operation.state, expected, "{state}");
         assert_eq!(
             operation.attempts.len(),
-            1,
+            if replacing { 2 } else { 1 },
             "business Decision cannot create a replacement identity"
         );
     }

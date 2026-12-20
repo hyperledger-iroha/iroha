@@ -1,10 +1,11 @@
 //! Observe actual shared-cache backing deallocation before reservation refunds.
 
 use ivm_abi::error::VmDeferral;
+use parking_lot::Mutex;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::{
-        Barrier, Mutex,
+        Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
 };
@@ -89,6 +90,10 @@ thread_local! {
     static OBSERVE_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Serialize the global allocator probes with the same mutex implementation as
+// the VM. Workspace builds enable parking_lot deadlock detection. Its first
+// lock on each test thread initializes bookkeeping before the census begins,
+// without warming any VM path or excluding requests from the observed calls.
 static SERIAL: Mutex<()> = Mutex::new(());
 static POINTER: AtomicUsize = AtomicUsize::new(0);
 static FREED: AtomicBool = AtomicBool::new(false);
@@ -245,7 +250,7 @@ impl Drop for PayloadProbe {
 
 #[test]
 fn shared_value_frees_arc_before_payload_and_metadata_refund() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock();
     let baseline = observe_next_owner();
     let owner = SharedValue::new(PayloadProbe, Some(0));
     assert_ne!(POINTER.load(SeqCst), 0);
@@ -263,7 +268,7 @@ fn shared_value_frees_arc_before_payload_and_metadata_refund() {
 
 #[test]
 fn shared_slice_frees_arc_before_final_cache_charge_refund() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock();
     let empty: Box<[u8]> = Box::default();
     let baseline = observe_next_owner();
     let owner = SharedAllocation::from_boxed(empty);
@@ -284,7 +289,7 @@ fn shared_slice_frees_arc_before_final_cache_charge_refund() {
 
 #[test]
 fn concurrent_final_value_owners_deallocate_before_single_payload_drop() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock();
     let baseline = observe_next_owner();
     let owner = SharedValue::new(PayloadProbe, Some(0));
     let resident = memory_stats().measured_resident_bytes();
@@ -309,7 +314,7 @@ fn concurrent_final_value_owners_deallocate_before_single_payload_drop() {
 
 #[test]
 fn runtime_template_frees_prepaid_owner_before_refunding_final_borrower() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock();
     let budget = iroha_allocation::AllocationBudget::new(512 * 1024 * 1024);
     let mut vm = ivm::IVM::try_new_with_memory_budget(50_000, &budget).unwrap();
     let original_bytes = budget.reserved_bytes();
@@ -359,7 +364,7 @@ fn runtime_template_frees_prepaid_owner_before_refunding_final_borrower() {
 
 #[test]
 fn canonical_memory_node_backing_is_prepaid_and_never_reallocated_by_commit_or_reset() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock();
     // This allocator census covers the VM and template's canonical CPU node
     // owners. Automatic GPU calibration owns two separately funded synthetic
     // trees with this same layout; its original process custody is exercised by
@@ -420,6 +425,9 @@ fn canonical_memory_node_backing_is_prepaid_and_never_reallocated_by_commit_or_r
         0,
         "admitting the image leaves canonical node storage unallocated"
     );
+    // The dense write must establish a funded log row for the later one-byte
+    // reservation check. A bare VM tracks dirty leaves without recording writes.
+    vm.attach_access_logs();
     // Code and heap together exceed half this fixed image: force the dense path.
     let code = vec![0x42; ivm::Memory::HEAP_START as usize];
     let heap = vec![0x5a; ivm::Memory::HEAP_SIZE as usize];
@@ -529,7 +537,7 @@ fn canonical_memory_node_backing_is_prepaid_and_never_reallocated_by_commit_or_r
 
 #[test]
 fn write_log_backing_reserves_before_allocation_and_frees_before_final_credit_refund() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock();
     let _observation = ObserveLog;
     const PAYLOAD: usize = 17;
     let row = std::mem::size_of::<ivm::WriteLogEntry>();

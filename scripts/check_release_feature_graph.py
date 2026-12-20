@@ -1790,9 +1790,13 @@ def docker_publish_invocations(repo: Path) -> tuple[DockerInvocation, ...]:
 
 
 def _validate_docker_acceleration_inputs(source: str, path: Path) -> None:
-    """Keep every Linux image build bound to its signed bundled CUDA input."""
+    """Allow a genuinely absent bundle and reject partial CUDA inventories."""
 
     markers = (
+        'if [ ! -e "crates/ivm/cuda/${input}" ] && [ ! -L "crates/ivm/cuda/${input}" ]; then continue; fi;',
+        'cuda_inputs=0;',
+        'cuda_inputs=$((cuda_inputs + 1));',
+        'case "$cuda_inputs" in 0|13) ;; *) echo "Incomplete IVM CUDA bundle" >&2; exit 1 ;; esac;',
         "for input in aes.ptx bitonic_sort.ptx bn254.ptx poseidon.ptx sha256.ptx sha256_leaves.ptx sha256_pairs_reduce.ptx sha3.ptx signature.ptx vector.ptx provenance.v1 provenance.v1.pub provenance.v1.sig; do",
         'test -f "crates/ivm/cuda/${input}" && test ! -L "crates/ivm/cuda/${input}" || exit 1;',
     )
@@ -2187,6 +2191,10 @@ def _validate_nix_cargo_envelope(source: str, relative: Path) -> None:
         'needsCuda = includesDaemon && (lib.hasInfix "-linux-" targetTriple || lib.hasInfix "-windows-" targetTriple);',
         'releaseFeatures = lib.unique features;',
         "preBuild = lib.optionalString needsCuda ''",
+        'if [ ! -e "crates/ivm/cuda/\'\'${input}" ] && [ ! -L "crates/ivm/cuda/\'\'${input}" ]; then continue; fi;',
+        'cuda_inputs=0;',
+        'cuda_inputs=$((cuda_inputs + 1));',
+        'case "$cuda_inputs" in 0|13) ;; *) echo "Incomplete IVM CUDA bundle" >&2; exit 1 ;; esac;',
         "test -f \"crates/ivm/cuda/''${input}\" && test ! -L \"crates/ivm/cuda/''${input}\" || exit 1",
         'for input in aes.ptx bitonic_sort.ptx bn254.ptx poseidon.ptx sha256.ptx sha256_leaves.ptx sha256_pairs_reduce.ptx sha3.ptx signature.ptx vector.ptx provenance.v1 provenance.v1.pub provenance.v1.sig; do',
     )

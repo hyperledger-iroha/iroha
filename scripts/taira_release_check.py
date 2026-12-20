@@ -11,9 +11,9 @@ an owner-only external runtime root and its ancestors before source checks or
 compilation; observation-only selections require neither that root nor peer capacity.
 Focused checks preflight a forwarded TMPDIR in this execution environment before
 compilation, so a host-only temporary path fails with an actionable diagnostic.
-The existing sibling .taira-testnet-build-targets/routine lane is the default;
+The sibling .taira-testnet-build-targets/routine lane is created on first use.
 --target-dir or TAIRA_TESTNET_CARGO_TARGET_DIR may select another development
-lane. Both selectors must agree when supplied. No Cargo lane is created or cleaned.
+lane. Both selectors must agree when supplied. Overrides must exist. No cache is cleaned.
 Native checks retain incremental compilation unless CARGO_INCREMENTAL=0 is
 explicitly selected. This preference never changes Linux release compilation.
 Cargo and native test children create owner-private locks, directories and
@@ -1036,7 +1036,7 @@ DATA_MODEL_STAGES += (("authenticated executed transaction inclusion", (
 )),)
 
 MODEL_MONETARY_CODEC_STAGES = (('canonical monetary authority payload schemas and codecs', (
-    'sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_both_variants_and_registers_payload_schema',
+    'sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_all_variants_and_registers_payload_schema',
     'sumeragi::epoch::authorization::tests::epoch_decisions_roundtrip_all_discriminants_and_reject_untagged_json',
     'sumeragi::epoch::authorization::tests::epoch_authorization_binding_keeps_fixed_width_identity',
     'nexus::staking::monetary_codec_tests::monetary_variants_roundtrip_canonical_binary_and_tagged_json',

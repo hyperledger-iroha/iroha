@@ -1734,8 +1734,12 @@ status reads, HTTP retry delays and callbacks. The client limits each retry to t
 remaining time. Synchronous readers, callbacks and custom waiters must return
 control before the SDK can report a timeout. At or after the deadline a timeout
 takes precedence over their result or exception, even for `Applied`.
-Each `on_status` callback receives a separate copy of
-the response so its edits cannot affect finality or the result returned to the caller.
+Each `on_status` callback receives a separate copy of the response so its edits
+cannot affect finality or the result returned to the caller. This includes custom
+waiters used by Torii and Nexus submission helpers. A custom waiter must report
+the requested hash and global scope, and the callback kind must match the record.
+For an absent status both kind and record are `None`. Callbacks retained by a
+waiter are ignored after it returns, raises or reaches the polling deadline.
 Nexus submission-and-wait bindings accept only the finalizer's exact `signed_transaction` and
 `hash_hex` fields. Both `payload.entrypoint_hash` and `payload.signed_transaction_hash`
 in a receipt must identify the finalized transaction.

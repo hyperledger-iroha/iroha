@@ -89,9 +89,9 @@
 //! ([`kagemusha_ledger_step`]): registering a reserve, installing a verifier pack, activating a
 //! wallet and issuing a Load are new work, and every other action completes issued exposure, so
 //! completion-only stops new Loads without stopping redemption. The Spartan Unload completes an
-//! installed scheme's reserve. TODO: a successor that unbinds or disables the ledger while
-//! a reserve still owes redemption is not yet refused here; only Spartan schemes are checked
-//! (`crate::kagemusha_wallet_v1::spartan::check_transition`).
+//! installed scheme's reserve. Ordinary issuance pins the ledger completion graph until
+//! the selected producer's authenticated count reaches zero. Earlier unattributed issuance
+//! conservatively retains that graph. The separate Spartan transition check still applies.
 //!
 //! **Registered obligations.** An account, or the account that controls a contract's lifecycle,
 //! registers an obligation with the kernel ([`registry`]): the record in
@@ -652,16 +652,18 @@ enum Class {
     // TODO: capture each registration's completion closure when it registers, as for priced
     // bundles above; until then the predecessor graph of Finalize and Abort stays pinned.
     AtomicSettlement,
+    OrdinaryRedemption,
 }
 
 impl Class {
     /// Every class, in the order [`stranded`] checks them.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Escrow,
         Self::AmxDecision,
         Self::AmxSettlement,
         Self::PricedSettlement,
         Self::AtomicSettlement,
+        Self::OrdinaryRedemption,
     ];
 
     /// The kind of the class's obligations and what they await.
@@ -674,6 +676,9 @@ impl Class {
                 ObligationKindV1::Escrow,
                 " held by priced private settlement bundles",
             ),
+            Self::OrdinaryRedemption => {
+                (ObligationKindV1::Escrow, " held for KAGEMUSHA redemption")
+            }
             Self::AtomicSettlement => (
                 ObligationKindV1::Escrow,
                 " held by atomic private settlement bundles",
@@ -689,6 +694,9 @@ impl Class {
             Self::AmxSettlement => AMX_SETTLEMENT_COMPLETIONS.to_vec(),
             Self::PricedSettlement => PRICED_SETTLEMENT_COMPLETIONS.to_vec(),
             Self::AtomicSettlement => ATOMIC_SETTLEMENT_COMPLETIONS.to_vec(),
+            Self::OrdinaryRedemption => {
+                vec![iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID]
+            }
         }
     }
 
@@ -730,6 +738,7 @@ pub struct LiveObligations {
     priced_bundles: usize,
     /// Registered atomic private settlement bundles, which hold staged Prepare locks.
     atomic_bundles: usize,
+    ordinary_redemption: bool,
     /// Selected SoraFS authority custody and pending Parliament certificates.
     sorafs_authorities: usize,
     /// The distinct completion closures of the live obligations registered through the kernel,
@@ -815,6 +824,7 @@ impl LiveObligations {
                 .filter(|(_, state)| matches!(state, PricedBundleStateV1::Registered(_)))
                 .count(),
             atomic_bundles: world.private_settlement_lock_counts.len(),
+            ordinary_redemption: crate::kagemusha_wallet_v1::redemption::live(world),
             ..amx
         }
     }
@@ -839,6 +849,7 @@ impl LiveObligations {
             amx_settlements: participant.map_or(0, unsettled_escrows),
             priced_bundles: 0,
             atomic_bundles: 0,
+            ordinary_redemption: false,
             sorafs_authorities: 0,
             registered: Vec::new(),
         }
@@ -953,6 +964,7 @@ impl LiveObligations {
             Class::AmxSettlement => self.amx_settlements,
             Class::PricedSettlement => self.priced_bundles,
             Class::AtomicSettlement => self.atomic_bundles,
+            Class::OrdinaryRedemption => self.ordinary_redemption as usize,
         }
     }
 }
@@ -979,6 +991,7 @@ impl LiveObligations {
             amx_settlements: settlements,
             priced_bundles: 0,
             atomic_bundles: 0,
+            ordinary_redemption: false,
             sorafs_authorities: 0,
             registered: Vec::new(),
         }
@@ -1031,7 +1044,7 @@ fn binding<'a>(selection: &'a RootSelectionV1, wire_id: &str) -> Option<&'a Bind
 
 /// Whether `selection` binds `wire_id` to an interface and an implementation it executes: both
 /// retained and neither disabled. Closed admission and completion-only still execute.
-pub(super) fn executable(selection: &RootSelectionV1, wire_id: &str) -> bool {
+pub(crate) fn executable(selection: &RootSelectionV1, wire_id: &str) -> bool {
     binding(selection, wire_id).is_some_and(|bound| {
         executes(selection, bound.interface) && executes(selection, bound.implementation)
     })

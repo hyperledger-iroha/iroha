@@ -67,6 +67,58 @@ fn resident_shell_layout() -> std::alloc::Layout {
 }
 
 #[test]
+fn single_admission_publishes_one_event_and_gossip_position_only_on_success() {
+    let (mut state, time) = resident_fixture();
+    let queue = Queue::test(config_factory(), &time);
+    let original = resident_signed_input(&time, 256);
+    register_accepted_tx_authority_for_queue_test(&mut state, &original);
+    let hash = original.hash_as_entrypoint();
+    let first = resident_prepare(&queue, &state, original.clone());
+    let duplicate = resident_prepare(&queue, &state, original);
+    let plan = first.routing_plan.clone();
+    let route = first.routing_decision;
+    let mut events = queue.events_sender.subscribe();
+    let budget = state.ivm_execution_budget();
+    let notification = queue
+        .enqueue_prepared_admission(first, None, &budget)
+        .unwrap();
+    assert_eq!(queue.routing_plans.get(&hash).unwrap().value(), &plan);
+    assert_eq!(queue.pending_order.lock().gossip_len(), 0);
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    let signed_hash = notification.signed_transaction_hash.unwrap();
+    let incarnation = notification.incarnation;
+    queue.publish_admission_notification(notification, None, TeuBacklogPublication::AfterBatch);
+    assert_eq!(
+        events.try_recv().unwrap(),
+        TransactionEvent {
+            hash: signed_hash,
+            block_height: None,
+            lane_id: route.lane_id,
+            dataspace_id: route.dataspace_id,
+            status: TransactionStatus::Queued,
+        }
+        .into()
+    );
+    assert!(matches!(
+        queue.enqueue_prepared_admission(duplicate, None, &budget),
+        Err(Failure {
+            err: Error::IsInQueue,
+            ..
+        })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    let pending = queue.pending_order.lock();
+    assert_eq!(pending.gossip_len(), 1);
+    assert_eq!(pending.gossip_window(&mut [0; 2]), &[incarnation]);
+}
+
+#[test]
 fn removed_pending_owner_retains_original_resident_credit_until_last_reader() {
     // Whole-State pool assertions exclude unrelated deferred-generation refunds.
     let _state_retirement = crossbeam_epoch::pin();
@@ -167,12 +219,15 @@ fn original_queue_shell_refusal_preserves_graph_and_exact_release_then_retries()
         .try_reserve_bytes(budget.limit_bytes() - baseline)
         .unwrap();
     let expected = budget.try_reserve(resident_shell_layout()).unwrap_err();
-    let (notifications, failure) =
-        match queue.enqueue_prepared_admissions(vec![prepared], None, &budget) {
-            Err(refused) => refused,
-            Ok(_) => panic!("the actual Queue shared shell refuses the occupied original pool"),
-        };
-    assert!(notifications.is_empty());
+    let mut events = queue.events_sender.subscribe();
+    let failure = match queue.enqueue_prepared_admission(prepared, None, &budget) {
+        Err(refused) => refused,
+        Ok(_) => panic!("the actual Queue shared shell refuses the occupied original pool"),
+    };
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     let Error::Deferred(reason) = &failure.err else {
         panic!("original pool refusal: {:?}", failure.err)
     };
@@ -232,12 +287,15 @@ fn first_queue_resident_ledger_refusal_keeps_original_input_and_retry_pool() {
         .unwrap();
     let layout = iroha_allocation::ChargedShared::<QueueResidentLedger>::allocation_layout();
     let expected = budget.try_reserve(layout).unwrap_err();
-    let (notifications, failure) =
-        match queue.enqueue_prepared_admissions(vec![prepared], None, &budget) {
-            Err(refused) => refused,
-            Ok(_) => panic!("first counter control cannot allocate before original admission"),
-        };
-    assert!(notifications.is_empty());
+    let mut events = queue.events_sender.subscribe();
+    let failure = match queue.enqueue_prepared_admission(prepared, None, &budget) {
+        Err(refused) => refused,
+        Ok(_) => panic!("first counter control cannot allocate before original admission"),
+    };
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     let Error::Deferred(reason) = &failure.err else {
         panic!("original ledger refusal: {:?}", failure.err)
     };
@@ -370,6 +428,84 @@ fn every_queue_retirement_defers_original_refund_until_its_mutation_fence_releas
 }
 
 #[test]
+fn local_keepalive_refresh_releases_writer_before_original_shell_refund() {
+    use crate::smartcontracts::isi::sccp::{
+        committee_storage::CommitteeFixtureStorage as _, keepalive, test_support::sample_generation,
+    };
+    use iroha_data_model::{isi::chain::Keepalive, sccp::params::SccpParametersV1};
+
+    // Keep unrelated State retirements out of the original pool's release observation.
+    let _state_retirement = crossbeam_epoch::pin();
+    let (state, _) = resident_fixture();
+    let parameters = SccpParametersV1::taira_default();
+    let generation = sample_generation(1);
+    let deadline = generation.start_timestamp_ms + parameters.committee_heartbeat_ms;
+    {
+        let mut block = state.world.block();
+        *block.sccp_parameters.get_mut() = Some(parameters);
+        *block.sccp_committee_current.get_mut() = 1;
+        block.sccp_committee_generations.insert(1, generation);
+        block.commit();
+    }
+    let (clock, time) = TimeSource::new_mock(Duration::from_millis(deadline));
+    let queue = Arc::new(Queue::test(config_factory(), &time));
+    let key = KeyPair::from_seed(vec![0xa1; 32], Algorithm::Ed25519);
+    let authority = AccountId::new(key.public_key().clone());
+    let carrier = accepted_tx_with(
+        authority.clone(),
+        &key,
+        &time,
+        vec![Keepalive {}.into()],
+        Metadata::default(),
+    );
+    let hash = carrier.hash_as_entrypoint();
+    queue.push(carrier, state.view()).unwrap();
+    let view = state.view();
+    let policy = keepalive::clock_parameters(view.world()).unwrap();
+    let last_fresh = deadline + 1 + policy.due_work_max_lag_ms / 2;
+    clock.advance(Duration::from_millis(last_fresh - deadline));
+    assert_eq!(
+        queue.has_fresh_pending_keepalive(&view, &authority, last_fresh),
+        Ok(true)
+    );
+    clock.advance(Duration::from_millis(1));
+
+    // Arm the genuine capacity waiter only after the view and carrier are resident.
+    let budget = state.ivm_execution_budget();
+    let mut registration = crate::unit_test_support::release_registration(&budget);
+    let occupied = budget.reserved_bytes();
+    let held = budget
+        .try_reserve_bytes(budget.limit_bytes() - occupied)
+        .unwrap();
+    let iroha_allocation::AllocationRefusal::Capacity { release, .. } =
+        budget.try_reserve_bytes(1).unwrap_err()
+    else {
+        panic!("real original-pool pressure")
+    };
+    let observed = Arc::new(ResidentFenceWake {
+        queue: Arc::clone(&queue),
+        wakes: AtomicUsize::new(0),
+    });
+    let waker = std::task::Waker::from(Arc::clone(&observed));
+    let mut context = std::task::Context::from_waker(&waker);
+    assert!(registration.poll_wait(&release, &mut context).is_pending());
+    assert_eq!(
+        queue.has_fresh_pending_keepalive(&view, &authority, last_fresh + 1),
+        Ok(false)
+    );
+    assert_eq!(observed.wakes.load(Ordering::Relaxed), 1);
+    assert!(registration.poll_wait(&release, &mut context).is_ready());
+    assert!(!queue.contains_entrypoint_hash(hash));
+    assert!(queue.pending_sccp_exempt.lock().is_empty());
+    assert_eq!(queue.queued_len(), 0);
+    drop(held);
+    assert_eq!(
+        budget.reserved_bytes(),
+        occupied - resident_shell_layout().size()
+    );
+}
+
+#[test]
 fn equal_limit_foreign_state_cannot_replace_original_queue_resident_pool() {
     // Whole-State pool assertions exclude unrelated deferred-generation refunds.
     let _state_retirement = crossbeam_epoch::pin();
@@ -392,12 +528,15 @@ fn equal_limit_foreign_state_cannot_replace_original_queue_resident_pool() {
     let original_residence = queue.retained_bytes();
     let original_physical = original_pool.reserved_bytes();
     let foreign_physical = foreign_pool.reserved_bytes();
-    let (notifications, failure) =
-        match queue.enqueue_prepared_admissions(vec![prepared], None, &foreign_pool) {
-            Err(refused) => refused,
-            Ok(_) => panic!("equal limits do not manufacture the original resident pool"),
-        };
-    assert!(notifications.is_empty());
+    let mut events = queue.events_sender.subscribe();
+    let failure = match queue.enqueue_prepared_admission(prepared, None, &foreign_pool) {
+        Err(refused) => refused,
+        Ok(_) => panic!("equal limits do not manufacture the original resident pool"),
+    };
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
     assert!(matches!(failure.err, Error::AdmissionInvariant { .. }));
     assert_eq!(resident_instructions_pointer(&failure.tx), graph);
     assert_eq!(queue.retained_bytes(), original_residence);
@@ -424,10 +563,8 @@ fn queue_drop_keeps_original_shell_and_ledger_charges_until_detached_last_owner(
     let prepared = resident_prepare(&queue, &state, original);
     let baseline = budget.reserved_bytes();
     queue
-        .enqueue_prepared_admissions(vec![prepared], None, &budget)
-        .unwrap_or_else(|(_, failure)| {
-            panic!("original prepared producer failed: {:?}", failure.err)
-        });
+        .enqueue_prepared_admission(prepared, None, &budget)
+        .unwrap_or_else(|failure| panic!("original prepared producer failed: {:?}", failure.err));
     let retained = queue.txs.get(&hash).unwrap().value().clone();
     let graph = resident_instructions_pointer(retained.as_accepted());
     let canonical = retained.entrypoint_bytes();
@@ -482,13 +619,9 @@ fn cold_queue_retirement_holds_original_fence_until_first_admission_can_publish(
             if observed.send(writer_available).is_err() || released.recv().is_err() {
                 return;
             }
-            match admitting_queue.enqueue_prepared_admissions(
-                vec![prepared],
-                None,
-                &admitting_budget,
-            ) {
-                Ok(notifications) => drop(notifications),
-                Err((_, refusal)) => {
+            match admitting_queue.enqueue_prepared_admission(prepared, None, &admitting_budget) {
+                Ok(_) => (),
+                Err(refusal) => {
                     panic!("same original prepared admission failed: {:?}", refusal.err)
                 }
             }

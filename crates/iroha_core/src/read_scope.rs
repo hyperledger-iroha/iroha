@@ -98,7 +98,7 @@ mod tests {
             NonZeroU32::new(3).unwrap(),
             vec![
                 lane(0, "core", 0, LaneVisibility::Public),
-                lane(1, "bpng", 5, LaneVisibility::Public),
+                lane(1, "bank", 5, LaneVisibility::Public),
                 lane(2, "cbsi", 6, LaneVisibility::Restricted),
             ],
         )
@@ -125,7 +125,7 @@ mod tests {
             DataSpaceMetadata::default(),
             DataSpaceMetadata {
                 id: DataSpaceId::new(5),
-                alias: "bpng".to_owned(),
+                alias: "bank".to_owned(),
                 description: None,
                 fault_tolerance: 1,
             },
@@ -150,7 +150,7 @@ mod tests {
         let domain_kina = build(
             "kina",
             AssetBalancePolicy::DataspaceRestricted,
-            Some(DomainId::try_new("cash", "bpng").unwrap()),
+            Some(DomainId::try_new("cash", "bank").unwrap()),
         );
         let universal_points = build(
             "points",

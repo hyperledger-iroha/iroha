@@ -5,7 +5,6 @@ use eyre::{Result, eyre};
 use hex::encode as hex_encode;
 use integration_tests::sandbox::start_network_async_or_skip;
 use iroha_config::parameters::actual::DaReplicationPolicy;
-use iroha_crypto::Signature;
 use iroha_data_model::{
     da::{
         ingest::{DaIngestReceipt, DaIngestRequest, DaIngestRequestIntentV1, DaPinScopeProposalV1},
@@ -22,11 +21,6 @@ use iroha_data_model::{
 use iroha_model_base::topology::LaneId;
 use iroha_test_network::{Network, NetworkBuilder};
 use iroha_test_samples::ALICE_KEYPAIR;
-use iroha_torii::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
-    Uri, canonical_network_request_signature_message, canonical_public_key_header_value,
-    signature_header_value,
-};
 use norito::{
     json::{self, Value},
     to_bytes,
@@ -35,7 +29,6 @@ use reqwest::{Client, StatusCode};
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use toml::value::{Table, Value as TomlValue};
 const TEST_NAME: &str = "da_replication_policy_is_enforced";
@@ -234,43 +227,20 @@ async fn post_da_ingest_once(
     static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let body = json::to_vec(request)?;
-    let timestamp_ms: u64 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_millis()
-        .try_into()?;
     let nonce = format!(
         "da-replication-policy-{phase}-{}",
         NONCE_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    let signing_uri: Uri = match ingest_url.query() {
-        Some(query) => format!("{}?{query}", ingest_url.path()).parse()?,
-        None => ingest_url.path().parse()?,
-    };
-    let message = canonical_network_request_signature_message(
+    let response = crate::da::signed_ingest_post(
+        http,
+        ingest_url,
         &network.network_id(),
-        &Method::POST,
-        &signing_uri,
-        &body,
-        timestamp_ms,
+        &request.owner,
+        body,
         &nonce,
-    )?;
-    let signature = Signature::try_new(ALICE_KEYPAIR.private_key(), &message)
-        .expect("sign canonical DA ingest HTTP request");
-    let response = http
-        .post(ingest_url.clone())
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .header(HEADER_ACCOUNT, request.owner.to_canonical_hex()?)
-        .header(
-            HEADER_PUBLIC_KEY,
-            canonical_public_key_header_value(ALICE_KEYPAIR.public_key())?,
-        )
-        .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
-        .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
-        .header(HEADER_NONCE, nonce)
-        .body(body)
-        .send()
-        .await?;
+    )?
+    .send()
+    .await?;
     let status = response.status();
     let response_body = response.bytes().await?;
     if status != StatusCode::ACCEPTED && status != StatusCode::OK {

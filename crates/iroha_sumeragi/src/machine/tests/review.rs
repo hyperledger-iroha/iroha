@@ -216,6 +216,7 @@ fn review_init_configs_beyond_t_plus_2_are_refused() {
             Box::new(h.v.crypto.clone()),
             h.budget.clone(),
             0,
+            &[],
         )
         .map(|_| ())
     };
@@ -437,6 +438,7 @@ fn review_zero_payload_retry_refused_at_start() {
         Box::new(h.v.crypto.clone()),
         h.budget.clone(),
         0,
+        &[],
     );
     assert!(matches!(
         started,
@@ -483,6 +485,7 @@ fn review_zero_build_timeout_refused() {
         Box::new(h.v.crypto.clone()),
         h.budget.clone(),
         0,
+        &[],
     );
     assert!(matches!(
         started,

@@ -119,6 +119,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::MULTISIG_REGISTRATION.module
         || through == catalog::additions::SCCP_RISK.module
         || through == catalog::additions::PRIVATE_SWAP.module
+        || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
         || through == catalog::additions::PRIVATE_SETTLEMENT_PADDING.module
         || through == catalog::additions::SORAFS_RELIABILITY.module
     {

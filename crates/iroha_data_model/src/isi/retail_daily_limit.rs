@@ -169,7 +169,7 @@ mod tests {
         let issuer = AccountId::new(key.public_key().clone());
         let reserve_key = KeyPair::try_from_seed(vec![0x74; 32], Algorithm::Ed25519)
             .expect("test-only reserve key");
-        let domain = DomainId::try_new("retail", "bpng").expect("test domain");
+        let domain = DomainId::try_new("retail", "bank").expect("test domain");
         let definition_id = AssetDefinitionId::derive_from_components(
             domain.clone(),
             "kina".parse().expect("asset name"),

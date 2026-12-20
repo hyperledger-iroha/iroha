@@ -95,6 +95,19 @@ use iroha_service_model::soranet::AnonymityPolicy;
 use norito::json::{self, JsonDeserialize, JsonSerialize};
 use sorafs_manifest::alias_cache::AliasCachePolicy;
 use url::Url;
+
+/// Allocate a fixed-size stream chunk and propagate the original capacity error.
+fn zeroed_stream_buffer() -> Result<Vec<u8>> {
+    try_zeroed_buffer(64 * 1024)
+}
+
+fn try_zeroed_buffer(length: usize) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(length)?;
+    buffer.resize(length, 0);
+    Ok(buffer)
+}
+
 fn compiled_build_identity() -> core::result::Result<
     iroha_core::release_identity::BuildIdentity,
     iroha_core::release_identity::BuildIdentityError,
@@ -507,10 +520,10 @@ struct Args {
     ///
     /// By default, `iroha` reads `client.toml` from the current directory; relative paths are
     /// resolved against the current directory. Runtime commands require a readable configuration,
-    /// while offline helpers (`tools address|crypto|ivm|version`) run without one. `taira doctor`
-    /// and the runtime-authorized `taira public-reset` surface never read client configuration or
-    /// ledger signing material. `dataspace` builds its runtime client directly from its definition
-    /// and explicitly selected public trust profile.
+    /// while offline helpers (`tools address|crypto|ivm|version`) run without one. `taira doctor`,
+    /// `taira inrou-workspace` and the runtime-authorized `taira public-reset` surface never read
+    /// client configuration or ledger signing material. `dataspace` builds its runtime client
+    /// directly from its definition and explicitly selected public trust profile.
     #[arg(short, long, value_name("PATH"))]
     config: Option<PathBuf>,
     /// Read an owner-private regular inherited configuration descriptor without environment overrides.
@@ -1531,7 +1544,7 @@ pub fn main_entry(build: CompiledBuildMetadata) -> std::process::ExitCode {
             .map(|arg| arg.to_string_lossy().into_owned()),
     );
     let output = OutputSelection::resolve(explicit_output, machine, stdout_is_terminal());
-    match run() {
+    match run(&raw_args) {
         Ok(status) => status,
         Err(report) => {
             let rendered = render_cli_error(&report, output);
@@ -1546,8 +1559,7 @@ fn args_command(build: CompiledBuildMetadata) -> clap::Command {
     Args::command().version(build.version())
 }
 #[allow(clippy::too_many_lines)]
-fn run() -> ReportResult<std::process::ExitCode, MainError> {
-    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+fn run(raw_args: &[std::ffi::OsString]) -> ReportResult<std::process::ExitCode, MainError> {
     let language_override = language_override_from_args(
         raw_args
             .iter()
@@ -1557,7 +1569,7 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
     let help_language = detect_language(language_override.as_deref());
     let help_i18n = Localizer::new(Bundle::Cli, help_language);
     let cmd = args_command(build_metadata());
-    let matches = match cmd.try_get_matches_from(&raw_args) {
+    let matches = match cmd.try_get_matches_from(raw_args) {
         Ok(matches) => matches,
         Err(err) => match err.kind() {
             ErrorKind::DisplayHelp => {
@@ -1623,6 +1635,13 @@ fn run() -> ReportResult<std::process::ExitCode, MainError> {
         reject_irrelevant_taira_doctor_globals(&args)?;
         return map_command_result(
             doctor.run_without_client_config(effective_output_format(&args), io::stdout()),
+        )
+        .map(|()| std::process::ExitCode::SUCCESS);
+    }
+    if let Command::Taira(taira::Command::InrouWorkspace(workspace)) = &args.command {
+        reject_irrelevant_local_tool_globals(&args, "taira inrou-workspace")?;
+        return map_command_result(
+            workspace.run_without_client_config(effective_output_format(&args), io::stdout()),
         )
         .map(|()| std::process::ExitCode::SUCCESS);
     }

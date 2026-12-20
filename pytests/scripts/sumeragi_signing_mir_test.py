@@ -81,6 +81,9 @@ message::Vote::clone | construct Vote
 message::Vote::try_deserialize | construct Vote
 message::WireMessage::clone | construct WireMessage::Timeout, construct WireMessage::Vote
 message::WireMessage::try_deserialize | construct WireMessage::Timeout, construct WireMessage::Vote
+prepare_replay::Core::replay_prepare | construct WireMessage::Vote
+prepare_replay::Core::retain_first_prepare | write SafetyRecord.first_prepare
+prepare_replay::Core::stored_prepare | construct Vote
 proposal::Core::try_prepare | call cast_vote, loan Core.safety, write SafetyRecord.prepare, write SafetyRecord.prepare_signature
 propose::Core::propose_block | loan Core.safety, write SafetyRecord.proposal, write SafetyRecord.proposal_signature
 propose::Core::send_proposal | loan Core.safety, write SafetyRecord.proposal_signature
@@ -179,8 +182,11 @@ def test_build_timeout_rejects_changed_signed_fields(signing_mir, owner, origina
      "_23 = &((*_1).4: std::option::Option<message::Qc>);"),
     ("proposal_signature: move _14, prepare: move _16, prepare_signature: move _18",
      "proposal_signature: move _18, prepare: move _16, prepare_signature: move _14"),
-    ("drop(_22) -> [return: bb13, unwind terminate(cleanup)];",
-     "drop(_22) -> [return: bb14, unwind terminate(cleanup)];"),
+    ("first_prepare: move _26", "first_prepare: move _18"),
+    ("drop(_24) -> [return: bb14, unwind terminate(cleanup)];",
+     "drop(_24) -> [return: bb15, unwind terminate(cleanup)];"),
+    ("drop(_22) -> [return: bb15, unwind terminate(cleanup)];",
+     "drop(_22) -> [return: bb16, unwind terminate(cleanup)];"),
 ])
 def test_clone_mutations_fail_check(signing_mir, monkeypatch, old, new):
     item = signing.reader.method(signing_mir, "crates/iroha_sumeragi/src/safety.rs", "clone",

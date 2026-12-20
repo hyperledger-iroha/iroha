@@ -98,9 +98,6 @@ allowed_origins = [
   "https://bokolo-bsp.soramitsu.io",
   "https://bokolo-m-selen.soramitsu.io",
   "https://bokolo-ezipei.soramitsu.io",
-  "https://bpng.soramitsu.io",
-  "https://mibank.soramitsu.io",
-  "https://explorer-bpng.soramitsu.io",
   "https://bokolo-explorer.soramitsu.io",
   # SORA CARS November 10 game release. The retained asset CID needs no Torii access.
   "https://bafyr6icusmk4k2dh3drw5rk33c5rzsr3v7rrzayynseefdilzhbithiw4u.sorafs.taira.sora.org",
@@ -385,9 +382,9 @@ governance = "parliament"
 
 [[nexus.lane_catalog]]
 index = 5
-alias = "bpng"
-description = "Bank of Papua New Guinea lane"
-dataspace = "bpng"
+alias = "public"
+description = "Public test lane"
+dataspace = "public"
 storage = "full_replica"
 metadata = {}
 visibility = "public"
@@ -433,10 +430,10 @@ fault_tolerance = 1
 description = "Bank of Israel mobile-wallet dataspace"
 
 [[nexus.dataspace_catalog]]
-alias = "bpng"
-manifest_hash = "2ba1d10b8f3505785f8fbeab47ff6d701d6134f62cd959a00d401d06e0727192"
+alias = "public"
+manifest_hash = "5ed4698b1005f52907eeb45c5abd55c8c4716948700d09dd0ab5e74561d689d1"
 fault_tolerance = 1
-description = "Bank of Papua New Guinea dataspace"
+description = "Public test data space"
 
 [[nexus.dataspace_catalog]]
 alias = "cbsi"
@@ -465,7 +462,7 @@ default_lane = 0
 default_dataspace = "universal"
 
 # Instruction routes and restricted-participant authority routes match the
-# generated Taira profile. Public BPNG traffic routes by target dataspace.
+# generated Taira profile. The public test lane routes by target data space.
 
 [[nexus.routing_policy.rules]]
 lane = 1

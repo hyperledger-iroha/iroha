@@ -264,6 +264,27 @@ fn election_ranks_only_the_incumbent_suite_before_committee_sizing() {
                 peers.iter().collect::<Vec<_>>(),
                 "only incumbent-suite candidates count toward committee sizing"
             );
+            if let Some(excluded) = peers.first() {
+                let target = source
+                    .select_excluding(
+                        suite,
+                        network(),
+                        1,
+                        [7; 32],
+                        21,
+                        30,
+                        None,
+                        std::slice::from_ref(excluded.public_key()),
+                    )
+                    .unwrap();
+                let projected = plan::FutureMembers::from_selection(&target).unwrap();
+                // Four eligible keys leave only three after exclusion. A spare
+                // from the other suite cannot restore the committee.
+                assert_eq!(projected.members().len(), if count == 7 { 7 } else { 0 });
+                assert!(projected.members().all(|(peer, proof)| {
+                    peer != excluded && peer.public_key().algorithm() == suite && !proof.is_empty()
+                }));
+            }
         }
         drop(source);
         assert_eq!(budget.reserved_bytes(), 0);
@@ -511,6 +532,12 @@ fn component_pulse_context(
 }
 
 fn pulse_fixture() -> (World, ValidatorEpochContextV1, Vec<HashOf<BlockHeader>>) {
+    pulse_fixture_for(network())
+}
+
+fn pulse_fixture_for(
+    network_id: NetworkId,
+) -> (World, ValidatorEpochContextV1, Vec<HashOf<BlockHeader>>) {
     let pairs = keys(4);
     let hashes = (1..=9)
         .map(|height: u64| HashOf::from_untyped_unchecked(Hash::new(height.to_le_bytes())))
@@ -526,12 +553,12 @@ fn pulse_fixture() -> (World, ValidatorEpochContextV1, Vec<HashOf<BlockHeader>>)
             proof_of_possession: iroha_crypto::bls_normal_pop_prove(pair.private_key()).unwrap(),
         })
         .collect::<Vec<_>>();
-    let generation = ValidatorGenerationV1::from_committee(network(), 0, &committee);
+    let generation = ValidatorGenerationV1::from_committee(network_id, 0, &committee);
     let authorization = ValidatorEpochAuthorizationV1::genesis(&generation, 10).unwrap();
     let current = ValidatorEpochContextV1 {
         da_layout: iroha_sumeragi::availability::recommended_data_availability_layout(),
         version: 1,
-        network_id: network(),
+        network_id,
         mode: ConsensusMode::Npos,
         authorization,
         committee,
@@ -543,7 +570,7 @@ fn pulse_fixture() -> (World, ValidatorEpochContextV1, Vec<HashOf<BlockHeader>>)
     let pulse_context = component_pulse_context(&current);
     let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
     let (record, mut pulses) = signed_pulses_fixture_for_roster_and_anchors(
-        network(),
+        network_id,
         &pairs,
         &[(anchor, pulse_context)],
         &budget,
@@ -678,12 +705,24 @@ pub(super) fn boundary_fixture(
     ValidatorEpochContextV1,
     Vec<HashOf<BlockHeader>>,
 ) {
+    boundary_fixture_for(pool, network())
+}
+
+fn boundary_fixture_for(
+    pool: usize,
+    network_id: NetworkId,
+) -> (
+    World,
+    ValidatorElectionPolicyV1,
+    ValidatorEpochContextV1,
+    Vec<HashOf<BlockHeader>>,
+) {
     use crate::sumeragi::schedule::{
         ChainParamsRecord, ConsensusSchedule, RetainedConsensusSchedule, ScheduledConfig,
         ScheduledSlot,
     };
     let (mut world, policy, _, _) = custody_pool(pool);
-    let (beacon_world, current, hashes) = pulse_fixture();
+    let (beacon_world, current, hashes) = pulse_fixture_for(network_id);
     let view = beacon_world.view();
     for (id, record) in view.global_beacon_key_sessions().iter() {
         world.global_beacon_key_sessions.insert(*id, record.clone());
@@ -1169,3 +1208,250 @@ fn prepared_boundary_readiness_requires_every_frozen_seat_custody() {
     let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
     assert!(super::plan::prepared_committee_ready(&source, &transition));
 }
+
+#[test]
+fn upgrade_election_rehearsal_uses_real_spares_without_rewriting_authority() {
+    use crate::runtime::change_set::{record_attestation, test_support};
+    use crate::sumeragi::schedule::{UpgradeElectionRehearsal, rehearse_upgrade_election};
+    use iroha_data_model::runtime::lifecycle::{
+        ChangeSetRecordV1, ChangeSetStatusV1, SupportAttestationV1,
+    };
+    for (pool, width, support) in [(4, 14, 3), (5, 13, 3), (5, 14, 3), (5, 14, 2), (5, 14, 4)] {
+        let (mut world, policy, current, hashes) = boundary_fixture(pool);
+        let budget = AllocationBudget::new(1 << 20);
+        let change = test_support::deprecate_baseline_bundle(network(), 9);
+        let id = change.id().unwrap();
+        let mut record = ChangeSetRecordV1 {
+            support_window_blocks: NonZeroU64::new(width).unwrap(),
+            change_set: change.clone(),
+            status: ChangeSetStatusV1::Scheduled,
+            proposed_ms: 0,
+            approved_height: 2,
+            approved_ms: 1,
+            notice: test_support::short_policy(1).activation,
+            attestations: Vec::new(),
+        };
+        let members = keys(4);
+        for signer in &members[..support] {
+            let signed = SupportAttestationV1 {
+                network: network(),
+                root: change.root,
+                change_set: id,
+                predecessor: change.predecessor,
+                successor: change.successor,
+                tested_checkpoint: 8,
+                valid_from: 9,
+                valid_until: 23,
+                release: [1; 32],
+                validator: signer.public_key().clone(),
+            }
+            .sign(signer.private_key())
+            .unwrap();
+            record_attestation(&mut record, signed);
+        }
+        if (pool, width, support) == (5, 14, 3) {
+            // An identity mismatch, an uncommitted checkpoint and a corrupted
+            // signature must each refuse rather than counting as absent support.
+            for control in 0..3 {
+                let mut invalid = record.clone();
+                match control {
+                    0 => invalid.change_set.qualification[0] ^= 1,
+                    1 => invalid.attestations[0].attestation.tested_checkpoint = 10,
+                    _ => invalid.attestations[0].attestation.release[0] ^= 1,
+                }
+                world.runtime_change_sets.insert(id, invalid);
+                let result =
+                    rehearse_upgrade_election(&world.view(), &hashes, &policy, 10, &budget);
+                let expected = match control {
+                    0 => "inconsistent upgrade prestate",
+                    1 => "uncommitted checkpoint",
+                    _ => "signature does not verify",
+                };
+                assert!(
+                    matches!(
+                        result,
+                        Err(Attempt::Rejected(crate::sumeragi::schedule::ScheduleError::Epoch(reason)))
+                            if reason.contains(expected)
+                    ),
+                    "control {control}: {expected}"
+                );
+            }
+        }
+        world.runtime_change_sets.insert(id, record);
+        let view = world.view();
+        let before = freeze_boundary(&view, &hashes, &current, &policy, 10, &budget)
+            .unwrap()
+            .unwrap();
+        let rehearse = || rehearse_upgrade_election(&view, &hashes, &policy, 10, &budget).unwrap();
+        let outcome = rehearse();
+        assert_eq!(outcome, rehearse());
+        if support != 3 {
+            assert_eq!(
+                outcome,
+                if support == 2 {
+                    UpgradeElectionRehearsal::InsufficientSupport
+                } else {
+                    UpgradeElectionRehearsal::NoReplacement
+                }
+            );
+            continue;
+        }
+        match (pool, width, outcome) {
+            (4, _, UpgradeElectionRehearsal::InsufficientSpares)
+            | (5, 13, UpgradeElectionRehearsal::WindowTooShort) => {}
+            (
+                5,
+                14,
+                UpgradeElectionRehearsal::Candidate {
+                    target,
+                    first_carrier,
+                    last_carrier,
+                    transition_id,
+                    ..
+                },
+            ) => {
+                assert_eq!((first_carrier, last_carrier), (21, 21));
+                // Reconstruct the expected preparation from the unfiltered
+                // native result. Only the ordered roster differs.
+                let mut expected = before.boundary().preparation.clone().unwrap();
+                expected.committee = target
+                    .iter()
+                    .map(|peer| {
+                        let pair = keys(pool)
+                            .into_iter()
+                            .find(|pair| pair.public_key() == peer.public_key())
+                            .unwrap();
+                        ValidatorCommitteeMemberV1 {
+                            validator: peer.clone(),
+                            proof_of_possession: iroha_crypto::bls_normal_pop_prove(
+                                pair.private_key(),
+                            )
+                            .unwrap(),
+                        }
+                    })
+                    .collect();
+                assert_eq!(expected.transition_id().unwrap(), transition_id);
+                expected.selection_anchor =
+                    HashOf::from_untyped_unchecked(Hash::new(b"other parent"));
+                assert_ne!(expected.transition_id().unwrap(), transition_id);
+                assert_eq!(target.len(), 4);
+                assert!(target.windows(2).all(|pair| pair[0] < pair[1]));
+                assert!(
+                    !target
+                        .iter()
+                        .any(|peer| peer.public_key() == members[3].public_key())
+                );
+                for member in &members[..3] {
+                    assert!(
+                        target
+                            .iter()
+                            .any(|peer| peer.public_key() == member.public_key())
+                    );
+                }
+            }
+            other => panic!("unexpected rehearsal: {other:?}"),
+        }
+        let after = freeze_boundary(&view, &hashes, &current, &policy, 10, &budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(before.boundary(), after.boundary());
+        assert!(view.consensus_schedule().ready(11).is_err());
+    }
+}
+
+#[test]
+fn proposed_preparation_is_charged_without_transferring_authority() {
+    let (world, policy, current, hashes) = boundary_fixture(5);
+    let view = world.view();
+    let budget = AllocationBudget::new(1 << 20);
+    let inputs = boundary_inputs(&view, &hashes, &current, &policy, 10, &budget, &view, None)
+        .unwrap()
+        .unwrap();
+    let preview = |budget| super::owned::preview_transition_id(&inputs, &inputs.future, budget);
+    let empty = AllocationBudget::new(0);
+    assert!(matches!(
+        preview(&empty),
+        Err(BoundaryCaptureError::Admission(_))
+    ));
+    assert_eq!(empty.reserved_bytes(), 0);
+    let before = budget.reserved_bytes();
+    let id = preview(&budget).unwrap();
+    assert_eq!(budget.reserved_bytes(), before);
+    let actual = freeze_boundary(&view, &hashes, &current, &policy, 10, &budget)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        actual
+            .boundary()
+            .preparation
+            .as_ref()
+            .unwrap()
+            .transition_id()
+            .unwrap(),
+        id
+    );
+    drop(actual);
+    assert_eq!(budget.reserved_bytes(), before);
+}
+
+#[test]
+fn two_withholders_require_real_spares_and_do_not_create_a_ban() {
+    // The threshold pulse fixture has exactly four seats. Exercise the
+    // seven-seat source here without substituting another roster's pulse.
+    for pool in [7, 8, 9] {
+        let (world, policy, _, _) = custody_pool(pool);
+        let view = world.view();
+        let budget = AllocationBudget::new(1 << 20);
+        let source = CheckedElectionView::new(&view, &policy, &budget).unwrap();
+        let original = source
+            .select(Algorithm::BlsNormal, network(), 0, [8; 32], 21, 30, None)
+            .unwrap();
+        assert_eq!(original.seats().len(), 7);
+        let missing = original
+            .seats()
+            .take(2)
+            .map(|s| s.record.peer_id.public_key().clone())
+            .collect::<Vec<_>>();
+        let proposed = source
+            .select_excluding(
+                Algorithm::BlsNormal,
+                network(),
+                0,
+                [8; 32],
+                21,
+                30,
+                None,
+                &missing,
+            )
+            .unwrap();
+        assert_eq!(proposed.seats().len(), if pool == 9 { 7 } else { 4 });
+        assert!(
+            proposed
+                .seats()
+                .all(|seat| !missing.contains(seat.record.peer_id.public_key()))
+        );
+        let again = source
+            .select(Algorithm::BlsNormal, network(), 0, [8; 32], 21, 30, None)
+            .unwrap();
+        assert!(
+            original
+                .seats()
+                .zip(again.seats())
+                .all(|(a, b)| a.record.peer_id == b.record.peer_id)
+        );
+        if pool == 7 {
+            let following = source
+                .select(Algorithm::BlsNormal, network(), 1, [9; 32], 31, 40, None)
+                .unwrap();
+            for key in &missing {
+                assert!(
+                    following
+                        .seats()
+                        .any(|seat| seat.record.peer_id.public_key() == key)
+                );
+            }
+        }
+    }
+}
+
+mod upgrade_rotation;

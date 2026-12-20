@@ -1080,8 +1080,7 @@ impl<'de> norito::DeserializePayload<'de> for ActiveCompletionAuthority {
 
     fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> Result<Self, norito::Error> {
         let value = ProviderIngestCompletionAuthorityV1::try_deserialize(archived.cast())?;
-        norito::core::reserve_decode_box_allocation::<ProviderIngestCompletionAuthorityV1>()?;
-        Ok(Self(Box::new(value)))
+        norito::core::try_box_for_decode(value).map(Self)
     }
 }
 
@@ -7501,6 +7500,44 @@ mod tests {
         sparse_policy.policy_digest[0] = 1;
         assert!(sparse_policy.is_valid());
     }
+    #[test]
+    fn completion_observation_preserves_direct_authority_payload_in_every_layout() {
+        use ProviderIngestCompletionAuthorityObservationV1 as Observation;
+        use norito::core::{Encoder, SerializePayload, WireLayout, WireLayoutGuard};
+
+        let authority = fixture_authority(&completed_by(0xA0), signer_policy(2));
+        assert!(size_of::<Observation>() < size_of::<ProviderIngestCompletionAuthorityV1>());
+        for layout in [WireLayout::Fixed, WireLayout::Compact, WireLayout::Dense] {
+            let _guard = WireLayoutGuard::enter(layout);
+            for (tag, observation) in [
+                (0, Observation::NotChecked),
+                (1, Observation::Missing),
+                (2, Observation::active(authority.clone())),
+            ] {
+                let mut expected = Vec::new();
+                let mut encoder = Encoder::for_buffer(&mut expected);
+                norito::core::write_enum_tag(&mut encoder, tag).unwrap();
+                if tag == 2 {
+                    norito::core::write_len_prefixed(&mut encoder, &authority).unwrap();
+                }
+                let mut actual = Vec::new();
+                observation
+                    .serialize(&mut Encoder::for_buffer(&mut actual))
+                    .unwrap();
+                assert_eq!(actual, expected, "layout {layout:?} tag {tag}");
+                if let Some(exact) = observation.encoded_len_exact() {
+                    assert_eq!(exact, expected.len());
+                }
+                let (decoded, used) =
+                    norito::core::decode_field_canonical::<Observation>(&expected).unwrap();
+                assert_eq!(decoded, observation);
+                assert_eq!(used, expected.len());
+                expected.pop();
+                assert!(norito::core::decode_field_canonical::<Observation>(&expected).is_err());
+            }
+        }
+    }
+
     #[test]
     fn repeated_unchecked_authority_observation_is_idempotent() {
         let owner = completed_by(0xA0);

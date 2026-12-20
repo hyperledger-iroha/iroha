@@ -1,6 +1,34 @@
 //! One exclusive borrow from proposal validation through result installation.
 use super::*;
-use std::cell::Cell;
+use crate::{
+    account::address::{ChainDiscriminantGuard, chain_discriminant},
+    isi::{InstructionRegistry, installed_instruction_registry},
+};
+use std::{cell::Cell, sync::Arc};
+
+// A successful traversal belongs only to the original exclusive borrow.
+// Holding the actual registry also detects replacement with an equal wire ID.
+struct OrderedDigest {
+    registry: Option<Arc<InstructionRegistry>>,
+    chain: u16,
+    hash: Hash,
+}
+
+impl OrderedDigest {
+    fn at_root() -> bool {
+        norito::core::unmetered_encode_root() && norito::core::effective_decode_flags().is_none()
+    }
+
+    fn current(&self) -> bool {
+        Self::at_root()
+            && self.chain == chain_discriminant()
+            && match (&self.registry, installed_instruction_registry()) {
+                (None, None) => true,
+                (Some(original), Some(current)) => Arc::ptr_eq(original, &current),
+                _ => false,
+            }
+    }
+}
 
 /// Holds a single block across the ordinary execution phases. There is no
 /// mutable projection, detached validation flag, clone or public way to swap
@@ -10,6 +38,7 @@ use std::cell::Cell;
 pub struct OutputProposal<'block> {
     block: &'block mut SignedBlock,
     verified: Cell<bool>,
+    ordered_digest: Option<OrderedDigest>,
     #[cfg(test)]
     traversals: Cell<usize>,
 }
@@ -20,6 +49,7 @@ impl<'block> OutputProposal<'block> {
         Self {
             block,
             verified: Cell::new(false),
+            ordered_digest: None,
             #[cfg(test)]
             traversals: Cell::new(0),
         }
@@ -57,6 +87,67 @@ impl<'block> OutputProposal<'block> {
             }
         }
         Ok(self.block)
+    }
+
+    /// Offer a bounded, immutable transfer encoding job beside ordered execution.
+    /// The scheduler can decline it. It cannot provide the digest or change the
+    /// payload. No general instruction writer or retry is run on a worker.
+    pub fn prepare_ordered_digest_during<T>(
+        &mut self,
+        run: impl FnOnce(&Self, Option<&mut (dyn FnMut() + Send)>) -> T,
+    ) -> T {
+        let entries = self.block.external_entrypoints_slice();
+        if entries.len() < 256 || !self.verified.get() || !OrderedDigest::at_root() {
+            return run(self, None);
+        }
+        let chain = chain_discriminant();
+        let mut prepared = None;
+        let result = run(
+            self,
+            Some(&mut || {
+                if prepared.is_some() || !OrderedDigest::at_root()
+                || !entries.iter().all(|entry| matches!(entry,
+                    TransactionEntrypoint::External(tx) if tx.attachments().is_none() && tx.metadata().is_empty()))
+            {
+                return;
+            }
+                let _profile = ChainDiscriminantGuard::enter(chain);
+                let registry = installed_instruction_registry();
+                if let Some(hash) = crate::nexus::try_axt_transfer_digest(
+                    entries,
+                    crate::nexus::MAX_AXT_FINALIZED_TRANSACTION_WIRE_BYTES_V1,
+                ) {
+                    let candidate = OrderedDigest {
+                        registry,
+                        chain,
+                        hash,
+                    };
+                    if candidate.current() {
+                        prepared = Some(candidate);
+                    }
+                }
+            }),
+        );
+        self.ordered_digest = prepared;
+        result
+    }
+
+    /// Compute the canonical ordered transaction set at the seal point.
+    /// A changed registry, nested codec, or incomplete job uses the full writer.
+    ///
+    /// # Errors
+    /// Returns the original ordered count, encoding or wire limit failure.
+    pub fn ordered_transaction_digest(
+        &self,
+    ) -> Result<Hash, crate::nexus::AxtOrderedTransactionSetErrorV1> {
+        if let Some(digest) = &self.ordered_digest
+            && digest.current()
+        {
+            return Ok(digest.hash);
+        }
+        crate::nexus::axt_ordered_transaction_slice_digest_v1(
+            self.block.external_entrypoints_slice(),
+        )
     }
 
     /// Complete [`SignedBlock::set_execution_outputs_measured`] on this
@@ -123,6 +214,101 @@ pub(super) fn output_tree(
 mod tests {
     use super::*;
     use norito::core::{EncodeWorkLimits, with_bounded_encode_work};
+
+    #[test]
+    fn ordered_digest_stays_bound_to_the_checked_transfer_slice() {
+        use crate::{
+            AccountId, AssetId,
+            asset::AssetDefinitionId,
+            isi::Transfer,
+            transaction::{FeePaymentIntent, TransactionBuilder},
+        };
+        use iroha_crypto::{Algorithm, HashOf, KeyPair};
+        use iroha_model_base::domain::DomainId;
+
+        let key = KeyPair::from_seed(vec![47; 32], Algorithm::Ed25519);
+        let authority = AccountId::new(key.public_key().clone());
+        let recipient = KeyPair::from_seed(vec![22; 32], Algorithm::Ed25519);
+        let network = crate::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+            Hash::new(b"ordered digest proposal"),
+        ));
+        let asset = AssetDefinitionId::derive_from_components(
+            DomainId::try_new("axt", "universal").unwrap(),
+            "rose".parse().unwrap(),
+        );
+        let transfer = Transfer::asset_quantity(
+            AssetId::of(asset, authority.clone()),
+            7_u32,
+            AccountId::new(recipient.public_key().clone()),
+        );
+        let signed = TransactionBuilder::new(
+            network,
+            authority,
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([transfer])
+        .sign(key.private_key());
+        let mut block = output_test_support::proposal(1);
+        let log = block.payload.external_entrypoints.pop().unwrap();
+        block.payload.external_entrypoints = vec![TransactionEntrypoint::External(signed); 256];
+        SignedBlock::refresh_entrypoint_roots(&mut block.payload);
+        let expected =
+            crate::nexus::axt_ordered_transaction_set_digest_v1(block.external_entrypoints_slice())
+                .unwrap();
+        {
+            let mut owner = OutputProposal::new(&mut block);
+            owner.prepare_ordered_digest_during(|_, job| assert!(job.is_none()));
+            owner.checked().unwrap();
+            let result = owner.prepare_ordered_digest_during(|proposal, job| {
+                std::thread::scope(|scope| {
+                    scope.spawn(job.unwrap());
+                    assert_eq!(
+                        proposal
+                            .checked()
+                            .unwrap()
+                            .external_entrypoints_slice()
+                            .len(),
+                        256
+                    );
+                    Err::<(), _>("caller refused")
+                })
+            });
+            assert_eq!(result, Err("caller refused"));
+            assert_eq!(owner.ordered_digest.as_ref().unwrap().hash, expected);
+            assert_eq!(owner.ordered_transaction_digest().unwrap(), expected);
+            let mut stale = OrderedDigest {
+                registry: Some(Arc::new(InstructionRegistry::new())),
+                hash: Hash::new(b"stale"),
+                chain: chain_discriminant(),
+            };
+            assert!(!stale.current());
+            stale.registry = installed_instruction_registry();
+            stale.chain ^= 1;
+            assert!(!stale.current());
+            owner.ordered_digest = Some(stale);
+            assert_eq!(owner.ordered_transaction_digest().unwrap(), expected);
+            owner.prepare_ordered_digest_during(|_, job| {
+                norito::core::with_decode_limits_scope(
+                    norito::canonical_decode_limits(65536),
+                    job.unwrap(),
+                );
+            });
+            assert!(owner.ordered_digest.is_none());
+            norito::core::with_decode_limits_scope(norito::canonical_decode_limits(65536), || {
+                owner.prepare_ordered_digest_during(|_, job| assert!(job.is_none()));
+            });
+        }
+        block.payload.external_entrypoints[255] = log;
+        SignedBlock::refresh_entrypoint_roots(&mut block.payload);
+        let expected =
+            crate::nexus::axt_ordered_transaction_set_digest_v1(block.external_entrypoints_slice())
+                .unwrap();
+        let mut owner = OutputProposal::new(&mut block);
+        owner.checked().unwrap();
+        owner.prepare_ordered_digest_during(|_, job| job.unwrap()());
+        assert!(owner.ordered_digest.is_none());
+        assert_eq!(owner.ordered_transaction_digest().unwrap(), expected);
+    }
 
     #[test]
     fn scheduled_rows_keep_canonical_nodes_and_respect_ambient_work() {

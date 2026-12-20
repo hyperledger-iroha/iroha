@@ -13,6 +13,7 @@ use crate::{
                     details, exact_work, fixture, opaque, single, uaid, without_allocations,
                 },
             },
+            borrowed_controller_work::{unassigned_curve_account, unknown_account_commitment},
             complete::{
                 capture_accounts_table_once, table_capture::frozen::capture_original_table_once,
             },
@@ -292,6 +293,20 @@ fn protocol_account_preserves_exact_inverse_without_a_signing_key() {
         iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
         &[b"frozen account identity"],
     );
+    assert_exact_original_account_inverse(owner);
+}
+
+#[test]
+fn unassigned_curve_commitment_preserves_exact_inverse_without_key_admission() {
+    assert_exact_original_account_inverse(unassigned_curve_account());
+}
+
+#[test]
+fn unknown_commitment_preserves_exact_inverse_without_key_admission() {
+    assert_exact_original_account_inverse(unknown_account_commitment());
+}
+
+fn assert_exact_original_account_inverse(owner: AccountId) {
     let mut world = World::new();
     world.accounts = Storage::from_iter([(owner.clone(), details(Some(uaid()), vec![opaque(1)]))]);
     world.uaid_accounts = Storage::from_iter([(uaid(), owner)]);

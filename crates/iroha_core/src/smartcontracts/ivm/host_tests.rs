@@ -1213,6 +1213,14 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
             subscription_nft_id: nft_id.clone(),
         }),
     );
+    use crate::smartcontracts::isi::triggers::progress;
+    trigger_metadata.insert(
+        iroha_torii_shared::subscriptions::subscription_billing_binding_key(&nft_id),
+        Json::new(true),
+    );
+    let renewal_metadata = trigger_metadata.clone();
+    trigger_metadata.insert(progress::DECLARATION_KEY.parse().unwrap(), Json::new(4_u32));
+    progress::initialize(&mut trigger_metadata, 3);
     // Runtime registration metadata is present on real triggers and must be stripped
     // before re-registering, otherwise registration rejects reserved keys.
     trigger_metadata.insert(
@@ -1234,7 +1242,7 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
         TimeEventFilter(ExecutionTime::Schedule(schedule)),
     )
     .expect("test scheduled trigger action satisfies its authority invariant");
-    action.metadata = trigger_metadata.clone();
+    action.metadata = trigger_metadata;
     let trigger = SpecializedTrigger::new(trigger_id.clone(), action);
     {
         let mut block = world.triggers.block();
@@ -1303,14 +1311,7 @@ fn subscription_bill_fixed_plan_transfers_and_reschedules() {
         TimeEventFilter(ExecutionTime::Schedule(expected_schedule)),
     )
     .expect("trigger action fixture satisfies validation invariants")
-    .with_metadata({
-        let mut metadata = trigger_metadata;
-        let registered_height_key: Name = "__registered_block_height".parse().unwrap();
-        metadata.remove(&registered_height_key);
-        let registered_time_key: Name = "__registered_at_ms".parse().unwrap();
-        metadata.remove(&registered_time_key);
-        metadata
-    });
+    .with_metadata(renewal_metadata);
     let expected_trigger = Trigger::new(trigger_id.clone(), expected_action);
     let expected_register = InstructionBox::from(Register::trigger(expected_trigger));
     assert_eq!(

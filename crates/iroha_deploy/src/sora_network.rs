@@ -155,8 +155,6 @@ pub enum SoraProfile {
     PrivateSbp,
     /// Central Bank of the UAE restricted dataspace defaults.
     PrivateCbuae,
-    /// Bank of Papua New Guinea restricted local dataspace defaults.
-    PrivateBpng,
     /// Public dataspace (Nexus) defaults.
     Nexus,
 }
@@ -324,9 +322,6 @@ pub(crate) const LOCALNET_NEXUS_DOMAIN: &str = "nexus.universal";
 const LOCALNET_IVM_DOMAIN: &str = "ivm.universal";
 const LOCALNET_UNIVERSAL_DOMAIN: &str = "universal.universal";
 const LOCALNET_REQUESTED_ASSET_INITIAL_QUANTITY: u64 = 1_000_000_000;
-const LOCALNET_BPNG_DATASPACE_ID: u64 = 8_648_377_547_929_788_715;
-/// Isolated private-BPNG localnet placement, matching the public Taira BPNG lane.
-const LOCALNET_BPNG_LANE_INDEX: u32 = 5;
 /// Fresh SORA Taira catalog: universal lanes 0-2 plus one lane per participant dataspace.
 const TAIRA_LANE_COUNT: i64 = 8;
 /// How one fresh SORA Taira participant lane admits its validators.
@@ -383,15 +378,15 @@ const TAIRA_PARTICIPANT_LANES: [TairaParticipantLane; 5] = [
         dataspace_description: "Bank of Israel mobile-wallet restricted dataspace",
         lane_description: "Bank of Israel mobile-wallet restricted lane",
     },
-    // BPNG is public: it has no manifest or account route, and its traffic routes by target
-    // dataspace to its own stake-elected validator pool.
+    // The open test data space has its own stake-elected pool and routes by target.
+    // Existing networks keep their committed catalog and signed data space identities.
     TairaParticipantLane {
-        alias: "bpng",
-        lane_index: LOCALNET_BPNG_LANE_INDEX,
+        alias: "public",
+        lane_index: 5,
         admission: TairaLaneAdmission::Public,
         account_route: false,
-        dataspace_description: "Bank of Papua New Guinea public dataspace",
-        lane_description: "Bank of Papua New Guinea public lane",
+        dataspace_description: "Public test data space",
+        lane_description: "Public test lane",
     },
     TairaParticipantLane {
         alias: "cbsi",
@@ -521,28 +516,7 @@ const CBUAE_TRANSFER_ROUTES: &[PrivateDataspaceRoute] = &[PrivateDataspaceRoute 
     matcher: "transfer::asset@cbuae",
     description: "Route transfer destination alias scope cbuae to the CBUAE lane",
 }];
-const BPNG_ACCOUNT_ROUTES: &[PrivateDataspaceRoute] = &[
-    PrivateDataspaceRoute {
-        matcher: "*@bpng",
-        description: "Route BPNG authority traffic to the BPNG lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "*@mibank.bpng",
-        description: "Route MiBank alias-scope traffic inside the BPNG dataspace to the BPNG lane",
-    },
-];
-const BPNG_TRANSFER_ROUTES: &[PrivateDataspaceRoute] = &[
-    PrivateDataspaceRoute {
-        matcher: "transfer::asset@bpng",
-        description: "Route transfer destination alias scope bpng to the BPNG lane",
-    },
-    PrivateDataspaceRoute {
-        matcher: "transfer::asset@mibank.bpng",
-        description: "Route transfer destination alias scope mibank.bpng inside the BPNG dataspace to the BPNG lane",
-    },
-];
 const SBP_BOOTSTRAP_DOMAINS: &[&str] = &["hbl.sbp", "ubl.sbp"];
-const BPNG_BOOTSTRAP_DOMAINS: &[&str] = &["mibank.bpng"];
 fn private_dataspace_spec(sora_profile: Option<SoraProfile>) -> Option<PrivateDataspaceSpec> {
     match sora_profile? {
         SoraProfile::Dataspace => Some(PrivateDataspaceSpec {
@@ -572,15 +546,6 @@ fn private_dataspace_spec(sora_profile: Option<SoraProfile>) -> Option<PrivateDa
             account_routes: CBUAE_ACCOUNT_ROUTES,
             transfer_routes: CBUAE_TRANSFER_ROUTES,
         }),
-        SoraProfile::PrivateBpng => Some(PrivateDataspaceSpec {
-            alias: "bpng",
-            id: LOCALNET_BPNG_DATASPACE_ID,
-            lane_index: LOCALNET_BPNG_LANE_INDEX,
-            dataspace_description: "Bank of Papua New Guinea dataspace",
-            lane_description: "Bank of Papua New Guinea private lane",
-            account_routes: BPNG_ACCOUNT_ROUTES,
-            transfer_routes: BPNG_TRANSFER_ROUTES,
-        }),
         SoraProfile::Nexus => None,
     }
 }
@@ -592,7 +557,6 @@ fn localnet_uses_alias_multilane_catalog(sora_profile: Option<SoraProfile>) -> b
                 | SoraProfile::Dataspace
                 | SoraProfile::PrivateSbp
                 | SoraProfile::PrivateCbuae
-                | SoraProfile::PrivateBpng
         )
     )
 }
@@ -1054,7 +1018,7 @@ pub fn generate_network_with_faucet<T: Write>(
         localnet_alias_setup_request(&genesis_account_id, &client_identity.account_id, taira)?;
     let append_alias_setup_to_current_transaction = matches!(
         sora_profile,
-        SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae | SoraProfile::PrivateBpng
+        SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae
     );
     genesis = append_localnet_alias_setup(
         genesis,
@@ -1501,12 +1465,7 @@ fn localnet_dataspace_catalog(
                 "Nexus service alias dataspace",
             ),
         ],
-        Some(
-            SoraProfile::Dataspace
-            | SoraProfile::PrivateSbp
-            | SoraProfile::PrivateCbuae
-            | SoraProfile::PrivateBpng,
-        )
+        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
         | None => Vec::new(),
     };
     if let Some(spec) = private_dataspace_spec(sora_profile) {
@@ -1636,7 +1595,7 @@ fn localnet_lane_catalog(
     }
     let private_profile = matches!(
         sora_profile,
-        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae | SoraProfile::PrivateBpng)
+        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
     );
     let mut lane_specs = if private_profile {
         vec![
@@ -1732,12 +1691,7 @@ fn localnet_lane_catalog(
             ]);
             LOCALNET_NEXUS_ALIAS_LANE_COUNT
         }
-        Some(
-            SoraProfile::Dataspace
-            | SoraProfile::PrivateSbp
-            | SoraProfile::PrivateCbuae
-            | SoraProfile::PrivateBpng,
-        ) => {
+        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae) => {
             let spec = private_dataspace_spec(sora_profile)
                 .expect("private dataspace profile must have a typed specification");
             lane_specs.push((
@@ -1870,7 +1824,7 @@ fn localnet_routing_policy(sora_profile: Option<SoraProfile>, taira: bool) -> Op
             }));
             rules
         }
-        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae | SoraProfile::PrivateBpng) => {
+        Some(SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae) => {
             let spec = private_dataspace_spec(sora_profile)
                 .expect("private dataspace profile must have a typed specification");
             let mut rules = spec
@@ -1946,12 +1900,7 @@ fn localnet_public_validator_lanes(sora_profile: Option<SoraProfile>, taira: boo
             lanes.push(LaneId::new(LOCALNET_PAYNET_ALIAS_LANE_INDEX));
             lanes.push(LaneId::new(LOCALNET_CBUAE_ALIAS_LANE_INDEX));
         }
-        Some(
-            SoraProfile::Dataspace
-            | SoraProfile::PrivateSbp
-            | SoraProfile::PrivateCbuae
-            | SoraProfile::PrivateBpng,
-        )
+        Some(SoraProfile::Dataspace | SoraProfile::PrivateSbp | SoraProfile::PrivateCbuae)
         | None => {}
     }
     lanes
@@ -3216,7 +3165,7 @@ pub(crate) fn append_peer_pop(
 /// Every non-zero catalog lane becomes a fixed native lane of its catalog dataspace, served by
 /// the complete genesis topology (canonical committee order, genesis `PoPs`). Only the catalog's
 /// account-matcher routes are carried over; instruction-only routes are not, and a dataspace
-/// without an account route (the Public BPNG dataspace) routes by target dataspace. Without
+/// without an account route routes by target dataspace. Without
 /// this policy a dataspace-targeted transaction has no execution route, and light clients
 /// refuse a genesis that does not set exactly one policy (`verify_genesis_dataspace_v1`).
 /// Single-lane catalogs and private roots are unchanged.
@@ -3941,7 +3890,6 @@ fn append_private_dataspace_genesis_bootstrap_for_client(
     let domains: &[&str] = match sora_profile {
         Some(SoraProfile::PrivateSbp) => SBP_BOOTSTRAP_DOMAINS,
         Some(SoraProfile::PrivateCbuae) => &[],
-        Some(SoraProfile::PrivateBpng) => BPNG_BOOTSTRAP_DOMAINS,
         _ => return Ok(genesis),
     };
     let spec = private_dataspace_spec(sora_profile)

@@ -244,7 +244,9 @@ impl Run for Command {
                 "`taira parliament-bootstrap` must run before client configuration is loaded"
             ),
             Self::WriteCanary(cmd) => cmd.run(context),
-            Self::InrouWorkspace(cmd) => cmd.run(context),
+            Self::InrouWorkspace(_) => eyre::bail!(
+                "`taira inrou-workspace` must run before client configuration is loaded"
+            ),
             Self::InrouStage(cmd) => cmd.run(context),
             Self::InrouCanary(cmd) => cmd.run(context),
             Self::InrouCheck(cmd) => cmd.run(context),
@@ -1081,8 +1083,13 @@ pub struct InrouWorkspace {
     #[arg(long)]
     pub json: bool,
 }
-impl Run for InrouWorkspace {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+impl InrouWorkspace {
+    /// Prepare guest assets before the devnet has generated a client or network identity.
+    pub(super) fn run_without_client_config<W: std::io::Write>(
+        &self,
+        output_format: CliOutputFormat,
+        write: W,
+    ) -> Result<()> {
         let receipt = crate::soracloud::create_taira_inrou_canary_workspace(
             &self.kernel,
             &self.rootfs,
@@ -1104,7 +1111,11 @@ impl Run for InrouWorkspace {
             Vec::new(),
             extra,
         );
-        render_report(context, self.json, &report)
+        let mut output = WriterReportOutput {
+            write,
+            output_format,
+        };
+        render_report_to(&mut output, self.json, &report)
     }
 }
 /// Explicit mutation mode for the Taira Inrou canary.
@@ -5382,9 +5393,9 @@ fn remaining_prepared_budget(deadline: Instant) -> Result<Duration> {
     if remaining.is_zero() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            "prepared action exhausted its original deadline",
-        )
-        .into());
+            "deadline reached after validating the prepared operation",
+        ))
+        .wrap_err("prepared action exhausted its original deadline");
     }
     Ok(remaining)
 }

@@ -121,7 +121,7 @@ replay the handoff against the last trusted checkpoint before installing.
 Keep the existing Taira chain online while qualifying a private restore.
 The [archive checks](../../docs/source/stock_replay.md#taira-testnet-policy)
 verify historical decisions. Separately restore the signed snapshot and
-reconcile BPNG on a candidate before switching any validator.
+reconcile application state on a candidate before switching any validator.
 
 Use `taira-policy` only for the original Taira testnet. Keep its signed genesis,
 ordered BLS-normal validators and threshold BLS beacon. Independently verify
@@ -1444,7 +1444,17 @@ history (`GET /v1/triggers/completed`) with the same list flags. `--id`,
 `trigger_id`, `outcome` and `block_height` filters. A page may be short or empty
 and still print a `next_cursor`; `--all` follows every continuation.
 
-### Dataspace verification routes
+### Data space parent trust and verification routes
+
+The optional `parent_tls` object in the public `--trust` profile selects one
+private HTTPS trust root for the parent used by `dataspace plan`, `apply` and
+`status`. Set `origin` to the exact canonical HTTPS origin of the data space
+definition, including the trailing slash, and `root_der_hex` to the independently
+obtained root certificate in lowercase hexadecimal DER (1 to 16,384 bytes).
+The certificate applies only to that origin. The four validator clients keep
+their own routes and normal TLS policy. Omit `parent_tls` to use ordinary SDK
+trust for the parent. Once planning begins, the retained trust digest binds
+the selection and rejects a changed origin or certificate.
 
 `iroha dataspace status dpn.toml --trust trust.json` verifies the original
 retained operation without submitting transactions. If the retained public peer

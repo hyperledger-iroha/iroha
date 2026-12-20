@@ -19,7 +19,8 @@ Owner comparisons prepay `ACCOUNT_ID_LEN` (50) per operand through
 `borrowed_controller_work::prepay_account_id`. Single-key, multisig and protocol
 owners all cost 100 per comparison, even when their classes differ. Equality
 uses the stored commitments directly, without key parsing, member traversal,
-tree lookup, cloning, sorting or scratch allocation.
+tree lookup, cloning, sorting or scratch allocation. An unknown commitment
+must still match its recorded membership exactly.
 
 Every domain scans every original membership row, funding both complete owner
 and domain comparisons even when one differs. Every membership row scans every
@@ -54,9 +55,7 @@ available for retry; the last paired-snapshot owner refunds its retained capacit
 Later target publication cannot refresh either frozen original. Actual Replace
 mode keeps the rewound cut and original modes.
 
-The closed 217-output frozen catalog contains 192 native callbacks and five
-completed checked outputs, with 20 explicit adapters still missing. Counts are
-scoped encoder coverage only. This group returns no aggregate State success,
+The frozen adapter checks `world.domains`. It returns no aggregate State success,
 State publication, complete root, private-row disclosure or finality authority.
 TODO: retain and validate every remaining group, canonical cell, membership
 frontier and authenticated history in the sole StatePublication owner before any

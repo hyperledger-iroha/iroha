@@ -152,6 +152,7 @@ pub struct Core {
     peers: BTreeMap<PublicKey, Peer>,
     last_status: Option<Millis>,
     last_rebroadcast: Millis,
+    prepare_replay: prepare_replay::PrepareReplay,
 }
 
 /// A configured or retired key and its restart state (§7.4).
@@ -323,6 +324,8 @@ impl Via {
     fn trusted(self) -> bool {
         matches!(self, Self::Formed | Self::Sync)
             || (cfg!(sumeragi_mutation = "MS21") && matches!(self, Self::Status | Self::ParentQc))
+            // MS21b: a `Qc` message, the route a non-voting set-B member commits by.
+            || (cfg!(sumeragi_mutation = "MS21b") && self == Self::Qc)
     }
 
     /// Entering the next height from this `CommitQC` is a late entry (§6.8 step 5).
@@ -535,6 +538,7 @@ impl Core {
             self.request_proposal();
             self.drive_application_control();
         }
+        self.retire_prepare_replay();
     }
 
     /// The driver may retain work only for this exact applied parent and signing view.
@@ -713,7 +717,7 @@ impl Core {
 
     fn footprint(&self) -> Footprint {
         Footprint {
-            votes: self.votes.len(),
+            votes: self.votes.len() + self.prepare_replay.votes.len(),
             timeouts: self.timeouts.iter().flatten().count(),
             fresh_payloads: usize::from(
                 self.fresh_build
@@ -1084,3 +1088,31 @@ impl Core {
 // SR46, own history (§12.5). Declared after every item: the formal translators pin source
 // positions in this file (scripts/formal, formal/lean/sumeragi_profile_sites.json).
 mod history;
+mod prepare_replay;
+
+impl Core {
+    /// Upper bound on the views of *all* proposal and Prepare reservations
+    /// at this height when exactly one key (configured and retired combined)
+    /// could have signed here. Includes refused reservations. Used only while
+    /// attaching the driver's restored body inventory after verified startup.
+    ///
+    /// A fresh record, conflicting keys, an observer, an unverified record
+    /// and a lost-key restart provide no bound.
+    pub fn restored_body_signing_ceiling(&self) -> Option<(u64, u64)> {
+        let me = self.signer()?;
+        let record = self.safety.as_ref()?;
+        if self.halted.is_some()
+            || self.keys.len() != 1
+            || self.key_of_slot(me.slot) != Some(&record.key)
+            || record.height != self.height
+        {
+            return None;
+        }
+        let ceiling = record
+            .proposal
+            .as_ref()
+            .map(|proposal| proposal.view)
+            .max(record.prepare.as_ref().map(|vote| vote.view))?;
+        Some((record.height, ceiling))
+    }
+}

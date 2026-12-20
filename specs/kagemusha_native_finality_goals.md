@@ -36,7 +36,7 @@ required native checks before using its credential-bound signing key.
 ## Epoch synchronization
 
 - Data model owns canonical `SumeragiCommitCertificateV1` transport, bounded to
-  262,144 bytes, and native boundary verification. `height()` and `epoch_id()`
+  1,048,576 bytes, and native boundary verification. `height()` and `epoch_id()`
   expose DATA selectors, never authority.
 - Native wallet custody owns `SumeragiCommitCheckpointV1` records in a
   manifest-selected authenticated epoch index. The bounded record contains the

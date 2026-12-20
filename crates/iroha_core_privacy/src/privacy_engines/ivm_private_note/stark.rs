@@ -1249,14 +1249,30 @@ mod tests {
         let value = fixture();
         let (binding, limits) = consensus_material(&value.statement);
         let mut rng = ChaCha12Rng::from_seed([0xA9; 32]);
-        let proof = super::super::prove_ivm_private_note_v1_with_rng(
-            &value.statement,
-            &binding,
-            &limits,
-            &value.witness,
-            &mut rng,
-        )
-        .expect("full-domain private-note facade proof");
+        let prove = |rng: &mut ChaCha12Rng| {
+            super::super::prove_ivm_private_note_v1_with_rng(
+                &value.statement,
+                &binding,
+                &limits,
+                &value.witness,
+                rng,
+            )
+            .expect("full-domain private-note facade proof")
+        };
+        // These deterministic tapes fit 734,180 draws and the SHAKE seed in
+        // the minimum whole-block budget. Other tapes may require rejection.
+        let bytes_per_proof = 5_873_536;
+        let proof = prove(&mut rng);
+        assert_eq!(4 * rng.get_word_pos(), bytes_per_proof);
+        let repeated = prove(&mut rng);
+        assert_eq!(4 * rng.get_word_pos(), 2 * bytes_per_proof);
+        assert_eq!(repeated.len(), proof.len());
+        assert!(
+            repeated != proof,
+            "the second invocation reused the first proof"
+        );
+        super::super::verify_ivm_private_note_v1(&value.statement, &binding, &limits, &repeated)
+            .expect("second private-note facade verification");
         assert!(!proof.is_empty());
         assert!(proof.len() <= PRIVATE_NOTE_PARAMETERS_V1.maximum_proof_bytes);
         super::super::verify_ivm_private_note_v1(&value.statement, &binding, &limits, &proof)

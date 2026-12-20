@@ -1,6 +1,6 @@
 //! Offline, read-only Taira adoption check for the four original validators'
 //! snapshot attestations and Kura markers. This never installs a snapshot,
-//! verifies BPNG contents or grants the manifest authority over State.
+//! verifies application balances or grants the manifest authority over State.
 //! Remove this predecessor-format tool after the one-time adoption.
 //!
 //! Pass HEIGHT BLOCK_HEX PAYLOAD_SHA256 BYTES [SNAPSHOT_DATA]. Supply four

@@ -704,7 +704,7 @@ pub(crate) fn lifecycle_public_state_limit(
 
     // Without a certified voting upgrade the target must use the incumbent
     // suite. Public-state bytes supplied in a certificate cannot select a suite.
-    if !cfg!(all(test, sumeragi_core_mutation = "HC1003"))
+    if !cfg!(all(test, sumeragi_core_mutation = "HC1013"))
         && action == FinalizeGlobalBeaconKey
         && (4..=iroha_data_model::sumeragi::epoch::MAX_VALIDATORS).contains(&ordered_roster.len())
         && (ordered_roster.len() - 1).is_multiple_of(3)
@@ -811,7 +811,7 @@ impl FrozenLifecycleTarget {
             && certificate.network_id == self.network_id
             && certificate.roster_hash == self.roster_hash
             && certificate.expected_active_session_id == Some(self.incumbent)
-            && (cfg!(all(test, sumeragi_core_mutation = "HC1005"))
+            && (cfg!(all(test, sumeragi_core_mutation = "HC1015"))
                 || certificate.session_id == self.target)
             && self.selection_height < certificate.effective_height
             && certificate.effective_height < self.cutoff
@@ -2189,7 +2189,9 @@ macro_rules! build_world_transaction_from_fields {
         // Split fields through one concrete mutable borrow, without repeatedly
         // borrowing the entire prepaid owner through DerefMut.
         let fields = &mut **$state.fields.as_mut().expect("original World block fields");
-        Box::new(WorldTransaction {
+        // Allocate the destination before opening any child. Box::write lets
+        // the optimizer construct this wide journal in its final allocation.
+        Box::write(Box::new_uninit(), WorldTransaction {
             execution_deferral: std::cell::RefCell::default(),
             uid_binding_execution,
             policy_decode_controls,
@@ -16515,7 +16517,7 @@ fn time_trigger_action_requires_clock_progress(
     parent_creation_time: Duration,
 ) -> bool {
     time_action_requires_clock_progress(
-        &action.filter,
+        &crate::smartcontracts::triggers::set::effective_time_filter(action),
         action.metadata(),
         action.repeats,
         action.retry_state.is_some(),
@@ -23631,7 +23633,7 @@ macro_rules! world_ro_accessors {
 }
 /// Borrow the current overlay row for balance, home and quantity checks.
 /// Display aliases live in a separate index and cannot affect these decisions.
-fn stored_asset_definition<'world>(
+pub(crate) fn stored_asset_definition<'world>(
     world: &'world (impl WorldReadOnly + ?Sized),
     id: &AssetDefinitionId,
 ) -> Result<&'world AssetDefinition, FindError> {
@@ -33441,33 +33443,41 @@ impl State {
         )
     }
 
+    /// Capture the published hash generation in one nonblocking attempt.
+    /// A stable generation establishes visibility only. The carrier reader
+    /// still authenticates every link from signed genesis.
+    ///
+    /// # Errors
+    /// Preserves the original physical reader or publisher release on contention.
+    pub fn try_published_block_hashes(&self) -> Result<BlockHashesView<'_>, StateViewError> {
+        let mut releases = self.block_hashes.reader_release_batch();
+        self.try_event_source(&mut releases, || {})
+            .map(|(hashes, _)| hashes)
+    }
+
     /// Begin one durable off-chain finalized read in the original State execution pool.
     ///
     /// The returned operation retains its immutable hash generation and physical
     /// frame/prefix across local refusal. Ordinary one-shot request readers remain
     /// unchanged; dropping this owner cancels its read without publishing authority.
     /// # Errors
-    /// Rejects absent history or the same finite source admission required by the
-    /// ordinary finalized-carrier reader before body I/O.
+    /// Rejects absent history or unrepresentable prefix bounds before body I/O.
+    /// The durable verifier advances at most two Kura-bounded frames per call,
+    /// independently of request pagination and one-shot response limits.
     pub fn begin_finalized_execution_carrier_read(
         &self,
         height: NonZeroUsize,
-        max_work: u64,
-        max_bytes: u64,
     ) -> Result<
         crate::smartcontracts::isi::tx::FinalizedExecutionCarrierReadAttempt<'_>,
-        crate::execution_attempt::ExecutionAttemptError<
-            iroha_data_model::query::error::QueryExecutionFail,
-        >,
+        FinalizedEventReadError,
     > {
         crate::smartcontracts::isi::tx::FinalizedExecutionCarrierReadAttempt::new(
             self,
             &self.kura,
-            self.block_hashes.view(),
+            self.try_published_block_hashes()?,
             height,
-            max_work,
-            max_bytes,
         )
+        .map_err(Into::into)
     }
 
     /// Read one block-event execution under its original finite State source owner.
@@ -46127,7 +46137,7 @@ impl StateTransaction<'_, '_> {
             block_fastpq_quantity_candidate,
             mut pending_fastpq_quantity_candidate,
             fastpq_source_quota,
-            mut pending_transfer_transcripts,
+            pending_transfer_transcripts,
             block_fastpq_source_captures,
             mut pending_fastpq_source_captures,
             block_axt_envelopes,
@@ -46214,13 +46224,13 @@ impl StateTransaction<'_, '_> {
             }
             block_fastpq_source_captures.merge(pending_fastpq_source_captures);
             if let Some(hash) = tx_call_hash {
-                fastpq_transcripts
-                    .entry(hash)
-                    .or_default()
-                    .append(&mut pending_transfer_transcripts);
+                crate::exec_witness::merge_transfer_transcripts(
+                    fastpq_transcripts,
+                    hash,
+                    pending_transfer_transcripts,
+                );
             } else {
-                let transcripts = core::mem::take(&mut pending_transfer_transcripts);
-                for transcript in transcripts {
+                for transcript in pending_transfer_transcripts {
                     fastpq_transcripts
                         .entry(transcript.batch_hash)
                         .or_default()

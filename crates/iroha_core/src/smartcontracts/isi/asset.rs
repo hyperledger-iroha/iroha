@@ -1874,11 +1874,10 @@ pub mod isi {
         participants: impl IntoIterator<Item = (&'a AccountId, Option<DataSpaceId>)>,
         amount: Option<&Quantity>,
     ) -> Result<(), Error> {
-        let definition = state_transaction
-            .world
-            .asset_definition(definition_id)
-            .map_err(Error::from)?;
-        let policy = load_issuer_usage_policy(&state_transaction.world, &definition)?;
+        let definition =
+            crate::state::stored_asset_definition(&state_transaction.world, definition_id)
+                .map_err(Error::from)?;
+        let policy = load_issuer_usage_policy(&state_transaction.world, definition)?;
         for (subject, dataspace) in participants {
             ensure_subject_usage_policy(
                 state_transaction,
@@ -9276,10 +9275,11 @@ pub mod isi {
                     *source_id.scope(),
                     "explicit bilateral transfer",
                 )?;
-                let definition = state_transaction
-                    .world
-                    .asset_definition(source_id.definition())
-                    .map_err(Error::from)?;
+                let definition = crate::state::stored_asset_definition(
+                    &state_transaction.world,
+                    source_id.definition(),
+                )
+                .map_err(Error::from)?;
                 let explicit_dataspace = match definition.balance_scope_policy() {
                     AssetBalancePolicy::Global => None,
                     AssetBalancePolicy::DataspaceRestricted => {

@@ -10,6 +10,9 @@ on:
       - ".github/workflows/sorafs-fixtures-nightly.yml"
       - ".github/workflows/sorafs-orchestrator-sdk.yml"
       - "ci/check_sorafs_cli_release.sh"
+      - "ci/release_bundle.py"
+      - "ci/release_bundle_inventory.sh"
+      - "ci/release_bundle_smoke.sh"
       - "ci/check_sorafs_native_authority_runtime.sh"
       - "ci/qualify_sorafs_cosign.py"
       - "ci/sorafs_cosign_verifier.json"
@@ -500,7 +503,7 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             binary_suffix: ""
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             binary_suffix: ""
           - os: windows-latest

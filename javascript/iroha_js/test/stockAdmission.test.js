@@ -13,8 +13,9 @@ const bindings = {
   sessionId: gameHashLiteralV1(Buffer.alloc(32, 3)),
 };
 async function entrant(i, spendingKey = key(i)) {
-  const account = "test-" + i;
-  const account_id_hex = "0x" + Buffer.from(AccountIdBytes.singleKey("ml-dsa", spendingKey).bytes).toString("hex");
+  const id = AccountIdBytes.singleKey("ml-dsa", spendingKey);
+  const account = id.toI105(369);
+  const account_id_hex = id.canonicalHex;
   const nativeIdentity = await inspectToriiAccountIdentityViaNativeTransport({
     baseUrl: bindings.baseUrl, networkId: bindings.networkId, accountId: account,
   }, async ({ body }) => ({

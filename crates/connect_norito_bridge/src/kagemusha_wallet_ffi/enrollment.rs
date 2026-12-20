@@ -238,7 +238,7 @@ pub(crate) fn request<'a>(
             Action::Begin(originals, key)
         }
         // The authenticated product selection requires either genuine DPoP (CBSI)
-        // or an empty proof frame (BPNG), and the exact selected Apple root DER on Apple or
+        // or an empty proof frame (BOI), and the exact selected Apple root DER on Apple or
         // an empty root on Android, whose KeyMint chain carries its own root. This boundary
         // only checks frame bounds.
         (11, _) if !first.is_empty() => Action::Start(originals),

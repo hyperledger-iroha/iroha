@@ -133,7 +133,8 @@ final class ToriiKagemushaWalletLoadIssuanceV1Tests: XCTestCase {
     }
 
     func testCanonicalNativeFinalityTransportSignsItsExactTargetAndPreservesBytes() async throws {
-        let selected = try selection(), signer = try auth(), bytes = Data([0, 255, 1])
+        let selected = try selection(), signer = try auth()
+        let bytes = Data([0, 255, 1]) + Data(repeating: 7, count: 262_144 - 3)
         let publicKey = try Curve25519.Signing.PrivateKey(rawRepresentation: seed).publicKey
         let network = self.network
         let (client, cleanup) = proofClient { request in
@@ -151,7 +152,7 @@ final class ToriiKagemushaWalletLoadIssuanceV1Tests: XCTestCase {
                 url: receiptURL, timestampMs: timestamp, nonce: nonce)
             XCTAssertFalse(publicKey.isValidSignature(signature, for: receiptMessage))
             return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
-                headerFields: ["Content-Type": "application/x-norito", "Content-Length": "3"])!, bytes)
+                headerFields: ["Content-Type": "application/x-norito", "Content-Length": String(bytes.count)])!, bytes)
         }
         defer { cleanup() }
         let received = try await client.getKagemushaWalletLoadFinalityOriginalV1(
@@ -241,7 +242,7 @@ final class ToriiKagemushaWalletLoadIssuanceV1Tests: XCTestCase {
 
     func testLedgerAttemptFinalityBoundIsTheDerivedFrame() async throws {
         let selected = try ledgerSelection(), signer = try auth()
-        for (count, accepted) in [(1_327_104, true), (1_327_105, false)] {
+        for (count, accepted) in [(2_113_536, true), (2_113_537, false)] {
             let (client, cleanup) = proofClient { request in
                 (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
                     headerFields: ["Content-Type": "application/x-norito"])!, Data(repeating: 1, count: count))
@@ -251,6 +252,30 @@ final class ToriiKagemushaWalletLoadIssuanceV1Tests: XCTestCase {
                 let read = try await client.getKagemushaWalletLedgerAttemptFinalityV1(
                     selection: selected, canonicalAuth: signer, requireCurrentOwner: {})
                 XCTAssertTrue(accepted); XCTAssertEqual(read, .original(Data(repeating: 1, count: count)))
+            } catch is ToriiClientError { XCTAssertFalse(accepted) }
+        }
+    }
+
+    func testEpochBoundsAreSharedAcrossLoadAndLedgerAttempts() async throws {
+        let load = try selection(), attempt = try ledgerSelection(), signer = try auth()
+        for (count, accepted) in [(1_048_576, true), (1_048_577, false)] {
+            let original = Data(repeating: 1, count: count)
+            let (client, cleanup) = proofClient { request in
+                (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "application/x-norito"])!, original)
+            }
+            defer { cleanup() }
+            do {
+                let read = try await client.getKagemushaWalletLedgerAttemptEpochV1(
+                    selection: attempt, boundaryHeight: 10, canonicalAuth: signer, requireCurrentOwner: {})
+                XCTAssertTrue(accepted)
+                XCTAssertEqual(read, .original(original))
+            } catch is ToriiClientError { XCTAssertFalse(accepted) }
+            do {
+                let read = try await client.getKagemushaWalletLoadEpochOriginalV1(
+                    selection: load, boundaryHeight: 10, canonicalAuth: signer, requireCurrentOwner: {})
+                XCTAssertTrue(accepted)
+                XCTAssertEqual(read, original)
             } catch is ToriiClientError { XCTAssertFalse(accepted) }
         }
     }
@@ -336,8 +361,6 @@ final class ToriiKagemushaWalletLoadIssuanceV1Tests: XCTestCase {
     func testNativeFinalityTransportRejectsOversizedOrChangedRepresentations() async throws {
         let selected = try selection(), signer = try auth()
         let variants: [(Int, [String: String], Data)] = [
-            (200, ["Content-Type": "application/x-norito"], Data(repeating: 1, count: 256 * 1024 + 1)),
-            (200, ["Content-Type": "application/x-norito", "Content-Length": "262145"], Data([1])),
             (200, ["Content-Type": "application/x-norito", "Content-Length": "2"], Data([1])),
             (200, ["Content-Type": "application/x-norito", "Content-Encoding": "gzip"], Data([1])),
             (200, ["Content-Type": "application/json"], Data([1])),
@@ -345,8 +368,12 @@ final class ToriiKagemushaWalletLoadIssuanceV1Tests: XCTestCase {
             (202, ["Content-Type": "application/x-norito"], Data([1])),
             (503, ["Content-Type": "application/x-norito"], Data([1])),
         ]
-        for (status, headers, bytes) in variants {
-            for epoch in [false, true] {
+        for epoch in [false, true] {
+            let oversized = epoch ? 1_048_577 : 262_145
+            for (status, headers, bytes) in variants + [
+                (200, ["Content-Type": "application/x-norito"], Data(repeating: 1, count: oversized)),
+                (200, ["Content-Type": "application/x-norito", "Content-Length": String(oversized)], Data([1])),
+            ] {
                 let (client, cleanup) = proofClient { request in
                     (HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!, bytes)
                 }

@@ -150,9 +150,10 @@ impl<'world> CheckedAssets<'world> {
     }
 }
 
-/// Both images of a global balance with a 50-byte account, a 126-byte domain, four singleton
-/// indexes and a count. This reference sets no ledger, gas or row limit.
-pub(in crate::state) const ASSET_BALANCE_WORK_PER_ROW: u64 = 4078;
+/// One global balance with a 126-byte domain and its singleton indexes.
+/// Each image covers definition groups, references, domain, holder, nonzero
+/// holder and asset count. This local reference does not limit valid balances.
+pub(in crate::state) const ASSET_BALANCE_WORK_PER_ROW: u64 = 2 * (336 + 943 + 422 + 134 + 135 + 69);
 
 struct AssetBalanceWork(u64);
 impl AssetBalanceWork {

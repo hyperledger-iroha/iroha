@@ -1020,12 +1020,33 @@ fn frame_limit_follows_committed_configurations() {
         .encode()
         .unwrap()
     };
+    let row = response(256 << 10);
+    let limit = handle.shared.frame_limit;
+    assert!(matches!(
+        WireMessage::decode(&row, limit),
+        Ok(WireMessage::PayloadChunk(_))
+    ));
+    // The running loop also probes pending_admission. A valid frame can
+    // encounter busy ingress after decoding. Keep the exact row until admitted.
+    let busy = handle.shared.pending_admission.lock();
     assert!(
-        handle.deliver(&peer, &response(256 << 10)),
-        "a maximum legal RS16 row decodes under the committed block limit"
+        !handle.deliver(&peer, &row),
+        "busy ingress refuses delivery"
     );
+    drop(busy);
+    wait_until(
+        "maximum legal RS16 row admission",
+        Duration::from_secs(3),
+        || handle.deliver(&peer, &row),
+    );
+    let oversized = vec![0; 17 << 20];
+    assert!(matches!(
+        WireMessage::decode(&oversized, limit),
+        Err(iroha_sumeragi::message::CodecError::TooLarge { len, max })
+            if len == oversized.len() && max == limit
+    ));
     assert!(
-        !handle.deliver(&peer, &vec![0; 17 << 20]),
+        !handle.deliver(&peer, &oversized),
         "above the transport limit"
     );
     assert!(node.fakes.observer.frame_limits.lock().is_empty());

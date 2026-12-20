@@ -672,13 +672,21 @@ pub struct Footprint {
     pub probe: usize,
 }
 
+/// One exact collector for the first local Prepare, and a second for the
+/// newest acknowledged view when the committee has a fault allowance.
+pub(crate) const fn prepare_replay_slots(n: usize) -> usize {
+    let q = crate::types::quorum(n);
+    if q == n { q } else { q.saturating_mul(2) }
+}
+
 impl Footprint {
     /// The §8.4 bounds for a committee of `n` members and the demotion window `window`.
     pub fn bound(n: usize, local: &LocalParams, window: u64) -> Self {
         let sync_batch = usize::from(local.sync_batch);
         let window = usize::try_from(window).unwrap_or(usize::MAX);
         Self {
-            votes: 3 * 2 * n,
+            // Three live views in two phases, plus the delayed Prepare collectors.
+            votes: 3 * 2 * n + prepare_replay_slots(n),
             timeouts: n,
             fresh_payloads: 1,
             control_peers: n,
@@ -802,10 +810,45 @@ mod tests {
     }
 
     #[test]
+    fn replay_capacity_covers_each_supported_committee_and_the_dispatch_cell() {
+        use crate::{message::Vote, types::MAX_COMMITTEE_SIZE};
+
+        let local = LocalParams::default();
+        for n in 1..=MAX_COMMITTEE_SIZE {
+            let f = (n - 1) / 3;
+            let q = n - f;
+            let expected = if f == 0 { q } else { 2 * q };
+            assert_eq!(prepare_replay_slots(n), expected);
+            let bound = Footprint::bound(n, &local, 128);
+            assert_eq!(bound.votes, 6 * n + expected);
+            assert!(bound.votes <= 8 * n);
+        }
+        // §8.4 counts the separate driver cell once, outside Core's vote pools.
+        let n = 31;
+        assert_eq!(Footprint::bound(n, &local, 128).votes + 1, 229);
+        let cells = prepare_replay_slots(n) * size_of::<Vote>() + size_of::<Option<(u64, Vote)>>();
+        // The detached suite stores shared signature bytes outside the inline Vote.
+        // Conservatively count an unshared ML-DSA-65 value for every retained slot.
+        let payload = (prepare_replay_slots(n) + 1) * crate::types::ML_DSA_SIGNATURE_LEN;
+        assert!(size_of::<Vote>() <= 272);
+        assert!(size_of::<Option<(u64, Vote)>>() <= 280);
+        assert!(
+            cells + payload <= 153_991,
+            "review the §8.4 replay byte bound"
+        );
+    }
+
+    #[test]
     fn footprint_bounds() {
         let local = LocalParams::default();
         let bound = Footprint::bound(4, &local, 128);
-        assert_eq!(bound.votes, 24);
+        assert_eq!(bound.votes, 30);
+        assert_eq!(prepare_replay_slots(3), 3);
+        for f in 1..=10 {
+            let n = 3 * f + 1;
+            assert_eq!(prepare_replay_slots(n), 2 * (n - f));
+            assert_eq!(Footprint::bound(n, &local, 128).votes, 6 * n + 2 * (n - f));
+        }
         assert_eq!(bound.timeouts, 4);
         assert_eq!(bound.cert_cache, 16);
         assert_eq!(bound.peers, 68);
@@ -816,7 +859,7 @@ mod tests {
         assert!(Footprint::default().within(&bound));
         assert!(bound.within(&bound));
         let over = Footprint {
-            votes: 25,
+            votes: 31,
             ..Footprint::default()
         };
         assert!(!over.within(&bound));

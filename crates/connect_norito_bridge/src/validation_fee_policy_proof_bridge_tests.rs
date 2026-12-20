@@ -304,91 +304,115 @@ mod validation_fee_policy_proof_bridge_tests {
         use iroha_data_model::account::controller::{MultisigMember, MultisigPolicy};
         let mut assessment: RetailFeeAssessmentV1 =
             norito::json::from_value(retail_fixture()["assessment"].clone()).unwrap();
-        let mut found = false;
-        // An account ID commits to the controller. Only the policy itself grows
-        // with the member count, so exercise the output limit before hex encoding.
-        let original_size = norito::encode_canonical(&assessment).unwrap().len();
-        for count in 2..=128_u8 {
-            let members = (1..=count)
-                .map(|seed| {
-                    let pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).unwrap();
-                    MultisigMember::new(pair.public_key().clone(), 1).unwrap()
-                })
-                .collect();
-            let policy = MultisigPolicy::new(1, members).unwrap();
-            if count == 2 {
-                // A controller embedded in the JSON cannot stand in for its ID.
-                let mut invalid = retail_fixture()["assessment"].clone();
-                invalid.as_object_mut().unwrap().insert(
-                    "account_id".into(),
-                    norito::json::to_value(&policy).unwrap(),
-                );
-                let input = norito::json::to_vec(&invalid).unwrap();
-                assert!(input.len() <= RETAIL_FEE_ASSESSMENT_MAX_BYTES);
-                let mut output = ptr::dangling_mut::<c_uchar>();
-                let mut length = c_ulong::MAX;
-                let status = unsafe {
-                    connect_norito_retail_fee_assessment_marker_v1(
-                        input.as_ptr(),
-                        input.len() as c_ulong,
-                        &mut output,
-                        &mut length,
-                    )
-                };
-                assert_eq!(status, ERR_RETAIL_FEE_ASSESSMENT);
-                assert!(output.is_null());
-                assert_eq!(length, 0);
-            }
-            let encoded = norito::encode_canonical(&policy).unwrap();
-            if encoded.len() <= (RETAIL_FEE_MARKER_MAX_BYTES - RETAIL_FEE_MARKER_PREFIX.len()) / 2 {
-                continue;
-            }
-            assert!(encoded.len() <= RETAIL_FEE_ASSESSMENT_MAX_BYTES);
+        let call = |operation: unsafe extern "C" fn(
+            *const c_uchar,
+            c_ulong,
+            *mut *mut c_uchar,
+            *mut c_ulong,
+        ) -> c_int,
+                    input: &[u8]| {
             let mut output = ptr::dangling_mut::<c_uchar>();
             let mut length = c_ulong::MAX;
-            // Drive the same output guard and clearing path without accepting a
-            // controller as an assessment in the public decoder.
+            // SAFETY: both output slots and the entire input are live for the call.
             let status = unsafe {
-                retail_fee_bridge_call(
-                    encoded.as_ptr(),
-                    encoded.len() as c_ulong,
-                    &mut output,
-                    &mut length,
-                    RETAIL_FEE_ASSESSMENT_MAX_BYTES,
-                    retail_fee_marker_from_bytes,
-                )
-            };
-            assert_eq!(status, ERR_RETAIL_FEE_ASSESSMENT);
-            assert!(output.is_null());
-            assert_eq!(length, 0);
-            found = true;
-
-            assessment.account_id = AccountId::new_multisig(policy);
-            assert_eq!(
-                norito::encode_canonical(&assessment).unwrap().len(),
-                original_size
-            );
-            let input = norito::json::to_vec(&assessment).unwrap();
-            assert!(input.len() <= RETAIL_FEE_ASSESSMENT_MAX_BYTES);
-            let status = unsafe {
-                connect_norito_retail_fee_assessment_marker_v1(
+                operation(
                     input.as_ptr(),
                     input.len() as c_ulong,
                     &mut output,
                     &mut length,
                 )
             };
-            assert_eq!(status, 0);
+            if status != 0 {
+                assert!(output.is_null());
+                assert_eq!(length, 0);
+                return Err(status);
+            }
             assert!(!output.is_null());
-            let marker = unsafe { slice::from_raw_parts(output, length as usize).to_vec() };
+            // SAFETY: a successful bridge call returns an owned buffer of this length.
+            let bytes = unsafe { slice::from_raw_parts(output, length as usize).to_vec() };
             connect_norito_free(output);
+            Ok(bytes)
+        };
+        let members: Vec<_> = (1..=128_u8)
+            .map(|seed| {
+                let pair = KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519).unwrap();
+                MultisigMember::new(pair.public_key().clone(), 1).unwrap()
+            })
+            .collect();
+        // The controller is a witness, not part of the assessment. Even when
+        // its own encoding would overrun the marker, only its fixed-width
+        // account commitment belongs on either side of this ABI.
+        let width = norito::encode_canonical(&assessment).unwrap().len();
+        // Exercise the output bound independently with a controller that fits
+        // the input limit but exceeds the marker limit after hex encoding.
+        let capacity = (RETAIL_FEE_MARKER_MAX_BYTES - RETAIL_FEE_MARKER_PREFIX.len()) / 2;
+        let (oversized_count, oversized) = (2..members.len())
+            .map(|count| {
+                let policy = MultisigPolicy::new(1, members[..count].to_vec()).unwrap();
+                (count, norito::encode_canonical(&policy).unwrap())
+            })
+            .find(|(_, bytes)| bytes.len() > capacity)
+            .unwrap();
+        assert!(oversized.len() <= RETAIL_FEE_ASSESSMENT_MAX_BYTES);
+        let mut output = ptr::dangling_mut::<c_uchar>();
+        let mut length = c_ulong::MAX;
+        // SAFETY: both output slots and the entire input are live for the call.
+        let status = unsafe {
+            retail_fee_bridge_call(
+                oversized.as_ptr(),
+                oversized.len() as c_ulong,
+                &mut output,
+                &mut length,
+                RETAIL_FEE_ASSESSMENT_MAX_BYTES,
+                retail_fee_marker_from_bytes,
+            )
+        };
+        assert_eq!(status, ERR_RETAIL_FEE_ASSESSMENT);
+        assert!(output.is_null());
+        assert_eq!(length, 0);
+        for count in [2, oversized_count, 128] {
+            let policy = MultisigPolicy::new(1, members[..count].to_vec()).unwrap();
+            let witness = norito::encode_canonical(&policy).unwrap();
+            if count == 2 {
+                let mut invalid = retail_fixture()["assessment"].clone();
+                invalid.as_object_mut().unwrap().insert(
+                    "account_id".into(),
+                    norito::json::to_value(&policy).unwrap(),
+                );
+                let invalid = norito::json::to_vec(&invalid).unwrap();
+                assert!(invalid.len() <= RETAIL_FEE_ASSESSMENT_MAX_BYTES);
+                assert_eq!(
+                    call(connect_norito_retail_fee_assessment_marker_v1, &invalid),
+                    Err(ERR_RETAIL_FEE_ASSESSMENT)
+                );
+            }
+            assessment.account_id = AccountId::new_multisig(policy);
+            let input = norito::json::to_vec(&assessment).unwrap();
+            let encoded = norito::encode_canonical(&assessment).unwrap();
+            assert!(input.len() <= RETAIL_FEE_ASSESSMENT_MAX_BYTES);
+            assert_eq!(encoded.len(), width);
+            let marker = call(connect_norito_retail_fee_assessment_marker_v1, &input).unwrap();
+            assert_eq!(
+                marker,
+                format!("{RETAIL_FEE_MARKER_PREFIX}{}", hex::encode(&encoded)).as_bytes()
+            );
+            assert!(marker.len() <= RETAIL_FEE_MARKER_MAX_BYTES);
+            assert_eq!(
+                call(connect_norito_retail_fee_assessment_decode_v1, &marker).unwrap(),
+                input
+            );
+
             assert_eq!(retail_fee_assessment_decode_v1(&marker).unwrap(), input);
-            break;
+            // A controller appended to the canonical assessment is never
+            // accepted, whether below the byte limit or above it.
+            let mut expanded = marker;
+            expanded.extend_from_slice(hex::encode(witness).as_bytes());
+            assert_eq!(expanded.len() > RETAIL_FEE_MARKER_MAX_BYTES, count != 2);
+            assert_eq!(
+                call(connect_norito_retail_fee_assessment_decode_v1, &expanded),
+                Err(ERR_RETAIL_FEE_ASSESSMENT)
+            );
         }
-        assert!(
-            found,
-            "the bounded controller output refusal must be exercised"
-        );
     }
     #[test]
     fn retail_c_abi_clears_outputs_and_roundtrips() {

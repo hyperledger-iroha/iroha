@@ -1071,7 +1071,10 @@ def test_nexus_app_forwards_only_current_transaction_wait_options():
         wait_options=options,
     )
 
-    assert torii.wait_options == [options]
+    forwarded, = torii.wait_options
+    assert callable(forwarded["on_status"])
+    assert forwarded == {**options, "on_status": forwarded["on_status"]}
+    assert options["on_status"] is callback
 
 
 @pytest.mark.parametrize("missing", [True, False])
@@ -1122,6 +1125,58 @@ def test_nexus_app_checks_delegated_transaction_status_before_return(monkeypatch
             draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519")
         )
     assert error.value.code == "status_wait_non_applied"
+    assert torii.submitted == [wire]
+    assert torii.waited == [hash_hex]
+
+
+@pytest.mark.parametrize("stage", ["reused", "expired", "snapshot"])
+def test_nexus_wait_observer_is_independent_and_scoped_to_wait(monkeypatch, stage):
+    from types import SimpleNamespace
+
+    wire, hash_hex = signed_transaction_fixture()
+    client, draft, torii = _client_for_finalized_result(
+        {"signed_transaction": wire, "hash_hex": hash_hex}
+    )
+    clock = SimpleNamespace(now=5.0, monotonic=lambda: clock.now)
+    monkeypatch.setattr("iroha_python.nexus_app.time", clock)
+    observed = []
+    retained = []
+    original = torii.wait_for_transaction_status
+
+    class Record(dict):
+        def get(self, *args, **kwargs):
+            if stage == "snapshot":
+                clock.now = 6.0
+            return super().get(*args, **kwargs)
+
+    def wait(h, *, on_status, **options):
+        record = Record(original(h, **options))
+        record["status"]["kind"] = "Rejected"
+        retained.append(on_status)
+        if stage == "expired":
+            clock.now = 6.0
+        on_status("Rejected", record, 1)
+        return record
+
+    def observe(kind, payload, attempt):
+        observed.append((kind, attempt))
+        if payload is not None:
+            payload["status"]["kind"] = "Applied"
+
+    monkeypatch.setattr(torii, "wait_for_transaction_status", wait)
+    with pytest.raises(NexusAppError) as exc:
+        client.finalize_and_submit(
+            draft.signable, NexusWalletSignature(FIXTURE_SIGNATURE, "ed25519"),
+            wait_options={"on_status": observe, "timeout": 1},
+        )
+    retained[0](None, None, 2)
+    if stage == "reused":
+        assert exc.value.code == "status_wait_non_applied"
+        assert observed == [("Rejected", 1)]
+    else:
+        assert isinstance(exc.value.__cause__, TimeoutError)
+        assert not observed
+    assert exc.value.signed_transaction_hash_hex == hash_hex
     assert torii.submitted == [wire]
     assert torii.waited == [hash_hex]
 

@@ -197,32 +197,17 @@ pub mod u128_string {
         parse_canonical(&parser.parse_string()?)
     }
 }
-/// Helpers for fixed-size byte arrays (`[u8; N]`) and their container variants.
+/// Encode fixed-size byte arrays as numeric arrays by borrowing each row as a slice.
 pub mod fixed_bytes {
     use super::*;
     pub fn serialize<const N: usize>(bytes: &[u8; N], out: &mut String) {
-        // Encode as a JSON array of byte values to match the historical Serde layout.
-        let tmp: Vec<u8> = bytes.as_slice().to_vec();
-        JsonSerialize::json_serialize(&tmp, out);
+        bytes.as_slice().json_serialize(out);
     }
     pub fn serialize_bounded<const N: usize>(
         bytes: &[u8; N],
         out: &mut dyn JsonWriteSink,
     ) -> Result<(), BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-            out.push('[')?;
-            for (index, byte) in bytes.iter().enumerate() {
-                if index != 0 {
-                    out.push(',')?;
-                }
-                byte.json_serialize_to(out)?;
-            }
-            out.push(']')?;
-            Ok(())
-        })();
-        out.end_container();
-        result
+        bytes.as_slice().json_serialize_to(out)
     }
     pub fn deserialize<const N: usize>(parser: &mut Parser<'_>) -> Result<[u8; N], json::Error> {
         let values = Vec::<u8>::json_deserialize(parser)?;
@@ -263,30 +248,28 @@ pub mod fixed_bytes {
     pub mod vec {
         use super::*;
         pub fn serialize<const N: usize>(value: &[[u8; N]], out: &mut String) {
-            let tmp: Vec<Vec<u8>> = value
-                .iter()
-                .map(|bytes| bytes.as_slice().to_vec())
-                .collect();
-            JsonSerialize::json_serialize(&tmp, out);
+            out.push('[');
+            for (index, bytes) in value.iter().enumerate() {
+                if index != 0 {
+                    out.push(',');
+                }
+                super::serialize(bytes, out);
+            }
+            out.push(']');
         }
         pub fn serialize_bounded<const N: usize>(
             value: &[[u8; N]],
             out: &mut dyn JsonWriteSink,
         ) -> Result<(), BoundedJsonError> {
-            out.begin_container()?;
-            let result = (|| -> Result<(), norito::json::BoundedJsonError> {
-                out.push('[')?;
+            json::write_json_container(out, '[', ']', |out| {
                 for (index, bytes) in value.iter().enumerate() {
                     if index != 0 {
                         out.push(',')?;
                     }
                     super::serialize_bounded(bytes, out)?;
                 }
-                out.push(']')?;
                 Ok(())
-            })();
-            out.end_container();
-            result
+            })
         }
         pub fn deserialize<const N: usize>(
             parser: &mut Parser<'_>,
@@ -679,36 +662,45 @@ mod tests {
         );
     }
     #[test]
-    fn fixed_bytes_checked_writer_matches_legacy_bytes_and_exact_bound() {
+    fn fixed_bytes_roundtrip_as_numbers_at_the_exact_bound() {
         let wrapper = FixedBytesWrapper {
             data: [0, 1, 42, 255],
             optional: Some([7, 8]),
         };
-        let legacy = json::to_json(&wrapper).expect("legacy fixed-byte JSON");
-        assert_eq!(legacy, r#"{"data":[0,1,42,255],"optional":[7,8]}"#);
+        let expected = r#"{"data":[0,1,42,255],"optional":[7,8]}"#;
+        assert_eq!(json::to_json(&wrapper).unwrap(), expected);
         assert_eq!(
-            json::to_json_bounded(&wrapper, legacy.len()).expect("exact fixed-byte JSON"),
-            legacy
+            json::from_str::<FixedBytesWrapper>(expected).unwrap(),
+            wrapper
         );
         assert_eq!(
-            json::to_json_bounded(&wrapper, legacy.len() - 1),
+            json::to_json_bounded(&wrapper, expected.len()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            json::to_json_bounded(&wrapper, expected.len() - 1),
             Err(BoundedJsonError::BodyTooLarge)
         );
     }
     #[test]
-    fn checked_container_helpers_match_legacy_bytes_at_exact_bound() {
+    fn nested_fixed_bytes_roundtrip_as_numeric_rows_at_the_exact_bound() {
         let wrapper = ContainerHelpersWrapper {
             encoded: Some(vec![0, 1, 2, 255]),
             fixed: vec![[1, 2], [3, 4]],
             optional_fixed: Some(vec![[5, 6]]),
         };
-        let legacy = json::to_json(&wrapper).expect("legacy container-helper JSON");
+        let expected = r#"{"encoded":"AAEC/w==","fixed":[[1,2],[3,4]],"optional_fixed":[[5,6]]}"#;
+        assert_eq!(json::to_json(&wrapper).unwrap(), expected);
         assert_eq!(
-            json::to_json_bounded(&wrapper, legacy.len()).expect("exact container-helper JSON"),
-            legacy
+            json::from_str::<ContainerHelpersWrapper>(expected).unwrap(),
+            wrapper
         );
         assert_eq!(
-            json::to_json_bounded(&wrapper, legacy.len() - 1),
+            json::to_json_bounded(&wrapper, expected.len()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            json::to_json_bounded(&wrapper, expected.len() - 1),
             Err(BoundedJsonError::BodyTooLarge)
         );
     }

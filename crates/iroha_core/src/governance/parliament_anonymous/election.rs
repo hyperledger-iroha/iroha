@@ -463,6 +463,38 @@ impl AnonymousParliamentAttemptStateV1 {
         &self.generations
     }
 
+    /// Bond custody depends only on election progress and sealed assignments (design §7).
+    /// A generation shares one ordered snapshot across its bodies. A retry can supersede
+    /// only a failed election, never one that still awaits its pulse or invitation close.
+    pub(crate) fn retains_citizenship_bond(&self, member: &AccountId) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
+        if self.attempt.status == GovernanceAttemptStatusV1::Active {
+            // A singleton pre-request failure keeps its sole candidate until supersession
+            // or rejection (governance_pipeline.md §4). Other NoRoster outcomes release.
+            if self.generations.last().is_some_and(|generation| {
+                matches!(
+                    generation.status,
+                    AnonymousGenerationStatusV1::CapacityEvidence { .. }
+                ) && generation.candidates.as_slice() == std::slice::from_ref(member)
+            }) {
+                return true;
+            }
+            if self.generations.iter().any(|generation| {
+                generation.elections.iter().any(|election| {
+                    election.closed.is_none() && generation.no_roster(election).is_none()
+                }) && generation.candidates.binary_search(member).is_ok()
+            }) {
+                return true;
+            }
+        }
+        // An accepted alternate outside the final roster no longer holds a seat.
+        self.bodies
+            .values()
+            .any(|body| body.seats().iter().any(|seat| &seat.member == member))
+    }
+
     /// The latest election of `body`: its generation and position in it.
     pub(super) fn active_election(&self, body: ParliamentBody) -> Option<(usize, usize)> {
         self.generations

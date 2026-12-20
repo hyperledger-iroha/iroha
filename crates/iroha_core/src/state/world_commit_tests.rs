@@ -69,7 +69,7 @@ fn retail_policy_pair() -> ((StatePath, Vec<u8>), (StatePath, Vec<u8>)) {
             .unwrap();
     let policy = RetailDailyLimitPolicyV1 {
         asset_definition_id: AssetDefinitionId::derive_from_components(
-            DomainId::try_new("kina", "bpng").unwrap(),
+            DomainId::try_new("kina", "bank").unwrap(),
             "pgk".parse().unwrap(),
         ),
         physical_dataspace: DataSpaceId::new(7),

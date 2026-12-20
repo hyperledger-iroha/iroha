@@ -2007,12 +2007,21 @@ pub(super) mod tests {
     /// the proof completes into the canonical delta, the leg payload with its signed
     /// availability certificate is admitted against the manifest, the policy and the governed
     /// validity limits, and the governed auditor opens the capsule to a plaintext whose openings
-    /// and ML-DSA signatures validate against the proved statement. The policy uses the smallest
-    /// fitting class of 64 KiB. A revision fixing the 16 KiB class
-    /// refuses it with the typed size error. The assertions are those of the Ed25519
+    /// and ML-DSA signatures validate against the proved statement. The 64 KiB and 256 KiB
+    /// policies both admit this leg. A revision fixing the 16 KiB class refuses it with
+    /// the typed size error. The assertions are those of the Ed25519
     /// owner-bundle test, the fixture's admission checks and the capsule round trip.
     #[test]
     fn ml_dsa_accounts_prepare_admit_verify_and_audit_open_in_the_64_kib_class() {
+        check_ml_dsa_wallet_leg(PrivateSettlementCapsulePaddingV1::KiB64);
+    }
+
+    #[test]
+    fn ml_dsa_accounts_prepare_admit_verify_and_audit_open_in_the_256_kib_class() {
+        check_ml_dsa_wallet_leg(PrivateSettlementCapsulePaddingV1::KiB256);
+    }
+
+    fn check_ml_dsa_wallet_leg(padding: PrivateSettlementCapsulePaddingV1) {
         use crate::privacy_engines::atomic_private_settlement::{
             audit::{
                 PrivateSettlementAuditCryptoErrorV1, open_private_settlement_audit_capsule_v1,
@@ -2034,7 +2043,7 @@ pub(super) mod tests {
             1,
             0,
             ApsSettlementAccountsV1::with_algorithm(Algorithm::MlDsa),
-            KiB64,
+            padding,
         );
         for (account, key) in [
             (&fixture.plaintext.payer, &fixture.accounts.payer),
@@ -2060,7 +2069,7 @@ pub(super) mod tests {
             inputs,
         } = funded_wallet_case_from(&fixture);
 
-        // Pin the smallest governed class that fits this ML-DSA leg.
+        // The selected policy can exceed the smallest class that fits the leg.
         let canonical_plaintext =
             Zeroizing::new(norito::encode_canonical(&plaintext).expect("canonical ML-DSA leg"));
         assert_eq!(canonical_plaintext.len(), 45_500);
@@ -2068,9 +2077,9 @@ pub(super) mod tests {
             smallest_capsule_padding_v1(canonical_plaintext.len()),
             Some(KiB64)
         );
-        assert_eq!(capsule.padding, KiB64);
-        assert_eq!(capsule.ciphertext.len(), KiB64.ciphertext_bytes());
-        assert_eq!(policy.body.capsule_padding, KiB64);
+        assert_eq!(capsule.padding, padding);
+        assert_eq!(capsule.ciphertext.len(), padding.ciphertext_bytes());
+        assert_eq!(policy.body.capsule_padding, padding);
         // A policy revision fixing the 16 KiB class refuses the same leg.
         let mut smaller = policy.body.clone();
         smaller.capsule_padding = KiB16;
@@ -2225,7 +2234,7 @@ pub(super) mod tests {
         assert!(
             capsule_bytes
                 <= private_settlement_capsule_canonical_upper_bound_v1(
-                    u64::try_from(KiB64.plaintext_bytes()).expect("padding fits u64"),
+                    u64::try_from(padding.plaintext_bytes()).expect("padding fits u64"),
                     u64::try_from(policy.body.auditors.len()).expect("auditor count fits u64"),
                 )
         );

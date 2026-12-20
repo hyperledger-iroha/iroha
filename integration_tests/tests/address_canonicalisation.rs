@@ -3,6 +3,7 @@ use eyre::{Result, WrapErr, eyre};
 use integration_tests::sandbox::{
     self, start_network_async_or_skip as sandbox_start_network_async_or_skip,
 };
+use iroha::collections::{Collection, ListQuery, Page, field};
 use iroha::data_model::{
     isi::{
         SetKeyValue,
@@ -17,6 +18,7 @@ use iroha::data_model::{
     prelude::*,
     repo::{RepoAgreementId, RepoCashLeg, RepoCollateralLeg, RepoGovernance},
 };
+use iroha_crypto::HashOf;
 use iroha_data_model::account::address::AccountAddress;
 use iroha_data_model::alias_setup::{
     AccountAliasRoleV1, AccountProvisionV1, ResolvedAccountAliasV1,
@@ -38,6 +40,7 @@ use iroha_test_samples::{
 };
 use reqwest::Client;
 use std::{
+    collections::BTreeSet,
     env,
     sync::OnceLock,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -274,24 +277,6 @@ async fn find_asset_definition_with_holders(http: &Client, base: &reqwest::Url) 
         "test genesis must expose an asset definition with holders"
     ))
 }
-fn extract_explorer_authorities(value: &norito::json::Value) -> Vec<String> {
-    value
-        .as_object()
-        .and_then(|obj| obj.get("items"))
-        .and_then(|items| items.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    item.as_object()
-                        .and_then(|obj| obj.get("authority"))
-                        .and_then(norito::json::Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
 fn extract_account_transaction_authorities(value: &norito::json::Value) -> Vec<String> {
     value
         .as_object()
@@ -423,6 +408,134 @@ fn explorer_account_qr_url(base: &reqwest::Url, account_literal: &str) -> reqwes
     }
     url
 }
+/// Validate the full page even after finding the fixture and reject repeated rows or cursors.
+fn collect_i105_page(
+    query: &ListQuery,
+    page: Page<norito::json::Value>,
+    ids: &mut BTreeSet<String>,
+) -> Result<Option<ListQuery>> {
+    let total = page.total.ok_or_else(|| eyre!("missing account count"))?;
+    eyre::ensure!(
+        query
+            .limit
+            .is_some_and(|limit| page.items.len() <= limit as usize),
+        "account page exceeded the requested limit"
+    );
+    let next = query.next_page(&page);
+    if let Some(cursor) = &page.next_cursor {
+        eyre::ensure!(
+            !page.items.is_empty() && !cursor.is_empty() && query.cursor.as_ref() != Some(cursor),
+            "account listing returned a non-advancing cursor"
+        );
+    }
+    for row in page.items {
+        let literal = row
+            .get("id")
+            .and_then(norito::json::Value::as_str)
+            .ok_or_else(|| eyre!("account row is missing its id"))?;
+        let id = AccountId::parse_encoded(literal)
+            .wrap_err_with(|| format!("account id {literal} should parse as canonical I105"))?;
+        eyre::ensure!(
+            !literal.contains('@') && id.to_string() == literal,
+            "noncanonical account id {literal}"
+        );
+        eyre::ensure!(
+            ids.insert(literal.to_owned()),
+            "duplicate account {literal}"
+        );
+    }
+    let seen = ids.len() as u64;
+    eyre::ensure!(
+        if next.is_some() {
+            seen < total
+        } else {
+            seen == total
+        },
+        "unexpected account pagination after {seen} of {total} accounts"
+    );
+    Ok(next)
+}
+
+async fn assert_unfiltered_i105_account(
+    base: &reqwest::Url,
+    method: reqwest::Method,
+    limit: u32,
+    expected: &str,
+) -> Result<()> {
+    let http = http_client();
+    let mut query = ListQuery::new().limit(limit).include_total();
+    let mut ids = BTreeSet::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        eyre::ensure!(
+            Instant::now() < deadline,
+            "timed out paging accounts for {expected}"
+        );
+        let request = match method {
+            reqwest::Method::GET => {
+                let mut url = base.join("/v1/accounts")?;
+                url.query_pairs_mut().extend_pairs(query.to_query_pairs()?);
+                http.get(url)
+            }
+            reqwest::Method::POST => http
+                .post(base.join("/v1/accounts/query")?)
+                .header("Content-Type", "application/json")
+                .body(norito::json::to_vec(&query)?),
+            _ => return Err(eyre!("unsupported accounts method {method}")),
+        };
+        let response = request
+            .header("Accept", "application/json")
+            .send()
+            .await?
+            .error_for_status()?;
+        let page = norito::json::from_str(&response.text().await?)?;
+        let Some(next) = collect_i105_page(&query, page, &mut ids)? else {
+            eyre::ensure!(
+                ids.contains(expected),
+                "account listing did not contain {expected}"
+            );
+            return Ok(());
+        };
+        query = next;
+    }
+}
+
+#[test]
+fn unfiltered_i105_listing_checks_every_row_and_follows_the_cursor() -> Result<()> {
+    let expected = i105_alice_literal();
+    let row = |literal: &str| -> Result<norito::json::Value> {
+        Ok(norito::json::from_str(&format!(r#"{{"id":"{literal}"}}"#))?)
+    };
+    let first = Page {
+        items: vec![row(&i105_bob_literal())?],
+        next_cursor: Some("page-two".to_owned()),
+        total: Some(2),
+    };
+    let mut ids = BTreeSet::new();
+    let query = ListQuery::new().limit(2).include_total();
+    let next = collect_i105_page(&query, first.clone(), &mut ids)?.expect("second page");
+    assert_eq!(next.cursor.as_deref(), Some("page-two"));
+    assert_eq!(next.limit, query.limit);
+    assert!(next.include_total);
+    assert!(collect_i105_page(&next, first, &mut BTreeSet::new()).is_err());
+    let last = Page {
+        items: vec![row(&expected)?],
+        next_cursor: None,
+        total: Some(2),
+    };
+    assert!(collect_i105_page(&next, last.clone(), &mut ids)?.is_none());
+    assert!(ids.contains(&expected));
+    assert!(collect_i105_page(&next, last.clone(), &mut ids).is_err());
+    assert!(collect_i105_page(&query, last.clone(), &mut BTreeSet::new()).is_err());
+    let malformed = Page {
+        items: vec![row(&expected)?, row(&dotted_i105_alice_literal())?],
+        ..last
+    };
+    assert!(collect_i105_page(&query, malformed, &mut BTreeSet::new()).is_err());
+    assert!(collect_i105_page(&query, Page::last(Vec::new()), &mut ids).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn accounts_listing_emits_i105_identifiers() -> Result<()> {
     let Some(network) = Box::pin(start_network_async_or_skip(
@@ -434,36 +547,13 @@ async fn accounts_listing_emits_i105_identifiers() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    let http = http_client();
-    let url = network
-        .client()
-        .client()
-        .endpoint()
-        .join("/v1/accounts?limit=32")
-        .expect("join accounts url");
-    let resp = http
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected success listing accounts, got {}",
-        resp.status()
-    );
-    let body = resp.text().await?;
-    let parsed: norito::json::Value = norito::json::from_str(&body)?;
-    let ids = extract_account_ids(&parsed);
-    let expected = ALICE_ID.to_string();
-    assert!(
-        ids.iter().any(|id| id == &expected),
-        "expected I105 literal {expected} in account listing, got {ids:?}"
-    );
-    assert!(
-        ids.iter().all(|id| !id.contains('@')),
-        "account listing should emit canonical I105 strings"
-    );
-    Ok(())
+    assert_unfiltered_i105_account(
+        network.client().client().endpoint(),
+        reqwest::Method::GET,
+        32,
+        &ALICE_ID.to_string(),
+    )
+    .await
 }
 #[tokio::test]
 async fn accounts_query_accepts_i105_filter_literals() -> Result<()> {
@@ -499,9 +589,10 @@ async fn accounts_query_accepts_i105_filter_literals() -> Result<()> {
     );
     let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
     let ids = extract_account_ids(&parsed);
-    assert!(
-        ids.iter().all(|id| id == &expected),
-        "accounts query should return I105 literal {expected}, got {ids:?}"
+    assert_eq!(
+        ids,
+        [expected],
+        "the exact id filter must return Alice once"
     );
     Ok(())
 }
@@ -606,35 +697,13 @@ async fn accounts_listing_supports_i105_response() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    let http = http_client();
-    let url = network
-        .client()
-        .client()
-        .endpoint()
-        .join("/v1/accounts?limit=8")
-        .expect("join accounts url");
-    let resp = http
-        .get(url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected success from accounts listing with I105 response, got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let ids = extract_account_ids(&parsed);
-    let expected = i105_alice_literal();
-    assert!(
-        ids.iter().any(|id| id == &expected),
-        "I105 literal {expected} missing from response {ids:?}"
-    );
-    for id in &ids {
-        AccountId::parse_encoded(id)
-            .wrap_err_with(|| format!("account id {id} should parse as canonical I105"))?;
-    }
-    Ok(())
+    assert_unfiltered_i105_account(
+        network.client().client().endpoint(),
+        reqwest::Method::GET,
+        8,
+        &i105_alice_literal(),
+    )
+    .await
 }
 #[tokio::test]
 async fn accounts_query_supports_i105_response() -> Result<()> {
@@ -647,34 +716,13 @@ async fn accounts_query_supports_i105_response() -> Result<()> {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    let body = r#"{"limit":8}"#;
-    let http = http_client();
-    let url = network
-        .client()
-        .client()
-        .endpoint()
-        .join("/v1/accounts/query")
-        .expect("join accounts query url");
-    let resp = http
-        .post(url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json")
-        .body(body)
-        .send()
-        .await?;
-    assert!(
-        resp.status().is_success(),
-        "expected success from accounts query with I105 response, got {}",
-        resp.status()
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&resp.text().await?)?;
-    let ids = extract_account_ids(&parsed);
-    let expected = i105_alice_literal();
-    assert!(
-        ids.iter().any(|id| id == &expected),
-        "I105 literal {expected} missing from query response {ids:?}"
-    );
-    Ok(())
+    assert_unfiltered_i105_account(
+        network.client().client().endpoint(),
+        reqwest::Method::POST,
+        8,
+        &i105_alice_literal(),
+    )
+    .await
 }
 #[tokio::test]
 async fn account_path_endpoints_reject_i105_literals() -> Result<()> {
@@ -1159,146 +1207,141 @@ async fn account_transactions_query_returns_i105_literals() -> Result<()> {
     assert_authorities_are_i105(&authorities)?;
     Ok(())
 }
-#[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn explorer_transactions_emit_i105_literals() -> Result<()> {
-    let fee_asset_id: AssetDefinitionId =
-        iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
-    let builder = NetworkBuilder::new().with_genesis_post_bootstrap_isi(vec![
-        Mint::asset_quantity(
-            1_000_000_u32,
-            AssetId::new(fee_asset_id, SAMPLE_GENESIS_ACCOUNT_ID.clone()),
-        )
-        .into(),
-    ]);
-    let Some(network) = Box::pin(start_network_async_or_skip(
-        builder,
-        stringify!(explorer_transactions_emit_i105_literals),
-    ))
-    .await?
-    else {
-        return Ok(());
+/// A bounded native scan may return no matching rows yet still provide a cursor.
+/// Check every authority on the page, even after finding the exact submitted call.
+fn explorer_fixture_or_advance(
+    query: &mut ListQuery,
+    page: Page<norito::json::Value>,
+    authority: &str,
+    fixture: &norito::json::Value,
+    collection: &Collection,
+) -> Result<bool> {
+    let (hash_field, status_field) = match collection {
+        Collection::ExplorerTransactions => ("hash", "status"),
+        Collection::ExplorerInstructions => ("transaction_hash", "transaction_status"),
+        _ => eyre::bail!("expected an Explorer transaction or instruction collection"),
     };
-    network.ensure_blocks(1).await?;
-    // Explorer history projects external submissions, not genesis setup instructions.
-    let client = network.peer().client_for(
-        &SAMPLE_GENESIS_ACCOUNT_ID,
-        SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key().clone(),
-    );
-    submit_account_fixture_instruction(
-        client.account_client(),
-        SetKeyValue::account(
-            SAMPLE_GENESIS_ACCOUNT_ID.clone(),
-            "addrexplorertx".parse()?,
-            norito::json!("canonical explorer authority"),
-        )
-        .into(),
-    )
-    .await?;
-    let http = http_client();
-    let account_literal = SAMPLE_GENESIS_ACCOUNT_ID.to_string();
-    let i105_literal = account_literal.clone();
-    let base = client
-        .client()
-        .endpoint()
-        .join("/v1/explorer/transactions")
-        .expect("join explorer transactions url");
-    let default_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("filter", &format!(r#"authority == "{account_literal}""#));
-            qp.append_pair("limit", "8");
+    let mut found = false;
+    for row in page.items {
+        eyre::ensure!(
+            row.get("authority").and_then(norito::json::Value::as_str) == Some(authority),
+            "expected only canonical I105 authority {authority}, got {row:?}"
+        );
+        let hash = row
+            .get(hash_field)
+            .ok_or_else(|| eyre!("missing {hash_field}"))?;
+        if hash == fixture {
+            eyre::ensure!(
+                row.get(status_field).and_then(norito::json::Value::as_str) == Some("Committed"),
+                "fixture was not committed in {collection:?}"
+            );
+            found = true;
         }
-        url
-    };
-    let resp = http
-        .get(default_url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    assert!(
-        status.is_success(),
-        "expected explorer transactions to succeed (I105 default), got {status}: {body}"
+    }
+    if found {
+        return Ok(true);
+    }
+    let next = page
+        .next_cursor
+        .ok_or_else(|| eyre!("missing submitted entrypoint {fixture:?} in {collection:?}"))?;
+    eyre::ensure!(
+        !next.is_empty() && query.cursor.as_ref() != Some(&next),
+        "Explorer returned a non-advancing cursor"
     );
-    let parsed: norito::json::Value = norito::json::from_str(&body)?;
-    let authorities = extract_explorer_authorities(&parsed);
-    assert!(
-        !authorities.is_empty(),
-        "expected explorer transactions for Genesis account, got {body}"
-    );
-    assert!(
-        authorities
-            .iter()
-            .all(|literal| literal == &account_literal),
-        "explorer transactions should default to I105 literals; got {authorities:?}"
-    );
-    let i105_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("filter", &format!(r#"authority == "{account_literal}""#));
-            qp.append_pair("limit", "8");
+    query.cursor = Some(next);
+    Ok(false)
+}
+
+#[test]
+fn explorer_checks_every_authority_and_follows_filtered_pages() -> Result<()> {
+    let authority = i105_alice_literal();
+    let fixture =
+        norito::json::to_value(&HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
+            iroha_crypto::Hash::new(b"explorer fixture"),
+        ))?;
+    for (collection, row) in [
+        (
+            Collection::ExplorerTransactions,
+            norito::json!({
+                "authority": authority, "hash": fixture, "status": "Committed"
+            }),
+        ),
+        (
+            Collection::ExplorerInstructions,
+            norito::json!({
+                "authority": authority, "transaction_hash": fixture, "transaction_status": "Committed"
+            }),
+        ),
+    ] {
+        let mut query = ListQuery::new()
+            .filter(field("authority").eq(authority.as_str()))
+            .limit(8);
+        let original = query.clone();
+        let empty = Page {
+            items: Vec::new(),
+            next_cursor: Some("page-two".into()),
+            total: None,
+        };
+        let check = |query: &mut ListQuery, page| {
+            explorer_fixture_or_advance(query, page, &authority, &fixture, &collection)
+        };
+        assert!(!check(&mut query, empty.clone())?);
+        assert_eq!(query, original.cursor("page-two"));
+        assert!(check(&mut query, empty).is_err());
+        assert!(check(&mut query, Page::last(vec![row.clone()]))?);
+        let mut wrong_owner = row.clone();
+        wrong_owner.as_object_mut().unwrap().insert(
+            "authority".to_owned(),
+            norito::json::Value::String(i105_bob_literal()),
+        );
+        for bad in [norito::json!({}), wrong_owner] {
+            assert!(check(&mut query, Page::last(vec![row.clone(), bad])).is_err());
         }
-        url
-    };
-    let resp = http
-        .get(i105_url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    assert!(
-        status.is_success(),
-        "expected explorer transactions with I105 response to succeed, got {status}: {body}"
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&body)?;
-    let authorities = extract_explorer_authorities(&parsed);
-    assert!(
-        !authorities.is_empty(),
-        "I105 explorer transactions response should contain items"
-    );
-    assert!(
-        authorities.iter().all(|literal| literal == &i105_literal),
-        "explorer transactions should honour canonical I105; got {authorities:?}"
-    );
-    let dotted_i105_filter = dotted_i105_literal(&i105_literal);
-    let dotted_i105_filter_url = {
-        let mut url = base;
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("filter", &format!(r#"authority == "{dotted_i105_filter}""#));
-            qp.append_pair("limit", "8");
+        let mut rejected = row.clone();
+        let mut unrelated = row;
+        for key in ["status", "transaction_status"] {
+            rejected
+                .as_object_mut()
+                .unwrap()
+                .insert(key.to_owned(), norito::json!("Rejected"));
         }
-        url
-    };
-    let dotted_i105_reason = AccountId::parse_encoded(&dotted_i105_filter)
-        .expect_err("dotted I105 authority filter must fail strict parsing")
-        .code_str()
-        .to_string();
-    let resp = http
-        .get(dotted_i105_filter_url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    assert_eq!(
-        resp.status(),
-        reqwest::StatusCode::BAD_REQUEST,
-        "explorer transactions should reject dotted I105 authority filters"
-    );
-    let body = resp.text().await?;
-    assert!(
-        body.contains(&dotted_i105_reason),
-        "response body should mention {dotted_i105_reason}, got {body}"
-    );
+        for key in ["hash", "transaction_hash"] {
+            unrelated
+                .as_object_mut()
+                .unwrap()
+                .insert(key.to_owned(), norito::json!("other"));
+        }
+        assert!(check(&mut query, Page::last(vec![rejected])).is_err());
+        assert!(check(&mut query, Page::last(vec![unrelated])).is_err());
+    }
     Ok(())
 }
+
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
+async fn explorer_transactions_emit_i105_literals() -> Result<()> {
+    assert_explorer_authority(
+        Collection::ExplorerTransactions,
+        "addrexplorertx",
+        stringify!(explorer_transactions_emit_i105_literals),
+    )
+    .await
+}
+
+#[tokio::test]
 async fn explorer_instructions_emit_i105_literals() -> Result<()> {
+    assert_explorer_authority(
+        Collection::ExplorerInstructions,
+        "addrexplorerisi",
+        stringify!(explorer_instructions_emit_i105_literals),
+    )
+    .await
+}
+
+async fn assert_explorer_authority(
+    collection: Collection,
+    label: &str,
+    context: &str,
+) -> Result<()> {
     let fee_asset_id: AssetDefinitionId =
         iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?;
     let builder = NetworkBuilder::new().with_genesis_post_bootstrap_isi(vec![
@@ -1308,128 +1351,88 @@ async fn explorer_instructions_emit_i105_literals() -> Result<()> {
         )
         .into(),
     ]);
-    let Some(network) = Box::pin(start_network_async_or_skip(
-        builder,
-        stringify!(explorer_instructions_emit_i105_literals),
-    ))
-    .await?
-    else {
+    let Some(network) = Box::pin(start_network_async_or_skip(builder, context)).await? else {
         return Ok(());
     };
     network.ensure_blocks(1).await?;
-    // Explorer history projects external submissions, not genesis setup instructions.
     let client = network.peer().client_for(
         &SAMPLE_GENESIS_ACCOUNT_ID,
         SAMPLE_GENESIS_ACCOUNT_KEYPAIR.private_key().clone(),
     );
-    submit_account_fixture_instruction(
+    let submitted = submit_account_fixture_instruction(
         client.account_client(),
         SetKeyValue::account(
             SAMPLE_GENESIS_ACCOUNT_ID.clone(),
-            "addrexplorerisi".parse()?,
+            label.parse()?,
             norito::json!("canonical explorer authority"),
         )
         .into(),
     )
     .await?;
+    let fixture = norito::json::to_value(&submitted)?;
     let http = http_client();
-    let account_literal = SAMPLE_GENESIS_ACCOUNT_ID.to_string();
-    let i105_literal = account_literal.clone();
-    let base = client
-        .client()
-        .endpoint()
-        .join("/v1/explorer/instructions")
-        .expect("join explorer instructions url");
-    let default_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("filter", &format!(r#"authority == "{account_literal}""#));
-            qp.append_pair("limit", "8");
+    let authority = SAMPLE_GENESIS_ACCOUNT_ID.to_string();
+    let base = client.client().endpoint().join(collection.route())?;
+    for method in [reqwest::Method::GET, reqwest::Method::POST] {
+        let mut query = ListQuery::new()
+            .filter(field("authority").eq(authority.as_str()))
+            .limit(8);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            eyre::ensure!(
+                Instant::now() < deadline,
+                "timed out paging {collection:?} for {submitted}"
+            );
+            let request = if method == reqwest::Method::GET {
+                let mut url = base.clone();
+                url.query_pairs_mut().extend_pairs(query.to_query_pairs()?);
+                http.get(url)
+            } else {
+                http.post(
+                    client
+                        .client()
+                        .endpoint()
+                        .join(&format!("{}/query", collection.route()))?,
+                )
+                .header("Content-Type", "application/json")
+                .body(norito::json::to_vec(&query.to_json_value())?)
+            };
+            let response = request.header("Accept", "application/json").send().await?;
+            let status = response.status();
+            let body = response.text().await?;
+            eyre::ensure!(
+                status.is_success(),
+                "{method} {collection:?} returned {status}: {body}"
+            );
+            let page = norito::json::from_str(&body)?;
+            if explorer_fixture_or_advance(&mut query, page, &authority, &fixture, &collection)? {
+                break;
+            }
         }
-        url
-    };
-    let resp = http
-        .get(default_url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    assert!(
-        status.is_success(),
-        "expected explorer instructions to succeed (I105 default), got {status}: {body}"
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&body)?;
-    let authorities = extract_explorer_authorities(&parsed);
-    assert!(
-        !authorities.is_empty(),
-        "expected explorer instructions for Genesis account, got {body}"
-    );
-    assert!(
-        authorities
-            .iter()
-            .all(|literal| literal == &account_literal),
-        "explorer instructions should default to I105 literals; got {authorities:?}"
-    );
-    let i105_url = {
-        let mut url = base.clone();
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("filter", &format!(r#"authority == "{account_literal}""#));
-            qp.append_pair("limit", "8");
-        }
-        url
-    };
-    let resp = http
-        .get(i105_url)
-        .header("Accept", "application/json")
-        .send()
-        .await?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    assert!(
-        status.is_success(),
-        "expected explorer instructions with I105 response to succeed, got {status}: {body}"
-    );
-    let parsed: norito::json::Value = norito::json::from_str(&body)?;
-    let authorities = extract_explorer_authorities(&parsed);
-    assert!(
-        !authorities.is_empty(),
-        "I105 explorer instructions response should contain items"
-    );
-    assert!(
-        authorities.iter().all(|literal| literal == &i105_literal),
-        "explorer instructions should honour canonical I105; got {authorities:?}"
-    );
-    let dotted_i105_filter = dotted_i105_literal(&i105_literal);
-    let dotted_i105_filter_url = {
-        let mut url = base;
-        {
-            let mut qp = url.query_pairs_mut();
-            qp.append_pair("filter", &format!(r#"authority == "{dotted_i105_filter}""#));
-            qp.append_pair("limit", "8");
-        }
-        url
-    };
-    let dotted_i105_reason = AccountId::parse_encoded(&dotted_i105_filter)
+    }
+    let dotted = dotted_i105_literal(&authority);
+    let reason = AccountId::parse_encoded(&dotted)
         .expect_err("dotted I105 authority filter must fail strict parsing")
         .code_str()
         .to_string();
-    let resp = http
-        .get(dotted_i105_filter_url)
+    let mut url = base;
+    url.query_pairs_mut()
+        .append_pair("filter", &format!(r#"authority == "{dotted}""#))
+        .append_pair("limit", "8");
+    let response = http
+        .get(url)
         .header("Accept", "application/json")
         .send()
         .await?;
     assert_eq!(
-        resp.status(),
+        response.status(),
         reqwest::StatusCode::BAD_REQUEST,
-        "explorer instructions should reject dotted I105 authority filters"
+        "{collection:?} should reject dotted I105 authority filters"
     );
-    let body = resp.text().await?;
+    let body = response.text().await?;
     assert!(
-        body.contains(&dotted_i105_reason),
-        "response body should mention {dotted_i105_reason}, got {body}"
+        body.contains(&reason),
+        "response body should mention {reason}, got {body}"
     );
     Ok(())
 }
@@ -2005,7 +2008,7 @@ async fn repo_agreements_emit_i105_literals() -> Result<()> {
 async fn submit_account_fixture_instruction(
     account: &iroha::client::AccountClient,
     instruction: InstructionBox,
-) -> Result<()> {
+) -> Result<HashOf<TransactionEntrypoint>> {
     let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
         [instruction],
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
@@ -2023,7 +2026,7 @@ async fn submit_account_fixture_instruction(
     payload.fee_payment = quote.intent;
     let transaction = account.sign_transaction(payload)?;
     account.submit_transaction_and_wait(&transaction).await?;
-    Ok(())
+    Ok(transaction.hash_as_entrypoint())
 }
 
 #[tokio::test]

@@ -190,6 +190,14 @@ IROHA_CAPTURE_FIRST_RELEASE_HISTORY_DIR="$PWD/fixtures/core/first_release_histor
 Without the variable the capture writes to a scratch directory and the tracked
 fixture is untouched.
 
+The capture writes the height-one Makoto observer checkpoint inside the same
+manifest as the frames. Loading the fixture reconstructs the checkpoint from
+the pinned, executed genesis and the chain label. Its committee, layout and
+interval cover the successor slot authorized by genesis. The local
+`wire_profile` selects the peer's certificate reader and has no effect on
+consensus bytes. The inventory checks chain and genesis binding. Strict replay
+still has to verify each successor, its parent result and the final State.
+
 **Contract redeployment.** Admission compares a contract manifest's `code_hash`
 with the hash of the submitted bytecode and its `abi_hash` with the ABI V1 hash
 compiled into the node (`validate_manifest_hashes`); a mismatch stays a
@@ -247,9 +255,9 @@ The owning compiler, admission tool and fixture generators regenerate the
 bundled executor, contracts, manifests, compiler captures and SDK carriers.
 Artifacts with the former header, retired vector/system modes or an obsolete
 ABI hash are refused; their owners must recompile and redeploy. ABI V1 remains
-the sole version, with no alternate decoder or hash alias. The pinned history
-contains no contract or runtime-ABI record, so this ABI cutover alone does not
-require its replacement. A history containing either requires fresh genesis.
+the sole version, with no alternate decoder or hash alias. The synthetic
+history also commits the host through the initial runtime selection.
+The guard's byte search cannot detect that indirect dependency.
 This local artifact update authorizes no live network change.
 
 Declared cutover, 2026-10-05 (ZK delivery plan task F.4): surfaces `genesis` and
@@ -452,6 +460,22 @@ No previous note verifier or layout decoder is selected on failure. See
 the argument. These changes introduce no ABI version and grant no authority
 to replace a live selection or restart a network. An already selected definition
 remains immutable under the [governed rules](live_runtime_upgrades.md).
+
+**IVM host and certificate framing, 2026-12-20.** The synthetic fixture takes
+`fresh_genesis` for `genesis`, `execution_root` and `wire`. The
+[baseline catalog](runtime_baseline_catalog.json) selects the single ABI V1
+host definition `76021031…` in selection `65da3500…`. Re-executing the
+previous test genesis changes its certified result even though the fixture
+deploys no contract. The successor CommitQCs also require the
+[length-prefixed signature bytes](../crates/iroha_sumeragi/src/types/signatures.rs).
+Four validators with empty stores capture all three frames together. The
+second block binds the genesis result and the third includes its parent's
+certificate. Execution outputs alone leave the genesis header hash unchanged,
+so the signed test genesis sets the payload retry interval to 250 ms. Its
+genesis hash and derived `NetworkId` must differ from the previous fixture's.
+The manifest binds the observer checkpoint to that same genesis. This local
+test history grants no authority to change an installed definition, activate
+a signing suite or reset a live network.
 
 Classify by effect on the stored history, not by intent. When unsure, run the
 pinned-history test and the read-only probes against a store written by the

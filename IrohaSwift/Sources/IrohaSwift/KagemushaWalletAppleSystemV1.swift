@@ -119,14 +119,14 @@ struct KagemushaWalletAppleSystemV1: Sendable {
   var dataProtectionEnforced: @Sendable () -> Bool
   /// The app's `Library/Application Support` directory.
   var applicationSupportDirectory: @Sendable () -> Result<URL, KagemushaWalletAppleUnavailableV1>
-  /// Request backup exclusion for the custody directory.
-  var excludeFromBackup: @Sendable (URL) throws -> Void
   /// Open and read one byte of `path`; `0` on success, otherwise the `errno`.
   var probeReadable: @Sendable (String) -> Int32
   /// Data-protection class of the file at `path` (`nil` when the file system reports none).
   var fileProtection: @Sendable (String) -> Result<FileProtectionType?, KagemushaWalletAppleUnavailableV1>
   /// Set the data-protection class of the file at `path`.
   var setFileProtection: @Sendable (String, FileProtectionType) -> Result<Void, KagemushaWalletAppleUnavailableV1>
+  /// Apply the backup exclusion once and report its independently observed value.
+  var applyBackupExclusion: @Sendable (URL) throws -> Bool
   /// Raw bytes of a string `sysctl`.
   var sysctl: @Sendable (String) -> Result<[UInt8], KagemushaWalletAppleUnavailableV1>
   /// Field log of conditions reported as unavailable (never acted on).
@@ -139,15 +139,19 @@ struct KagemushaWalletAppleSystemV1: Sendable {
     passcodeSet: { liveDevicePasscodeSet() },
     dataProtectionEnforced: { liveDataProtectionEnforced() },
     applicationSupportDirectory: { liveApplicationSupportDirectory() },
-    excludeFromBackup: { root in
-      var directory = root
-      var values = URLResourceValues()
-      values.isExcludedFromBackup = true
-      try directory.setResourceValues(values)
-    },
     probeReadable: { liveProbeReadable($0) },
     fileProtection: { liveFileProtection($0) },
     setFileProtection: { liveSetFileProtection($0, $1) },
+    applyBackupExclusion: { root in
+      var writer = root
+      var values = URLResourceValues()
+      values.isExcludedFromBackup = true
+      try writer.setResourceValues(values)
+      // A successful write can precede visibility. Read independently of the writer's cache.
+      var reader = URL(fileURLWithPath: root.path, isDirectory: true)
+      reader.removeAllCachedResourceValues()
+      return try reader.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true
+    },
     sysctl: { liveSysctlBytes($0) },
     diagnostic: { liveDiagnostic($0) })
 
@@ -344,10 +348,11 @@ extension KagemushaWalletApplePlatformV1 {
   ///
   /// The root lives in `Library/Application Support` (never `Documents` or an App Group
   /// container, which app extensions could reach). It is created with mode `0700`; its mode,
-  /// its default protection class and `isExcludedFromBackup` are re-applied on every call.
-  /// Preparation requires a confirmed exclusion flag. The flag is advisory, so rollback
-  /// detection still relies on a surviving newer keychain anchor. Keychain mutations have no
-  /// documented power-loss fence; rollback closure requires separate platform qualification.
+  /// its default protection class and backup exclusion are re-applied on every call.
+  /// Retry an unconfirmed exclusion once and refuse an unverified root. Backup exclusion
+  /// is advisory. A surviving newer keychain anchor detects restored files.
+  /// Keychain mutation acknowledgements have no documented power-loss fence.
+  /// Rollback closure requires separate platform qualification.
   /// The canary is created once, create-new, and is never rewritten;
   /// its Complete protection class is read back on every call, re-applied once when it
   /// differs, and the root is refused while it still differs. A root or canary that is a
@@ -438,10 +443,7 @@ extension KagemushaWalletApplePlatformV1 {
   /// unconfirmed write once, before creating any custody files. I/O errors propagate immediately.
   private func requireBackupExclusion(_ root: URL) throws -> Bool {
     for _ in 0..<2 {
-      try system.excludeFromBackup(root)
-      let directory = URL(fileURLWithPath: root.path, isDirectory: true)
-      let values = try directory.resourceValues(forKeys: [.isExcludedFromBackupKey])
-      if values.isExcludedFromBackup == true { return true }
+      if try system.applyBackupExclusion(root) { return true }
     }
     return false
   }

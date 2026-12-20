@@ -319,9 +319,13 @@ fn verified_claim_box_is_exactly_funded_refunds_late_refusal_and_retries() {
             })
             .unwrap();
     }
-    // Account identifiers are inline in the offender vector. Each compact BLS
-    // key owns its one-byte algorithm tag and exact 48-byte key.
-    assert_eq!((account_allocations, account_bytes), (0, 0));
+    assert_eq!(
+        (account_allocations, account_bytes),
+        (0, 0),
+        "account IDs are inline"
+    );
+    // Each compact BLS key owns its one-byte algorithm tag and exact 48-byte key.
+    // The ledger has one slot per key, vector and record Box.
     let expected = Layout::new::<SccpForgeryRecordV1>().size()
         + Layout::array::<SccpForgeryOffenderV1>(count)
             .unwrap()
@@ -333,6 +337,44 @@ fn verified_claim_box_is_exactly_funded_refunds_late_refusal_and_retries() {
         + ChargedShared::<SccpRecordBody>::allocation_layout().size()
         + account_bytes
         + count * 49;
+
+    // Copying inline account IDs and retaining verified raw keys use the physical
+    // pool without decoding. A separate admitted clone of a retained peer key
+    // must still observe the enclosing decoder's original zero-byte allowance.
+    let copy_pool = AllocationBudget::new(expected);
+    let copy_error = norito::core::with_decode_limits_scope(
+        norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
+        || {
+            let prepared = prepare_claim(&verified, verified.qc().signers, &copy_pool).unwrap();
+            assert_eq!(copy_pool.reserved_bytes(), expected);
+            assert!(prepared.body.belongs_to(&copy_pool));
+            assert!(prepared.body.graph_belongs_to(&copy_pool));
+            let key = prepared.fields().attribution.offenders[0]
+                .peer_id
+                .public_key();
+            decode(|| key.try_clone_for_admission()).expect_err("compact peer-key copy must refuse")
+        },
+    );
+    let Preparation::DecodeResource(original) = copy_error else {
+        panic!("original compact key-copy refusal: {copy_error:?}");
+    };
+    assert_eq!(
+        original.kind(),
+        norito::core::DecodeLocalRefusalKind::EnclosingLimit
+    );
+    assert_eq!(
+        original.resource_error(),
+        norito::core::DecodeResourceError::TotalAllocationExceeded {
+            attempted: 49,
+            limit: 0,
+        }
+    );
+    assert_eq!(
+        copy_pool.reserved_bytes(),
+        0,
+        "claim refunds its complete graph"
+    );
+
     let pool = AllocationBudget::new(expected);
     let occupied = pool.try_reserve_bytes(1).unwrap();
     let error = prepare_claim(&verified, verified.qc().signers, &pool)
@@ -342,18 +384,19 @@ fn verified_claim_box_is_exactly_funded_refunds_late_refusal_and_retries() {
         requested_bytes,
         reserved_bytes,
         limit_bytes,
-        ..
+        release,
     }) = error
     else {
         panic!("original exact-pool capacity refusal: {error:?}")
     };
+    assert!(pool.is_source_of(&release));
     assert_eq!(requested_bytes, 49);
     assert_eq!(reserved_bytes, expected - 49 + 1);
     assert_eq!(limit_bytes, expected);
     assert_eq!(
         pool.reserved_bytes(),
         1,
-        "partial record, accounts and keys refund"
+        "partial record, offender vectors and keys refund"
     );
     drop(occupied);
     assert_eq!(pool.reserved_bytes(), 0);
@@ -374,6 +417,10 @@ fn verified_claim_box_is_exactly_funded_refunds_late_refusal_and_retries() {
     assert_eq!(material.evidence, evidence);
     assert_eq!(material.offenders.len(), count);
     assert_eq!(material.generation, verified.generation().generation);
+    for (offender, (signer, _, member)) in material.offenders.iter().zip(verified.signers()) {
+        assert_eq!(offender.signer, signer);
+        assert_eq!(offender.validator, member.unwrap().validator);
+    }
     let successor = prepared.body.clone();
     drop(prepared);
     assert_eq!(

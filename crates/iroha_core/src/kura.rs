@@ -617,11 +617,8 @@ impl Kura {
             let inventory = index.inventories_by_height.entry(height).or_default();
             if inventory.entrypoint_hashes.insert(hash) {
                 index.nested_associations.inserted(true);
-                let inserted = index
-                    .heights_by_entrypoint
-                    .entry(hash)
-                    .or_default()
-                    .insert(height);
+                let inserted =
+                    EntrypointHeights::insert(&mut index.heights_by_entrypoint, hash, height);
                 index.nested_associations.inserted(inserted);
             }
             if let Some(authority) = entrypoint.authority_opt()
@@ -795,11 +792,12 @@ impl Kura {
             ])
             .ok(),
         );
-        let removed = Self::remove_transaction_height_for_keys(
-            &mut index.heights_by_entrypoint,
-            inventory.entrypoint_hashes,
-            height,
-        );
+        let mut removed = Some(0_u64);
+        for hash in inventory.entrypoint_hashes {
+            if EntrypointHeights::remove(&mut index.heights_by_entrypoint, hash, height) {
+                removed = removed.and_then(|count| count.checked_add(1));
+            }
+        }
         index.nested_associations.removed(removed);
         let removed = Self::remove_transaction_height_for_keys(
             &mut index.heights_by_authority,
@@ -1200,13 +1198,39 @@ impl Kura {
         configured_lane_catalog: &LaneCatalog,
         temp_store_dir: tempfile::TempDir,
     ) -> Result<Arc<Self>> {
-        let mut temporary_config = config.clone();
-        temporary_config.store_dir = WithOrigin::inline(temp_store_dir.path().to_path_buf());
-        let (mut kura, _) = Self::new_with_configured_lane_catalog(
-            &temporary_config,
+        Self::adopt_temporary_with_history(
+            config,
             lane_config,
             configured_lane_catalog,
-        )?;
+            temp_store_dir,
+            None,
+        )
+    }
+
+    /// Install archive verification before opening a temporary journal. The
+    /// strict opening must audit the predecessor prefix, just as at startup.
+    pub(crate) fn adopt_temporary_with_history(
+        config: &Config,
+        lane_config: &LaneConfig,
+        configured_lane_catalog: &LaneCatalog,
+        temp_store_dir: tempfile::TempDir,
+        history: Option<TairaArchiveV1>,
+    ) -> Result<Arc<Self>> {
+        let mut temporary_config = config.clone();
+        temporary_config.store_dir = WithOrigin::inline(temp_store_dir.path().to_path_buf());
+        let (mut kura, _) = match history {
+            Some(archive) => Self::new_with_taira_history(
+                &temporary_config,
+                lane_config,
+                configured_lane_catalog,
+                archive,
+            ),
+            None => Self::new_with_configured_lane_catalog(
+                &temporary_config,
+                lane_config,
+                configured_lane_catalog,
+            ),
+        }?;
         let store_root = temporary_config.store_dir.resolve_relative_path();
         let kura_inner = Arc::get_mut(&mut kura).ok_or_else(|| {
             Error::IO(
@@ -1217,6 +1241,16 @@ impl Kura {
             )
         })?;
         kura_inner.temp_store_dir = Some(temp_store_dir);
+        if let Some(archive) = &kura_inner.taira_history {
+            kura_inner
+                .set_upgrade_checkpoint(&archive.checkpoint)
+                .map_err(|reason| {
+                    Error::IO(
+                        std::io::Error::new(ErrorKind::InvalidData, reason),
+                        kura_inner.store_root(),
+                    )
+                })?;
+        }
         Ok(kura)
     }
     pub(crate) fn acquire_store_root_lock(
@@ -5339,7 +5373,7 @@ impl Kura {
             index
                 .heights_by_entrypoint
                 .get(&hash)
-                .cloned()
+                .map(EntrypointHeights::to_set)
                 .unwrap_or_default()
         });
         if self.prune_recovery_is_required() {
@@ -11024,6 +11058,37 @@ impl BlockStore {
         file.set_len(end)
     }
 
+    // A single hash at the exact end of an unstaged journal can extend the
+    // regular file with its write. Under this same exclusive writer, every
+    // other shape still needs the resize before any bytes are overwritten.
+    fn write_hash_extent(
+        file: &mut std::fs::File,
+        start: u64,
+        end: u64,
+        staged: bool,
+        write_hashes: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let extend = !staged
+            && end.checked_sub(start) == Some(SIZE_OF_BLOCK_HASH)
+            && file
+                .metadata()
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == start);
+        if !extend {
+            file.set_len(end)?;
+        }
+        let result = file
+            .seek(SeekFrom::Start(start))
+            .and_then(|_| write_hashes(file))
+            .and_then(|()| file.flush());
+        if extend && result.is_err() {
+            // Restore the pre-sized extent on a failed or short write. No
+            // index or marker can advance on either error. A crash before
+            // this point leaves only an unpublished suffix for strict init.
+            file.set_len(end)?;
+        }
+        result
+    }
+
     #[allow(clippy::too_many_lines)]
     fn append_block_batch_at<B: core::ops::Deref<Target = SignedBlock>>(
         &mut self,
@@ -11187,14 +11252,19 @@ impl BlockStore {
             let hashes_file = self.ensure_hashes_file()?;
             let start_location = start_height * SIZE_OF_BLOCK_HASH;
             let new_hashes_len = start_location + SIZE_OF_BLOCK_HASH * u64::try_from(blocks.len())?;
-            hashes_file.try_io(|file| file.set_len(new_hashes_len))?;
             hashes_file.try_io(|file| {
-                file.seek(SeekFrom::Start(start_location))?;
-                for hash in &hashes {
-                    file.write_all(hash.as_ref())?;
-                }
-                file.flush()?;
-                Ok(())
+                Self::write_hash_extent(
+                    file,
+                    start_location,
+                    new_hashes_len,
+                    rewrite_stage.is_some(),
+                    |file| {
+                        for hash in &hashes {
+                            file.write_all(hash.as_ref())?;
+                        }
+                        Ok(())
+                    },
+                )
             })?;
             debug!(
                 start_height,

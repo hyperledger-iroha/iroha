@@ -863,7 +863,7 @@ fn eligible_citizens_meet_the_frozen_bond_in_account_order() {
         governance::parliament_anonymous::test_driver::citizens, state::CitizenshipRecord,
     };
 
-    let accounts = citizens(4);
+    let accounts = citizens(5);
     let world = World::new();
     let mut block = world.block();
     for (bond, account) in [7_u64, 5, 4, 5].into_iter().zip(&accounts) {
@@ -872,6 +872,11 @@ fn eligible_citizens_meet_the_frozen_bond_in_account_order() {
             CitizenshipRecord::new(account.clone(), Quantity::from(bond), 1),
         );
     }
+    // Another owner's funded record cannot qualify this registry key.
+    block.citizens.insert(
+        accounts[4].clone(),
+        CitizenshipRecord::new(accounts[0].clone(), Quantity::from(8_u64), 1),
+    );
     block.commit();
     let state = State::new_with_chain_and_network_id_for_testing(
         world,

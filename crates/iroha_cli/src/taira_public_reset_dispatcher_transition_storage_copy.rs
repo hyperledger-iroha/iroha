@@ -19,6 +19,8 @@ pub(in super::super) fn copy_exact(source: &Path, target: &Path, pin: &Pin) -> R
             .ok_or_else(|| eyre!("copy name missing"))?
             .to_string_lossy()
     ));
+    let mut left = crate::zeroed_stream_buffer()?;
+    let mut right = crate::zeroed_stream_buffer()?;
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -48,8 +50,6 @@ pub(in super::super) fn copy_exact(source: &Path, target: &Path, pin: &Pin) -> R
     let (_, snapshot) = open_pinned_regular(&staged, "partial transition copy")?;
     ensure_pinned_unchanged(&staged, "partial transition copy", &output, &snapshot)?;
     let mut offset = 0u64;
-    let mut left = vec![0u8; 64 * 1024].into_boxed_slice();
-    let mut right = vec![0u8; 64 * 1024].into_boxed_slice();
     while offset < meta.len() {
         let n = usize::try_from((meta.len() - offset).min(left.len() as u64))?;
         input.read_exact(&mut left[..n])?;

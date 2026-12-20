@@ -921,9 +921,30 @@ class BeaconGateTests(unittest.TestCase):
                     expected.append(prefix + name)
         self.assertEqual(registered, expected)
 
+    def test_beacon_codec_selector_binds_the_registered_epoch_tests(self):
+        root = SCRIPT.resolve().parents[1]
+        epoch = root / "crates/iroha_data_model/src/sumeragi/epoch"
+        mask = gate._native_inventory["rust_source_masker"](root)
+        source = (epoch / "authorization.rs").read_text()
+        self.assertRegex(source, r'#\[path = "authorization_tests.rs"\]\s+mod tests;')
+        declarations = re.findall(
+            r"#\[test\]\s*fn (\w+)\(",
+            mask((epoch / "authorization_tests.rs").read_text()),
+        )
+        prefix = "sumeragi::epoch::authorization::tests::"
+        expected = "beacon_epoch_binding_roundtrips_all_variants_and_registers_payload_schema"
+        for scope in gate.QUALIFICATION_SCOPES:
+            stages = gate.qualification_stages(scope)["data-model"]
+            selected = [name.removeprefix(prefix) for _, cases in stages
+                        for name in cases if name.startswith(prefix)]
+            self.assertEqual(selected.count(expected), 1)
+            for name in selected:
+                with self.subTest(scope=scope, name=name):
+                    self.assertEqual(declarations.count(name), 1)
+
     def test_current_runner_and_monetary_repairs_are_required_in_all_scopes(self):
         assert_native_coverage(self, ["native publication custody", "native durable archive recovery"])
-        required = {'data-model': ('sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_both_variants_and_registers_payload_schema', 'sumeragi::epoch::authorization::tests::epoch_decisions_roundtrip_all_discriminants_and_reject_untagged_json', 'sumeragi::epoch::authorization::tests::epoch_authorization_binding_keeps_fixed_width_identity', 'nexus::staking::monetary_codec_tests::monetary_variants_roundtrip_canonical_binary_and_tagged_json', 'nexus::staking::monetary_codec_tests::monetary_schema_names_every_variant_and_distinct_named_payload')}
+        required = {'data-model': ('sumeragi::epoch::authorization::tests::beacon_epoch_binding_roundtrips_all_variants_and_registers_payload_schema', 'sumeragi::epoch::authorization::tests::epoch_decisions_roundtrip_all_discriminants_and_reject_untagged_json', 'sumeragi::epoch::authorization::tests::epoch_authorization_binding_keeps_fixed_width_identity', 'nexus::staking::monetary_codec_tests::monetary_variants_roundtrip_canonical_binary_and_tagged_json', 'nexus::staking::monetary_codec_tests::monetary_schema_names_every_variant_and_distinct_named_payload')}
         for scope in gate.QUALIFICATION_SCOPES:
             for harness, cases in required.items():
                 stages = gate.qualification_stages(scope)[harness]

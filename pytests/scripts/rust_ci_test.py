@@ -90,8 +90,9 @@ def test_adoption_import_runs_as_standalone_tooling() -> None:
     """The one-time importer needs coverage without launching a node."""
 
     manifest = rust_ci.load_lane_manifest()
-    assert "iroha_adoption_import" in manifest.lanes["tooling"]
-    assert "iroha_adoption_import" not in manifest.package_binaries
+    for package in ("iroha_adoption_import", "iroha_claim_issuer"):
+        assert package in manifest.lanes["tooling"]
+        assert package not in manifest.package_binaries
 
 
 @pytest.mark.parametrize("name", ["", "-option", "nested/path", "two words", "a;b", "bad\n"])
@@ -188,6 +189,8 @@ def test_vendored_foundation_owner_selects_real_http_consumers(
     ("iroha_private_swap_math", "crates/iroha_private_swap_math", "execution", {"iroha_private_swap_math", "iroha_core_privacy", "iroha_core"}),
     ("iroha_zkp_vole", "crates/iroha_zkp_vole", "execution", {"iroha_zkp_vole", "iroha_parliament_ballot_proof"}),
     ("iroha_parliament_ballot_proof", "crates/iroha_parliament_ballot_proof", "execution", {"iroha_parliament_ballot_proof"}),
+    ("iroha_parliament_ballot", "crates/iroha_parliament_ballot", "execution", {"iroha_parliament_ballot"}),
+    ("iroha_private_settlement", "crates/iroha_private_settlement", "services", {"iroha_private_settlement", "integration_tests"}),
 ))
 @pytest.mark.parametrize("relative_path", ("src/lib.rs", "Cargo.toml"))
 def test_current_crypto_and_proof_owners_select_real_consumers(
@@ -207,7 +210,7 @@ def test_current_crypto_and_proof_owners_select_real_consumers(
     assert consumers <= set(result.impacted_packages)
     assert package in result.lane_packages[lane]
     assert {"iroha_zkp_vole", "iroha_parliament_ballot_proof"}.intersection(consumers) <= set(
-        result.lane_packages["execution"]
+        result.lane_packages.get("execution", ())
     )
 
 
@@ -226,10 +229,11 @@ def test_native_filesystem_owner_selects_real_custody_consumers() -> None:
         "iroha_fs", "iroha_contract_deploy", "iroha_deploy",
         "iroha_kagami", "iroha_storage_client",
     } <= set(result.impacted_packages)
-    # iroha_derive tests use iroha_config_base, while its library does not.
+    # Include the Windows crypto custody edge and its model consumer.
+    # The derive tests also use iroha_config_base.
     assert result.lane_packages["foundation"] == (
-        "iroha_config_base", "iroha_derive", "iroha_fs", "iroha_operation_journal",
-        "iroha_telemetry",
+        "iroha_config_base", "iroha_crypto", "iroha_derive", "iroha_fs",
+        "iroha_model_base", "iroha_operation_journal", "iroha_telemetry",
     )
     assert "iroha_storage_client" in result.lane_packages["services"]
     assert "iroha_deploy" in result.lane_packages["node"]

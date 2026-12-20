@@ -159,6 +159,10 @@ pub(super) fn ensure_account_rekey_preserves_bindings(
         .get(old_account)
         .copied()
         .is_some_and(crate::state::ParliamentMemberReferenceCountsV1::retains_citizenship_bond)
+        || crate::state::parliament_anonymous_tables::retains_citizenship_bond(
+            &state_transaction.world,
+            old_account,
+        )
     {
         return Err(InstructionExecutionError::InvariantViolation(
             format!(

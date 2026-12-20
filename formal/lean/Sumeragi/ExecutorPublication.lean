@@ -665,125 +665,137 @@ def rustRules : List (String × String) := [
         self.finish_commit()
     }"#),
   ("executorFinish", r#"fn finish_commit(&mut self) -> Result<AppliedConfig, PublicationError> {
-        let pending = self
-            .pending_commit
-            .as_ref()
-            .ok_or_else(|| "no committed decision is awaiting completion".to_owned())?;
-        let live = self
-            .live
-            .as_ref()
-            .expect("published execution pinned by pending commit");
-        let height = live.height;
-        let block_hash = live.block_hash;
-        let capture = (|| -> Result<(), PublicationError> {
-            let view = self.state.view();
-            let current = u64::try_from(view.height()).map_err(|_| "State height exceeds u64")?;
-            if current != height || view.latest_block_hash() != Some(pending.state_hash) {
-                return Err("State changed while committed archive capture was pending".into());
-            }
-            // The context precedes the proof transport that refers to it; one flush then makes
-            // both durable before this height completes.
-            iroha_fs::durable_commit(
-                || -> Result<(), PublicationError> {
-                    self.context
-                        .native_context_archive
-                        .publish(&pending.native_contexts)
-                        .map_err(|error| {
-                            // The complete original projection was already admitted before State
-                            // publication. This path borrows those bytes and performs only namespace
-                            // and immutable I/O checks; it has no allocation release source to invent.
-                            if self
-                                .context
-                                .native_context_archive
-                                .retains_isolated_fastpq_source()
-                            {
-                                PublicationError::Deferred(
-                                    super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
-                                        error,
-                                    ),
-                                )
-                            } else {
-                                PublicationError::from(format!(
-                                    "original native context archive publication failed: {error}"
-                                ))
-                            }
-                        })?;
-                    // Startup replay re-derives already certified history: its optional proof transport
-                    // was captured, or refused, by forward execution. Only an isolated FASTPQ replay
-                    // exists to produce that transport.
-                    let transport = pending.telemetry_origin
-                        != CommitTelemetryOrigin::HistoricalReplay
-                        || self
-                            .context
-                            .native_context_archive
-                            .retains_isolated_fastpq_source();
-                    if transport
-                        && let Err(error) = self
-                            .context
-                            .native_context_archive
-                            .publish_fastpq_source(self.state.kura(), &pending.native_contexts)
-                    {
+    let pending = self
+        .pending_commit
+        .as_ref()
+        .ok_or_else(|| "no committed decision is awaiting completion".to_owned())?;
+    let live = self
+        .live
+        .as_ref()
+        .expect("published execution pinned by pending commit");
+    let height = live.height;
+    let block_hash = live.block_hash;
+    let mut retirement = None;
+    let capture = (|| -> Result<(), PublicationError> {
+        let view = self.state.view();
+        let current = u64::try_from(view.height()).map_err(|_| "State height exceeds u64")?;
+        if current != height || view.latest_block_hash() != Some(pending.state_hash) {
+            return Err("State changed while committed archive capture was pending".into());
+        }
+        // The context precedes the proof transport that refers to it; one flush then makes
+        // both durable before this height completes.
+        iroha_fs::durable_commit(
+            || -> Result<(), PublicationError> {
+                self.context
+                    .native_context_archive
+                    .publish(&pending.native_contexts)
+                    .map_err(|error| {
+                        // The complete original projection was already admitted before State
+                        // publication. This path borrows those bytes and performs only namespace
+                        // and immutable I/O checks; it has no allocation release source to invent.
                         if self
                             .context
                             .native_context_archive
                             .retains_isolated_fastpq_source()
                         {
-                            // PendingCommit retains the exact original charged tape. Only
-                            // this isolated destination may defer its local completion.
-                            return Err(PublicationError::Deferred(
+                            PublicationError::Deferred(
                                 super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
                                     error,
                                 ),
-                            ));
+                            )
+                        } else {
+                            PublicationError::from(format!(
+                                "original native context archive publication failed: {error}"
+                            ))
                         }
-                        // Optional proof transport cannot strand mandatory native publication.
-                        // Missing transport remains unresolved at this exact certified source;
-                        // no outbox cursor or proof acknowledgement is emitted here.
-                        iroha_logger::warn!(%error, height, "FASTPQ source transport remains unresolved");
+                    })?;
+                // Startup replay re-derives already certified history: its optional proof transport
+                // was captured, or refused, by forward execution. Only an isolated FASTPQ replay
+                // exists to produce that transport.
+                let transport = pending.telemetry_origin
+                    != CommitTelemetryOrigin::HistoricalReplay
+                    || self
+                        .context
+                        .native_context_archive
+                        .retains_isolated_fastpq_source();
+                if transport
+                    && let Err(error) = self
+                        .context
+                        .native_context_archive
+                        .publish_fastpq_source(self.state.kura(), &pending.native_contexts)
+                {
+                    if self
+                        .context
+                        .native_context_archive
+                        .retains_isolated_fastpq_source()
+                    {
+                        // PendingCommit retains the exact original charged tape. Only
+                        // this isolated destination may defer its local completion.
+                        return Err(PublicationError::Deferred(
+                            super::driver::traits::PublicationDeferral::IsolatedSourceTransport(
+                                error,
+                            ),
+                        ));
                     }
-                    Ok(())
-                },
-                |error| {
-                    PublicationError::from(format!(
-                        "committed native context flush failed: {error}"
-                    ))
-                },
-            )?;
-            if let Some(archives) = &self.archives {
-                archives.capture(&view)?;
-            }
-            Ok(())
-        })();
-        capture?;
-        let next = live.applied_config.clone();
-        let pending = self
+                    // Optional proof transport cannot strand mandatory native publication.
+                    // Missing transport remains unresolved at this exact certified source;
+                    // no outbox cursor or proof acknowledgement is emitted here.
+                    iroha_logger::warn!(%error, height, "FASTPQ source transport remains unresolved");
+                }
+                Ok(())
+            },
+            |error| {
+                PublicationError::from(format!(
+                    "committed native context flush failed: {error}"
+                ))
+            },
+        )?;
+        if let Some(archives) = &self.archives {
+            archives.capture(&view)?;
+        }
+        // Carry only the K5 deadline across the State view boundary.
+        if let Some(queue) = self
             .pending_commit
-            .take()
-            .ok_or_else(|| "committed completion disappeared".to_owned())?;
-        self.completed_replay = None;
-        self.applied = (height, block_hash);
-        self.cancel_proposal_reads();
-        self.proposal_decode = None;
-        self.assembly_parent_service = None;
-        self.context
-            .applied_watch
-            .publish(height, pending.state_hash);
-        self.results
-            .retain(|_, (source, _)| source.height() > height);
-        if let Some(queue) = &pending.queue {
-            queue.remove_committed_hashes_with_state(
-                pending.hashes.as_slice().iter().copied(),
-                self.state,
-            );
+            .as_ref()
+            .and_then(|pending| pending.queue.as_ref())
+        {
+            retirement = queue.keepalive_retirement(&view, self.context.root_scope);
         }
-        self.admit_scheduled(height.saturating_add(1));
-        self.admit_scheduled(height.saturating_add(2));
-        self.state.publish_c10_event_block(pending.event_block);
-        for event in pending.events.into_iter().chain(pending.state_events) {
-            let _ = self.context.events.send(event);
+        Ok(())
+    })();
+    capture?;
+    let next = live.applied_config.clone();
+    let pending = self
+        .pending_commit
+        .take()
+        .ok_or_else(|| "committed completion disappeared".to_owned())?;
+    self.completed_replay = None;
+    self.applied = (height, block_hash);
+    self.cancel_proposal_reads();
+    self.proposal_decode = None;
+    self.assembly_parent_service = None;
+    self.context
+        .applied_watch
+        .publish(height, pending.state_hash);
+    self.results
+        .retain(|_, (source, _)| source.height() > height);
+    if let Some(queue) = &pending.queue {
+        queue.remove_committed_hashes_with_state(
+            pending.hashes.as_slice().iter().copied(),
+            self.state,
+        );
+        if let Some(tip) = retirement {
+            queue.retire_obsolete_keepalives(tip);
         }
-        Ok(next)
-    }"#),
+    }
+    self.admit_scheduled(height.saturating_add(1));
+    self.admit_scheduled(height.saturating_add(2));
+    self.state.publish_c10_event_block(pending.event_block);
+    for event in pending.events.into_iter().chain(pending.state_events) {
+        let _ = self.context.events.send(event);
+    }
+    Ok(next)
+}"#),
   ("executorDispatch", r#"Request::Commit(block, qc, reply) => {
                 let _ = reply.send(self.commit(&block, &qc));
             }"#)]

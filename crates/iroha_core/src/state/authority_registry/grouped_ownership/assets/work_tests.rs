@@ -1,6 +1,9 @@
 //! Literal full geometry, physical tails, original phase order and native identity.
 use super::test_support::*;
 use super::*;
+use crate::state::authority_registry::borrowed_controller_work::{
+    unassigned_curve_account, unknown_account_commitment,
+};
 use iroha_data_model::{
     account::{MultisigMember, MultisigPolicy},
     prelude::Registrable,
@@ -355,11 +358,25 @@ fn asset_group_reference_and_image_phases_keep_original_failure_precedence() {
 fn retained_malformed_keys_and_unused_values_add_no_asset_authority() {
     let mut account = ALICE_ID.clone();
     account.zeroize_for_confidential_discard();
+    assert_unused_asset_values_are_ignored(&account);
+}
+
+#[test]
+fn unassigned_curve_and_unused_values_add_no_asset_authority() {
+    assert_unused_asset_values_are_ignored(&unassigned_curve_account());
+}
+
+#[test]
+fn unknown_commitment_and_unused_values_add_no_asset_authority() {
+    assert_unused_asset_values_are_ignored(&unknown_account_commitment());
+}
+
+fn assert_unused_asset_values_are_ignored(account: &AccountId) {
     let asset = AssetId::new(definition("coin"), account.clone());
     let mut world = fixture(false);
     world.accounts = Storage::default();
     world.assets = Storage::from_iter([(asset.clone(), value(&asset, 0))]);
-    // A mismatched definition body id and an unused malformed domain remain outside this relation.
+    // A mismatched definition body ID remains outside this relation.
     world.asset_definitions.insert(
         definition("coin"),
         AssetDefinition::numeric(
@@ -373,13 +390,17 @@ fn retained_malformed_keys_and_unused_values_add_no_asset_authority() {
     world.rebuild_asset_definition_indexes().unwrap();
     assert_eq!(check(&world, 16_777_216), Ok(()));
     assert_eq!(
-        equal(&account, &account, &mut AssetBalanceWork::bounded(99)),
+        equal(account, account, &mut AssetBalanceWork::bounded(99)),
         Err(GroupedOwnershipError::WorkLimit)
     );
     assert_eq!(
-        equal(&account, &account, &mut AssetBalanceWork::bounded(100)),
+        equal(account, account, &mut AssetBalanceWork::bounded(100)),
         Ok(true)
     );
+}
+
+#[test]
+fn balance_checks_do_not_use_unfunded_accessors() {
     let source = include_str!("../assets.rs");
     let source = source.split("#[cfg(test)]").next().unwrap();
     for retired in [
@@ -400,8 +421,8 @@ fn retained_malformed_keys_and_unused_values_add_no_asset_authority() {
     }
 }
 #[test]
-fn each_of_eight_balance_originals_precedes_all_validation_outcomes() {
-    for source in 0..8 {
+fn each_of_ten_balance_originals_precedes_all_validation_outcomes() {
+    for source in 0..10 {
         for validation in 0..3 {
             let world = fixture(true);
             let checked = CheckedAssets::capture(&world, 16_777_216).unwrap();
@@ -434,6 +455,8 @@ pub(super) fn publish(world: &World, source: usize) {
         5 => world.assets_by_domain.block().commit(),
         6 => world.asset_definition_holders.block().commit(),
         7 => world.asset_definition_nonzero_holders.block().commit(),
+        8 => world.asset_definition_direct_homes.block().commit(),
+        9 => world.axt_asset_incarnations.block().commit(),
         _ => unreachable!(),
     }
 }

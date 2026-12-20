@@ -1530,10 +1530,9 @@ mod tests {
             Ok(job) => job,
             Err((_, error)) => panic!("genuine source admission failed: {error}"),
         };
-        // These assertions measure the whole original State pool, including its
-        // serialized executor and archives. Their fixture owners must stay alive
-        // until the measured handoff finishes; dropping its detached worker can
-        // release unrelated charges concurrently with an exact source comparison.
+        // Whole-pool assertions include State, executor and archive charges.
+        // Keep the chain alive through the measured handoff so its teardown
+        // cannot retire unrelated allocations before the comparison.
         (chain, job)
     }
     fn prepare_job(job: &FastpqWitnessJob) -> source::PreparedSourceEntry<'_> {
@@ -1622,7 +1621,10 @@ mod tests {
     }
     #[test]
     fn finalized_job_requires_every_dataspace_before_any_private_materialization() {
-        let (_, mut source) = crate::fastpq::finalized_source::test_fixture::original_source(
+        // The comparison covers the entire State pool. Keep the chain and its
+        // retired generations charged throughout both rejected handoffs.
+        let _retirement_pin = crossbeam_epoch::pin();
+        let (_chain, mut source) = crate::fastpq::finalized_source::test_fixture::original_source(
             Quantity::from(100_u32),
             &[3, 5],
         );
@@ -2173,8 +2175,7 @@ mod tests {
             crate::state::QuantityCaptureIssue::Capacity,
             crate::state::QuantityCaptureIssue::UnsupportedOwner,
         ] {
-            // Keep the fixture State and serialized worker alive until all
-            // source-custody assertions finish; dropping the sender detaches cleanup.
+            // Keep the fixture State and worker alive through both pool reads.
             let (_chain, mut source) =
                 crate::fastpq::finalized_source::test_fixture::original_source(
                     Quantity::from(100_u32),

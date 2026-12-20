@@ -9,6 +9,7 @@ use iroha::{
     blocking::Client,
     client::{
         MultisigProposalEntry, MultisigProposalsQueryRequest, MultisigProposalsResolveRequest,
+        canonical_request_account_header_value, canonical_request_public_key_header_value,
     },
     config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
     crypto::{ExposedPrivateKey, KeyPair, Signature},
@@ -26,7 +27,7 @@ use iroha_torii::{
     HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
     MultisigAccountSelectorDto, MultisigCancelRequestDto, MultisigProposalsQueryRequestDto,
     MultisigProposalsResolveRequestDto, Uri, canonical_network_request_signature_message,
-    canonical_public_key_header_value, signature_header_value,
+    signature_header_value,
 };
 use norito::json::Value as JsonValue;
 use reqwest::header::CONTENT_TYPE;
@@ -364,16 +365,15 @@ fn post_torii_app_json<T: norito::json::JsonSerialize + ?Sized>(
         &nonce,
     )?;
     let signature = Signature::try_new(key_pair.private_key(), &message)?;
-    let account_header = client.account_client().authority().to_canonical_hex()?;
+    let account_header =
+        canonical_request_account_header_value(client.account_client().authority())?;
+    let public_key_header = canonical_request_public_key_header_value(key_pair.public_key())?;
     let response_body = rt.block_on(async {
         let response = integration_tests::http::client()
             .post(endpoint)
             .header(CONTENT_TYPE, "application/json")
             .header(HEADER_ACCOUNT, account_header)
-            .header(
-                HEADER_PUBLIC_KEY,
-                canonical_public_key_header_value(key_pair.public_key())?,
-            )
+            .header(HEADER_PUBLIC_KEY, public_key_header)
             .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
             .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
             .header(HEADER_NONCE, nonce)
@@ -673,6 +673,18 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
             FeePaymentIntent::authority(Vec::new(), None),
         )
         .wrap_err("register multisig account for cancel test")?;
+    // A cancellation draft has no detached transaction signature. Torii quotes
+    // its fees from Bob's controller record, established by his first signed
+    // transaction. Authenticate him before starting the proposal's TTL.
+    let bob = alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client);
+    bob.submit(
+        Log::new(
+            Level::INFO,
+            "register cancellation signer's controller".to_owned(),
+        ),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .wrap_err("establish Bob's controller before quoting the cancellation draft")?;
     let multisig_account_id = canonical_multisig_account_id(&spec);
     let proposal_key: Name = "cancel_marker".parse().unwrap();
     let instructions = vec![
@@ -709,7 +721,7 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
         .clone();
     let propose_cancel = post_torii_app_json(
         &rt,
-        &alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client),
+        &bob,
         &BOB_KEYPAIR,
         &format!("{torii_base}/v1/multisig/cancel"),
         &MultisigCancelRequestDto {
@@ -752,18 +764,17 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
         expected_cancel_proposal_id.to_string(),
         "cancel route must bind the original cancellation nonce"
     );
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit::<InstructionBox>(
-            MultisigPropose::new(
-                multisig_account_id.clone(),
-                proposal_nonce(2),
-                cancel_instructions,
-                None,
-            )
-            .into(),
-            FeePaymentIntent::authority(Vec::new(), None),
+    bob.submit::<InstructionBox>(
+        MultisigPropose::new(
+            multisig_account_id.clone(),
+            proposal_nonce(2),
+            cancel_instructions,
+            None,
         )
-        .wrap_err("submit cancel wrapper proposal for cancel route test")?;
+        .into(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .wrap_err("submit cancel wrapper proposal for cancel route test")?;
     test_client
         .submit::<InstructionBox>(
             MultisigApprove::new(
@@ -836,9 +847,18 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
     let domain: DomainId = DomainId::try_new("multisig-cli-hash-list", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)
         .wrap_err("register multisig CLI test domain")?;
-    let signatories = core::iter::repeat_with(|| gen_account_in(domain.name()))
-        .take(8)
-        .collect::<BTreeMap<AccountId, KeyPair>>();
+    // I105 encodes a fixed-size policy commitment, so eight random members
+    // can fall on either side of the 128-byte role suffix limit. This policy
+    // renders as 133 bytes and its proposing member as 117 bytes.
+    let signatories = (0..8)
+        .map(|index| {
+            let key = KeyPair::try_from_seed(
+                format!("multisig-cli-hash-list-{index}").into_bytes(),
+                iroha::crypto::Algorithm::Ed25519,
+            )?;
+            Ok((iroha_test_samples::sample_account_of(key.public_key()), key))
+        })
+        .collect::<Result<BTreeMap<AccountId, KeyPair>>>()?;
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
         .submit_all(
             signatories

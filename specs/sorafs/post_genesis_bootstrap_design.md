@@ -1,7 +1,7 @@
 # SoraFS initialization on the existing Taira chain
 
 Taira has no initialized SoraFS admission council and no holder of the required
-SoraFS authority roots. A ledger reset is prohibited because BPNG accounts,
+SoraFS authority roots. A ledger reset is prohibited because application accounts,
 balances, wallets, controllers, contracts and history must be preserved.
 
 The earlier proposal to append an action to the selected threshold-key lifecycle
@@ -16,5 +16,5 @@ definitions, bindings and storage remain unchanged. The exception grants no gene
 Parliament, executor-upgrade, runtime-proposal or role-management authority.
 
 Authorization is not evidence of successful deployment. Retained native replay,
-BPNG preservation comparisons, compatible mobile releases and actual proof
+Application state preservation comparisons, compatible mobile releases and actual proof
 verification across the repair remain required before reporting completion.

@@ -37,7 +37,10 @@ def elf(machine=62):
 
 class TairaPrepareTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
+        # Cargo custody walks every ancestor. Linux /tmp is world-writable.
+        parent = SCRIPT.parents[1] / "target/unit-tests/script-tests"
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.directory = tempfile.TemporaryDirectory(dir=parent)
         self.root = Path(self.directory.name).resolve()
         self.target = self.root / "target"
         self.target.mkdir(mode=0o700)
@@ -2261,6 +2264,45 @@ class TairaPrepareTests(unittest.TestCase):
         with self.assertRaisesRegex(release.PrepareError, "empty"):
             release.development_target(repo, None, {"TAIRA_TESTNET_CARGO_TARGET_DIR": ""})
 
+    def test_check_creates_only_the_default_private_target_and_reuses_it(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        default = release.routine_target(repo)
+        self.assertFalse(default.exists())
+        self.assertEqual(release.development_target(repo, None, {}), default)
+        self.assertEqual(stat.S_IMODE(default.stat().st_mode), 0o700)
+        existing = default / "compiled"
+        existing.write_bytes(b"cached")
+        self.assertEqual(release.development_target(repo, None, {}), default)
+        self.assertEqual(existing.read_bytes(), b"cached")
+        with self.assertRaises(FileNotFoundError):
+            release.development_target(repo, None, {"TAIRA_TESTNET_CARGO_TARGET_DIR": str(self.root / "absent")})
+
+    def test_check_refuses_redirected_default_parent_before_creating_target(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        release.routine_target(repo).parent.symlink_to(self.target, target_is_directory=True)
+        with self.assertRaises((release.ReleaseArtifactError, release.PrepareError, OSError)):
+            release.development_target(repo, None, {})
+        self.assertFalse((self.target / "routine").exists())
+
+    def test_prepare_creates_default_target_only_after_source_admission(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        argv = ["taira_release.py", "prepare", "--repo-root", str(repo), "--expected-commit", "a" * 40,
+                "--expected-signer", "A" * 40, "--output-dir", str(self.out), "--zig", str(self.zig),
+                "--zig-sha256", "b" * 64, "--cargo-zigbuild", str(self.zigbuild), "--cargo-zigbuild-sha256", "c" * 64]
+        with patch.object(release.sys, "argv", argv), patch.object(release, "preflight_preparation_tmpdir"), \
+             patch.object(release, "verify_signed_source", side_effect=[release.PrepareError("unsigned"), "a" * 40]), \
+             patch.object(release, "prepare", return_value={"commit": "a" * 40}) as prepare, \
+             contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(release.main(), 1)
+            prepare.assert_not_called()
+            self.assertFalse((repo / "target").exists())
+            self.assertEqual(release.main(), 0)
+            self.assertEqual(prepare.call_args.args[0].target_dir, repo / "target")
+            self.assertEqual(stat.S_IMODE((repo / "target").stat().st_mode), 0o700)
+
     def test_missing_and_symlinked_development_target_never_create_lane(self):
         repo, _ = self.development_paths()
         missing = self.root / "missing"
@@ -2455,6 +2497,37 @@ class TairaPrepareTests(unittest.TestCase):
         self.assertEqual((Path(development["CARGO_HOME"]) / "registry").resolve(), cache / "registry")
         self.assertFalse((Path(development["CARGO_HOME"]) / "config.toml").exists())
         self.assertNotIn("RUSTFLAGS", development)
+
+    def test_external_target_bootstraps_private_cargo_home_in_clean_checkout(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.93.1"\n')
+        env = release.child_environment({"HOME": str(self.root), "PATH": "/fixture"}, self.target)
+        target = repo / "target"
+        home = target / "taira-release-cargo-home"
+        with patch.object(release.subprocess, "check_output", return_value=str(self.zig) + "\n"), \
+             patch.object(release.shutil, "which", return_value=None):
+            selected, _ = release.isolated_cargo_environment(repo, repo, env)
+            self.assertEqual(selected["CARGO_HOME"], str(home))
+            self.assertEqual(selected["CARGO_TARGET_DIR"], str(self.target))
+            for directory in (target, home):
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+            target.chmod(0o755)
+            reused, _ = release.isolated_cargo_environment(repo, repo, env)
+            self.assertEqual(selected, reused)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+
+    def test_isolated_cargo_home_refuses_redirected_target_before_writing(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        (repo / "rust-toolchain.toml").write_text('[toolchain]\nchannel="1.93.1"\n')
+        (repo / "target").symlink_to(self.target, target_is_directory=True)
+        env = release.child_environment({"HOME": str(self.root), "PATH": "/fixture"}, self.target)
+        with patch.object(release.subprocess, "check_output", return_value=str(self.zig) + "\n"), \
+             patch.object(release.shutil, "which", return_value=None), \
+             self.assertRaises((release.ReleaseArtifactError, release.PrepareError, OSError)):
+            release.isolated_cargo_environment(repo, repo, env)
+        self.assertFalse((self.target / "taira-release-cargo-home").exists())
 
     def test_development_lane_is_bound_to_the_canonical_repository(self):
         repo, routine = self.development_paths()

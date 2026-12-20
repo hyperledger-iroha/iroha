@@ -418,13 +418,57 @@ where
     F: FnOnce(&mut W, usize) -> Result<(), Error>,
 {
     let _work = super::encode_work::ValueGuard::enter()?;
+    // Keep the work guard around both passes and the caller's prefix. The
+    // prefix can consume captured state and need not be repeatable.
+    let measured = measure_payload(&value, base_flags, identity, T::static_frame_name)?;
+    let padding = payload_padding_for::<T>(base_flags);
+    let frame_len = Header::SIZE
+        .checked_add(padding)
+        .and_then(|size| size.checked_add(measured.payload_len))
+        .ok_or_else(|| Error::LengthMismatch)?;
+    prefix(writer, frame_len)?;
+
+    // Only an unbounded, successfully prefixed frame may compute a dynamic identity.
+    let schema = measured
+        .bounded_schema
+        .unwrap_or_else(crate::schema::identity::frame_hash::<T>);
+    write_measured_frame(writer, &value, base_flags, measured, schema, padding)
+}
+
+// Borrow a reference so even an unsized P can supply one shared entry point
+// per payload type. Prefix closures, nominal types and destination types then
+// share the same measurement code. Writes remain specialized in W.
+trait PayloadPass {
+    fn write_pass(&self, encoder: &mut Encoder<'_>) -> Result<(), Error>;
+}
+
+impl<P: SerializePayload + ?Sized> PayloadPass for &P {
+    fn write_pass(&self, encoder: &mut Encoder<'_>) -> Result<(), Error> {
+        (*self).serialize(encoder)
+    }
+}
+
+struct MeasuredFrame {
+    bounded_schema: Option<[u8; 16]>,
+    payload_len: usize,
+    wire_len: u64,
+    checksum: u64,
+    flags: u8,
+}
+
+fn measure_payload(
+    payload: &dyn PayloadPass,
+    base_flags: u8,
+    identity: Option<&'static str>,
+    static_name: fn() -> Option<&'static str>,
+) -> Result<MeasuredFrame, Error> {
     validate_layout_code(base_flags)?;
     // A bounded frame may not trigger dynamic identity construction, even when
     // an unrelated operation warmed the memo. Prepay literal hashing before
     // source serialization or output allocation; the digest uses fixed scratch.
     let bounded_schema = if super::charge_encode_prewrite(0)? {
         let name = identity
-            .or_else(T::static_frame_name)
+            .or_else(static_name)
             .ok_or_else(super::refuse_encode_source)?;
         super::charge_encode_prewrite(
             name.len()
@@ -441,27 +485,33 @@ where
     {
         let _flags = DecodeFlagsGuard::enter(base_flags);
         let mut encoder = Encoder::new(&mut first_payload);
-        value.serialize(&mut encoder)?;
+        payload.write_pass(&mut encoder)?;
     }
     let payload_len = first_payload.len;
     let payload_len_u64 = u64::try_from(payload_len).map_err(|_| Error::LengthMismatch)?;
     let first_checksum = first_payload.digest.sum64();
     let first_flags = finalized_encode_flags(base_flags, compact_len_used());
     drop(first_guard);
+    Ok(MeasuredFrame {
+        bounded_schema,
+        payload_len,
+        wire_len: payload_len_u64,
+        checksum: first_checksum,
+        flags: first_flags,
+    })
+}
 
-    let padding = payload_padding_for::<T>(base_flags);
-    let frame_len = Header::SIZE
-        .checked_add(padding)
-        .and_then(|size| size.checked_add(payload_len))
-        .ok_or_else(|| Error::LengthMismatch)?;
-    prefix(writer, frame_len)?;
-
-    let mut header = Header::new(
-        bounded_schema.unwrap_or_else(crate::schema::identity::frame_hash::<T>),
-        payload_len_u64,
-        first_checksum,
-    );
-    header.set_layout_code(first_flags);
+fn write_measured_frame<W: Write + ?Sized>(
+    writer: &mut W,
+    payload: &dyn PayloadPass,
+    base_flags: u8,
+    measured: MeasuredFrame,
+    schema: [u8; 16],
+    padding: usize,
+) -> Result<(), Error> {
+    let payload_len = measured.payload_len;
+    let mut header = Header::new(schema, measured.wire_len, measured.checksum);
+    header.set_layout_code(measured.flags);
     header.write_padded(writer, padding)?;
 
     let second_guard = EncodeContextGuard::enter();
@@ -471,7 +521,7 @@ where
         let result = {
             let _flags = DecodeFlagsGuard::enter(base_flags);
             let mut encoder = Encoder::new(&mut exact);
-            value.serialize(&mut encoder)
+            payload.write_pass(&mut encoder)
         };
         (result, exact.written_len(), exact.rejected_write())
     };
@@ -485,10 +535,10 @@ where
     if written_len != payload_len || second_payload.len != payload_len {
         return Err(Error::LengthMismatch);
     }
-    if second_checksum != first_checksum {
+    if second_checksum != measured.checksum {
         return Err(Error::ChecksumMismatch);
     }
-    if second_flags != first_flags {
+    if second_flags != measured.flags {
         return Err(Error::NonCanonicalEncoding);
     }
     Ok(())
@@ -544,6 +594,75 @@ mod tests {
         (0..=supported_header_flags())
             .filter(|flags| crate::core::validate_header_flags(*flags).is_ok())
             .chain([crate::core::WireLayout::Dense.code()])
+    }
+
+    #[test]
+    fn streamed_frame_preserves_nominal_identity_and_prefix_order_for_erased_io() {
+        for flags in layouts() {
+            let visits = Cell::new(0);
+            let leaf = Leaf(&visits);
+            let payload: &dyn SerializePayload = &leaf;
+            let mut bytes = Vec::new();
+            let writer: &mut dyn Write = &mut bytes;
+            let expected =
+                frame_bare_with_header_flags::<u8>(&[0xab], finalized_encode_flags(flags, false))
+                    .unwrap();
+            let prefix = Box::new([0x1a, 0x2b]);
+            write_typed_payload_frame_with_prefix::<u8, _, _, _>(
+                payload,
+                writer,
+                flags,
+                |writer, length| {
+                    assert_eq!(visits.get(), 1);
+                    assert_eq!(length, expected.len());
+                    writer.write_all(prefix.as_slice())?;
+                    drop(prefix);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(visits.get(), 2);
+            assert_eq!(&bytes[..2], &[0x1a, 0x2b]);
+            assert_eq!(&bytes[2..], expected);
+        }
+    }
+
+    #[test]
+    fn streamed_frame_refuses_bounded_identity_work_before_visiting_the_source() {
+        use crate::core::{
+            BoundedEncodeWorkError, EncodeWorkLimits, EncodeWorkRefusal, with_bounded_encode_work,
+        };
+
+        let visits = Cell::new(0);
+        let mut bytes = Vec::new();
+        let limits = EncodeWorkLimits {
+            max_frame_bytes: 4096,
+            max_byte_visits: 1,
+            max_operations: 4096,
+            max_depth: 16,
+        };
+        // A primitive declares a nominal name but no literal frame name.
+        // Without an explicit identity, refusal precedes the hash-work check.
+        for (identity, expected) in [
+            (None, EncodeWorkRefusal::Source),
+            (Some("u8"), EncodeWorkRefusal::ByteVisits),
+        ] {
+            let result = with_bounded_encode_work(limits, || {
+                write_typed_payload_frame_with_identity_and_prefix::<u8, _, _, _>(
+                    &Leaf(&visits),
+                    &mut bytes,
+                    default_encode_flags(),
+                    identity,
+                    |_, _| panic!("a refused identity must precede the prefix"),
+                )
+            });
+            assert!(matches!(
+                result,
+                Err(BoundedEncodeWorkError::Refused(actual)) if actual == expected
+            ));
+            assert_eq!(visits.get(), 0);
+            assert!(bytes.is_empty());
+        }
     }
 
     #[test]

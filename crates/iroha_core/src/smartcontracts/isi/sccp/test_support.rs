@@ -708,13 +708,9 @@ pub(crate) fn signed_sccp_chain(
     let keys = super::forgery::tests::keys();
     config.validator_keys = Some(keys.clone());
     super::forgery::tests::register_genesis_members(&mut config, &keys, &staking);
-    config.genesis_instructions.push(
-        InitializeSccpV1 {
-            parameters: SccpParametersV1::taira_default(),
-            reset_nonce: [0x5a; 32],
-        }
-        .into(),
-    );
+    config
+        .genesis_instructions
+        .push(SampleInstructions::initialize().into());
     let chain = CertifiedTestChain::start(config).expect("original signed SCCP genesis");
     assert_eq!(
         chain.state().view().world().parameters().staking_policy(),
@@ -753,32 +749,50 @@ pub fn install_outbound_route(
     state_transaction: &mut crate::state::StateTransaction<'_, '_>,
     max_wrapped_supply: u128,
 ) {
-    use super::store;
+    use super::{escrow, store};
+    use crate::state::StateReadOnly as _;
     use iroha_data_model::sccp::registry::SccpRouteActivationV1;
+    use mv::storage::StorageReadOnly as _;
 
-    assert!(store::parameters::get(&*state_transaction.world).is_some());
-    install_exposure_fixture(state_transaction, SccpNetworkV1::EthereumMainnet);
-    let mut route = store::routes::get(&*state_transaction.world, &SccpNetworkV1::EthereumMainnet)
+    let network = SccpNetworkV1::EthereumMainnet;
+    assert_eq!(
+        store::parameters::get(&*state_transaction.world).as_ref(),
+        Some(&SccpParametersV1::taira_default())
+    );
+    let mut route = store::routes::get(&*state_transaction.world, &network)
         .cloned()
-        .expect("route");
+        .expect("original SCCP route");
+    assert!(route.revisions.is_empty());
+    assert_eq!(
+        Some(&route.escrow),
+        escrow::escrow_account(state_transaction.network_id(), network).as_ref()
+    );
+    assert!(
+        state_transaction
+            .world
+            .accounts
+            .get(&route.escrow)
+            .is_some()
+    );
+
+    // Pin the same backed committee that the exposure check will inspect.
+    install_exposure_fixture(state_transaction, network);
     let mut revision = SccpRouteRevisionV1::staged(
         1,
         SccpDeploymentV1::Evm(SccpEvmDeploymentV1 {
             address: OUTBOUND_FIXTURE_CONTRACT,
             runtime_code_hash: word(0x34),
         }),
-        iroha_data_model::sccp::deployment::SccpCommitteePinV1 {
-            generation: 1,
-            committee_root: [0x44; 32],
-            start_height: 1,
-            until_ms: 1_801_209_600_000,
-        },
+        sample_pin(
+            store::committee_generations::get(&*state_transaction.world, &1)
+                .expect("backed SCCP generation"),
+        ),
         max_wrapped_supply,
         2,
     );
     revision.activation = SccpRouteActivationV1::Bidirectional;
     route.revisions.insert(1, revision);
-    store::routes::insert(state_transaction, SccpNetworkV1::EthereumMainnet, route).expect("route");
+    store::routes::insert(state_transaction, network, route).expect("route");
 }
 
 /// Set `holder`'s XOR balance to `units` Taira units.

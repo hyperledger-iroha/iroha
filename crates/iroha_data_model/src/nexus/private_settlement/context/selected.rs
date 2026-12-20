@@ -297,32 +297,13 @@ mod committee_keys_json {
         values: &[T; PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1],
         out: &mut String,
     ) {
-        out.push('[');
-        for (index, value) in values.iter().enumerate() {
-            if index != 0 {
-                out.push(',');
-            }
-            value.json_serialize(out);
-        }
-        out.push(']');
+        values.as_slice().json_serialize(out);
     }
     pub(super) fn serialize_bounded<T: JsonSerialize>(
         values: &[T; PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1],
         out: &mut dyn JsonWriteSink,
     ) -> Result<(), BoundedJsonError> {
-        out.begin_container()?;
-        let result = (|| {
-            out.push('[')?;
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 {
-                    out.push(',')?;
-                }
-                value.json_serialize_to(out)?;
-            }
-            out.push(']')
-        })();
-        out.end_container();
-        result
+        values.as_slice().json_serialize_to(out)
     }
     pub(super) fn deserialize(
         parser: &mut Parser<'_>,

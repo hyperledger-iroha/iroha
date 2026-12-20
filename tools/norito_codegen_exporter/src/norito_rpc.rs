@@ -796,12 +796,8 @@ fn render_verified_publication_pair(
         render_fixture_publication(fixtures_json, alias_setup_fixture, first.path())?;
     let second_manifest =
         render_fixture_publication(fixtures_json, alias_setup_fixture, second.path())?;
-    let first_paths = owned_publication_paths(&first_manifest.fixtures)?;
-    let second_paths = owned_publication_paths(&second_manifest.fixtures)?;
-    normalize_rendered_modes(first.path(), &first_paths)?;
-    normalize_rendered_modes(second.path(), &second_paths)?;
-    let first_snapshot = PublicationSnapshot::capture(first.path(), &first_paths)?;
-    let second_snapshot = PublicationSnapshot::capture(second.path(), &second_paths)?;
+    let first_snapshot = verified_rendered_snapshot(&first, &first_manifest)?;
+    let second_snapshot = verified_rendered_snapshot(&second, &second_manifest)?;
     first_snapshot.require_identical(&second_snapshot)?;
     Ok(VerifiedPublication {
         root: first,
@@ -849,8 +845,19 @@ fn render_fixture_publication(
         &manifest.fixtures,
         &manifest_json,
     )?;
-    verify_all_blob_policies(publication_root, &manifest.fixtures, true)?;
     Ok(manifest)
+}
+fn verified_rendered_snapshot(
+    rendered: &TempDir,
+    manifest: &Manifest,
+) -> Result<PublicationSnapshot> {
+    let root = rendered.path();
+    let paths = owned_publication_paths(&manifest.fixtures)?;
+    // A restrictive umask can leave the newly rendered seal at 0600. Normalize
+    // only our private output before applying the same checks as for tracked files.
+    normalize_rendered_modes(root, &paths)?;
+    verify_all_blob_policies(root, &manifest.fixtures, true)?;
+    PublicationSnapshot::capture(root, &paths)
 }
 fn generate_fixture_artifacts(fixtures_json: &[u8], out_dir: &Path) -> Result<()> {
     let fixtures_value: Value =
@@ -4871,6 +4878,21 @@ mod tests {
         let _ = zero_manifest
             .validate(None)
             .expect_err("zero fixture lifetime must be rejected");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn private_render_normalizes_restrictive_seal_mode_before_verification() {
+        let root = tempdir().expect("private publication");
+        let descriptor = fs::read(workspace_root().join(CANONICAL_PAYLOADS)).expect("descriptor");
+        let manifest =
+            render_fixture_publication(&descriptor, &checked_in_alias_setup_fixture(), root.path())
+                .expect("render private fixtures");
+        let seal = root.path().join(CANONICAL_MANIFEST);
+        fs::set_permissions(&seal, fs::Permissions::from_mode(0o600)).expect("restrict seal");
+        let error = require_publication_seal(root.path()).expect_err("reject a private-mode seal");
+        assert!(format!("{error:?}").contains("canonical mode 0644"));
+        verified_rendered_snapshot(&root, &manifest).expect("normalize and verify private tree");
+        require_publication_seal(root.path()).expect("canonical seal after rendering");
     }
     #[test]
     fn verification_report_lists_expected_sdks() {

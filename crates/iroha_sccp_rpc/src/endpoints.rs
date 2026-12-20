@@ -880,7 +880,8 @@ impl Sleeper for ThreadSleeper {
 /// ([`RpcError::discredits_endpoint`]) makes the next endpoint the preferred
 /// one. After a fully failed round the next one starts after
 /// [`FailoverPolicy::round_delay`]. No attempt starts, and no backoff is slept,
-/// past `deadline`.
+/// past `deadline`. If the deadline cuts a round short, the next request
+/// starts at the first endpoint left untried in that round.
 ///
 /// # Errors
 /// The first non-failover error; [`RpcError::BudgetExhausted`] with the failed
@@ -907,10 +908,13 @@ pub fn run_with_failover<T>(
         }
         let start = endpoints.preferred();
         for offset in 0..count {
+            let index = (start + offset) % count;
             if !within_budget(deadline, Some(Instant::now())) {
+                if offset > 0 {
+                    endpoints.set_preferred(index);
+                }
                 return Err(RpcError::BudgetExhausted { failures });
             }
-            let index = (start + offset) % count;
             let endpoint = &endpoints.endpoints[index];
             match attempt(endpoint) {
                 Ok(value) => {
@@ -1398,6 +1402,7 @@ mod tests {
         )
         .expect_err("spent budget");
         assert_eq!(attempts, 0);
+        assert_eq!(set.preferred(), 0, "no attempted endpoint to skip");
         assert!(matches!(&error, RpcError::BudgetExhausted { failures } if failures.is_empty()));
         assert!(!error.is_failover());
 
@@ -1418,6 +1423,12 @@ mod tests {
         assert_eq!(failures.len(), 1);
         assert!(matches!(error.last_failure(), RpcError::Timeout { .. }));
         assert!(error.to_string().contains("budget"), "{error}");
+        assert_eq!(set.preferred(), 1, "resume at the first untried endpoint");
+        let origin = run_with_failover(&set, &policy, &sleeper, None, |endpoint| {
+            Ok(endpoint.origin().to_owned())
+        })
+        .expect("the second endpoint answers");
+        assert_eq!(origin, "https://b.example.org");
 
         // A backoff that would sleep past the deadline is not slept.
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -1430,6 +1441,7 @@ mod tests {
         })
         .expect_err("no room for the backoff");
         assert!(matches!(&error, RpcError::BudgetExhausted { failures } if failures.len() == 2));
+        assert_eq!(set.preferred(), 1, "a full round visited every endpoint");
         assert!(sleeper.0.lock().expect("lock").is_empty(), "nothing slept");
     }
 

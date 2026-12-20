@@ -48,14 +48,14 @@ pub fn fixture_dataspace_id(alias: &str) -> DataSpaceId {
 pub const TAIRA_FIXTURE_PARTICIPANTS: [(u32, &str, LaneVisibility); 5] = [
     (3, "dpn", LaneVisibility::Restricted),
     (4, "is2", LaneVisibility::Restricted),
-    (5, "bpng", LaneVisibility::Public),
+    (5, "public", LaneVisibility::Public),
     (6, "cbsi", LaneVisibility::Restricted),
     (7, "is", LaneVisibility::Restricted),
 ];
 
 impl NexusAmxContextFixture {
     /// The fresh eight-lane Taira shape: universal core/governance/zk lanes, Restricted
-    /// participant lanes routed by account, and the Public `bpng` lane 5 with no account route.
+    /// participant lanes routed by account, and the Public `public` lane 5 with no account route.
     #[must_use]
     pub fn taira() -> Self {
         let lane = |id: u32, alias: &str, dataspace, visibility| LaneConfig {

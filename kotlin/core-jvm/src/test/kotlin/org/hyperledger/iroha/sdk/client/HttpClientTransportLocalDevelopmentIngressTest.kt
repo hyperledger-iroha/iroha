@@ -87,6 +87,50 @@ class HttpClientTransportLocalDevelopmentIngressTest {
         }
     }
 
+    @Test
+    fun pipelineRoutesRejectBasesThatWouldSwallowTheirPathBeforeDispatch() {
+        for (base in listOf(
+            "https://torii.example/api?network=test", "https://torii.example/api#status",
+            "https://torii.example/api?", "https://torii.example/api#",
+        )) {
+            assertRejectedPipelineConfig(ClientConfig.builder().setBaseUri(URI(base)).build())
+        }
+    }
+
+    @Test
+    fun pipelineRoutesCannotSendConflictingMediaTypesFromDefaultHeaders() {
+        for (name in listOf("aCcEpT", "CONTENT-TYPE")) {
+            val config = ClientConfig.builder().putDefaultHeader(name, "text/plain").build()
+            assertRejectedPipelineConfig(config, checkStatus = name.equals("Accept", ignoreCase = true))
+        }
+    }
+
+    private fun assertRejectedPipelineConfig(config: ClientConfig, checkStatus: Boolean = true) {
+        val executor = RecordingExecutor()
+        HttpClientTransport(executor, config).use { client ->
+            if (checkStatus) {
+                val error = assertFailsWith<CompletionException> {
+                    client.waitForTransactionStatus(HASH, null).join()
+                }
+                assertTrue(error.cause is IllegalArgumentException, error.cause.toString())
+            }
+            for (operation in Ingress.values()) {
+                assertFailsWith<IllegalArgumentException> { operation.submit(client, BODY) }
+            }
+        }
+        assertTrue(executor.requests.isEmpty(), "invalid configuration must fail before any probe or dispatch")
+    }
+
+    @Test
+    fun pipelineRoutesRetainAnEncodedBasePathAndExactGlobalQuery() {
+        val base = "https://torii.example/data%20space"
+        for (suffix in listOf("", "/")) {
+            val request = ToriiRequestBuilder.buildStatusRequest(URI(base + suffix), HASH, null, null)
+            assertEquals("$base/v1/pipeline/transactions/status?hash=$HASH&scope=global", request.uri.toString())
+            assertEquals(listOf("application/json"), request.headers["Accept"])
+        }
+    }
+
     private enum class Ingress(val path: String, val contentType: String) {
         TRANSACTION_JSON("/v1/pipeline/transactions", "application/json"),
         ENTRYPOINT_JSON("/v1/pipeline/transaction-entrypoints", "application/json"),

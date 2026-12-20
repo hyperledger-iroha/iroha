@@ -4409,6 +4409,42 @@ impl<'tx> AcceptedTransaction<'tx> {
         validation_time: Duration,
         signature_prechecked: Option<crate::block::valid::VerifiedSignature>,
     ) -> Result<Self, AcceptTransactionFail> {
+        let admitted = AdmittedEntrypoint::validate(
+            tx,
+            expected_network_id,
+            max_clock_drift,
+            limits,
+            admission_policy,
+            validation_time,
+            signature_prechecked,
+        )?;
+        Ok(Self::from_entrypoint(Cow::Borrowed(admitted.entrypoint()))
+            .with_validation_time(validation_time))
+    }
+
+    /// Project a previously accepted owner for immediate overlay execution.
+    pub(crate) fn admitted(&self) -> AdmittedEntrypoint<'_> {
+        AdmittedEntrypoint(self.entrypoint())
+    }
+}
+
+/// The frozen network plan already holds the original block and its clock.
+/// Keep only the checked input borrow in each successful slot. This owner has
+/// no owned variant, detached hash, queue caches or independent time authority.
+#[derive(Debug)]
+pub(crate) struct AdmittedEntrypoint<'tx>(&'tx TransactionEntrypoint);
+
+impl<'tx> AdmittedEntrypoint<'tx> {
+    /// Run the same explicit-time check as full borrowed transaction admission.
+    pub(crate) fn validate(
+        tx: &'tx TransactionEntrypoint,
+        expected_network_id: &NetworkId,
+        max_clock_drift: Duration,
+        limits: TransactionParameters,
+        admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+        validation_time: Duration,
+        signature_prechecked: Option<crate::block::valid::VerifiedSignature>,
+    ) -> Result<Self, AcceptTransactionFail> {
         AcceptedTransaction::<'static>::validate_entrypoint_with_signature_check(
             tx,
             expected_network_id,
@@ -4418,9 +4454,31 @@ impl<'tx> AcceptedTransaction<'tx> {
             validation_time,
             signature_prechecked,
         )?;
-        Ok(Self::from_entrypoint(Cow::Borrowed(tx)).with_validation_time(validation_time))
+        Ok(Self(tx))
+    }
+
+    /// Only an external source can be admitted by the genesis authority.
+    pub(crate) fn validate_genesis(
+        input: &'tx TransactionEntrypoint,
+        max_clock_drift: Duration,
+        account: &AccountId,
+        time: Duration,
+    ) -> Option<Result<Self, AcceptTransactionFail>> {
+        let TransactionEntrypoint::External(signed) = input else {
+            return None;
+        };
+        Some(
+            AcceptedTransaction::validate_genesis_with_now(signed, max_clock_drift, account, time)
+                .map(|()| Self(input)),
+        )
+    }
+
+    /// Borrow exactly the entrypoint admitted by this owner.
+    pub(crate) fn entrypoint(&self) -> &'tx TransactionEntrypoint {
+        self.0
     }
 }
+
 impl AcceptedTransaction<'static> {
     fn validate_entrypoint_with_now(
         tx: &TransactionEntrypoint,
@@ -5109,7 +5167,7 @@ impl StateBlock<'_> {
     /// non-serializable local refusal before any completed-output settlement.
     #[allow(clippy::too_many_lines, clippy::needless_pass_by_value)]
     pub(crate) fn execute_accepted_transaction_in_overlay(
-        tx: AcceptedTransaction<'_>,
+        tx: AdmittedEntrypoint<'_>,
         state_transaction: &mut StateTransaction<'_, '_>,
         ivm_cache: &mut IvmCache,
         routing_decision: crate::queue::RoutingDecision,
@@ -7422,7 +7480,7 @@ pub fn execute_component_transaction_for_testing(
     let policy_route = CapturedNetworkPolicyRoute::for_component(&accepted, &overlay, route)
         .expect("completed original physical policy capture");
     match StateBlock::execute_accepted_transaction_in_overlay(
-        accepted,
+        accepted.admitted(),
         &mut overlay,
         cache,
         route,
@@ -20793,7 +20851,7 @@ pub mod tests {
                 );
             }
             StateBlock::execute_accepted_transaction_in_overlay(
-                accepted,
+                accepted.admitted(),
                 &mut overlay,
                 &mut IvmCache::new(),
                 route,
@@ -20930,7 +20988,7 @@ pub mod tests {
                     .expect("completed original physical policy capture");
             overlay.nexus.autoscale.enabled = true;
             StateBlock::execute_accepted_transaction_in_overlay(
-                accepted,
+                accepted.admitted(),
                 &mut overlay,
                 cache,
                 explicit_route,
@@ -21249,7 +21307,7 @@ pub mod tests {
         let policy_route = CapturedNetworkPolicyRoute::for_component(&accepted, &overlay, route)
             .expect("completed original physical policy capture");
         let result = StateBlock::execute_accepted_transaction_in_overlay(
-            accepted,
+            accepted.admitted(),
             &mut overlay,
             &mut cache,
             route,

@@ -2265,8 +2265,9 @@ export type ToriiTransactionRejectionCode =
   | "limit_check"
   | "validation"
   | "instruction_execution"
-  | "ivm_execution"
-  | "trigger_execution";
+  | "ivm_fault"
+  | "trigger_execution"
+  | "anonymous_ballot";
 
 /** Fields shared by every transaction event. */
 export interface ToriiPipelineTransactionEventFields {
@@ -2291,6 +2292,8 @@ export interface ToriiPipelineTransactionRejectedEvent
   extends ToriiPipelineTransactionEventFields {
   readonly status: "Rejected";
   readonly rejection_code: ToriiTransactionRejectionCode;
+  /** Execution details supplied for an `ivm_fault` rejection. */
+  readonly fault?: IvmFaultV1;
   /** Fixed public text for `rejection_code`. */
   readonly rejection_reason: string;
 }
@@ -12368,11 +12371,16 @@ export function noritoDecodeInstruction(
 ): JsonValue;
 export interface SubscriptionTriggerActionSummary {
   version: 1;
-  kind: "billing" | "usage";
+  kind: "billing" | "usage" | "owner";
+  /** Source status and permitted operations of a guarded one-shot owner update. */
+  paused?: boolean;
+  actions?: ReadonlyArray<"cancel" | "keep" | "resume" | "pause" | "charge_now">;
+  resulting_subscription?: SubscriptionCreateResponse["resulting_subscription"];
   authority: string;
   /** Scheduled billing time, or null for a one-shot PreCommit charge. */
   charge_at_ms?: number | null;
-  subscription_id?: string;
+  /** Canonical NFT bound by the inspected billing, usage, or owner action. */
+  subscription_id: string;
   trigger_id?: string;
 }
 export function inspectSubscriptionTriggerAction(
@@ -12993,7 +13001,8 @@ export function submitSignedTransaction(
   options?: {
     waitForCommit?: boolean;
     pollIntervalMs?: number;
-    timeoutMs?: number;
+    timeoutMs?: number | null;
+    signal?: AbortSignal;
   } & (
     | { privateKey?: undefined; networkId?: undefined }
     | {
@@ -15360,6 +15369,7 @@ export interface NativeAccountIdentity {
 export function inspectToriiAccountIdentityViaNativeTransport(
   input: { networkId: NetworkId; baseUrl: string; accountId: string },
   transport: (request: Readonly<{ requestId: string; body: string }>) => Promise<unknown>,
+  networkPrefix?: number,
 ): Promise<NativeAccountIdentity>;
 
 export { PrivacyX509DirectTransactionV1, preparePrivacyX509DirectTransactionV1, buildPrivacyX509DirectTransactionV1 } from "./privacy-x509.js";

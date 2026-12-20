@@ -6,8 +6,8 @@ Each original advance, full predecessor current×undo masking, final undo Option
 full lookup/membership-row tail and actual buyer Option is prepaid before access.
 Eq prepays both complete operands at 32 bytes per escrow ID, one byte per status
 and 50 bytes per account ID across every account class. Masking, lookup and
-membership scans continue after a match. Malformed retained keys use the existing
-Eq without reparsing or validity grants. No native get/contains/range/Ord,
+membership scans continue after a match. A seller with an unknown controller
+is compared by ID alone. No native get/contains/range/Ord,
 cloned or reconstructed rows or second validator remains in this relation.
 Local WorkLimit may precede latent corruption. This work is separate from
 protocol gas and physical backing.

@@ -28,7 +28,7 @@ use crate::{
     state::StateView,
 };
 use iroha_crypto::{Hash, PublicKey};
-#[cfg(test)]
+#[cfg(any(test, feature = "iroha-core-tests"))]
 use iroha_data_model::nexus::PrivateSettlementPoolGovernanceV1;
 use iroha_data_model::nexus::{
     PrivateSettlementPoolGovernanceProjectionV1, PrivateSettlementPoolGovernanceRevisionV1,
@@ -101,7 +101,7 @@ pub(super) fn settlement_namespace_v1(
 
 /// Native state validation/mutation for the single Model-owned canonical record.
 pub trait PrivateSettlementPoolGovernanceExtV1: Sized {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     fn from_restricted(
         governance: &PrivateSettlementPoolGovernanceV1,
     ) -> Result<Self, PrivateSettlementStateErrorV1>;
@@ -125,7 +125,7 @@ pub trait PrivateSettlementPoolGovernanceExtV1: Sized {
 
 impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernanceProjectionV1 {
     /// Derive the public projection only after validating the complete restricted record.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "iroha-core-tests"))]
     fn from_restricted(
         governance: &PrivateSettlementPoolGovernanceV1,
     ) -> Result<Self, PrivateSettlementStateErrorV1> {

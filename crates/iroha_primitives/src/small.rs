@@ -916,35 +916,13 @@ mod small_vector {
         A::Item: JsonSerialize,
     {
         fn write_json(&self, out: &mut String) {
-            out.push('[');
-            let mut iter = self.0.iter();
-            if let Some(first) = iter.next() {
-                first.json_serialize(out);
-                for item in iter {
-                    out.push(',');
-                    item.json_serialize(out);
-                }
-            }
-            out.push(']');
+            self.0.as_slice().json_serialize(out);
         }
         fn write_json_to(
             &self,
             out: &mut dyn json::JsonWriteSink,
         ) -> Result<(), json::BoundedJsonError> {
-            out.begin_container()?;
-            let result = (|| -> Result<(), json::BoundedJsonError> {
-                out.push('[')?;
-                for (index, item) in self.0.iter().enumerate() {
-                    if index != 0 {
-                        out.push(',')?;
-                    }
-                    item.json_serialize_to(out)?;
-                }
-                out.push(']')?;
-                Ok(())
-            })();
-            out.end_container();
-            result
+            self.0.as_slice().json_serialize_to(out)
         }
     }
     impl<A: smallvec::Array> JsonDeserialize for SmallVec<A>
@@ -952,10 +930,7 @@ mod small_vector {
         A::Item: JsonDeserialize,
     {
         fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-            let values = parser.parse_array::<A::Item>()?;
-            let mut out = smallvec::SmallVec::<A>::with_capacity(values.len());
-            out.extend(values);
-            Ok(Self(out))
+            Ok(Self(smallvec::SmallVec::from_vec(parser.parse_array()?)))
         }
     }
     impl<A: Array + norito::NoritoSchema> norito::NoritoSchema for SmallVec<A> {

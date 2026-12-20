@@ -1,6 +1,6 @@
 [package]
 name = "iroha_adoption_import"
-description = "Offline adoption tools for Minamoto claims and Taira proof and BPNG ledger preservation. Delete each import after adoption."
+description = "Offline adoption tools for Minamoto claims and Taira history and snapshot verification. Delete each import after adoption."
 publish = false
 
 edition.workspace = true
@@ -13,16 +13,18 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+iroha_claim_issuer = { workspace = true }
+iroha_fs = { workspace = true }
+norito = { workspace = true, default-features = false, features = ["base-codec"] }
 iroha_data_model = { workspace = true, default-features = false, features = ["application-model"] }
 iroha_crypto = { workspace = true, default-features = false }
 iroha_primitives = { workspace = true }
 iroha_sccp = { workspace = true }
 iroha_sumeragi = { workspace = true }
 hex = { workspace = true }
-norito = { workspace = true, default-features = false, features = ["base-codec"] }
 sha2 = { version = "0.11.1", default-features = false }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "test-fixtures"] }
-norito = { workspace = true, default-features = false, features = ["json"] }

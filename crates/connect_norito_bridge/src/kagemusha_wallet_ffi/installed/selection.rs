@@ -30,7 +30,6 @@ const APP_FIELDS: &[&str] = &[
 
 mod boi;
 mod boi_registry;
-mod bpng;
 mod cbsi;
 mod runtime_trust;
 mod session;
@@ -108,7 +107,6 @@ struct RetainedBaseOriginals {
 }
 
 /// Each variant retains only authority actually present in its independently signed release.
-/// The BPNG runtime does not invent a CBSI service scope or a foreign catalog pin.
 enum ApplicationBinding {
     ApplicationReleaseV1 {
         _registration: Box<
@@ -122,9 +120,6 @@ enum ApplicationBinding {
         manifest_digest: [u8; 32],
         producer_catalog_digest: [u8; 32],
         transport: BlobV1,
-    },
-    BpngTairaV7 {
-        _wallet_runtime_sha256: [u8; 32],
     },
     Boi {
         _wallet_runtime_sha256: [u8; 32],
@@ -162,7 +157,6 @@ pub(super) struct Selection {
     ),
     enrollment_certificate: KagemushaWalletSignerCertificateV1,
     fi_sessions: Vec<session::FiAuthority>,
-    bpng_session: Option<session::BpngAuthority>,
     boi_sessions: Vec<session::BoiAuthority>,
     pub apple_app_policy: [u8; 32],
 }
@@ -375,12 +369,6 @@ fn signed_app(trust: &RuntimeTrust, manifest: &[u8], envelope: &[u8]) -> Result<
             "signatureBase64Url",
             &URL_SAFE_NO_PAD,
         ),
-        RuntimeAuthority::BpngTairaV7 => (
-            "bpng.taira-app-runtime-manifest-signature.v7",
-            "bpng:taira-app-runtime-manifest:v7",
-            "signatureBase64Url",
-            &URL_SAFE_NO_PAD,
-        ),
     };
     let signature = json(envelope, ENVELOPE_MAX, true)?;
     let signature = exact(
@@ -432,11 +420,6 @@ fn signed_app(trust: &RuntimeTrust, manifest: &[u8], envelope: &[u8]) -> Result<
         RuntimeAuthority::BoiTairaV1 => {
             let document = json(manifest, APP_MANIFEST_MAX, true)?;
             boi::application(&document)?;
-            document
-        }
-        RuntimeAuthority::BpngTairaV7 => {
-            let document = json(manifest, APP_MANIFEST_MAX, true)?;
-            bpng::application(&document)?;
             document
         }
     };
@@ -541,18 +524,6 @@ impl Selection {
                     selected.financial,
                 )
             }
-            RuntimeAuthority::BpngTairaV7 => {
-                let app = bpng::application(&document)?;
-                let (digest, financial, profile) = bpng::require_runtime(app, input)?;
-                spartan = profile;
-                (
-                    app,
-                    ApplicationBinding::BpngTairaV7 {
-                        _wallet_runtime_sha256: digest,
-                    },
-                    financial,
-                )
-            }
         };
         // The exact signed inventory row binds the whole public runtime original.
         let runtime = json(input.wallet_runtime, WALLET_RUNTIME_MAX, false)?;
@@ -584,17 +555,6 @@ impl Selection {
                 ]);
                 "boi.current-wallet-core-runtime.v1"
             }
-            RuntimeAuthority::BpngTairaV7 => {
-                runtime_fields.extend([
-                    "enrollment_session",
-                    "eligibility_template_hex",
-                    "python_path",
-                    "python_sha256",
-                    "openssl_path",
-                    "openssl_sha256",
-                ]);
-                "bpng.current-wallet-core-runtime.v1"
-            }
         };
         if boi_spartan_scheme.is_some() {
             runtime_fields.push("spartan_generation");
@@ -611,10 +571,8 @@ impl Selection {
         {
             return Err(invalid());
         }
-        match trust.authority {
-            RuntimeAuthority::BpngTairaV7 => bpng::runtime_tools(runtime)?,
-            RuntimeAuthority::BoiTairaV1 => boi::runtime_tools(runtime)?,
-            _ => {}
+        if trust.authority == RuntimeAuthority::BoiTairaV1 {
+            boi::runtime_tools(runtime)?;
         }
         if !field(runtime, "challenge_lifetime_ms")?
             .as_u64()
@@ -631,10 +589,7 @@ impl Selection {
             &sha(text(generation, "scheme_id")?)?,
         )
         .map_err(|_| invalid())?;
-        if matches!(
-            trust.authority,
-            RuntimeAuthority::BpngTairaV7 | RuntimeAuthority::BoiTairaV1
-        ) {
+        if trust.authority == RuntimeAuthority::BoiTairaV1 {
             use iroha_data_model::kagemusha::{
                 KAGEMUSHA_ELIGIBILITY_MAX_BYTES_V1, KagemushaEligibilityPolicyTemplateV1,
             };
@@ -754,10 +709,7 @@ impl Selection {
                 "app_policy_original_base64",
                 "enrollment_policy_original_base64",
             ];
-            if matches!(
-                trust.authority,
-                RuntimeAuthority::BpngTairaV7 | RuntimeAuthority::BoiTairaV1
-            ) {
+            if trust.authority == RuntimeAuthority::BoiTairaV1 {
                 fields.push("verifier_configuration_path");
                 // Android roots are pinned by SPKI in the policy and a KeyMint chain carries
                 // its own root; only the Apple App Attestation root is a selected DER original.
@@ -775,10 +727,8 @@ impl Selection {
             } else {
                 format!("srv/etc/kagemusha/wallet-e1-{name}.json")
             };
-            if matches!(
-                trust.authority,
-                RuntimeAuthority::BpngTairaV7 | RuntimeAuthority::BoiTairaV1
-            ) && text(platform, "verifier_configuration_path")? != verifier
+            if trust.authority == RuntimeAuthority::BoiTairaV1
+                && text(platform, "verifier_configuration_path")? != verifier
             {
                 return Err(invalid());
             }
@@ -811,11 +761,7 @@ impl Selection {
             // A policy naming an unimplemented or unqualified vendor adapter fails
             // configuration here, before any session or challenge can select it.
             require_qualified_adapters(&enrollment.platform)?;
-            if matches!(
-                trust.authority,
-                RuntimeAuthority::BpngTairaV7 | RuntimeAuthority::BoiTairaV1
-            ) && name == "apple"
-            {
+            if trust.authority == RuntimeAuthority::BoiTairaV1 && name == "apple" {
                 let root = raw(platform, "attestation_root_der_base64", 16_384)?;
                 if BlobV1::of(&root).sha256 != apple_root_pin(&enrollment)? {
                     return Err(invalid());
@@ -864,9 +810,8 @@ impl Selection {
             "checkpointHeight",
             "checkpointContextId",
         ];
-        // BPNG carries no finality-verifier pin: Native verifies finality itself from the
-        // authenticated genesis roster, and Core's finality path reads no such pin. The CBSI
-        // release format keeps its signed field as unread DATA.
+        // Native verifies finality from the authenticated genesis roster.
+        // The CBSI format retains a signed verifier field as provenance only.
         if trust.authority == RuntimeAuthority::CbsiReleaseV1 {
             consensus_fields.push("finalityVerifierSha256");
         }
@@ -888,9 +833,7 @@ impl Selection {
         }
         sha(text(consensus, "signedGenesisSha256")?)?;
         sha(text(consensus, "genesisBlockHash")?)?;
-        if trust.authority == RuntimeAuthority::BpngTairaV7 {
-            bpng::checkpoint(consensus)?;
-        } else if trust.authority == RuntimeAuthority::BoiTairaV1 {
+        if trust.authority == RuntimeAuthority::BoiTairaV1 {
             boi::checkpoint(consensus)?;
         } else {
             sha(text(consensus, "finalityVerifierSha256")?)?;
@@ -939,10 +882,10 @@ impl Selection {
             .map(|genesis| genesis.into_parts().0)
             .map_err(|_| invalid())?;
         // Each independently selected application format owns its exact mode label.
-        // The BPNG v7 renderer signs short labels; CBSI signs protocol tags.
+        // BOI signs short labels and CBSI signs protocol tags.
         let mode = match (trust.authority, epoch.mode.is_permissioned()) {
-            (RuntimeAuthority::BpngTairaV7 | RuntimeAuthority::BoiTairaV1, true) => "permissioned",
-            (RuntimeAuthority::BpngTairaV7 | RuntimeAuthority::BoiTairaV1, false) => "npos",
+            (RuntimeAuthority::BoiTairaV1, true) => "permissioned",
+            (RuntimeAuthority::BoiTairaV1, false) => "npos",
             (_, true) => "iroha3-consensus::permissioned-sumeragi@v1",
             (_, false) => "iroha3-consensus::npos-sumeragi@v1",
         };
@@ -995,7 +938,6 @@ impl Selection {
                 field(app, "asset")?,
                 &["assetAlias", "assetDefinitionId", "scale"],
             )?,
-            RuntimeAuthority::BpngTairaV7 => bpng::asset(app)?,
             RuntimeAuthority::BoiTairaV1 => boi::asset(app)?,
         };
         if AssetDefinitionId::from_str(text(selected_asset, "assetDefinitionId")?)
@@ -1020,20 +962,7 @@ impl Selection {
                 service_release_scope,
                 &apple.1,
             )?,
-            ApplicationBinding::BpngTairaV7 { .. } | ApplicationBinding::Boi { .. } => Vec::new(),
-            ApplicationBinding::ApplicationReleaseV1 { .. } => return Err(invalid()),
-        };
-        let bpng_session = match &application {
-            ApplicationBinding::BpngTairaV7 { .. } => Some(session::bpng_authority(
-                field(runtime, "enrollment_session")?,
-                input.app_manifest,
-                raw(
-                    object(field(runtime, "apple")?)?,
-                    "attestation_root_der_base64",
-                    16_384,
-                )?,
-            )?),
-            ApplicationBinding::CbsiReleaseV1 { .. } | ApplicationBinding::Boi { .. } => None,
+            ApplicationBinding::Boi { .. } => Vec::new(),
             ApplicationBinding::ApplicationReleaseV1 { .. } => return Err(invalid()),
         };
         let boi_sessions = match &application {
@@ -1050,7 +979,6 @@ impl Selection {
         };
         Ok(Self {
             fi_sessions,
-            bpng_session,
             boi_sessions,
             enrollment_certificate,
             application,

@@ -1094,7 +1094,8 @@ Node and `ToriiBrowserClient` limit single-transaction receipts and successful
 status responses to 1 MiB. The built-in Nexus browser transport limits each
 to 64 KiB. All three reject redirected acknowledgements and status responses,
 check the final URL when Fetch provides one, and require `application/json`
-for HTTP 200 status responses. A successful status response carrying
+for HTTP 200 status responses. Status JSON for both HTTP 200 and 404 must
+be UTF-8 without a byte order mark. A successful status response carrying
 `x-iroha-reject-code` is inconsistent and fails the read.
 Cancelling a request stops the local wait.
 The transaction may already have reached Torii.
@@ -1127,7 +1128,10 @@ must match the local hash. A malformed conflict remains
 an HTTP error even when its diagnostic text mentions a duplicate. The
 `submitSignedTransaction` helper follows the same rule with `waitForCommit: true`
 and returns `submission: null` when the duplicate response supplied no new receipt.
-Without a wait, the helper propagates the HTTP error. All three helpers
+Without a wait, the helper propagates the HTTP error. Its optional `signal`
+covers signing checks, submission and polling. Its polling deadline defaults
+to 30 seconds and `timeoutMs: null` disables that deadline. Cancelling after
+dispatch cannot withdraw the transaction from Torii. All three helpers
 snapshot the signed bytes and capture the waiter before submitting when a
 wait is requested. The SDK enforces the polling timeout and caller cancellation
 even if a custom waiter ignores its signal. A delegated
@@ -1142,7 +1146,9 @@ An attempt limit can end a wait before its deadline. Each poll snapshots
 its result before classification. A timeout retains only the last response
 validated within the deadline, even if a custom reader reuses its response
 object. All three clients pass `onStatus` a separate copy. An injected waiter
-can report progress only while its wait is active. When using
+can report progress only while its wait is active. The callback kind must agree
+with the observation for the requested hash and global scope. An absent status
+uses `null` for both the kind and the observation. When using
 `ToriiBrowserClient` directly or through `NexusAppClient`, an explicit
 `timeoutMs: null` disables the polling deadline and `maxAttempts: null`
 disables the attempt limit. With no deadline, only an explicit positive
@@ -1157,7 +1163,12 @@ status payload and `blockHeight`. Use `{ captureRejection: true }` to establish
 an event subscription before submission and attach `rejectionCode` and
 `rejectionReason` to that error. The client requires a direct, readable
 `text/event-stream` response for the requested transaction filter before
-posting the signed bytes. Once state reports rejection, the helper also
+posting the signed bytes. The helper attaches diagnostics only when the wait
+error and its global state payload both identify the submitted transaction as
+rejected. It leaves submission errors and cancellation reasons untouched.
+Event and explorer heights can fill a missing `blockHeight` only when they
+are exact positive 64-bit unsigned integers.
+Once state reports rejection, the helper also
 reads the bounded explorer transaction record, requires the exact requested
 hash and Rejected status, and prefers its full `rejection_reason.message` over
 the generic event text. Subscription failure prevents submission; a missing
@@ -3089,9 +3100,9 @@ if (resolved) {
   console.log(`${resolved.alias} → ${resolved.account_id}`);
 }
 
-const permissioned = await torii.resolveAlias("tidal-river-4160@mibank.paynet", {
+const permissioned = await torii.resolveAlias("merchant@banka.paynet", {
   canonicalAuth: {
-    accountId: "operator-1@mibank.paynet",
+    accountId: "operator-1@banka.paynet",
     privateKey: operatorPrivateKey,
   },
 });
@@ -3118,11 +3129,11 @@ an async signer callback:
 import { buildCanonicalJsonRequest } from "@iroha/iroha-js/canonical-request";
 
 const request = await buildCanonicalJsonRequest({
-  accountId: "operator-1@mibank.paynet",
+  accountId: "operator-1@banka.paynet",
   networkId,
   baseUrl: toriiBaseUrl,
   path: "/v1/aliases/resolve",
-  body: { alias: "tidal-river-4160@mibank.paynet" },
+  body: { alias: "merchant@banka.paynet" },
   sign: ({ messageBase64 }) => signWithWalletKey(messageBase64),
 });
 
@@ -6126,7 +6137,9 @@ and `rejection_code`/`rejection_reason` when rejected), `Block` (`status`, and
 the block rejection variant as `rejection_code`), `Warning`, `Witness`,
 `ProofVerified`/`ProofRejected`, `ProofPruned`, the other data-event kinds
 (`Asset`, `Domain`, ...) and `Time`/`ExecuteTrigger`/`TriggerCompleted`/`Other`
-with a diagnostic `summary` that has no stable format. Integers beyond
+with a diagnostic `summary` that has no stable format. Transaction rejections
+use `ivm_fault` for IVM faults and `anonymous_ballot` for ballot failures.
+An `ivm_fault` event includes the execution details in `fault`. Integers beyond
 `Number.MAX_SAFE_INTEGER` are `bigint`. Torii may add event kinds; the SDK
 delivers unrecognized payloads unchanged, so keep a `default` branch.
 

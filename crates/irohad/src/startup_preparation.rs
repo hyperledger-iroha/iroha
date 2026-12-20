@@ -229,7 +229,7 @@ impl PreparedStartup {
             live_query_store.into_inert_handle()
         } else {
             let (handle, child) = live_query_store.start();
-            supervisor.monitor(child);
+            supervisor.monitor_named("live_queries", child);
             handle
         };
         let telemetry_profile = if emergency_fast {
@@ -754,7 +754,7 @@ impl PreparedStartup {
 // Historical startup has the same configured trust source as current genesis.
 // An independently pinned proposal and its original index-zero signature select
 // the policies. No current-format genesis or caller-provided epoch is synthesized.
-fn authenticate_taira_startup(
+pub(super) fn authenticate_taira_startup(
     config: &Config,
     trust: &ResolvedGenesisTrustAnchor,
     checkpoint: iroha_core::state::upgrade_checkpoint::UpgradeCheckpointV1,

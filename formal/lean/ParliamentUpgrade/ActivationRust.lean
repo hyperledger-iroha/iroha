@@ -54,6 +54,14 @@ def releaseCheck (x : Observations) : Option Bool :=
   | .missing => none
   | .supported => some (nativePass x.native)
 
+/-- Release support alone cannot bypass the ordinary redemption check.
+The check is observed for this successor and its effective height. The
+ledger predicate itself is an input to the activation translation. -/
+theorem release_requires_redemption {x : Observations}
+    (passed : releaseCheck x = some true) : x.native .redemptionTransition = true := by
+  cases h : x.support <;> simp [releaseCheck, h, nativePass] at passed
+  grind
+
 def checks (x : Observations) : Checks :=
   ⟨x.predecessorEncodes, publications x.descriptors, x.resolved,
     encoded x.descriptors && x.capacity && x.transitions && x.migration && x.sccpVerifiers,

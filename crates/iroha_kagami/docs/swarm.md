@@ -15,7 +15,7 @@ kagami docker [OPTIONS] --peers <COUNT> --config-dir <DIR> --image <NAME> --out-
 
 - `-s, --seed <SEED>`: Enables deterministic development mode.
   - This mode generates validator identities from the public seed and requires the three
-    `IROHA_GENESIS_*_FILE` source paths when Compose is evaluated.
+    `IROHA_GENESIS_*_FILE` sources plus one `IROHA_PEER<N>_CONFIG_FILE` per peer when Compose is evaluated.
   - Omit this option for the normal prepared-bundle workflow. There is no implicit random
     identity generation.
 
@@ -165,8 +165,18 @@ checked-in Compose fixtures. It requires source paths at evaluation time:
 export IROHA_GENESIS_PUBLIC_KEY_FILE="$PWD/dev-bundle/genesis.public_key"
 export IROHA_GENESIS_SIGNED_FILE="$PWD/dev-bundle/genesis.signed.nrt"
 export IROHA_GENESIS_EXPECTED_HASH_FILE="$PWD/dev-bundle/genesis.expected_hash"
+export IROHA_PEER0_CONFIG_FILE="$PWD/dev-bundle/peer0.toml"
+export IROHA_PEER1_CONFIG_FILE="$PWD/dev-bundle/peer1.toml"
+export IROHA_PEER2_CONFIG_FILE="$PWD/dev-bundle/peer2.toml"
+export IROHA_PEER3_CONFIG_FILE="$PWD/dev-bundle/peer3.toml"
 docker compose -f ./my-configs/docker-compose.dev.yml up
 ```
+
+Each peer requires an existing single-link, mode-0600 TOML file owned by the
+container daemon UID. Use a prepared bundle without `--seed` when a config
+references a node data directory with its own keys and first-boot token.
+The [Compose check](../../../scripts/check_docker_compose.sh) uses that mode
+to run all four validators.
 
 Those files must have been prepared by the same Kagami revision for the exact
 same seed, peer count, and consensus/profile policy. Port and service-name
