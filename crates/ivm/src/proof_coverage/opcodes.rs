@@ -1,10 +1,10 @@
 //! Admitted ABI V1 opcodes mapped to whole-invocation relation obligations.
 //!
-//! The table names every admitted opcode exactly once. Ordinary library
-//! compilation fails when `wide::is_valid_opcode` and this table disagree, so a
+//! Each profile names every admitted opcode exactly once. Ordinary library
+//! compilation fails when `wide::is_valid_opcode` and its table disagree, so a
 //! newly admitted or retired opcode cannot bypass the proof-relation review.
-//! The trap, helper and tag-surface columns restate the interpreter's fallible
-//! and privacy-tag surface for each opcode; tests re-derive all three from
+//! The C10 trap, helper and tag-surface columns restate the interpreter's fallible
+//! and privacy-tag surface for each C10 opcode. Tests re-derive all three from
 //! `crates/ivm/src/ivm.rs`.
 
 use super::Obligation;
@@ -236,7 +236,7 @@ const RETURN: &[Obligation] = &[
 ];
 /// `HALT`: raw termination or a protected-call trap.
 const HALT: &[Obligation] = &[Fetch, Padding, Gas, Faults];
-/// `SCALL`: dispatch to the syscall relation of the selected 24-bit number.
+/// Dispatch to the syscall relation for the number decoded under the selected profile.
 const HOST_CALL: &[Obligation] = &[
     Fetch,
     TypedValues,
@@ -893,7 +893,7 @@ pub const OPCODES: &[OpcodeEntry; OPCODE_COUNT] = &[
     ),
 ];
 
-/// Return the inventory entry of one admitted opcode.
+/// Return the inventory entry of one admitted C10 opcode.
 #[must_use]
 pub const fn opcode_entry(opcode: u8) -> Option<&'static OpcodeEntry> {
     let mut index = 0;
@@ -922,4 +922,191 @@ const _: () = {
         assert!(wide::is_valid_opcode(opcode) == opcode_entry(opcode).is_some());
         candidate += 1;
     }
+};
+
+/// One admitted baseline instruction. A matching C10 byte does not establish
+/// coverage because the register, operand and control-flow rules differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaselineOpcodeEntry {
+    /// Primary byte in the baseline encoding.
+    pub opcode: u8,
+    /// Constant module in `ivm_abi::baseline::instruction::wide`.
+    pub module: &'static str,
+    /// Canonical constant name in that module.
+    pub name: &'static str,
+    /// Obligations that a baseline invocation relation must discharge.
+    pub obligations: &'static [Obligation],
+    /// Coverage specific to this execution profile.
+    pub coverage: super::CoverageStatus,
+}
+
+use Obligation::{Parallel, Precompile, Vector};
+const VECTOR: &[Obligation] = &[Fetch, TypedValues, Vector, Gas, Faults, PrivateMasking];
+const VECTOR_MEMORY: &[Obligation] = &[
+    Fetch,
+    TypedValues,
+    Initialization,
+    MemoryOrdering,
+    Pointers,
+    Vector,
+    Gas,
+    Faults,
+    PrivateMasking,
+];
+const MARKER: &[Obligation] = &[Fetch, Parallel, Gas, Faults];
+const CRYPTO: &[Obligation] = &[Fetch, TypedValues, Precompile, Gas, Faults, PrivateMasking];
+const CRYPTO_VECTOR: &[Obligation] = &[
+    Fetch,
+    TypedValues,
+    Precompile,
+    Vector,
+    Gas,
+    Faults,
+    PrivateMasking,
+];
+const CRYPTO_MEMORY: &[Obligation] = &[
+    Fetch,
+    TypedValues,
+    Initialization,
+    MemoryOrdering,
+    Pointers,
+    Precompile,
+    Gas,
+    Faults,
+    PrivateMasking,
+];
+const SHA256_BLOCK: &[Obligation] = &[
+    Fetch,
+    TypedValues,
+    Initialization,
+    MemoryOrdering,
+    Pointers,
+    Precompile,
+    Vector,
+    Gas,
+    Faults,
+    PrivateMasking,
+];
+
+macro_rules! baseline {
+    ($($module:ident :: $name:ident => $profile:ident),+ $(,)?) => {
+        &[$(BaselineOpcodeEntry {
+            opcode: ivm_abi::baseline::instruction::wide::$module::$name,
+            module: stringify!($module),
+            name: stringify!($name),
+            obligations: $profile,
+            coverage: super::CoverageStatus::Uncovered,
+        }),+]
+    }
+}
+
+/// All admitted baseline opcodes, ordered by primary byte. Reserved ISO 20022
+/// bytes are rejected by the decoder and excluded by the assertion below.
+pub const BASELINE_OPCODES: &[BaselineOpcodeEntry; 90] = baseline! {
+    arithmetic::ADD => SCALAR,
+    arithmetic::SUB => SCALAR,
+    arithmetic::AND => SCALAR,
+    arithmetic::OR => SCALAR,
+    arithmetic::XOR => SCALAR,
+    arithmetic::SLL => SCALAR,
+    arithmetic::SRL => SCALAR,
+    arithmetic::SRA => SCALAR,
+    arithmetic::SLT => SCALAR,
+    arithmetic::SLTU => SCALAR,
+    arithmetic::CMOV => SCALAR,
+    arithmetic::NOT => SCALAR,
+    arithmetic::NEG => SCALAR,
+    arithmetic::SEQ => SCALAR,
+    arithmetic::SNE => SCALAR,
+    arithmetic::MUL => SCALAR,
+    arithmetic::MULH => SCALAR,
+    arithmetic::MULHU => SCALAR,
+    arithmetic::MULHSU => SCALAR,
+    arithmetic::DIV => SCALAR,
+    arithmetic::DIVU => SCALAR,
+    arithmetic::REM => SCALAR,
+    arithmetic::REMU => SCALAR,
+    arithmetic::ROTL => SCALAR,
+    arithmetic::ROTR => SCALAR,
+    arithmetic::POPCNT => SCALAR,
+    arithmetic::CLZ => SCALAR,
+    arithmetic::CTZ => SCALAR,
+    arithmetic::ISQRT => SCALAR,
+    arithmetic::MIN => SCALAR,
+    arithmetic::MAX => SCALAR,
+    arithmetic::ADDI => SCALAR,
+    arithmetic::ANDI => SCALAR,
+    arithmetic::ORI => SCALAR,
+    arithmetic::XORI => SCALAR,
+    arithmetic::CMOVI => SCALAR,
+    arithmetic::ROTL_IMM => SCALAR,
+    arithmetic::ROTR_IMM => SCALAR,
+    arithmetic::ABS => SCALAR,
+    arithmetic::DIV_CEIL => SCALAR,
+    arithmetic::GCD => SCALAR,
+    arithmetic::MEAN => SCALAR,
+    memory::LOAD64 => MEMORY,
+    memory::STORE64 => MEMORY,
+    memory::LOAD128 => VECTOR_MEMORY,
+    memory::STORE128 => VECTOR_MEMORY,
+    memory::LDLIT => POINTER_LITERAL,
+    memory::LDI64 => SCALAR_LITERAL,
+    control::BEQ => BRANCH,
+    control::BNE => BRANCH,
+    control::BLT => BRANCH,
+    control::BGE => BRANCH,
+    control::BLTU => BRANCH,
+    control::BGEU => BRANCH,
+    control::JAL => CALL,
+    control::JR => BRANCH,
+    control::JALR => RETURN,
+    control::HALT => HALT,
+    control::JMP => JUMP,
+    control::JALS => CALL,
+    system::SCALL => HOST_CALL,
+    system::GETGAS => SCALAR,
+    system::SYSTEM => HOST_CALL,
+    crypto::VADD32 => VECTOR,
+    crypto::VADD64 => VECTOR,
+    crypto::VAND => VECTOR,
+    crypto::VXOR => VECTOR,
+    crypto::VOR => VECTOR,
+    crypto::VROT32 => VECTOR,
+    crypto::SETVL => VECTOR,
+    crypto::PARBEGIN => MARKER,
+    crypto::PAREND => MARKER,
+    crypto::SHA256BLOCK => SHA256_BLOCK,
+    crypto::SHA3BLOCK => CRYPTO_MEMORY,
+    crypto::POSEIDON2 => CRYPTO,
+    crypto::POSEIDON6 => CRYPTO,
+    crypto::AESENC => CRYPTO_VECTOR,
+    crypto::AESDEC => CRYPTO_VECTOR,
+    crypto::BLAKE2S => CRYPTO_MEMORY,
+    crypto::ED25519VERIFY => CRYPTO_MEMORY,
+    crypto::ED25519BATCHVERIFY => CRYPTO_MEMORY,
+    crypto::ECDSAVERIFY => CRYPTO_MEMORY,
+    crypto::DILITHIUMVERIFY => CRYPTO_MEMORY,
+    zk::ASSERT => SCALAR,
+    zk::ASSERT_EQ => SCALAR,
+    zk::FADD => SCALAR,
+    zk::FSUB => SCALAR,
+    zk::FMUL => SCALAR,
+    zk::FINV => SCALAR,
+    zk::ASSERT_RANGE => SCALAR,
+};
+
+// Equality in byte order enforces both directions and rules out duplicates.
+const _: () = {
+    let mut index = 0;
+    let mut candidate = 0_u16;
+    while candidate < 256 {
+        let opcode = candidate as u8;
+        if ivm_abi::baseline::instruction::wide::is_valid_opcode(opcode) {
+            assert!(index < BASELINE_OPCODES.len());
+            assert!(BASELINE_OPCODES[index].opcode == opcode);
+            index += 1;
+        }
+        candidate += 1;
+    }
+    assert!(index == BASELINE_OPCODES.len());
 };

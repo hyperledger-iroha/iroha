@@ -70,6 +70,28 @@ struct VerifiedPeerFinality {
     verified: BTreeMap<u64, VerifiedSumeragiBlock>,
 }
 
+// The catalog runs after the first mandatory pulse and all three paid phases.
+// Charge the whole proof chain from signed genesis to the native journal limit.
+pub(super) fn check_catalog_height(height: u64) -> Result<()> {
+    let limit = u64::try_from(FIXTURE_FINALITY_BLOCKS)?;
+    ensure!(
+        (1..=limit).contains(&height),
+        "catalog finality height {height} outside the bounded signed history 1..={limit}"
+    );
+    Ok(())
+}
+
+#[test]
+fn catalog_finality_requires_a_bounded_genesis_prefix() -> Result<()> {
+    let limit = u64::try_from(FIXTURE_FINALITY_BLOCKS)?;
+    assert!(check_catalog_height(0).is_err());
+    check_catalog_height(1)?;
+    check_catalog_height(limit)?;
+    assert!(check_catalog_height(limit + 1).is_err());
+    assert!(check_catalog_height(u64::MAX).is_err());
+    Ok(())
+}
+
 impl FixtureFinality {
     fn validate_fixture_roster(&self, proof: &SumeragiFinalityProof) -> Result<()> {
         ensure!(
@@ -86,10 +108,7 @@ impl FixtureFinality {
         height: u64,
         expected_block_hash: HashOf<BlockHeader>,
     ) -> Result<VerifiedSumeragiBlock> {
-        ensure!(
-            (1..=128).contains(&height),
-            "catalog fixture exceeded its bounded finality history"
-        );
+        check_catalog_height(height)?;
         let cache = self
             .peers
             .get(peer)

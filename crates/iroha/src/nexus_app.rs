@@ -1034,11 +1034,28 @@ mod tests {
         }
     }
     #[test]
-    fn nexus_app_rejects_quote_that_changes_signature_bound_gas_selection() {
+    fn nexus_app_standalone_draft_requires_a_signing_key_before_quoting() {
         let key_pair = checked_ed25519_keypair();
         let account = AccountId::new(key_pair.public_key().clone());
         let client = NexusAppClient::new(
             NexusAppConfig::new("test-chain".into(), test_network_id()),
+            UnsupportedConnectTransport,
+            MismatchedQuoteSubmitter,
+        );
+        let error = client
+            .build_transfer_draft(sample_input(account))
+            .expect_err("a committed account ID alone cannot supply a signing key");
+        assert!(matches!(error, NexusAppError::MissingSigningPublicKey));
+    }
+    #[test]
+    fn nexus_app_rejects_quote_that_changes_signature_bound_gas_selection() {
+        let key_pair = checked_ed25519_keypair();
+        let account = AccountId::new(key_pair.public_key().clone());
+        let client = NexusAppClient::new(
+            NexusAppConfig {
+                signing_public_key: Some(key_pair.public_key().clone()),
+                ..NexusAppConfig::new("test-chain".into(), test_network_id())
+            },
             UnsupportedConnectTransport,
             MismatchedQuoteSubmitter,
         );
@@ -1053,6 +1070,7 @@ mod tests {
         let account = AccountId::new(key_pair.public_key().clone());
         let config = NexusAppConfig {
             authority: Some(account.clone()),
+            signing_public_key: Some(key_pair.public_key().clone()),
             ..NexusAppConfig::new("test-chain".into(), test_network_id())
         };
         let bootstrap_client = NexusAppClient::new(
@@ -1091,7 +1109,10 @@ mod tests {
             ..NexusAppConfig::new("test-chain".into(), test_network_id())
         };
         let draft = NexusAppClient::new(
-            config.clone(),
+            NexusAppConfig {
+                signing_public_key: Some(key_pair.public_key().clone()),
+                ..config.clone()
+            },
             UnsupportedConnectTransport,
             FakeSubmitter::default(),
         )
@@ -1320,6 +1341,7 @@ mod tests {
             let client = NexusAppClient::new(
                 NexusAppConfig {
                     authority: Some(account.clone()),
+                    signing_public_key: Some(key.public_key().clone()),
                     ..NexusAppConfig::new("test-chain".into(), test_network_id())
                 },
                 UnsupportedConnectTransport,
@@ -1390,6 +1412,7 @@ mod tests {
         let client = NexusAppClient::new(
             NexusAppConfig {
                 authority: Some(account.clone()),
+                signing_public_key: Some(key_pair.public_key().clone()),
                 ..NexusAppConfig::new("test-chain".into(), test_network_id())
             },
             UnsupportedConnectTransport,
@@ -1418,6 +1441,7 @@ mod tests {
         let client = NexusAppClient::new(
             NexusAppConfig {
                 authority: Some(account.clone()),
+                signing_public_key: Some(key_pair.public_key().clone()),
                 ..NexusAppConfig::new("test-chain".into(), test_network_id())
             },
             UnsupportedConnectTransport,
@@ -1464,6 +1488,7 @@ mod tests {
             let client = NexusAppClient::new(
                 NexusAppConfig {
                     authority: Some(account.clone()),
+                    signing_public_key: Some(key_pair.public_key().clone()),
                     ..NexusAppConfig::new("test-chain".into(), test_network_id())
                 },
                 UnsupportedConnectTransport,
@@ -1496,6 +1521,7 @@ mod tests {
         let client = NexusAppClient::new(
             NexusAppConfig {
                 authority: Some(account.clone()),
+                signing_public_key: Some(key_pair.public_key().clone()),
                 ..NexusAppConfig::new("test-chain".into(), test_network_id())
             },
             UnsupportedConnectTransport,
@@ -1520,6 +1546,7 @@ mod tests {
         let account = AccountId::new(key_pair.public_key().clone());
         let config = NexusAppConfig {
             authority: Some(account.clone()),
+            signing_public_key: Some(key_pair.public_key().clone()),
             ..NexusAppConfig::new("test-chain".into(), test_network_id())
         };
         for (error, expected_code) in [

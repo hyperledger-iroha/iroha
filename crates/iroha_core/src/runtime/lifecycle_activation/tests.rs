@@ -53,13 +53,15 @@ fn approved_record(
     )
     .unwrap();
     drop(view);
+    // The genesis builder timestamps its transactions before the certified block.
+    let approved_ms = chain.committed(1).block_time_ms();
     let mut record = ChangeSetRecordV1 {
         support_window_blocks,
         change_set: change.clone(),
         status: ChangeSetStatusV1::Scheduled,
-        proposed_ms: 1_000,
+        proposed_ms: approved_ms,
         approved_height: 1,
-        approved_ms: 1_000,
+        approved_ms,
         notice,
         attestations: Vec::new(),
     };
@@ -170,8 +172,10 @@ fn delayed_lifecycle_lineage_and_fingerprint_survive_certified_replay() {
         first_id > second_id,
         "the scheduled order must override identity order"
     );
+    let start_ms = first.approved_ms;
     let seed = |chain: &CertifiedTestChain| {
-        chain.setup_world_at(1_001, |tx| {
+        assert_eq!(chain.committed(1).block_time_ms(), start_ms);
+        chain.setup_world_at(start_ms + 1, |tx| {
             tx.world.runtime_change_sets.insert(first_id, first.clone());
             tx.world
                 .runtime_change_sets
@@ -179,8 +183,10 @@ fn delayed_lifecycle_lineage_and_fingerprint_survive_certified_replay() {
         });
     };
     seed(&chain);
-    chain.commit_at(1_002, vec![]);
-    chain.commit_at(1_003, vec![]);
+    chain.commit_at(start_ms + 2, vec![]);
+    chain.commit_at(start_ms + 3, vec![]);
+    assert_eq!(chain.committed(3).block_time_ms(), start_ms + 3);
+    assert!(!first.notice_elapsed(chain.committed(3).block_time_ms()));
     {
         let view = chain.state().view();
         assert_eq!(
@@ -193,7 +199,9 @@ fn delayed_lifecycle_lineage_and_fingerprint_survive_certified_replay() {
         );
         assert!(!view.lifecycle_activation_policy().unwrap().active);
     }
-    chain.commit_at(1_004, vec![]);
+    chain.commit_at(start_ms + 4, vec![]);
+    assert_eq!(chain.committed(4).block_time_ms(), start_ms + 4);
+    assert!(first.notice_elapsed(chain.committed(4).block_time_ms()));
     let expected = CommittedLifecyclePolicy {
         selection: second.change_set.successor,
         active: true,
@@ -216,7 +224,7 @@ fn delayed_lifecycle_lineage_and_fingerprint_survive_certified_replay() {
         );
     };
     check(&chain);
-    chain.commit_at(1_005, vec![]);
+    chain.commit_at(start_ms + 5, vec![]);
     let mut replay = start();
     seed(&replay);
     replay.replay_from(&chain).unwrap();
@@ -231,7 +239,7 @@ fn delayed_lifecycle_lineage_and_fingerprint_survive_certified_replay() {
             "inconsistent committed runtime activation provenance",
         ),
     ] {
-        chain.setup_world_at(1_006, |tx| {
+        chain.setup_world_at(start_ms + 6, |tx| {
             for key in [first_id, second_id] {
                 let mut record = tx.world.runtime_change_sets.get(&key).unwrap().clone();
                 record.status = ChangeSetStatusV1::Activated(if key == id { 5 } else { 4 });

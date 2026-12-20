@@ -42,6 +42,10 @@ use crate::status_poll;
 mod concurrent_gateways;
 #[path = "native_payment_network/full_return.rs"]
 mod full_return;
+#[path = "support/paid_notification.rs"]
+mod notification;
+#[path = "native_payment_network/push.rs"]
+mod push;
 #[path = "native_payment_network/rejected_payment.rs"]
 mod rejected_payment;
 #[cfg(unix)]
@@ -255,8 +259,13 @@ fn native_payment_genesis_authenticates_exact_preexecuted_signed_root() -> Resul
 fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip() -> Result<()> {
     let payer = AccountId::new(key(0x76).public_key().clone());
     let recipient = AccountId::new(key(0x77).public_key().clone());
+    let (recipe, listener) = notification::configure(builder(&payer, &recipient))?;
     let (network, rt) = sandbox::start_network_blocking_or_skip(
-        builder(&payer, &recipient),
+        // Hold the first payment request until shutdown cancels dispatch.
+        // The normal worker persists the job before it contacts the provider.
+        recipe.with_config_layer(|layer| {
+            layer.write(["torii", "push", "request_timeout_ms"], 300_000_i64);
+        }),
         stringify!(paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip),
     )?
     .ok_or_else(|| eyre!("required four-process native payment acceptance cannot skip startup"))?;
@@ -275,7 +284,27 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         })?;
         let (genesis_wire, selected_pins) = pins(&network)?;
         let gateway = network.validators()[0].client_for(&payer, key(0x76).private_key().clone());
-        let initial_height = rt.block_on(gateway.client().status().get())?.blocks;
+        // A busy diagnostic read must not repeat enrollment, submission or restart.
+        let height = |client: &iroha::blocking::Client| -> Result<u64> {
+            let api = client.client();
+            Ok(rt
+                .block_on(status_poll::read_once(
+                    api.torii_request_timeout(),
+                    || async { api.status().get().await.map_err(Into::into) },
+                ))?
+                .blocks)
+        };
+        let initial_height = height(&gateway)?;
+        ensure!(initial_height == 1, "the first payment must follow genesis");
+        let push_root = notification::register(
+            &network.validators()[2],
+            &rt,
+            &network.genesis().0.header(),
+            std::time::Instant::now() + Duration::from_secs(60),
+            &recipient,
+            &key(0x77),
+        )?;
+        let listener = rt.block_on(async { tokio::net::TcpListener::from_std(listener) })?;
         let request = NativePaymentRequest::new(
             SettleAtomic::new(
                 network.network_id(),
@@ -331,6 +360,9 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         ensure!(fee.fee_asset_id == fee_asset());
         rt.block_on(network.ensure_blocks(final_height))?;
         rt.block_on(wait_for_applied_height(&network, final_height))?;
+        let mut provider =
+            push::Provider::new(&network, push_root, listener, &recipient, &settled.receipt)?;
+        let unacknowledged = rt.block_on(provider.accept_payment())?;
         let original_hash = settled.receipt.transaction_hash();
         let original_settlement = settled.receipt.settlement().clone();
         let destination = AssetId::of(principal(), recipient.clone());
@@ -355,6 +387,8 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         // Persisted completion and inbox bytes grant no verification status. Stop every node,
         // replay the same stores, and refetch the original proof through a different gateway.
         rt.block_on(network.shutdown());
+        drop(unacknowledged);
+        let pending = provider.stopped(&network)?;
         rt.block_on(network.start_all())?;
         rt.block_on(network.ensure_blocks(final_height))?;
         rt.block_on(wait_for_applied_height(&network, final_height))?;
@@ -384,6 +418,7 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
             recovered.transaction_hash() == original_hash
                 && recovered.settlement() == &original_settlement
         );
+        provider.acknowledge(&rt, &pending, &recipient, &recovered)?;
         let inbox = PaymentInbox::new(Arc::new(FileWorkflowStorage::open_or_create(
             root.join("bank"),
         )?))?;
@@ -422,7 +457,7 @@ fn paid_payment_and_bank_credit_resume_after_all_validators_restart_at_final_tip
         for peer in network.validators() {
             let client = peer.client();
             ensure!(
-                rt.block_on(client.client().status().get())?.blocks == final_height,
+                height(&client)? == final_height,
                 "receipt delivery or recovery produced unrelated traffic"
             );
             let payer_asset = client

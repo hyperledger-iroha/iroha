@@ -60,11 +60,12 @@ fn install_trigger_contract(
         DataSpaceId::UNIVERSAL,
     )
     .expect("derive trigger contract address");
-    Register::account(iroha_data_model::account::NewAccount::new(
-        contract_address.subject_id(),
-    ))
-    .execute(authority, state_transaction)
-    .expect("register trigger contract subject");
+    crate::smartcontracts::isi::domain::isi::create_contract_subject(
+        authority,
+        state_transaction,
+        &contract_address,
+    )
+    .expect("create the trigger subject through the contract lifecycle");
     let deployment_permission: Permission =
         iroha_executor_data_model::permission::smart_contract::CanManageSmartContractCode.into();
     Grant::account_permission(deployment_permission, authority.clone())

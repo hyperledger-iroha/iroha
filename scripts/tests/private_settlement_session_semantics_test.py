@@ -7,6 +7,7 @@ from __future__ import annotations
 
 
 import copy
+import math
 import sys
 from pathlib import Path
 from unittest import mock
@@ -36,7 +37,7 @@ class SemanticControls(unittest.TestCase):
                 'primary_payment_count': self.request['participants'],
                 'monetary_movement_count': self.request['participants']+1,
                 'successful_leg_applications': self.request['participants'],
-                'stages_ms': {stage: (10 if stage == 'end_to_end' else 1.25)
+                'stages_ms': {stage: {'end_to_end': 10, 'restricted_upload_availability': 4}.get(stage, 1.25)
                               for stage in semantics.runner.benchmark_report.REQUIRED_PRIVATE_STAGES},
                 'proof_bytes': 100, 'receipt_bytes': 200, 'storage_growth_bytes': 300,
                 'finalized_receipt_observed': True, 'each_leg_applied_exactly_once': True,
@@ -59,7 +60,21 @@ class SemanticControls(unittest.TestCase):
                                        control.canonical({'fixture_only': True}))
         return {'reference': ref, 'execution': receipt, 'result': self.vector}
 
-    def drive(self):
+    @staticmethod
+    def synthetic_window(*, wallet_window_ns=100_999_999, handshake_ns=100_999_999):
+        # Absolute monotonic times need not have a common origin with Rust.
+        # Subtract the integer timestamps before converting to milliseconds.
+        start_ns = 10**17
+        boundaries = {'ready_received_ns': start_ns, 'baseline_published_ns': start_ns,
+                      'begin_written_ns': start_ns + 1,
+                      'finished_received_ns': start_ns + wallet_window_ns,
+                      'packet_end_returned_ns': start_ns + wallet_window_ns,
+                      'resources_finished_ns': start_ns + handshake_ns}
+        return ({'cpu_time_ns': 1_000_000, 'sampled_peak_rss_bytes': 4096},
+                {'window_ip_bytes': 125, 'counting_unit': 'ipv4_packet_bytes_including_ip_tcp_headers'},
+                boundaries)
+
+    def drive(self, **timing):
         raw, ref = self.terminal()
         window = self.records.publish(self.row['output_directory']+'/measurement-window.json',
                                       control.canonical({'fixture_only': True}))
@@ -67,9 +82,7 @@ class SemanticControls(unittest.TestCase):
         self.stack = []
         for patch in (mock.patch.object(economics, 'prepare_verification', return_value=self.fixture.bound),
                       mock.patch.object(economics, 'NativeVectorInvocation'),
-                      mock.patch.object(self.owner, '_window', return_value=(
-                          {'cpu_time_ns': 1_000_000, 'sampled_peak_rss_bytes': 4096},
-                          {'window_ip_bytes': 125, 'counting_unit': 'ipv4_packet_bytes_including_ip_tcp_headers'}))):
+                      mock.patch.object(self.owner, '_window', return_value=self.synthetic_window(**timing))):
             self.stack.append(patch.start()); self.addCleanup(patch.stop)
         self.stack[1].return_value.finish.return_value = verified
         refs = self.owner.materialize_terminal(raw, self.request_raw, native_ref=ref, measurement_window=window,
@@ -107,6 +120,22 @@ class SemanticControls(unittest.TestCase):
             with self.assertRaises(control.SessionProtocolError):
                 semantics.native_payload(changed, self.request, self.ready, self.vector)
 
+    def test_private_stage_windows_allow_observer_overlap_but_reject_impossible_clocks(self):
+        # Durable phases account for 6.25 ms of 10. The other 3.75 ms precede
+        # durable availability, which the 4 ms independent upload observation covers.
+        stages = self.result['payload']['stages_ms']
+        stages.update(auditor_response=4, committee_verification=4)
+        semantics.native_payload(self.result, self.request, self.ready, self.vector)
+        for field, invalid in (('prepare', 6), ('proof_generation', 8),
+                               ('restricted_upload_availability', 3), ('restricted_upload_availability', 9),
+                               ('committee_verification', 7), ('auditor_response', 7),
+                               ('global_finality', 0)):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(self.result)
+                changed['payload']['stages_ms'][field] = invalid
+                with self.assertRaises(control.SessionProtocolError):
+                    semantics.native_payload(changed, self.request, self.ready, self.vector)
+
     def test_transparent_profile_requires_zero_proof_and_same_reimbursement(self):
         request = copy.deepcopy(self.request); request['payload']['profile'] = 'transparent_control'
         result = copy.deepcopy(self.result)
@@ -114,6 +143,47 @@ class SemanticControls(unittest.TestCase):
         semantics.native_payload(result, request, self.ready, self.vector)
         result['payload']['monetary_movement_count'] -= 1
         with self.assertRaises(control.SessionProtocolError): semantics.native_payload(result, request, self.ready, self.vector)
+
+    def test_transparent_profile_requires_positive_finality(self):
+        request = copy.deepcopy(self.request)
+        request['payload']['profile'] = 'transparent_control'
+        self.result['payload'].update(proof_bytes=0, stages_ms={'global_finality': 0, 'end_to_end': 2})
+        with self.assertRaisesRegex(control.SessionProtocolError, 'positive duration'):
+            semantics.native_payload(self.result, request, self.ready, self.vector)
+
+    def test_wallet_duration_can_use_the_workers_last_fractional_millisecond(self):
+        # Rust floors the enclosing duration to 100 ms. The measured wallet
+        # interval can still end one nanosecond short of 101 ms.
+        self.result['payload']['stages_ms'].update(end_to_end=100.999999, proof_generation=92)
+        bound, window, sample = self.drive()
+        self.owner.validate_acceptance(bound, self.row, window)
+        self.assertEqual(sample['stages_ms']['end_to_end'], 100.999999)
+
+    def test_wallet_duration_rejects_the_next_whole_worker_millisecond(self):
+        self.result['payload']['stages_ms'].update(end_to_end=101, proof_generation=92)
+        with self.assertRaisesRegex(control.SessionProtocolError, 'worker duration'):
+            self.drive()
+        self.assertFalse(self.owner.completed)
+
+    def test_wallet_can_start_before_the_adapter_records_its_begin_write(self):
+        self.result['payload']['stages_ms']['end_to_end'] = 10 + 8 * math.ulp(10.0)
+        bound, window, _ = self.drive(wallet_window_ns=10_000_000)
+        self.owner.validate_acceptance(bound, self.row, window)
+
+    def test_adapter_rounding_allowance_stops_at_eight_units_in_the_last_place(self):
+        self.result['payload']['stages_ms']['end_to_end'] = 10 + 9 * math.ulp(10.0)
+        with self.assertRaisesRegex(control.SessionProtocolError, 'adapter measurement interval'):
+            self.drive(wallet_window_ns=10_000_000)
+
+    def test_wallet_cannot_outlast_the_observed_measurement_interval(self):
+        with self.assertRaisesRegex(control.SessionProtocolError, 'adapter measurement interval'):
+            self.drive(wallet_window_ns=9_999_999)
+        self.assertFalse(self.owner.completed)
+
+    def test_handshake_cannot_outlast_the_enclosing_worker(self):
+        with self.assertRaisesRegex(control.SessionProtocolError, 'handshake exceeds'):
+            self.drive(wallet_window_ns=10_000_000, handshake_ns=101_000_000)
+        self.assertFalse(self.owner.completed)
 
     def test_failed_attempt_publishes_no_response_or_invented_exit(self):
         raw, ref = self.terminal({'kind': 'failed', 'stage': 'benchmark_worker', 'reason': 'execution_error'})

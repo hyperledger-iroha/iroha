@@ -209,7 +209,8 @@ impl HostDevice {
         private_dir(&root.join("custody"));
         Self {
             root: root.to_path_buf(),
-            platform: FakePlatformV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, seed),
+            platform: FakePlatformV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, seed)
+                .with_irreversible_send_model(),
         }
     }
     fn provider(
@@ -286,7 +287,8 @@ impl HostDevice {
         let keys: Vec<([u8; 32], [u8; 32])> =
             decode(&iroha_fs::read_private(root.join("simulator-key.norito"), 1024).unwrap());
         assert_eq!(keys.len(), 1);
-        let platform = FakePlatformV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 0);
+        let platform = FakePlatformV1::new(KagemushaWalletAnchorPolicyV1::NotRequired, 0)
+            .with_irreversible_send_model();
         platform.with(|state| {
             for (slot, key) in keys {
                 let key = p256::ecdsa::SigningKey::from_slice(&key).unwrap();

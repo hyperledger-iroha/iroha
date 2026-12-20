@@ -5,7 +5,7 @@
 //! transcript and fixed four-validator, exact-three-signer quorum rules.
 
 use iroha_crypto::{Algorithm, Hash, Signature};
-#[cfg(test)]
+#[cfg(any(test, feature = "iroha-core-tests"))]
 use iroha_data_model::nexus::PRIVATE_SETTLEMENT_BLS_BYTES_V1;
 use iroha_data_model::{
     consensus::ConsensusKeyRole,
@@ -20,7 +20,7 @@ use iroha_data_model::{
     sumeragi_lanes::{SumeragiLaneRecord, SumeragiLaneState},
 };
 use iroha_model_base::peer::PeerId;
-#[cfg(test)]
+#[cfg(any(test, feature = "iroha-core-tests"))]
 use std::collections::BTreeMap;
 use thiserror::Error;
 
@@ -64,7 +64,7 @@ pub fn private_settlement_prepared_bundle_digest_v1(
     .map_err(|_| PrivateSettlementProtocolErrorV1::CanonicalEncoding)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "iroha-core-tests"))]
 /// Construct the canonical, self-digesting complete all-Prepare barrier.
 pub fn private_settlement_prepare_barrier_v1(
     manifest: AtomicPrivateSettlementV1,
@@ -348,7 +348,7 @@ pub fn private_settlement_phase_body_v1(
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "iroha-core-tests"))]
 /// Aggregate valid votes into an exact-three-of-four phase certificate.
 #[expect(
     clippy::large_types_passed_by_value,

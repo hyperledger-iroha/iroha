@@ -78,7 +78,7 @@ fn stop() -> usize {
 
 #[test]
 fn read_rows_reserve_before_allocating_and_free_before_original_and_retention_refunds() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock();
     let _observation = Observation;
     let row = std::mem::size_of::<ivm::AccessRange>();
     let budget = AllocationBudget::new(256 * 1024 * 1024);

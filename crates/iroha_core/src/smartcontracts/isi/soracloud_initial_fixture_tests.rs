@@ -236,6 +236,9 @@ fn initial_soracloud_business_world(
         let mut block = seed_state.block(header);
         let mut transaction = block.transaction();
         seed_domain_name_lease_tx(&mut transaction, &SAMPLE_GENESIS_ACCOUNT_ID, &wonderland);
+        // Initial-executor fixtures invoke the handlers directly, without the
+        // controller write normally supplied by the reporter's first transaction.
+        record_signer(&mut transaction, &ALICE_KEYPAIR);
         insert_active_public_lane_validator(&mut transaction, ALICE_ID.clone(), 1_000);
         assert!(transaction.world.parameters().crypto_policy().is_none());
         assert!(require_soracloud_permission(&ALICE_ID, &transaction).is_err());

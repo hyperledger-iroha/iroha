@@ -112,13 +112,7 @@ class RegisteredScopeIntegrationTests(unittest.TestCase):
             group_utility_sha256='c'*64,listener_utility_sha256='d'*64,
             packet_utility={key:value for key,value in f.observed_packet_utility.items() if key in ('path','sha256')})
         self.callback=replay.samples.RetainedSampleReplay(**arguments)
-        def add_actual_start_fields(name,value):
-            if name=='session_start':value['started_ns']=100_000_000
-            if name=='worker_start':value['started_ns']=100_000_001
-            if name=='durable':
-                value.update(ordinal=int(Path(f.output).name.split('-')[0]),
-                    session_started=f.records.locate(f.prefix+'/started.json'),preceding_acceptance=None)
-        f.make_evidence(add_actual_start_fields)
+        f.make_evidence()
         records=f.records;ref=records.locate;identity=f.identity;prefix=f.prefix
         started=ref(prefix+'/started.json');chains={}
         for channel,endpoints in control.CHANNEL_ENDPOINTS.items():

@@ -9,10 +9,10 @@
 use norito::json::{Map, Value};
 
 use super::{
-    COMPLETE_RELATION, COMPONENTS, Citation, CompletionInputs, DEFAULT_SYSCALL_EXCLUSIONS,
-    FAULT_CODE_COVERAGE, HOST_PRIVATE_SYSCALLS, INVENTORY_SCHEMA, INVOCATION_OBLIGATIONS,
-    NUMERIC_FAULTS, NumericFaultEntry, OPCODES, OPEN_SEMANTICS, Obligation, POINTER_ABI_FAULTS,
-    PRIVACY_HELPERS, PRODUCTION_ADMISSION, PointerAbiFaultEntry, RUN_PHASES,
+    BASELINE_OPCODES, COMPLETE_RELATION, COMPONENTS, Citation, CompletionInputs,
+    DEFAULT_SYSCALL_EXCLUSIONS, FAULT_CODE_COVERAGE, HOST_PRIVATE_SYSCALLS, INVENTORY_SCHEMA,
+    INVOCATION_OBLIGATIONS, NUMERIC_FAULTS, NumericFaultEntry, OPCODES, OPEN_SEMANTICS, Obligation,
+    POINTER_ABI_FAULTS, PRIVACY_HELPERS, PRODUCTION_ADMISSION, PointerAbiFaultEntry, RUN_PHASES,
     SYSCALL_PRIVACY_FUNCTIONS, SYSCALLS, SyscallRelation, TAG_ACCESSORS, TRAP_KINDS, TrapOrigin,
     VM_ERROR_PRODUCER_EXCLUSIONS, VM_ERROR_PRODUCER_SCOPE, VM_ERRORS, completion_blockers,
     components_for_opcode, components_for_trap, opcode_coverage, summary, trap_coverage,
@@ -57,6 +57,11 @@ fn compact(value: &Value) -> String {
 fn summary_value() -> Value {
     let counts = summary();
     object([
+        ("baseline_opcodes", Value::from(counts.baseline_opcodes)),
+        (
+            "baseline_opcodes_complete",
+            Value::from(counts.baseline_opcodes_complete),
+        ),
         ("components", Value::from(counts.components)),
         ("numeric_faults", Value::from(counts.numeric_faults)),
         (
@@ -173,6 +178,22 @@ fn component_rows() -> Vec<Value> {
                     "traps",
                     strings(entry.traps.iter().map(|kind| trap_kind_name(*kind))),
                 ),
+            ])
+        })
+        .collect()
+}
+
+fn baseline_opcode_rows() -> Vec<Value> {
+    BASELINE_OPCODES
+        .iter()
+        .map(|entry| {
+            object([
+                ("coverage", Value::from(entry.coverage.id())),
+                ("hex", Value::from(format!("0x{:02X}", entry.opcode))),
+                ("module", Value::from(entry.module)),
+                ("name", Value::from(entry.name)),
+                ("obligations", obligations(entry.obligations)),
+                ("opcode", Value::from(u64::from(entry.opcode))),
             ])
         })
         .collect()
@@ -490,6 +511,7 @@ pub fn render_inventory_json() -> String {
             "privacy_tag_surface",
             Section::Scalar(privacy_tag_surface_value()),
         ),
+        ("baseline_opcodes", Section::Rows(baseline_opcode_rows())),
         ("opcodes", Section::Rows(opcode_rows())),
         ("syscall_relations", Section::Rows(relation_rows())),
         ("syscalls", Section::Rows(syscall_rows())),

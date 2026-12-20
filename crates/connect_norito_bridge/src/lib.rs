@@ -8592,9 +8592,9 @@ mod accel_tests {
         };
         let key = fixture_key_pair(81);
         let (_, ed25519) = key.public_key().to_bytes();
-        assert_eq!(admit(0x01, &ed25519), (0, None));
+        assert_eq!(admit(0x01, ed25519), (0, None));
         assert_eq!(
-            admit(0xFF, &ed25519),
+            admit(0xFF, ed25519),
             (ERR_ACCOUNT_ADDRESS, Some("ERR_UNKNOWN_CURVE".to_owned()))
         );
         assert_eq!(

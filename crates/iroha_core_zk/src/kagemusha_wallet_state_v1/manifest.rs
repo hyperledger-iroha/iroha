@@ -110,6 +110,50 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         )?;
         Ok((digest, selected.manifest))
     }
+    // These reads cannot synchronize an unindexed tail or publish a replacement.
+    // Select the checkpoint inherited by the exact Pending successor, then bracket
+    // the bounded original reads with both the checkpoint and the full marker.
+    pub(super) fn read_pending_predecessor<T>(
+        &mut self,
+        status: &SlotStatus,
+        mismatch: &'static str,
+        changed: &'static str,
+        read: impl FnOnce(&mut Self, &Manifest) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let SlotStatus::Pending(marker) = status else {
+            return Err(Error::OperationConflict);
+        };
+        let KagemushaWalletMarkerStateV1::Head {
+            sequence,
+            predecessor_capsule_digest,
+            ..
+        } = marker.marker().state
+        else {
+            return Err(Error::NoHead);
+        };
+        if sequence == 0 {
+            return Err(Error::Pending);
+        }
+        let (root, manifest) = self.manifest()?;
+        if marker.archive_checkpoint() != root
+            || manifest.indexed.and_then(|n| n.checked_add(1)) != Some(sequence)
+            || manifest.capsule != predecessor_capsule_digest
+        {
+            return Err(Error::WitnessLost(mismatch));
+        }
+        // A definitive rejection can be as stale as a replay. Leave Pending and
+        // unfinished local reads intact without attempting another custody read.
+        let outcome = read(self, &manifest);
+        if matches!(
+            &outcome,
+            Ok(_) | Err(Error::Invalid(_) | Error::OperationConflict | Error::Proof(_))
+        ) && (self.manifest()?.0 != root || self.status()? != *status)
+        {
+            return Err(Error::WitnessLost(changed));
+        }
+        outcome
+    }
+
     pub(super) fn publish_manifest(
         &mut self,
         expected: [u8; 32],
@@ -129,14 +173,37 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         }
         Ok(expected_digest)
     }
-    // Canonical output supplies only an untrusted sequence locator. The selected
-    // StepEntry's exact completion hash authenticates h, signed d and every output byte,
-    // including after intentional wrapper collection. This never scans history.
     pub(super) fn require_retained_output(
         &mut self,
         operation: &[u8; 32],
         retained: &Retained<KagemushaWalletCompletionRecordV1>,
     ) -> Result<(), Error> {
+        if self.verify_retained_output(operation, retained)? == KagemushaWalletOperationKindV1::Send
+        {
+            self.custody.require_payment_authority()?;
+        }
+        Ok(())
+    }
+
+    // Canonical output supplies only an untrusted sequence locator. The selected
+    // StepEntry's exact completion hash authenticates h, signed d and every output byte,
+    // including after intentional wrapper collection. This never scans history.
+    pub(super) fn verify_retained_output(
+        &mut self,
+        operation: &[u8; 32],
+        retained: &Retained<KagemushaWalletCompletionRecordV1>,
+    ) -> Result<KagemushaWalletOperationKindV1, Error> {
+        self.verify_retained_output_at(operation, retained, None)
+    }
+
+    // A claim read already holds the selected preparation manifest. Reuse that exact
+    // selection for its completion instead of taking a second, potentially different cut.
+    pub(super) fn verify_retained_output_at(
+        &mut self,
+        operation: &[u8; 32],
+        retained: &Retained<KagemushaWalletCompletionRecordV1>,
+        selected: Option<&Manifest>,
+    ) -> Result<KagemushaWalletOperationKindV1, Error> {
         let record = &retained.record;
         if record.output.len() > KAGEMUSHA_WALLET_MESSAGE_MAX_BYTES_V1 {
             return Err(Error::WitnessLost("retry output bound"));
@@ -179,7 +246,13 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
             return Err(Error::WitnessLost("retry completion binding"));
         }
         let sequence = package.statement.sequence;
-        let (_, manifest) = self.manifest()?;
+        let current;
+        let manifest = if let Some(selected) = selected {
+            selected
+        } else {
+            current = self.manifest()?.1;
+            &current
+        };
         if manifest.indexed.is_none_or(|last| sequence > last) {
             // Advance may release just before its StepEntry is published. Admit only
             // that exact current marker and W; never scan/reconstruct the history.
@@ -194,9 +267,9 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
             }
             let frozen = self.frozen(retained.capsule_digest)?;
             valid(record.verify(&frozen.credential, &frozen.capsule))?;
-            return Ok(());
+            return Ok(package.statement.effect.kind());
         }
-        let entry = self.step_entry(&manifest, sequence)?;
+        let entry = self.step_entry(manifest, sequence)?;
         if entry.operation != *operation
             || entry.capsule != retained.capsule_digest
             || entry.selected_generation != retained.selected_generation
@@ -205,12 +278,15 @@ impl<C: Custody, A: ArchiveStore, N: NativeProofs> Coordinator<C, A, N> {
         {
             return Err(Error::WitnessLost("retry selected completion binding"));
         }
-        Ok(())
+        Ok(package.statement.effect.kind())
     }
 
     /// Common output provenance after the exact schema-specific record verified.
     pub(super) fn require_released_output(&mut self, step: &ReleasedStep) -> Result<(), Error> {
         step.verify_completion()?;
+        if step.capsule().body().kind == KagemushaWalletOperationKindV1::Send {
+            self.custody.require_payment_authority()?;
+        }
         let sequence = step.capsule().body().statement.sequence;
         let (_, manifest) = self.manifest()?;
         if manifest.indexed.is_none_or(|last| sequence > last) {

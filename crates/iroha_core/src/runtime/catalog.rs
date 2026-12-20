@@ -853,6 +853,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::RUNTIME_RETIREMENT.module
                 || addition.module == additions::IVM_C10.module
                 || addition.module == additions::KAGEMUSHA_SPARTAN.module
+                || addition.module == additions::KAGEMUSHA_REDEMPTION.module
                 || addition.module == additions::CHILD_ADMIN.module
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                 || addition.module == additions::MULTISIG_REGISTRATION.module
@@ -976,6 +977,9 @@ impl ReleaseCatalog {
         // administrator service. Both orders retain the same immutable service family.
         catalog.compile_retirement()?;
         catalog.compile_generic_carriers()?;
+        // Governance must explicitly activate this host. Existing selections
+        // and the foundation inventory remain unchanged.
+        catalog.publish(crate::smartcontracts::ivm::subscription_billing::definition())?;
         // Every native bundle of the release now exists.
         super::multisig_registration::compile(&mut catalog)?;
         catalog.publish_migrations(migrations)?;
@@ -1625,7 +1629,9 @@ impl ReleaseCatalog {
 
         let predecessor_wire = if module == additions::RESTRICTED_DATASPACE_READ.module {
             Some("iroha.grant")
-        } else if module == additions::KAGEMUSHA_SPARTAN.module {
+        } else if module == additions::KAGEMUSHA_SPARTAN.module
+            || module == additions::KAGEMUSHA_REDEMPTION.module
+        {
             Some(iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID)
         } else if module == additions::MULTISIG_REGISTRATION.module {
             Some(iroha_data_model::isi::CustomInstruction::WIRE_ID)

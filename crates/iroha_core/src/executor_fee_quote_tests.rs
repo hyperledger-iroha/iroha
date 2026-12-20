@@ -510,7 +510,18 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
     assert_eq!(count, 1);
     assert_eq!(gas_committed - gas_default, delta);
 
-    // The quote charges pipeline gas at three units per gas unit (the fixture rate).
+    // The first signed use also reserves the authority record. It is independent
+    // of the proof schedule and both components pay the fixture rate of three.
+    assert!(
+        view.world()
+            .account_controller(&payload.authority)
+            .is_none()
+    );
+    let controller = AccountController::single(
+        iroha_test_samples::sample_account_key(&payload.authority).expect("fixture key"),
+    );
+    assert!(payload.authority.is_bound_to(&controller));
+    let record_gas = crate::gas::account_controller_record_gas(&controller);
     let pipeline_gas_bound = |zk_gas: &ConfidentialGas| {
         let draft = quote_nexus_fee_admission_draft(
             view.world(),
@@ -518,7 +529,7 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
             &pipeline,
             zk_gas,
             &payload,
-            &iroha_test_samples::sample_account_witness(&payload.authority),
+            &witness,
             0,
             crate::smartcontracts::isi::sccp::hold::committed_time_ms(&view)
                 .expect("original committed fixture clock"),
@@ -535,17 +546,23 @@ fn fee_quote_prices_a_proof_instruction_with_the_committed_gas_schedule() {
             .max_bound
             .clone()
     };
+    let committed_bound = pipeline_gas_bound(&committed);
+    let default_bound = pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS);
     assert_eq!(
-        pipeline_gas_bound(&committed),
-        Quantity::from(u128::from(gas_committed) * 3)
+        committed_bound,
+        Quantity::from(u128::from(gas_committed + record_gas) * 3)
     );
     assert_eq!(
-        pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS),
-        Quantity::from(u128::from(gas_default) * 3)
+        default_bound,
+        Quantity::from(u128::from(gas_default + record_gas) * 3)
     );
-    assert_ne!(
-        pipeline_gas_bound(&committed),
-        pipeline_gas_bound(&crate::gas::DEFAULT_ZK_GAS)
+    assert_ne!(committed_bound, default_bound);
+    assert_eq!(
+        committed_bound
+            .checked_sub(&default_bound)
+            .expect("higher committed fee"),
+        Quantity::from(u128::from(delta) * 3),
+        "only the proof schedule may change the quoted amount"
     );
 }
 /// A quote and the execution of the transaction it prices bill the same bytes, for a single-key

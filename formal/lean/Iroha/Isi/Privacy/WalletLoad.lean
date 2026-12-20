@@ -1,3 +1,4 @@
+import Iroha.Isi.Privacy.WalletRedemption
 import Iroha.Isi.Privacy.WalletLoadTypes
 import Iroha.Isi.Privacy.SpartanUnload
 
@@ -7,6 +8,8 @@ bounded canonical encoding/decoding and signing are parameterized by their actua
 namespace Iroha.Isi.Privacy.Wallet.Load
 
 structure Material extends Spartan.Crypto where
+  /-- Native catalog lookup for the selected indexed redemption producer. -/
+  indexedProducer : Nat → Bool
   quotes : QuoteMaterial
   decodeQuote : List UInt8 → Option ChargeQuote
   decodeHandshake : List UInt8 → Option Handshake
@@ -143,6 +146,12 @@ theorem applyPlan_ok {c a w v p} : (applyPlan c a p).run w = .ok ((),v) ↔ Appl
     | error e => simp
     | ok t => obtain ⟨⟨⟩,n⟩ := t; simp [eq_comm]
 
+/-- A retained receipt returns without a fresh issuance. A new indexed Load
+requires the entire wallet completion path under the same committed selection. -/
+def stageAllowed (c : Material) (s : State) (p : Option Plan) : Bool :=
+  p.isNone || !(Spartan.owner s.selected .wallet).any c.indexedProducer ||
+    Spartan.canAdmitWithCompletion s.selected .wallet
+
 def exec (c : Material) (a : AccountId) (i : Wire) : Prog State Unit := do
   let w ← view
   require (dispatched w.fam i.scheme && i.scheme != 0) .policy
@@ -150,13 +159,14 @@ def exec (c : Material) (a : AccountId) (i : Wire) : Prog State Unit := do
   require (global c w.fam && w.fam.tx.isSome) .policy
   let cmd ← expect (decoded c.decodeQuote i) .malformed
   let p ← Iroha.Isi.Asset.readResult (plan c w a cmd)
+  require (stageAllowed c w.fam p) .policy
   applyPlan c a p
 
 theorem ok_iff (c : Material) (a : AccountId) (i : Wire) (w v : World State) :
     (exec c a i).run w = .ok ((),v) ↔
     dispatched w.fam i.scheme = true ∧ (i.scheme != 0) = true ∧ direct w.fam a i = true ∧
     global c w.fam = true ∧ w.fam.tx.isSome = true ∧ ∃ cmd, decoded c.decodeQuote i = some cmd ∧
-      ∃ p, plan c w a cmd = .ok p ∧ Applied c a w v p := by
+      ∃ p, plan c w a cmd = .ok p ∧ stageAllowed c w.fam p = true ∧ Applied c a w v p := by
   isi_ok [exec,Iroha.Isi.Asset.readResult_ok,applyPlan_ok]
 
 theorem applyPlan_effects (c a p) : (applyPlan c a p).Within Effects.transfers := by
@@ -193,7 +203,7 @@ theorem supply (h : (exec c a i).run w = .ok ((),v)) : v.ledger.supply = w.ledge
 theorem retry_is_identity (h : (exec c a i).run w = .ok ((),v))
     (dec : decoded c.decodeQuote i = some cmd)
     (old : w.fam.issuances (cmd.scheme,cmd.wallet,cmd.request) = some cell) : v = w := by
-  obtain ⟨_,_,_,_,_,cmd',hc,p,hp,ha⟩ := (ok_iff ..).1 h
+  obtain ⟨_,_,_,_,_,cmd',hc,p,hp,_,ha⟩ := (ok_iff ..).1 h
   rw [dec] at hc
   cases hc
   simp only [plan,old,Bind.bind,Except.bind] at hp
@@ -201,11 +211,28 @@ theorem retry_is_identity (h : (exec c a i).run w = .ok ((),v))
   cases hp
   exact ha
 
+/-- The indexed producer publishes the movement and accounting atomically.
+A successful attempt identifies its precise plan. The additional stage may
+refuse, and every accepted stage preserves principal and the root count. -/
+theorem indexed_principal (h : (exec c a i).run w = .ok ((),v)) :
+    ∃ cmd, decoded c.decodeQuote i = some cmd ∧ ∃ p, plan c w a cmd = .ok p ∧
+      stageAllowed c w.fam p = true ∧ Applied c a w v p ∧
+      Redemption.Conserves true (p.map fun row => row.issuance.body.amount) := by
+  obtain ⟨_,_,_,_,_,cmd,hc,p,hp,allowed,applied⟩ := (ok_iff ..).1 h
+  exact ⟨cmd,hc,p,hp,allowed,applied,Redemption.conserves _ _⟩
+
 isi "iroha.kagemusha.wallet.ledger.v1" / "IssueLoad" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn execute_with_verifier(",
     "crates/iroha_core/src/state/kagemusha_load_entrypoint.rs::pub(crate) fn require_direct_kagemusha_load(",
     "crates/iroha_core/src/executor/root_scope.rs::pub fn execution_root_scope(",
     "crates/iroha_core/src/sumeragi/lanes/routing.rs::pub(crate) fn read_committed_root_scope(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::fn selected(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::fn require_completion(",
+    "crates/iroha_core/src/runtime/obligations.rs::pub(crate) fn can_admit_with_completion(",
+    "crates/iroha_core/src/runtime/obligations.rs::fn check_closure(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::fn change(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn stage(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn validate_index_row(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub fn issue_load(",
     "crates/iroha_core/src/kagemusha_wallet_v1/storage.rs::pub fn validate_row(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn apply(&mut self, batch: Batch)",
@@ -214,7 +241,7 @@ isi "iroha.kagemusha.wallet.ledger.v1" / "IssueLoad" where
   characterization := [ok_iff]
   effects := [effects_exec]
   authority := [authority]
-  conservation := [conservation,supply]
+  conservation := [indexed_principal,conservation,supply]
   invariant := [retry_is_identity]
 
 end Iroha.Isi.Privacy.Wallet.Load

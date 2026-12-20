@@ -179,8 +179,24 @@ impl AccountAddress {
     /// [`AccountAddressError::UnsupportedAddressFormat`] for padded input,
     /// canonical hex and text with no chain sentinel (including a numeric
     /// sentinel with a leading zero). Once a sentinel is read, the I105 and
-    /// parser errors are preserved.
+    /// parser errors are preserved. An active Norito allocation budget must
+    /// cover conversion scratch before the first payload is decoded.
     pub fn parse_encoded(
+        input: &str,
+        expected_discriminant: Option<u16>,
+    ) -> Result<Self, AccountAddressError> {
+        if input.trim() == input && super::commitment::has_i105_sentinel(input) {
+            let scratch = super::commitment::i105_decode_scratch(input)
+                .ok_or(AccountAddressError::DecodeResourceLimit)?;
+            ncore::reserve_decode_allocation(scratch)
+                .map_err(AccountAddressError::from_decode_error)?;
+        }
+        Self::parse_precharged_i105(input, expected_discriminant)
+    }
+
+    /// JSON consumers have already reserved the same scratch via
+    /// `reserve_account_literal_json_decode`, including on the hex branch.
+    pub(crate) fn parse_precharged_i105(
         input: &str,
         expected_discriminant: Option<u16>,
     ) -> Result<Self, AccountAddressError> {
@@ -333,7 +349,7 @@ impl json::JsonObjectKeyOwned for AccountAddress {
 /// lowercase digits only).
 fn account_address_from_json_str(literal: &str) -> Result<AccountAddress, json::Error> {
     super::reserve_account_literal_json_decode(literal)?;
-    match AccountAddress::from_str(literal) {
+    match AccountAddress::parse_precharged_i105(literal, None) {
         Ok(address) => Ok(address),
         Err(AccountAddressError::UnsupportedAddressFormat) => {
             AccountIdBytes::from_canonical_hex(literal)
@@ -814,6 +830,41 @@ mod tests {
             );
         }
         assert_eq!(symbols.len(), I105_SYMBOLS.len());
+    }
+
+    #[test]
+    fn encoded_address_charges_conversion_once_and_preserves_retry() {
+        let limits = |bytes| {
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX)
+        };
+        let expected = address(V1_HEX);
+        for discriminant in [CHAIN_DISCRIMINANT_SORA, 777] {
+            let literal = expected.to_i105_for_discriminant(discriminant).unwrap();
+            let scratch = crate::account::commitment::i105_decode_scratch(&literal).unwrap();
+            let parse = || AccountAddress::parse_encoded(&literal, None);
+            assert!(matches!(
+                norito::with_decode_limits_scope(limits(0), parse),
+                Err(AccountAddressError::DecodeResource(
+                    ncore::DecodeResourceError::TotalAllocationExceeded { limit: 0, .. }
+                ))
+            ));
+            let (parsed, usage) = ncore::with_decode_limits_measured(limits(scratch), parse);
+            assert_eq!(parsed.unwrap(), expected);
+            assert_eq!(usage.total_allocated_bytes(), scratch);
+            let (parsed, usage) = ncore::with_decode_limits_measured(limits(scratch), || {
+                account_address_from_json_str(&literal)
+            });
+            assert_eq!(parsed.unwrap(), expected);
+            assert_eq!(usage.total_allocated_bytes(), scratch);
+        }
+        for invalid in ["not-an-encoded-account", "0x00", "sora ", "n0753"] {
+            assert!(matches!(
+                norito::with_decode_limits_scope(limits(0), || AccountAddress::parse_encoded(
+                    invalid, None
+                )),
+                Err(AccountAddressError::UnsupportedAddressFormat)
+            ));
+        }
     }
 
     #[test]

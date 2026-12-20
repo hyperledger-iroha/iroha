@@ -167,6 +167,14 @@ fn resolve_trigger_id_prefers_explicit() {
     let resolved =
         resolve_trigger_id("sub_bill_", &subscription_id, Some(explicit.clone())).unwrap();
     assert_eq!(resolved, explicit);
+    assert!(
+        resolve_trigger_id(
+            "sub_usage_",
+            &subscription_id,
+            Some("sub_fixed_reserved".parse().unwrap())
+        )
+        .is_err()
+    );
 }
 #[test]
 fn network_time_ms_is_nonzero() {
@@ -208,7 +216,8 @@ fn build_billing_trigger_attaches_metadata_and_schedule() {
         authority.clone(),
         subscription_id.clone(),
         55,
-        defaults::pipeline::IVM_MAX_CYCLES_UPPER_BOUND,
+        billing_program(false, defaults::pipeline::IVM_MAX_CYCLES_UPPER_BOUND),
+        None,
     );
     assert_eq!(trigger.id(), &trigger_id);
     let meta = trigger.metadata();

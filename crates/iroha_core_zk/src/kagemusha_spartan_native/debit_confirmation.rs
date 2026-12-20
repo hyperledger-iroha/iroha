@@ -289,7 +289,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     pub fn prepare_apple_debit_confirmation_key(
         &mut self,
         slot: &Slot,
-        capsule: &RecoveryCapsule,
+        ReviewCapsule(capsule): &ReviewCapsule,
     ) -> Result<(), ProviderError> {
         self.require_live_debit_head(slot, capsule)?;
         let scope = self.confirmation_scope(slot, capsule)?;
@@ -317,10 +317,11 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     pub fn apple_debit_prompt_key(
         &mut self,
         slot: &Slot,
-        capsule: &RecoveryCapsule,
+        review: &ReviewCapsule,
         message: &[u8; 32],
     ) -> Result<([u8; 32], KagemushaDevicePublicKeyV1), ProviderError> {
-        self.require_pending_debit_confirmation(slot, capsule, message)?;
+        self.require_pending_debit_confirmation(slot, review, message)?;
+        let capsule = &review.0;
         let (_, checkpoint) = self.custody_checkpoint(slot, *capsule.wallet())?;
         let pin = checkpoint
             .apple_key
@@ -343,7 +344,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     pub fn begin_debit_confirmation(
         &mut self,
         slot: &Slot,
-        capsule: &RecoveryCapsule,
+        ReviewCapsule(capsule): &ReviewCapsule,
     ) -> Result<[u8; 32], ProviderError> {
         self.require_live_debit_head(slot, capsule)?;
         let scope = self.confirmation_scope(slot, capsule)?;
@@ -372,7 +373,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     pub fn require_pending_debit_confirmation(
         &self,
         slot: &Slot,
-        capsule: &RecoveryCapsule,
+        ReviewCapsule(capsule): &ReviewCapsule,
         message: &[u8; 32],
     ) -> Result<(), ProviderError> {
         let digest = RecoveryCapsule::frame_digest(&capsule.encode().map_err(provider_error)?);
@@ -398,7 +399,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     pub fn retain_signed_debit_confirmation(
         &mut self,
         slot: &Slot,
-        capsule: &RecoveryCapsule,
+        ReviewCapsule(capsule): &ReviewCapsule,
         message: &[u8; 32],
         signature_der: &[u8],
     ) -> Result<DebitConfirmationRetentionV1, ProviderError> {
@@ -523,7 +524,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     pub fn verified_debit_confirmation_original(
         &mut self,
         slot: &Slot,
-        capsule: &RecoveryCapsule,
+        ReviewCapsule(capsule): &ReviewCapsule,
     ) -> Result<Option<Vec<u8>>, ProviderError> {
         let scope = self.confirmation_scope(slot, capsule)?;
         let original = self.retained_debit_authorization(slot, scope.wallet, scope.capsule)?;

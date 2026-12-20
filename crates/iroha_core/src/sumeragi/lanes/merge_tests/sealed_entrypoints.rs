@@ -309,6 +309,8 @@ fn certified_merge_preserves_reveal_window_deadline_and_missing_commitment_refus
 
 #[test]
 fn merge_identity_index_preserves_first_admitted_work_without_rehashing_carriers() {
+    // Keep setup generations out of the index's exact execution-pool charges.
+    let _state_retirement = crossbeam_epoch::pin();
     let fixture = Fixture::start();
     let (first, reveal, signed) = sealed_inputs(&fixture, "identity bounds", [0x74; 32], 5, 9);
     let TransactionEntrypoint::SealedCommitment(original) = &first else {
@@ -376,6 +378,7 @@ fn merge_identity_index_preserves_first_admitted_work_without_rehashing_carriers
         ),
         Err(MergeError::RoutingDeferred(_))
     ));
+    crate::unit_test_support::exercise_fixture_reclamation();
     assert_eq!(budget.reserved_bytes(), before);
     let mut index = MergeIdentityIndex::new(&[], &candidates, |_| Ok(true), &budget, None).unwrap();
     assert_eq!(budget.reserved_bytes(), before + demand);

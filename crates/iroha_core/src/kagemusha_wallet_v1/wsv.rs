@@ -275,36 +275,36 @@ impl<'borrow, 'block, 'state> WsvLedger<'borrow, 'block, 'state> {
         if &registration.scheme.network_id != self.state.network_id.as_bytes() {
             return Err(Error::Binding);
         }
-        let definition = self
-            .state
-            .world
-            .asset_definitions
-            .get(&registration.asset.asset)
-            .ok_or(Error::Unavailable)?;
-        let incarnation = self
-            .state
-            .world
-            .axt_asset_incarnations
-            .get(&registration.asset.asset)
-            .ok_or(Error::Unavailable)?;
-        if incarnation.as_bytes() != &registration.asset.asset_incarnation
-            || definition
-                .spec()
-                .scale()
-                .unwrap_or(iroha_primitives::numeric::MAX_DECIMAL_SCALE)
-                != registration.asset.scale
-        {
-            return Err(Error::Binding);
-        }
-        if !registration_scope_matches_home(
-            &self.state.world,
-            definition,
-            registration.balance_scope,
-        ) {
-            return Err(Error::Binding);
-        }
-        Ok(())
+        require_registered_asset(&*self.state.world, registration)
     }
+}
+
+/// Production execution and snapshot recovery must agree on the asset incarnation,
+/// decimal units and balance partition of the same immutable registration.
+pub(super) fn require_registered_asset(
+    world: &impl crate::state::WorldReadOnly,
+    registration: &Registration,
+) -> Result<()> {
+    let asset = &registration.asset;
+    let definition = world
+        .asset_definitions()
+        .get(&asset.asset)
+        .ok_or(Error::Unavailable)?;
+    let incarnation = world
+        .axt_asset_incarnations()
+        .get(&asset.asset)
+        .ok_or(Error::Unavailable)?;
+    if incarnation.as_bytes() != &asset.asset_incarnation
+        || definition
+            .spec()
+            .scale()
+            .unwrap_or(iroha_primitives::numeric::MAX_DECIMAL_SCALE)
+            != asset.scale
+        || !registration_scope_matches_home(world, definition, registration.balance_scope)
+    {
+        return Err(Error::Binding);
+    }
+    Ok(())
 }
 
 /// A registration's balance scope must be exactly the definition's balance home.
@@ -456,7 +456,7 @@ impl Transaction for WsvLedger<'_, '_, '_> {
     }
     fn apply(&mut self, batch: Batch) -> Result<()> {
         let registration = self.registration(&batch.scheme, &batch.asset)?;
-        let mut rows = Vec::with_capacity(3);
+        let mut rows = super::redemption::stage(&*self.state.world, &registration, &batch)?;
         let mut load_event = None;
         if let Some((wallet, record)) = batch.wallet {
             if record.asset != batch.asset {

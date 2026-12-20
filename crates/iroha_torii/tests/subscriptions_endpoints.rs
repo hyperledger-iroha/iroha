@@ -4,7 +4,10 @@ use crate::fixtures;
 use axum::{
     body::Body,
     extract::connect_info::ConnectInfo,
-    http::{Request, header::CONTENT_TYPE},
+    http::{
+        Request,
+        header::{ACCEPT, CONTENT_TYPE},
+    },
     response::Response,
 };
 use http::StatusCode;
@@ -23,7 +26,10 @@ use iroha_data_model::{
     block::BlockHeader,
     domain::Domain,
     events::time::{ExecutionTime, Schedule, TimeEventFilter},
-    isi::{InstructionBox, Register},
+    isi::{
+        InstructionBox, Register, RegisterBox, RemoveKeyValue, SetKeyValue, Unregister,
+        decode_instruction_from_pair,
+    },
     nft::{Nft, NftId},
     prelude::Repeats,
     subscription::{
@@ -44,6 +50,7 @@ use iroha_primitives::{
 };
 use iroha_test_samples::{ALICE_ID, BOB_ID, BOB_KEYPAIR};
 use iroha_torii::{MaybeTelemetry, OnlinePeersProvider, Torii, json_entry, json_object};
+use iroha_torii_shared::subscriptions::{SubscriptionCreateRequest, SubscriptionRevision};
 use mv::storage::StorageReadOnly;
 use std::{net::SocketAddr, num::NonZeroU64, str::FromStr as _, sync::Arc};
 use tower::ServiceExt as _;
@@ -52,6 +59,7 @@ struct SubscriptionHarness {
     state: Arc<State>,
     queue: Arc<Queue>,
     charge_asset_id: AssetDefinitionId,
+    plan_id: AssetDefinitionId,
     subscription_id: NftId,
     billing_trigger_id: TriggerId,
     _data_dir: iroha_torii::test_utils::TestDataDirGuard,
@@ -94,7 +102,7 @@ fn build_subscription_state(
         next_charge_ms: 3_000,
         cancel_at_period_end: false,
         cancel_at_ms: None,
-        failure_count: 2,
+        failure_count: 0,
         usage_accumulated: std::collections::BTreeMap::new(),
         billing_trigger_id,
     }
@@ -102,6 +110,7 @@ fn build_subscription_state(
 fn build_subscription_invoice(
     subscription_id: NftId,
     charge_asset_id: AssetDefinitionId,
+    status: SubscriptionInvoiceStatus,
 ) -> SubscriptionInvoice {
     SubscriptionInvoice {
         subscription_nft_id: subscription_id,
@@ -110,7 +119,7 @@ fn build_subscription_invoice(
         attempted_at_ms: 2_500,
         amount: Quantity::from(25_u32),
         asset_definition: charge_asset_id,
-        status: SubscriptionInvoiceStatus::Failed,
+        status,
         tx_hash: None,
     }
 }
@@ -132,7 +141,20 @@ fn build_existing_billing_trigger(
         .expect("trigger action fixture satisfies validation invariants"),
     )
 }
-fn build_subscription_harness(status: SubscriptionStatus) -> SubscriptionHarness {
+// A nonzero committed revision distinguishes the guard from the block height.
+const PAUSED: SubscriptionRevision = SubscriptionRevision {
+    number: 7,
+    paused: true,
+};
+
+enum SubscriptionFixture {
+    Live,
+    Paused,
+    Outstanding,
+    MissingRevision,
+}
+
+fn build_subscription_harness(fixture: SubscriptionFixture) -> SubscriptionHarness {
     let data_dir = iroha_torii::test_utils::TestDataDirGuard::new();
     let mut cfg = iroha_torii::test_utils::mk_minimal_root_cfg();
     let domain_id = DomainId::try_new("wonderland", "universal").expect("domain id");
@@ -150,6 +172,33 @@ fn build_subscription_harness(status: SubscriptionStatus) -> SubscriptionHarness
     );
     let billing_trigger_id: TriggerId = "bill_subscription_router".parse().expect("trigger id");
     let mut metadata = Metadata::default();
+    // A zero failure counter isolates the failed invoice check. Only the
+    // missing-revision case lacks a key, and its invoice is paid.
+    let (status, revision, invoice_status) = match fixture {
+        SubscriptionFixture::Live => (
+            SubscriptionStatus::Active,
+            Some(SubscriptionRevision::INITIAL),
+            SubscriptionInvoiceStatus::Paid,
+        ),
+        SubscriptionFixture::Paused => (
+            SubscriptionStatus::Paused,
+            Some(PAUSED),
+            SubscriptionInvoiceStatus::Paid,
+        ),
+        SubscriptionFixture::Outstanding => (
+            SubscriptionStatus::Paused,
+            Some(PAUSED),
+            SubscriptionInvoiceStatus::Failed,
+        ),
+        SubscriptionFixture::MissingRevision => (
+            SubscriptionStatus::Paused,
+            None,
+            SubscriptionInvoiceStatus::Paid,
+        ),
+    };
+    if let Some(revision) = revision {
+        metadata.insert(revision.key(), IrohaJson::new(true));
+    }
     metadata.insert(
         Name::from_str(SUBSCRIPTION_METADATA_KEY).expect("subscription metadata key"),
         IrohaJson::new(build_subscription_state(
@@ -163,13 +212,14 @@ fn build_subscription_harness(status: SubscriptionStatus) -> SubscriptionHarness
         IrohaJson::new(build_subscription_invoice(
             subscription_id.clone(),
             charge_asset_id.clone(),
+            invoice_status,
         )),
     );
     let domain = Domain::new(domain_id).build(&ALICE_ID);
     let provider_account = Account::new(ALICE_ID.clone()).build(&ALICE_ID);
     let subscriber_account = Account::new(BOB_ID.clone()).build(&BOB_ID);
     let mut plan_definition = AssetDefinition::new(
-        plan_id,
+        plan_id.clone(),
         "subscription_plan".to_owned(),
         NumericSpec::integer(),
         iroha_data_model::asset::AssetBalancePolicy::Global,
@@ -260,6 +310,7 @@ fn build_subscription_harness(status: SubscriptionStatus) -> SubscriptionHarness
         state,
         queue,
         charge_asset_id,
+        plan_id,
         subscription_id,
         billing_trigger_id,
         _data_dir: data_dir,
@@ -283,6 +334,7 @@ fn signed_bob_mutation(
         Request::builder()
             .method("POST")
             .uri(uri)
+            .header(ACCEPT, "application/json")
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_owned()))
             .expect("request"),
@@ -300,7 +352,7 @@ async fn response_json(resp: Response) -> norito::json::Value {
 }
 #[tokio::test]
 async fn subscription_mutation_routes_are_registered() {
-    let harness = build_subscription_harness(SubscriptionStatus::Paused);
+    let harness = build_subscription_harness(SubscriptionFixture::Paused);
     let subscription_id = harness.subscription_id.to_string();
     for uri in [
         "/v1/subscriptions/plans".to_owned(),
@@ -330,7 +382,7 @@ async fn subscription_mutation_routes_are_registered() {
 }
 #[tokio::test]
 async fn subscription_list_and_get_return_generic_plan_metadata() {
-    let harness = build_subscription_harness(SubscriptionStatus::Paused);
+    let harness = build_subscription_harness(SubscriptionFixture::Outstanding);
     let subscription_id = harness.subscription_id.to_string();
     let list_resp = call_app(
         &harness.app,
@@ -352,6 +404,7 @@ async fn subscription_list_and_get_return_generic_plan_metadata() {
     let list_invoice: SubscriptionInvoice =
         norito::json::from_value(items[0]["invoice"].clone()).expect("subscription invoice");
     assert_eq!(list_invoice.asset_definition, harness.charge_asset_id);
+    assert_eq!(list_invoice.status, SubscriptionInvoiceStatus::Failed);
     let get_resp = call_app(
         &harness.app,
         Request::builder()
@@ -371,11 +424,178 @@ async fn subscription_list_and_get_return_generic_plan_metadata() {
     let get_invoice: SubscriptionInvoice =
         norito::json::from_value(get_json["invoice"].clone()).expect("subscription invoice");
     assert_eq!(get_invoice.asset_definition, harness.charge_asset_id);
+    assert_eq!(get_invoice, list_invoice);
     harness.shutdown().await;
 }
+fn decode_draft(wire: &norito::json::Value) -> InstructionBox {
+    let payload = hex::decode(wire["payload_hex"].as_str().expect("draft payload"))
+        .expect("hexadecimal instruction bytes");
+    decode_instruction_from_pair(wire["wire_id"].as_str().expect("instruction ID"), &payload)
+        .expect("decode the drafted instruction")
+}
+
+fn assert_revision_change(
+    response: &norito::json::Value,
+    harness: &SubscriptionHarness,
+    current: SubscriptionRevision,
+    successor: Option<SubscriptionRevision>,
+) {
+    let instructions = response["tx_instructions"]
+        .as_array()
+        .expect("action draft");
+    let row: SubscriptionState =
+        norito::json::from_value(response["details"]["resulting_subscription"].clone())
+            .expect("draft subscription");
+    let id = &harness.subscription_id;
+    assert_eq!(
+        decode_draft(&instructions[0]),
+        InstructionBox::from(SetKeyValue::nft(
+            id.clone(),
+            SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
+            IrohaJson::new(row),
+        )),
+    );
+    assert_eq!(
+        decode_draft(&instructions[1]),
+        InstructionBox::from(RemoveKeyValue::nft(id.clone(), current.key())),
+    );
+    if let Some(next) = successor {
+        assert_eq!(
+            decode_draft(&instructions[2]),
+            InstructionBox::from(SetKeyValue::nft(
+                id.clone(),
+                next.key(),
+                IrohaJson::new(true)
+            )),
+        );
+    }
+    let trigger_index = if successor.is_some() { 3 } else { 2 };
+    assert_eq!(
+        decode_draft(&instructions[trigger_index]),
+        InstructionBox::from(Unregister::trigger(harness.billing_trigger_id.clone())),
+    );
+    let view = harness.state.view();
+    let nft = view.world().nft(id).expect("committed subscription");
+    assert_eq!(nft.content.get(&current.key()), Some(&IrohaJson::new(true)));
+    if let Some(next) = successor {
+        assert!(nft.content.get(&next.key()).is_none());
+    }
+    assert_eq!(harness.queue.queued_len(), 0);
+}
+
+#[tokio::test]
+async fn subscription_create_initializes_the_live_revision_in_the_registered_nft() {
+    let harness = build_subscription_harness(SubscriptionFixture::Live);
+    let id: NftId = "new-subscription$wonderland.universal".parse().unwrap();
+    let body = norito::json::to_json(&SubscriptionCreateRequest {
+        authority: BOB_ID.clone(),
+        subscription_id: id.clone(),
+        plan_id: harness.plan_id.clone(),
+        billing_trigger_id: None,
+        usage_trigger_id: None,
+        first_charge_ms: Some(5_000),
+        grant_usage_to_provider: None,
+    })
+    .expect("serialize subscription creation");
+    let response = call_app(
+        &harness.app,
+        signed_bob_mutation(harness.state.network_id_ref(), "/v1/subscriptions", &body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = response_json(response).await;
+    let row: SubscriptionState =
+        norito::json::from_value(response["resulting_subscription"].clone())
+            .expect("initial subscription");
+    assert_eq!(row.status, SubscriptionStatus::Active);
+    let mut expected = Metadata::default();
+    expected.insert(
+        SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
+        IrohaJson::new(row),
+    );
+    expected.insert(SubscriptionRevision::INITIAL.key(), IrohaJson::new(true));
+    let instructions = response["tx_instructions"]
+        .as_array()
+        .expect("create draft");
+    assert_eq!(instructions.len(), 2);
+    assert_eq!(
+        decode_draft(&instructions[0]),
+        InstructionBox::from(Register::nft(Nft::new(id.clone(), expected))),
+    );
+    assert!(harness.state.view().world().nft(&id).is_err());
+    assert_eq!(harness.queue.queued_len(), 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_pause_consumes_the_live_revision_before_unregistering() {
+    let harness = build_subscription_harness(SubscriptionFixture::Live);
+    let uri = format!("/v1/subscriptions/{}/pause", harness.subscription_id);
+    let body = norito::json::to_json(&json_object(vec![json_entry(
+        "authority",
+        &BOB_ID.to_string(),
+    )]))
+    .unwrap();
+    let response = call_app(
+        &harness.app,
+        signed_bob_mutation(harness.state.network_id_ref(), &uri, &body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = response_json(response).await;
+    assert_eq!(response["tx_instructions"].as_array().unwrap().len(), 4);
+    let current = SubscriptionRevision::INITIAL;
+    assert_revision_change(
+        &response,
+        &harness,
+        current,
+        Some(current.next(true).unwrap()),
+    );
+    harness.shutdown().await;
+}
+
+async fn assert_resume_rejected(fixture: SubscriptionFixture, expected: &str) {
+    let harness = build_subscription_harness(fixture);
+    let uri = format!("/v1/subscriptions/{}/resume", harness.subscription_id);
+    let body = norito::json::to_json(&json_object(vec![
+        json_entry("authority", &BOB_ID.to_string()),
+        json_entry("charge_at_ms", &5_000_u64),
+    ]))
+    .expect("serialize resume request");
+    let response = call_app(
+        &harness.app,
+        signed_bob_mutation(harness.state.network_id_ref(), &uri, &body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error = response_json(response).await;
+    assert_eq!(error["code"].as_str(), Some("query_validation_failed"));
+    assert_eq!(error["message"].as_str(), Some(expected));
+    assert_eq!(harness.queue.queued_len(), 0);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscription_resume_rejects_a_failed_invoice_with_a_valid_paused_revision() {
+    assert_resume_rejected(
+        SubscriptionFixture::Outstanding,
+        "resolve the outstanding invoice before rescheduling",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn subscription_resume_rejects_a_missing_revision_with_a_paid_invoice() {
+    assert_resume_rejected(
+        SubscriptionFixture::MissingRevision,
+        "missing or inconsistent subscription revision",
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn subscription_resume_route_returns_exact_unsigned_draft_without_mutating() {
-    let harness = build_subscription_harness(SubscriptionStatus::Paused);
+    let harness = build_subscription_harness(SubscriptionFixture::Paused);
     let subscription_id = harness.subscription_id.to_string();
     let body = json_object(vec![
         json_entry("authority", &BOB_ID.to_string()),
@@ -427,7 +647,17 @@ async fn subscription_resume_route_returns_exact_unsigned_draft_without_mutating
     let instructions = resume_json["tx_instructions"]
         .as_array()
         .expect("draft instructions");
-    assert_eq!(instructions.len(), 3);
+    assert_eq!(instructions.len(), 5);
+    assert_revision_change(
+        &resume_json,
+        &harness,
+        PAUSED,
+        Some(PAUSED.next(false).unwrap()),
+    );
+    assert!(matches!(
+        decode_draft(&instructions[4]).as_any().downcast_ref::<RegisterBox>(),
+        Some(RegisterBox::Trigger(trigger)) if trigger.object.id == harness.billing_trigger_id
+    ));
     assert!(instructions.iter().all(|instruction| {
         instruction["wire_id"].as_str().is_some()
             && instruction["payload_hex"]
@@ -448,7 +678,7 @@ async fn subscription_resume_route_returns_exact_unsigned_draft_without_mutating
         .try_into_any_norito()
         .expect("subscription metadata decodes");
     assert_eq!(resumed_state.status, SubscriptionStatus::Paused);
-    assert_eq!(resumed_state.failure_count, 2);
+    assert_eq!(resumed_state.failure_count, 0);
     assert_eq!(resumed_state.next_charge_ms, 3_000);
     assert_eq!(resumed_state.current_period_start_ms, 1_000);
     assert_eq!(resumed_state.current_period_end_ms, 2_000);
@@ -465,7 +695,7 @@ async fn subscription_resume_route_returns_exact_unsigned_draft_without_mutating
 }
 #[tokio::test]
 async fn subscription_action_route_rejects_legacy_private_key_payload() {
-    let harness = build_subscription_harness(SubscriptionStatus::Paused);
+    let harness = build_subscription_harness(SubscriptionFixture::Paused);
     let subscription_id = harness.subscription_id.to_string();
     let body = norito::json::to_json(&json_object(vec![
         json_entry("authority", &BOB_ID.to_string()),
@@ -488,46 +718,56 @@ async fn subscription_action_route_rejects_legacy_private_key_payload() {
 }
 #[tokio::test]
 async fn subscription_cancel_route_requires_exact_tagged_mode() {
-    let harness = build_subscription_harness(SubscriptionStatus::Paused);
-    let subscription_id = harness.subscription_id.to_string();
-    let uri = format!("/v1/subscriptions/{subscription_id}/cancel");
-    let legacy_body = norito::json::to_json(&json_object(vec![
-        json_entry("authority", &BOB_ID.to_string()),
-        json_entry("cancel_mode", "immediate"),
-    ]))
-    .expect("serialize legacy cancel request");
-    let response = call_app(
-        &harness.app,
-        signed_bob_mutation(harness.state.network_id_ref(), &uri, &legacy_body),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let cancel_mode = json_object(vec![
-        json_entry("mode", "immediate"),
-        ("value".to_owned(), norito::json::Value::Null),
-    ]);
-    let body = norito::json::to_json(&json_object(vec![
-        json_entry("authority", &BOB_ID.to_string()),
-        ("cancel_mode".to_owned(), cancel_mode),
-    ]))
-    .expect("serialize exact cancel request");
-    let response = call_app(
-        &harness.app,
-        signed_bob_mutation(harness.state.network_id_ref(), &uri, &body),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = response_json(response).await;
-    assert_eq!(
-        response["details"]["cancel_mode"]["mode"].as_str(),
-        Some("immediate")
-    );
-    assert_eq!(
-        response["details"]["cancel_mode"]["value"],
-        norito::json::Value::Null
-    );
-    assert_eq!(harness.queue.queued_len(), 0);
-    harness.shutdown().await;
+    for (fixture, current) in [
+        (SubscriptionFixture::Live, SubscriptionRevision::INITIAL),
+        (SubscriptionFixture::Paused, PAUSED),
+    ] {
+        let harness = build_subscription_harness(fixture);
+        let subscription_id = harness.subscription_id.to_string();
+        let uri = format!("/v1/subscriptions/{subscription_id}/cancel");
+        let legacy_body = norito::json::to_json(&json_object(vec![
+            json_entry("authority", &BOB_ID.to_string()),
+            json_entry("cancel_mode", "immediate"),
+        ]))
+        .expect("serialize legacy cancel request");
+        let response = call_app(
+            &harness.app,
+            signed_bob_mutation(harness.state.network_id_ref(), &uri, &legacy_body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let cancel_mode = json_object(vec![
+            json_entry("mode", "immediate"),
+            ("value".to_owned(), norito::json::Value::Null),
+        ]);
+        let body = norito::json::to_json(&json_object(vec![
+            json_entry("authority", &BOB_ID.to_string()),
+            ("cancel_mode".to_owned(), cancel_mode),
+        ]))
+        .expect("serialize exact cancel request");
+        let response = call_app(
+            &harness.app,
+            signed_bob_mutation(harness.state.network_id_ref(), &uri, &body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = response_json(response).await;
+        let instructions = response["tx_instructions"]
+            .as_array()
+            .expect("cancel draft");
+        assert_eq!(instructions.len(), 3);
+        assert_revision_change(&response, &harness, current, None);
+        assert_eq!(
+            response["details"]["cancel_mode"]["mode"].as_str(),
+            Some("immediate")
+        );
+        assert_eq!(
+            response["details"]["cancel_mode"]["value"],
+            norito::json::Value::Null
+        );
+        assert_eq!(harness.queue.queued_len(), 0);
+        harness.shutdown().await;
+    }
 }
 
 use crate::build_identity_test_fixture;

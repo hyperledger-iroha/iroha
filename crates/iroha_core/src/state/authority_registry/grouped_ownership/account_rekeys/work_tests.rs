@@ -5,7 +5,8 @@ use crate::test_allocations::allocations_during;
 use iroha_data_model::{
     IntoKeyValue,
     account::{
-        Account, AccountRekeyTransitionProvenance as Provenance, MultisigMember, MultisigPolicy,
+        Account, AccountController, AccountRekeyTransitionProvenance as Provenance, MultisigMember,
+        MultisigPolicy, protocol_domains,
     },
     prelude::Registrable,
 };
@@ -41,13 +42,13 @@ fn phases(world: &World, image: GroupImage) -> [u64; 4] {
 #[test]
 fn independent_four_phase_singletons_reference_and_dense_work_match_literal_equations() {
     let world = fixture();
-    assert_eq!(phases(&world, GroupImage::Current), [536, 238, 344, 108]);
-    assert_eq!(world_work(&world), 2452);
+    assert_eq!(phases(&world, GroupImage::Current), [728, 334, 472, 108]);
+    assert_eq!(world_work(&world), 3284);
     assert_eq!(
-        check_work(&world, 2451),
+        check_work(&world, 3283),
         Err(GroupedOwnershipError::WorkLimit)
     );
-    assert_eq!(check_work(&world, 2452), Ok(()));
+    assert_eq!(check_work(&world, 3284), Ok(()));
     let mut bootstrap = World::default();
     let (id, value) = Account::new(BOB_ID.clone()).build(&BOB_ID).into_key_value();
     bootstrap.accounts.insert(id, value);
@@ -59,13 +60,13 @@ fn independent_four_phase_singletons_reference_and_dense_work_match_literal_equa
         .account_aliases
         .insert(test_support::alias("wallet"), BOB_ID.clone());
     bootstrap.rebuild_account_rekey_records().unwrap();
-    assert_eq!(phases(&bootstrap, GroupImage::Current), [223, 169, 103, 49]);
-    assert_eq!(world_work(&bootstrap), 1088);
+    assert_eq!(phases(&bootstrap, GroupImage::Current), [287, 233, 135, 49]);
+    assert_eq!(world_work(&bootstrap), 1408);
     assert_eq!(
-        check_work(&bootstrap, 1087),
+        check_work(&bootstrap, 1407),
         Err(GroupedOwnershipError::WorkLimit)
     );
-    assert_eq!(check_work(&bootstrap, 1088), Ok(()));
+    assert_eq!(check_work(&bootstrap, 1408), Ok(()));
     let retired = AccountRekeyRecord::new(test_support::alias("wallet"), CARPENTER_ID.clone())
         .repoint_for_account_id_rekey(BOB_ID.clone())
         .unwrap();
@@ -73,12 +74,12 @@ fn independent_four_phase_singletons_reference_and_dense_work_match_literal_equa
         .account_rekey_records
         .insert(test_support::alias("wallet"), retired);
     bootstrap.rebuild_account_rekey_records().unwrap();
-    assert_eq!(world_work(&bootstrap), 2594);
+    assert_eq!(world_work(&bootstrap), 3490);
     assert_eq!(
-        check_work(&bootstrap, 2593),
+        check_work(&bootstrap, 3489),
         Err(GroupedOwnershipError::WorkLimit)
     );
-    assert_eq!(check_work(&bootstrap, 2594), Ok(()));
+    assert_eq!(check_work(&bootstrap, 3490), Ok(()));
     let mut reference = fixture();
     let alias = AccountAlias::new(
         "x".repeat(255).parse().unwrap(),
@@ -92,15 +93,15 @@ fn independent_four_phase_singletons_reference_and_dense_work_match_literal_equa
     reference.rebuild_account_rekey_records().unwrap();
     assert_eq!(
         phases(&reference, GroupImage::Current),
-        [3809, 1246, 2360, 2124]
+        [4001, 1342, 2488, 2124]
     );
-    assert_eq!(world_work(&reference), 19078);
-    assert_eq!(ACCOUNT_REKEY_WORK_PER_ROW, 2 * (3809 + 1246 + 2360 + 2124));
+    assert_eq!(world_work(&reference), 19_910);
+    assert_eq!(ACCOUNT_REKEY_WORK_PER_ROW, 2 * (4001 + 1342 + 2488 + 2124));
     assert_eq!(
-        check_work(&reference, 19077),
+        check_work(&reference, 19_909),
         Err(GroupedOwnershipError::WorkLimit)
     );
-    assert_eq!(check_work(&reference, 19078), Ok(()));
+    assert_eq!(check_work(&reference, 19_910), Ok(()));
     let mut dense = fixture();
     let mut row = test_support::record();
     row.previous_account_ids = vec![ALICE_ID.clone(); 128];
@@ -111,15 +112,15 @@ fn independent_four_phase_singletons_reference_and_dense_work_match_literal_equa
     dense.rebuild_account_rekey_records().unwrap();
     assert_eq!(
         phases(&dense, GroupImage::Current),
-        [22761, 238, 17870, 1378]
+        [31_081, 334, 26_126, 1378]
     );
-    assert_eq!(world_work(&dense), 84494);
+    assert_eq!(world_work(&dense), 117_838);
     assert_eq!(
-        check_work(&dense, 84493),
+        check_work(&dense, 117_837),
         Err(GroupedOwnershipError::WorkLimit)
     );
-    assert_eq!(check_work(&dense, 84494), Ok(()));
-    assert_eq!(16 * ACCOUNT_REKEY_WORK_PER_ROW, 305_248);
+    assert_eq!(check_work(&dense, 117_838), Ok(()));
+    assert_eq!(16 * ACCOUNT_REKEY_WORK_PER_ROW, 318_560);
 }
 #[test]
 fn complete_mask_lookup_member_and_absent_preimage_tails_keep_exact_work() {
@@ -188,12 +189,12 @@ fn complete_mask_lookup_member_and_absent_preimage_tails_keep_exact_work() {
         rows.remove(test_support::alias("absent"));
         rows.commit();
     }
-    assert_eq!(world_work(&world), 2650);
+    assert_eq!(world_work(&world), 3482);
     assert_eq!(
-        check_work(&world, 2649),
+        check_work(&world, 3481),
         Err(GroupedOwnershipError::WorkLimit)
     );
-    assert_eq!(check_work(&world, 2650), Ok(()));
+    assert_eq!(check_work(&world, 3482), Ok(()));
     let world = fixture();
     {
         let mut rows = world.account_rekey_records.block();
@@ -201,12 +202,12 @@ fn complete_mask_lookup_member_and_absent_preimage_tails_keep_exact_work() {
         rows.remove(test_support::alias("absent"));
         rows.commit();
     }
-    assert_eq!(world_work(&world), 2848);
+    assert_eq!(world_work(&world), 3680);
     assert_eq!(
-        check_work(&world, 2847),
+        check_work(&world, 3679),
         Err(GroupedOwnershipError::WorkLimit)
     );
-    assert_eq!(check_work(&world, 2848), Ok(()));
+    assert_eq!(check_work(&world, 3680), Ok(()));
 }
 #[test]
 fn controller_alias_domain_option_and_dataspace_operands_are_fully_prepaid() {
@@ -220,7 +221,9 @@ fn controller_alias_domain_option_and_dataspace_operands_are_fully_prepaid() {
         )
         .unwrap(),
     );
-    for (account, units) in [(&*ALICE_ID, 34), (&multisig, 84)] {
+    let protocol = AccountId::protocol(protocol_domains::ESCROW_CUSTODY, &[b"rekey work"]);
+    for account in [&*ALICE_ID, &multisig, &protocol] {
+        let units = 50;
         assert_eq!(account.units(), units);
         assert_eq!(
             equal(account, account, &mut RekeyWork(2 * units - 1)),
@@ -249,16 +252,19 @@ fn controller_alias_domain_option_and_dataspace_operands_are_fully_prepaid() {
         Err(GroupedOwnershipError::WorkLimit)
     );
     assert_eq!(equal(&alias, &other, &mut RekeyWork(28)), Ok(false));
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    let account = AccountId::new(key);
-    assert_eq!(account.units(), 2);
-    let mut result = None;
-    assert_eq!(
-        allocations_during(|| result = Some(equal(&account, &account, &mut RekeyWork(4)))),
-        0
-    );
-    assert_eq!(result, Some(Ok(true)));
+    // Disposal of a revealed controller does not alter the retained ID or its cost.
+    let mut controller = AccountController::single(ALICE_KEYPAIR.public_key().clone());
+    let account = controller.account_id().unwrap();
+    controller.zeroize_for_confidential_discard();
+    assert_eq!(account.units(), 50);
+    for (limit, expected) in [(99, Err(GroupedOwnershipError::WorkLimit)), (100, Ok(true))] {
+        let mut result = None;
+        assert_eq!(
+            allocations_during(|| result = Some(equal(&account, &*ALICE_ID, &mut RekeyWork(limit)))),
+            0
+        );
+        assert_eq!(result, Some(expected));
+    }
 }
 #[test]
 fn native_iterator_refusal_happens_before_advancing_original_storage() {
@@ -275,15 +281,15 @@ fn native_iterator_refusal_happens_before_advancing_original_storage() {
     );
     assert_eq!(iter.len(), 1);
     assert_eq!(
-        contains_account(members.iter(), &ALICE_ID, &mut RekeyWork(137)),
+        contains_account(members.iter(), &ALICE_ID, &mut RekeyWork(201)),
         Err(GroupedOwnershipError::WorkLimit)
     );
     assert_eq!(
-        contains_account(members.iter(), &ALICE_ID, &mut RekeyWork(138)),
+        contains_account(members.iter(), &ALICE_ID, &mut RekeyWork(202)),
         Ok(true)
     );
     assert_eq!(
-        contains_account(members.iter(), &CARPENTER_ID, &mut RekeyWork(138)),
+        contains_account(members.iter(), &CARPENTER_ID, &mut RekeyWork(202)),
         Ok(false)
     );
 }
@@ -324,7 +330,7 @@ fn every_changed_original_precedes_semantic_or_local_work_refusal() {
     for owner in 0..4 {
         for validation in 0..3 {
             let world = fixture();
-            let checked = CheckedAccountRekeys::capture(&world, 2452).unwrap();
+            let checked = CheckedAccountRekeys::capture(&world, 3284).unwrap();
             match owner {
                 0 => world.account_rekey_records.block().commit(),
                 1 => world.accounts.block().commit(),
@@ -349,7 +355,7 @@ fn every_changed_original_precedes_semantic_or_local_work_refusal() {
 #[test]
 fn actual_later_native_busy_refusal_is_not_short_circuited_by_changed_rows() {
     let world = fixture();
-    let checked = CheckedAccountRekeys::capture(&world, 2452).unwrap();
+    let checked = CheckedAccountRekeys::capture(&world, 3284).unwrap();
     world.account_rekey_records.block().commit();
     let detached = world
         .account_rekey_records_by_account
@@ -373,5 +379,5 @@ fn actual_later_native_busy_refusal_is_not_short_circuited_by_changed_rows() {
         Some(GroupedOwnershipError::Publication(refusal))
     );
     drop(prepared);
-    assert_eq!(check_work(&world, 2452), Ok(()));
+    assert_eq!(check_work(&world, 3284), Ok(()));
 }

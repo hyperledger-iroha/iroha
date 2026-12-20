@@ -17,7 +17,6 @@ use std::{
 use eyre::{Result, ensure, eyre};
 use integration_tests::{sandbox, sync::get_status_with_retry_at_least};
 use iroha::{
-    client::sccp::SccpFinalityAt,
     crypto::{
         Algorithm, KeyPair,
         bls::consensus::{ConsensusDigest, aggregate, sign},
@@ -242,9 +241,7 @@ fn four_validators_publish_native_sccp_finality_and_refuse_unqualified_launch() 
                 generation.members.len() == 4 && generation.members.iter().all(Option::is_some)
             );
             ensure!(generation.liable && generation.start_height == 1);
-            let certificate = client
-                .sccp()
-                .finality(SccpFinalityAt::Height(NonZeroU64::new(after).unwrap()))?;
+            let certificate = native_read::finality(&client, NonZeroU64::new(after).unwrap())?;
             ensure!(certificate.committee == keys);
             let verified = verify_certificate(
                 &instance,
@@ -378,24 +375,15 @@ fn agreed_certificate(
     for peer in network.peers() {
         let client = peer.client();
         // A CommitQC and Kura's durable hash journal can precede State publication.
-        // Fence the exact peer's applied view before its one original certificate read.
+        // Fence that peer's applied view before requesting its exact certificate.
         get_status_with_retry_at_least(&client, height)?;
-        let certificate = client
-            .sccp()
-            .finality(SccpFinalityAt::Height(
-                NonZeroU64::new(height).ok_or_else(|| eyre!("zero certificate height"))?,
+        let at = NonZeroU64::new(height).ok_or_else(|| eyre!("zero certificate height"))?;
+        let certificate = native_read::finality(&client, at).map_err(|error| {
+            error.wrap_err(format!(
+                "peer {} certificate height {height}",
+                peer.mnemonic()
             ))
-            .map_err(|error| {
-                let context = match &error {
-                    iroha::Error::Http { body, .. } => format!(
-                        "peer {} certificate height {height}; response body prefix: {:?}",
-                        peer.mnemonic(),
-                        String::from_utf8_lossy(&body[..body.len().min(512)]),
-                    ),
-                    _ => format!("peer {} certificate height {height}", peer.mnemonic()),
-                };
-                eyre::Report::from(error).wrap_err(context)
-            })?;
+        })?;
         ensure!(certificate.height == height && certificate.committee == keys);
         let verified = verify_certificate(
             instance,
@@ -876,9 +864,7 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
             .collect::<Vec<_>>();
         runtime.block_on(network.ensure_blocks(anchor_height))?;
         get_status_with_retry_at_least(&client, 4_097)?;
-        let seal = client
-            .sccp()
-            .finality(SccpFinalityAt::Height(NonZeroU64::new(4_097).unwrap()))?;
+        let seal = native_read::finality(&client, NonZeroU64::new(4_097).unwrap())?;
         let seal_header = SccpFinalityHeaderV1::parse(&seal.header)?;
         let anchor_seal_certificate = agreed_certificate(
             &network,
@@ -892,11 +878,26 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
         // adversarial evidence submitted through the ordinary native ingress;
         // no consensus process, state record or protocol clock is changed.
         let client = network.peers()[0].client();
-        let anchor = native_read::read(&client, "sccp.evidence.anchor", |bounded| {
-            bounded
-                .sccp()
-                .anchor_witness(NonZeroU64::new(normal_height).unwrap())
-        })?;
+        let requested =
+            NonZeroU64::new(normal_height).ok_or_else(|| eyre!("zero anchor height"))?;
+        // Distinguish the initial read from the independent agreement pass,
+        // including its repeat on peer zero. Every read keeps its original budget.
+        let read_anchor = |source: &iroha::blocking::Client, peer_index: usize, phase: &str| {
+            let started = Instant::now();
+            let mut attempts = 0_u32;
+            native_read::read(source, "sccp.evidence.anchor", |bounded| {
+                attempts += 1;
+                bounded.sccp().anchor_witness(requested)
+            })
+            .map_err(|error| {
+                error.wrap_err(format!(
+                    "anchor {phase} peer_index={peer_index} height={requested} attempts={attempts} elapsed_ms={} http_budget_ms={}",
+                    started.elapsed().as_millis(),
+                    source.client().torii_request_timeout().as_millis(),
+                ))
+            })
+        };
+        let anchor = read_anchor(&client, 0, "initial")?;
         ensure!(anchor.height == normal_height && anchor.chunk == 0 && anchor.witness.is_some());
         let witness = anchor
             .witness
@@ -909,13 +910,10 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
             &keys,
         )?;
         ensure!(witness.core_hash == authentic.qc.block_hash && witness.result == authentic.result);
-        for peer in network.peers() {
+        for (index, peer) in network.peers().iter().enumerate() {
             ensure!(
-                native_read::read(&peer.client(), "sccp.evidence.anchor", |bounded| {
-                    bounded
-                        .sccp()
-                        .anchor_witness(NonZeroU64::new(normal_height).unwrap())
-                })? == anchor
+                read_anchor(&peer.client(), index, "agreement")? == anchor,
+                "anchor witness differs at peer_index={index} height={requested}"
             );
         }
         let stake_before = client

@@ -270,7 +270,6 @@ async fn genesis_transactions_are_validated_by_executor() -> Result<()> {
         &placeholder,
         register_domain.into(),
         "Repetition(RepetitionError { instruction: Register, id: DomainId(DomainId { name: Name(\"kingdom\"), dataspace: Name(\"universal\") }) })",
-        Duration::from_secs(30),
     )
     .await
 }

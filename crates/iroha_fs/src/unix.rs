@@ -1170,8 +1170,12 @@ impl Directory {
         self.remove_file_native(name, true, Some(expected), LinkPolicy::Single)
     }
 
-    pub(super) fn remove_regular_native(&self, name: &OsStr) -> io::Result<bool> {
-        self.remove_file_native(name, false, None, LinkPolicy::Single)
+    pub(super) fn remove_regular_native(
+        &self,
+        name: &OsStr,
+        expected: Option<&FileSnapshot>,
+    ) -> io::Result<bool> {
+        self.remove_file_native(name, false, expected, LinkPolicy::Single)
     }
 
     pub(super) fn remove_build_output_native(&self, name: &OsStr) -> io::Result<bool> {

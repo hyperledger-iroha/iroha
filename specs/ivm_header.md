@@ -20,7 +20,7 @@ engine serves only explicitly selected profiles.
   - 8..16: `max_cycles: u64` (little‑endian cycle limit; nonzero)
   - 16: `abi_version: u8`
   - 17..49: `abi_hash: [u8; 32]` (Iroha Hash v1 commitment to the canonical descriptor of the profile)
-- C10 profiles (`iroha.ivm.runtime_lifecycle.v1`, and C10 ABI V1 when selected explicitly): 48 bytes total
+- C10 profiles use 48 bytes, including the explicitly selected C10 ABI V1, runtime lifecycle and subscription billing profiles.
   - 0..4: magic `IVM\0`
   - 4: `version_major: u8`
   - 5: `version_minor: u8`
@@ -29,6 +29,13 @@ engine serves only explicitly selected profiles.
   - 15: `abi_version: u8`
   - 16..48: `abi_hash: [u8; 32]` (Iroha Hash v1 commitment to the canonical descriptor of the profile)
 <!-- END GENERATED HEADER LAYOUT -->
+
+The selected `iroha.ivm.subscription_billing.v1` trigger requires the exact
+C10 1.1 header with mode and cycle bound zero, ABI version 1 and ABI hash
+`b05e5d8c2bc70b6820030347bf3a75b42186f7311c726d1ba7e7533ba4e39439`.
+Its entire body is the eight bytes `a5 00 00 60 00 00 00 49`. Extra sections,
+arguments and trailing instructions are invalid. Only time-trigger registration
+and execution resolve this profile. See [subscription billing](subscriptions_api.md).
 
 Mode bits
 - Baseline: `ZK = 0x01`, `VECTOR = 0x02`.
@@ -158,6 +165,7 @@ closed.
 | ABI v1 | 9efc1799b241b87b11ae2a8670a13ae62ae56fefb47efdb3dd51c1c553963623 |
 | iroha.ivm.runtime_lifecycle.v1 | cc25d2003769746ef7968ac4456a8953cc65473077be378b08daf45d97fd696d |
 | iroha.ivm.generic_carrier.v1 | 1f351d6530e7ae18c79f000a677539d081b365d9d733122b1283f89f657f8f47 |
+| iroha.ivm.subscription_billing.v1 | b05e5d8c2bc70b6820030347bf3a75b42186f7311c726d1ba7e7533ba4e39439 |
 <!-- END GENERATED ABI HASHES -->
 
 - ABI V1 is the sole first-release version. Each engine fixes its own instruction

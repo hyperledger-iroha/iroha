@@ -392,6 +392,9 @@ def native_checks():
     check("sorafsInventory", "let Err(reason) = crate::smartcontracts::isi::sorafs_authority::validate_activation_inventory(&*wtx)",
           "(!n .sorafsNewlyEnabled || n .sorafsInventory)")
     parts.append("}")
+    check("redemptionTransition", """let Err(reason) = crate::kagemusha_wallet_v1::redemption::check_transition(
+        &*wtx, &applied.selection, record.change_set.effective_height)""",
+          "n .redemptionTransition")
     names.append("spartanCutover")
     check("spartanTransition", """let Err(reason) = crate::kagemusha_wallet_v1::spartan::validate_cutover(
         &current, &applied.selection, record.change_set.effective_height)

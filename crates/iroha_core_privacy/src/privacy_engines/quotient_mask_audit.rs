@@ -10,7 +10,10 @@
 //! programmed oracle. They check the construction and its implementation, not the written
 //! confidentiality argument, whose open items are listed in `specs/private_settlement.md`.
 use super::*;
-use crate::privacy_engines::apz1_rom_model;
+use crate::privacy_engines::apz1_rom_model::{
+    self,
+    history::{History, Refusal},
+};
 use rand::SeedableRng as _;
 use rand_chacha::ChaCha12Rng;
 use std::collections::BTreeSet;
@@ -190,6 +193,48 @@ fn production_note_profiles_share_the_analyzed_quotient_geometry() {
     }
 }
 
+/// The same geometry clause appears in every current profile. It cannot by itself
+/// identify a relation, its prover randomness domain, or its verification transcript.
+#[test]
+fn native_note_profiles_refuse_substitution_under_identical_geometry() {
+    use crate::privacy_engines::{
+        atomic_private_settlement, ivm_private_note, pq_masp, private_swap,
+    };
+    let profiles = [
+        ivm_private_note::stark::private_note_protocol_v1(),
+        pq_masp::stark::pq_masp_protocol_v1(),
+        atomic_private_settlement::stark::settlement_protocol_v1(),
+        private_swap::private_swap_stark_protocol_v1(),
+    ];
+    for (index, profile) in profiles.iter().copied().enumerate() {
+        let other = profiles[(index + 1) % profiles.len()];
+        let refused = |changed: ProofManagedNoteStarkProtocolV1| {
+            assert_eq!(
+                changed.validate(),
+                Err(ProofManagedNoteStarkErrorV1::InvalidProfile)
+            );
+        };
+        let mut changed = profile;
+        changed.parameters.quotient_mask_domain = other.parameters.quotient_mask_domain;
+        refused(changed);
+        let mut changed = profile;
+        changed.profile_descriptor = other.profile_descriptor;
+        refused(changed);
+        let mut changed = profile;
+        changed.domains = other.domains;
+        refused(changed);
+        let mut changed = profile;
+        changed.parameters.proof_magic = *b"BAD1";
+        refused(changed);
+        let mut changed = profile;
+        changed.parameters.proof_version += 1;
+        refused(changed);
+        let mut changed = profile;
+        changed.parameters.maximum_proof_bytes -= 1;
+        refused(changed);
+    }
+}
+
 /// Assert that the profile selects boundary masks and its descriptor names their geometry.
 pub(in crate::privacy_engines) fn assert_descriptor_names_masked_geometry_v1<
     A: ProofManagedNoteStarkAdapterV1,
@@ -273,6 +318,27 @@ pub(in crate::privacy_engines) fn assert_masked_quotient_openings_v1<
     let second = prove_v1(adapter, base_columns, 742);
     let (mut proof, mut deep) = decode(&first);
     let (other, other_deep) = decode(&second);
+
+    // Public lengths and shapes are fixed. The four private commitments,
+    // FRI layers, terminal and DEEP openings must be independently fresh.
+    assert_eq!(first.len(), second.len());
+    assert_eq!(proof.queries.len(), other.queries.len());
+    assert!(proof.trace_groups[0].base_root != other.trace_groups[0].base_root);
+    assert!(proof.trace_groups[0].aux_root != other.trace_groups[0].aux_root);
+    assert!(proof.composition_roots != other.composition_roots);
+    assert!(proof.fri_mask_roots != other.fri_mask_roots);
+    assert!(proof.fri_lanes[0].roots != other.fri_lanes[0].roots);
+    assert_eq!(proof.fri_lanes[0].terminal_values.len(), 1024);
+    assert!(proof.fri_lanes[0].terminal_values != other.fri_lanes[0].terminal_values);
+    assert!(deep.trace_groups != other_deep.trace_groups);
+    // Reusing the same public statement does not authorize mixing transcripts.
+    assert!(verify(&encode(&proof, &other_deep)).is_err());
+    let mut rebound = proof.clone();
+    rebound.fri_lanes[0]
+        .terminal_values
+        .clone_from(&other.fri_lanes[0].terminal_values);
+    assert!(verify(&encode(&rebound, &deep)).is_err());
+    drop(rebound);
 
     // The opened points are distinct: distinct coset positions and one DEEP point off the
     // coset. There are fewer of them than coefficients in each boundary polynomial.
@@ -377,23 +443,54 @@ pub(in crate::privacy_engines) fn assert_masked_quotient_openings_v1<
 ///
 /// The simulator sees only the public statement. Its transcript must be rejected under the
 /// fixed hash, accepted in the programmed classical oracle, and an altered opening must
-/// still be rejected there. Callers run this experiment in isolation because the oracle
-/// table is process-global.
+/// still be rejected there. Hold the oracle across both proofs and the fixed-hash controls.
 pub(in crate::privacy_engines) fn assert_public_only_simulation_v1<
     A: ProofManagedNoteStarkAdapterV1,
 >(
     adapter: &A,
     label: &str,
 ) {
+    assert_public_only_simulation_with_verifier_v1(adapter, label, |bytes| {
+        verify_proof_managed_note_stark_v1(adapter, bytes)
+    });
+}
+
+/// Run the same repeated-use checks through a profile's public verification facade.
+pub(in crate::privacy_engines) fn assert_public_only_simulation_with_verifier_v1<
+    A: ProofManagedNoteStarkAdapterV1,
+    Error: core::fmt::Debug,
+>(
+    adapter: &A,
+    label: &str,
+    verify: impl Fn(&[u8]) -> Result<(), Error>,
+) {
+    let mut session = apz1_rom_model::Experiment::begin();
     let prepared = prepare_note_profile_with_fixed_v1(adapter, false).expect("note geometry");
     let parameters = prepared.protocol.parameters;
     let layout = &prepared.layout;
-    let verify = |bytes: &[u8]| verify_proof_managed_note_stark_v1(adapter, bytes);
     let expected_bytes = aggregate::maximum_encoded_proof_with_deep_bytes_v1(parameters, layout)
         .expect("fixed wire length");
-    let mut previous = None;
+    let mut previous: Option<Vec<u8>> = None;
+    let mut history = Vec::new();
+    // An aborted attempt spends its own slot. The two completed attempts
+    // use one oracle and share one observer budget of six queries.
+    let mut oracle = History::new(3, 6);
+    assert_eq!(oracle.attempt(None), Err(Refusal::Aborted));
+    // The funded APZ1 statement includes a fresh hybrid capsule, so a fixed
+    // seed identifies a transcript only together with its public input.
+    let public_digest = hex::encode(adapter.public_input_digest_v1().unwrap().to_bytes());
     for seed in [19_u8, 91_u8] {
         let (encoded, programs) = super::apz1_simulator::simulate(adapter, [seed; 32]);
+        if previous.is_none() {
+            // Repeat the first simulation locally, without issuing a second
+            // oracle response or consuming another observer attempt.
+            let (again, roots) = super::apz1_simulator::simulate(adapter, [seed; 32]);
+            assert!(encoded == again, "fixed public input must replay exactly");
+            assert!(
+                programs == roots,
+                "programmed compressions must replay exactly"
+            );
+        }
         assert_eq!(encoded.len(), expected_bytes);
         assert!(
             verify(&encoded).is_err(),
@@ -401,22 +498,80 @@ pub(in crate::privacy_engines) fn assert_public_only_simulation_v1<
         );
         let (mut altered, deep) =
             aggregate::decode_proof_with_deep_v1(&encoded, parameters, layout).expect("wire");
-        let word = &mut altered.queries[0].fri_mask_values[0][0];
+        // Select a query using the previous public proof, preserving the two
+        // independently seeded transcripts. No witness is supplied to the model.
+        let index = previous.as_ref().map_or(0, |prev| {
+            let digest = <sha2::Sha256 as sha2::Digest>::digest(prev);
+            usize::from(digest[0]) % altered.queries.len()
+        });
+        let word = &mut altered.queries[index].fri_mask_values[0][0];
         *word = u64::from(*word == 0);
         let altered = aggregate::encode_proof_with_deep_v1(&altered, &deep, parameters, layout)
             .expect("encode");
-        apz1_rom_model::with_fixture(programs, || {
-            verify(&encoded).expect("complete verifier in the programmed oracle");
-            assert!(verify(&altered).is_err());
-        });
-        assert!(verify(&encoded).is_err());
-        if let Some(prev) = previous {
-            assert_ne!(encoded, prev);
+        if let Some(prev) = &previous {
+            assert!(encoded.as_slice() != prev.as_slice());
+            let touched = session.with_fixture(programs.clone(), || {
+                assert!(
+                    verify(prev).is_err(),
+                    "second fixture cannot open first proof"
+                );
+            });
+            assert_eq!(touched, 0);
         }
+        // Check the same proposed programming in a separate negative
+        // experiment where one input had already been queried. This is a
+        // forced collision, not an observer predicting a hidden preimage.
+        assert_eq!(programs.len(), 4);
+        let roots: [_; 4] = std::array::from_fn(|i| (programs[i].key(), programs[i].value));
+        let mut prequeried = oracle.clone();
+        let entry = &programs[index % roots.len()];
+        let natural = || {
+            crate::privacy_engines::transparent_stark::privacy_outer_merkle_node_v1(
+                entry.context,
+                &entry.role,
+                entry.level,
+                0,
+                entry.left,
+                entry.right,
+            )
+            .unwrap()
+        };
+        let public = prequeried.query(entry.key(), natural).unwrap();
+        assert_eq!(
+            prequeried.attempt(Some(roots.clone())),
+            Err(Refusal::Collision)
+        );
+        assert_eq!(prequeried.query(entry.key(), || unreachable!()), Ok(public));
+
+        oracle.attempt(Some(roots)).unwrap();
+        for observed in [entry, history.first().unwrap_or(entry), &programs[3]] {
+            assert_eq!(
+                oracle.query(observed.key(), || panic!(
+                    "an emitted opening must retain its public answer"
+                )),
+                Ok(observed.value),
+            );
+        }
+        history.extend(programs);
+        let touched = session.with_fixture(history.clone(), || {
+            verify(&encoded).expect("complete verifier in the programmed oracle");
+            if let Some(prev) = &previous {
+                verify(prev).expect("first proof remains valid after the second");
+            }
+        });
+        assert_eq!(touched, history.len());
+        session.with_fixture(history.clone(), || assert!(verify(&altered).is_err()));
+        assert!(verify(&encoded).is_err());
+        let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&encoded));
         eprintln!(
-            "{label} full verifier: public-only simulation seed={seed}, {} bytes; model accepted, fixed hash and altered opening rejected",
+            "{label} full verifier: public-only simulation seed={seed}, statement={public_digest}, {} bytes, sha256={sha256}, {touched} distinct oracle inputs; model accepted, fixed hash and altered opening rejected",
             encoded.len()
         );
         previous = Some(encoded);
     }
+    assert_eq!(oracle.attempt(None), Err(Refusal::Attempts));
+    assert_eq!(
+        oracle.query(history[0].key(), || unreachable!()),
+        Err(Refusal::Queries)
+    );
 }

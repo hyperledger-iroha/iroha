@@ -181,9 +181,12 @@ not yet committed.
 
   In the same pass, the DER closed forms and the shifted affine sums must
   equal direct interpolation at a fixed extension point and at its next-row
-  translate, or profile construction fails. No constraint, column, opening
-  or proof byte changed. The compiled-profile pin is `694620f9`; `82e3b93f`,
-  exactly the first 29 fields, is a rejection fixture. Controls:
+  translate, or profile construction fails. The current compiled profile
+  `e8688e55` binds the wallet commitment through the Projection table.
+  Tests reject both the prior Projection reference (`694620f9`) and the
+  first 29 fields alone (`82e3b93f`). The following controls cover the binding.
+  - `compiled_profile_rejects_the_pre_commitment_wallet_projection` restores
+    only field 33 and checks rejection by the MAIN verifier.
   - `every_verifier_fixed_source_is_bound_by_a_compiled_profile_field`, a
     census that matches every evaluator kind `prepare_main_deep_fixed_v1`
     uses, exhaustively, to the field that binds it, so a new fixed source
@@ -438,8 +441,8 @@ Applied as proposed on 2026-11-11 with the owner's approval and committed as
 
 ### Gap 10: bind every verifier-derived table (applied)
 
-Applied on 2026-11-12 with the owner's approval, not yet committed; its pin
-is `694620f9`. The approved sketch digested the constant tables directly and
+The initial table binding in `694620f9` predates the wallet commitment.
+The approved sketch digested the constant tables directly and
 the statement-dependent ones at a reference statement for each disclosure
 count. Choices made within it:
 

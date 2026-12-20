@@ -247,3 +247,661 @@ fn body_store_full_replica_rejoins() {
         );
     }
 }
+
+/// F40 (§15 Q2), seed 0. Size two stores to the exact signed prefix of a
+/// vote blackout, *in addition to* six certified records and one apply slot.
+/// Compare with the same network where only one member runs out of space.
+/// The constrained pair cannot fresh-prepare a quorum after healing. The
+/// live members still hold a common earlier successful Prepare. Their
+/// delayed votes can recover that exact certificate without deleting files.
+#[test]
+fn f40_signed_prefix_recovers_with_quorum_under_pressure() {
+    use super::super::custody::{RESERVE_RECORDS, record_bound};
+    use crate::sumeragi::body_record::record_len;
+    const PREFIX: u64 = 14_000;
+    const HEAL: u64 = 20_000;
+    const END: u64 = 100_000;
+    let scenario = || {
+        let mut sc = scenarios::smoke(0, 4);
+        sc.name = "F40".into();
+        sc.host = driver_host;
+        sc.net_rules = vec![NetRule::DropVotes {
+            from: 0,
+            until: HEAL,
+        }];
+        sc.heal_at = HEAL;
+        sc.duration = END;
+        sc.script.push((PREFIX + 1, Fault::Crash(0)));
+        sc.script.push((PREFIX + 301, Fault::Restart(0)));
+        sc
+    };
+    let bytes = |world: &World, m: usize| {
+        world.replicas[m]
+            .bodies
+            .values()
+            .map(|body| record_len(body).unwrap())
+            .sum::<u64>()
+    };
+    let mut control = World::new(scenario());
+    control.run_until(PREFIX);
+    assert!(control.failure.is_none(), "{:?}", control.failure);
+    let fresh = [bytes(&control, 0), bytes(&control, 1)];
+    let record = record_bound(u64::from(scenario().params.max_block_bytes));
+    for m in 0..2 {
+        let replica = &control.replicas[m];
+        assert!(
+            replica.bodies.len() >= 2,
+            "distinct proposals before the first lock"
+        );
+        assert!(
+            replica.records.values().any(|file| {
+                file.record.prepare_signature.is_some() && file.record.lock.is_none()
+            })
+        );
+    }
+    for limited in [1, 2] {
+        let mut sc = scenario();
+        for (m, &share) in fresh.iter().enumerate().take(limited) {
+            let mut profile = sc.profile(m);
+            profile.body_capacity = Some((RESERVE_RECORDS + 1) * record + share);
+            sc.set_profile(m, profile);
+        }
+        let mut world = World::new(sc);
+        world.run_until(PREFIX);
+        for (m, &share) in fresh.iter().enumerate().take(limited) {
+            assert_eq!(bytes(&world, m), share);
+        }
+        world.run_until(HEAL - 1);
+        assert!(world.failure.is_none(), "{:?}", world.failure);
+        assert!(
+            world.oracle.refs[0].is_empty(),
+            "no commit during vote blackout"
+        );
+        for (m, &share) in fresh.iter().enumerate().take(limited) {
+            assert_eq!(bytes(&world, m), share);
+            let status = world.replicas[m].host.core().unwrap().status();
+            assert!(!status.abstaining && status.high_qc_view.is_none());
+            let limit = world.machines[m].profile.body_capacity.unwrap();
+            assert_eq!(limit - share, (RESERVE_RECORDS + 1) * record);
+        }
+        world.run().unwrap_or_else(|report| {
+            panic!(
+                "F40 must recover a delayed Prepare quorum with {limited} full members: {report}"
+            )
+        });
+        for replica in &world.replicas {
+            assert!(
+                replica.applied.0 > 0,
+                "F40 must recover a delayed Prepare quorum"
+            );
+        }
+        for m in 0..limited {
+            assert!(bytes(&world, m) <= world.machines[m].profile.body_capacity.unwrap());
+        }
+        assert_eq!(world.stats.crashes, 1);
+        assert_eq!(world.stats.capacity_refusals, 0);
+    }
+}
+
+/// F40, seed 0. Every member fills its own fresh share with the same
+/// signed prefix. The blackout lasts across a simultaneous loss of RAM.
+#[test]
+fn f40_all_holders_restart_after_the_last_signed_view() {
+    restart_under_full_custody(true);
+}
+
+/// Both groups have two holders. Without the live members' newer
+/// acknowledgement, neither view can collect three votes after healing.
+#[test]
+fn f40_two_restarted_and_two_live_holders_recover_the_last_signed_view() {
+    restart_under_full_custody(false);
+}
+
+fn restart_under_full_custody(all: bool) {
+    use super::super::custody::{RESERVE_RECORDS, record_bound};
+    use crate::sumeragi::body_record::record_len;
+    const FILL: u64 = 6_000;
+    // At 14 s not every member has durably moved beyond the live vote
+    // window. Keep the stores full throughout two further timeouts.
+    const CRASH: u64 = 36_000;
+    const HEAL: u64 = CRASH + 6_000;
+    let scenario = || {
+        let mut sc = scenarios::smoke(0, 4);
+        sc.name = "F40".into();
+        // Keep one transaction per legal payload even after the long blackout.
+        // Otherwise the accumulated second block alone exceeds the entire
+        // two-record fresh share even after the first height is pruned.
+        sc.params.max_block_bytes = 1024;
+        sc.workload.as_mut().unwrap().pad = 768;
+        sc.host = driver_host;
+        sc.net_rules = vec![NetRule::DropVotes {
+            from: 0,
+            until: HEAL,
+        }];
+        sc.heal_at = HEAL;
+        sc.duration = HEAL + 80_000;
+        if all {
+            sc.script.push((CRASH, Fault::CrashAll));
+            sc.script.push((CRASH + 300, Fault::RestartAll));
+        } else {
+            for m in 0..2 {
+                sc.script.push((CRASH, Fault::Crash(m)));
+            }
+            for m in 0..2 {
+                sc.script.push((CRASH + 300, Fault::Restart(m)));
+            }
+        }
+        sc
+    };
+    let bytes = |world: &World, m: usize| {
+        world.replicas[m]
+            .bodies
+            .values()
+            .map(|body| record_len(body).unwrap())
+            .sum::<u64>()
+    };
+    let mut sc = scenario();
+    let reserve = (RESERVE_RECORDS + 1) * record_bound(u64::from(sc.params.max_block_bytes));
+    let mut control = World::new(scenario());
+    control.run_until(FILL);
+    assert!(control.failure.is_none(), "{:?}", control.failure);
+    for m in 0..4 {
+        assert!(control.replicas[m].bodies.len() >= 2);
+        let mut profile = sc.profile(m);
+        assert!(bytes(&control, m) >= u64::from(sc.params.max_block_bytes));
+        profile.body_capacity = Some(reserve + bytes(&control, m));
+        sc.set_profile(m, profile);
+    }
+    let mut world = World::new(sc);
+    world.run_until(CRASH - 1);
+    assert!(world.failure.is_none(), "{:?}", world.failure);
+    let mut candidate = None;
+    for (m, replica) in world.replicas.iter().enumerate() {
+        assert_eq!(bytes(&world, m), bytes(&control, m));
+        let record = &replica.records.values().next().unwrap().record;
+        assert!(record.lock.is_none() && record.prepare_signature.is_some());
+        let prepared = record.prepare.unwrap();
+        assert!(
+            record.resume_view() > prepared.view + 1,
+            "member {m} still has Prepare v{} in the live window at durable v{}",
+            prepared.view,
+            record.resume_view(),
+        );
+        assert_eq!(*candidate.get_or_insert(prepared), prepared);
+    }
+    world.run_until(HEAL - 1);
+    assert!(world.failure.is_none(), "{:?}", world.failure);
+    assert_eq!(world.stats.crashes, if all { 4 } else { 2 });
+    assert!(world.oracle.refs[0].is_empty());
+    for (m, replica) in world.replicas.iter().enumerate() {
+        assert!(replica.host.core().unwrap().status().high_qc_view.is_none());
+        assert_eq!(bytes(&world, m), bytes(&control, m));
+    }
+    world.run().unwrap();
+    for (m, replica) in world.replicas.iter().enumerate() {
+        assert!(replica.applied.0 > 0);
+        assert!(bytes(&world, m) <= reserve + bytes(&control, m));
+    }
+    assert_eq!(world.stats.capacity_refusals, 0);
+}
+
+/// F40, seed 0. Two members exhausted the fresh share one view before
+/// the other two. Neither final Prepare has three original signers.
+#[test]
+fn f40_restarts_recover_the_first_prepare_after_a_two_two_split() {
+    recover_first_after_uneven_prefix(false);
+}
+
+/// F40, seed 0. Every member has a different final Prepare. All four
+/// have a durable successful Prepare from the first view.
+#[test]
+fn f40_restarts_recover_the_first_prepare_after_four_distinct_last_views() {
+    recover_first_after_uneven_prefix(true);
+}
+
+fn recover_first_after_uneven_prefix(distinct: bool) {
+    use super::super::custody::{RESERVE_RECORDS, record_bound};
+    use crate::sumeragi::body_record::record_len;
+    let crash = if distinct { 90_000 } else { 36_000 };
+    let heal = crash + 6_000;
+    let scenario = || {
+        let mut sc = scenarios::smoke(0, 4);
+        sc.name = "F40".into();
+        sc.host = driver_host;
+        sc.params.max_block_bytes = 1024;
+        sc.workload.as_mut().unwrap().pad = 768;
+        sc.net_rules = vec![NetRule::DropVotes {
+            from: 0,
+            until: heal,
+        }];
+        sc.heal_at = heal;
+        sc.duration = heal + 80_000;
+        sc.script.push((crash, Fault::CrashAll));
+        sc.script.push((crash + 300, Fault::RestartAll));
+
+        sc
+    };
+    let mut sc = scenario();
+
+    // Calibrate using actual stored records. Each leader has room for
+    // its final proposal so that no earlier refusal changes the prefix.
+    let mut control = World::new(scenario());
+    control.run_until(20_000);
+    assert!(control.failure.is_none(), "{:?}", control.failure);
+    let mut last = [1_u64; 4];
+    for body in control.replicas[0].bodies.values() {
+        let header = body.header();
+        if (1..=4).contains(&header.origin_view) {
+            let owner = control.instances[0]
+                .committee(1)
+                .get(header.proposer)
+                .unwrap();
+            let m = control.key_owner[owner];
+            if distinct {
+                last[m] = header.origin_view;
+            } else if header.origin_view == 2 {
+                last[m] = 2;
+                last[(m + 1) % 4] = 2;
+            }
+        }
+    }
+    let mut views = last;
+    views.sort_unstable();
+    assert_eq!(views, if distinct { [1, 2, 3, 4] } else { [1, 1, 2, 2] });
+    let reserve = (RESERVE_RECORDS + 1) * record_bound(u64::from(sc.params.max_block_bytes));
+    let bytes = |w: &World, m: usize, view: u64| {
+        w.replicas[m]
+            .bodies
+            .values()
+            .filter(|body| body.header().origin_view <= view)
+            .map(|body| record_len(body).unwrap())
+            .sum::<u64>()
+    };
+    let shares: [u64; 4] = std::array::from_fn(|m| bytes(&control, m, last[m]));
+    for (m, &share) in shares.iter().enumerate() {
+        let mut profile = sc.profile(m);
+        profile.body_capacity = Some(share + reserve);
+        sc.set_profile(m, profile);
+    }
+    let signed = |w: &World, m: usize| {
+        let record = &w.replicas[m].records.values().next().unwrap().record;
+        assert!(record.lock.is_none() && record.prepare_signature.is_some());
+        record.prepare.unwrap()
+    };
+    let mut w = World::new(sc);
+    // Wait for all original signing writes, including stage-B voters.
+    // Do not infer a shared vote from four copies of the body.
+    for step in 1..=60 {
+        w.run_until(step * 100);
+        if w.replicas.iter().all(|r| {
+            r.records
+                .values()
+                .any(|file| file.record.prepare_signature.is_some())
+        }) {
+            break;
+        }
+    }
+    let first = signed(&w, 0);
+    assert_eq!(first.view, 0);
+    for m in 0..4 {
+        assert_eq!(signed(&w, m), first);
+    }
+    for t in [crash - 1, heal - 1] {
+        w.run_until(t);
+        assert!(w.failure.is_none(), "{:?}", w.failure);
+        assert!(w.oracle.refs[0].is_empty());
+        assert_eq!(w.stats.crashes, if t < crash { 0 } else { 4 });
+        for (m, r) in w.replicas.iter().enumerate() {
+            let record = &r.records.values().next().unwrap().record;
+            let vote = signed(&w, m);
+            assert_eq!(vote.view, last[m]);
+            assert!(record.resume_view() > vote.view + 1);
+            assert!(r.bodies.contains_key(&first.block_hash));
+            assert!(r.bodies.contains_key(&vote.block_hash));
+            assert_eq!(bytes(&w, m, u64::MAX), shares[m]);
+            let status = r.host.core().unwrap().status();
+            assert!(!status.abstaining && status.high_qc_view.is_none());
+        }
+    }
+    w.run()
+        .unwrap_or_else(|report| panic!("F40 last views {last:?}: {report}"));
+    let block = &w.oracle.refs[0][&1];
+    assert_eq!((block.bh, block.result), (first.block_hash, first.result));
+    assert_eq!(block.header.origin_view, first.view);
+    assert!(block.view > *last.iter().max().unwrap());
+    for (m, r) in w.replicas.iter().enumerate() {
+        assert!(r.applied.0 >= 3);
+        assert!(bytes(&w, m, u64::MAX) <= shares[m] + reserve);
+    }
+    assert_eq!(w.stats.capacity_refusals, 0);
+}
+
+/// F40 (§7.4), seed 0. Lose payload rows instead of votes so each leader
+/// prepares alone. After B reopens its original store, vary only its free
+/// space for the pending proposal. This checks admission at the byte
+/// boundary, independently of recovery from prolonged full-store pressure.
+#[test]
+fn f40_disjoint_restart_requires_room_for_the_exact_prepare_body() {
+    use iroha_sumeragi::{message::VoteKind, preimage::vote_preimage};
+
+    use super::super::custody::{RESERVE_RECORDS, record_bound};
+    use super::sim_host::REFUSED_BODIES;
+    use crate::sumeragi::body_record::record_len;
+
+    const B: usize = 1;
+    const HEAL: u64 = 176_000;
+    let scenario = || {
+        let mut sc = scenarios::smoke(0, 4);
+        sc.name = "F40".into();
+        sc.host = driver_host;
+        sc.params.max_block_bytes = 1024;
+        sc.workload.as_mut().unwrap().pad = 768;
+        sc.net_rules = (0..4).map(NetRule::DropRowsTo).collect();
+        sc.heal_at = HEAL;
+        sc.duration = HEAL + 500_000;
+        sc
+    };
+
+    // Measure the first two durable records per machine. A and B fill
+    // that share. C and D each have one additional maximum-sized slot.
+    let mut control = World::new(scenario());
+    control.run_until(HEAL - 6_001);
+    assert!(control.failure.is_none(), "{:?}", control.failure);
+    let bound = record_bound(u64::from(scenario().params.max_block_bytes));
+    let reserve = (RESERVE_RECORDS + 1) * bound;
+    let shares: [u64; 4] = std::array::from_fn(|m| {
+        let mut records: Vec<_> = control.replicas[m]
+            .bodies
+            .values()
+            .map(|body| (body.header().origin_view, record_len(body).unwrap()))
+            .collect();
+        records.sort_unstable();
+        records[0].1 + records[1].1
+    });
+
+    let mut baseline = None;
+    for shortfall in [1, 0] {
+        let mut sc = scenario();
+        for (m, share) in shares.into_iter().enumerate() {
+            let mut profile = sc.profile(m);
+            profile.body_capacity = Some(reserve + share + if m < 2 { 0 } else { bound });
+            sc.set_profile(m, profile);
+        }
+        let mut w = World::new(sc);
+        w.run_until(HEAL - 6_001);
+        w.run_until(HEAL - 1);
+        assert!(w.failure.is_none(), "{:?}", w.failure);
+        assert!(w.oracle.refs[0].is_empty());
+        let snapshot: Vec<_> =
+            w.replicas
+                .iter()
+                .enumerate()
+                .map(|(m, r)| {
+                    assert_eq!(r.records.len(), 1);
+                    let saved = r.records.values().next().unwrap();
+                    let record = &saved.record;
+                    assert!(record.prepare_signature.is_some() && record.lock.is_none());
+                    for vote in [record.first_prepare.unwrap().0, record.prepare.unwrap()] {
+                        assert!(r.bodies.contains_key(&vote.block_hash));
+                        assert!(w.replicas.iter().enumerate().all(|(other, peer)| other == m
+                            || !peer.bodies.contains_key(&vote.block_hash)));
+                    }
+                    (saved.bytes.clone(), r.bodies.clone())
+                })
+                .collect();
+        assert_eq!(*baseline.get_or_insert_with(|| snapshot.clone()), snapshot);
+
+        let saved = w.replicas[B]
+            .records
+            .values()
+            .next()
+            .unwrap()
+            .record
+            .clone();
+        let held = &snapshot[B].1;
+        assert_eq!(held.len(), 2);
+        assert_eq!(
+            held.values()
+                .map(|body| record_len(body).unwrap())
+                .sum::<u64>(),
+            shares[B]
+        );
+        let pending = w.replicas[3]
+            .records
+            .values()
+            .next()
+            .unwrap()
+            .record
+            .prepare
+            .unwrap();
+        let body = &snapshot[3].1[&pending.block_hash];
+        assert_eq!(
+            (
+                body.header().height,
+                body.header().origin_view,
+                pending.view
+            ),
+            (1, 10, 10)
+        );
+        let bytes = record_len(body).unwrap();
+        let vote = vote_preimage(
+            VoteKind::Prepare,
+            &saved.instance,
+            &saved.epoch,
+            saved.height,
+            pending.view,
+            &pending.block_hash,
+            &pending.result,
+        );
+        assert!(!w.log.lock().unwrap().was_signed(&saved.key, &vote));
+
+        let store = w.machines[B].store_id;
+        let keys = w.machines[B].keys.clone();
+        w.crash(B);
+        w.run_until(HEAL + 299);
+        assert!(!w.machines[B].up);
+        w.machines[B].profile.body_capacity = Some(reserve + shares[B] + bytes - shortfall);
+        w.restart(B);
+        assert!(w.failure.is_none(), "{:?}", w.failure);
+        assert!(w.machines[B].up);
+        assert_eq!(w.machines[B].store_id, store);
+        assert_eq!(w.machines[B].keys, keys);
+        assert_eq!(w.replicas[B].records[&saved.key].bytes, snapshot[B].0);
+        assert_eq!(&w.replicas[B].bodies, held);
+        assert_eq!(w.stats.released_bodies, 0);
+
+        // Observe this delivery in the driver and check the original
+        // signer's log. Forwarded votes are not evidence that B signed.
+        REFUSED_BODIES.set(Some(Default::default()));
+        w.run_until(HEAL + 6_000);
+        let refused = REFUSED_BODIES.take().unwrap();
+        assert!(w.failure.is_none(), "{:?}", w.failure);
+        assert_eq!(w.stats.crashes, 1);
+        assert_eq!(w.stats.capacity_refusals, 0);
+        let signed = w.log.lock().unwrap().was_signed(&saved.key, &vote);
+        if shortfall == 1 {
+            assert!(refused.contains(&(B, pending.block_hash)));
+            assert!(!signed);
+            let current = &w.replicas[B].records[&saved.key].record;
+            assert_eq!(current.first_prepare, saved.first_prepare);
+            assert_eq!(current.prepare, saved.prepare);
+            assert_eq!(current.prepare_signature, saved.prepare_signature);
+            assert_eq!(&w.replicas[B].bodies, held);
+            assert_eq!(w.stats.released_bodies, 0);
+        } else {
+            assert!(!refused.contains(&(B, pending.block_hash)));
+            assert!(signed);
+            let first = &w.oracle.refs[0][&1];
+            assert_eq!(
+                (first.bh, first.result, first.view),
+                (pending.block_hash, pending.result, pending.view)
+            );
+            assert_eq!(&first.header, body.header());
+            assert!(w.replicas.iter().all(|r| r.applied.0 >= 3));
+        }
+    }
+}
+
+/// F40, seed 0. Only three members saw the initial proposal. Each later
+/// body belongs to just one leader. Two matching first votes and an
+/// unrelated third voter cannot release custody while the last signer is down.
+#[test]
+fn f40_full_disjoint_stores_recover_when_the_third_original_signer_returns() {
+    use iroha_sumeragi::{message::VoteKind, preimage::vote_preimage};
+
+    use super::super::custody::{RESERVE_RECORDS, record_bound};
+    use crate::sumeragi::body_record::record_len;
+
+    const CRASH: u64 = 170_000;
+    const HEAL: u64 = 176_000;
+    const RETURN: u64 = HEAL + 6_000;
+    let scenario = || {
+        let mut sc = scenarios::smoke(0, 4);
+        sc.name = "F40".into();
+        sc.host = driver_host;
+        sc.params.max_block_bytes = 1024;
+        sc.workload.as_mut().unwrap().pad = 768;
+        sc.net_rules = vec![NetRule::DropVotes {
+            from: 0,
+            until: HEAL,
+        }];
+        sc.heal_at = HEAL;
+        sc.duration = RETURN + 120_000;
+        sc
+    };
+    let mut sc = scenario();
+    let reserve = (RESERVE_RECORDS + 1) * record_bound(u64::from(sc.params.max_block_bytes));
+
+    // Pick two different machines from the real seed's leader order.
+    let mut leaders = World::new(scenario());
+    leaders.run_until(6_000);
+    assert!(leaders.failure.is_none(), "{:?}", leaders.failure);
+    let leader = |view| {
+        let header = leaders.replicas[0]
+            .bodies
+            .values()
+            .find(|body| body.header().origin_view == view)
+            .unwrap()
+            .header();
+        leaders.key_owner[leaders.instances[0]
+            .committee(1)
+            .get(header.proposer)
+            .unwrap()]
+    };
+    let late = leader(0);
+    let other = leader(1);
+    assert_ne!(late, other);
+    let signed_prefix = |mut sc: Scenario| {
+        sc.net_rules.push(NetRule::DropRowsTo(other));
+        let mut w = World::new(sc);
+        for step in 1..=60 {
+            w.run_until(step * 100);
+            if w.replicas.iter().enumerate().all(|(m, r)| {
+                m == other
+                    || r.records.values().any(|file| {
+                        file.record.prepare_signature.is_some()
+                            && file.record.prepare.is_some_and(|vote| vote.view == 0)
+                    })
+            }) {
+                w.adv
+                    .rules
+                    .extend((0..4).filter(|&m| m != other).map(NetRule::DropRowsTo));
+                w.run_until(CRASH);
+                assert!(w.failure.is_none(), "{:?}", w.failure);
+                return w;
+            }
+        }
+        panic!("the first three original Prepare writes must finish in view zero");
+    };
+
+    // Size each fresh share to its own first two bodies, without ever
+    // changing the capacity of a running or restarted machine.
+    let control = signed_prefix(scenario());
+    for (m, r) in control.replicas.iter().enumerate() {
+        let mut records: Vec<_> = r
+            .bodies
+            .values()
+            .map(|body| (body.header().origin_view, record_len(body).unwrap()))
+            .collect();
+        records.sort_unstable();
+        let mut profile = sc.profile(m);
+        profile.body_capacity = Some(reserve + records[0].1 + records[1].1);
+        sc.set_profile(m, profile);
+    }
+    let mut w = signed_prefix(sc);
+    let saved = w.replicas[late].records.values().next().unwrap().clone();
+    let first = saved.record.first_prepare.unwrap().0;
+    assert_eq!(first.view, 0);
+    let preimage = vote_preimage(
+        VoteKind::Prepare,
+        &saved.record.instance,
+        &saved.record.epoch,
+        saved.record.height,
+        first.view,
+        &first.block_hash,
+        &first.result,
+    );
+    let held: Vec<_> = w.replicas.iter().map(|r| r.bodies.clone()).collect();
+    for (m, r) in w.replicas.iter().enumerate() {
+        let record = &r.records.values().next().unwrap().record;
+        let last = record.prepare.unwrap();
+        assert!(record.resume_view() > last.view + 1);
+        assert!(record.prepare_signature.is_some() && record.lock.is_none());
+        assert_eq!(record.first_prepare.unwrap().0 == first, m != other);
+        assert_eq!(
+            w.log.lock().unwrap().was_signed(&record.key, &preimage),
+            m != other
+        );
+        assert_eq!(held[m].len(), 2);
+        assert_eq!(held[m].contains_key(&first.block_hash), m != other);
+        assert!(
+            held.iter()
+                .enumerate()
+                .all(|(n, bodies)| bodies.contains_key(&last.block_hash) == (n == m))
+        );
+        let bytes = held[m]
+            .values()
+            .map(|body| record_len(body).unwrap())
+            .sum::<u64>();
+        assert_eq!(w.machines[m].profile.body_capacity, Some(reserve + bytes));
+    }
+    let store = w.machines[late].store_id;
+    for m in 0..4 {
+        w.crash(m);
+    }
+    w.run_until(CRASH + 300);
+    for m in 0..4 {
+        if m != late {
+            w.restart(m);
+        }
+    }
+    w.run_until(RETURN - 1);
+    assert!(w.failure.is_none(), "{:?}", w.failure);
+    assert_eq!(w.stats.crashes, 4);
+    assert_eq!(w.stats.released_bodies, 0);
+    assert!(w.oracle.refs[0].is_empty());
+    for (m, r) in w.replicas.iter().enumerate() {
+        assert_eq!(w.machines[m].up, m != late);
+        assert_eq!(r.bodies, held[m]);
+        if m != late {
+            assert!(r.host.core().unwrap().status().high_qc_view.is_none());
+        }
+    }
+
+    w.run_until(RETURN);
+    w.restart(late);
+    assert_eq!(w.machines[late].store_id, store);
+    assert_eq!(
+        w.replicas[late].records[&saved.record.key].bytes,
+        saved.bytes
+    );
+    assert_eq!(w.replicas[late].bodies, held[late]);
+    w.run().unwrap();
+    let block = &w.oracle.refs[0][&1];
+    assert!(block.at >= RETURN);
+    assert_eq!((block.bh, block.result), (first.block_hash, first.result));
+    assert_eq!(&block.header, held[late][&first.block_hash].header());
+    assert!(block.view > saved.record.prepare.unwrap().view);
+    assert!(w.replicas.iter().all(|r| r.applied.0 >= 3));
+    assert_eq!(w.stats.capacity_refusals, 0);
+}

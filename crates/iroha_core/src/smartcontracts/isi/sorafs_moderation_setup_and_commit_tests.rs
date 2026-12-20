@@ -1769,6 +1769,13 @@ impl Fixture {
         Self::new_with_policy(quorum, &(policy()))
     }
     fn new_with_policy(quorum: u16, case_policy: &ModerationLedgerPolicyV1) -> Self {
+        Self::new_with_genesis(quorum, case_policy, |_| {})
+    }
+    fn new_with_genesis(
+        quorum: u16,
+        case_policy: &ModerationLedgerPolicyV1,
+        setup: impl FnOnce(&mut StateTransaction<'_, '_>),
+    ) -> Self {
         let manager = keypair(0x11);
         let jurors = [keypair(0x21), keypair(0x22), keypair(0x23)];
         let outsider = keypair(0x31);
@@ -1782,6 +1789,7 @@ impl Fixture {
         state.gov.bond_escrow_account = case_policy.challenge_escrow_account.clone();
         state.gov.slash_receiver_account = case_policy.challenge_slash_receiver_account.clone();
         transact(&mut state, 1, OPENED_AT, |transaction| {
+            setup(transaction);
             SetSorafsModerationPolicy::new(case_policy.clone())
                 .execute(&manager_id, transaction)?;
             seed_activated_case(transaction, &manager_id, spec.clone(), case_policy.clone())

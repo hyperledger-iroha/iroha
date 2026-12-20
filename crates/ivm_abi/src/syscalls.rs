@@ -885,7 +885,8 @@ pub const GENERIC_PROGRAM_DENIED_SYSCALLS_V1: &[u32] = &[
 pub fn is_generic_program_syscall_allowed(policy: crate::SyscallPolicy, number: u32) -> bool {
     is_syscall_allowed(policy, number)
         && match policy {
-            crate::SyscallPolicy::AbiV1GenericCarrier => true,
+            crate::SyscallPolicy::AbiV1GenericCarrier
+            | crate::SyscallPolicy::AbiV1SubscriptionBilling => true,
             crate::SyscallPolicy::AbiV1 | crate::SyscallPolicy::AbiV1RuntimeLifecycle => {
                 GENERIC_PROGRAM_DENIED_SYSCALLS_V1
                     .binary_search(&number)
@@ -1508,6 +1509,7 @@ pub fn syscalls_for_policy(policy: crate::SyscallPolicy) -> &'static [u32] {
             &ABI_V1_SYSCALL_NUMBERS
         }
         crate::SyscallPolicy::AbiV1GenericCarrier => generic_carrier::SYSCALLS,
+        crate::SyscallPolicy::AbiV1SubscriptionBilling => subscription_billing::SYSCALLS,
     }
 }
 /// Return a symbolic name for a syscall number, when known.
@@ -1605,6 +1607,10 @@ pub fn render_abi_hashes_markdown_table() -> String {
         (
             GENERIC_CARRIER_HOST_PROFILE,
             crate::SyscallPolicy::AbiV1GenericCarrier,
+        ),
+        (
+            SUBSCRIPTION_BILLING_HOST_PROFILE,
+            crate::SyscallPolicy::AbiV1SubscriptionBilling,
         ),
     ];
     let mut out = String::new();
@@ -3243,17 +3249,20 @@ fn collect_abi_surface(policy: crate::SyscallPolicy) -> Result<AbiSurface, AbiSu
 }
 mod generic_carrier;
 mod runtime_lifecycle;
+mod subscription_billing;
 pub use generic_carrier::GENERIC_CARRIER_HOST_PROFILE;
 pub use runtime_lifecycle::{
     RUNTIME_LIFECYCLE_HOST_PROFILE, SMARTCONTRACT_INSTRUCTION_TAG_COMPLETE_RUNTIME_OBLIGATION,
     SMARTCONTRACT_INSTRUCTION_TAG_REGISTER_RUNTIME_OBLIGATION,
 };
+pub use subscription_billing::{SUBSCRIPTION_BILLING_CODE, SUBSCRIPTION_BILLING_HOST_PROFILE};
 
 fn build_abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<Vec<u8>, AbiSurfaceError> {
     match policy {
         crate::SyscallPolicy::AbiV1 => encode_abi_surface(&collect_abi_surface(policy)?),
         crate::SyscallPolicy::AbiV1RuntimeLifecycle => runtime_lifecycle::descriptor(),
         crate::SyscallPolicy::AbiV1GenericCarrier => generic_carrier::descriptor(),
+        crate::SyscallPolicy::AbiV1SubscriptionBilling => subscription_billing::descriptor(),
     }
 }
 fn abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<&'static [u8], AbiSurfaceError> {
@@ -3261,10 +3270,12 @@ fn abi_surface_descriptor(policy: crate::SyscallPolicy) -> Result<&'static [u8],
     static ABI_V1: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
     static RUNTIME_LIFECYCLE: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
     static GENERIC_CARRIER: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
+    static SUBSCRIPTION_BILLING: OnceLock<Result<Vec<u8>, AbiSurfaceError>> = OnceLock::new();
     let cached = match policy {
         crate::SyscallPolicy::AbiV1 => &ABI_V1,
         crate::SyscallPolicy::AbiV1RuntimeLifecycle => &RUNTIME_LIFECYCLE,
         crate::SyscallPolicy::AbiV1GenericCarrier => &GENERIC_CARRIER,
+        crate::SyscallPolicy::AbiV1SubscriptionBilling => &SUBSCRIPTION_BILLING,
     };
     match cached.get_or_init(|| build_abi_surface_descriptor(policy)) {
         Ok(descriptor) => Ok(descriptor.as_slice()),

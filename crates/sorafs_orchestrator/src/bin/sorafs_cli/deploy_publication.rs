@@ -1637,7 +1637,10 @@ mod tests {
         }
         let requests = server.join().unwrap();
         let expected = canonical_request_public_key_header(&config.public_key).unwrap();
-        assert_eq!(sent_public_keys(&requests[0]), [expected.clone()]);
+        assert_eq!(
+            sent_public_keys(&requests[0]),
+            std::slice::from_ref(&expected)
+        );
         // A multisig authority's request is signed by the same key, which it
         // names the same way.
         assert_eq!(sent_public_keys(&requests[1]), [expected]);

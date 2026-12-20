@@ -710,7 +710,7 @@ fn native_log19_der_proof_roundtrips_and_rejects_cross_layer_mutations() {
     );
     assert_eq!(
         hex::encode(digest),
-        "10871b6e5f5e171a3b1bec80d3ed18f224b3ebdaa4fcf4ba4c2be80a2a5e456c",
+        "1e572d2dfe35ee471da31e24a062fb1baac0d8ec5df242a0efde60a7108e7e76",
         "update only when the canonical log19 DER proof protocol intentionally changes"
     );
     assert!(

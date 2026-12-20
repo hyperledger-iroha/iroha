@@ -2,8 +2,11 @@
 
 use iroha_core::smartcontracts::Execute; // bring trait for `.execute()` on ISIs
 use iroha_core::{
-    governance::manifest::LaneManifestRegistry, prelude::World,
-    smartcontracts::ivm::cache::IvmCache, state::State, tx::TransactionRejectionReason,
+    governance::manifest::LaneManifestRegistry,
+    prelude::World,
+    smartcontracts::ivm::cache::IvmCache,
+    state::{State, StateTransaction, WorldReadOnly},
+    tx::TransactionRejectionReason,
 };
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
@@ -23,6 +26,7 @@ use ivm_abi::baseline::{
     encoding::wide,
     instruction::wide::{arithmetic, control, memory, system},
 };
+use mv::storage::StorageReadOnly;
 use std::{borrow::Cow, num::NonZeroU64, sync::Arc};
 const TEST_GAS_LIMIT: u64 = 1_000_000;
 fn checked_random_ivm_manifest_keypair() -> KeyPair {
@@ -151,6 +155,18 @@ fn contract_dispatch_metadata(entrypoint: &str, contract_address: &ContractAddre
         Json::new(contract_address.to_string()),
     );
     metadata
+}
+/// A contract lifecycle binding owns its protocol subject after genesis.
+fn bind_inactive_subject(
+    stx: &mut StateTransaction<'_, '_>,
+    address: &ContractAddress,
+    owner: &AccountId,
+) {
+    stx.world
+        .bind_inactive_contract_subject_for_testing(address.clone(), owner.clone());
+    let subject = address.subject_id();
+    assert!(stx.world.accounts().get(&subject).is_some());
+    assert!(stx.world.account_controller(&subject).is_none());
 }
 fn install_current_lane_manifest_registry(state: &State) {
     let nexus = state.nexus_snapshot();
@@ -391,11 +407,7 @@ fn ivm_manifest_matching_abi_hash_accepted_at_admission() {
     }
     .execute(&account_id, &mut stx1)
     .expect("register exact contract manifest");
-    Register::account(Account::new(contract_address.subject_id()))
-        .execute(&account_id, &mut stx1)
-        .expect("register non-signable contract-subject account");
-    stx1.world
-        .bind_inactive_contract_subject_for_testing(contract_address.clone(), account_id.clone());
+    bind_inactive_subject(&mut stx1, &contract_address, &account_id);
     iroha_data_model::isi::smart_contract_code::ActivateContractInstance {
         contract_address: contract_address.clone(),
         expected_revision: 1,
@@ -603,11 +615,7 @@ fn ivm_manifest_matching_abi_hash_v1_accepted_at_admission() {
     }
     .execute(&account_id, &mut stx1)
     .expect("register exact V1 contract manifest");
-    Register::account(Account::new(contract_address.subject_id()))
-        .execute(&account_id, &mut stx1)
-        .expect("register non-signable V1 contract-subject account");
-    stx1.world
-        .bind_inactive_contract_subject_for_testing(contract_address.clone(), account_id.clone());
+    bind_inactive_subject(&mut stx1, &contract_address, &account_id);
     iroha_data_model::isi::smart_contract_code::ActivateContractInstance {
         contract_address: contract_address.clone(),
         expected_revision: 1,

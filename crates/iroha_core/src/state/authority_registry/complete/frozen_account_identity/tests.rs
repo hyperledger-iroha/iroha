@@ -13,6 +13,7 @@ use crate::{
                     details, exact_work, fixture, opaque, single, uaid, without_allocations,
                 },
             },
+            borrowed_controller_work::unassigned_curve_account,
             complete::{
                 capture_accounts_table_once, table_capture::frozen::capture_original_table_once,
             },
@@ -22,7 +23,7 @@ use crate::{
 };
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::block::BlockHeader;
-use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
+use iroha_test_samples::{ALICE_ID, BOB_ID};
 use mv::{
     BlockRetirement as _,
     storage::{Storage, StorageReadOnly},
@@ -287,10 +288,8 @@ fn all_six_identity_mismatches_reject_either_original_image() {
 }
 
 #[test]
-fn malformed_typed_controller_preserves_exact_inverse_without_new_key_admission() {
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    let owner = AccountId::new(key);
+fn unassigned_curve_commitment_preserves_exact_inverse_without_key_admission() {
+    let owner = unassigned_curve_account();
     let mut world = World::new();
     world.accounts = Storage::from_iter([(owner.clone(), details(Some(uaid()), vec![opaque(1)]))]);
     world.uaid_accounts = Storage::from_iter([(uaid(), owner)]);
@@ -304,7 +303,7 @@ fn malformed_typed_controller_preserves_exact_inverse_without_new_key_admission(
             &original.accounts,
             &original.uaids,
             &original.opaques,
-            811
+            1_387
         )),
         Err(IdentityOwnershipError::WorkLimit)
     );
@@ -313,7 +312,7 @@ fn malformed_typed_controller_preserves_exact_inverse_without_new_key_admission(
             &original.accounts,
             &original.uaids,
             &original.opaques,
-            812,
+            1_388,
         )
     })
     .unwrap();

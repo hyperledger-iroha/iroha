@@ -373,6 +373,24 @@ fn validate_revocation_lock_metadata(metadata: &FsMetadata, owner: u32) -> io::R
     }
     Ok(())
 }
+// A new empty lock can become visible before its creator finishes the open.
+// On macOS that final step can advance ctime alone. The lock carries no list
+// data. Verify the original identity and custody on every lock observation.
+// The revocation list itself still requires an exact ctime match.
+#[cfg(unix)]
+fn revocation_lock_metadata_matches(before: &FsMetadata, opened: &FsMetadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    revocation_file_metadata_unchanged(before, opened)
+        || (before.len() == 0
+            && opened.len() == 0
+            && revocation_file_identity(before) == revocation_file_identity(opened)
+            && before.mode() == opened.mode()
+            && before.uid() == opened.uid()
+            && before.gid() == opened.gid()
+            && before.nlink() == opened.nlink()
+            && before.mtime() == opened.mtime()
+            && before.mtime_nsec() == opened.mtime_nsec())
+}
 #[cfg(unix)]
 struct RevocationFileLock {
     file: File,
@@ -428,7 +446,7 @@ impl RevocationFileLock {
         validate_revocation_lock_metadata(&opened, owner)?;
         if before
             .as_ref()
-            .is_some_and(|metadata| !revocation_file_metadata_unchanged(metadata, &opened))
+            .is_some_and(|metadata| !revocation_lock_metadata_matches(metadata, &opened))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -437,7 +455,7 @@ impl RevocationFileLock {
         }
         let named = fs::symlink_metadata(&lock_path)?;
         validate_revocation_lock_metadata(&named, owner)?;
-        if !revocation_file_metadata_unchanged(&opened, &named) {
+        if !revocation_lock_metadata_matches(&opened, &named) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "revocation-list lock path does not name the opened lock",
@@ -460,7 +478,7 @@ impl RevocationFileLock {
         let named = fs::symlink_metadata(&self.path)?;
         validate_revocation_lock_metadata(&opened, self.owner)?;
         validate_revocation_lock_metadata(&named, self.owner)?;
-        if !revocation_file_metadata_unchanged(&opened, &named) {
+        if !revocation_lock_metadata_matches(&opened, &named) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "revocation-list lock changed during the transaction",
@@ -1206,6 +1224,43 @@ mod tests {
         let metadata = fs::metadata(lock_path).expect("stable lock metadata");
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
         assert_eq!(metadata.nlink(), 1);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn opening_an_empty_lock_tolerates_only_a_change_time_tick() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let destination = dir.path().join("revocations.json");
+        let (path, lock) = RevocationFileLock::acquire(&destination).unwrap();
+        let before = lock.file.metadata().unwrap();
+        let permissions = before.permissions();
+        // Model the final metadata update of a concurrent creator without a
+        // scheduling dependency. No new writer receives access.
+        lock.file
+            .set_permissions(fs::Permissions::from_mode(0o400))
+            .unwrap();
+        assert!(!revocation_lock_metadata_matches(
+            &before,
+            &lock.file.metadata().unwrap()
+        ));
+        lock.file.set_permissions(permissions).unwrap();
+        let opened = fs::symlink_metadata(&lock.path).unwrap();
+        assert!(revocation_lock_metadata_matches(&before, &opened));
+        lock.validate().unwrap();
+
+        let replacement = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        assert!(!revocation_lock_metadata_matches(
+            &before,
+            &replacement.as_file().metadata().unwrap()
+        ));
+        let mut writer = &lock.file;
+        writer.write_all(b"changed").unwrap();
+        assert!(!revocation_lock_metadata_matches(
+            &before,
+            &lock.file.metadata().unwrap()
+        ));
+        assert!(!path.exists());
     }
     #[cfg(unix)]
     #[test]

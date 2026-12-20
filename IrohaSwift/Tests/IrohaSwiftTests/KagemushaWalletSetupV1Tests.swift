@@ -469,6 +469,51 @@ final class KagemushaWalletSetupV1Tests: XCTestCase {
       XCTAssertThrowsError(try KagemushaWalletCallV1(status: status, sequenceLow: 1, sequenceHigh: 0, detail: 0, bytes: Data([1])))
     }
   }
+  func testHeldFeeClaimRequiresThreeCallerOriginalsAndNoAuthority() throws {
+    let payment = Data(repeating: 1, count: 10_034)
+    let request = Data(repeating: 2, count: 10_034)
+    let beneficiary = Data(repeating: 3, count: 16_384)
+    let input = try KagemushaWalletSetupInputV1(selector: 60, first: payment,
+      second: request, third: beneficiary)
+    XCTAssertFalse(input.requiresExchange)
+    XCTAssertEqual(input.first, payment)
+    XCTAssertEqual(input.second, request)
+    XCTAssertEqual(input.third, beneficiary)
+    for i in 0..<3 {
+      for count in [0, [10_035, 10_035, 16_385][i]] {
+        var fields = [payment, request, beneficiary]
+        fields[i] = Data(count: count)
+        XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 60, first: fields[0],
+          second: fields[1], third: fields[2]))
+      }
+    }
+    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 60,
+      identity: Data(repeating: 1, count: 32), first: payment, second: request, third: beneficiary))
+    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 60,
+      amount: .init(low: 1, high: 0), first: payment, second: request, third: beneficiary))
+    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 60,
+      token: 1, first: payment, second: request, third: beneficiary))
+    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 26,
+      first: payment, second: request, third: beneficiary))
+  }
+
+  func testActualNativeHeldFeeClaimRejectsMissingOwnerAndWrongExchange() throws {
+    let driver = try KagemushaWalletNativeDriverV1()
+    let input = try KagemushaWalletSetupInputV1(selector: 60, first: Data([1]),
+      second: Data([2]), third: Data([3]))
+    for exchange in [UInt64(0), 1] {
+      XCTAssertThrowsError(try driver.result { output in
+        input.withRequest { request in
+          let status = driver.setup(0, exchange, request, output)
+          XCTAssertEqual(status, exchange == 0 ? -2 : -1)
+          XCTAssertNil(output.pointee.bytes)
+          XCTAssertEqual(output.pointee.length, 0)
+          return status
+        }
+      })
+    }
+  }
+
   func testFeeClaimTransportPreservesNativeBytesAndRejectsUnusedAuthority() throws {
     let retained = try KagemushaWalletCallV1(status: 31, sequenceLow: 0, sequenceHigh: 0, detail: 0, bytes: Data([0, 255, 7]))
     let beneficiary = Data([3, 0, 255])
@@ -549,6 +594,40 @@ final class KagemushaWalletSetupV1Tests: XCTestCase {
     let unknown = try KagemushaWalletCallV1(status: 29, sequenceLow: 1, sequenceHigh: 0, detail: 0, bytes: Data())
     XCTAssertThrowsError(try KagemushaWalletBackgroundStatusV1(unknown))
   }
+  func testCloseLoadsReplayPreservesOnlyTheExactRetryIdentity() throws {
+    var id = Data(1...32)
+    let expected = id
+    let retry = try KagemushaWalletSetupInputV1(selector: 19, identity: id)
+    id[0] = 0
+    XCTAssertTrue(retry.requiresExchange)
+    XCTAssertEqual(retry.identity, expected)
+    retry.withRequest { request in
+      XCTAssertEqual(request.pointee.selector, 19)
+      XCTAssertEqual(Data(bytes: request.pointee.setup_id, count: 32), expected)
+      XCTAssertEqual(request.pointee.first_length, 0)
+      XCTAssertEqual(request.pointee.second_length, 0)
+      XCTAssertEqual(request.pointee.third_length, 0)
+    }
+    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 19, identity: expected, token: 1))
+    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 19, identity: expected, amount: .init(low: 1, high: 0)))
+    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 19, identity: expected, second: Data([1])))
+    XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 19, identity: expected, third: Data([1])))
+  }
+
+  func testActualNativeCloseLoadsCannotInventAPriorClosure() throws {
+    let driver = try KagemushaWalletNativeDriverV1()
+    let input = try KagemushaWalletSetupInputV1(selector: 19, identity: Data(repeating: 9, count: 32))
+    XCTAssertThrowsError(try driver.result { output in
+      input.withRequest { request in
+        let status = driver.setup(0, 1, request, output)
+        XCTAssertEqual(status, -2)
+        XCTAssertNil(output.pointee.bytes)
+        XCTAssertEqual(output.pointee.length, 0)
+        return status
+      }
+    })
+  }
+
   func testCloseLoadsTransportHasNoForeignBodyAndSeparateResult() throws {
     XCTAssertNoThrow(try KagemushaWalletSetupInputV1(selector: 19, identity: Data(repeating: 1, count: 32)))
     XCTAssertThrowsError(try KagemushaWalletSetupInputV1(selector: 19, identity: Data(repeating: 1, count: 32), first: Data([1])))

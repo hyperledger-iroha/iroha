@@ -9,7 +9,10 @@ impl Client {
     /// The server requires current `CanReadAllLedgerData`: the complete World hash snapshot
     /// discloses unrelated row identities and low-entropy values. Selected-dataspace grants
     /// are insufficient. Persist authenticated original context before proving; this route
-    /// does not archive older cuts.
+    /// does not archive older cuts. Within the original deadline, an explicit
+    /// context-unavailable response with matching retry instructions can repeat
+    /// the same signed read with fresh authentication. It shares the two retries
+    /// reserved for private-settlement admission refusals.
     /// # Errors
     /// Noncanonical selector/response, unavailable exact cut, authorization failure, original
     /// request deadline/response cap or local decoding resource refusal.
@@ -64,6 +67,10 @@ impl Client {
                 request = request.timeout(self.torii_request_timeout);
             }
             let response = self.dispatch_request(request.build()?).await?;
+            if let Some(delay) = admission.context_delay(&response) {
+                tokio::time::sleep(delay).await;
+                continue;
+            }
             // Typed policy refusals terminate even when the status is 429. Other
             // gateway rate limits keep the existing activation-evidence deadline policy.
             if let Some(delay) = admission.delay(&response)? {

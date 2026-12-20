@@ -3248,7 +3248,7 @@ where
                                 if signer_authority == expected_authority {
                                     submission_authority = Some(signer_authority.clone());
                                 }
-                                ProviderIngestCompletionAuthorityObservationV1::Active(
+                                ProviderIngestCompletionAuthorityObservationV1::active(
                                     signer_authority,
                                 )
                             }
@@ -3734,7 +3734,7 @@ where
             self.outbox.invalidate_stale_completion_authority(
                 job_id,
                 Some(provider_owner),
-                &ProviderIngestCompletionAuthorityObservationV1::Active(signer_authority.clone()),
+                &ProviderIngestCompletionAuthorityObservationV1::active(signer_authority.clone()),
                 self.clock.now_ms(),
                 cursor,
             )?;
@@ -3743,7 +3743,7 @@ where
         self.outbox.invalidate_stale_completion_authority(
             job_id,
             Some(provider_owner),
-            &ProviderIngestCompletionAuthorityObservationV1::Active(signer_authority.clone()),
+            &ProviderIngestCompletionAuthorityObservationV1::active(signer_authority.clone()),
             self.clock.now_ms(),
             cursor,
         )?;

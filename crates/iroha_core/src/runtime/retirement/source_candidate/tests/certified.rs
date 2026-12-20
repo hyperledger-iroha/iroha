@@ -362,6 +362,22 @@ fn activate_keyed(
     ));
 }
 
+fn activate_retirement_roots(
+    parent: &mut CertifiedTestChain,
+    child: &mut CertifiedTestChain,
+    aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
+) {
+    // The parent's explicit approval fixture can publish only a World cut.
+    // Carry the approved retirement census across the governed keyed switch.
+    // The child schedules with signed admin instructions on the keyed root.
+    let parent_change = retirement_change(parent, aliases);
+    activate_parent(parent, parent_change);
+    activate_keyed(parent, activate_parent);
+    activate_keyed(child, activate_child);
+    let child_change = retirement_change(child, aliases);
+    activate_child(child, child_change);
+}
+
 fn retire(
     chain: &mut CertifiedTestChain,
     aliases: &BTreeMap<DefinitionId, DefinitionDescriptorV1>,
@@ -597,12 +613,7 @@ fn verify_certified_join() {
     let mut config = child_fixture::config_for_root(parent.network_id(), home);
     config.genesis_parameters.push(checkpoint_policy());
     let mut child = CertifiedTestChain::start(config).unwrap();
-    activate_keyed(&mut parent, activate_parent);
-    activate_keyed(&mut child, activate_child);
-    let parent_change = retirement_change(&parent, &aliases);
-    let child_change = retirement_change(&child, &aliases);
-    activate_parent(&mut parent, parent_change);
-    activate_child(&mut child, child_change);
+    activate_retirement_roots(&mut parent, &mut child, &aliases);
     retire(&mut parent, &aliases);
     retire(&mut child, &aliases);
 

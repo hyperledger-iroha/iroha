@@ -1664,6 +1664,9 @@ fn subscription_plan_metadata_rejects_negative_usage_unit_price() {
         Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
     ));
 }
+#[path = "host/anchored_billing_tests.rs"]
+mod anchored_billing_tests;
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn subscription_bill_failed_reschedules_and_records_invoice() {

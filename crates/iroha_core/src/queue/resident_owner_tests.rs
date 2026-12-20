@@ -370,6 +370,84 @@ fn every_queue_retirement_defers_original_refund_until_its_mutation_fence_releas
 }
 
 #[test]
+fn local_keepalive_refresh_releases_writer_before_original_shell_refund() {
+    use crate::smartcontracts::isi::sccp::{
+        committee_storage::CommitteeFixtureStorage as _, keepalive, test_support::sample_generation,
+    };
+    use iroha_data_model::{isi::chain::Keepalive, sccp::params::SccpParametersV1};
+
+    // Keep unrelated State retirements out of the original pool's release observation.
+    let _state_retirement = crossbeam_epoch::pin();
+    let (state, _) = resident_fixture();
+    let parameters = SccpParametersV1::taira_default();
+    let generation = sample_generation(1);
+    let deadline = generation.start_timestamp_ms + parameters.committee_heartbeat_ms;
+    {
+        let mut block = state.world.block();
+        *block.sccp_parameters.get_mut() = Some(parameters);
+        *block.sccp_committee_current.get_mut() = 1;
+        block.sccp_committee_generations.insert(1, generation);
+        block.commit();
+    }
+    let (clock, time) = TimeSource::new_mock(Duration::from_millis(deadline));
+    let queue = Arc::new(Queue::test(config_factory(), &time));
+    let key = KeyPair::from_seed(vec![0xa1; 32], Algorithm::Ed25519);
+    let authority = AccountId::new(key.public_key().clone());
+    let carrier = accepted_tx_with(
+        authority.clone(),
+        &key,
+        &time,
+        vec![Keepalive {}.into()],
+        Metadata::default(),
+    );
+    let hash = carrier.hash_as_entrypoint();
+    queue.push(carrier, state.view()).unwrap();
+    let view = state.view();
+    let policy = keepalive::clock_parameters(view.world()).unwrap();
+    let last_fresh = deadline + 1 + policy.due_work_max_lag_ms / 2;
+    clock.advance(Duration::from_millis(last_fresh - deadline));
+    assert_eq!(
+        queue.has_fresh_pending_keepalive(&view, &authority, last_fresh),
+        Ok(true)
+    );
+    clock.advance(Duration::from_millis(1));
+
+    // Arm the genuine capacity waiter only after the view and carrier are resident.
+    let budget = state.ivm_execution_budget();
+    let mut registration = crate::unit_test_support::release_registration(&budget);
+    let occupied = budget.reserved_bytes();
+    let held = budget
+        .try_reserve_bytes(budget.limit_bytes() - occupied)
+        .unwrap();
+    let iroha_allocation::AllocationRefusal::Capacity { release, .. } =
+        budget.try_reserve_bytes(1).unwrap_err()
+    else {
+        panic!("real original-pool pressure")
+    };
+    let observed = Arc::new(ResidentFenceWake {
+        queue: Arc::clone(&queue),
+        wakes: AtomicUsize::new(0),
+    });
+    let waker = std::task::Waker::from(Arc::clone(&observed));
+    let mut context = std::task::Context::from_waker(&waker);
+    assert!(registration.poll_wait(&release, &mut context).is_pending());
+    assert_eq!(
+        queue.has_fresh_pending_keepalive(&view, &authority, last_fresh + 1),
+        Ok(false)
+    );
+    assert_eq!(observed.wakes.load(Ordering::Relaxed), 1);
+    assert!(registration.poll_wait(&release, &mut context).is_ready());
+    assert!(!queue.contains_entrypoint_hash(hash));
+    assert!(queue.pending_sccp_exempt.lock().is_empty());
+    assert_eq!(queue.queued_len(), 0);
+    drop(held);
+    assert_eq!(
+        budget.reserved_bytes(),
+        occupied - resident_shell_layout().size()
+    );
+}
+
+#[test]
 fn equal_limit_foreign_state_cannot_replace_original_queue_resident_pool() {
     // Whole-State pool assertions exclude unrelated deferred-generation refunds.
     let _state_retirement = crossbeam_epoch::pin();

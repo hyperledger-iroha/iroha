@@ -80,6 +80,8 @@ use std::{
 
 pub(in crate::managed) struct NativeFixture {
     pub(in crate::managed) chain: CertifiedTestChain,
+    // Additional work expected from the pre-commit controller census at each bootstrap height.
+    pub(in crate::managed) bootstrap_controller_gas: std::collections::BTreeMap<u64, u64>,
     validators: Vec<(KeyPair, Hash)>,
     http_listeners: Option<super::owned_listeners::ReservedHttpListeners>,
     // Custody states this executed chain already proved, each by its certified cut.
@@ -132,6 +134,7 @@ impl NativeFixture {
             chain,
             validators: prepared.validators,
             http_listeners: None,
+            bootstrap_controller_gas: std::collections::BTreeMap::new(),
             proved_custody: std::sync::Mutex::new(Vec::new()),
         }
     }

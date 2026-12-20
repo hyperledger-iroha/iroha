@@ -356,6 +356,12 @@ impl VerifiedAvailability<'_> {
         self.block_hash
     }
 }
+/// Reuse the exact authenticated manifest statement for paired evidence.
+/// Row statements are never exposed by this accessor.
+pub(crate) fn verified_manifest_statement(manifest: &VerifiedManifest<'_>) -> ([u8; 224], usize) {
+    statement(manifest.table.header, manifest.block_hash(), None)
+}
+
 impl VerifiedManifest<'_> {
     /// Check one actual received row before native custody accounting.
     pub fn accepts_row(&self, index: usize, row: &[u8], crypto: &dyn Crypto) -> bool {

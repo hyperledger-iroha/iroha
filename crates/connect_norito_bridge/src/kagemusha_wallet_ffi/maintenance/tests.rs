@@ -179,6 +179,14 @@ impl Wallet for Script {
         self.base.snapshot()
     }
     fn setup(&mut self, exchange: u64, input: setup::Setup) -> Result<Response> {
+        if let setup::Setup::PendingCloseLoads { id } = input {
+            assert_ne!(exchange, 0);
+            return Ok(Response {
+                kind: 30,
+                bytes: id.to_vec(),
+                ..Response::default()
+            });
+        }
         self.base.setup(exchange, input)
     }
     fn execute(&mut self, input: state::OperationRequestV1) -> Result<Response> {
@@ -270,6 +278,28 @@ fn archive_fold_wait_releases_wallet_and_priority_so_close_can_finish() {
     assert_eq!(waiting.join().unwrap().unwrap_err().status, CLOSED);
     closing.join().unwrap();
     assert_eq!(drains.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn pending_close_loads_preflight_can_only_replay_the_exact_request() {
+    let (id, resumes, drains) = fixture(|| Ok(View::Pending), || Ok(DrainPlan::Pending));
+    let token = exchange::begin(id).unwrap().delivered();
+    assert!(exchange::Invocation::setup(id, 0, 19).is_err());
+    let invocation = exchange::Invocation::setup(id, token, 19).unwrap();
+    for request in [[9; 32], [7; 32]] {
+        let response = test_setup(&invocation, setup::Setup::CloseLoads { id: request }).unwrap();
+        assert_eq!(response.kind, 30);
+        assert_eq!(response.bytes, request);
+        assert!(matches!(
+            setup_priority(&setup::Setup::PendingCloseLoads { id: request }),
+            Priority::None
+        ));
+    }
+    assert_eq!(resumes.load(Ordering::SeqCst), 0);
+    assert_eq!(drains.load(Ordering::SeqCst), 0);
+    drop(invocation);
+    exchange::end(id, token).unwrap();
+    close(id).unwrap();
 }
 
 #[test]

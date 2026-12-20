@@ -969,17 +969,45 @@ mod tests {
         let (other_genesis_statement, matched_other_genesis) =
             other_genesis_consensus_material(&statement, &limits);
         let mut rng = ChaCha12Rng::from_seed([0xB7; 32]);
-        let authorized_proof = super::super::prove_pq_masp_v1_with_rng(
-            &statement,
-            &binding,
-            &limits,
-            &witness,
-            authorization_keys.secret_key(),
-            &mut rng,
-        )
-        .expect("full-domain authorized PQ-MASP facade proof");
+        let prove = |rng: &mut ChaCha12Rng| {
+            super::super::prove_pq_masp_v1_with_rng(
+                &statement,
+                &binding,
+                &limits,
+                &witness,
+                authorization_keys.secret_key(),
+                rng,
+            )
+            .expect("full-domain authorized PQ-MASP facade proof")
+        };
+        // These deterministic tapes fit 734,180 draws and the SHAKE seed in
+        // the minimum whole-block budget. Other tapes may require rejection.
+        // The outer authorization reserves one extra block per invocation.
+        let bytes_per_proof = 5_873_536 + 64;
+        let authorized_proof = prove(&mut rng);
+        assert_eq!(4 * rng.get_word_pos(), bytes_per_proof);
+        let repeated = prove(&mut rng);
+        assert_eq!(4 * rng.get_word_pos(), 2 * bytes_per_proof);
+        super::super::verify_pq_masp_v1(&statement, &binding, &limits, &repeated)
+            .expect("second full-domain PQ-MASP facade verification");
         let decoded = decode_pq_masp_authorization_proof_v1(&authorized_proof)
             .expect("canonical authorization wrapper");
+        let other = decode_pq_masp_authorization_proof_v1(&repeated)
+            .expect("second canonical authorization wrapper");
+        // The outer key remains linkable even when the inner proof is fresh.
+        assert!(decoded.public_key == other.public_key);
+        assert!(decoded.signature != other.signature);
+        assert!(decoded.stark_proof != other.stark_proof);
+        assert_eq!(decoded.stark_proof.len(), other.stark_proof.len());
+        let mut spliced = authorized_proof.clone();
+        spliced[super::super::wire::PQ_MASP_AUTHORIZATION_HEADER_BYTES_V1..]
+            .copy_from_slice(other.stark_proof);
+        assert_eq!(
+            super::super::verify_pq_masp_v1(&statement, &binding, &limits, &spliced),
+            Err(super::super::PqMaspProofErrorV1::Authorization(
+                PqMaspWireErrorV1::AuthorizationFailed,
+            ))
+        );
         let proof = decoded.stark_proof.to_vec();
         assert!(!proof.is_empty());
         assert!(proof.len() <= super::super::wire::PQ_MASP_MAX_STARK_PROOF_BYTES_V1);

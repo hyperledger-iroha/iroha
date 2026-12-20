@@ -58,8 +58,8 @@ use iroha_test_network::{
 };
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use iroha_torii::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method, Uri,
-    canonical_network_request_signature_message, signature_header_value,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
+    Uri, canonical_network_request_signature_message, signature_header_value,
 };
 use norito::{decode_from_bytes, json::Value as JsonValue};
 use reqwest::StatusCode as HttpStatusCode;
@@ -390,6 +390,67 @@ fn ingress_readiness_before_deadline(
         "ingress applied readiness did not reach {target} before its deadline: {latest:?}"
     );
     Ok(latest.iter().all(|height| *height >= target))
+}
+// A slow first observer must not consume the second observer's opportunity
+// to report its applied height. Both reads share the original phase deadline.
+// A previous height remains useful for diagnostics, never for a busy round.
+async fn ingress_applied_round<Fut>(
+    latest: &mut [u64; INGRESS_OBSERVER_COUNT],
+    busy: &mut [u32; INGRESS_OBSERVER_COUNT],
+    target: u64,
+    deadline: tokio::time::Instant,
+    read: impl Fn(usize) -> Fut + Send + Sync,
+) -> Result<(bool, Duration)>
+where
+    Fut: Future<Output = iroha::Result<u64>> + Send,
+{
+    ingress_readiness_before_deadline(latest, target, tokio::time::Instant::now(), deadline)?;
+    let observe = async |index: usize,
+                         height: &mut u64,
+                         refusals: &mut u32|
+           -> Result<Option<Duration>> {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "ingress observer {index} missed the read deadline"
+        );
+        let status = tokio::time::timeout_at(deadline, read(index))
+            .await
+            .wrap_err_with(|| {
+                format!("ingress observer {index} timed out waiting for applied height {target}")
+            })?;
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "ingress observer {index} returned too late for height {target}"
+        );
+        match status {
+            Ok(blocks) => {
+                *height = blocks;
+                Ok(None)
+            }
+            Err(error) => match ingress_status_retry_delay(&error) {
+                Some(delay) => {
+                    *refusals += 1;
+                    Ok(Some(delay))
+                }
+                None => {
+                    Err(eyre!(error).wrap_err(format!("ingress observer {index} status failed")))
+                }
+            },
+        }
+    };
+    let [first, second] = latest;
+    let [first_busy, second_busy] = busy;
+    let (first_retry, second_retry) = tokio::try_join!(
+        observe(DS1_INGRESS_OBSERVER_INDEX, first, first_busy),
+        observe(DS2_INGRESS_OBSERVER_INDEX, second, second_busy),
+    )?;
+    let ready =
+        ingress_readiness_before_deadline(latest, target, tokio::time::Instant::now(), deadline)?;
+    let retry = first_retry.max(second_retry);
+    Ok((
+        ready && retry.is_none(),
+        retry.unwrap_or(STATUS_POLL_INTERVAL),
+    ))
 }
 fn multilane_da_proof_policy_bundle() -> DaProofPolicyBundle {
     let lane_count = NonZeroU32::new(3).expect("lane count");
@@ -985,6 +1046,12 @@ async fn torii_json_get_as_account(
         .get(url)
         .header(reqwest::header::ACCEPT, "application/json")
         .header(HEADER_ACCOUNT, account.to_canonical_hex()?)
+        .header(
+            HEADER_PUBLIC_KEY,
+            iroha::client::canonical_request_public_key_header_value(
+                client.client().key_pair().public_key(),
+            )?,
+        )
         .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
         .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
         .header(HEADER_NONCE, nonce)
@@ -1966,43 +2033,23 @@ fn wrong_dataspace_ingress_routes_transactions_and_queries_across_permission_mod
     rt.block_on(async {
         let deadline = tokio::time::Instant::now() + STATUS_WAIT_TIMEOUT;
         let mut latest = [0_u64; INGRESS_OBSERVER_COUNT];
+        let mut busy = [0_u32; INGRESS_OBSERVER_COUNT];
+        let observers = [&bob_via_ds1, &alice_via_ds2];
         loop {
-            let mut delay = STATUS_POLL_INTERVAL;
-            let mut complete_snapshot = true;
-            for (index, client) in [&bob_via_ds1, &alice_via_ds2].into_iter().enumerate() {
-                ingress_readiness_before_deadline(
-                    &latest,
-                    lane_sync_height,
-                    tokio::time::Instant::now(),
-                    deadline,
-                )?;
-                let status = tokio::time::timeout_at(deadline, client.client().status().get())
-                    .await
-                    .wrap_err_with(|| format!("ingress applied readiness timed out: {latest:?}"))?;
-                ingress_readiness_before_deadline(
-                    &latest,
-                    lane_sync_height,
-                    tokio::time::Instant::now(),
-                    deadline,
-                )?;
-                match status {
-                    Ok(status) => latest[index] = status.blocks,
-                    Err(error) => match ingress_status_retry_delay(&error) {
-                        Some(retry_delay) => {
-                            complete_snapshot = false;
-                            delay = delay.max(retry_delay);
-                        }
-                        None => return Err(eyre!(error)),
-                    },
-                }
-            }
-            let ready = ingress_readiness_before_deadline(
-                &latest,
+            let (ready, delay) = ingress_applied_round(
+                &mut latest,
+                &mut busy,
                 lane_sync_height,
-                tokio::time::Instant::now(),
                 deadline,
-            )?;
-            if complete_snapshot && ready {
+                |index: usize| async move {
+                    observers[index].client().status().get().await.map(|status| status.blocks)
+                },
+            )
+            .await
+            .wrap_err_with(|| format!(
+                "ingress readiness for height {lane_sync_height}, last applied={latest:?}, state-busy counts={busy:?}"
+            ))?;
+            if ready {
                 // Every possible authoritative peer must have the exact registered
                 // ingress identities before any delegated read can be dispatched.
                 // Share the original readiness deadline, including all query I/O.
@@ -2959,6 +3006,135 @@ mod tests {
                 deadline + super::STATUS_POLL_INTERVAL,
                 deadline
             )
+            .is_err()
+        );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn ingress_round_polls_each_observer_once_concurrently() {
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Duration,
+        };
+        let mut latest = [0; 2];
+        let mut busy = [0; 2];
+        let calls = &[AtomicUsize::new(0), AtomicUsize::new(0)];
+        let gate = &tokio::sync::Barrier::new(2);
+        let deadline = tokio::time::Instant::now() + super::STATUS_WAIT_TIMEOUT;
+        let result = super::ingress_applied_round(
+            &mut latest,
+            &mut busy,
+            3,
+            deadline,
+            |index: usize| async move {
+                calls[index].fetch_add(1, Ordering::Relaxed);
+                // Neither read can complete until the other has started.
+                gate.wait().await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(3)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            calls.each_ref().map(|count| count.load(Ordering::Relaxed)),
+            [1, 1]
+        );
+        assert_eq!(result, (true, super::STATUS_POLL_INTERVAL));
+        assert_eq!(latest, [3, 3]);
+        assert_eq!(busy, [0, 0]);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn ingress_round_rejects_stale_busy_and_lagging_snapshots() {
+        use std::time::Duration;
+        let mut latest = [3, 3];
+        let mut busy = [0; 2];
+        let deadline = tokio::time::Instant::now() + super::STATUS_WAIT_TIMEOUT;
+        let result = super::ingress_applied_round(
+            &mut latest,
+            &mut busy,
+            3,
+            deadline,
+            |index: usize| async move {
+                if index == 1 {
+                    return Err(iroha::Error::StatusUnavailable {
+                        reason: Some(iroha::StatusFailureReason::StateBusy),
+                        retry_after: Some(Duration::from_secs(2)),
+                    });
+                }
+                Ok(3)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(latest, [3, 3]);
+        assert_eq!(busy, [0, 1]);
+        assert_eq!(result, (false, Duration::from_secs(2)));
+        let result = super::ingress_applied_round(&mut latest, &mut busy, 3, deadline, |index| {
+            std::future::ready(Ok(if index == 0 { 3 } else { 2 }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(latest, [3, 2]);
+        assert_eq!(result, (false, super::STATUS_POLL_INTERVAL));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn ingress_round_keeps_deadline_and_preserves_terminal_errors() {
+        let mut latest = [0, 0];
+        let mut busy = [0; 2];
+        let deadline = tokio::time::Instant::now() + super::STATUS_WAIT_TIMEOUT;
+        let error = super::ingress_applied_round(
+            &mut latest,
+            &mut busy,
+            3,
+            deadline,
+            |index: usize| async move {
+                if index == 0 {
+                    return std::future::pending().await;
+                }
+                Err(iroha::Error::StatusUnavailable {
+                    reason: Some(iroha::StatusFailureReason::StateUnavailable),
+                    retry_after: None,
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<iroha::Error>(),
+            Some(iroha::Error::StatusUnavailable {
+                reason: Some(iroha::StatusFailureReason::StateUnavailable),
+                ..
+            })
+        ));
+        assert!(tokio::time::Instant::now() < deadline);
+        let error = super::ingress_applied_round(
+            &mut latest,
+            &mut busy,
+            3,
+            deadline,
+            |index: usize| async move {
+                if index == 1 {
+                    return std::future::pending().await;
+                }
+                Ok(3)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("observer 1 timed out"));
+        assert_eq!(latest, [3, 0]);
+        assert_eq!(tokio::time::Instant::now(), deadline);
+        assert!(
+            super::ingress_applied_round(
+                &mut latest,
+                &mut busy,
+                3,
+                deadline,
+                |_| -> std::future::Ready<iroha::Result<u64>> {
+                    panic!("an expired round must issue no requests")
+                }
+            )
+            .await
             .is_err()
         );
     }

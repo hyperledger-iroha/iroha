@@ -113,6 +113,7 @@ pub fn activate_additions_for_testing(
         || through == catalog::additions::CHILD_ADMIN.module
         || through == catalog::additions::MULTISIG_REGISTRATION.module
         || through == catalog::additions::PRIVATE_SWAP.module
+        || through == catalog::additions::KAGEMUSHA_REDEMPTION.module
     {
         &catalog.additions[last..=last]
     } else {
@@ -286,7 +287,8 @@ pub(crate) fn uninstalled_world_members(
 
 /// Candidate modules for [`draft_addition`]: the additions of this release in activation order,
 /// then the keyed State profile, the typed committed parameters and the content-publishing
-/// permission. Drafting still refuses a candidate whose execution custody is incomplete.
+/// permission, the state scope permission and the fixed billing callback. Drafting still
+/// refuses a candidate whose execution custody is incomplete.
 ///
 /// # Errors
 /// The catalog cannot be built (a build defect).
@@ -300,6 +302,7 @@ pub fn draftable_modules() -> Result<Vec<&'static str>, CatalogError> {
             catalog::parameters::MODULE,
             content_publish_permission::MODULE,
             state_scope_permission::MODULE,
+            ivm::syscalls::SUBSCRIPTION_BILLING_HOST_PROFILE,
         ])
         .collect())
 }
@@ -366,6 +369,48 @@ fn draft_addition_for_selection(
             effective_height,
             qualification,
         );
+    }
+    if module == ivm::syscalls::SUBSCRIPTION_BILLING_HOST_PROFILE {
+        use iroha_data_model::runtime::{
+            definition::DefinitionLookup as _,
+            lifecycle::{ChangeSetV1, RootScopeV1, SelectionTransitionV1},
+        };
+        let fail = |reason: String| CatalogError::Addition {
+            module: module.to_owned(),
+            reason,
+        };
+        let current = world.runtime_selection();
+        crate::smartcontracts::ivm::subscription_billing::require_global_root(world)
+            .map_err(|error| fail(error.to_string()))?;
+        let id = crate::smartcontracts::ivm::subscription_billing::definition().id()?;
+        if current.active.binary_search(&id).is_ok() {
+            return Err(fail("fixed billing profile is already active".into()));
+        }
+        let descriptor = release_catalog()?
+            .definitions
+            .get(&id)
+            .ok_or_else(|| fail("fixed billing profile is absent from this release".into()))?;
+        let mut successor = current.clone();
+        successor.active.push(id);
+        successor.active.sort_unstable();
+        let change = ChangeSetV1 {
+            network,
+            root: RootScopeV1::Universal,
+            predecessor: current.id()?,
+            successor: successor.id()?,
+            effective_height,
+            qualification,
+            publish: if published.definition(&id).is_none() {
+                vec![descriptor.clone()]
+            } else {
+                Vec::new()
+            },
+            transitions: vec![SelectionTransitionV1::Activate(id)],
+        };
+        change
+            .apply(current, &published)
+            .map_err(|e| fail(e.to_string()))?;
+        return Ok(change);
     }
     if module == content_publish_permission::MODULE {
         return content_publish_permission::activation(

@@ -4114,7 +4114,8 @@ fn account_get_command_against_torii_mock() {
                     "account_id": account_id,
                     "label": null,
                     "uaid": null,
-                    "opaque_ids": []
+                    "opaque_ids": [],
+                    "controller": { "status": "absent" }
                 }
             ]
         }),
@@ -4137,6 +4138,7 @@ fn account_get_command_against_torii_mock() {
         Some(account_id),
         "canonical account id mismatch"
     );
+    assert_eq!(payload["controller"]["status"].as_str(), Some("absent"));
     assert!(
         payload.get("linked_domains").is_none(),
         "account get should not expose linked_domains"

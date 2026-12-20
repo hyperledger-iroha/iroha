@@ -1656,14 +1656,19 @@ fn java_account_read_permission_args(
     ))
 }
 
+/// Permission operation and timestamp supplied by the Java caller.
+pub(super) struct JavaReadPermissionChange {
+    change: jni::sys::jint,
+    creation_time_ms: jni::sys::jlong,
+}
+
 pub(super) fn java_native_account_read_permission_multisig_payload_hash(
     env: &mut jni::Env<'_>,
     network_id: jni::objects::JByteArray<'_>,
     authority: jni::objects::JByteArray<'_>,
     authority_policy: jni::objects::JByteArray<'_>,
     reporting_account: jni::objects::JByteArray<'_>,
-    change: jni::sys::jint,
-    creation_time_ms: jni::sys::jlong,
+    operation: JavaReadPermissionChange,
     fee_payment_json: jni::objects::JByteArray<'_>,
 ) -> jni::sys::jbyteArray {
     let result = (|| -> Result<jni::sys::jbyteArray, String> {
@@ -1672,8 +1677,8 @@ pub(super) fn java_native_account_read_permission_multisig_payload_hash(
             &network_id,
             &authority,
             &reporting_account,
-            change,
-            creation_time_ms,
+            operation.change,
+            operation.creation_time_ms,
         )?;
         let mut hash = [0_u8; 32];
         let policy = read_java_byte_array_bounded(

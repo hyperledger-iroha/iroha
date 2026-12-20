@@ -93,7 +93,7 @@ def impl_header(path, name, signature):
 
 LAYOUT_EXPECTED = {
     "SafetyRecord": ["instance", "epoch", "key", "height", "parent_commit_qc", "proposal", "proposal_signature",
-                     "prepare", "prepare_signature", "timeout", "lock", "high_tc"],
+                     "prepare", "prepare_signature", "timeout", "lock", "high_tc", "first_prepare"],
     "Qc": ["kind", "instance", "epoch", "height", "view", "block_hash", "result", "signers", "agg_sig"],
     "TimeoutCert": ["instance", "epoch", "height", "view", "entries", "agg_sig", "high_pqc"],
     "RecordedTimeout": ["view", "high_pqc"],
@@ -102,6 +102,8 @@ LAYOUT_EXPECTED = {
     "machine::LocalKey": ["pk", "signer", "abstain_below", "unanchored", "restore"],
 }
 
+# The decoder observes first_prepare only through prepare_signature_verifies.
+# Direct reads in this fragment must still fail closed until translated.
 # Rust field -> (Lean projection, type tag, Rust type as the MIR prints it). `Epoch` is the pair
 # `(epoch, epochContext)` of `EpochId`.
 FIELDS = {
@@ -995,6 +997,7 @@ structure SafetyRecord where
   timeout : Option RecordedTimeout
   lock : Option CompiledVerifierProgram.Qc
   highTc : Option CompiledTcVerifierProgram.TimeoutCert
+  firstPrepare : Option (RecordedVote × Nat)
   deriving DecidableEq
 
 /-- `RecordError`. -/
