@@ -456,6 +456,31 @@ fn remaining_cli_budget_keeps_original_deadline_and_never_rounds_up() {
     assert!(remaining_cli_budget_ms(deadline, deadline + Duration::from_secs(1)).is_err());
 }
 
+// The three-cadence idle proof starts after every CLI operation. Give the
+// final read only the unused budget, with scheduler delay charged against it.
+fn idle_observation_window(deadline: Instant, start: Instant) -> Result<(Instant, Instant)> {
+    ensure!(
+        start < deadline,
+        "deployment deadline expired before idle proof"
+    );
+    let idle = CADENCE * 3;
+    Ok((start + idle, deadline + idle))
+}
+
+#[test]
+fn idle_proof_preserves_only_the_remaining_observation_budget() -> Result<()> {
+    let start = Instant::now();
+    let remaining = CADENCE * 2 + CADENCE / 2;
+    let deadline = start + remaining;
+    let (read_at, read_by) = idle_observation_window(deadline, start)?;
+    assert_eq!(read_at - start, CADENCE * 3);
+    assert!(read_at > deadline);
+    assert_eq!(read_by - read_at, remaining);
+    assert!(idle_observation_window(deadline, deadline).is_err());
+    assert!(idle_observation_window(deadline, read_at).is_err());
+    Ok(())
+}
+
 async fn drained(
     clients: &[iroha::client::Client],
     deadline: Instant,
@@ -916,9 +941,10 @@ where
             "repetition changed committed or rejected transaction counters"
         );
     }
-    sleep(CADENCE * 3).await;
+    let (read_at, read_by) = idle_observation_window(deadline, Instant::now())?;
+    tokio::time::sleep_until(read_at).await;
     ensure!(
-        drained(fixture.clients, deadline).await? == idle_after,
+        drained(fixture.clients, read_by).await? == idle_after,
         "drained idle chain produced work without a transaction"
     );
     eprintln!(

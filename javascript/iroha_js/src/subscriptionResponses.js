@@ -1,3 +1,5 @@
+import { validateSubscriptionInstructions } from "./subscriptionInstructions.js";
+
 export function createSubscriptionResponseNormalizers({
   cloneJsonValue,
   ensureRecord,
@@ -9,7 +11,6 @@ export function createSubscriptionResponseNormalizers({
   requireExactBoolean,
   requireExactLowerEvenHexString,
   requireExactNonEmptyString,
-  requireNonEmptyString,
 }) {
   function normalizeInstructionDrafts(value, context, minimumLength = 1) {
     if (!Array.isArray(value) || value.length < minimumLength) {
@@ -18,7 +19,7 @@ export function createSubscriptionResponseNormalizers({
     return value.map((raw, index) => {
       const item = ensureRecord(raw, `${context}[${index}]`);
       return {
-        wire_id: requireNonEmptyString(item.wire_id, `${context}[${index}].wire_id`),
+        wire_id: requireExactNonEmptyString(item.wire_id, `${context}[${index}].wire_id`),
         payload_hex: requireExactLowerEvenHexString(
           item.payload_hex,
           `${context}[${index}].payload_hex`,
@@ -51,7 +52,7 @@ export function createSubscriptionResponseNormalizers({
     return { ...draft, subscription_id: subscriptionId };
   }
 
-  function normalizeCreateResponse(payload, expected) {
+  function normalizeCreateResponse(payload, expected, nativeRuntime, networkPrefix) {
     const context = "subscription create response";
     const record = ensureRecord(payload, context);
     if (record.version !== 1 || record.action !== "create") {
@@ -64,18 +65,18 @@ export function createSubscriptionResponseNormalizers({
       version: 1,
       authority: normalizeAccountId(record.authority, `${context}.authority`),
       action: "create",
-      subscription_id: requireNonEmptyString(
+      subscription_id: requireExactNonEmptyString(
         record.subscription_id,
         `${context}.subscription_id`,
       ),
       plan_id: normalizeAssetDefinitionId(record.plan_id),
-      billing_trigger_id: requireNonEmptyString(
+      billing_trigger_id: requireExactNonEmptyString(
         record.billing_trigger_id,
         `${context}.billing_trigger_id`,
       ),
       usage_trigger_id: record.usage_trigger_id == null
         ? null
-        : requireNonEmptyString(record.usage_trigger_id, `${context}.usage_trigger_id`),
+        : requireExactNonEmptyString(record.usage_trigger_id, `${context}.usage_trigger_id`),
       first_charge_ms: normalizeUnsignedInteger(
         record.first_charge_ms,
         `${context}.first_charge_ms`,
@@ -102,15 +103,18 @@ export function createSubscriptionResponseNormalizers({
     ) {
       throw new TypeError(`${context} is not bound to the request`);
     }
+    validateSubscriptionInstructions(normalized, expected, nativeRuntime, networkPrefix);
     return normalized;
   }
 
   function normalizeActionResponse(
     payload,
     expectedAction,
-    expectedAuthority,
+    expected,
     expectedSubscriptionId,
     context,
+    nativeRuntime,
+    networkPrefix,
   ) {
     const record = ensureRecord(payload, context);
     if (record.version !== 1 || record.action !== expectedAction) {
@@ -123,7 +127,7 @@ export function createSubscriptionResponseNormalizers({
       version: 1,
       authority: normalizeAccountId(record.authority, `${context}.authority`),
       action: expectedAction,
-      subscription_id: requireNonEmptyString(
+      subscription_id: requireExactNonEmptyString(
         record.subscription_id,
         `${context}.subscription_id`,
       ),
@@ -134,11 +138,12 @@ export function createSubscriptionResponseNormalizers({
       ),
     };
     if (
-      normalized.authority !== expectedAuthority
+      normalized.authority !== expected.authority
       || normalized.subscription_id !== expectedSubscriptionId
     ) {
       throw new TypeError(`${context} is not bound to the request`);
     }
+    validateSubscriptionInstructions(normalized, expected, nativeRuntime, networkPrefix);
     return normalized;
   }
 

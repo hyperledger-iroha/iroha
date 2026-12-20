@@ -84,7 +84,7 @@ impl ServiceHistory {
             // A nearly flat fit through an entire ring close to the
             // hint can jump well beyond every observed rate. Count
             // repeated misses within that projection as well.
-            saturated &= n > 1 && elapsed >= budget - budget / 4;
+            saturated &= n > 1 && elapsed >= budget.saturating_sub(budget / 4);
             if n <= 1 || elapsed.is_zero() {
                 continue;
             }
@@ -249,8 +249,14 @@ impl ServiceHistory {
         {
             return None;
         }
-        let first = (mid - short).as_nanos().div_ceil((middle - small) as u128);
-        let second = (long - mid).as_nanos().div_ceil((large - middle) as u128);
+        let first = mid
+            .checked_sub(short)?
+            .as_nanos()
+            .div_ceil((middle - small) as u128);
+        let second = long
+            .checked_sub(mid)?
+            .as_nanos()
+            .div_ceil((large - middle) as u128);
         let slope = first.max(second);
         let low = first.min(second);
         if slope - low > low / 8 {
@@ -262,14 +268,14 @@ impl ServiceHistory {
             if mid < budget {
                 return None;
             }
-            let excess = (long - budget).as_nanos().div_ceil(slope);
+            let excess = long.checked_sub(budget)?.as_nanos().div_ceil(slope);
             Some(large.saturating_sub(usize::try_from(excess).ok()?).max(1))
         } else {
             // All three measured sizes must have headroom.
             if long >= budget {
                 return None;
             }
-            let spare = (budget - long).as_nanos();
+            let spare = budget.checked_sub(long)?.as_nanos();
             let extra = usize::try_from(spare / slope).unwrap_or(usize::MAX);
             Some(large.saturating_add(extra))
         }
