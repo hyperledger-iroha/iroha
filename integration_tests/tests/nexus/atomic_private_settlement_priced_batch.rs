@@ -1,5 +1,11 @@
 //! Eight concurrent two-leg swaps on one ledger. Each uses a separate book,
 //! note pools, two real APZ1 payment proofs and one linked APX1 price proof.
+//!
+//! The staged tests move all eight swaps through each phase together and check
+//! all twelve peers between phases. The direct tests give every swap its own
+//! timeline: it registers as soon as its own certificates exist, takes a quorum
+//! of each committee and records both Commit certificates together. Blocks of
+//! other swaps then land during its committee phases, as they do under load.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,7 +16,7 @@ use super::{
     fixtures::{BATCH_SIZE, Case},
     *,
 };
-use iroha_data_model::nexus::PricedSettlementReceiptV1;
+use iroha_data_model::nexus::{LedgerPositionV1, PricedSettlementReceiptV1};
 
 /// Join every worker even after a refusal. A partial batch has no success clock.
 fn wave<J: Send, R: Send>(jobs: Vec<J>, work: impl Fn(J) -> Result<R> + Sync) -> Result<Vec<R>> {
@@ -22,6 +28,178 @@ fn wave<J: Send, R: Send>(jobs: Vec<J>, work: impl Fn(J) -> Result<R> + Sync) ->
         .collect()
 }
 
+/// Developer override for the status poll of the priced batch clocks.
+const PRICED_POLL_ENV: &str = "BCK26_POLL_MS";
+
+fn parse_poll_interval(value: Option<&str>) -> Result<Duration> {
+    let Some(value) = value else {
+        return Ok(POLL_INTERVAL);
+    };
+    let millis = value
+        .parse::<u64>()
+        .ok()
+        .filter(|millis| (10..=1_000).contains(millis))
+        .ok_or_else(|| eyre!("{PRICED_POLL_ENV} must be 10..=1000 milliseconds"))?;
+    Ok(Duration::from_millis(millis))
+}
+
+/// How often a client asks its own peer whether a carrier has been applied.
+fn poll_interval() -> Result<Duration> {
+    parse_poll_interval(std::env::var(PRICED_POLL_ENV).ok().as_deref())
+}
+
+/// Developer override for where a sponsor offers its signed carriers.
+const PRICED_OFFER_ENV: &str = "BCK26_OFFER";
+
+/// The global validators that receive a carrier from its sponsor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Offer {
+    /// One validator. The others learn the carrier by transaction gossip.
+    One,
+    /// Every validator at once, so the next proposer already holds the carrier.
+    Every,
+}
+
+impl Offer {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::One => "one",
+            Self::Every => "every",
+        }
+    }
+}
+
+fn parse_offer(value: Option<&str>) -> Result<Offer> {
+    match value {
+        None | Some("one") => Ok(Offer::One),
+        Some("every") => Ok(Offer::Every),
+        Some(other) => Err(eyre!(
+            "{PRICED_OFFER_ENV} must be `one` or `every`, not {other:?}"
+        )),
+    }
+}
+
+/// The sponsor's client at each global validator that receives its carriers.
+/// The first one signs. All of them act for the same account.
+fn carrier_endpoints(network: &Network, offer: Offer) -> Result<Vec<Client>> {
+    let validators = network.validators();
+    let count = match offer {
+        Offer::One => 1,
+        Offer::Every => validators.len(),
+    };
+    let clients = validators
+        .iter()
+        .take(count)
+        .map(iroha_test_network::NetworkPeer::client)
+        .collect::<Vec<_>>();
+    let sponsor = clients
+        .first()
+        .ok_or_else(|| eyre!("no global validator"))?;
+    ensure!(
+        clients
+            .iter()
+            .all(|client| client.account_client().authority()
+                == sponsor.account_client().authority()),
+        "carrier endpoints act for different accounts"
+    );
+    Ok(clients)
+}
+
+fn sign_carrier(sponsor: &Client, instruction: InstructionBox) -> Result<SignedTransaction> {
+    let account = sponsor.account_client();
+    let draft = iroha::client::AccountTransactionDraft::new(
+        [instruction],
+        bounded_nexus_fee(),
+        Metadata::default(),
+    );
+    Ok(account.sign_transaction(account.prepare_transaction(draft)?)?)
+}
+
+fn applied_height(observer: &Client, tx: &SignedTransaction, poll: Duration) -> Result<u64> {
+    let status = observer.wait_for_transaction_applied_local(
+        tx.hash(),
+        iroha::client::TransactionWaitOptions {
+            timeout: FINALITY_TIMEOUT,
+            poll_interval: poll,
+        },
+    )?;
+    status
+        .block_height
+        .filter(|height| *height > 1)
+        .ok_or_else(|| eyre!("missing Applied block height"))
+}
+
+/// One swap's carriers in one transport batch, each independently signed and
+/// offered once to every endpoint. The swap waits at its own observer. Nothing
+/// is resubmitted.
+fn apply(
+    endpoints: &[Client],
+    observer: &Client,
+    instructions: impl IntoIterator<Item = InstructionBox>,
+    poll: Duration,
+) -> Result<Vec<(SignedTransaction, u64)>> {
+    use iroha::client::PreparedTransactionPayload;
+    let sponsor = endpoints
+        .first()
+        .ok_or_else(|| eyre!("no carrier endpoint"))?;
+    let signed = instructions
+        .into_iter()
+        .map(|instruction| sign_carrier(sponsor, instruction))
+        .collect::<Result<Vec<_>>>()?;
+    let payloads = signed
+        .iter()
+        .map(PreparedTransactionPayload::from_transaction)
+        .collect::<Vec<_>>();
+    let hashes = payloads
+        .iter()
+        .map(PreparedTransactionPayload::hash)
+        .collect::<Vec<_>>();
+    ensure!(
+        !hashes.is_empty() && hashes.iter().collect::<BTreeSet<_>>().len() == hashes.len(),
+        "empty or repeated carrier"
+    );
+    offer_to_each(endpoints, |endpoint| {
+        ensure!(
+            endpoint.submit_prepared_transaction_payload_batch(&payloads)? == hashes,
+            "batch acknowledgement changed transaction identities"
+        );
+        Ok(())
+    })?;
+    signed
+        .into_iter()
+        .map(|tx| {
+            let height = applied_height(observer, &tx, poll)?;
+            Ok((tx, height))
+        })
+        .collect()
+}
+
+/// Run `offer` once at every endpoint, all at the same time, and require each
+/// of them to accept. The first endpoint runs on the calling thread.
+fn offer_to_each<E: Sync>(endpoints: &[E], offer: impl Fn(&E) -> Result<()> + Sync) -> Result<()> {
+    let (first, others) = endpoints
+        .split_first()
+        .ok_or_else(|| eyre!("no carrier endpoint"))?;
+    std::thread::scope(|scope| {
+        let others = others
+            .iter()
+            .map(|endpoint| scope.spawn(|| offer(endpoint)))
+            .collect::<Vec<_>>();
+        let mut results = vec![offer(first)];
+        results.extend(others.into_iter().map(|worker| {
+            worker
+                .join()
+                .unwrap_or_else(|_| Err(eyre!("carrier offer panicked")))
+        }));
+        results
+            .into_iter()
+            .enumerate()
+            .try_for_each(|(index, result)| {
+                result.wrap_err_with(|| format!("carrier endpoint {index}"))
+            })
+    })
+}
+
 /// One transport batch, eight independently signed transactions. A partial
 /// acknowledgement or an ambiguous response fails the run without resubmission.
 /// Keep each state-resolved height and bind it to the later certified history.
@@ -30,18 +208,12 @@ pub(super) fn apply_wave(
     observers: &[Client],
     instructions: impl Iterator<Item = InstructionBox>,
 ) -> Result<Vec<(SignedTransaction, u64)>> {
-    use iroha::client::{PreparedTransactionPayload, TransactionWaitOptions};
+    use iroha::client::PreparedTransactionPayload;
     ensure!(observers.len() == BATCH_SIZE);
-    let account = sponsor.account_client();
-    let mut signed = Vec::with_capacity(BATCH_SIZE);
-    for instruction in instructions {
-        let draft = iroha::client::AccountTransactionDraft::new(
-            [instruction],
-            bounded_nexus_fee(),
-            Metadata::default(),
-        );
-        signed.push(account.sign_transaction(account.prepare_transaction(draft)?)?);
-    }
+    let poll = poll_interval()?;
+    let signed = instructions
+        .map(|instruction| sign_carrier(sponsor, instruction))
+        .collect::<Result<Vec<_>>>()?;
     ensure!(signed.len() == BATCH_SIZE);
     let payloads = signed
         .iter()
@@ -60,17 +232,7 @@ pub(super) fn apply_wave(
     wave(
         signed.into_iter().zip(observers).collect(),
         |(tx, client)| {
-            let status = client.wait_for_transaction_applied_local(
-                tx.hash(),
-                TransactionWaitOptions {
-                    timeout: FINALITY_TIMEOUT,
-                    poll_interval: POLL_INTERVAL,
-                },
-            )?;
-            let height = status
-                .block_height
-                .filter(|height| *height > 1)
-                .ok_or_else(|| eyre!("missing Applied block height"))?;
+            let height = applied_height(client, &tx, poll)?;
             Ok((tx, height))
         },
     )
@@ -108,6 +270,7 @@ fn certify(
     committees: &[CommitteeEndpoints],
     start: Instant,
     slot: &Mutex<()>,
+    collect: Collect<'_>,
 ) -> Result<Prepared> {
     let dispatched = start.elapsed();
     let Case {
@@ -141,9 +304,10 @@ fn certify(
         &intent,
         &registration.config,
         &evidence,
+        collect,
     )?;
     let approved = start.elapsed();
-    let barrier = certify_requests(sponsor, committees, &requests, &evidence.local)?;
+    let barrier = certify_requests(sponsor, committees, &requests, &evidence.local, collect)?;
     Ok(Prepared {
         proofs: [
             Hash::new(&evidence.local[0].apz_proof),
@@ -197,6 +361,62 @@ fn stage(
     })
 }
 
+/// The registration and the two Commit records of one receipt, in leg order.
+/// Staged phases occupy increasing heights. Otherwise the two records may
+/// share a block in either order, strictly after the registration, and the
+/// later one finalizes.
+fn carrier_order_is_valid(
+    pool_height: u64,
+    positions: [LedgerPositionV1; 3],
+    finalized_at: LedgerPositionV1,
+    staged: bool,
+) -> bool {
+    let later = positions[1].max(positions[2]);
+    positions[0].height > pool_height
+        && positions[0] < positions[1].min(positions[2])
+        && positions[1] != positions[2]
+        && finalized_at == later
+        && (!staged
+            || (positions.windows(2).all(|p| p[0].height < p[1].height) && later == positions[2]))
+}
+
+#[test]
+fn carrier_order_admits_one_block_for_both_records_only_outside_staged_runs() {
+    let at = |height, transaction_index| LedgerPositionV1 {
+        height,
+        transaction_index,
+    };
+    let staged = [at(8, 0), at(9, 3), at(10, 1)];
+    assert!(carrier_order_is_valid(7, staged, at(10, 1), true));
+    assert!(carrier_order_is_valid(7, staged, at(10, 1), false));
+    assert!(!carrier_order_is_valid(8, staged, at(10, 1), false));
+    assert!(!carrier_order_is_valid(7, staged, at(9, 3), false));
+    // Both records in block 9, the second leg first.
+    let joint = [at(8, 0), at(9, 5), at(9, 4)];
+    assert!(carrier_order_is_valid(7, joint, at(9, 5), false));
+    assert!(!carrier_order_is_valid(7, joint, at(9, 5), true));
+    assert!(!carrier_order_is_valid(7, joint, at(9, 4), false));
+    assert!(!carrier_order_is_valid(
+        7,
+        [at(8, 0), at(9, 5), at(9, 5)],
+        at(9, 5),
+        false
+    ));
+    // A record never precedes or shares the registration's position.
+    assert!(!carrier_order_is_valid(
+        7,
+        [at(9, 4), at(9, 4), at(9, 5)],
+        at(9, 5),
+        false
+    ));
+    assert!(carrier_order_is_valid(
+        7,
+        [at(9, 3), at(9, 4), at(9, 5)],
+        at(9, 5),
+        false
+    ));
+}
+
 /// Check all 32 exact signed carriers once on every independently authenticated
 /// history, including the index of each phase when several share a block.
 fn authenticate(
@@ -206,6 +426,7 @@ fn authenticate(
     receipts: &[PricedSettlementReceiptV1],
     transactions: &[Vec<(SignedTransaction, u64)>],
     start: Instant,
+    staged: bool,
 ) -> Result<BTreeMap<u64, (SignedRs16FinalityAnchorV1, Duration)>> {
     ensure!(transactions.len() == 3 && transactions.iter().all(|row| row.len() == BATCH_SIZE));
     ensure!(receipts.len() == BATCH_SIZE && swaps.len() == BATCH_SIZE);
@@ -218,9 +439,8 @@ fn authenticate(
             receipt.commits[1].recorded_at,
         ];
         ensure!(
-            positions[0].height > swap.pool_height
-                && positions.windows(2).all(|p| p[0].height < p[1].height)
-                && receipt.finalized_at == positions[2]
+            carrier_order_is_valid(swap.pool_height, positions, receipt.finalized_at, staged),
+            "invalid carrier order"
         );
         heights.insert(receipt.finalized_at.height);
         let tx = &swap.pool_tx;
@@ -386,7 +606,14 @@ fn execute<const WIDTH: usize>(
     let initial = component_process_usage_v1()?;
     let start = Instant::now();
     let swaps = wave(cases.into_iter().enumerate().collect(), |(index, case)| {
-        certify(case, &sponsor, &committees, start, &slots[index % WIDTH])
+        certify(
+            case,
+            &sponsor,
+            &committees,
+            start,
+            &slots[index % WIDTH],
+            Collect::All,
+        )
     })
     .wrap_err("prove and prepare eight swaps")?;
     require_distinct_proofs(swaps.iter().map(|swap| swap.proofs))?;
@@ -408,11 +635,12 @@ fn execute<const WIDTH: usize>(
             .map(|swap| RegisterPricedSettlementPrepareV1::new(swap.barrier.clone()).into()),
     )
     .wrap_err("register eight Prepare barriers")?;
+    let register_applied = start.elapsed();
     let registered_rows =
         stage(network, &sponsor, &before, &swaps, 0).wrap_err("check all registrations")?;
     let registered = start.elapsed();
     let votes = wave(swaps.iter().collect(), |swap| {
-        commit_votes(&sponsor, &committees, &swap.barrier)
+        commit_votes(&sponsor, &committees, &swap.barrier, Collect::All)
     })
     .wrap_err("collect eight pairs of Commit certificates")?;
     let voted = start.elapsed();
@@ -426,10 +654,12 @@ fn execute<const WIDTH: usize>(
         )
     };
     let first = record(0).wrap_err("record first Commit wave")?;
+    let first_applied = start.elapsed();
     let partial =
         stage(network, &sponsor, &before, &swaps, 1).wrap_err("check first Commit wave")?;
     let locked = start.elapsed();
     let last = record(1).wrap_err("record final Commit wave")?;
+    let final_applied = start.elapsed();
     let terminal =
         stage(network, &sponsor, &before, &swaps, 2).wrap_err("check final Commit wave")?;
     let mut receipts = Vec::with_capacity(BATCH_SIZE);
@@ -474,10 +704,28 @@ fn execute<const WIDTH: usize>(
         &receipts,
         &[registrations, first, last],
         start,
+        true,
     )?;
     let verified = start.elapsed();
     #[cfg(target_os = "macos")]
     let finished = component_process_usage_v1()?;
+    // The applied clocks stop when every swap's own peer reports the carrier.
+    // The staged clocks that follow them add the twelve-peer checks.
+    eprintln!(
+        "BCK26_XDS_WAVE_V1 mode=staged collect=all swaps={BATCH_SIZE} width={WIDTH} cadence_ms={} gossip_ms={} poll_ms={} prepared_us={} register_applied_us={} registered_us={} voted_us={} first_applied_us={} locked_us={} final_applied_us={} observed_us={} verified_us={}",
+        priced_block_cadence()?.as_millis(),
+        priced_tx_gossip_ms()?,
+        poll_interval()?.as_millis(),
+        prepared.as_micros(),
+        register_applied.as_micros(),
+        registered.as_micros(),
+        voted.as_micros(),
+        first_applied.as_micros(),
+        locked.as_micros(),
+        final_applied.as_micros(),
+        observed.as_micros(),
+        verified.as_micros()
+    );
     for (i, (swap, receipt)) in swaps.iter().zip(&receipts).enumerate() {
         let (anchor, checked) = checks
             .get(&receipt.finalized_at.height)
@@ -533,6 +781,317 @@ fn execute<const WIDTH: usize>(
         observed.as_micros(),
         verified.as_micros()
     );
+    Ok(())
+}
+
+/// One swap that ran to its own terminal receipt.
+struct Settled {
+    swap: Prepared,
+    /// The registration and the Commit record of each leg, with applied heights.
+    carriers: [(SignedTransaction, u64); 3],
+    votes: [PricedPhaseCertificateV1; 2],
+    /// Requests repeated to a member that was overloaded or, for Commit, had
+    /// not yet committed the registration.
+    asked_again: u32,
+    registered: Duration,
+    voted: Duration,
+    settled: Duration,
+}
+
+/// Run one swap without waiting for any other: prove, take a quorum of each
+/// committee for custody and Prepare, register while asking both committees
+/// for Commit, and record the two certificates together. Each clock is the
+/// sponsor's own observation at the swap's peer, so the Commit quorum can
+/// precede the sponsor's sight of its registration.
+fn settle(
+    case: Case,
+    endpoints: &[Client],
+    observer: &Client,
+    committees: &[CommitteeEndpoints],
+    start: Instant,
+    slot: &Mutex<()>,
+    poll: Duration,
+) -> Result<Settled> {
+    let sponsor = endpoints
+        .first()
+        .ok_or_else(|| eyre!("no carrier endpoint"))?;
+    let asked_again = std::sync::atomic::AtomicU32::new(0);
+    let collect = Collect::Quorum(&asked_again);
+    let swap = certify(case, sponsor, committees, start, slot, collect)?;
+    // A member signs Commit on its own committed view of the registration.
+    // The sponsor therefore asks at once, without first observing the
+    // registration at its own peer. Members answer when their view has it.
+    let (registration, votes) = std::thread::scope(|scope| {
+        let votes = scope.spawn(|| {
+            let votes = commit_votes(sponsor, committees, &swap.barrier, collect);
+            (votes, start.elapsed())
+        });
+        let registration = apply(
+            endpoints,
+            observer,
+            [RegisterPricedSettlementPrepareV1::new(swap.barrier.clone()).into()],
+            poll,
+        )
+        .map(|rows| (rows, start.elapsed()));
+        (registration, votes.join())
+    });
+    let (registration, registered) = registration.wrap_err("register the Prepare barrier")?;
+    let (votes, voted) = votes.map_err(|_| eyre!("Commit collection panicked"))?;
+    let votes = votes.wrap_err("collect both Commit certificates")?;
+    let records = apply(
+        endpoints,
+        observer,
+        votes
+            .iter()
+            .map(|certificate| RecordPricedSettlementCommitV1::new(certificate.clone()).into()),
+        poll,
+    )
+    .wrap_err("record both Commit certificates")?;
+    let settled = start.elapsed();
+    let mut carriers = registration.into_iter().chain(records);
+    let mut next = || carriers.next().ok_or_else(|| eyre!("missing carrier"));
+    Ok(Settled {
+        carriers: [next()?, next()?, next()?],
+        swap,
+        votes,
+        asked_again: asked_again.into_inner(),
+        registered,
+        voted,
+        settled,
+    })
+}
+
+/// Eight swaps on independent timelines. The network, funding, proofs, limits
+/// and final checks are those of the staged run. The intermediate twelve-peer
+/// checks are absent: other swaps are in other phases at any instant.
+#[allow(clippy::too_many_lines)]
+fn execute_direct<const WIDTH: usize>(
+    network: &Network,
+    runtime: &tokio::runtime::Runtime,
+    shape: TopologyShape,
+) -> Result<()> {
+    ensure!(network.all_peers().count() == 12 && shape.process_count() == 12);
+    prepare_participant_assets(network, shape)?;
+    let offer = parse_offer(std::env::var(PRICED_OFFER_ENV).ok().as_deref())?;
+    let carrier_endpoints = carrier_endpoints(network, offer)?;
+    let sponsor = carrier_endpoints
+        .first()
+        .ok_or_else(|| eyre!("no global validator"))?
+        .clone();
+    let routes = routes_from_network(network, shape)?;
+    let committees = committees_from_network(network, shape, &routes)?;
+    ensure!(committees.len() == 2);
+    let mut endpoints = BTreeSet::new();
+    let mut observers = Vec::with_capacity(BATCH_SIZE);
+    for i in 0..BATCH_SIZE {
+        let peer = process_peer(network, i);
+        let client = peer.client();
+        ensure!(
+            endpoints.insert(peer.torii_url())
+                && client.account_client().authority() == sponsor.account_client().authority()
+        );
+        observers.push(client);
+    }
+    let cases =
+        fixtures::funded(network, &sponsor, &routes, &observers).wrap_err("fund eight swaps")?;
+    let before = converged_ledger(network, &sponsor, 0)?;
+    wave(cases.iter().collect(), |case| {
+        ensure!(case.intent.material.authority_context_height == before.height);
+        let pool = &case.market.registration;
+        observe_book(
+            network,
+            &sponsor,
+            pool,
+            pool.initial_head(),
+            None,
+            before.height,
+            true,
+        )?;
+        Ok(())
+    })?;
+    let opening = sponsor_nexus_fee_balance(&sponsor)?;
+    let poll = poll_interval()?;
+    let slots = [const { Mutex::new(()) }; WIDTH];
+    #[cfg(target_os = "macos")]
+    let initial = component_process_usage_v1()?;
+    let start = Instant::now();
+    let rows = wave(
+        cases.into_iter().zip(&observers).enumerate().collect(),
+        |(index, (case, observer))| {
+            settle(
+                case,
+                &carrier_endpoints,
+                observer,
+                &committees,
+                start,
+                &slots[index % WIDTH],
+                poll,
+            )
+        },
+    )
+    .wrap_err("settle eight swaps")?;
+    let settled = start.elapsed();
+    #[cfg(target_os = "macos")]
+    let at_settled = component_process_usage_v1()?;
+    let mut swaps = Vec::with_capacity(BATCH_SIZE);
+    let mut carriers = [const { Vec::new() }; 3];
+    let mut votes = Vec::with_capacity(BATCH_SIZE);
+    let mut clocks = Vec::with_capacity(BATCH_SIZE);
+    for row in rows {
+        for (phase, carrier) in carriers.iter_mut().zip(row.carriers) {
+            phase.push(carrier);
+        }
+        clocks.push((row.registered, row.voted, row.settled, row.asked_again));
+        votes.push(row.votes);
+        swaps.push(row.swap);
+    }
+    require_distinct_proofs(swaps.iter().map(|swap| swap.proofs))?;
+    check_schedule::<WIDTH>(
+        &swaps
+            .iter()
+            .map(|s| (s.dispatched, s.started, s.proved))
+            .collect::<Vec<_>>(),
+    )?;
+    // Every peer must now hold all eight receipts, no lock and the new books.
+    let terminal =
+        stage(network, &sponsor, &before, &swaps, 2).wrap_err("check eight settlements")?;
+    let mut receipts = Vec::with_capacity(BATCH_SIZE);
+    let mut identities = BTreeSet::new();
+    for (i, row) in terminal.into_iter().enumerate() {
+        let PricedBundleStateV1::Completed(receipt) = row else {
+            return Err(eyre!("unexpected settlement lifecycle"));
+        };
+        ensure!(
+            receipt.note_policy_revisions == swaps[i].revisions
+                && receipt
+                    .commits
+                    .iter()
+                    .zip(&votes[i])
+                    .all(|(v, c)| &v.certificate == c)
+                && identities.insert(receipt.digest()?),
+            "inconsistent receipt"
+        );
+        receipts.push(receipt);
+    }
+    ensure_exact_private_settlement_carrier_fees(
+        &opening,
+        &sponsor_nexus_fee_balance(&sponsor)?,
+        u32::try_from(3 * BATCH_SIZE)?,
+        "eight priced swaps",
+    )?;
+    let converged = start.elapsed();
+    let checks = authenticate(network, runtime, &swaps, &receipts, &carriers, start, false)?;
+    let verified = start.elapsed();
+    let cadence = priced_block_cadence()?.as_millis();
+    let gossip = priced_tx_gossip_ms()?;
+    for (i, ((swap, receipt), (registered, voted, done, asked_again))) in
+        swaps.iter().zip(&receipts).zip(&clocks).enumerate()
+    {
+        // Commit is asked while the registration is in flight, so either
+        // clock can come first. Both follow Prepare and precede the records.
+        ensure!(
+            swap.proved < swap.approved
+                && swap.approved < swap.prepared
+                && swap.prepared < *registered
+                && swap.prepared < *voted
+                && registered < done
+                && voted < done
+                && checks.contains_key(&receipt.finalized_at.height)
+        );
+        eprintln!(
+            "BCK26_XDS_SWAP_V1 index={i} direction={:?} bundle={} receipt={} registered_height={} first_height={} second_height={} asked_again={asked_again} dispatched_us={} entered_us={} proved_us={} approved_us={} prepared_us={} registered_us={} voted_us={} settled_us={}",
+            swap.barrier.manifest.intent.swap.direction,
+            swap.barrier.manifest.intent.bundle_id.as_hash(),
+            receipt.digest()?,
+            receipt.registered_at.height,
+            receipt.commits[0].recorded_at.height,
+            receipt.commits[1].recorded_at.height,
+            swap.dispatched.as_micros(),
+            swap.started.as_micros(),
+            swap.proved.as_micros(),
+            swap.approved.as_micros(),
+            swap.prepared.as_micros(),
+            registered.as_micros(),
+            voted.as_micros(),
+            done.as_micros()
+        );
+    }
+    #[cfg(target_os = "macos")]
+    eprintln!(
+        "BCK26_DLMM_DRIVER_V1 cpu_start_ns={} cpu_prepared_ns={} cpu_end_ns={} rss_start_bytes={} rss_prepared_bytes={} rss_end_bytes={}",
+        initial.cpu_ns()?,
+        at_settled.cpu_ns()?,
+        component_process_usage_v1()?.cpu_ns()?,
+        initial.max_rss_bytes,
+        at_settled.max_rss_bytes,
+        component_process_usage_v1()?.max_rss_bytes
+    );
+    let joint = receipts
+        .iter()
+        .filter(|r| r.commits[0].recorded_at.height == r.commits[1].recorded_at.height)
+        .count();
+    eprintln!(
+        "BCK26_XDS_BATCH_V1 mode=direct collect=quorum offer={} swaps={BATCH_SIZE} width={WIDTH} cadence_ms={cadence} gossip_ms={gossip} poll_ms={} final_heights={} joint_records={joint} settled_us={} converged_us={} verified_us={}",
+        offer.label(),
+        poll.as_millis(),
+        checks.len(),
+        settled.as_micros(),
+        converged.as_micros(),
+        verified.as_micros()
+    );
+    Ok(())
+}
+
+#[test]
+fn poll_interval_defaults_to_the_shared_clock_and_bounds_the_override() -> Result<()> {
+    ensure!(parse_poll_interval(None)? == POLL_INTERVAL);
+    ensure!(parse_poll_interval(Some("50"))? == Duration::from_millis(50));
+    for refused in ["", "0", "9", "1001", "fast"] {
+        ensure!(parse_poll_interval(Some(refused)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn carriers_go_to_one_validator_unless_every_validator_is_selected() -> Result<()> {
+    ensure!(parse_offer(None)? == Offer::One && parse_offer(Some("one"))? == Offer::One);
+    ensure!(parse_offer(Some("every"))? == Offer::Every);
+    ensure!([Offer::One.label(), Offer::Every.label()] == ["one", "every"]);
+    for refused in ["", "all", "Every", "4"] {
+        ensure!(parse_offer(Some(refused)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn each_endpoint_is_offered_once_and_any_refusal_fails_the_offer() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let counts = [const { AtomicUsize::new(0) }; 4];
+    let accept = |index: &usize| {
+        counts[*index].fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    };
+    offer_to_each(&[0, 1, 2, 3], accept)?;
+    ensure!(
+        counts
+            .iter()
+            .all(|count| count.load(Ordering::Relaxed) == 1)
+    );
+    offer_to_each(&[2], accept)?;
+    ensure!(counts[2].load(Ordering::Relaxed) == 2);
+    let nobody: &[usize] = &[];
+    ensure!(offer_to_each(nobody, accept).is_err());
+    for refusing in 0..4 {
+        let refusal = offer_to_each(&[0, 1, 2, 3], |index: &usize| {
+            ensure!(*index != refusing, "refused");
+            Ok(())
+        })
+        .expect_err("a refusing endpoint fails the offer");
+        ensure!(
+            format!("{refusal:#}").contains(&format!("carrier endpoint {refusing}")),
+            "{refusal:#}"
+        );
+    }
     Ok(())
 }
 
@@ -611,6 +1170,24 @@ fn priced_dlmm_pipelined_eight() -> Result<()> {
 }
 
 #[test]
+#[ignore = "eight simultaneous swaps on independent timelines and twelve validators"]
+fn priced_dlmm_direct_eight() -> Result<()> {
+    priced_direct::<BATCH_SIZE>()
+}
+
+#[test]
+#[ignore = "eight independent swaps sharing two proving slots and twelve validators"]
+fn priced_dlmm_direct_pipelined() -> Result<()> {
+    priced_direct::<2>()
+}
+
+#[test]
+#[ignore = "eight independent swaps proved one after another on twelve validators"]
+fn priced_dlmm_direct_stream() -> Result<()> {
+    priced_direct::<1>()
+}
+
+#[test]
 fn proving_slots_require_actual_overlap_without_overbooking() -> Result<()> {
     let tick = Duration::from_micros;
     let mut intervals = (0..8)
@@ -627,6 +1204,17 @@ fn proving_slots_require_actual_overlap_without_overbooking() -> Result<()> {
     ensure!(check_schedule::<2>(&intervals).is_err());
     check_schedule::<8>(&intervals)?;
     Ok(())
+}
+
+fn priced_direct<const WIDTH: usize>() -> Result<()> {
+    const { assert!(WIDTH > 0 && WIDTH <= BATCH_SIZE) };
+    std::thread::Builder::new()
+        .name("priced-direct".into())
+        .stack_size(TEST_STACK_BYTES)
+        // The same validator budget as the staged batch.
+        .spawn(|| priced_network("bck26-priced-direct".into(), 1, execute_direct::<WIDTH>))?
+        .join()
+        .map_err(|_| eyre!("priced direct worker panicked"))?
 }
 
 fn priced_batch<const WIDTH: usize>() -> Result<()> {

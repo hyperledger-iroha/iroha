@@ -232,6 +232,7 @@ fn execute(
                 &intent,
                 &registration.config,
                 &evidence,
+                Collect::All,
             )?;
             Ok((requests, evidence, dispatched, proved))
         },

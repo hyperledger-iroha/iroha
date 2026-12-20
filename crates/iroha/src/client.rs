@@ -95,9 +95,9 @@ pub use private_settlement::{
     PrivateSettlementFinalityStorageError, PrivateSettlementLegEvidence,
     PrivateSettlementOperation, PrivateSettlementPhaseQuorumError, PrivateSettlementReceiptError,
     PrivateSettlementRecovery, PrivateSettlementRequest, PrivateSettlementResult,
-    PrivateSettlementRunOptions, PrivateSwapHttpError, VerifiedPrivateSettlementAbort,
-    VerifiedPrivateSettlementOutcome, VerifiedPrivateSettlementReceipt,
-    validate_private_settlement_committee_endpoints_v1,
+    PrivateSettlementRunOptions, PrivateSwapHttpError, PrivateSwapQuorumPatienceV1,
+    PrivateSwapQuorumV1, VerifiedPrivateSettlementAbort, VerifiedPrivateSettlementOutcome,
+    VerifiedPrivateSettlementReceipt, validate_private_settlement_committee_endpoints_v1,
 };
 pub use transaction_wait::TransactionFinalityFailure;
 pub use verified_payment::{PaymentReceiptVerificationError, VerifiedPaymentReceipt};

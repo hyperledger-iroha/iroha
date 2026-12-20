@@ -29,6 +29,55 @@ impl std::fmt::Display for PrivateSwapHttpError {
 
 impl std::error::Error for PrivateSwapHttpError {}
 
+/// When a quorum collection asks one member again.
+///
+/// A member answers HTTP 429 when its request admission is full, before it
+/// runs the operation. It answers HTTP 503 when its committed state does not
+/// hold what the request refers to. Neither answer comes from an executed
+/// operation, so a repeated request replays no upload and no vote. Every
+/// repeat is a new POST with its own nonce and account signature.
+///
+/// The pause before a repeat starts at ten milliseconds and doubles up to
+/// 160. These refusals clear within one request or one block, far sooner
+/// than the one-second `Retry-After` a member advertises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateSwapQuorumPatienceV1 {
+    /// How long after dispatch a member may still be asked again.
+    pub window: Duration,
+    /// Also ask again after HTTP 503. A sponsor learns of its registration
+    /// from one peer and can ask for Commit before a committee member has
+    /// committed that block.
+    pub await_committed_state: bool,
+}
+
+impl PrivateSwapQuorumPatienceV1 {
+    /// Ask every member exactly once.
+    pub const ONCE: Self = Self {
+        window: Duration::ZERO,
+        await_committed_state: false,
+    };
+    const FIRST_PAUSE: Duration = Duration::from_millis(10);
+    const LONGEST_PAUSE: Duration = Duration::from_millis(160);
+
+    /// True when this failure is one a member is asked again after.
+    fn covers(self, failure: &eyre::Report) -> bool {
+        failure
+            .downcast_ref::<PrivateSwapHttpError>()
+            .is_some_and(|refusal| {
+                refusal.status == 429 || (self.await_committed_state && refusal.status == 503)
+            })
+    }
+}
+
+/// The quorum of one priced operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateSwapQuorumV1<T> {
+    /// The first three accepted responses with their roster indices, in roster order.
+    pub accepted: Vec<(usize, T)>,
+    /// Repeated requests over all four members when the quorum formed.
+    pub asked_again: u32,
+}
+
 // Torii negotiates errors using the same Accept header as a successful vote.
 // Only the status and the uniform public code cross this redaction boundary.
 // A caller must never mistake a malformed request or overload for a refusal.
@@ -113,6 +162,135 @@ impl Client {
             response.wrap_err_with(|| format!("priced operation {:?} member {index}", R::ROUTE))
         })
         .collect()
+    }
+
+    /// Send one priced operation to all four members and return at the first quorum.
+    ///
+    /// Supply the endpoints of the receiving committee in authenticated roster
+    /// order, under the same restrictions as [`Self::private_swap_committee_v1`].
+    /// `accept` receives each member's roster index and decoded response and
+    /// decides whether it counts. It must check everything the certificate
+    /// needs from one member: the signer identity at that index, the signed
+    /// body and the signature. A refused response makes that member unavailable.
+    ///
+    /// The call returns the first three accepted responses, in roster order,
+    /// as soon as they exist. A certificate carries exactly three signatures,
+    /// so the fourth answer cannot change it, and one slow, stopped or faulty
+    /// member neither delays nor fails the phase. The request to the remaining
+    /// member is not cancelled. Its worker completes in the background and its
+    /// answer is dropped. Dropping it does not undo that member's upload or vote.
+    ///
+    /// `patience` bounds how long one member is asked again after an answer
+    /// that ran nothing ([`PrivateSwapQuorumPatienceV1`]). Only that member is
+    /// asked again, so a member that has answered receives no second request.
+    /// No worker starts another request once the call has returned.
+    ///
+    /// # Errors
+    /// Invalid endpoints or an invalid body prevent dispatch. After dispatch the
+    /// call fails as soon as two members are unavailable, with the first
+    /// failure as its cause. No executed POST is replayed.
+    pub fn private_swap_committee_quorum_v1<R, A>(
+        &self,
+        endpoints: &[Url],
+        request: &R,
+        patience: PrivateSwapQuorumPatienceV1,
+        accept: A,
+    ) -> Result<PrivateSwapQuorumV1<R::Response>>
+    where
+        R: PrivateSwapRequestV1 + 'static,
+        R::Response: Send + 'static,
+        A: Fn(usize, &R::Response) -> bool,
+    {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU32, Ordering},
+        };
+
+        /// Tells the workers that the caller has its answer.
+        struct Returned(Arc<AtomicBool>);
+        impl Drop for Returned {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let quorum = usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1);
+        validate_private_settlement_committee_endpoints_v1(endpoints)?;
+        let body = Arc::new(Self::encode_private_swap_v1(request)?);
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let returned = Returned(Arc::new(AtomicBool::new(false)));
+        let asked_again = Arc::new(AtomicU32::new(0));
+        let dispatched = std::time::Instant::now();
+        let (results, inbox) = std::sync::mpsc::channel();
+        for (index, endpoint) in endpoints.iter().enumerate() {
+            let (client, endpoint) = (self.clone(), endpoint.clone());
+            let body = Arc::clone(&body);
+            let (results, runtime) = (results.clone(), runtime.clone());
+            let (returned, asked_again) = (Arc::clone(&returned.0), Arc::clone(&asked_again));
+            std::thread::Builder::new()
+                .name(format!("aps-quorum-{index}"))
+                .spawn(move || {
+                    let _context = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                    let mut pause = PrivateSwapQuorumPatienceV1::FIRST_PAUSE;
+                    let reply = loop {
+                        let reply = client.send_private_swap_v1::<R>(&endpoint, body.to_vec());
+                        let again = reply
+                            .as_ref()
+                            .is_err_and(|failure| patience.covers(failure))
+                            && dispatched.elapsed() + pause <= patience.window
+                            && !returned.load(Ordering::Acquire);
+                        if !again {
+                            break reply;
+                        }
+                        std::thread::sleep(pause);
+                        if returned.load(Ordering::Acquire) {
+                            break reply;
+                        }
+                        asked_again.fetch_add(1, Ordering::Relaxed);
+                        pause = (pause * 2).min(PrivateSwapQuorumPatienceV1::LONGEST_PAUSE);
+                    };
+                    // The caller may already have returned with a quorum.
+                    let _ = results.send((index, reply));
+                })
+                .map_err(|_| eyre!("priced committee request worker could not start"))?;
+        }
+        drop(results);
+        let mut accepted = Vec::with_capacity(quorum);
+        let mut failure = None;
+        let mut unavailable = 0;
+        // A worker that panics drops its sender without a result. The loop then
+        // ends once every other member has answered.
+        while let Ok((index, reply)) = inbox.recv() {
+            match reply {
+                Ok(response) if accept(index, &response) => accepted.push((index, response)),
+                Ok(_) => {
+                    unavailable += 1;
+                    failure.get_or_insert_with(|| {
+                        eyre!(
+                            "priced operation {:?} member {index} returned a refused response",
+                            R::ROUTE
+                        )
+                    });
+                }
+                Err(cause) => {
+                    unavailable += 1;
+                    failure.get_or_insert_with(|| {
+                        cause.wrap_err(format!("priced operation {:?} member {index}", R::ROUTE))
+                    });
+                }
+            }
+            if accepted.len() == quorum {
+                accepted.sort_unstable_by_key(|(index, _)| *index);
+                return Ok(PrivateSwapQuorumV1 {
+                    accepted,
+                    asked_again: asked_again.load(Ordering::Relaxed),
+                });
+            }
+            if unavailable > endpoints.len() - quorum {
+                break;
+            }
+        }
+        Err(failure.unwrap_or_else(|| eyre!("priced committee request worker stopped")))
     }
 
     fn encode_private_swap_v1<R: PrivateSwapRequestV1>(request: &R) -> Result<Vec<u8>> {
@@ -294,6 +472,206 @@ mod tests {
                     })
                 );
                 assert_eq!(count.load(Ordering::Relaxed), 4);
+            },
+        );
+    }
+
+    #[test]
+    fn priced_quorum_returns_three_accepted_members_without_waiting_for_the_fourth() {
+        use crate::client::evidence_http_tests::with_mock_http;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let endpoints = (0..4)
+            .map(|i| base_url().join(&format!("member{i}/")).unwrap())
+            .collect::<Vec<_>>();
+        // Member 2 answers only after the call has returned.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let held = Arc::clone(&gate);
+        with_mock_http(
+            move |snapshot| {
+                let i = (0_u64..4)
+                    .find(|i| snapshot.url.path().starts_with(&format!("/member{i}/")))
+                    .unwrap();
+                if i == 2 {
+                    let (open, signal) = &*held;
+                    let mut open = open.lock().unwrap();
+                    while !*open {
+                        open = signal.wait(open).unwrap();
+                    }
+                }
+                Ok(Response::builder()
+                    .header("content-type", APPLICATION_NORITO)
+                    .body(norito::encode_canonical(&i).unwrap())
+                    .unwrap())
+            },
+            |transport| {
+                let client = client_with_base_url(base_url()).with_test_http_transport(transport);
+                let payload = Selector(vec![7; 32]);
+                let rows = client
+                    .private_swap_committee_quorum_v1(
+                        &endpoints,
+                        &payload,
+                        PrivateSwapQuorumPatienceV1::ONCE,
+                        |index, reply| u64::try_from(index) == Ok(*reply),
+                    )
+                    .unwrap();
+                assert_eq!(rows.accepted, vec![(0, 0), (1, 1), (3, 3)]);
+                assert_eq!(rows.asked_again, 0);
+                let (open, signal) = &*gate;
+                *open.lock().unwrap() = true;
+                signal.notify_all();
+            },
+        );
+    }
+
+    #[test]
+    fn priced_quorum_tolerates_one_unavailable_member_and_fails_at_two() {
+        use crate::client::evidence_http_tests::with_mock_http;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let endpoints = (0..4)
+            .map(|i| base_url().join(&format!("member{i}/")).unwrap())
+            .collect::<Vec<_>>();
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&count);
+        with_mock_http(
+            move |snapshot| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                let i = (0_u64..4)
+                    .find(|i| snapshot.url.path().starts_with(&format!("/member{i}/")))
+                    .unwrap();
+                Ok(Response::builder()
+                    .status(if i == 1 { 429 } else { 200 })
+                    .header("content-type", APPLICATION_NORITO)
+                    .body(norito::encode_canonical(&i).unwrap())
+                    .unwrap())
+            },
+            |transport| {
+                let client = client_with_base_url(base_url()).with_test_http_transport(transport);
+                let payload = Selector(vec![7; 32]);
+                let mut duplicate = endpoints.clone();
+                duplicate[3] = duplicate[1].clone();
+                let once = PrivateSwapQuorumPatienceV1::ONCE;
+                for invalid in [&duplicate[..], &endpoints[..3]] {
+                    assert!(
+                        client
+                            .private_swap_committee_quorum_v1(invalid, &payload, once, |_, _| true)
+                            .is_err()
+                    );
+                }
+                assert_eq!(count.load(Ordering::Relaxed), 0);
+                // One overloaded member leaves exactly the quorum.
+                let rows = client
+                    .private_swap_committee_quorum_v1(&endpoints, &payload, once, |_, _| true)
+                    .unwrap();
+                assert_eq!(rows.accepted, vec![(0, 0), (2, 2), (3, 3)]);
+                assert_eq!(rows.asked_again, 0);
+                // A response the caller refuses counts as a second unavailable member.
+                let err = client
+                    .private_swap_committee_quorum_v1(&endpoints, &payload, once, |index, _| {
+                        index != 3
+                    })
+                    .unwrap_err();
+                let text = format!("{err:#}");
+                assert!(
+                    text.contains("member 1") || text.contains("member 3"),
+                    "{text}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn priced_quorum_asks_only_the_refusing_member_again_within_its_window() {
+        use crate::client::evidence_http_tests::with_mock_http;
+        use std::sync::{Arc, Mutex};
+
+        // Each case has its own endpoints, so a request still in flight when
+        // one case returns is never counted in another. In every case members
+        // 1 and 2 answer the case's refusal status twice each, then succeed.
+        let cases: [u16; 6] = [429, 429, 429, 503, 503, 400];
+        let endpoints = |case: usize| {
+            (0..4)
+                .map(|i| base_url().join(&format!("case{case}/member{i}/")).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let calls = Arc::new(Mutex::new([[0_u32; 4]; 6]));
+        let seen = Arc::clone(&calls);
+        with_mock_http(
+            move |snapshot| {
+                let path = snapshot.url.path();
+                let (case, i) = (0..6)
+                    .flat_map(|case| (0..4).map(move |i| (case, i)))
+                    .find(|(case, i)| path.starts_with(&format!("/case{case}/member{i}/")))
+                    .unwrap();
+                let call = {
+                    let mut seen = seen.lock().unwrap();
+                    seen[case][i] += 1;
+                    seen[case][i]
+                };
+                let refuse = matches!(i, 1 | 2) && call <= 2;
+                Ok(Response::builder()
+                    .status(if refuse { cases[case] } else { 200 })
+                    .header("content-type", APPLICATION_NORITO)
+                    .body(norito::encode_canonical(&(i as u64)).unwrap())
+                    .unwrap())
+            },
+            |transport| {
+                let client = client_with_base_url(base_url()).with_test_http_transport(transport);
+                let payload = Selector(vec![7; 32]);
+                let ask = |case: usize, patience| {
+                    client.private_swap_committee_quorum_v1(
+                        &endpoints(case),
+                        &payload,
+                        patience,
+                        |_, _| true,
+                    )
+                };
+                let seen = |case: usize| calls.lock().unwrap()[case];
+                let patient = |await_committed_state| PrivateSwapQuorumPatienceV1 {
+                    window: Duration::from_secs(30),
+                    await_committed_state,
+                };
+                // The call fails at the second refusal, so the other two
+                // members may not have been reached yet. Nobody is asked twice.
+                let failed_at_once =
+                    |case: usize, status: &str, outcome: Result<PrivateSwapQuorumV1<u64>>| {
+                        assert!(format!("{:#}", outcome.unwrap_err()).contains(status));
+                        let seen = seen(case);
+                        assert_eq!((seen[1], seen[2]), (1, 1), "{seen:?}");
+                        assert!(seen[0] <= 1 && seen[3] <= 1, "{seen:?}");
+                    };
+                // The quorum is members 0 and 3 and the first of 1 and 2 to
+                // answer on its third request. The other may still be waiting.
+                let waited = |case: usize, outcome: Result<PrivateSwapQuorumV1<u64>>| {
+                    let rows = outcome.unwrap();
+                    assert_eq!(rows.accepted.len(), 3);
+                    assert!((2..=4).contains(&rows.asked_again), "{rows:?}");
+                    let seen = seen(case);
+                    assert_eq!((seen[0], seen[3]), (1, 1), "{seen:?}");
+                    assert!(seen[1] == 3 || seen[2] == 3, "{seen:?}");
+                    assert!(seen[1] <= 3 && seen[2] <= 3, "{seen:?}");
+                };
+
+                // Overload: each refusing member is asked again until it answers.
+                waited(0, ask(0, patient(false)));
+                // Without patience two overloaded members fail the phase at once.
+                failed_at_once(1, "HTTP 429", ask(1, PrivateSwapQuorumPatienceV1::ONCE));
+                // A window shorter than the first pause asks nobody again.
+                let brief = PrivateSwapQuorumPatienceV1 {
+                    window: Duration::from_millis(1),
+                    await_committed_state: true,
+                };
+                failed_at_once(2, "HTTP 429", ask(2, brief));
+                // HTTP 503 is waited out only when the caller says the member
+                // may not have committed the state yet.
+                failed_at_once(3, "HTTP 503", ask(3, patient(false)));
+                waited(4, ask(4, patient(true)));
+                // A refusal of the operation itself is never asked again.
+                failed_at_once(5, "HTTP 400", ask(5, patient(true)));
             },
         );
     }

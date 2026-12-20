@@ -619,6 +619,50 @@ fn check_upload_refusals(
     }
 }
 
+fn block_header(height: u64) -> iroha_data_model::block::BlockHeader {
+    iroha_data_model::block::BlockHeader::new(
+        core::num::NonZeroU64::new(height).expect("fixture height"),
+        None,
+        None,
+        0,
+        0,
+    )
+}
+
+/// A later second view is no weaker than the first: State that changed while
+/// the proofs were being checked still refuses, and nothing is persisted.
+fn check_later_view_is_rechecked(
+    request: &PricedPrepareRequestV1,
+    state: &State,
+    store: &PrivateSettlementFileSidecarStoreV1,
+    signer: &PrivateSettlementPhaseSignerV1,
+    upload: &PricedAvailabilityRequestV1<'_>,
+    root: &Path,
+    height: u64,
+) {
+    let lane = request.manifest.legs[usize::from(request.leg_ordinal)]
+        .route
+        .lane_id;
+    let close = |closing: Option<u64>| {
+        let mut world = state.world.block();
+        world
+            .sumeragi_lanes
+            .get_mut()
+            .lane_mut(lane)
+            .expect("the local route")
+            .closing = closing;
+        world.commit();
+    };
+    assert_eq!(
+        signer.priced_availability_share_between(state, store, upload, height, || {
+            close(Some(height));
+        }),
+        Err(Rejected)
+    );
+    assert_custody_files(root, &[]);
+    close(None);
+}
+
 /// Keep the member that actually verified and signed availability alive through Prepare.
 pub(crate) type IssuingMemberV1 = (
     PrivateSettlementFileSidecarStoreV1,
@@ -642,6 +686,25 @@ fn certify_leg(
     let shares = [0_usize, 1, 2].map(|member| {
         let (store, signer) = &members[index * 3 + member];
         let root = store.root().parent().unwrap();
+        if index == 1 && member == 1 {
+            check_later_view_is_rechecked(request, state, store, signer, &upload, root, height);
+        }
+        if index == 1 && member == 2 {
+            // The last share spans a block: its proofs are checked on the view
+            // at `height` and its promise is rechecked on the view after it.
+            let share = signer
+                .priced_availability_share_between(state, store, &upload, height, || {
+                    state.append_committed_block_header_for_tests(block_header(height + 1));
+                })
+                .expect("a block during verification does not refuse a live request");
+            assert_custody_files(root, &["apl1", "apw1"]);
+            assert_eq!(
+                signer.priced_availability_share(state, store, &upload, height),
+                Err(Rejected),
+                "the first view must be the authorized cut"
+            );
+            return share;
+        }
         if member == 0 && authority.validator_set_hash != other.validator_set_hash {
             let outsider = PrivateSettlementPhaseSignerV1::new(keys[1 - index][0].clone()).unwrap();
             assert_eq!(
@@ -872,6 +935,9 @@ fn audit_leg(
 }
 
 /// Gather both availability quorums before presenting the final manifest to either auditor.
+///
+/// Every share starts on the committed view at `height`. The last one spans a
+/// block, so `state` is at `height + 1` on return.
 pub(crate) fn certify_payments(
     fixture: &PricedCoreFixtureV1,
     evidence: &mut PricedEvidenceV1,

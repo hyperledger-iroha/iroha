@@ -260,17 +260,19 @@ fn member(fixture: &PricedCoreFixtureV1, index: usize) -> PeerId {
     PeerId::from(fixture.keys[index].public_key().clone())
 }
 
+/// The committed height is deliberately no input: a verdict must survive the
+/// blocks that land between a member's availability share and its Prepare vote.
 #[test]
-fn priced_verification_identity_separates_members_heights_networks_and_all_proof_inputs() {
+fn priced_verification_identity_separates_members_networks_and_all_proof_inputs() {
     use super::availability::priced_proof_key_v1;
     use three_proof_tests::{ExchangeProofsV1, exchange_with_proofs};
 
     let (fixture, evidence, _) = exchange_with_proofs(ExchangeProofsV1::CustodyOnly);
     let request = evidence.request(0);
-    let context = fixture.context((20, 0));
+    let context = fixture.context((20, 0)).network_id;
     let config = &fixture.market.config;
     let key = |i,
-               at: &super::planner::PricedExecutionContextV1,
+               at: &iroha_data_model::NetworkId,
                pool: &iroha_data_model::nexus::SwapPoolConfigV1,
                r: &PricedPrepareRequestV1| {
         priced_proof_key_v1(
@@ -286,12 +288,7 @@ fn priced_verification_identity_separates_members_heights_networks_and_all_proof
     let original = key(0, &context, config, &request);
     assert_eq!(original, key(0, &context, config, &request));
     assert_ne!(original, key(1, &context, config, &request));
-    assert_ne!(
-        original,
-        key(0, &fixture.context((21, 0)), config, &request)
-    );
-    let mut foreign = fixture.context((20, 0));
-    foreign.network_id = iroha_data_model::NetworkId::from_genesis_hash(
+    let foreign = iroha_data_model::NetworkId::from_genesis_hash(
         iroha_crypto::HashOf::from_untyped_unchecked(Hash::new(b"different network")),
     );
     assert_ne!(original, key(0, &foreign, config, &request));
