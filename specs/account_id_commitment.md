@@ -247,9 +247,11 @@ in box `flp`; the checksum recomputed independently):
 | Payload | `32 00 00 00 00 00 00 00` ID |
 
 The JSON form, as a value and as an object key, stays the I105 literal
-(`canonical_i105`). Every other byte carrier (Torii hex headers, off-chain
-envelopes, SCCP codec 3, IVM pointer-ABI payloads) uses the 50 bytes alone, with
-no count. The vectors of section 10 do not pin these frames yet (section 11 item
+(`canonical_i105`). Raw ID carriers such as Torii hex headers, off-chain
+envelopes and SCCP codec 3 use the 50 bytes alone, with no count. An IVM
+`AccountId` pointer carries the canonical Norito frame described above.
+Its 98-byte payload consists of the 40-byte header, the 8-byte length and
+the 50-byte commitment. The enclosing TLV adds 39 bytes (section 6.6). The vectors of section 10 do not pin these frames yet (section 11 item
 10).
 
 A `PublicKey` is framed differently, and its bytes depend on the frame around
@@ -1768,8 +1770,11 @@ payload to the witness.
 
 ### 6.6 IVM and Kotodama
 
-- Pointer types are unchanged: `AccountId` (0x0001) and `AssetId` (0x0007)
-  payloads carry the 50-byte ID. No pointer type is added, so
+- `AccountId` (0x0001) and `AssetId` (0x0007) retain their pointer types.
+  Each TLV payload is a canonical Norito frame of the named type. The
+  `AccountId` frame in section 2 is also the result of `JSON_GET_ACCOUNT_ID`
+  for a present canonical address. An `AssetId` embeds the commitment as
+  its account component. No pointer type is added, so
   `pointer_type_ids_golden.rs` and `is_type_allowed_for_policy` do not change.
 - `ACCOUNT_RECOVERY_PROPOSE` (0x01_0210): r11 becomes
   `&NoritoBytes(AccountController)`, the canonical Norito controller. The host
