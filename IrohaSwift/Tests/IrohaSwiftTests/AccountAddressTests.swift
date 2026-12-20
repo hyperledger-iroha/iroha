@@ -6,10 +6,6 @@ import XCTest
 /// commitment are pure Swift and run without the native bridge; building an account from a key
 /// admits the key through the native owner first.
 final class AccountAddressTests: XCTestCase {
-    private func validEd25519PublicKey(seed: UInt8) throws -> Data {
-        try Keypair(privateKeyBytes: Data(repeating: seed, count: 32)).publicKey
-    }
-
     func testGoldenRoundTrip() throws {
         let vector = try AccountIdVectors.load().positive("V1")
         let address = try AccountAddress.fromAdmittedKey(try XCTUnwrap(vector.publicKey), algorithm: "ed25519")
@@ -43,10 +39,13 @@ final class AccountAddressTests: XCTestCase {
     }
 
     func testFromAccountWithoutTheBridgeBuildsNoAccount() throws {
-        guard !NoritoNativeBridge.shared.isAccountAddressCodecAvailable else {
-            throw XCTSkip("the native bridge is loaded")
-        }
-        XCTAssertThrowsError(try AccountAddress.fromAccount(publicKey: try validEd25519PublicKey(seed: 1), algorithm: "ed25519")) {
+        let vector = try AccountIdVectors.load().positive("V1")
+        let publicKey = try XCTUnwrap(vector.publicKey)
+        let bridge = NoritoNativeBridge.shared
+        bridge.overrideBridgeAvailabilityForTests(false)
+        defer { bridge.overrideBridgeAvailabilityForTests(nil) }
+        XCTAssertFalse(bridge.isAccountAddressCodecAvailable)
+        XCTAssertThrowsError(try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")) {
             XCTAssertEqual($0 as? AccountAddressError, .nativeBridgeUnavailable)
         }
     }
