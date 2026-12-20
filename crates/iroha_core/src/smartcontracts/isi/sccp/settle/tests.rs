@@ -48,7 +48,10 @@ fn holder() -> AccountId {
 }
 
 fn state() -> State {
-    funded_xor_state(&holder(), 1_000_000 * ONE_XOR)
+    crate::smartcontracts::isi::sccp::test_support::with_genesis_escrows(funded_xor_state(
+        &holder(),
+        1_000_000 * ONE_XOR,
+    ))
 }
 
 fn id_of(label: &str) -> [u8; 32] {
@@ -592,7 +595,7 @@ fn refund_local_capacity_refusal_preserves_pending_reason_and_registration() {
 
 #[test]
 fn late_sccp_preflight_refusal_cannot_publish_tentative_recipient_registration() {
-    use iroha_allocation::AllocationCharge;
+    use iroha_primitives::numeric::QuantityAccumulator;
     let state = state();
     let before_state = crate::snapshot::canonical_state_snapshot_bytes(&state);
     let recipient = authority(23);
@@ -620,7 +623,13 @@ fn late_sccp_preflight_refusal_cannot_publish_tentative_recipient_registration()
         recipient
             .for_each_admission_clone_layout(|_| account_backings += 1)
             .unwrap();
-        let layout = std::alloc::Layout::array::<AllocationCharge>(account_backings).unwrap();
+        assert_eq!(account_backings, 0, "commitment copies are inline");
+        // The preflight still materializes the post-debit balance of the escrow.
+        let layout = QuantityAccumulator::from_scaled_u128(9 * ONE_XOR, escrow::SCCP_XOR_SCALE)
+            .unwrap()
+            .admission_layout()
+            .unwrap();
+        assert!(layout.size() > 0);
         // Exercise only the preflight's fallible allocation boundary. Registration
         // has completed; the separate capacity controls above cover both actual
         // settlement callers' propagation of a refusal returned by this check.
@@ -701,9 +710,20 @@ fn maximal_codec3_multisig_recipient_releases_without_decoder_deferral() {
     }
     let recipient = AccountId::new_multisig(multisig.clone());
     let recipient_bytes = address_bytes(&recipient);
-    // Seven fixed bytes plus five framing bytes and the key bytes per member.
-    assert_eq!(recipient_bytes.len(), 7 + 9 * (5 + 32) + 18 * (5 + 33));
-    assert_eq!(recipient_bytes.len(), MAX_TAIRA_ACCOUNT_BYTES);
+    // The member keys live in the registered controller. Even a large policy
+    // sends its fixed-width commitment, without padding to the wire ceiling.
+    assert_eq!(
+        recipient_bytes.len(),
+        iroha_data_model::account::commitment::ACCOUNT_ID_LEN
+    );
+    assert!(AccountAddress::matches_account_id_bytes(
+        &recipient,
+        &recipient_bytes
+    ));
+    assert!(recipient_bytes.len() < MAX_TAIRA_ACCOUNT_BYTES);
+    let mut padded = recipient_bytes.clone();
+    padded.resize(MAX_TAIRA_ACCOUNT_BYTES, 0);
+    assert!(AccountAddress::from_canonical_bytes(&padded).is_err());
 
     let state = state();
     let mut block = state.block(header(5));

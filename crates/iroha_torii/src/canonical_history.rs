@@ -236,6 +236,23 @@ pub fn signed_calls(
     >,
     QueryExecutionFail,
 > {
+    Ok(signed_call_sources(block)?.map(|(source, signed, result)| (source.hash(), signed, result)))
+}
+
+/// Retain the actual carrier kind alongside each authenticated output so a
+/// reveal's signed payload cannot be mistaken for a direct public payment.
+pub(crate) fn signed_call_sources(
+    block: &SignedBlock,
+) -> Result<
+    impl Iterator<
+        Item = (
+            &TransactionEntrypoint,
+            &SignedTransaction,
+            iroha_data_model::block::execution_output::TransactionResultRef<'_>,
+        ),
+    >,
+    QueryExecutionFail,
+> {
     block.validate_output_merkle_cache().map_err(invalid)?;
     Ok(block.execution_outputs().iter().filter_map(|output| {
         let source = block.network_entrypoint_at(output.network_index()? as usize)?;
@@ -245,7 +262,7 @@ pub fn signed_calls(
             TransactionEntrypoint::SealedCommitment(_)
             | TransactionEntrypoint::AnonymousBallot(_) => return None,
         };
-        Some((source.hash(), signed, output.result()))
+        Some((source, signed, output.result()))
     }))
 }
 

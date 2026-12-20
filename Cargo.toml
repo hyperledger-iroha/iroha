@@ -890,6 +890,10 @@ incremental = true
 lto = false
 debug = 0
 
+# Use the same native faucet arithmetic as the optimized dev and test builds.
+[profile.local-release.package.scrypt]
+opt-level = 3
+
 [profile.local-release.package.iroha_data_model]
 opt-level = 1
 

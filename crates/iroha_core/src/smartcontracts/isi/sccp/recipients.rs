@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn recipients_are_decoded_and_classified() {
-        let state = blank_state();
+        let state = super::super::test_support::with_genesis_escrows(blank_state());
         let mut block = state.block(header(2));
         let mut stx = block.transaction();
         assert_eq!(
@@ -346,7 +346,6 @@ mod tests {
                 registered: false
             }
         );
-        escrow::create_route_escrows(&mut stx).expect("escrows");
         let escrow = escrow::escrow_account(
             &stx.network_id,
             iroha_data_model::bridge::SccpNetworkV1::EthereumMainnet,
@@ -508,6 +507,22 @@ mod tests {
         norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, usize::MAX)
     }
 
+    // Account commitments decode inline. To exercise the resource carrier
+    // with an actual allocation, decode an owned recipient byte vector first.
+    fn decode_recipient_frame(frame: &[u8]) -> Result<AccountId, AccountAddressError> {
+        let bytes: Vec<u8> = norito::decode_canonical_with_limits(
+            frame,
+            norito::canonical_decode_limits(frame.len()),
+        )
+        .map_err(|error| match error {
+            norito::Error::ScopedDecodeResource(original) => {
+                AccountAddressError::ScopedDecodeResource(original)
+            }
+            other => panic!("canonical recipient vector: {other:?}"),
+        })?;
+        AccountAddress::from_canonical_bytes(&bytes)?.to_account_id()
+    }
+
     #[test]
     fn recipient_decoder_refusal_retains_original_and_retries_unchanged_source() {
         use norito::core::{DecodeBudgetContext, DecodeLocalRefusalKind};
@@ -515,6 +530,7 @@ mod tests {
         let state = blank_state();
         let account = authority(8);
         let source = address_bytes(&account);
+        let frame = norito::to_bytes(&source).unwrap();
         let bytes_before = source.clone();
         let pointer = source.as_ptr();
         let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
@@ -530,10 +546,18 @@ mod tests {
             let error = context
                 .with(|| {
                     norito::with_decode_limits_scope(allocation_limits(0), || {
-                        classify_recipient(&stx, &source)
+                        assert_eq!(
+                            classify_recipient(&stx, &source).unwrap(),
+                            SccpRecipientClassV1::Creditable {
+                                account: account.clone(),
+                                registered: false
+                            }
+                        );
+                        assert!(!stx.is_execution_deferred());
+                        classify_recipient_attempt(&stx, || decode_recipient_frame(&frame))
                     })
                 })
-                .expect_err("actual canonical key allocation is locally refused");
+                .expect_err("the owned recipient byte vector requires decoder allocation");
             assert!(matches!(error, Error::InvariantViolation(_)));
             let observed = stx
                 .borrow_execution_deferral()
@@ -566,6 +590,12 @@ mod tests {
             let mut block = state.block(header(2));
             let stx = block.transaction();
             assert_eq!(
+                context
+                    .with(|| classify_recipient_attempt(&stx, || decode_recipient_frame(&frame)))
+                    .unwrap(),
+                classify_recipient(&stx, &source).unwrap()
+            );
+            assert_eq!(
                 context.with(|| classify_recipient(&stx, &source)).unwrap(),
                 SccpRecipientClassV1::Creditable {
                     account,
@@ -591,6 +621,7 @@ mod tests {
 
         let state = blank_state();
         let source = address_bytes(&authority(9));
+        let frame = norito::to_bytes(&source).unwrap();
         let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
         let pool = iroha_allocation::AllocationBudget::new(
             DecodeBudgetContext::allocation_layout().size(),
@@ -603,7 +634,7 @@ mod tests {
                 classify_decode_attempt(|| {
                     let saved = classify_decode_attempt(|| {
                         let AccountAddressError::ScopedDecodeResource(original) =
-                            AccountAddress::from_canonical_bytes(&source).unwrap_err()
+                            decode_recipient_frame(&frame).unwrap_err()
                         else { panic!("actual first parser refusal"); };
                         Err::<(), _>(norito::Error::ScopedDecodeResource(original))
                     }).unwrap_err().into_error();
@@ -613,7 +644,7 @@ mod tests {
                         // Exercise the actual current parser too; its report cannot grant
                         // the retained sibling report this observer's authority.
                         let AccountAddressError::ScopedDecodeResource(current) =
-                            AccountAddress::from_canonical_bytes(&source).unwrap_err()
+                            decode_recipient_frame(&frame).unwrap_err()
                         else { panic!("actual current parser refusal"); };
                         assert_ne!(saved, current);
                         Err(AccountAddressError::ScopedDecodeResource(saved))
@@ -655,18 +686,14 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "gost"))]
     #[test]
     fn unavailable_recipient_key_implementation_is_not_a_permanent_bounce() {
-        use iroha_crypto::{Algorithm, CryptoOperation};
-        use iroha_data_model::account::curve::CurveId;
+        use iroha_crypto::Algorithm;
+        use iroha_data_model::account::{AccountIdBytes, curve::CurveId};
 
         let state = blank_state();
         let before = crate::snapshot::canonical_state_snapshot_bytes(&state);
         let algorithm = Algorithm::Gost3410_2012_256ParamSetA;
-        let expected = algorithm
-            .require_implementation(CryptoOperation::ParsePublicKey)
-            .expect_err("this control requires the actual absent-GOST feature graph");
         let key = hex::decode(
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -675,34 +702,76 @@ mod tests {
             .trim(),
         )
         .unwrap();
-        let sample = address_bytes(&authority(10));
-        let mut source = vec![
-            sample[0],
-            sample[1],
-            CurveId::from_algorithm(algorithm).as_u8(),
-            u8::try_from(key.len()).unwrap(),
-        ];
-        source.extend_from_slice(&key);
+        let account =
+            AccountId::from_id_bytes(AccountIdBytes::single_key(algorithm, &key).unwrap());
+        let source = address_bytes(&account);
         let original_source = source.clone();
-        let original = AccountAddress::from_canonical_bytes(&source).unwrap_err();
-        assert!(
-            matches!(original, AccountAddressError::UnsupportedImplementation(cause)
-            if cause == expected)
+        assert_eq!(
+            AccountAddress::from_canonical_bytes(&source)
+                .unwrap()
+                .to_account_id()
+                .unwrap(),
+            account
         );
+        assert_eq!(account.single_key_algorithm().unwrap(), algorithm);
         {
             let mut block = state.block(header(2));
-            let mut stx = block.transaction();
-            assert!(classify_recipient(&stx, &source).is_err());
-            let owner = stx
-                .take_execution_deferral()
-                .expect("actual backend refusal");
-            assert_eq!(
-                owner.reason(),
-                ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(expected)
-            );
-            assert!(owner.decode_refusal().is_none());
-            assert!(owner.allocation_refusal().is_none());
-            assert!(stx.is_execution_deferred());
+            let stx = block.transaction();
+            // A recipient sends its commitment. Classifying that ID only reads
+            // the committed clear-curve policy, even without the key parser.
+            let expected_class = if stx.crypto_admission_policy().unwrap().allows(algorithm) {
+                SccpRecipientClassV1::Creditable {
+                    account: account.clone(),
+                    registered: false,
+                }
+            } else {
+                SccpRecipientClassV1::Uncreditable {
+                    account: account.clone(),
+                    reason: SccpBounceReasonV1::InadmissibleController,
+                }
+            };
+            assert_eq!(classify_recipient(&stx, &source).unwrap(), expected_class);
+            assert!(!stx.is_execution_deferred());
+            // Explicit key admission still needs the implementation. Use its
+            // original result to exercise the attempt carrier independently.
+            let decode_key = || {
+                CurveId::from_algorithm(algorithm)
+                    .admit_public_key(&key)
+                    .map(AccountId::new)
+            };
+            // Cargo can enable the parser through another dependency, including
+            // SCCP itself, even when Core did not request GOST directly.
+            let parser =
+                algorithm.require_implementation(iroha_crypto::CryptoOperation::ParsePublicKey);
+            #[cfg(feature = "gost")]
+            assert!(parser.is_ok(), "Core requested GOST key admission");
+            match parser {
+                Ok(()) => {
+                    assert_eq!(decode_key().unwrap(), account);
+                    assert_eq!(
+                        classify_recipient_attempt(&stx, decode_key).unwrap(),
+                        expected_class
+                    );
+                    assert!(!stx.is_execution_deferred());
+                }
+                Err(expected) => {
+                    let mut stx = stx;
+                    assert!(
+                        matches!(decode_key(), Err(AccountAddressError::UnsupportedImplementation(cause)) if cause == expected)
+                    );
+                    assert!(classify_recipient_attempt(&stx, decode_key).is_err());
+                    let owner = stx
+                        .take_execution_deferral()
+                        .expect("actual backend refusal");
+                    assert_eq!(
+                        owner.reason(),
+                        ivm::error::ExecutionDeferral::CryptoImplementationUnavailable(expected)
+                    );
+                    assert!(owner.decode_refusal().is_none());
+                    assert!(owner.allocation_refusal().is_none());
+                    assert!(stx.is_execution_deferred());
+                }
+            }
         }
         assert_eq!(source, original_source);
         assert_eq!(

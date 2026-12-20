@@ -279,6 +279,8 @@ pub struct KernelStart {
     pub ingress: Arc<Mutex<Ingress>>,
     /// Backoff, bounds and the transport limit (the ingress bounds are the queues').
     pub config: DriverConfig,
+    /// Original body inventory at startup, before routing any new work.
+    pub body_custody: custody::BodyCustody,
 }
 
 /// Queue a network message into the ingress, unless it is the node's own (O7) or for another
@@ -371,6 +373,9 @@ pub struct Kernel {
     now: Millis,
     /// Prometheus telemetry of the instance (never read back by the kernel).
     metrics: Option<InstanceMetrics>,
+    /// At most one write is in flight. A superseding sequence cannot acknowledge this vote.
+    dispatched_prepare: Option<(u64, iroha_sumeragi::message::Vote)>,
+    replay_refusals: u64,
 }
 
 impl Kernel {
@@ -397,6 +402,10 @@ impl Kernel {
             start.crypto,
             start.allocation_budget,
             start.now,
+            #[cfg(not(all(test, sumeragi_core_mutation = "HC996")))]
+            &start.body_custody.stored,
+            #[cfg(all(test, sumeragi_core_mutation = "HC996"))]
+            &[],
         )?;
         let mut kernel = Self {
             core,
@@ -414,8 +423,11 @@ impl Kernel {
             frame_limit: config.frame_limit,
             now: start.now,
             metrics: None,
+            dispatched_prepare: None,
+            replay_refusals: 0,
         };
         kernel.route(actions.clone());
+        kernel.set_body_custody(start.body_custody);
         Ok((kernel, actions))
     }
 
@@ -443,7 +455,7 @@ impl Kernel {
     }
 
     /// Admit bodies within the body store's capacity from now on, starting from what it holds
-    /// (§7.4). Called once, right after [`Kernel::start`]; until then admission is unbounded.
+    /// (§7.4). Called by [`Kernel::start`] after routing the startup actions.
     pub fn set_body_custody(&mut self, custody: custody::BodyCustody) {
         let applied = self.exec.applied();
         if custody
@@ -455,7 +467,10 @@ impl Kernel {
             // ahead of the first new body write before crediting the space it will free.
             self.persist.push(Write::Prune(applied));
         }
-        self.custody = custody::BodyLedger::new(custody);
+        // Startup may have queued a restored Commit's safety record already.
+        // Preserve that sequence and every reservation until its durable completion.
+        self.custody
+            .attach(custody, self.core.restored_body_signing_ceiling());
         self.custody
             .size_for(u64::from(self.core.height_config().params.max_block_bytes));
         self.custody.retire_through(applied);
@@ -719,6 +734,20 @@ impl Kernel {
         }
     }
 
+    /// A successful completion must match the single dispatched sequence.
+    fn acknowledge_dispatched_prepare(&mut self, seq: u64, durable: u64) {
+        if durable == seq
+            && self
+                .dispatched_prepare
+                .as_ref()
+                .is_some_and(|(id, _)| *id == seq)
+            && let Some((_, vote)) = self.dispatched_prepare.take()
+            && !cfg!(all(test, sumeragi_core_mutation = "HC993"))
+        {
+            self.core.acknowledge_prepare(vote);
+        }
+    }
+
     /// A worker's completion at local time `now`.
     pub fn complete(&mut self, now: Millis, completion: Completion) {
         self.now = now;
@@ -726,6 +755,7 @@ impl Kernel {
             Completion::Persisted { seq, result } => match result {
                 Ok(()) => {
                     let durable = self.persist.done(seq);
+                    self.acknowledge_dispatched_prepare(seq, durable);
                     for effect in self.barrier.release(durable) {
                         self.effect(effect);
                     }
@@ -764,7 +794,19 @@ impl Kernel {
         self.now = now;
         let batch = self.out.len().min(MAX_OPS_PER_POLL);
         let mut ops: Vec<Op> = self.out.drain(..batch).collect();
-        if let Some((seq, write)) = self.persist.next(now) {
+        if self.custody.refused() != self.replay_refusals {
+            self.replay_refusals = self.custody.refused();
+            #[cfg(not(all(test, sumeragi_core_mutation = "HC994")))]
+            self.core.request_prepare_replay();
+        }
+        if let Some((seq, mut write)) = self.persist.next(now) {
+            self.dispatched_prepare = match &mut write {
+                Write::Record(record) => {
+                    self.core.retain_first_prepare(record);
+                    self.core.dispatched_prepare(record).map(|vote| (seq, vote))
+                }
+                _ => None,
+            };
             if matches!(&write, Write::Body(_)) {
                 // A queued prune can discard a failed body while this successor is already
                 // ahead of the prune. Its writer needs the applied height before the retry.

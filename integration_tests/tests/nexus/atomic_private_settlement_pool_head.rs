@@ -1,6 +1,9 @@
 //! Same-block registration and ordered append with genuine, independently funded spends.
 //! This case has four Global validators and two four-voter participant committees.
 
+#[path = "atomic_private_settlement_registered_restart.rs"]
+mod registered_restart;
+
 use super::*;
 use iroha::client::{PreparedTransactionPayload, PrivateSettlementPhaseQuorumError};
 use iroha_data_model::nexus::PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1;
@@ -148,6 +151,22 @@ fn prepare_payments(
     chain: &mut QualificationChain,
     routes: &[PrivateSettlementRouteV1],
 ) -> Result<Payments> {
+    let (mut winners, frontiers) = prepare_funded_bundles(case, chain, routes, 0..=WINNERS, None)?;
+    let conflict = winners.pop().ok_or_else(|| eyre!("no competing payment"))?;
+    Ok(Payments {
+        winners,
+        conflict,
+        frontiers,
+    })
+}
+
+fn prepare_funded_bundles(
+    case: &LiveCase<'_>,
+    chain: &mut QualificationChain,
+    routes: &[PrivateSettlementRouteV1],
+    payments: std::ops::RangeInclusive<u8>,
+    lifetime_after_activation: Option<NonZeroU64>,
+) -> Result<(Vec<FaultPreparedBundleV1>, Vec<ProofManagedFrontierPartsV1>)> {
     let network = case.network.network_id();
     let start = require_genesis_private_note_profile(case.sponsor)?;
     let expiry = start
@@ -187,10 +206,23 @@ fn prepare_payments(
             )?)
         })
         .collect::<Result<Vec<_>>>()?;
+    // Shorten only the signed intent. Governance and the funded pool lifetimes
+    // remain unchanged. Activation may take more than the minimum block count.
+    let expiry = match lifetime_after_activation {
+        None => expiry,
+        Some(blocks) => height
+            .checked_add(blocks.get())
+            .filter(|deadline| *deadline <= expiry)
+            .ok_or_else(|| eyre!("test deadline outside pool governance"))?,
+    };
     let mut winners = Vec::new();
-    for payment in 0..=WINNERS {
+    for payment in payments {
         // Vary only the signed expiry to get independent bundle-bound wallet material.
-        let manifest = proof_manifest(network, height, expiry - u64::from(payment), &governed)?;
+        let deadline = expiry
+            .checked_sub(u64::from(payment))
+            .filter(|deadline| height.checked_add(1).is_some_and(|next| next < *deadline))
+            .ok_or_else(|| eyre!("no registration height before expiry"))?;
+        let manifest = proof_manifest(network, height, deadline, &governed)?;
         let intent = manifest.proof_intent();
         let prepared = pools
             .iter()
@@ -217,12 +249,7 @@ fn prepare_payments(
         audit_fault_bundle(case.sponsor, &bundle, case.committees)?;
         winners.push(bundle);
     }
-    let conflict = winners.pop().ok_or_else(|| eyre!("no competing payment"))?;
-    Ok(Payments {
-        winners,
-        conflict,
-        frontiers,
-    })
+    Ok((winners, frontiers))
 }
 
 /// Check the actual public resource keys, including global recipient uniqueness.
@@ -564,14 +591,15 @@ fn settle(case: &LiveCase<'_>, routes: &[PrivateSettlementRouteV1]) -> Result<()
     Ok(())
 }
 
-fn run_network() -> Result<()> {
+fn run_network<T>(
+    build: fn(TopologyShape) -> Result<(NetworkBuilder, T)>,
+    name: &'static str,
+    scenario: impl FnOnce(&LiveCase<'_>, &[PrivateSettlementRouteV1], T) -> Result<()>,
+) -> Result<()> {
     let shape = TopologyShape::new(2);
     shape.validate()?;
-    let name = "disjoint_spends_share_one_registration_block";
-    let started = sandbox::start_network_blocking_or_skip(
-        localnet_builder(shape).with_base_seed(name),
-        name,
-    )?;
+    let (builder, context) = build(shape)?;
+    let started = sandbox::start_network_blocking_or_skip(builder.with_base_seed(name), name)?;
     let Some((network, runtime)) = sandbox::enforce_network_start_requirement(started, name)?
     else {
         return Err(eyre!("required four-validator network was skipped"));
@@ -591,7 +619,7 @@ fn run_network() -> Result<()> {
             sponsor: &sponsor,
             committees: &committees,
         };
-        settle(&case, &routes)
+        scenario(&case, &routes, context)
     })();
     runtime.block_on(network.shutdown());
     result
@@ -600,10 +628,31 @@ fn run_network() -> Result<()> {
 #[test]
 #[ignore = "starts four Global validators and two four-member committees, proves ten native legs"]
 fn disjoint_spends_share_one_registration_block() -> Result<()> {
+    run_pool_case("disjoint_spends_share_one_registration_block", settle)
+}
+
+fn run_pool_case(
+    name: &'static str,
+    scenario: fn(&LiveCase<'_>, &[PrivateSettlementRouteV1]) -> Result<()>,
+) -> Result<()> {
+    run_pool_case_with(
+        |shape| Ok((localnet_builder(shape), ())),
+        name,
+        move |case, routes, ()| scenario(case, routes),
+    )
+}
+
+// Carry the listener from configuration to the case without a global socket,
+// a second bind or a generated port shared across parallel tests.
+fn run_pool_case_with<T: 'static>(
+    build: fn(TopologyShape) -> Result<(NetworkBuilder, T)>,
+    name: &'static str,
+    scenario: impl FnOnce(&LiveCase<'_>, &[PrivateSettlementRouteV1], T) -> Result<()> + Send + 'static,
+) -> Result<()> {
     let handle = thread::Builder::new()
         .name("pool-head".to_owned())
         .stack_size(TEST_STACK_BYTES)
-        .spawn(run_network)?;
+        .spawn(move || run_network(build, name, scenario))?;
     match handle.join() {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),

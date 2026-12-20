@@ -7,7 +7,7 @@ use iroha::data_model::subscription::{
 };
 use iroha::{
     blocking::Client,
-    data_model::{Level, asset::AssetId, block::execution_output::ExecutionOutputV1, prelude::*},
+    data_model::{Level, asset::AssetId, prelude::*},
 };
 use iroha_model_base::domain::DomainId;
 use iroha_model_base::metadata::Metadata;
@@ -35,7 +35,7 @@ fn current_time() -> Duration {
         .duration_since(SystemTime::UNIX_EPOCH)
         .expect("system time should be after unix epoch")
 }
-fn schedule_start(network: &sandbox::SerializedNetwork) -> (Duration, u64) {
+fn schedule_start_ms(network: &sandbox::SerializedNetwork) -> u64 {
     let now = current_time();
     let pipeline_time = network.block_cadence();
     let pipeline_setup_gap = pipeline_time
@@ -43,9 +43,28 @@ fn schedule_start(network: &sandbox::SerializedNetwork) -> (Duration, u64) {
         .unwrap_or_else(|| Duration::from_secs(45));
     let gap = std::cmp::max(Duration::from_secs(45), pipeline_setup_gap);
     let start = now + gap;
-    let start_ms = u64::try_from(start.as_millis()).expect("timestamp should fit in u64");
-    (start, start_ms)
+    u64::try_from(start.as_millis()).expect("timestamp should fit in u64")
 }
+
+// A one-shot can first match in the block following registration. The interval
+// includes the parent timestamp and excludes the new block's timestamp.
+fn first_billing_tick(registered_at_ms: u64, start_ms: u64) -> Result<Duration> {
+    eyre::ensure!(
+        registered_at_ms <= start_ms,
+        "billing registration at {registered_at_ms}ms missed the one-shot due at {start_ms}ms"
+    );
+    Ok(Duration::from_millis(start_ms) + Duration::from_millis(1))
+}
+
+#[test]
+fn one_shot_billing_requires_registration_before_the_interval_passes() -> Result<()> {
+    let tick = Duration::from_millis(45_001);
+    assert_eq!(first_billing_tick(44_999, 45_000)?, tick);
+    assert_eq!(first_billing_tick(45_000, 45_000)?, tick);
+    assert!(first_billing_tick(45_001, 45_000).is_err());
+    Ok(())
+}
+
 fn ivm_syscall_program(syscall: u32) -> IvmBytecode {
     // ABI V1 triggers use the baseline header with a positive cycle limit, one syscall
     // (8-bit SCALL or 24-bit SYSTEM), and HALT.
@@ -94,6 +113,95 @@ fn subscription_invoice_for_nft(
     };
     Ok(Some(value.try_into_any_norito::<SubscriptionInvoice>()?))
 }
+
+// Submit the NFT and its one-shot trigger together so earlier setup transactions
+// cannot consume the registration window. Explicit usage calls are eligible in
+// the registration transaction, while billing is eligible only in a later block.
+async fn register_subscription(
+    client: &Client,
+    nft_id: &NftId,
+    state: &SubscriptionState,
+    usage: Option<(TriggerId, SubscriptionUsageDelta)>,
+) -> Result<Duration> {
+    let mut metadata = Metadata::default();
+    metadata.insert(
+        SUBSCRIPTION_METADATA_KEY.parse::<Name>()?,
+        Json::new(state.clone()),
+    );
+    let mut instructions = vec![
+        InstructionBox::from(Register::nft(Nft::new(nft_id.clone(), metadata))),
+        InstructionBox::from(Transfer::nft(
+            state.provider.clone(),
+            nft_id.clone(),
+            state.subscriber.clone(),
+        )),
+    ];
+    if let Some((usage_trigger_id, usage_args)) = usage {
+        let usage_program = ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE);
+        let usage_action = Action::new(
+            Executable::Ivm(usage_program),
+            Repeats::Indefinitely,
+            state.provider.clone(),
+            ExecuteTriggerEventFilter::new()
+                .for_trigger(usage_trigger_id.clone())
+                .under_authority(state.provider.clone()),
+        )
+        .expect("trigger action fixture satisfies validation invariants");
+        instructions.push(InstructionBox::from(Register::trigger(Trigger::new(
+            usage_trigger_id.clone(),
+            usage_action,
+        ))));
+        instructions.push(InstructionBox::from(
+            ExecuteTrigger::new(usage_trigger_id).with_args(usage_args),
+        ));
+    }
+    let mut trigger_metadata = Metadata::default();
+    trigger_metadata.insert(
+        SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse::<Name>()?,
+        Json::new(SubscriptionTriggerRef {
+            subscription_nft_id: nft_id.clone(),
+        }),
+    );
+    let schedule = TimeSchedule::starting_at(Duration::from_millis(state.next_charge_ms));
+    let filter = TimeEventFilter::new(ExecutionTime::Schedule(schedule));
+    let action = Action::new(
+        Executable::Ivm(ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_BILL)),
+        Repeats::Exactly(1),
+        state.provider.clone(),
+        filter,
+    )
+    .expect("trigger action fixture satisfies validation invariants")
+    .with_metadata(trigger_metadata);
+    instructions.push(InstructionBox::from(Register::trigger(Trigger::new(
+        state.billing_trigger_id.clone(),
+        action,
+    ))));
+    run_on_dedicated_thread({
+        let client = client.clone();
+        move || {
+            client.submit_all(
+                instructions,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+        }
+    })
+    .await??;
+    let registered = client
+        .account_client()
+        .query_single(FindTriggerById::new(state.billing_trigger_id.clone()))
+        .await?;
+    assert_eq!(registered.id(), &state.billing_trigger_id);
+    assert_eq!(registered.action().repeats(), Repeats::Exactly(1));
+    assert_eq!(registered.action().filter(), &EventFilterBox::Time(filter));
+    let registered_at_ms = registered
+        .action()
+        .metadata()
+        .get(&"__registered_at_ms".parse::<Name>()?)
+        .ok_or_else(|| eyre!("billing trigger lacks its registration timestamp"))?
+        .try_into_any_norito::<u64>()?;
+    first_billing_tick(registered_at_ms, state.next_charge_ms)
+}
+
 async fn tick_block(client: &Client) -> Result<()> {
     let client = client.clone();
     run_on_dedicated_thread(move || {
@@ -110,10 +218,12 @@ async fn wait_for_invoice_status(
     nft_id: &NftId,
     trigger_id: &TriggerId,
     status: SubscriptionInvoiceStatus,
+    first_tick: Duration,
     sync_timeout: Duration,
     poll_delay: Duration,
 ) -> Result<SubscriptionInvoice> {
     match timeout(sync_timeout, async {
+        sleep(first_tick.saturating_sub(current_time())).await;
         loop {
             tick_block(client).await?;
             let invoice = run_on_dedicated_thread({
@@ -134,7 +244,7 @@ async fn wait_for_invoice_status(
     {
         Ok(result) => result,
         Err(elapsed) => {
-            let status = client.client().status().get().await.map_or_else(
+            let node_status = client.client().status().get().await.map_or_else(
                 |err| format!("status query failed: {err}"),
                 |status| {
                     format!(
@@ -151,65 +261,42 @@ async fn wait_for_invoice_status(
                 let nft_id = nft_id.clone();
                 let trigger_id = trigger_id.clone();
                 move || {
-                    let invoice = subscription_invoice_for_nft(&client, &nft_id).map_or_else(|err| format!("invoice query failed: {err}"), |invoice| format!("{invoice:?}"));
-                    let state = subscription_state_for_nft(&client, &nft_id).map_or_else(|err| format!("state query failed: {err}"), |state| format!("{state:?}"));
+                    let invoice = subscription_invoice_for_nft(&client, &nft_id).map_or_else(
+                        |err| format!("query failed: {err}"),
+                        |invoice| format!("{invoice:?}"),
+                    );
+                    let state = subscription_state_for_nft(&client, &nft_id).map_or_else(
+                        |err| format!("query failed: {err}"),
+                        |state| format!("{state:?}"),
+                    );
                     let trigger = client
-                        .client().query(FindTriggers::new())
-                        .execute_all().map_or_else(|err| format!("trigger query failed: {err}"), |triggers| {
-                            triggers
-                                .into_iter()
-                                .find(|trigger| trigger.id() == &trigger_id).map_or_else(|| "missing".to_string(), |trigger| format!("{:?}", trigger.action()))
-                        });
-                    let latest_block = client
-                        .client().query(FindBlockHeaders)
-                        .execute_all().map_or_else(|err| format!("block header query failed: {err}"), |headers| {
-                            headers.first().map_or_else(
-                                || "latest_block=none".to_string(),
-                                |header| {
-                                    format!(
-                                        "latest_block_height={}, latest_block_time_ms={}",
-                                        header.height().get(),
-                                        header.creation_time().as_millis()
-                                    )
-                                },
-                            )
-                        });
-                    let time_trigger_blocks = client
-                        .client().query(FindBlocks)
-                        .execute_all().map_or_else(|err| format!("block query failed: {err}"), |blocks| {
-                            let hits = blocks
-                                .iter()
-                                .filter(|block| block.execution_outputs().iter().any(|output| matches!(output, ExecutionOutputV1::Time(_))))
-                                .take(3)
-                                .map(|block| {
-                                    let results = block
-                                        .output_results()
-                                        .map(|result| format!("{result:?}"))
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    format!(
-                                        "h{} time_triggers={} results=[{}]",
-                                        block.header().height().get(),
-                                        block.execution_outputs().iter().filter(|output| matches!(output, ExecutionOutputV1::Time(_))).count(),
-                                        results
-                                    )
-                                })
-                                .collect::<Vec<_>>();
-                            if hits.is_empty() {
-                                "time_trigger_blocks=none".to_string()
-                            } else {
-                                format!("time_trigger_blocks={}", hits.join(" | "))
-                            }
-                        });
-                    format!(
-                        "{status}; {latest_block}; {time_trigger_blocks}; {state}; {invoice}; billing_trigger={trigger}"
-                    )
+                        .client()
+                        .query_single(FindTriggerById::new(trigger_id))
+                        .map_or_else(
+                            |err| format!("query failed: {err}"),
+                            |trigger| {
+                                let action = trigger.action();
+                                let field = |key: &str| {
+                                    action.metadata().get(key).map_or("missing", |value| value.get().as_str())
+                                };
+                                format!(
+                                    "id={}, registered_height={}, registered_at_ms={}, filter={:?}, repeats={:?}",
+                                    trigger.id(),
+                                    field("__registered_block_height"),
+                                    field("__registered_at_ms"),
+                                    action.filter(),
+                                    action.repeats()
+                                )
+                            },
+                        );
+                    format!("invoice={invoice}, state={state}, billing_trigger={trigger}")
                 }
             })
             .await
             .unwrap_or_else(|err| format!("diagnostic task failed: {err}"));
             Err(elapsed).wrap_err(format!(
-                "timed out waiting for subscription invoice; {diagnostics}"
+                "timed out waiting for subscription invoice for {nft_id}, expected={status:?}, trigger={trigger_id}, first_tick_ms={}, {node_status}, {diagnostics}",
+                first_tick.as_millis()
             ))
         }
     }
@@ -259,7 +346,6 @@ async fn subscription_usage_arrears_billing_charges_usage_scenario(
             let unit_key: Name = "requests".parse()?;
             let period_ms = 2_000_u64;
             let retry_backoff_ms = 500_u64;
-            let (start_time, start_ms) = schedule_start(network);
             let unit_price = Quantity::from(2_u32);
             let usage_delta = Quantity::from(3_u32);
             let amount = Quantity::from(6_u32);
@@ -375,6 +461,7 @@ async fn subscription_usage_arrears_billing_charges_usage_scenario(
                 }
             })
             .await??;
+            let start_ms = schedule_start_ms(network);
             let subscription_state = SubscriptionState {
                 plan_id: plan_id.clone(),
                 provider: provider.clone(),
@@ -389,84 +476,18 @@ async fn subscription_usage_arrears_billing_charges_usage_scenario(
                 usage_accumulated: BTreeMap::new(),
                 billing_trigger_id: billing_trigger_id.clone(),
             };
-            let mut metadata = Metadata::default();
-            let subscription_key: Name = SUBSCRIPTION_METADATA_KEY.parse()?;
-            metadata.insert(subscription_key, Json::new(subscription_state.clone()));
-            run_on_dedicated_thread({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let metadata = metadata.clone();
-                move || {
-                    client.submit(
-                        Register::nft(Nft::new(nft_id, metadata)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-            run_on_dedicated_thread({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let provider = provider.clone();
-                let subscriber = subscriber.clone();
-                move || {
-                    client.submit(
-                        Transfer::nft(provider, nft_id, subscriber),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-            let usage_program = ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE);
-            let usage_action = Action::new(
-                Executable::Ivm(usage_program),
-                Repeats::Indefinitely,
-                provider.clone(),
-                ExecuteTriggerEventFilter::new()
-                    .for_trigger(usage_trigger_id.clone())
-                    .under_authority(provider.clone()),
-            )
-            .expect("trigger action fixture satisfies validation invariants");
-            run_on_dedicated_thread({
-                let client = client.clone();
-                let usage_trigger_id = usage_trigger_id.clone();
-                let usage_action = usage_action.clone();
-                move || {
-                    client.submit(
-                        Register::trigger(Trigger::new(usage_trigger_id, usage_action)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
             let usage_args = SubscriptionUsageDelta {
                 subscription_nft_id: nft_id.clone(),
                 unit_key: unit_key.clone(),
                 delta: usage_delta.clone(),
             };
-            run_on_dedicated_thread({
-                let client = client.clone();
-                let usage_trigger_id = usage_trigger_id.clone();
-                move || {
-                    client.submit(
-                        ExecuteTrigger::new(usage_trigger_id).with_args(usage_args),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
+            let first_tick = register_subscription(
+                &client,
+                &nft_id,
+                &subscription_state,
+                Some((usage_trigger_id, usage_args)),
+            )
+            .await?;
             let usage_state = run_on_dedicated_thread({
                 let client = client.clone();
                 let nft_id = nft_id.clone();
@@ -477,39 +498,6 @@ async fn subscription_usage_arrears_billing_charges_usage_scenario(
                 usage_state.usage_accumulated.get(&unit_key),
                 Some(&usage_delta)
             );
-            let billing_program = ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_BILL);
-            let mut trigger_metadata = Metadata::default();
-            let trigger_ref_key: Name = SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse()?;
-            trigger_metadata.insert(
-                trigger_ref_key,
-                Json::new(SubscriptionTriggerRef {
-                    subscription_nft_id: nft_id.clone(),
-                }),
-            );
-            let schedule = TimeSchedule::starting_at(start_time);
-            let billing_action = Action::new(
-                Executable::Ivm(billing_program),
-                Repeats::Exactly(1),
-                provider.clone(),
-                TimeEventFilter::new(ExecutionTime::Schedule(schedule)),
-            )
-            .expect("trigger action fixture satisfies validation invariants")
-            .with_metadata(trigger_metadata);
-            run_on_dedicated_thread({
-                let client = client.clone();
-                let billing_trigger_id = billing_trigger_id.clone();
-                let billing_action = billing_action.clone();
-                move || {
-                    client.submit(
-                        Register::trigger(Trigger::new(billing_trigger_id, billing_action)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
             let poll_delay = std::cmp::max(
                 Duration::from_millis(200),
                 network
@@ -522,6 +510,7 @@ async fn subscription_usage_arrears_billing_charges_usage_scenario(
                 &nft_id,
                 &billing_trigger_id,
                 SubscriptionInvoiceStatus::Paid,
+                first_tick,
                 network.sync_timeout(),
                 poll_delay,
             )
@@ -580,7 +569,6 @@ async fn subscription_fixed_advance_billing_charges_future_period_scenario(
             let billing_trigger_id: TriggerId = "fixed_billing".parse()?;
             let nft_id: NftId = "subscription_fixed$wonderland.universal".parse()?;
             let period_ms = 3_000_u64;
-            let (start_time, start_ms) = schedule_start(network);
             let amount = Quantity::from(120_u32);
             let initial_balance = Quantity::from(300_u32);
             run_on_dedicated_thread({
@@ -693,6 +681,7 @@ async fn subscription_fixed_advance_billing_charges_future_period_scenario(
                 }
             })
             .await??;
+            let start_ms = schedule_start_ms(network);
             let subscription_state = SubscriptionState {
                 plan_id: plan_id.clone(),
                 provider: provider.clone(),
@@ -707,73 +696,8 @@ async fn subscription_fixed_advance_billing_charges_future_period_scenario(
                 usage_accumulated: BTreeMap::new(),
                 billing_trigger_id: billing_trigger_id.clone(),
             };
-            let mut metadata = Metadata::default();
-            let subscription_key: Name = SUBSCRIPTION_METADATA_KEY.parse()?;
-            metadata.insert(subscription_key, Json::new(subscription_state.clone()));
-            run_on_dedicated_thread({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let metadata = metadata.clone();
-                move || {
-                    client.submit(
-                        Register::nft(Nft::new(nft_id, metadata)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-            run_on_dedicated_thread({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let provider = provider.clone();
-                let subscriber = subscriber.clone();
-                move || {
-                    client.submit(
-                        Transfer::nft(provider, nft_id, subscriber),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-            let billing_program = ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_BILL);
-            let mut trigger_metadata = Metadata::default();
-            let trigger_ref_key: Name = SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse()?;
-            trigger_metadata.insert(
-                trigger_ref_key,
-                Json::new(SubscriptionTriggerRef {
-                    subscription_nft_id: nft_id.clone(),
-                }),
-            );
-            let schedule = TimeSchedule::starting_at(start_time);
-            let billing_action = Action::new(
-                Executable::Ivm(billing_program),
-                Repeats::Exactly(1),
-                provider.clone(),
-                TimeEventFilter::new(ExecutionTime::Schedule(schedule)),
-            )
-            .expect("trigger action fixture satisfies validation invariants")
-            .with_metadata(trigger_metadata);
-            run_on_dedicated_thread({
-                let client = client.clone();
-                let billing_trigger_id = billing_trigger_id.clone();
-                let billing_action = billing_action.clone();
-                move || {
-                    client.submit(
-                        Register::trigger(Trigger::new(billing_trigger_id, billing_action)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
+            let first_tick =
+                register_subscription(&client, &nft_id, &subscription_state, None).await?;
             let poll_delay = std::cmp::max(
                 Duration::from_millis(200),
                 network
@@ -786,6 +710,7 @@ async fn subscription_fixed_advance_billing_charges_future_period_scenario(
                 &nft_id,
                 &billing_trigger_id,
                 SubscriptionInvoiceStatus::Paid,
+                first_tick,
                 network.sync_timeout(),
                 poll_delay,
             )
@@ -842,7 +767,6 @@ async fn subscription_retry_grace_failure_marks_past_due_scenario(
             let nft_id: NftId = "subscription_retry$wonderland.universal".parse()?;
             let period_ms = 1_500_u64;
             let retry_backoff_ms = 750_u64;
-            let (start_time, start_ms) = schedule_start(network);
             let amount = Quantity::from(120_u32);
             let initial_balance = Quantity::from(50_u32);
             run_on_dedicated_thread({
@@ -933,6 +857,7 @@ async fn subscription_retry_grace_failure_marks_past_due_scenario(
                 }
             })
             .await??;
+            let start_ms = schedule_start_ms(network);
             let subscription_state = SubscriptionState {
                 plan_id: plan_id.clone(),
                 provider: provider.clone(),
@@ -947,73 +872,8 @@ async fn subscription_retry_grace_failure_marks_past_due_scenario(
                 usage_accumulated: BTreeMap::new(),
                 billing_trigger_id: billing_trigger_id.clone(),
             };
-            let mut metadata = Metadata::default();
-            let subscription_key: Name = SUBSCRIPTION_METADATA_KEY.parse()?;
-            metadata.insert(subscription_key, Json::new(subscription_state.clone()));
-            run_on_dedicated_thread({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let metadata = metadata.clone();
-                move || {
-                    client.submit(
-                        Register::nft(Nft::new(nft_id, metadata)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-            run_on_dedicated_thread({
-                let client = client.clone();
-                let nft_id = nft_id.clone();
-                let provider = provider.clone();
-                let subscriber = subscriber.clone();
-                move || {
-                    client.submit(
-                        Transfer::nft(provider, nft_id, subscriber),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
-            let billing_program = ivm_syscall_program(syscalls::SYSCALL_SUBSCRIPTION_BILL);
-            let mut trigger_metadata = Metadata::default();
-            let trigger_ref_key: Name = SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse()?;
-            trigger_metadata.insert(
-                trigger_ref_key,
-                Json::new(SubscriptionTriggerRef {
-                    subscription_nft_id: nft_id.clone(),
-                }),
-            );
-            let schedule = TimeSchedule::starting_at(start_time);
-            let billing_action = Action::new(
-                Executable::Ivm(billing_program),
-                Repeats::Exactly(1),
-                provider.clone(),
-                TimeEventFilter::new(ExecutionTime::Schedule(schedule)),
-            )
-            .expect("trigger action fixture satisfies validation invariants")
-            .with_metadata(trigger_metadata);
-            run_on_dedicated_thread({
-                let client = client.clone();
-                let billing_trigger_id = billing_trigger_id.clone();
-                let billing_action = billing_action.clone();
-                move || {
-                    client.submit(
-                        Register::trigger(Trigger::new(billing_trigger_id, billing_action)),
-                        iroha_data_model::transaction::FeePaymentIntent::authority(
-                            Vec::new(),
-                            None,
-                        ),
-                    )
-                }
-            })
-            .await??;
+            let first_tick =
+                register_subscription(&client, &nft_id, &subscription_state, None).await?;
             let poll_delay = std::cmp::max(
                 Duration::from_millis(200),
                 network
@@ -1026,6 +886,7 @@ async fn subscription_retry_grace_failure_marks_past_due_scenario(
                 &nft_id,
                 &billing_trigger_id,
                 SubscriptionInvoiceStatus::Failed,
+                first_tick,
                 network.sync_timeout(),
                 poll_delay,
             )

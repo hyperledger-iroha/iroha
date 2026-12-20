@@ -60,11 +60,13 @@ impl ResolvedIvmProfile {
         static BASELINE_ABI_V1: OnceLock<ResolvedIvmProfile> = OnceLock::new();
         static C10_ABI_V1: OnceLock<ResolvedIvmProfile> = OnceLock::new();
         static C10_RUNTIME_LIFECYCLE: OnceLock<ResolvedIvmProfile> = OnceLock::new();
+        static BILLING: OnceLock<ResolvedIvmProfile> = OnceLock::new();
         static C10_GENERIC_CARRIER: OnceLock<ResolvedIvmProfile> = OnceLock::new();
         let compiled = match (id.engine(), id.policy()) {
             (IvmEngine::Baseline, _) => &BASELINE_ABI_V1,
             (IvmEngine::C10, SyscallPolicy::AbiV1) => &C10_ABI_V1,
             (IvmEngine::C10, SyscallPolicy::AbiV1RuntimeLifecycle) => &C10_RUNTIME_LIFECYCLE,
+            (IvmEngine::C10, SyscallPolicy::AbiV1SubscriptionBilling) => &BILLING,
             (IvmEngine::C10, SyscallPolicy::AbiV1GenericCarrier) => &C10_GENERIC_CARRIER,
         };
         *compiled.get_or_init(|| Self::compile(id))
@@ -157,6 +159,9 @@ pub(crate) fn activates(
     id: &DefinitionId,
     profile: ResolvedIvmProfile,
 ) -> bool {
+    if profile.id() == super::subscription_billing::PROFILE && *id != profile.definition_id() {
+        return false;
+    }
     if profile.id() == IvmProfileId::C10_ABI_V1
         && (*id != profile.definition_id()
             || !crate::runtime::catalog::ivm_c10::selected(world.runtime_selection()))
@@ -210,7 +215,7 @@ pub(crate) fn resolve_artifact(world: &impl WorldReadOnly, bytes: &[u8]) -> Reso
     let interface = ResolvedIvmProfile::interface_default();
     IvmProfileId::IMPLEMENTED
         .into_iter()
-        .filter(|id| *id != interface.id())
+        .filter(|id| *id != interface.id() && *id != super::subscription_billing::PROFILE)
         .map(ResolvedIvmProfile::of_id)
         .find(|named| {
             named.engine().header_layout().advertised_abi_hash(bytes) == Some(&named.abi())
@@ -241,7 +246,7 @@ pub(crate) fn resolve_abi_hash(
 ) -> Option<ResolvedIvmProfile> {
     IvmProfileId::IMPLEMENTED
         .into_iter()
-        .find(|id| id.abi_hash() == *hash)
+        .find(|id| *id != super::subscription_billing::PROFILE && id.abi_hash() == *hash)
         .and_then(|id| resolve_selected(world, id))
 }
 

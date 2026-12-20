@@ -124,9 +124,12 @@ def test_semantic_mutations_change_the_program(gate, mir, header, before, after)
      "_0 = std::result::Result::<SafetyRecord, RecordError>::Ok(move _42);"),
     # A different envelope field checked.
     (DECODE, "_42 = move (_24.2: safety::SafetyRecord);", "_42 = move (_24.3: safety::SafetyRecord);"),
-    # An unknown statement.
-    (CHECK, "_3 = {closure@crates/iroha_sumeragi/src/safety.rs:246:23: 246:41} { self: copy _1 };",
-     "_3 = {closure@crates/iroha_sumeragi/src/safety.rs:246:23: 246:41} { self: copy _1 };\n        _37 = Frobnicate(copy _1);"),
+    # An unknown statement before the signature read, independent of source line numbers.
+    (CHECK, "_6 = &((*_1).8: std::option::Option<types::Signature>);",
+     "_37 = Frobnicate(copy _1);\n        _6 = &((*_1).8: std::option::Option<types::Signature>);"),
+    # The earlier vote is read by the signature verifier, outside this MIR fragment.
+    (CHECK, "_6 = &((*_1).8: std::option::Option<types::Signature>);",
+     "_6 = &((*_1).12: std::option::Option<(safety::RecordedVote, types::Signature)>);"),
     # An unknown call.
     (SAFETY + r"check_consistency::\{closure#4\}::\{closure#0\}\(", "<Hash32 as PartialEq>::eq", "<Hash32 as PartialEq>::ne"),
     # An unknown terminator.

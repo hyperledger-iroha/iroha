@@ -2,9 +2,22 @@
 //!
 //! Local device, delivery, and provider-credential files are consumed through bounded direct-file
 //! reads. Each device is one flat, token-fingerprint-keyed record, so an account reassignment is a
-//! single atomic replacement. Startup enumeration and dispatch are likewise count-bounded so
+//! single atomic replacement. A provider reply can retire only the in-memory registration
+//! that issued the request. Every successful registration gets a new identity, including
+//! replacements with the same fields and timestamp. Startup and dispatch are count-bounded so
 //! corrupted local persistence cannot determine peak memory. Remote provider bodies are streamed
 //! under one source-coupled ceiling, and successful delivery responses are not buffered.
+//!
+//! When the durable queue fills, this replay holds one original charged carrier and checks its
+//! published height and hash again after drain. A restarted reader authenticates the prefix anew.
+//! Job files precede cursor publication. Jobs for the next height consume queue slots but
+//! remain outside the dispatch queue until replay matches them to the applied block and
+//! persists its cursor. A lost provider response may cause duplicate notification delivery.
+//! Replay never executes the transfer or charges a fee.
+//!
+//! Successful single-instruction public atomic payments use the receipt projection to
+//! report direct movements. Escrow openings and fees do not generate transfers.
+//! Rejected retries, private carriers and unsupported fee outcomes add no payment jobs.
 use crate::{account_activity::AccountActivityRole, secure_file_metadata};
 use async_trait::async_trait;
 use dashmap::DashMap;
@@ -15,7 +28,7 @@ use iroha_core::kura::Kura;
 use iroha_core::{
     EventsSender,
     execution_attempt::{ExecutionAttemptError, ExecutionDeferred},
-    state::State,
+    state::{FinalizedEventReadError, State, StateViewError},
 };
 use iroha_crypto::HashOf;
 #[cfg(test)]
@@ -285,7 +298,11 @@ impl AppliedBlockCursor {
 }
 #[derive(Debug)]
 enum PushReplayError {
+    // A verified prefix or a published cursor advanced. Yield before
+    // continuing the same operation, without waiting for a pool refund.
+    Continue,
     AwaitingGenesisSuccessor,
+    Publication(iroha_allocation::release::ReleaseWait),
     Deferred(ExecutionDeferred),
     Backpressure {
         height: u64,
@@ -294,6 +311,24 @@ enum PushReplayError {
         maximum: usize,
     },
     Fatal(PushError),
+}
+impl From<StateViewError> for PushReplayError {
+    fn from(error: StateViewError) -> Self {
+        match error {
+            StateViewError::Busy(wait) => Self::Publication(wait),
+            other => Self::Fatal(PushError::Storage(other.to_string())),
+        }
+    }
+}
+impl From<FinalizedEventReadError> for PushReplayError {
+    fn from(error: FinalizedEventReadError) -> Self {
+        match error {
+            FinalizedEventReadError::StateView(error) => error.into(),
+            FinalizedEventReadError::Execution(error) => error
+                .map_rejection(|cause| PushError::Storage(cause.to_string()))
+                .into(),
+        }
+    }
 }
 impl From<PushError> for PushReplayError {
     fn from(error: PushError) -> Self {
@@ -365,17 +400,28 @@ impl PushDispatcher for RealPushDispatcher {
         }
     }
 }
+#[cfg(test)]
+#[derive(Debug)]
+enum WorkerReplay {
+    Waiting(tokio::task::Id, NonZeroUsize, AllocationRefusal),
+    Resumed(tokio::task::Id, NonZeroUsize),
+}
 #[derive(Clone)]
 pub struct PushBridge {
     config: actual::Push,
     settings: DispatchSettings,
     dispatcher: Arc<dyn PushDispatcher>,
-    devices: Arc<DashMap<String, DeviceRecord>>,
+    devices: Arc<DashMap<String, Arc<DeviceRecord>>>,
     queue: Arc<DashMap<String, DeliveryJob>>,
     data_dir: Arc<PathBuf>,
     storage_limits: PushStorageLimits,
-    mutation_guard: Arc<StorageMutex<()>>,
+    // Serializes storage mutations and holds jobs for the one height whose cursor
+    // has not been published. Only published jobs enter the dispatch queue.
+    mutation_guard: Arc<StorageMutex<BTreeMap<String, DeliveryJob>>>,
     applied_block_cursor: Arc<StorageMutex<AppliedBlockCursor>>,
+    // Observe just this bridge's spawned task. No injected worker result or release.
+    #[cfg(test)]
+    replay_probe: Option<tokio::sync::mpsc::Sender<WorkerReplay>>,
 }
 impl PushBridge {
     #[cfg(test)]
@@ -442,8 +488,10 @@ impl PushBridge {
             queue: Arc::new(DashMap::new()),
             data_dir,
             storage_limits,
-            mutation_guard: Arc::new(StorageMutex::new(())),
+            mutation_guard: Arc::new(StorageMutex::new(BTreeMap::new())),
             applied_block_cursor: Arc::new(StorageMutex::new(applied_block_cursor)),
+            #[cfg(test)]
+            replay_probe: None,
         };
         bridge
             .load_from_disk()
@@ -496,11 +544,11 @@ impl PushBridge {
                 // The rename already replaced the sole token-keyed record. Keep the live view
                 // aligned even though the caller must retry because directory durability is
                 // uncertain.
-                self.devices.insert(token_fingerprint, record);
+                self.devices.insert(token_fingerprint, Arc::new(record));
             }
             return Err(storage_error(&(error.source)));
         }
-        self.devices.insert(token_fingerprint, record);
+        self.devices.insert(token_fingerprint, Arc::new(record));
         Ok(())
     }
     pub fn unregister_device(&self, request: &RegisterDeviceRequest) -> Result<(), PushError> {
@@ -586,19 +634,19 @@ impl PushBridge {
         }
         Ok(queued)
     }
-    fn activity_jobs(
+    fn activity_jobs<'a>(
         &self,
         account: &AccountId,
-        tx_hash: &str,
+        tx_hash: &'a str,
         block_height: u64,
         instruction_index: u64,
-        activity_kind: &str,
+        activity_kind: &'a str,
         role: AccountActivityRole,
-    ) -> Vec<DeliveryJob> {
+    ) -> impl Iterator<Item = DeliveryJob> + 'a {
         let account_id = account.to_string();
         self.devices_for_account(&account_id)
             .into_iter()
-            .map(|device| {
+            .map(move |device| {
                 let payload = PushActivityPayload {
                     account_id: account_id.clone(),
                     activity_kind: activity_kind.to_string(),
@@ -612,8 +660,8 @@ impl PushBridge {
                 DeliveryJob {
                     dedupe_key,
                     account_id: account_id.clone(),
-                    token_fingerprint: device.token_fingerprint,
-                    target_platform: device.platform,
+                    token_fingerprint: device.token_fingerprint.clone(),
+                    target_platform: device.platform.clone(),
                     payload,
                     attempts: 0,
                     next_attempt_ms: now,
@@ -621,7 +669,6 @@ impl PushBridge {
                     updated_at_ms: now,
                 }
             })
-            .collect()
     }
     pub async fn dispatch_due_once(&self) {
         if !self.config.enabled {
@@ -789,7 +836,8 @@ impl PushBridge {
         self.devices.len()
     }
     pub fn queued_count(&self) -> usize {
-        self.queue.len()
+        let unpublished = self.mutation_guard.lock();
+        self.queue.len() + unpublished.len()
     }
     #[cfg(test)]
     pub(crate) fn registered_device_by_token(&self, token: &str) -> Option<RegisteredDevice> {
@@ -835,8 +883,16 @@ impl PushBridge {
                 "push applied-block cursor height overflowed".to_owned(),
             ))
         })?;
-        for next_height in first_height..=target_height {
+        let last = if first_height == 1 {
+            target_height.min(2)
+        } else {
+            first_height
+        };
+        for next_height in first_height..=last {
             self.enqueue_committed_block(next_height, read)?;
+        }
+        if last < target_height {
+            return Err(PushReplayError::Continue);
         }
         Ok(())
     }
@@ -844,7 +900,7 @@ impl PushBridge {
         &self,
         authoritative_height: u64,
         read: &mut PushReplayRead<'_>,
-    ) -> Result<(), ExecutionAttemptError<PushError>> {
+    ) -> Result<(), PushReplayError> {
         let cursor = self.applied_block_cursor.lock().clone();
         cursor.validate().map_err(|value| storage_error(&value))?;
         if cursor.height > authoritative_height {
@@ -902,7 +958,7 @@ impl PushBridge {
             ))
             .into());
         }
-        let _mutation = self.mutation_guard.lock();
+        let mut unpublished = self.mutation_guard.lock();
         let mut cursor = self.applied_block_cursor.lock();
         let expected_height = cursor.height.checked_add(1).ok_or_else(|| {
             PushReplayError::Fatal(PushError::Storage(
@@ -921,7 +977,21 @@ impl PushBridge {
             ))
             .into());
         }
-        self.enqueue_block_activities_locked(&block)?;
+        if let Err(error) = self.enqueue_block_activities_locked(
+            &block,
+            *read.state.network_id_ref(),
+            &mut unpublished,
+        ) {
+            // Capacity was checked before any jobs were written. Retain only
+            // this original charged carrier while the independent queue drains.
+            // Neither a persisted cursor nor a replacement reader inherits it.
+            if matches!(error, PushReplayError::Backpressure { .. })
+                && !cfg!(all(test, sumeragi_torii_mutation = "TOR7"))
+            {
+                read.awaiting_queue = Some(block);
+            }
+            return Err(error);
+        }
         let next_cursor = AppliedBlockCursor {
             version: APPLIED_BLOCK_CURSOR_VERSION,
             height,
@@ -930,18 +1000,34 @@ impl PushBridge {
         self.persist_applied_block_cursor(&next_cursor)?;
         read.retain_verified_cursor(&next_cursor, &block);
         *cursor = next_cursor;
+        for (key, job) in std::mem::take(&mut *unpublished) {
+            self.queue.insert(key, job);
+        }
         Ok(())
     }
-    fn enqueue_block_activities_locked(&self, block: &SignedBlock) -> Result<(), PushReplayError> {
-        let block_height = block.header().height().get();
+    fn block_jobs_locked(
+        &self,
+        block: &SignedBlock,
+        network: iroha_data_model::NetworkId,
+    ) -> Result<BTreeMap<String, DeliveryJob>, PushReplayError> {
+        let header = block.header();
+        let block_height = header.height().get();
         let mut jobs = BTreeMap::<String, DeliveryJob>::new();
-        for (entrypoint_hash, tx, result) in crate::canonical_history::signed_calls(block)
+        for (source, tx, result) in crate::canonical_history::signed_call_sources(block)
             .map_err(|error| PushError::Storage(error.to_string()))?
         {
             if result.is_err() {
                 continue;
             }
-            let tx_hash = entrypoint_hash.to_string();
+            let mut payment = crate::account_activity::direct_payment_activities(
+                network, &header, source, result,
+            )
+            .map_err(|error| {
+                PushError::Storage(format!(
+                    "invalid public payment at height {block_height}: {error}"
+                ))
+            })?;
+            let tx_hash = source.hash().to_string();
             for (instruction_index, instruction) in
                 tx.instructions().explicit_instructions().enumerate()
             {
@@ -950,9 +1036,21 @@ impl PushBridge {
                         "block instruction index exceeds the push payload range".to_owned(),
                     ))
                 })?;
-                let activity_kind = crate::explorer::instruction_kind(instruction).as_str();
-                for activity in crate::account_activity::instruction_account_activities(instruction)
-                {
+                let (kind, activities) = if let Some(activities) = payment.take() {
+                    // Only a successful single-instruction public payment can
+                    // reach this branch. Preserve the existing delivery label.
+                    (
+                        crate::explorer::ExplorerInstructionKind::Transfer,
+                        activities,
+                    )
+                } else {
+                    (
+                        crate::explorer::instruction_kind(instruction),
+                        crate::account_activity::instruction_account_activities(instruction),
+                    )
+                };
+                let activity_kind = kind.as_str();
+                for activity in activities {
                     for job in self.activity_jobs(
                         &activity.account,
                         &tx_hash,
@@ -961,21 +1059,59 @@ impl PushBridge {
                         activity_kind,
                         activity.role,
                     ) {
-                        if !self.queue.contains_key(&job.dedupe_key) {
-                            jobs.entry(job.dedupe_key.clone()).or_insert(job);
+                        jobs.entry(job.dedupe_key.clone()).or_insert(job);
+                        let required = jobs.len();
+                        if required > self.storage_limits.max_queue_jobs {
+                            return Err(PushReplayError::Fatal(PushError::Storage(format!(
+                                "push block {block_height} requires at least {required} delivery jobs, exceeding the configured durable queue capacity {}",
+                                self.storage_limits.max_queue_jobs
+                            ))));
                         }
                     }
                 }
             }
         }
-        let queued = self.queue.len();
-        let required = jobs.len();
-        if required > self.storage_limits.max_queue_jobs {
-            return Err(PushReplayError::Fatal(PushError::Storage(format!(
-                "push block {block_height} requires {required} delivery jobs, exceeding the configured durable queue capacity {}",
-                self.storage_limits.max_queue_jobs
-            ))));
+        Ok(jobs)
+    }
+
+    fn enqueue_block_activities_locked(
+        &self,
+        block: &SignedBlock,
+        network: iroha_data_model::NetworkId,
+        unpublished: &mut BTreeMap<String, DeliveryJob>,
+    ) -> Result<(), PushReplayError> {
+        let block_height = block.header().height().get();
+        let mut jobs = self.block_jobs_locked(block, network)?;
+        // A canonical filename only proves consistency with the stored payload.
+        // Match every interrupted delivery to the original successful instruction.
+        // A deregistered or reassigned device no longer owns its old delivery.
+        let mut stale = Vec::new();
+        for (key, stored) in unpublished.iter() {
+            if !self
+                .devices
+                .get(&stored.token_fingerprint)
+                .is_some_and(|device| stored.matches_device(&device))
+            {
+                stale.push(key.clone());
+            } else if jobs
+                .remove(key)
+                .is_none_or(|expected| expected.payload != stored.payload)
+            {
+                return Err(PushError::Storage(format!(
+                    "unpublished push job does not match applied block {block_height}"
+                ))
+                .into());
+            }
         }
+        for key in stale {
+            Self::retire_unpublished_job(
+                unpublished,
+                &key,
+                remove_file_if_exists_with_state(&self.job_path(&key)),
+            )?;
+        }
+        let queued = self.queue.len() + unpublished.len();
+        let required = jobs.len();
         if required > self.storage_limits.max_queue_jobs.saturating_sub(queued) {
             return Err(PushReplayError::Backpressure {
                 height: block_height,
@@ -984,12 +1120,58 @@ impl PushBridge {
                 maximum: self.storage_limits.max_queue_jobs,
             });
         }
-        for (dedupe_key, job) in jobs {
-            self.persist_job(&job)?;
-            self.queue.insert(dedupe_key, job);
+        // The original job can outlive a failed cursor write or a queue wait.
+        // A directory sync alone cannot confirm that each file still exists.
+        // Repair absent files from the matched original, never overwrite a
+        // differing or unreadable record. Only interrupted jobs incur this read.
+        for (key, job) in unpublished.iter() {
+            match read_json::<DeliveryJob>(
+                &self.job_path(key),
+                self.storage_limits.max_queue_job_bytes,
+            ) {
+                Ok(current) if &current == job => {}
+                Ok(_) => {
+                    return Err(PushError::Storage(format!(
+                        "unpublished push job changed during replay of block {block_height}"
+                    ))
+                    .into());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.persist_job_with_state(job)
+                        .map_err(|error| storage_error(&error.source))?;
+                }
+                Err(error) => return Err(storage_error(&error).into()),
+            }
+        }
+        // A previous rename may have succeeded before the directory sync failed.
+        // Confirm the directory before publishing a cursor that covers these files.
+        if let Some((key, _)) = unpublished.first_key_value() {
+            sync_json_publication(&self.job_path(key)).map_err(|error| storage_error(&error))?;
+        }
+        for (key, job) in jobs {
+            if let Err(error) = self.persist_job_with_state(&job) {
+                if error.published {
+                    unpublished.insert(key, job);
+                }
+                return Err(storage_error(&error.source).into());
+            }
+            unpublished.insert(key, job);
         }
         Ok(())
     }
+    fn retire_unpublished_job(
+        unpublished: &mut BTreeMap<String, DeliveryJob>,
+        key: &str,
+        removal: Result<(), AtomicRemovalError>,
+    ) -> Result<(), PushError> {
+        // Until directory sync succeeds a crash may restore even the last
+        // unlinked job. Keep its reservation so that a same-process retry
+        // confirms removal, or restores the file if its device has returned.
+        removal.map_err(|error| storage_error(&error.source))?;
+        unpublished.remove(key);
+        Ok(())
+    }
+
     async fn dispatch_job(&self, job: DeliveryJob) {
         let Some(device) = self
             .devices
@@ -999,15 +1181,7 @@ impl PushBridge {
             self.remove_job(&job.dedupe_key);
             return;
         };
-        if (
-            &device.account_id,
-            &device.token_fingerprint,
-            &device.platform,
-        ) != (
-            &job.account_id,
-            &job.token_fingerprint,
-            &job.target_platform,
-        ) {
+        if !job.matches_device(&device) {
             // A token can be re-registered between enqueue and dispatch. Never deliver an old
             // account's activity through the replacement registration.
             self.remove_job(&job.dedupe_key);
@@ -1028,7 +1202,7 @@ impl PushBridge {
         let delivery = PushDelivery {
             #[cfg(test)]
             platform,
-            token: device.token,
+            token: device.token.clone(),
             payload: job.payload.clone(),
         };
         match self
@@ -1043,10 +1217,12 @@ impl PushBridge {
                 iroha_logger::info!(
                     token_fingerprint = job.token_fingerprint.as_str(),
                     reason = reason.as_str(),
-                    "removing invalid push token"
+                    "provider rejected push registration"
                 );
                 self.remove_job(&job.dedupe_key);
-                if let Err(error) = self.remove_device_by_fingerprint(&job.token_fingerprint) {
+                if let Err(error) =
+                    self.remove_rejected_registration(&device, remove_file_if_exists_with_state)
+                {
                     iroha_logger::warn!(?error, "failed to remove invalid push device");
                 }
             }
@@ -1065,13 +1241,8 @@ impl PushBridge {
         job.next_attempt_ms = now_ms().saturating_add(duration_ms(backoff));
         job.updated_at_ms = now_ms();
         let _mutation = self.mutation_guard.lock();
-        if !self.queue.contains_key(&job.dedupe_key)
-            && self.queue.len() >= self.storage_limits.max_queue_jobs
-        {
-            iroha_logger::warn!(
-                maximum = self.storage_limits.max_queue_jobs,
-                "dropping push retry because the hard queue capacity is full"
-            );
+        // A late retry cannot recreate a job already retired by another dispatch.
+        if !self.queue.contains_key(&job.dedupe_key) {
             return;
         }
         if let Err(error) = self.persist_job_with_state(&job) {
@@ -1131,7 +1302,7 @@ impl PushBridge {
             }
         }
     }
-    fn devices_for_account(&self, account_id: &str) -> Vec<DeviceRecord> {
+    fn devices_for_account(&self, account_id: &str) -> Vec<Arc<DeviceRecord>> {
         self.devices
             .iter()
             .filter(|entry| entry.account_id == account_id)
@@ -1139,24 +1310,23 @@ impl PushBridge {
             .take(self.storage_limits.max_devices)
             .collect()
     }
-    fn remove_device_by_fingerprint(&self, token_fingerprint: &str) -> Result<(), PushError> {
-        self.remove_device_by_fingerprint_with(token_fingerprint, remove_file_if_exists_with_state)
-    }
-    fn remove_device_by_fingerprint_with(
+    fn remove_rejected_registration(
         &self,
-        token_fingerprint: &str,
+        sent: &Arc<DeviceRecord>,
         remove: impl FnOnce(&Path) -> Result<(), AtomicRemovalError>,
     ) -> Result<(), PushError> {
         let _mutation = self.mutation_guard.lock();
-        let Some(record) = self
+        let fingerprint = &sent.token_fingerprint;
+        // A dispatch holds the old Arc across the await. Compare under the writer
+        // lock and release the map guard before reconciling the durable removal.
+        if self
             .devices
-            .get(token_fingerprint)
-            .map(|entry| entry.clone())
-        else {
-            return Ok(());
-        };
-        drop(record);
-        self.remove_device_file_and_reconcile_memory(token_fingerprint, remove)
+            .get(fingerprint)
+            .is_some_and(|entry| Arc::ptr_eq(entry.value(), sent))
+        {
+            self.remove_device_file_and_reconcile_memory(fingerprint, remove)?;
+        }
+        Ok(())
     }
     fn remove_device_file_and_reconcile_memory(
         &self,
@@ -1198,6 +1368,7 @@ impl PushBridge {
             self.storage_limits.max_device_record_bytes,
         )
     }
+    #[cfg(test)]
     fn persist_job(&self, job: &DeliveryJob) -> Result<(), PushError> {
         self.persist_job_with_state(job)
             .map_err(|error| storage_error(&(error.source)))
@@ -1283,7 +1454,7 @@ impl PushBridge {
             remove_recoverable_record_temp(&path, self.storage_limits.max_device_record_bytes)?;
         }
         for (token_fingerprint, record) in loaded {
-            self.devices.insert(token_fingerprint, record);
+            self.devices.insert(token_fingerprint, Arc::new(record));
         }
         Ok(())
     }
@@ -1298,6 +1469,7 @@ impl PushBridge {
         let mut temp_entries = 0_usize;
         let mut recoverable_temps = Vec::new();
         let mut loaded = BTreeMap::<String, DeliveryJob>::new();
+        let through = self.applied_block_cursor.lock().height;
         for file in files {
             let file = file?;
             let path = file.path();
@@ -1328,6 +1500,12 @@ impl PushBridge {
             }
             let job = read_json::<DeliveryJob>(&path, self.storage_limits.max_queue_job_bytes)?;
             validate_delivery_job(&job)?;
+            if job.payload.block_height == 0 || job.payload.block_height > through.saturating_add(1)
+            {
+                return Err(invalid_data(
+                    "push job lies outside the applied prefix and its immediate successor",
+                ));
+            }
             let expected_name = format!("{}.json", job.dedupe_key);
             if path.file_name().and_then(|name| name.to_str()) != Some(expected_name.as_str()) {
                 return Err(invalid_data(format!(
@@ -1345,8 +1523,16 @@ impl PushBridge {
         for path in recoverable_temps {
             remove_recoverable_record_temp(&path, self.storage_limits.max_queue_job_bytes)?;
         }
-        for (dedupe_key, job) in loaded {
-            self.queue.insert(dedupe_key, job);
+        // A prior unlink can have failed its directory sync even when no
+        // unpublished files remain. Confirm that cut before retrying a cursor.
+        sync_directory(&root)?;
+        let mut unpublished = self.mutation_guard.lock();
+        for (key, job) in loaded {
+            if job.payload.block_height > through {
+                unpublished.insert(key, job);
+            } else {
+                self.queue.insert(key, job);
+            }
         }
         Ok(())
     }
@@ -1401,21 +1587,31 @@ struct PushReplayRead<'state> {
     state: &'state State,
     pending:
         Option<iroha_core::smartcontracts::isi::tx::FinalizedExecutionCarrierReadAttempt<'state>>,
+    // At most one predecessor while catching up. It transfers into
+    // pending only after independent successor admission.
+    predecessor:
+        Option<iroha_core::smartcontracts::isi::tx::FinalizedExecutionCarrierReadAttempt<'state>>,
+    // Only on backpressure, in place of reading and admitting the same
+    // finalized block again. No candidates, device lists or jobs are retained.
+    awaiting_queue: Option<SharedSignedBlock>,
     verified_cursor: Option<VerifiedPushCursor>,
+    // Complete a finite pass even if new blocks keep arriving. The subscription
+    // is already open, and lag recovery starts a fresh pass.
+    through: Option<u64>,
 }
 impl<'state> PushReplayRead<'state> {
     fn new(state: &'state State) -> Self {
         Self {
             state,
             pending: None,
+            predecessor: None,
+            awaiting_queue: None,
             verified_cursor: None,
+            through: None,
         }
     }
 
-    fn cursor_is_verified(
-        &self,
-        cursor: &AppliedBlockCursor,
-    ) -> Result<bool, ExecutionAttemptError<PushError>> {
+    fn cursor_is_verified(&self, cursor: &AppliedBlockCursor) -> Result<bool, PushReplayError> {
         let Some(original) = &self.verified_cursor else {
             return Ok(false);
         };
@@ -1428,7 +1624,13 @@ impl<'state> PushReplayRead<'state> {
                 cursor.height
             ))
         })?;
-        if self.state.block_hashes.view().get(index - 1).copied() != Some(original.block_hash) {
+        if self
+            .state
+            .try_published_block_hashes()?
+            .get(index - 1)
+            .copied()
+            != Some(original.block_hash)
+        {
             return Err(
                 PushError::Storage("push replay's original cursor binding changed".into()).into(),
             );
@@ -1448,15 +1650,30 @@ impl<'state> PushReplayRead<'state> {
         });
     }
 
-    fn block(
-        &mut self,
-        height: u64,
-    ) -> Result<SharedSignedBlock, ExecutionAttemptError<PushError>> {
+    fn block(&mut self, height: u64) -> Result<SharedSignedBlock, PushReplayError> {
         let index = usize::try_from(height).map_err(|_| {
             PushError::Storage(format!("native block height {height} exceeds usize"))
         })?;
         let height_nonzero = NonZeroUsize::new(index)
             .ok_or_else(|| PushError::Storage("native block height must be nonzero".into()))?;
+        if let Some(retained) = &self.awaiting_queue {
+            // Recheck after every wait, before exposing any activity. Publication
+            // contention leaves the exact owner and release observation intact.
+            if retained.header().height().get() != height
+                || self
+                    .state
+                    .try_published_block_hashes()?
+                    .get(index - 1)
+                    .copied()
+                    != Some(retained.hash())
+            {
+                return Err(PushError::Storage(
+                    "push replay's queued carrier binding changed".into(),
+                )
+                .into());
+            }
+            return Ok(self.awaiting_queue.take().expect("checked queued carrier"));
+        }
         if let Some(original) = &self.pending {
             if original.height() != height_nonzero {
                 return Err(
@@ -1464,27 +1681,31 @@ impl<'state> PushReplayRead<'state> {
                 );
             }
         } else {
-            let work = crate::routing::app_query_limits().max_fetch_size;
-            self.pending = Some(
-                self.state
-                    .begin_finalized_execution_carrier_read(
-                        height_nonzero,
-                        work,
-                        iroha_core::smartcontracts::isi::tx::transaction_history_byte_limit(work),
-                    )
-                    .map_err(|error| {
-                        error.map_rejection(|error| PushError::Storage(error.to_string()))
-                    })?,
-            );
+            let mut pending = self
+                .state
+                .begin_finalized_execution_carrier_read(height_nonzero)?;
+            if let Some(previous) = self.predecessor.take() {
+                pending.inherit_prefix(previous);
+            }
+            self.pending = Some(pending);
         }
         let block = self
             .pending
             .as_mut()
             .expect("same original pending target")
-            .advance()
-            .map_err(|error| error.map_rejection(|error| PushError::Storage(error.to_string())))?
-            .into_block();
-        self.pending = None;
+            .advance()?;
+        let Some(carrier) = block else {
+            #[cfg(all(test, sumeragi_torii_mutation = "TOR6"))]
+            {
+                self.pending = None;
+            }
+            return Err(PushReplayError::Continue);
+        };
+        let block = carrier.into_block();
+        let completed = self.pending.take();
+        if index >= 2 && index < self.state.committed_height() {
+            self.predecessor = completed;
+        }
         Ok(block)
     }
 
@@ -1494,18 +1715,21 @@ impl<'state> PushReplayRead<'state> {
         target: PushReplayTarget,
     ) -> Result<(), PushReplayError> {
         let authoritative_height = exact_applied_state_height(self.state)?;
-        let target_height = match target {
-            PushReplayTarget::Authoritative => authoritative_height,
-            PushReplayTarget::Height(height) => {
-                if height > authoritative_height {
-                    return Err(PushError::Storage(format!(
-                        "observed applied block height {height} exceeds State's applied height {authoritative_height}"
-                    )).into());
-                }
-                height
+        let height = match target {
+            PushReplayTarget::Authoritative if authoritative_height >= 2 => {
+                *self.through.get_or_insert(authoritative_height)
             }
+            PushReplayTarget::Authoritative => self.through.unwrap_or(authoritative_height),
+            PushReplayTarget::Height(height) => height,
         };
-        bridge.reconcile_with_reader(target_height, authoritative_height, self)
+        if height > authoritative_height {
+            return Err(PushError::Storage(format!(
+                "observed applied block height {height} exceeds State's applied height {authoritative_height}"
+            )).into());
+        }
+        bridge.reconcile_with_reader(height, authoritative_height, self)?;
+        self.through = None;
+        Ok(())
     }
 }
 
@@ -1541,12 +1765,28 @@ async fn replay_with_queue_drain_observed(
         match result {
             Ok(()) => return Ok(PushReplayOutcome::Complete),
             Err(PushReplayError::Fatal(error)) => return Err(error),
+            Err(PushReplayError::Continue) => {
+                tokio::select! {
+                    () = shutdown_signal.receive() => {
+                        return Ok(PushReplayOutcome::StoppedByShutdown);
+                    },
+                    () = tokio::task::yield_now() => {}
+                }
+            }
             Err(PushReplayError::AwaitingGenesisSuccessor) => {
                 tokio::select! {
                     () = shutdown_signal.receive() => {
                         return Ok(PushReplayOutcome::StoppedByShutdown);
                     },
                     () = state.wait_for_committed_height(2) => {}
+                }
+            }
+            Err(PushReplayError::Publication(release)) => {
+                tokio::select! {
+                    () = shutdown_signal.receive() => {
+                        return Ok(PushReplayOutcome::StoppedByShutdown);
+                    },
+                    () = release.wait_for_release(registration) => {}
                 }
             }
             Err(PushReplayError::Deferred(reason)) => {
@@ -1561,8 +1801,30 @@ async fn replay_with_queue_drain_observed(
                     probe(&reason);
                 }
                 iroha_logger::debug!(%reason, "push native history is waiting for original allocation capacity");
+                #[cfg(test)]
+                if let Some(probe) = bridge.replay_probe.as_ref() {
+                    probe
+                        .try_send(WorkerReplay::Waiting(
+                            tokio::task::id(),
+                            original.pending.as_ref().expect("held read").height(),
+                            reason
+                                .allocation_refusal()
+                                .expect("allocation refusal")
+                                .clone(),
+                        ))
+                        .expect("record the original worker refusal");
+                }
                 if !wait_for_push_history_retry(&reason, shutdown_signal, registration).await {
                     return Ok(PushReplayOutcome::StoppedByShutdown);
+                }
+                #[cfg(test)]
+                if let Some(probe) = bridge.replay_probe.as_ref() {
+                    probe
+                        .try_send(WorkerReplay::Resumed(
+                            tokio::task::id(),
+                            original.pending.as_ref().expect("retained read").height(),
+                        ))
+                        .expect("record the original worker retry");
                 }
             }
             Err(PushReplayError::Backpressure {
@@ -1623,6 +1885,8 @@ struct DeviceRecord {
 #[derive(
     Clone,
     Debug,
+    PartialEq,
+    Eq,
     crate::json_macros::JsonDeserialize,
     crate::json_macros::JsonSerialize,
     norito::derive::NoritoDeserialize,
@@ -1640,6 +1904,21 @@ struct DeliveryJob {
     created_at_ms: u64,
     updated_at_ms: u64,
 }
+impl DeliveryJob {
+    /// Replay and dispatch must agree on which registration owns this job.
+    fn matches_device(&self, device: &DeviceRecord) -> bool {
+        (
+            &self.account_id,
+            &self.token_fingerprint,
+            &self.target_platform,
+        ) == (
+            &device.account_id,
+            &device.token_fingerprint,
+            &device.platform,
+        )
+    }
+}
+
 #[cfg(test)]
 fn registered_device_from_record(record: &DeviceRecord) -> RegisteredDevice {
     RegisteredDevice {
@@ -1858,9 +2137,9 @@ fn storage_limit_error(label: &str, actual: usize, maximum: usize) -> PushError 
         "{label} {actual} exceeds the push storage maximum {maximum}"
     ))
 }
-fn exact_applied_state_height(state: &State) -> Result<u64, PushError> {
-    u64::try_from(state.committed_height())
-        .map_err(|_| PushError::Storage("State's applied height exceeds u64".to_owned()))
+fn exact_applied_state_height(state: &State) -> Result<u64, PushReplayError> {
+    u64::try_from(state.try_published_block_hashes()?.len())
+        .map_err(|_| PushError::Storage("State's applied height exceeds u64".to_owned()).into())
 }
 #[cfg(test)]
 fn state_block_at_height(
@@ -2029,6 +2308,9 @@ fn load_or_initialize_applied_block_cursor(data_dir: &Path) -> io::Result<Applie
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
+            // A previous process may have stopped after rename but before syncing
+            // the directory. Confirm publication before releasing covered jobs.
+            sync_json_publication(&cursor_path)?;
             return Ok(cursor);
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -2610,6 +2892,7 @@ fn classify_apns_status_body(status: HttpStatusCode, body: &str) -> DispatchOutc
 }
 #[cfg(test)]
 mod tests {
+    mod paid_recovery;
     use super::*;
     use crate::data_dir::OverrideGuard;
     use tokio::{
@@ -3985,6 +4268,167 @@ mod tests {
     }
 
     #[test]
+    fn push_replay_restarts_beyond_page_and_cumulative_byte_limits() {
+        use iroha_data_model::query::error::QueryExecutionFail;
+        let _epoch = crossbeam_epoch::pin();
+        let mut chain = native_push_chain(true);
+        for _ in 3..=9 {
+            chain.commit(Vec::new());
+        }
+        let state = chain.state();
+        let temp = tempfile::tempdir().unwrap();
+        let cursor = AppliedBlockCursor {
+            version: APPLIED_BLOCK_CURSOR_VERSION,
+            height: 7,
+            block_hash: Some(chain.committed(7).block_hash()),
+        };
+        let first = PushBridge::new_in(test_bridge_config(), temp.path()).unwrap();
+        first
+            .register_device(register_request("durable-notification"))
+            .unwrap();
+        let mut before_restart = PushReplayRead::new(state);
+        for _ in 0..7 {
+            match before_restart.reconcile(&first, PushReplayTarget::Height(7)) {
+                Ok(()) => break,
+                Err(PushReplayError::Continue) => {}
+                other => panic!("unexpected initial replay outcome {other:?}"),
+            }
+        }
+        assert_eq!(*first.applied_block_cursor.lock(), cursor);
+        assert_eq!(first.queued_count(), 1);
+        let key = first.queue.iter().next().unwrap().key().clone();
+        drop(before_restart);
+        drop(first);
+        let bridge = PushBridge::new_in(test_bridge_config(), temp.path()).unwrap();
+        assert_eq!(*bridge.applied_block_cursor.lock(), cursor);
+
+        // Exercise the two independent pre-fix failure modes on this exact
+        // committed prefix, without changing the global HTTP limits of other tests.
+        let page = crate::routing::AppQueryLimits::new(1, 2, 2, 1);
+        let bytes = (1..=7)
+            .map(|h| chain.committed(h).block().encode_wire().unwrap().len() as u64)
+            .sum::<u64>();
+        for (work, allowance) in [(page.max_fetch_size, bytes), (1000, bytes - 1)] {
+            assert!(matches!(
+                state.read_finalized_execution_carrier(
+                    NonZeroUsize::new(7).unwrap(),
+                    work,
+                    allowance
+                ),
+                Err(ExecutionAttemptError::Rejected(
+                    QueryExecutionFail::GasBudgetExceeded
+                ))
+            ));
+        }
+        let pool = state.ivm_execution_budget();
+        let baseline = pool.reserved_bytes();
+        let mut read = PushReplayRead::new(state);
+        for _ in 0..3 {
+            assert!(matches!(
+                read.reconcile(&bridge, PushReplayTarget::Authoritative),
+                Err(PushReplayError::Continue)
+            ));
+            assert!(read.verified_cursor.is_none());
+            assert_eq!(
+                read.pending
+                    .as_ref()
+                    .expect("retain the same authenticated prefix between replay steps")
+                    .height()
+                    .get(),
+                7
+            );
+            assert_eq!(*bridge.applied_block_cursor.lock(), cursor);
+            assert_eq!(bridge.queued_count(), 1);
+            assert!(bridge.queue.contains_key(&key));
+        }
+        // Original retained prefix survives pressure. No self-refund, skipped
+        // job or completed receipt is possible while this admission is refused.
+        let held = pool
+            .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes())
+            .unwrap();
+        assert!(matches!(
+            read.reconcile(&bridge, PushReplayTarget::Authoritative),
+            Err(PushReplayError::Deferred(_))
+        ));
+        assert_eq!(*bridge.applied_block_cursor.lock(), cursor);
+        drop(held);
+        for _ in 0..5 {
+            match read.reconcile(&bridge, PushReplayTarget::Authoritative) {
+                Ok(()) => break,
+                Err(PushReplayError::Continue) => {}
+                other => panic!("unexpected replay outcome {other:?}"),
+            }
+        }
+        let last = bridge.applied_block_cursor.lock().clone();
+        assert_eq!(last.height, 9);
+        assert_eq!(last.block_hash, Some(chain.committed(9).block_hash()));
+        assert!(read.cursor_is_verified(&last).unwrap());
+        drop(read);
+        assert_eq!(pool.reserved_bytes(), baseline);
+        drop(bridge);
+        let reopened = PushBridge::new_in(test_bridge_config(), temp.path()).unwrap();
+        assert_eq!(*reopened.applied_block_cursor.lock(), last);
+        assert_eq!(reopened.queued_count(), 1);
+        assert!(reopened.queue.contains_key(&key));
+        assert!(
+            !PushReplayRead::new(state)
+                .cursor_is_verified(&last)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn push_replay_finishes_a_pass_when_the_tip_moves() {
+        let mut chain = native_push_chain(false);
+        chain.commit(Vec::new());
+        let state = Arc::clone(chain.state());
+        let temp = tempfile::tempdir().unwrap();
+        let bridge = PushBridge::new_in(test_bridge_config(), temp.path()).unwrap();
+        let mut read = PushReplayRead::new(&state);
+        assert!(matches!(
+            read.reconcile(&bridge, PushReplayTarget::Authoritative),
+            Err(PushReplayError::Continue)
+        ));
+        assert_eq!(bridge.applied_block_cursor.lock().height, 2);
+        chain.commit(Vec::new());
+        read.reconcile(&bridge, PushReplayTarget::Authoritative)
+            .unwrap();
+        assert_eq!(bridge.applied_block_cursor.lock().height, 3);
+        read.reconcile(&bridge, PushReplayTarget::Authoritative)
+            .unwrap();
+        assert_eq!(bridge.applied_block_cursor.lock().height, 4);
+    }
+
+    #[test]
+    fn push_replay_defers_on_the_exact_publication_without_moving_a_verified_cursor() {
+        let chain = native_push_chain(false);
+        let state = chain.state();
+        let temp = tempfile::tempdir().unwrap();
+        let bridge = PushBridge::new_in(test_bridge_config(), temp.path()).unwrap();
+        let mut read = PushReplayRead::new(state);
+        read.reconcile(&bridge, PushReplayTarget::Height(1))
+            .unwrap();
+        let cursor = bridge.applied_block_cursor.lock().clone();
+        state.with_held_view_publication_for_reader_test(|owner| {
+            assert!(matches!(read.cursor_is_verified(&cursor),
+                Err(PushReplayError::Publication(wait)) if wait == owner));
+            assert!(
+                matches!(read.reconcile(&bridge, PushReplayTarget::Height(2)),
+                Err(PushReplayError::Publication(wait)) if wait == owner)
+            );
+            assert_eq!(*bridge.applied_block_cursor.lock(), cursor);
+            assert_eq!(bridge.queued_count(), 0);
+        });
+        read.reconcile(&bridge, PushReplayTarget::Height(2))
+            .unwrap();
+        assert_eq!(bridge.applied_block_cursor.lock().height, 2);
+        assert!(matches!(
+            PushReplayError::from(StateViewError::Changed),
+            PushReplayError::Fatal(_)
+        ));
+    }
+
+    #[test]
     fn push_replay_verified_cursor_preserves_pending_successor_and_original_wait() {
         use std::{
             future::Future,
@@ -4361,7 +4805,7 @@ mod tests {
         let bridge = PushBridge::with_dispatcher_and_limits_in(
             test_bridge_config(),
             Arc::new(RealPushDispatcher),
-            test_storage_limits(2, 1),
+            test_storage_limits(3, 1),
             temp.path(),
         )
         .expect("valid bounded push store");
@@ -4372,6 +4816,10 @@ mod tests {
             .register_device(register_request("second-activity-token"))
             .expect("register second activity target");
 
+        bridge
+            .register_device(register_request("third-activity-token"))
+            .expect("stop before staging every device");
+
         let error = bridge
             .reconcile_to_authoritative_height(&state)
             .expect_err("one block cannot exceed the durable queue geometry");
@@ -4381,7 +4829,7 @@ mod tests {
         };
         assert_eq!(
             reason,
-            "push block 1 requires 2 delivery jobs, exceeding the configured durable queue capacity 1"
+            "push block 1 requires at least 2 delivery jobs, exceeding the configured durable queue capacity 1"
         );
         assert_eq!(bridge.applied_block_cursor.lock().height, 0);
         assert_eq!(bridge.queued_count(), 0);
@@ -4431,7 +4879,7 @@ mod tests {
             account_id: TEST_ACCOUNT_I105.to_string(),
             activity_kind: "Transfer".to_string(),
             tx_hash: format!("tx-{index}"),
-            block_height: 7,
+            block_height: 1,
             instruction_index: u64::try_from(index).expect("test index fits u64"),
             direction: "incoming".to_string(),
         };
@@ -4447,6 +4895,46 @@ mod tests {
             updated_at_ms: 0,
         }
     }
+    #[test]
+    fn delivery_owner_requires_the_account_token_and_platform() {
+        let job = test_job(7);
+        let device = DeviceRecord {
+            account_id: job.account_id.clone(),
+            token: "token-7".to_owned(),
+            token_fingerprint: fingerprint(b"token-7"),
+            platform: Platform::Fcm.label().to_owned(),
+            topics: Vec::new(),
+            updated_at_ms: 1,
+        };
+        assert!(job.matches_device(&device));
+        let mut other = device.clone();
+        other.account_id.clear();
+        assert!(!job.matches_device(&other));
+        other = device.clone();
+        other.token_fingerprint = fingerprint(b"token-8");
+        assert!(!job.matches_device(&other));
+        other = device;
+        other.platform = "APNS".to_owned();
+        assert!(!job.matches_device(&other));
+    }
+
+    #[test]
+    fn interrupted_job_retirement_waits_for_directory_sync() {
+        let job = test_job(7);
+        let key = job.dedupe_key.clone();
+        let mut unpublished = BTreeMap::from([(key.clone(), job)]);
+        for target_absent in [false, true] {
+            let removal = Err(AtomicRemovalError {
+                source: io::Error::other("interrupted job cleanup"),
+                target_absent,
+            });
+            assert!(PushBridge::retire_unpublished_job(&mut unpublished, &key, removal).is_err());
+            assert!(unpublished.contains_key(&key));
+        }
+        PushBridge::retire_unpublished_job(&mut unpublished, &key, Ok(())).unwrap();
+        assert!(unpublished.is_empty());
+    }
+
     #[test]
     fn delivery_dedupe_key_covers_height_and_direction() {
         let job = test_job(1);
@@ -4669,7 +5157,9 @@ mod tests {
         )
         .err()
         .expect("oversized durable queue must fail startup");
-        assert!(matches!(error, PushError::Storage(_)));
+        assert!(
+            matches!(error, PushError::Storage(message) if message.contains("push queue record count exceeds 2"))
+        );
     }
     #[tokio::test]
     async fn due_queue_dispatch_collects_only_one_bounded_batch() {
@@ -5072,6 +5562,28 @@ mod tests {
         );
     }
     #[test]
+    fn provider_cleanup_preserves_an_identical_renewal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let _guard = OverrideGuard::new(temp.path());
+        let bridge = PushBridge::new(test_bridge_config());
+        let token = "token-renewal";
+        bridge.register_device(register_request(token)).unwrap();
+        let fingerprint = fingerprint(token.as_bytes());
+        let sent = bridge.devices.get(&fingerprint).unwrap().clone();
+        // Model a same-millisecond renewal without relying on a wall clock tick.
+        let renewed = Arc::new((*sent).clone());
+        bridge.devices.insert(fingerprint.clone(), renewed.clone());
+        bridge
+            .remove_rejected_registration(&sent, |_| panic!("renewal must stay on disk"))
+            .unwrap();
+        assert!(bridge.device_path(&fingerprint).is_file());
+        assert!(Arc::ptr_eq(
+            bridge.devices.get(&fingerprint).unwrap().value(),
+            &renewed
+        ));
+    }
+
+    #[test]
     fn device_removal_failure_retains_memory_registration() {
         let temp = tempfile::tempdir().expect("tempdir");
         let _guard = OverrideGuard::new(temp.path());
@@ -5082,8 +5594,9 @@ mod tests {
             .expect("register device");
         let token_fingerprint = fingerprint(token.as_bytes());
 
+        let sent = bridge.devices.get(&token_fingerprint).unwrap().clone();
         let error = bridge
-            .remove_device_by_fingerprint_with(&token_fingerprint, |_| {
+            .remove_rejected_registration(&sent, |_| {
                 Err(AtomicRemovalError {
                     source: io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -5107,8 +5620,9 @@ mod tests {
             .expect("register device");
         let token_fingerprint = fingerprint(token.as_bytes());
 
+        let sent = bridge.devices.get(&token_fingerprint).unwrap().clone();
         let error = bridge
-            .remove_device_by_fingerprint_with(&token_fingerprint, |path| {
+            .remove_rejected_registration(&sent, |path| {
                 fs::remove_file(path).map_err(|source| AtomicRemovalError {
                     source,
                     target_absent: false,

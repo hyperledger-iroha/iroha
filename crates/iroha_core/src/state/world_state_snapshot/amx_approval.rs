@@ -277,11 +277,13 @@ mod tests {
         assert_eq!(request.reserved_bytes(), 0);
     }
     #[test]
-    fn checked_permission_comparator_retains_its_own_original_decoder_refusal() {
+    fn checked_permission_comparator_requires_only_the_reserved_decoder_control() {
+        use iroha_allocation::AllocationRefusal;
         let (chain, approval, signer) =
             crate::sumeragi::test_chain::native_amx_approval_route_fixture();
         let relay = AccountId::new(signer.public_key().clone());
-        let request = AllocationBudget::new(32 * 1024 * 1024);
+        let control = norito::core::DecodeBudgetContext::allocation_layout().size();
+        let request = AllocationBudget::new(control);
         let execution = chain.state().ivm_execution_budget();
         let world = chain.state().world.try_block(&execution).unwrap();
         let permissions = world.account_permissions().get(&relay).unwrap();
@@ -292,17 +294,36 @@ mod tests {
             0,
             64,
         ));
+        // The only physical allocation is the decoder counter. One occupied
+        // byte must preserve the request pool's exact capacity refusal.
+        let occupied = request.try_reserve_bytes(1).unwrap();
         let error = outer
             .with(|| require_exact_amx_permission(&approval, permissions, &request))
             .unwrap_err();
-        let WorldStateSnapshotError::Amx(iroha_data_model::sumeragi_amx::AmxError::Resource(cause)) =
-            error
-        else {
-            panic!("checked comparator refused without its original cause: {error}");
-        };
-        assert!(cause.local_refusal().is_some());
+        assert!(matches!(
+            error,
+            WorldStateSnapshotError::Allocation(AllocationRefusal::Capacity {
+                requested_bytes,
+                reserved_bytes: 1,
+                limit_bytes,
+                ..
+            }) if requested_bytes == control && limit_bytes == control
+        ));
+        assert_eq!(request.reserved_bytes(), 1);
+        drop(occupied);
         assert_eq!(request.reserved_bytes(), 0);
-        require_exact_amx_permission(&approval, permissions, &request).unwrap();
+
+        // With the control fully funded, the comparison uses zero scratch.
+        outer
+            .with(|| require_exact_amx_permission(&approval, permissions, &request))
+            .unwrap();
+        assert_eq!(request.reserved_bytes(), 0);
+        let mut changed = approval.clone();
+        changed.transaction_id[0] ^= 1;
+        let mismatch = outer
+            .with(|| require_exact_amx_permission(&changed, permissions, &request))
+            .unwrap_err();
+        assert!(matches!(mismatch, WorldStateSnapshotError::Invalid(_)));
         assert_eq!(request.reserved_bytes(), 0);
     }
 

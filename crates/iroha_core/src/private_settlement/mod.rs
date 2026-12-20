@@ -16,6 +16,8 @@ pub(crate) mod committee;
 /// test-only avoids creating a second node-owned coordinator path.
 #[cfg(test)]
 pub(crate) mod coordinator;
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub use global_state::registration_fixture::PreparedRegistration;
 /// Globally replicated roots, replay items, outputs, and receipts.
 pub(crate) mod global_state;
 /// Bounded operational Prepare/Commit voting and durable QC handoff.

@@ -221,6 +221,83 @@ fn opcode_inventory_names_exactly_the_admitted_opcodes() {
     assert_eq!(summary().opcodes, 58);
 }
 
+fn check_baseline_constants(source: &str) -> Result<(), String> {
+    let mut expected: Vec<_> = BASELINE_OPCODES
+        .iter()
+        .map(|entry| (entry.module.to_owned(), entry.name.to_owned(), entry.opcode))
+        .collect();
+    let (reserved, mut declared): (Vec<_>, Vec<_>) = scan::opcode_constants(source)
+        .into_iter()
+        .partition(|(module, _, _)| module == "iso20022");
+    let mut bytes: Vec<_> = reserved.into_iter().map(|(_, _, byte)| byte).collect();
+    bytes.sort_unstable();
+    ensure(bytes == (0x90..=0x9f).collect::<Vec<_>>(), || {
+        "baseline reserved range changed".to_owned()
+    })?;
+    expected.sort_unstable();
+    declared.sort_unstable();
+    ensure(declared == expected, || {
+        "baseline opcode names or values differ from the inventory".to_owned()
+    })
+}
+
+#[test]
+fn baseline_inventory_matches_admission_dispatch_and_gas() {
+    use ivm_abi::baseline::instruction::wide as baseline;
+    let source = scan::read("crates/ivm_abi/src/baseline/instruction.rs");
+    passes(check_baseline_constants(&source));
+    let missing = remove_once(&source, "pub const SETVL: u8 = 0x76;");
+    rejects(check_baseline_constants(&missing), "baseline opcode names");
+    let unknown = insert_after(&source, "pub mod crypto {", "\npub const NEW: u8 = 0x79;\n");
+    rejects(check_baseline_constants(&unknown), "baseline opcode names");
+    let reserved = remove_once(&source, "pub const MSG_CREATE: u8 = 0x90;");
+    rejects(
+        check_baseline_constants(&reserved),
+        "baseline reserved range",
+    );
+
+    let dispatch = scan::read_code("crates/ivm/src/ivm/baseline.rs");
+    let mut referenced = BTreeSet::new();
+    for module in scan::tokens_after(&dispatch, "bwide::") {
+        for name in scan::tokens_after(&dispatch, &format!("bwide::{module}::")) {
+            if module == "crypto" && name == "POSEIDON6_INPUTS" {
+                continue; // register count
+            }
+            referenced.insert((module.clone(), name));
+        }
+    }
+    let names: BTreeSet<_> = BASELINE_OPCODES
+        .iter()
+        .map(|entry| (entry.module.to_owned(), entry.name.to_owned()))
+        .collect();
+    assert_eq!(referenced, names);
+    assert_eq!(names.len(), 90);
+    assert_eq!(summary().baseline_opcodes, 90);
+    assert_eq!(summary().baseline_opcodes_complete, 0);
+    for opcode in 0..=u8::MAX {
+        let row = BASELINE_OPCODES.iter().find(|entry| entry.opcode == opcode);
+        assert_eq!(row.is_some(), baseline::is_valid_opcode(opcode));
+        let cost = crate::gas::baseline::cost_of(u32::from(opcode) << 24);
+        assert_eq!(row.is_some(), cost.is_some(), "gas for 0x{opcode:02x}");
+        if let Some(entry) = row {
+            assert_eq!(entry.coverage, CoverageStatus::Uncovered);
+            for obligation in [Obligation::Fetch, Obligation::Gas, Obligation::Faults] {
+                assert!(entry.obligations.contains(&obligation), "{}", entry.name);
+            }
+            let has = |class| entry.obligations.contains(&class);
+            assert_eq!(
+                has(Obligation::Vector),
+                matches!(opcode, 0x32..=0x33 | 0x70..=0x76 | 0x80 | 0x84..=0x85)
+            );
+            assert_eq!(has(Obligation::Precompile), matches!(opcode, 0x80..=0x8a));
+            assert_eq!(has(Obligation::Parallel), matches!(opcode, 0x77..=0x78));
+            if has(Obligation::Parallel) {
+                assert_eq!(cost, Some(0));
+            }
+        }
+    }
+}
+
 /// Compare the opcode constants declared by `source` with the inventory.
 fn check_opcode_constants(source: &str) -> Result<(), String> {
     let constants = scan::opcode_constants(source);
@@ -1000,6 +1077,7 @@ fn closed_inputs(obligations: &[InvocationObligation]) -> CompletionInputs<'_> {
         summary: InventorySummary {
             opcodes_uncovered: 0,
             opcodes_component_only: 0,
+            baseline_opcodes_complete: counts.baseline_opcodes,
             opcodes_complete: counts.opcodes,
             syscalls_complete: counts.syscalls,
             trap_kinds_complete: counts.trap_kinds,
@@ -1044,7 +1122,7 @@ fn completion_decision_isolates_every_blocker() {
         edit(&mut inputs.summary);
         inputs
     };
-    let cases: [(Blocker, CompletionInputs<'_>); 11] = [
+    let cases: [(Blocker, CompletionInputs<'_>); 12] = [
         (
             Blocker::NoRegisteredRelation,
             CompletionInputs {
@@ -1069,6 +1147,10 @@ fn completion_decision_isolates_every_blocker() {
         (
             Blocker::OpcodesIncomplete,
             with_summary(&|counts| counts.opcodes_complete -= 1),
+        ),
+        (
+            Blocker::OpcodesIncomplete,
+            with_summary(&|counts| counts.baseline_opcodes_complete -= 1),
         ),
         (
             Blocker::SyscallsIncomplete,
@@ -1137,6 +1219,87 @@ fn completion_decision_isolates_every_blocker() {
     );
     let ids: BTreeSet<_> = Blocker::ALL.iter().map(|blocker| blocker.id()).collect();
     assert_eq!(ids.len(), Blocker::COUNT);
+}
+
+#[test]
+fn completion_rejects_missing_or_substituted_inventory_rows() {
+    use CompletionBlocker as Blocker;
+
+    let mut obligations: Vec<_> = INVOCATION_OBLIGATIONS
+        .iter()
+        .map(|entry| InvocationObligation {
+            status: CoverageStatus::Complete,
+            ..*entry
+        })
+        .collect();
+    obligations.reverse();
+    let closed = closed_inputs(&obligations);
+    assert!(completion_blockers(&closed).is_empty());
+    let check = |blocker, edit: fn(&mut InventorySummary)| {
+        let mut input = closed;
+        edit(&mut input.summary);
+        assert_eq!(completion_blockers(&input), [blocker]);
+    };
+    // Dropping a row along with its completion count leaves both counts
+    // equal. A completely omitted category similarly has zero of zero.
+    check(Blocker::SyscallsIncomplete, |c| {
+        c.syscalls = 0;
+        c.syscalls_complete = 0;
+    });
+    check(Blocker::OpcodesIncomplete, |c| {
+        c.baseline_opcodes -= 1;
+        c.baseline_opcodes_complete -= 1;
+    });
+    check(Blocker::OpcodesIncomplete, |c| {
+        c.opcodes += 1;
+        c.opcodes_complete += 1;
+    });
+    check(Blocker::OpcodesIncomplete, |c| c.opcodes_component_only = 1);
+    check(Blocker::OpcodesIncomplete, |c| c.opcodes_uncovered = 1);
+    check(Blocker::TrapKindsIncomplete, |c| {
+        c.trap_kinds = 0;
+        c.trap_kinds_complete = 0;
+    });
+    check(Blocker::TrapKindsIncomplete, |c| c.vm_errors -= 1);
+    check(Blocker::FaultCodesIncomplete, |c| {
+        c.numeric_faults = 0;
+        c.numeric_faults_complete = 0;
+    });
+    check(Blocker::FaultCodesIncomplete, |c| {
+        c.pointer_abi_faults = 0;
+        c.pointer_abi_faults_complete = 0;
+    });
+    check(Blocker::OpenSemantics, |c| c.open_semantics = 1);
+    for name in ["", " \t"] {
+        assert_eq!(
+            completion_blockers(&CompletionInputs {
+                relation: Some(name),
+                ..closed
+            }),
+            [Blocker::NoRegisteredRelation]
+        );
+    }
+    let require_open = |rows: &[InvocationObligation]| {
+        assert_eq!(
+            completion_blockers(&closed_inputs(rows)),
+            [Blocker::InvocationObligationsIncomplete]
+        );
+    };
+    require_open(&[]);
+    require_open(&obligations[1..]);
+    let original = obligations[0];
+    obligations[0] = obligations[1];
+    require_open(&obligations);
+    obligations[0] = InvocationObligation {
+        id: "unknown",
+        ..original
+    };
+    require_open(&obligations);
+    obligations[0] = InvocationObligation {
+        requirement: "different rule",
+        ..original
+    };
+    require_open(&obligations);
 }
 
 /// Compare the variants of an enum declared by `source` with inventory names.
@@ -1446,6 +1609,27 @@ fn carrier_origins_keep_post_run_verdicts_and_local_refusals_out_of_execution_tr
             origins(path, "PermissionDenied"),
             vec![TrapOrigin::HostInvariant]
         );
+    }
+}
+
+#[test]
+fn argument_record_decode_local_refusal_is_never_a_preparation_trap() {
+    let file = VM_ERROR_PRODUCERS
+        .iter()
+        .find(|file| file.path == "crates/ivm_abi/src/arguments.rs")
+        .expect("argument preparation has a reviewed producer");
+    for (variant, expected) in [
+        ("DecodeDeferred", TrapOrigin::LocalDeferral),
+        ("DecodeError", TrapOrigin::PrepareRejection),
+        ("NoritoInvalid", TrapOrigin::PrepareRejection),
+    ] {
+        let origins: Vec<_> = file
+            .groups
+            .iter()
+            .filter(|group| group.variants.contains(&variant))
+            .map(|group| group.origin)
+            .collect();
+        assert_eq!(origins, [expected], "argument record {variant}");
     }
 }
 
@@ -2155,6 +2339,15 @@ fn mutated_sources_fail_every_completeness_check() {
         }),
         "crates/ivm/src/contract_return_stack.rs no longer constructs VMError::CallDepthExceeded",
     );
+    rejects(
+        with("crates/ivm_abi/src/arguments.rs", &|code| {
+            code.replace(
+                "VmDeferral::DecodeDeferred(original)",
+                "other_error(original)",
+            )
+        }),
+        "crates/ivm_abi/src/arguments.rs no longer constructs VMError::DecodeDeferred",
+    );
     passes(with("crates/ivm/src/gas.rs", &|code| {
         format!(
             "{code}\nfn is_out_of_gas(error: &crate::VMError) -> bool {{\n    matches!(error, crate::VMError::Trap(crate::error::VmTrap::OutOfGas))\n}}\n"
@@ -2624,6 +2817,8 @@ fn obligation_classes_cover_the_acceptance_terms_and_are_all_used() {
         "faults",
         "gas",
         "padding",
+        "vector",
+        "parallel",
         "precompile",
         "continuation",
         "proof_composition",
@@ -2636,6 +2831,9 @@ fn obligation_classes_cover_the_acceptance_terms_and_are_all_used() {
         );
     }
     let mut used = BTreeSet::new();
+    for entry in BASELINE_OPCODES {
+        used.extend(entry.obligations.iter().copied());
+    }
     for entry in OPCODES.iter() {
         used.extend(entry.obligations.iter().copied());
     }
@@ -2715,6 +2913,7 @@ fn rendered_inventory_matches_the_tracked_artifact() {
     for file in VM_ERROR_PRODUCERS {
         assert!(rendered.contains(file.path), "{} is rendered", file.path);
     }
+    assert_eq!(rows("baseline_opcodes"), 90);
     assert_eq!(rows("opcodes"), 58);
     assert_eq!(rows("syscalls"), syscalls::abi_syscall_list().len());
     assert_eq!(rows("host_private_syscalls"), HOST_PRIVATE_SYSCALLS.len());
@@ -2734,6 +2933,7 @@ fn rendered_inventory_matches_the_tracked_artifact() {
     let complete = norito::json::Value::from(CoverageStatus::Complete.id());
     let mut statuses = 0_usize;
     for (section, columns) in [
+        ("baseline_opcodes", &["coverage"][..]),
         ("opcodes", &["coverage"][..]),
         ("syscalls", &["coverage", "result", "trap", "statement"][..]),
         ("trap_kinds", &["coverage"][..]),
@@ -2754,7 +2954,8 @@ fn rendered_inventory_matches_the_tracked_artifact() {
     }
     assert_eq!(
         statuses,
-        58 + 4 * SYSCALLS.len()
+        90 + 58
+            + 4 * SYSCALLS.len()
             + TRAP_KINDS.len()
             + NUMERIC_FAULTS.len()
             + POINTER_ABI_FAULTS.len()

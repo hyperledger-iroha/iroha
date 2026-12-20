@@ -131,6 +131,48 @@ impl AdmissionBudget {
         })
     }
 
+    /// Only the read-only current-context route can repeat this exact refusal.
+    /// A later tip is never a substitute for the requested cut.
+    pub(in crate::client) fn context_delay(
+        &mut self,
+        response: &Response<Vec<u8>>,
+    ) -> Option<Duration> {
+        const CODE: &str = "private_settlement_context_unavailable";
+        self.deadline?;
+        if response.status() != StatusCode::SERVICE_UNAVAILABLE
+            || response.body().len() > 4096
+            || exact_single_response_header_bytes(response, "x-iroha-reject-code").ok()?
+                != CODE.as_bytes()
+            || exact_single_response_header_bytes(response, "content-type").ok()?
+                != APPLICATION_NORITO.as_bytes()
+        {
+            return None;
+        }
+        let delay = crate::error::retry_after(response.headers())?;
+        let envelope: ErrorEnvelope = norito::decode_canonical(response.body()).ok()?;
+        let mut details = envelope.details?;
+        if envelope.code != CODE
+            || details.retry_after_seconds.take() != Some(delay.as_secs())
+            || !details.is_empty()
+        {
+            return None;
+        }
+        self.take_delay(delay)
+    }
+
+    fn take_delay(&mut self, delay: Duration) -> Option<Duration> {
+        if self.retries_left == 0
+            || !(1..=5).contains(&delay.as_secs())
+            || self
+                .deadline
+                .is_some_and(|end| end.saturating_duration_since(Instant::now()) <= delay)
+        {
+            return None;
+        }
+        self.retries_left -= 1;
+        Some(delay)
+    }
+
     /// Return the exact sleep or the typed refusal. Never shorten a server delay.
     pub(in crate::client) fn delay(
         &mut self,
@@ -145,17 +187,10 @@ impl AdmissionBudget {
             | PrivateSettlementAdmissionError::AdmissionPending { retry_after } => retry_after,
             _ => None,
         };
-        if let Some(delay) = delay
-            && self.retries_left > 0
-            && (1..=5).contains(&delay.as_secs())
-            && self
-                .deadline
-                .is_none_or(|end| end.saturating_duration_since(Instant::now()) > delay)
-        {
-            self.retries_left -= 1;
-            return Ok(Some(delay));
-        }
-        Err(refusal.into())
+        delay
+            .and_then(|delay| self.take_delay(delay))
+            .map(Some)
+            .ok_or_else(|| refusal.into())
     }
 }
 

@@ -34,9 +34,9 @@ fn with_fixture(test: impl FnOnce(&mut StateTransaction<'_, '_>, &MultisigAccoun
     .unwrap();
     let account = AccountId::new_multisig(policy.clone());
     let native = MultisigAccountState::new(account.clone(), None, NonZeroU64::new(1_000).unwrap());
-    // `World::with` writes the account's controller record, the policy's only stored copy
-    // (`specs/account_id_commitment.md` section 7.3).
-    let world = World::with([], [Account::new(account).build(&owner)], []);
+    // The controller is the policy's only stored copy. The account ID commits to it.
+    let mut world = World::with([], [Account::new(account).build(&owner)], []);
+    world.record_account_controllers_for_tests([AccountController::multisig(policy.clone())]);
     let state = State::new_with_chain(
         world,
         Kura::blank_kura_for_testing(),

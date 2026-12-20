@@ -134,6 +134,14 @@ struct TestMarkerFile {
 }
 
 fn marker_record(marker: &KagemushaWalletMarkerV1, completion_digest: [u8; 32]) -> MarkerRecord {
+    marker_with_checkpoint(marker, completion_digest, [0; 32])
+}
+
+fn marker_with_checkpoint(
+    marker: &KagemushaWalletMarkerV1,
+    completion_digest: [u8; 32],
+    archive_checkpoint: [u8; 32],
+) -> MarkerRecord {
     let scheme = marker.scheme_id;
     let bytes = archive::encode(&TestMarkerFile {
         version: 1,
@@ -150,7 +158,7 @@ fn marker_record(marker: &KagemushaWalletMarkerV1, completion_digest: [u8; 32]) 
         } else {
             0
         },
-        archive_checkpoint: [0; 32],
+        archive_checkpoint,
         marker: marker.to_canonical_bytes().expect("marker"),
     })
     .expect("envelope");
@@ -556,7 +564,7 @@ pub(super) struct TestCustody {
     retained: BTreeMap<[u8; 32], Retained<KagemushaWalletCompletionRecordV1>>,
     tombstones: BTreeMap<[u8; 32], crate::kagemusha_wallet_advance_v1::KagemushaWalletTombstoneV1>,
     pending: Option<AdvanceRequest<KagemushaWalletRecoveryCapsuleV1>>,
-    pause: bool,
+    pub(super) pause: bool,
     pub(super) signatures: usize,
     unavailable: bool,
     delivery_lost: bool,
@@ -576,8 +584,34 @@ pub(super) struct TestCustody {
     pub(super) resources: crate::kagemusha_wallet_capacity_v1::KagemushaWalletRuntimeResourcesV1,
     pub(super) resource_queries: usize,
     fail_resources: bool,
+    pub(super) refuse_payment_export: bool,
 }
 impl TestCustody {
+    // Model an interrupted successor after the synthetic payout fixture's last
+    // metadata publication. No capsule owner, signer or ledger execution is involved.
+    pub(super) fn select_pending_payout_head(
+        &mut self,
+        state: KagemushaWalletMarkerStateV1,
+        move_during_read: bool,
+    ) {
+        let root = self.checkpoint.as_ref().unwrap().0;
+        let mut marker = *self.status.marker().unwrap().marker();
+        marker.state = state;
+        marker.generation += 1;
+        self.status = SlotStatus::Pending(marker_with_checkpoint(&marker, [0; 32], root));
+        self.status_replacement = move_during_read.then(|| {
+            marker.generation += 1;
+            (
+                self.status_calls + 2,
+                SlotStatus::Pending(marker_with_checkpoint(&marker, [0; 32], root)),
+            )
+        });
+    }
+
+    pub(super) fn replace_second_payout_checkpoint(&mut self, older: custody::ArchiveCheckpointV1) {
+        self.checkpoint_replacement = Some((self.checkpoint_calls + 2, older));
+    }
+
     /// Replace one existing test completion without changing its selected manifest or marker.
     pub(super) fn replace_retained(
         &mut self,
@@ -636,10 +670,17 @@ impl TestCustody {
             },
             resource_queries: 0,
             fail_resources: false,
+            refuse_payment_export: false,
         }
     }
 }
 impl Custody for TestCustody {
+    fn require_payment_authority(&mut self) -> Result<(), ProviderError> {
+        if self.refuse_payment_export {
+            return Err(ProviderError::UNQUALIFIED_PAYMENT);
+        }
+        Ok(())
+    }
     fn runtime_resources(
         &mut self,
     ) -> Result<crate::kagemusha_wallet_capacity_v1::KagemushaWalletRuntimeResourcesV1, ProviderError>
@@ -823,7 +864,12 @@ impl Custody for TestCustody {
             let mut marker = self.enrollment;
             marker.generation = capsule.body().statement.sequence * 2 + 1;
             marker.state = capsule.head_marker_state();
-            self.status = SlotStatus::Pending(marker_record(&marker, [0; 32]));
+            // Selection inherits the prior authenticated archive just like the native provider.
+            self.status = SlotStatus::Pending(marker_with_checkpoint(
+                &marker,
+                [0; 32],
+                self.checkpoint.as_ref().map_or([0; 32], |(root, _)| *root),
+            ));
             return Ok(AdvanceOutcome::Pending {
                 operation_id: request.operation_id,
             });
@@ -963,6 +1009,7 @@ mod bound_delivery;
 mod credit_projection;
 #[path = "lifecycle/tests.rs"]
 mod lifecycle;
+pub(super) use lifecycle::folded_send_policy;
 #[path = "transition_custody/tests.rs"]
 mod transition_custody_tests;
 impl NativeProofs for TestProofs {
@@ -2384,6 +2431,16 @@ fn earned_fee_payment_has_independent_exact_custody_and_missing_copy_is_not_paid
     }
     w.retain_fee_claim(&mut manifest, &step).unwrap();
     w.publish_manifest(old, &manifest).unwrap();
+    w.custody.refuse_payment_export = true;
+    assert!(matches!(
+        w.fee_claim(digests.credit_id),
+        Err(Error::Provider(ProviderError::Invalid {
+            field: "offline Payment requires irreversible custody"
+        }))
+    ));
+    w.require_fee_claim(&manifest, digests.credit_id, &bytes)
+        .unwrap();
+    w.custody.refuse_payment_export = false;
     assert_eq!(
         w.fee_claim(digests.credit_id)
             .unwrap()
@@ -2612,6 +2669,39 @@ fn send_collection_requires_latest_pending_root_absence_and_keeps_unpaid_fee() {
         w.retry(&send.capsule.body().operation_id).unwrap(),
         Some(Completion::Complete(payment.clone()))
     );
+    // The model has now lost its publication premise. The historical Send stays
+    // privately available for accounting but neither retry nor export may expose it.
+    w.custody.refuse_payment_export = true;
+    let signatures = w.custody.signatures;
+    assert!(matches!(
+        w.retry(&send.capsule.body().operation_id),
+        Err(Error::Provider(ProviderError::Invalid {
+            field: "offline Payment requires irreversible custody"
+        }))
+    ));
+    let step = w.checked_step(send.capsule.custody_digest()).unwrap();
+    assert!(matches!(
+        w.require_released_output(&step),
+        Err(Error::Provider(ProviderError::Invalid {
+            field: "offline Payment requires irreversible custody"
+        }))
+    ));
+    assert!(matches!(
+        w.released_steps(),
+        Err(Error::Provider(ProviderError::Invalid {
+            field: "offline Payment requires irreversible custody"
+        }))
+    ));
+    let operation = send.capsule.body().operation_id;
+    let Lookup::Retained(retained) = w.custody.lookup(&operation).unwrap() else {
+        panic!("retained Send")
+    };
+    assert_eq!(
+        w.verify_retained_output(&operation, &retained).unwrap(),
+        KagemushaWalletOperationKindV1::Send
+    );
+    assert_eq!(w.custody.signatures, signatures);
+    w.custody.refuse_payment_export = false;
     // The explicit test proof provider now reports a later verified root without this credit.
     // Real production proofs must establish the ArchiveSent effect; the coordinator independently
     // checks its exact nonmembership root and does not infer removal from an operation name.

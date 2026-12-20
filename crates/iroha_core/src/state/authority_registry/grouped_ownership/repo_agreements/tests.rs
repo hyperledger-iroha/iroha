@@ -171,7 +171,7 @@ fn absent_custodians_cannot_have_foreign_or_deleted_source_membership() {
 
 #[test]
 fn local_work_counts_custodianless_sources_and_absent_undo_rows() {
-    for (custodian, exact, absent_work) in [(false, 804, 140), (true, 1204, 168)] {
+    for (custodian, exact, absent_work) in [(false, 1_060, 140), (true, 1_588, 168)] {
         let world = fixture(custodian);
         assert_eq!(check(&world, exact), Ok(()));
         assert_eq!(

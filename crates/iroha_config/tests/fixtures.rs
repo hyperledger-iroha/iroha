@@ -2894,7 +2894,7 @@ fn nexus_stake_index_pool_is_finite_and_admits_one_share_group_and_account_keys(
         };
         let actual = nexus
             .parse(&mut emitter)
-            .expect("one share, group and three Ed25519 key copies fit");
+            .expect("one self-bonded share and its group fit with all quantity charges");
         emitter.into_result().expect("valid finite index pool");
         assert_eq!(actual.storage.consensus_stake_index_bytes, bytes);
     }
@@ -2909,7 +2909,7 @@ fn nexus_stake_index_pool_is_finite_and_admits_one_share_group_and_account_keys(
     assert!(nexus.parse(&mut emitter).is_none());
     let error = emitter
         .into_result()
-        .expect_err("partial nested-and-flat backing must fail");
+        .expect_err("one byte below the stake-index minimum must fail");
     let expected =
         format!("nexus.storage.consensus_stake_index_bytes must be at least {minimum} bytes");
     assert_contains!(strip_ansi_codes(&format!("{error:?}")), expected.as_str());

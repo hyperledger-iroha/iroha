@@ -28,9 +28,12 @@ fn retiring() -> Wallet {
     w.scheduler().set_activity(true, false);
     w.fold_once().unwrap();
     w.fold_once().unwrap();
-    let step = w.released_steps().unwrap().remove(0);
+    retire_folded(w, boot)
+}
+fn retire_folded(mut w: Wallet, previous: FrozenTransition) -> Wallet {
+    let step = w.released_steps().unwrap().pop().unwrap();
     let fold = w.read_fold(&step).unwrap().unwrap();
-    let mut next = frozen(Some(&boot), KagemushaWalletEffectV1::Retiring);
+    let mut next = frozen(Some(&previous), KagemushaWalletEffectV1::Retiring);
     let mut c = next.capsule.body().clone();
     c.predecessor_lineage = KagemushaWalletLineageSlotV1::Present {
         lineage: fold.record.lineage.clone(),
@@ -89,6 +92,9 @@ fn closure_uses_released_retiring_source_and_rejects_active_or_rebound_originals
     );
     let mut w = retiring();
     let plan = w.close_loads_plan([1; 32]).unwrap();
+    w.custody.refuse_payment_export = true;
+    plan.require_publication(&mut w.custody).unwrap();
+    w.custody.refuse_payment_export = false;
     let (_, manifest) = w.manifest().unwrap();
     assert_eq!(plan.capsule, manifest.capsule);
     assert_eq!(plan.package.statement.sequence, manifest.indexed.unwrap());
@@ -290,4 +296,169 @@ fn close_loads_read_refusal_preserves_nonce_and_exact_publication_retry() {
     assert_eq!(selected.nonce, plan.nonce);
     assert_eq!(w.retained_close_loads(&selected).unwrap(), Some(exact));
     assert_eq!(w.custody.signatures, signatures);
+}
+
+fn retiring_send() -> (Wallet, FrozenTransition) {
+    let (w, policy) = crate::kagemusha_wallet_state_v1::tests::folded_send_policy();
+    let mut w = retire_folded(w, policy);
+    while !matches!(w.fold_once().unwrap(), FoldStatus::CaughtUp) {}
+    let (_, manifest) = w.manifest().unwrap();
+    let prior = w
+        .indexed_step(&manifest, manifest.indexed.unwrap())
+        .unwrap();
+    let fold = w.read_fold(&prior).unwrap().unwrap();
+    let payment: KagemushaWalletPaymentV1 =
+        crate::kagemusha_wallet_state_v1::tests::fixture("KagemushaWalletPaymentV1");
+    let mut send = frozen(
+        Some(&prior.ordinary_parts().0),
+        payment.send.statement.effect,
+    );
+    let mut body = send.capsule.body().clone();
+    body.predecessor_lineage = KagemushaWalletLineageSlotV1::Present {
+        lineage: fold.record.lineage.clone(),
+    };
+    body.statement.lifecycle = KagemushaWalletLifecycleV1::Retiring;
+    body.successor_state.core.lifecycle = KagemushaWalletLifecycleV1::Retiring;
+    body.statement.lineage_burned_total = fold.record.lineage.public.burned_total;
+    body.statement.lineage_pending_outgoing_root = fold.record.lineage.public.pending_outgoing_root;
+    body.successor_state.core.burned_total = body.statement.lineage_burned_total;
+    rebind(&mut send, body);
+    (w, send)
+}
+
+#[test]
+fn pending_closure_replays_only_signed_non_send_original_and_preserves_selection() {
+    let (mut w, send) = retiring_send();
+    let plan = w.close_loads_plan([1; 32]).unwrap();
+    let bytes = output(&plan);
+    w.finish_close_loads(&plan, &bytes).unwrap();
+    let held = w.close_loads_plan([1; 32]).unwrap().output.unwrap();
+    let older = w.custody.checkpoint.clone();
+    w.close_loads_plan([2; 32]).unwrap();
+    assert!(matches!(
+        w.replay_pending_close_loads([1; 32], |_, _| unreachable!()),
+        Err(Error::OperationConflict)
+    ));
+    w.custody.pause = true;
+    commit_preserving_source(&mut w, send);
+    w.custody.refuse_payment_export = true;
+    let mut w = Coordinator::new(w.custody, w.archive, w.proofs, w.scheme_id, w.wallet_id).unwrap();
+    let status = w.status().unwrap();
+    assert!(matches!(status, SlotStatus::Pending(_)));
+    let root = w.manifest().unwrap().0;
+    let archive = w.archive.records.lock().unwrap().clone();
+    let publications = w.custody.publication_calls;
+    let signatures = w.custody.signatures;
+    for _ in 0..2 {
+        assert_eq!(
+            w.replay_pending_close_loads([1; 32], |_, selected| {
+                assert_eq!(selected.nonce, plan.nonce);
+                assert_eq!(selected.request_id, plan.request_id);
+                Ok(())
+            })
+            .unwrap(),
+            bytes
+        );
+    }
+    for id in [[2; 32], [3; 32]] {
+        assert!(matches!(
+            w.replay_pending_close_loads(id, |_, _| unreachable!()),
+            Err(Error::Pending)
+        ));
+    }
+    assert!(matches!(
+        w.replay_pending_close_loads([1; 32], |_, _| Err(Error::Proof("test"))),
+        Err(Error::Proof("test"))
+    ));
+    w.custody
+        .replace_second_payout_checkpoint(older.clone().unwrap());
+    assert!(matches!(
+        w.replay_pending_close_loads([1; 32], |_, _| Err(Error::Pending)),
+        Err(Error::Pending)
+    ));
+    w.custody
+        .replace_second_payout_checkpoint(older.clone().unwrap());
+    assert!(matches!(
+        w.replay_pending_close_loads([1; 32], |_, _| Err(Error::Proof("test"))),
+        Err(Error::WitnessLost("CloseLoads pending source changed"))
+    ));
+    // An older valid checkpoint containing the same signed bytes is still the wrong source.
+    let current = std::mem::replace(&mut w.custody.checkpoint, older);
+    assert!(matches!(
+        w.replay_pending_close_loads([1; 32], |_, _| unreachable!()),
+        Err(Error::WitnessLost("CloseLoads pending checkpoint"))
+    ));
+    w.custody.checkpoint = current;
+    assert_eq!(*w.archive.records.lock().unwrap(), archive);
+    w.archive.remove(ArchiveKey::Object(held)).unwrap();
+    assert!(matches!(
+        w.replay_pending_close_loads([1; 32], |_, _| unreachable!()),
+        Err(Error::WitnessLost(_))
+    ));
+    assert_eq!(w.status().unwrap(), status);
+    assert_eq!(w.manifest().unwrap().0, root);
+    assert_eq!(w.custody.publication_calls, publications);
+    assert_eq!(w.custody.signatures, signatures);
+}
+
+#[test]
+fn pending_closure_refuses_a_rebound_predecessor_even_at_the_same_checkpoint() {
+    let (mut w, send) = retiring_send();
+    let plan = w.close_loads_plan([1; 32]).unwrap();
+    w.finish_close_loads(&plan, &output(&plan)).unwrap();
+    let mut changed = send.capsule.head_marker_state();
+    let KagemushaWalletMarkerStateV1::Head {
+        predecessor_capsule_digest,
+        ..
+    } = &mut changed
+    else {
+        panic!("pending head")
+    };
+    predecessor_capsule_digest[0] ^= 1;
+    w.custody.select_pending_payout_head(changed, false);
+    let root = w.custody.checkpoint.clone();
+    let publications = w.custody.publication_calls;
+    let signatures = w.custody.signatures;
+    assert!(matches!(
+        w.replay_pending_close_loads(plan.request_id, |_, _| Ok(())),
+        Err(Error::WitnessLost("CloseLoads pending checkpoint"))
+    ));
+    assert_eq!(w.custody.checkpoint, root);
+    assert_eq!(w.custody.publication_calls, publications);
+    assert_eq!(w.custody.signatures, signatures);
+}
+
+#[test]
+fn closure_refusal_preserves_request_identity_and_prior_send_plan() {
+    let (mut w, send) = retiring_send();
+    commit_preserving_source(&mut w, send);
+
+    // A closure selected before the authority loss must remain intact but private.
+    let selected = w.close_loads_plan([1; 32]).unwrap();
+    let bytes = output(&selected);
+    w.finish_close_loads(&selected, &bytes).unwrap();
+    let (root, manifest) = w.manifest().unwrap();
+    let publications = w.custody.publication_calls;
+    w.custody.refuse_payment_export = true;
+    for id in [[2; 32], [1; 32]] {
+        assert!(matches!(
+            w.close_loads_plan(id),
+            Err(Error::Provider(ProviderError::Invalid {
+                field: "offline Payment requires irreversible custody"
+            }))
+        ));
+        assert_eq!(w.manifest().unwrap().0, root);
+        assert_eq!(w.custody.publication_calls, publications);
+    }
+    assert!(
+        manifest
+            .close_loads
+            .get(&mut w.archive, &[2; 32])
+            .unwrap()
+            .is_none()
+    );
+    w.custody.refuse_payment_export = false;
+    let held = w.close_loads_plan([1; 32]).unwrap();
+    assert_eq!(held.nonce, selected.nonce);
+    assert_eq!(w.retained_close_loads(&held).unwrap(), Some(bytes));
 }

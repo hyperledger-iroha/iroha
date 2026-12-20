@@ -86,6 +86,7 @@ inductive NativeCheck where
   | contentInventory
   | sorafsNewlyEnabled
   | sorafsInventory
+  | redemptionTransition
   | spartanCutover
   | spartanTransition
   | parliament
@@ -106,6 +107,7 @@ def nativePass (n : NativeCheck → Bool) : Bool :=
   (n .rowBefore || !n .rowAfter || n .rowInventory) &&
   (n .contentBefore || !n .contentAfter || n .contentInventory) &&
   (!n .sorafsNewlyEnabled || n .sorafsInventory) &&
+  n .redemptionTransition &&
   (n .spartanCutover && n .spartanTransition) &&
   n .parliament &&
   n .consent &&

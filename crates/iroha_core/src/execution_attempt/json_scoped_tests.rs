@@ -400,6 +400,23 @@ fn short_json_frame_declaring_a_length_above_the_archive_cap_is_a_verdict() {
     }
 }
 
+#[test]
+fn i105_resource_limit_defers_at_both_canonical_readers() {
+    use super::{account_address_refusal, i105_address_refusal};
+    use iroha_data_model::account::address::AccountAddressError;
+    let limit = || AccountAddressError::DecodeResourceLimit;
+    assert!(account_address_refusal(limit()).is_none());
+    let expected = ExecutionDeferral::ActiveMemoryCapacity;
+    assert_eq!(i105_address_refusal(limit()).unwrap().reason(), expected);
+    assert_eq!(
+        crate::queue::account_pattern_refusal(limit())
+            .unwrap_err()
+            .reason(),
+        expected
+    );
+    assert!(i105_address_refusal(AccountAddressError::ChecksumMismatch).is_none());
+}
+
 // B10 (review F7): account-address refusals use the one rule. The allocator now defers as
 // `AllocationUnavailable` (it was `ActiveMemoryCapacity`), a live scope's limit as
 // `ActiveMemoryCapacity`, and checked overflow or a retired limit is no deferral.

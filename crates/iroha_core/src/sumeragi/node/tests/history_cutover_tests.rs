@@ -337,6 +337,140 @@ fn current_genesis_history_replays_from_reopened_stores_to_the_identical_state()
     }
 }
 
+/// Check the executed input and its actual charge, including the committed result family.
+fn payment_fee(
+    block: &crate::sumeragi::certified_chain::CommittedBlock,
+    payment: &HashOf<TransactionEntrypoint>,
+) -> Quantity {
+    let body = block.block();
+    assert_eq!(body.network_entrypoint_count(), 1);
+    let input = body.network_entrypoint_at(0).expect("submitted payment");
+    assert_eq!(input.hash(), *payment);
+    let anchor = block
+        .entry_anchor(payment)
+        .expect("certified execution anchor");
+    assert!(
+        body.network_execution_proof(payment)
+            .expect("entry proof")
+            .verify(&anchor)
+    );
+    let (position, output) = body
+        .network_execution_output_at(0)
+        .expect("joined network output");
+    assert_eq!(
+        block.output_anchor(position).unwrap().output_index(),
+        position
+    );
+    assert!(output.result().is_ok(), "the payment executed successfully");
+    let fee = output.result().nexus_fee_receipt().expect("paid admission");
+    fee.validate_for_network_input(input, block.height())
+        .expect("the actual burn binds this signed input, schedule, height and fee limit");
+    assert_eq!(
+        fee.fee_asset_id,
+        defaults::nexus::fees::genesis_policy().fee_asset_id
+    );
+    fee.fee_amount.clone()
+}
+
+/// Verify every local certificate from its own on-disk genesis. Compare only the
+/// decision and execution across peers. Each exact quorum has local signer bytes.
+fn assert_keyed_payment_prefixes(
+    chain: &NodeTestChain,
+    disks: &[Disk],
+    payments: &[HashOf<TransactionEntrypoint>; 4],
+) {
+    use crate::sumeragi::certified_chain::{CertifiedPrefix, CommittedBlock, QcVerification};
+    assert_eq!(disks.len(), 4);
+    let mut reference = Vec::<CommittedBlock>::new();
+    for (seat, disk) in disks.iter().enumerate() {
+        let frames = persisted_frames(&disk.kura, payments.len() + 1);
+        assert_canonical_frames(&frames);
+        let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
+        let read = |index: usize| {
+            let block = decode_framed_signed_block(&frames[index]).expect("persisted block");
+            SharedSignedBlock::try_new(block, &budget).expect("test inspection budget")
+        };
+        let mut prefix = CertifiedPrefix::new(
+            &chain.chain_id,
+            NetworkId::from_genesis_hash(chain.genesis.hash()),
+            read(0),
+        )
+        .expect("pinned signed genesis");
+        let mut verified = Vec::with_capacity(frames.len());
+        for (index, payment) in payments.iter().enumerate() {
+            let (block, genesis) = prefix
+                .push(read(index + 1))
+                .expect("verify this peer's exact next quorum, execution and signed availability")
+                .into_parts();
+            if index == 0 {
+                let anchor = genesis.expect("H2 authenticates the signed genesis execution");
+                assert_eq!(anchor.successor(), block.core_hash());
+                assert_eq!(anchor.committed().block_hash(), chain.genesis.hash());
+                verified.push(anchor.into_committed());
+            } else {
+                assert!(genesis.is_none());
+            }
+            assert_eq!(block.verification(), QcVerification::Verified);
+            let qc = block.commit_qc().expect("verified CommitQC");
+            assert_eq!(qc.block_hash, block.core_hash());
+            assert_eq!(qc.result, block.result());
+            let roster = &block.commitment().schedule.current.committee;
+            assert_eq!(roster.len(), 4);
+            assert!(qc.signers.is_well_formed(roster.len()));
+            assert_eq!(qc.signers.count_ones(), 3);
+            if block.height() == 4 {
+                let position = |seat: usize| {
+                    let index = roster
+                        .iter()
+                        .position(|member| {
+                            member.validator.public_key() == chain.keys[seat].public_key()
+                        })
+                        .expect("original validator in the authenticated H4 roster");
+                    u32::try_from(index).unwrap()
+                };
+                assert!(!qc.signers.get(position(2)), "stopped voter is absent");
+                assert!(
+                    qc.signers.get(position(3)),
+                    "restored voter actually signed"
+                );
+            }
+            assert!(!payment_fee(&block, payment).is_zero());
+            verified.push(block.into_committed());
+        }
+        if seat == 0 {
+            reference = verified;
+            continue;
+        }
+        assert_eq!(verified.len(), reference.len());
+        for (local, first) in verified.iter().zip(&reference) {
+            assert_eq!(local.height(), first.height());
+            assert_eq!(local.block_hash(), first.block_hash());
+            assert_eq!(local.id(), first.id());
+            assert_eq!(local.result(), first.result());
+            assert_eq!(
+                local
+                    .block()
+                    .commit_certificate()
+                    .unwrap()
+                    .result_preimage(),
+                first
+                    .block()
+                    .commit_certificate()
+                    .unwrap()
+                    .result_preimage()
+            );
+            assert_eq!(
+                local.block().external_entrypoints_slice(),
+                first.block().external_entrypoints_slice()
+            );
+            assert_eq!(
+                local.block().execution_outputs(),
+                first.block().execution_outputs()
+            );
+        }
+    }
+}
+
 /// A local copy of a stopped seat's Kura carries the certified successor. Safety
 /// records and the installation log stay in their original directory across restart.
 #[test]
@@ -385,28 +519,27 @@ fn four_seat_keyed_restart_rejoins_and_extends_the_certified_state() {
 
         let asset = iroha_config::parameters::defaults::nexus::fees::genesis_policy().fee_asset_id;
         let recipient = AssetId::new(asset.clone(), second_shard_account());
-        let balance = |validator: &Validator| {
-            validator
-                .state
-                .view()
-                .world()
-                .assets()
-                .get(&recipient)
-                .expect("the recipient owns the genesis asset")
-                .as_ref()
-                .clone()
+        let payer = AssetId::new(asset.clone(), ALICE_ID.clone());
+        let balances = |validator: &Validator| {
+            let view = validator.state.view();
+            let world = view.world();
+            let balance = |id: &AssetId| world.assets().get(id).unwrap().as_ref().clone();
+            (
+                balance(&payer),
+                balance(&recipient),
+                world
+                    .asset_definition(&asset)
+                    .unwrap()
+                    .total_quantity()
+                    .clone(),
+            )
         };
-        let expected = balance(&validators[0]).checked_add(&amount.into()).unwrap();
+        let (debit, credit, supply) = balances(&validators[0]);
         let hash = submit_instruction(
             &chain,
             validators,
             &ALICE_KEYPAIR,
-            Transfer::asset_quantity(
-                AssetId::new(asset, ALICE_ID.clone()),
-                amount,
-                second_shard_account(),
-            )
-            .into(),
+            Transfer::asset_quantity(payer.clone(), amount, second_shard_account()).into(),
         );
         wait_until(
             validators,
@@ -414,11 +547,28 @@ fn four_seat_keyed_restart_rejoins_and_extends_the_certified_state() {
             "all online seats apply the transfer",
             || committed_everywhere(validators, hash),
         );
+        let fee = {
+            let view = validators[0].state.view();
+            let block = CertifiedChain::new(&view)
+                .unwrap()
+                .certified(u64::try_from(view.height()).unwrap())
+                .unwrap();
+            payment_fee(&block, &hash)
+        };
+        let expected = (
+            debit
+                .checked_sub(&amount.into())
+                .unwrap()
+                .checked_sub(&fee)
+                .unwrap(),
+            credit.checked_add(&amount.into()).unwrap(),
+            supply.checked_sub(&fee).unwrap(),
+        );
         for validator in validators {
             assert_eq!(
-                balance(validator),
+                balances(validator),
                 expected,
-                "the recipient received the transfer"
+                "one debit, credit and fee burn"
             );
         }
         hash
@@ -465,6 +615,7 @@ fn four_seat_keyed_restart_rejoins_and_extends_the_certified_state() {
         shutdown(vec![validators.remove(index)]);
     };
     let restore = |index: usize, disk: &mut Disk| {
+        let previous = persisted_frames(&disk.kura, disk.kura.blocks_count());
         disk.kura = replay_check::copy_store(
             &disk.kura,
             &store_config(&disk.kura.store_root()),
@@ -478,7 +629,13 @@ fn four_seat_keyed_restart_rejoins_and_extends_the_certified_state() {
         // Match the node fixture's original process configuration before checking the claim.
         state.configure_test_runtime_defaults();
         assert_eq!(state.committed_height(), 2);
-        connect(index, disk, Arc::from(state), false)
+        let validator = connect(index, disk, Arc::from(state), false);
+        assert_eq!(
+            persisted_frames(&disk.kura, previous.len()),
+            previous,
+            "restarting seat {index} must preserve its own exact certified frames"
+        );
+        validator
     };
     disconnect(&mut validators, 3);
     assert!(matches!(
@@ -524,7 +681,7 @@ fn four_seat_keyed_restart_rejoins_and_extends_the_certified_state() {
             assert!(validator.state.has_committed_entrypoint(payment));
         }
     }
-    pay(&validators, 4);
+    let final_payment = pay(&validators, 4);
     let final_root = root(&validators[0]);
     for validator in &validators {
         assert_eq!(parent_root(validator, 5), quorum_root);
@@ -532,6 +689,16 @@ fn four_seat_keyed_restart_rejoins_and_extends_the_certified_state() {
     }
     shutdown(validators);
     assert_same_certified_blocks(&disks, 5);
+    assert_keyed_payment_prefixes(
+        &chain,
+        &disks,
+        &[
+            snapshot_payment,
+            original_payment,
+            quorum_payment,
+            final_payment,
+        ],
+    );
 }
 
 /// A deliberately incompatible first-release change is a new genesis, hence a new history. A

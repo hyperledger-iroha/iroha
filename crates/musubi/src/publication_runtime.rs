@@ -2695,7 +2695,9 @@ private_key = "{}"
         let fixture = rebase_fixture();
         let operation_id = fixture.request.operation_id();
         let expected_location_revision = fixture.page.archive.location_revision;
-        let mut attestation = coordinator_provider_attestations(&fixture)[0].clone();
+        let mut payload = coordinator_provider_attestations(&fixture)[0]
+            .payload
+            .clone();
         let mut signers = (0..MUSUBI_MAX_PUBLICATION_ATTESTATION_APPROVALS_V1)
             .map(|index| {
                 let seed = u8::try_from(index)
@@ -2716,24 +2718,33 @@ private_key = "{}"
             .collect::<Vec<_>>();
         let threshold = u16::try_from(MUSUBI_MAX_PUBLICATION_ATTESTATION_APPROVALS_V1)
             .expect("approval maximum fits u16");
-        let completion_signer = iroha_data_model::account::AccountId::new_multisig(
-            MultisigPolicy::new(threshold, members).expect("maximum approval-set policy"),
-        );
-        attestation.payload.binding.completed_by = completion_signer.clone();
-        attestation
-            .payload
-            .binding
-            .completion_authority
-            .completion_signer = completion_signer;
-        let signing_hash = attestation.payload.signing_hash();
-        attestation.approvals = signers
+        let policy = MultisigPolicy::new(threshold, members).expect("maximum approval-set policy");
+        let completion_signer = iroha_data_model::account::AccountId::new_multisig(policy.clone());
+        payload.binding.completed_by = completion_signer.clone();
+        payload.binding.completion_authority.completion_signer = completion_signer;
+        let signing_hash = payload.signing_hash();
+        let approvals = signers
             .iter()
             .map(|signer| MusubiProviderBundleVerificationApprovalV1 {
                 public_key: signer.public_key().clone(),
                 signature: SignatureOf::try_from_hash(signer.private_key(), signing_hash)
                     .expect("maximum approval-set signature"),
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let missing_policy = MusubiProviderBundleVerificationAttestationV1::new(
+            payload.clone(),
+            approvals.clone(),
+            None,
+        );
+        assert_eq!(
+            missing_policy
+                .verify(&payload.binding)
+                .expect_err("approval keys alone do not establish the signer's policy")
+                .reason(),
+            "Musubi approval policy does not bind the account"
+        );
+        let attestation =
+            MusubiProviderBundleVerificationAttestationV1::new(payload, approvals, Some(policy));
         attestation
             .verify(&attestation.payload.binding)
             .expect("maximum approval-set attestation");

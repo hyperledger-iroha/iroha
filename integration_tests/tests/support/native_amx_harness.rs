@@ -7,7 +7,11 @@
 //! not qualify scoped State proofs, and exact debit consent remains separately owner-issued.
 
 use eyre::{Result, ensure, eyre};
-use iroha::client::AccountTransactionDraft;
+use iroha::client::{
+    AccountTransactionDraft, canonical_network_request_signature_message,
+    canonical_request_account_header_value, canonical_request_public_key_header_value,
+    canonical_request_signature_header_value, canonical_request_timestamp_header_value,
+};
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
     account::{Account, AccountId},
@@ -24,7 +28,8 @@ use iroha_data_model::{
         AmxTransferLegV1,
     },
     sumeragi_finality::{
-        SignedGenesisPinsV1, SumeragiFinalityVerifier, authenticate_signed_genesis_v1,
+        SignedGenesisPinsV1, SumeragiFinalityVerifier, VerifiedSumeragiBlock,
+        authenticate_signed_genesis_v1,
     },
     transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent, TransactionEntrypoint},
 };
@@ -75,6 +80,104 @@ pub fn now_ms() -> Result<u64> {
         .duration_since(UNIX_EPOCH)?
         .as_millis()
         .try_into()?)
+}
+
+// These two raw reads need the complete World response. Keep their single-key
+// signature headers together, independently of the root's listener credential.
+fn signed_read_headers(
+    network: &iroha_data_model::NetworkId,
+    signer: &KeyPair,
+    method: &reqwest::Method,
+    url: &reqwest::Url,
+    body: &[u8],
+    timestamp_ms: u64,
+    nonce: &str,
+) -> Result<reqwest::header::HeaderMap> {
+    let message = canonical_network_request_signature_message(
+        network,
+        method,
+        url,
+        body,
+        timestamp_ms,
+        nonce,
+    )?;
+    let signature = iroha_crypto::Signature::try_new(signer.private_key(), &message)?;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "x-iroha-account",
+        canonical_request_account_header_value(&account(signer))?.parse()?,
+    );
+    headers.insert(
+        "x-iroha-public-key",
+        canonical_request_public_key_header_value(signer.public_key())?.parse()?,
+    );
+    headers.insert(
+        "x-iroha-signature",
+        canonical_request_signature_header_value(&signature)?.parse()?,
+    );
+    headers.insert(
+        "x-iroha-timestamp-ms",
+        canonical_request_timestamp_header_value(timestamp_ms)?.parse()?,
+    );
+    headers.insert("x-iroha-nonce", nonce.parse()?);
+    Ok(headers)
+}
+
+#[test]
+fn approval_and_fee_reads_bind_all_headers_to_their_own_signer() -> Result<()> {
+    use iroha_crypto::{Hash, HashOf, Signature};
+    let network = iroha_data_model::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(
+        Hash::new(b"AMX bank signing fixture"),
+    ));
+    let timestamp = 1_800_000_000_000;
+    let fee_path = format!(
+        "{}{}",
+        iroha_torii_shared::resource_names_state::NATIVE_RESOURCE_NAMES_STATE_ROUTE_PREFIX_V1,
+        hex::encode(Sha256::digest(b"amx-fee-audit-2")),
+    );
+    let reads = [
+        (
+            relay(1),
+            reqwest::Method::POST,
+            "/v1/amx/debit-approval/2",
+            b"approval".as_slice(),
+            "amx-bank-cut-1",
+        ),
+        (
+            genesis_key(1),
+            reqwest::Method::GET,
+            fee_path.as_str(),
+            b"".as_slice(),
+            "amx-fee-audit-2",
+        ),
+    ];
+    for (key, method, path, body, nonce) in reads {
+        let url = reqwest::Url::parse(&format!("http://127.0.0.1{path}"))?;
+        let headers = signed_read_headers(&network, &key, &method, &url, body, timestamp, nonce)?;
+        let message = canonical_network_request_signature_message(
+            &network, &method, &url, body, timestamp, nonce,
+        )?;
+        let signature = Signature::try_new(key.private_key(), &message)?;
+        assert_eq!(headers.len(), 5);
+        assert_eq!(
+            headers["x-iroha-account"].to_str()?,
+            canonical_request_account_header_value(&account(&key))?
+        );
+        assert_eq!(
+            headers["x-iroha-public-key"].to_str()?,
+            canonical_request_public_key_header_value(key.public_key())?
+        );
+        assert_eq!(
+            headers["x-iroha-signature"].to_str()?,
+            canonical_request_signature_header_value(&signature)?
+        );
+        assert_eq!(
+            headers["x-iroha-timestamp-ms"].to_str()?,
+            timestamp.to_string()
+        );
+        assert_eq!(headers["x-iroha-nonce"].to_str()?, nonce);
+    }
+    Ok(())
 }
 
 pub fn submit(
@@ -187,6 +290,183 @@ pub fn authenticated_parent_sources(
     let genesis = parent_genesis.block().encode_wire()?;
     let successor = parent_successor.block().encode_wire()?;
     Ok((genesis, successor))
+}
+
+// Observer publishes a decision only after verifying a successful Settle for this
+// transaction. An opposite decision is final, even if the balance read is pending.
+fn settlement_decision_ready(
+    bank: usize,
+    expected: AmxOutcomeV1,
+    observed: Option<AmxOutcomeV1>,
+) -> Result<bool> {
+    let Some(actual) = observed else {
+        return Ok(false);
+    };
+    ensure!(
+        actual == expected,
+        "bank {bank} verified {actual:?}, expected {expected:?}"
+    );
+    Ok(true)
+}
+
+#[test]
+fn settlement_decision_waits_only_while_pending() -> Result<()> {
+    use AmxOutcomeV1::{Abort, Commit};
+
+    for (bank, (expected, opposite)) in [(Commit, Abort), (Abort, Commit)].into_iter().enumerate() {
+        assert!(!settlement_decision_ready(bank, expected, None)?);
+        assert!(settlement_decision_ready(bank, expected, Some(expected))?);
+        let error = settlement_decision_ready(bank, expected, Some(opposite))
+            .expect_err("an authenticated opposite settlement must fail immediately");
+        assert_eq!(
+            error.to_string(),
+            format!("bank {bank} verified {opposite:?}, expected {expected:?}")
+        );
+    }
+    Ok(())
+}
+
+// A Decision carries the outcome but no vote list. Count only the first successful
+// relay per participant in the independently verified Global prefix. Duplicates
+// (including a successful replay after decision) cannot add a vote.
+#[derive(Default)]
+pub(crate) struct CarrierProgress {
+    prepared: usize,
+    settled: usize,
+    rejected: usize,
+    votes: std::collections::BTreeMap<DataSpaceId, bool>,
+    expired_at: Option<(u64, u64)>,
+}
+
+impl CarrierProgress {
+    pub(crate) fn observe(
+        &mut self,
+        root: &Root,
+        tx: [u8; 32],
+        block: &VerifiedSumeragiBlock,
+    ) -> Result<()> {
+        use iroha_data_model::{
+            isi::sumeragi_amx::{ExpireAmxV1, PrepareAmxV1, RelayAmxPreparedV1},
+            sumeragi_amx::{AmxRecordV1, AmxVoteV1},
+            transaction::Executable,
+        };
+        for (index, entry) in block.block().network_entrypoints().enumerate() {
+            let TransactionEntrypoint::External(signed) = entry else {
+                continue;
+            };
+            let Executable::Instructions(instructions) = signed.instructions() else {
+                continue;
+            };
+            for instruction in instructions {
+                let vote = instruction
+                    .as_any()
+                    .downcast_ref::<RelayAmxPreparedV1>()
+                    .and_then(|relay| match &relay.proof.record {
+                        AmxRecordV1::Prepared(vote) if vote.tx == tx => Some(vote),
+                        _ => None,
+                    });
+                let expiry = instruction
+                    .as_any()
+                    .downcast_ref::<ExpireAmxV1>()
+                    .is_some_and(|expire| expire.tx == tx);
+                let prepare = instruction
+                    .as_any()
+                    .downcast_ref::<PrepareAmxV1>()
+                    .is_some_and(|prepare| prepare.begin.record.tx() == tx);
+                let settle = instruction
+                    .as_any()
+                    .downcast_ref::<SettleAmxV1>()
+                    .is_some_and(|settle| settle.decision.record.tx() == tx);
+                if vote.is_none() && !expiry && !prepare && !settle {
+                    continue;
+                }
+                let carrier = proofs::evidence(block.block(), index.try_into()?)?;
+                block.verify_transaction_execution(&root.network.network_id(), &carrier)?;
+                if !carrier.output.result().is_ok() {
+                    self.rejected += 1;
+                    continue;
+                }
+                if let Some(vote) = vote {
+                    self.votes
+                        .entry(vote.participant)
+                        .or_insert(matches!(vote.vote, AmxVoteV1::Yes(_)));
+                }
+                self.prepared += usize::from(prepare);
+                self.settled += usize::from(settle);
+                if expiry {
+                    self.expired_at = Some((block.height(), block.header().creation_time_ms));
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn report(&self, root: usize, height: u64, time: u64) {
+        let yes = self.votes.values().filter(|&&vote| vote).count();
+        eprintln!(
+            "verified epoch-zero root={root} height={height} time_ms={time} prepared={} settled={} rejected={} yes={yes} no={} expiry_height_time_ms={:?}",
+            self.prepared,
+            self.settled,
+            self.rejected,
+            self.votes.len() - yes,
+            self.expired_at
+        );
+    }
+    fn abort_reason(&self, due: bool) -> &'static str {
+        if self.expired_at.is_some() {
+            "expiry"
+        } else if self.votes.values().any(|yes| !yes) {
+            "participant No"
+        } else if due {
+            "deadline elapsed"
+        } else {
+            "pre-deadline Abort without observed No"
+        }
+    }
+}
+
+#[test]
+fn abort_diagnostics_distinguish_expiry_from_no() {
+    let mut progress = CarrierProgress::default();
+    progress.votes.insert(DATASPACES[0], true);
+    assert_eq!(progress.abort_reason(true), "deadline elapsed");
+    assert_eq!(
+        progress.abort_reason(false),
+        "pre-deadline Abort without observed No"
+    );
+    progress.votes.insert(DATASPACES[1], false);
+    assert_eq!(progress.abort_reason(false), "participant No");
+    assert_eq!(progress.abort_reason(true), "participant No");
+    // A later relay can execute as a no-op after a successful Expire.
+    progress.expired_at = Some((14, 100));
+    assert_eq!(progress.abort_reason(true), "expiry");
+}
+
+async fn verified_global_progress(
+    root: &Root,
+    tx: [u8; 32],
+    height: u64,
+    source: &iroha_data_model::sumeragi_amx::AmxCertifiedBlockV1,
+) -> Result<CarrierProgress> {
+    let mut progress = CarrierProgress::default();
+    let mut verifier = root.verifier()?;
+    let client = root.client(&relay(0));
+    for at in verifier.authenticated_height().unwrap_or(0) + 1..=height {
+        let proof = finality_proof(client.client(), at, root.scope).await?;
+        let block = verifier.verify(&proof)?;
+        if at == height {
+            let certificate = block
+                .block()
+                .commit_certificate()
+                .ok_or_else(|| eyre!("missing Global certificate"))?;
+            // Witnesses may differ. Require the same signed header and result.
+            ensure!(
+                certificate.consensus_header() == source.consensus_header
+                    && certificate.result_preimage() == source.result_preimage
+            );
+        }
+        progress.observe(root, tx, &block)?;
+    }
+    Ok(progress)
 }
 
 pub struct ExchangeReceipt {
@@ -379,7 +659,7 @@ impl Exchange {
             // four validators disappear only after the original owner consent is durable.
             self.runtime.block_on(self.roots[2].network.shutdown());
         }
-        submit(
+        let begin = submit(
             global,
             &genesis_key(0),
             vec![
@@ -390,6 +670,13 @@ impl Exchange {
             ],
             &self.runtime,
         )?;
+        eprintln!(
+            "verified Global Begin height={} time_ms={} deadline_height={} expires_at_ms={}",
+            begin.height(),
+            begin.header().creation_time_ms,
+            transaction.deadline,
+            transaction.expires_at_ms
+        );
         Ok((transaction, approvals))
     }
     pub(crate) fn observe(
@@ -409,8 +696,9 @@ impl Exchange {
             "no successful authenticated decision carrier".to_owned(),
         ];
         let mut last_acquisition = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+        let mut unexpected_abort = None;
         let result = self.runtime.block_on(async {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
             tokio::time::timeout_at(deadline, async {
                 let mut heights = [0; 2];
                 loop {
@@ -419,13 +707,26 @@ impl Exchange {
                         if !required_banks[bank] {
                             continue;
                         }
-                        observers[bank]
+                        let observer = &mut observers[bank];
+                        observer
                             .refresh(&self.roots[bank + 1], tx, deadline)
-                            .await?;
-                        if observers[bank].decision != Some(outcome) {
+                            .await
+                            .map_err(|error| {
+                                let tip = observer.tip.as_ref().map(VerifiedSumeragiBlock::height);
+                                error.wrap_err(format!(
+                                    "bank {bank} settlement refresh for {outcome:?} failed, \
+                                     last verified height {tip:?}, decision {:?}, last observation {}",
+                                    observer.decision, unavailable[bank]
+                                ))
+                            })?;
+                        if !settlement_decision_ready(bank, outcome, observer.decision).inspect_err(|_| {
+                            if observer.decision == Some(AmxOutcomeV1::Abort) {
+                                unexpected_abort = Some(bank);
+                            }
+                        })? {
                             continue;
                         }
-                        let proof = match observers[bank]
+                        let proof = match observer
                             .world(&self.roots[bank + 1], &approvals[bank], deadline)
                             .await
                         {
@@ -455,13 +756,13 @@ impl Exchange {
                             0
                         };
                         let escrowed = [125, 250][bank];
-                        if observers[bank].balance_observation(
+                        if observer.balance_observation(
                             &proof,
                             bank,
                             [PRINCIPAL - moved, moved, 0],
                             &[[PRINCIPAL - escrowed, 0, escrowed]],
                         )? {
-                            heights[bank] = observers[bank].tip.as_ref().unwrap().height();
+                            heights[bank] = observer.tip.as_ref().unwrap().height();
                             std::fs::write(
                                 self.custody
                                     .as_path()
@@ -472,7 +773,7 @@ impl Exchange {
                                 self.custody
                                     .as_path()
                                     .join(format!("bank-{bank}-finality.nrt")),
-                                norito::encode_canonical(observers[bank].proof.as_ref().unwrap())?,
+                                norito::encode_canonical(observer.proof.as_ref().unwrap())?,
                             )?;
                         } else {
                             unavailable[bank] = "authenticated pre-settlement escrow cut".into();
@@ -503,12 +804,42 @@ impl Exchange {
             })
             .await
         });
-        result.map_err(|error| {
+        let observation = result.map_err(|error| {
             proofs::approval_deadline_error(
                 last_acquisition,
                 format!("independent settlement evidence deadline: {error}; {unavailable:?}"),
             )
-        })?
+        })?;
+        // An opposite settlement has already terminated the observation. Diagnose
+        // it only within the remaining original budget, retaining the first error.
+        if let Some(bank) = unexpected_abort
+            && let Some((height, time)) = observers[bank].decision_at
+            && let Some(source) = &observers[bank].decision_source
+        {
+            let due = transaction.begin()?.is_due(height, time);
+            eprintln!(
+                "verified Global Abort height={height} time_ms={time} deadline_height={} expires_at_ms={} due={due}",
+                transaction.deadline, transaction.expires_at_ms
+            );
+            let progress = self.runtime.block_on(async {
+                tokio::time::timeout_at(
+                    deadline,
+                    Box::pin(verified_global_progress(&self.roots[0], tx, height, source)),
+                )
+                .await
+            });
+            if let Ok(Ok(progress)) = progress {
+                let yes = progress.votes.values().filter(|&&vote| vote).count();
+                eprintln!(
+                    "verified Global relays yes={yes} no={} reason={}",
+                    progress.votes.len() - yes,
+                    progress.abort_reason(due)
+                );
+            } else {
+                eprintln!("verified Global relay counts unavailable");
+            }
+        }
+        observation
     }
     pub(crate) fn wait_for_first_escrow(
         &self,

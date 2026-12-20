@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use eyre::{Result, bail, ensure, eyre};
 use integration_tests::{
     sandbox::{self, SerializedNetwork},
-    sync::sumeragi_statuses_reach_height,
+    sync::{sumeragi_statuses_applied_through_commit, sumeragi_statuses_reach_height},
 };
 use iroha::data_model::{account::Account, isi::Register, prelude::*, sumeragi::SumeragiStatus};
 use iroha_test_network::{Network, NetworkBuilder, NetworkPeer, init_instruction_registry};
@@ -66,6 +66,23 @@ fn wait_for_committed(
     limit: Duration,
     stopped: &[&NetworkPeer],
 ) -> Result<()> {
+    wait_for_progress(
+        network,
+        height,
+        limit,
+        stopped,
+        sumeragi_statuses_reach_height,
+    )
+}
+
+/// Keep the original peer set and deadline while polling the requested progress condition.
+fn wait_for_progress(
+    network: &Network,
+    height: u64,
+    limit: Duration,
+    stopped: &[&NetworkPeer],
+    ready: fn(&[Result<SumeragiStatus>], u64) -> Result<bool>,
+) -> Result<()> {
     let peers: Vec<_> = network
         .peers()
         .iter()
@@ -77,7 +94,7 @@ fn wait_for_committed(
             .iter()
             .map(|peer| peer.client().client().get_sumeragi_status())
             .collect();
-        if sumeragi_statuses_reach_height(&statuses, height)? {
+        if ready(&statuses, height)? {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -85,17 +102,20 @@ fn wait_for_committed(
                 .iter()
                 .map(|status| match status {
                     Ok(status) => format!(
-                        "h{}/v{} committed={} signing={} unanchored={}",
+                        "h{}/v{} committed={} applied={} signing={} unanchored={}",
                         status.height,
                         status.view,
                         status.committed_height,
+                        status.applied_height,
                         status.is_signing(),
                         status.unanchored
                     ),
                     Err(error) => format!("error: {error}"),
                 })
                 .collect::<Vec<_>>();
-            bail!("peers did not commit height {height} in {limit:?}: {summary:?}");
+            bail!(
+                "peers did not reach the requested progress at height {height} in {limit:?}: {summary:?}"
+            );
         }
         std::thread::sleep(Duration::from_millis(200));
     }
@@ -120,7 +140,7 @@ fn committed_height(network: &Network) -> Result<u64> {
 }
 
 /// Register a fresh account through a running peer (the client waits until the transaction is
-/// applied), then wait until every seat the scenario expects committed its block.
+/// applied), then wait until every expected seat commits and applies its block.
 fn register_account_everywhere(network: &Network, stopped: &[&NetworkPeer]) -> Result<AccountId> {
     let (account, _) = gen_account_in("wonderland");
     running_peer(network)?.client().submit(
@@ -128,7 +148,13 @@ fn register_account_everywhere(network: &Network, stopped: &[&NetworkPeer]) -> R
         iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
     )?;
     let height = committed_height(network)?;
-    wait_for_committed(network, height, Duration::from_secs(60), stopped)?;
+    wait_for_progress(
+        network,
+        height,
+        Duration::from_secs(60),
+        stopped,
+        sumeragi_statuses_applied_through_commit,
+    )?;
     Ok(account)
 }
 

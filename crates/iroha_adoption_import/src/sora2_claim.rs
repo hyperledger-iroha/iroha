@@ -1069,7 +1069,7 @@ fn burn_resolution(
     let amount = Quantity::try_from_numeric(burn.amount.clone())
         .ok()
         .and_then(|quantity| XorQuantity::try_from_quantity(quantity).ok())
-        .ok_or(TableReview::AmountNotXorQuantity(burn.amount.scale()))?;
+        .ok_or_else(|| TableReview::AmountNotXorQuantity(burn.amount.scale()))?;
     let version = ClaimRemarkVersion::from_number(burn.version)
         .ok_or(TableReview::UnknownVersion(burn.version))?;
     let resolved = resolve_recipient(version, &burn.recipient, rekey.rekey)?;

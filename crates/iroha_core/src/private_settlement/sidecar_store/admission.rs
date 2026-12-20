@@ -2166,15 +2166,7 @@ mod tests {
         );
         let committed_policy = &committed.material.audit_policy;
         let committed_statement = &committed.material.statement;
-        for (label, fixture) in [
-            (
-                "another class",
-                sidecar_fixture_with_padding(other_capsule_padding(
-                    committed_policy.body.capsule_padding,
-                )),
-            ),
-            ("the same class", sidecar_fixture()),
-        ] {
+        let check = |label: &str, fixture| {
             let substitute = aligned_upload_extending(fixture, &committed);
             let material = &substitute.material;
             let policy = &material.audit_policy;
@@ -2255,7 +2247,14 @@ mod tests {
                 (Ok(()), 1, 1),
                 "{label}: entitled once the projection names its policy digest"
             );
-        }
+        };
+        check(
+            "another class",
+            sidecar_fixture_with_padding(other_capsule_padding(
+                committed_policy.body.capsule_padding,
+            )),
+        );
+        check("the same class", sidecar_fixture());
     }
 
     /// A World holding the upload's pool whose network mask in force permits only the class

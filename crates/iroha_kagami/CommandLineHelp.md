@@ -316,6 +316,7 @@ Generate a developer network bundle without starting validators
   Default value: `false`
 * `--asset-definition-id <ASSET_DEFINITION_ID>` — Register additional asset definition IDs owned by the generated client signer. Repeat the flag to register more than one asset definition. A localnet reserve is minted to the generated client signer for each requested asset definition
 * `--block-cadence-ms <MILLISECONDS>` — Override the immutable signed block cadence in milliseconds. Defaults to 100 ms with a throughput profile, or one second without a profile
+* `--npos-epoch-blocks <BLOCKS>` — Signed NPoS epoch length in blocks. NPoS requires at least three blocks per epoch
 * `--consensus-mode <MODE>` — Consensus mode to emit in genesis/configs. Defaults to `permissioned`; perf profiles select their own mode
 
   Possible values: `permissioned`, `npos`

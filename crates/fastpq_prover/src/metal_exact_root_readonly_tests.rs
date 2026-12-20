@@ -10,6 +10,44 @@ use crate::goldilocks_transform::{
 use crate::gpu_secret::ErasureObservation;
 use zeroize::Zeroize as _;
 
+impl CompletedReadColumns {
+    // Command completion and release of the no-copy buffer's retention are
+    // separate events. Keep the host owner alive until its drop is the final
+    // one, so the thread-local erasure observer sees the actual page wipe.
+    pub(crate) fn wait_for_final_owner_for_test(&self) {
+        let start = Instant::now();
+        while Arc::strong_count(&self.output.buffer.backing) != 1 {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "Metal retained the completed backing after release of its view"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+#[test]
+fn readonly_final_owner_observes_erasure_after_deferred_metal_release() {
+    let _quarantine = Quarantine::clear();
+    let observed = ErasureObservation::begin();
+    let completed = PreparedOutput {
+        buffer: PooledBuffer::from_columns(&fixture(&[8; 3]).0).unwrap(),
+        rows: 8,
+        columns: 3,
+    }
+    .into_readonly()
+    .unwrap();
+    let retention = MetalBufferBackingRetention::new(completed.output.buffer.backing());
+    assert_eq!(Arc::strong_count(&completed.output.buffer.backing), 2);
+    let callback = thread::spawn(move || retention.release());
+    completed.wait_for_final_owner_for_test();
+    assert_eq!(Arc::strong_count(&completed.output.buffer.backing), 1);
+    assert_eq!(observed.counts(), (0, 0));
+    drop(completed);
+    callback.join().unwrap();
+    assert_eq!(observed.counts(), (METAL_BUFFER_PAGE_WORDS, 0));
+}
+
 struct Quarantine(Option<bool>);
 impl Quarantine {
     fn clear() -> Self {
@@ -237,6 +275,7 @@ fn readonly_required_metal_releases_lane_before_publication_and_preserves_origin
             Outcome::Metal(owner) => owner,
             Outcome::Cpu => panic!("required Metal"),
         };
+        assert!(crate::backend::try_acquire_gpu_lane().is_none());
         let completed = prepared.into_readonly_v1().unwrap();
         assert_eq!(completed.rows_v1(), rows);
         assert_eq!(completed.columns_v1(), width);
@@ -245,7 +284,7 @@ fn readonly_required_metal_releases_lane_before_publication_and_preserves_origin
                 <= prepared_goldilocks_columns_payload_bound_v1(rows, width).unwrap()
         );
         assert!(
-            crate::backend::try_acquire_gpu_lane().is_some(),
+            crate::metal::completed_erase_tests::reacquire_lane().is_some(),
             "immutable output must not hold the lane"
         );
         for (index, column) in expected.0.iter().enumerate() {
@@ -253,6 +292,7 @@ fn readonly_required_metal_releases_lane_before_publication_and_preserves_origin
         }
         assert!(completed.column_v1(width).is_none());
         assert_eq!(source.0, fixture(&vec![2048 + 1816; width]).0);
+        completed.wait_for_final_owner_for_test();
         drop(completed);
         assert!(observed.counts().0 >= rows * width);
         assert_eq!(observed.counts().1, 0);

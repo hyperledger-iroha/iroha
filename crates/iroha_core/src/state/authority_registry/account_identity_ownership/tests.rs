@@ -7,6 +7,7 @@ use crate::{
     state::{
         State,
         authority_registry::{
+            borrowed_controller_work::unassigned_curve_account,
             complete::capture_accounts_table_once,
             leaf::{LeafError, LeafLimits},
         },
@@ -341,9 +342,11 @@ fn consumed_accounts_capture_checks_sources_before_allocating_leaves() {
 }
 
 #[test]
-fn exact_identity_reference_keeps_implicit_accounts_and_complete_controller_work() {
-    assert_eq!(ACCOUNT_IDENTITY_WORK_PER_ROW, 1196);
-    for (world, exact) in [(single(), 1196), (fixture(), 1474)] {
+fn exact_identity_reference_keeps_implicit_accounts_and_complete_commitment_work() {
+    // Per image the forward scan costs 296, UAID reverse 166 and opaque reverse 232.
+    // The implicit row adds one advance and two complete account lookups per image.
+    assert_eq!(ACCOUNT_IDENTITY_WORK_PER_ROW, 1_388);
+    for (world, exact) in [(single(), 1_388), (fixture(), 1_794)] {
         assert_eq!(exact_world_work(&world), exact);
         assert_eq!(
             without_allocations(|| CheckedAccountIdentities::capture(&world, exact - 1)).err(),
@@ -357,6 +360,27 @@ fn exact_identity_reference_keeps_implicit_accounts_and_complete_controller_work
         .insert(ALICE_ID.clone(), details(None, vec![]));
     assert_eq!(exact_world_work(&implicit), 2);
     without_allocations(|| CheckedAccountIdentities::capture(&implicit, 2)).unwrap();
+}
+
+#[test]
+fn committed_identity_reference_captures_one_account_at_the_row_limit() {
+    let state = State::new_for_testing(
+        single(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let limits = LeafLimits {
+        max_tables: 1,
+        max_rows: 1,
+        max_payload_bytes: 16_384,
+        max_ordered_table_bytes: 32_768,
+        max_streamed_value_bytes: 131_072,
+    };
+    let snapshot = capture_accounts_table_once(&state, limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.table_id(), "world.accounts");
+    assert_eq!(snapshot.row_count(), 1);
 }
 
 #[test]
@@ -427,7 +451,7 @@ fn every_physical_mask_and_lookup_candidate_is_prepaid_after_a_match() {
 }
 
 #[test]
-fn full_reverse_opaque_tail_and_wide_controller_geometry_are_admitted() {
+fn full_reverse_opaque_tail_and_fixed_account_commitments_are_admitted() {
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
     let mut members = [opaque(1), opaque(2)];
     members.sort();
@@ -437,12 +461,12 @@ fn full_reverse_opaque_tail_and_wide_controller_geometry_are_admitted() {
         .accounts
         .insert(ALICE_ID.clone(), details(Some(uaid()), members.to_vec()));
     crate::state::account_identity_restore::rebuild(&mut world).unwrap();
-    assert_eq!(exact_world_work(&world), 2376);
+    assert_eq!(exact_world_work(&world), 2_632);
     assert_eq!(
-        without_allocations(|| CheckedAccountIdentities::capture(&world, 2375)).err(),
+        without_allocations(|| CheckedAccountIdentities::capture(&world, 2_631)).err(),
         Some(IdentityOwnershipError::WorkLimit)
     );
-    without_allocations(|| CheckedAccountIdentities::capture(&world, 2376)).unwrap();
+    without_allocations(|| CheckedAccountIdentities::capture(&world, 2_632)).unwrap();
     let owner = AccountId::new_multisig(
         MultisigPolicy::new(
             2,
@@ -459,16 +483,22 @@ fn full_reverse_opaque_tail_and_wide_controller_geometry_are_admitted() {
         .insert(owner.clone(), details(Some(uaid()), vec![opaque(1)]));
     world.uaid_accounts.insert(uaid(), owner.clone());
     world.opaque_uaids.insert(opaque(1), uaid());
-    assert_eq!(exact_world_work(&world), 1796);
+    assert_eq!(exact_world_work(&world), 1_388);
     assert_eq!(
-        without_allocations(|| CheckedAccountIdentities::capture(&world, 1795)).err(),
+        without_allocations(|| CheckedAccountIdentities::capture(&world, 1_387)).err(),
         Some(IdentityOwnershipError::WorkLimit)
     );
-    without_allocations(|| CheckedAccountIdentities::capture(&world, 1796)).unwrap();
-    for (left, right, exact) in [
-        (ALICE_ID.clone(), BOB_ID.clone(), 68),
-        (ALICE_ID.clone(), owner.clone(), 118),
-        (owner.clone(), owner, 168),
+    without_allocations(|| CheckedAccountIdentities::capture(&world, 1_388)).unwrap();
+    let protocol = AccountId::protocol(
+        iroha_data_model::account::protocol_domains::ESCROW_CUSTODY,
+        &[b"identity comparison"],
+    );
+    let exact = 2 * 50;
+    for (left, right) in [
+        (ALICE_ID.clone(), BOB_ID.clone()),
+        (ALICE_ID.clone(), owner.clone()),
+        (owner.clone(), owner),
+        (protocol.clone(), protocol),
     ] {
         assert_eq!(
             without_allocations(|| equal(&left, &right, &mut Work(exact - 1))),
@@ -482,18 +512,20 @@ fn full_reverse_opaque_tail_and_wide_controller_geometry_are_admitted() {
 }
 
 #[test]
-fn malformed_typed_account_equality_keeps_membership_without_validity_or_ord() {
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    let owner = AccountId::new(key);
+fn unassigned_curve_commitment_keeps_exact_membership_without_key_admission() {
+    let owner = unassigned_curve_account();
     let mut world = World::default();
     world
         .accounts
         .insert(owner.clone(), details(Some(uaid()), vec![opaque(1)]));
     world.uaid_accounts.insert(uaid(), owner);
     world.opaque_uaids.insert(opaque(1), uaid());
-    assert_eq!(exact_world_work(&world), 812);
-    without_allocations(|| CheckedAccountIdentities::capture(&world, 812)).unwrap();
+    assert_eq!(exact_world_work(&world), 1_388);
+    assert_eq!(
+        without_allocations(|| CheckedAccountIdentities::capture(&world, 1_387)).err(),
+        Some(IdentityOwnershipError::WorkLimit)
+    );
+    without_allocations(|| CheckedAccountIdentities::capture(&world, 1_388)).unwrap();
     world.uaid_accounts = Storage::from_iter([(uaid(), ALICE_ID.clone())]);
     assert_eq!(
         check_error(&world),

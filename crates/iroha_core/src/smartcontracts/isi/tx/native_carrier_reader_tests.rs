@@ -969,21 +969,22 @@ fn completed_retained_carrier_rejects_reentry_without_reclassifying_committed_so
     let pool = state.ivm_execution_budget();
     let height = NonZeroUsize::new(2).unwrap();
     let expected = chain.committed(2).block_hash();
-    let (work, bytes) = bounds(&chain, 2);
     // State retains the original Kura and pool after the completed worker joins.
     drop(chain);
     let baseline = pool.reserved_bytes();
     let mut original = state
-        .begin_finalized_execution_carrier_read(height, work, bytes)
+        .begin_finalized_execution_carrier_read(height)
         .unwrap();
-    let carrier = original.advance().unwrap();
+    let carrier = original.advance().unwrap().expect("authenticated H2");
     assert_eq!(carrier.block().hash(), expected);
     assert!(carrier.block().belongs_to(&pool));
     let retained = pool.reserved_bytes();
     assert!(retained > baseline);
-    assert!(matches!(original.advance(), Err(
+    assert!(
+        matches!(original.advance(), Err(crate::state::FinalizedEventReadError::Execution(
         ExecutionAttemptError::Rejected(QueryExecutionFail::Conversion(message))
-    ) if message == "finalized carrier read attempt already completed"));
+    )) if message == "finalized carrier read attempt already completed")
+    );
     assert_eq!(
         pool.reserved_bytes(),
         retained,
@@ -1000,5 +1001,91 @@ fn completed_retained_carrier_rejects_reentry_without_reclassifying_committed_so
         "returned original carrier keeps its charge"
     );
     drop(carrier);
+    assert_eq!(pool.reserved_bytes(), baseline);
+}
+
+#[test]
+fn retained_prefix_is_local_adjacent_and_yields_before_publishing() {
+    let mut chain = chain();
+    chain.commit(Vec::new());
+    chain.commit(Vec::new());
+    let state = chain.state();
+    let h2 = NonZeroUsize::new(2).unwrap();
+    let h3 = NonZeroUsize::new(3).unwrap();
+    let h4 = NonZeroUsize::new(4).unwrap();
+    let original = || {
+        let mut read = state.begin_finalized_execution_carrier_read(h2).unwrap();
+        assert!(read.advance().unwrap().is_some());
+        read
+    };
+    let mut successor = state.begin_finalized_execution_carrier_read(h3).unwrap();
+    successor.inherit_prefix(original());
+    let third = successor
+        .advance()
+        .unwrap()
+        .expect("one new frame extends the verified H2");
+    let (work, bytes) = bounds(&chain, 3);
+    assert_eq!((third.work_items(), third.wire_bytes()), (work, bytes));
+    assert_eq!(third.block().hash(), chain.committed(3).block_hash());
+
+    let mut gap = state.begin_finalized_execution_carrier_read(h4).unwrap();
+    gap.inherit_prefix(original());
+    assert!(gap.advance().unwrap().is_none());
+    assert_eq!(
+        gap.advance().unwrap().unwrap().block().hash(),
+        chain.committed(4).block_hash()
+    );
+
+    let mut other = self::chain();
+    other.commit(Vec::new());
+    let mut fresh = other
+        .state()
+        .begin_finalized_execution_carrier_read(h3)
+        .unwrap();
+    fresh.inherit_prefix(original());
+    assert!(
+        fresh.advance().unwrap().is_none(),
+        "another State starts from signed genesis"
+    );
+    assert_eq!(
+        fresh.advance().unwrap().unwrap().block().hash(),
+        other.committed(3).block_hash()
+    );
+}
+
+#[test]
+fn retained_carrier_waits_for_the_original_state_publication_before_exposing_results() {
+    use crate::state::{FinalizedEventReadError, StateViewError};
+    let _epoch = crossbeam_epoch::pin();
+    let chain = chain();
+    let state = chain.state();
+    let pool = state.ivm_execution_budget();
+    let baseline = pool.reserved_bytes();
+    let height = NonZeroUsize::new(2).unwrap();
+    state.with_held_view_publication_for_reader_test(|owner| {
+        assert!(
+            matches!(state.begin_finalized_execution_carrier_read(height),
+            Err(FinalizedEventReadError::StateView(StateViewError::Busy(wait))) if wait == owner)
+        );
+    });
+    let mut read = state
+        .begin_finalized_execution_carrier_read(height)
+        .unwrap();
+    read.recheck_binding().unwrap();
+    read.advance_source().unwrap();
+    let charged = pool.reserved_bytes();
+    assert!(charged > baseline && read.unpublished.is_some());
+    state.with_held_view_publication_for_reader_test(|owner| {
+        for _ in 0..2 {
+            assert!(matches!(read.advance(),
+                Err(FinalizedEventReadError::StateView(StateViewError::Busy(wait))) if wait == owner));
+            assert_eq!(pool.reserved_bytes(), charged);
+            assert!(read.unpublished.is_some());
+        }
+    });
+    let published = read.advance().unwrap().unwrap();
+    assert_eq!(published.block().hash(), chain.committed(2).block_hash());
+    assert_eq!(pool.reserved_bytes(), charged);
+    drop((published, read));
     assert_eq!(pool.reserved_bytes(), baseline);
 }

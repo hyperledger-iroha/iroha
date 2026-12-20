@@ -439,12 +439,15 @@ mod tests {
         holder
             .for_each_admission_clone_layout(|layout| account_layouts.push(layout))
             .unwrap();
-        let quantity_layout = QuantityAccumulator::from_scaled_u128(u128::MAX, SCCP_XOR_SCALE)
-            .unwrap()
-            .admission_layout()
-            .unwrap();
         let ledger_layout = Layout::array::<AllocationCharge>(account_layouts.len()).unwrap();
-        for layout in [ledger_layout, account_layouts[0], quantity_layout] {
+        assert!(account_layouts.is_empty(), "account commitments are inline");
+        assert_eq!(ledger_layout.size(), 0);
+        for amount in [1_u128, u128::MAX] {
+            let layout = QuantityAccumulator::from_scaled_u128(amount, SCCP_XOR_SCALE)
+                .unwrap()
+                .admission_layout()
+                .unwrap();
+            assert!(layout.size() > 0);
             let state = funded_xor_state(&holder, 10_000_000_000);
             let mut block = state.block(header(1));
             let mut tx = block.transaction();
@@ -460,7 +463,7 @@ mod tests {
                     PreparedReleases::new(
                         &tx,
                         SccpNetworkV1::EthereumMainnet,
-                        &[Some((&holder, u128::MAX)), None],
+                        &[Some((&holder, amount)), None],
                     )
                 });
             assert!(
@@ -700,6 +703,22 @@ mod tests {
         let definition = sccp_taira_xor_asset_definition_id();
         let plan = AccountClonePlan::new(&tx, &holder).unwrap();
         assert_eq!(plan.bytes(), account_bytes(&holder));
+        assert_eq!(plan.bytes(), 0, "inline account copies have no heap demand");
+        let mut exact = reserve_preflight(&tx, plan.bytes()).unwrap();
+        let asset = FundedAssetId::from_reservation(
+            &tx,
+            &definition,
+            plan,
+            AssetBalanceScope::Global,
+            &mut exact,
+        )
+        .unwrap();
+        assert_eq!(
+            asset.get(),
+            &AssetId::of(definition.clone(), holder.clone())
+        );
+        assert_eq!(exact.remaining_bytes(), 0);
+        assert!(!tx.is_execution_deferred());
         let foreign = AllocationBudget::new(plan.bytes());
         let mut reservation = foreign.try_reserve_bytes(plan.bytes()).unwrap();
         assert!(
@@ -717,18 +736,12 @@ mod tests {
         assert!(tx.is_execution_deferred());
         drop(reservation);
         assert_eq!(foreign.reserved_bytes(), 0);
-        let mut short = reserve_preflight(&tx, plan.bytes() - 1).unwrap();
+        // Only quantities need a positive slice in the release reservation.
+        let quantity = QuantityAccumulator::from_scaled_u128(u128::MAX, SCCP_XOR_SCALE).unwrap();
+        let required = quantity_layout(&tx, &quantity).unwrap().size();
+        let mut short = reserve_preflight(&tx, required.checked_sub(1).unwrap()).unwrap();
         let before = short.remaining_bytes();
-        assert!(
-            FundedAssetId::from_reservation(
-                &tx,
-                &definition,
-                plan,
-                AssetBalanceScope::Global,
-                &mut short
-            )
-            .is_err()
-        );
+        assert!(materialize_quantity(&tx, quantity, &mut short).is_err());
         assert_eq!(short.remaining_bytes(), before);
         let mut overflow = usize::MAX;
         assert!(add_preflight_demand(&tx, &mut overflow, 1).is_err());

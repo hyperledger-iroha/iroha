@@ -3,7 +3,7 @@
 //! The fixture ballots use fixed credential secrets and fixed proving tapes, so their proof
 //! bytes, and therefore their stamp payloads, are reproducible. Mining a 28-bit stamp takes
 //! about `2^28` SHA3-512 evaluations, far too slow for a debug test, so each fixture's nonce
-//! was mined once and is pinned in [`FIXTURE_BALLOTS`] and [`FORGED_NONCE`]; every test run
+//! was mined once and pinned for its exact authorization and context. Every test run
 //! verifies the pinned nonces with the data model's stamp verification at the real frozen
 //! difficulty. `regenerate_fixture_stamps` (ignored) re-mines them after a deliberate change
 //! of a fixture input:
@@ -239,31 +239,31 @@ pub const FIXTURE_BALLOTS: [FixtureBallot; 5] = [
         member: 0,
         vote: BallotChoiceV1::Aye,
         tape: 0x10,
-        nonce: offset_nonce(110_609_495),
+        nonce: offset_nonce(1_514_254_650),
     },
     FixtureBallot {
         member: 1,
         vote: BallotChoiceV1::Nay,
         tape: 0x11,
-        nonce: offset_nonce(400_695_293),
+        nonce: offset_nonce(8_200_301),
     },
     FixtureBallot {
         member: 2,
         vote: BallotChoiceV1::Aye,
         tape: 0x12,
-        nonce: offset_nonce(812_400_381),
+        nonce: offset_nonce(616_402_358),
     },
     FixtureBallot {
         member: 3,
         vote: BallotChoiceV1::Abstain,
         tape: 0x13,
-        nonce: offset_nonce(153_706_119),
+        nonce: offset_nonce(68_680_544),
     },
     FixtureBallot {
         member: 0,
         vote: BallotChoiceV1::Nay,
         tape: 0x14,
-        nonce: offset_nonce(213_200_714),
+        nonce: offset_nonce(63_171_221),
     },
 ];
 
@@ -271,7 +271,59 @@ pub const FIXTURE_BALLOTS: [FixtureBallot; 5] = [
 pub const FORGED_PROOF_BYTE: usize = 1_000;
 
 /// Pinned 28-bit stamp nonce of the forged ballot.
-pub const FORGED_NONCE: [u8; 32] = offset_nonce(202_597_833);
+pub const FORGED_NONCE: [u8; 32] = offset_nonce(65_146_288);
+
+/// Member 0 under the retained 30-minute casting policy.
+pub(crate) const RETAINED_WINDOW_NONCE: [u8; 32] = offset_nonce(800_361_965);
+/// Member 0 in the three-seat native finality fixture.
+const FINALITY_NONCE: [u8; 32] = offset_nonce(85_475_316);
+
+/// Reject a stale start nonce before a normal wallet test can accidentally start
+/// a full 28-bit search. The ignored regeneration path uses the raw fixture.
+pub(crate) fn wallet_fixture() -> FixtureBallot {
+    use iroha_data_model::governance::anonymous_ballot::digests::verify_stamp_v1;
+    let ballot = FIXTURE_BALLOTS[AYE_0];
+    let context = scoped_context();
+    assert_eq!(context.policy().binding.stamp_difficulty_bits, 28);
+    assert!(
+        verify_stamp_v1(
+            &fixture_authorization(AYE_0),
+            context.context(),
+            &AdmissionNonceV1::new(ballot.nonce),
+        )
+        .expect("fixture stamp"),
+        "stale wallet start nonce, run regenerate_fixture_stamps in release mode"
+    );
+    ballot
+}
+
+/// Use the retained policy's actual local fixture files in both the window test
+/// and stamp regeneration. The bootstrap policy has a different block cadence.
+pub(crate) fn retained_window_policy() -> (
+    ParliamentLifecycleParametersV1,
+    ParliamentBallotParametersV1,
+    FrozenBallotPolicyV1,
+) {
+    let parameters: ParliamentBallotParametersV1 = norito::json::from_str(include_str!(
+        "../../../configs/soranexus/taira/parliament_ballot_v1.json"
+    ))
+    .expect("decode the public Taira ballot parameters");
+    let lifecycle: ParliamentLifecycleParametersV1 = norito::json::from_str(include_str!(
+        "../../../configs/soranexus/taira/parliament_lifecycle_v1.json"
+    ))
+    .expect("retained-chain lifecycle policy");
+    let policy = FrozenParliamentAttemptPolicyV1::freeze_v1(
+        &pipeline(),
+        &lifecycle,
+        Some(&parameters),
+        1_000,
+        3_600,
+    )
+    .expect("freeze the retained public Taira policy at admission")
+    .ballot_policy(RiskTierV1::Standard, ParliamentBody::PolicyJury)
+    .expect("retained ballot policy");
+    (lifecycle, parameters, policy)
+}
 
 /// The authorization (every field but the stamp) of fixture ballot `index`, proved once.
 pub fn fixture_authorization(index: usize) -> AnonymousBallotAuthorizationV1 {
@@ -385,40 +437,64 @@ mod tests {
     use super::*;
     use crate::stamp::StampTargetV1;
 
-    /// Every fixture authorization, the forged one last, with its pinned nonce.
-    fn pinned() -> Vec<(String, AnonymousBallotAuthorizationV1, [u8; 32])> {
-        let mut all: Vec<_> = (0..FIXTURE_BALLOTS.len())
-            .map(|index| {
-                (
-                    format!("FIXTURE_BALLOTS[{index}]"),
-                    fixture_authorization(index),
-                    FIXTURE_BALLOTS[index].nonce,
-                )
-            })
-            .collect();
-        all.push((
-            "FORGED_NONCE".to_owned(),
-            forged_authorization(),
+    /// Recreate each exact stamp input, including the proof rejected after stamp
+    /// admission and the two ballots whose contexts differ from the default jury.
+    fn for_each_pinned(
+        mut visit: impl FnMut(&str, &ScopedBallotContextV1, &AnonymousBallotAuthorizationV1, [u8; 32]),
+    ) {
+        use iroha_data_model::testing::native_finality::NativeFinalityFixture;
+
+        let context = scoped_context();
+        for (index, ballot) in FIXTURE_BALLOTS.iter().enumerate() {
+            visit(
+                &format!("FIXTURE_BALLOTS[{index}]"),
+                &context,
+                &fixture_authorization(index),
+                ballot.nonce,
+            );
+        }
+        visit(
+            "FORGED_NONCE",
+            &context,
+            &forged_authorization(),
             FORGED_NONCE,
-        ));
-        all
+        );
+
+        let (_, _, retained) = retained_window_policy();
+        let context = ScopedBallotContextV1::build(
+            body_context(),
+            proposal_digest(),
+            body_instance_id(),
+            &sealed_list(),
+            retained,
+        )
+        .expect("retained ballot context");
+        visit(
+            "RETAINED_WINDOW_NONCE",
+            &context,
+            &prove_fixture(&context, &FIXTURE_BALLOTS[AYE_0]),
+            RETAINED_WINDOW_NONCE,
+        );
+
+        let fixture = NativeFinalityFixture::start_at("parliament-selective", 1000);
+        let (context, authorization) = signed_fixture_input(fixture.network_id());
+        visit("FINALITY_NONCE", &context, &authorization, FINALITY_NONCE);
     }
 
     #[test]
     fn the_pinned_stamps_reach_the_frozen_difficulty() {
-        let context = scoped_context();
-        assert_eq!(context.policy().binding.stamp_difficulty_bits, 28);
-        for (name, authorization, nonce) in pinned() {
+        for_each_pinned(|name, context, authorization, nonce| {
+            assert_eq!(context.policy().binding.stamp_difficulty_bits, 28);
             assert!(
                 verify_stamp_v1(
-                    &authorization,
+                    authorization,
                     context.context(),
                     &AdmissionNonceV1::new(nonce)
                 )
                 .expect("stamp"),
                 "{name}: the pinned nonce does not reach 28 bits; regenerate the fixture stamps"
             );
-        }
+        });
     }
 
     #[test]
@@ -445,12 +521,18 @@ mod tests {
     #[test]
     #[ignore = "prints the fixture stamp payloads; run on demand"]
     fn print_fixture_stamp_payloads() {
-        let context = scoped_context();
-        for (name, authorization, _) in pinned() {
+        for_each_pinned(|name, context, authorization, nonce| {
             let payload =
-                stamp_payload_digest_v1(&authorization, context.context()).expect("payload");
+                stamp_payload_digest_v1(authorization, context.context()).expect("payload");
             println!("{name} {}", payload.to_hex());
-        }
+            let target =
+                StampTargetV1::for_ballot(authorization, context.context()).expect("target");
+            assert_eq!(target.difficulty_bits(), 28);
+            eprintln!(
+                "{name} work bits = {}",
+                target.work_bits(&AdmissionNonceV1::new(nonce))
+            );
+        });
     }
 
     /// Re-mine every pinned nonce with the crate's own parallel search and print the
@@ -458,11 +540,15 @@ mod tests {
     #[test]
     #[ignore = "mines 28-bit stamps; run with --release after changing a fixture input"]
     fn regenerate_fixture_stamps() {
-        let context = scoped_context();
-        let threads = std::thread::available_parallelism().expect("parallelism");
-        for (name, authorization, _) in pinned() {
+        // This search uses scoped OS threads, independent of the Rayon pool.
+        let threads = std::thread::available_parallelism()
+            .expect("parallelism")
+            .min(std::num::NonZeroUsize::new(2).unwrap());
+        for_each_pinned(|name, context, authorization, _| {
             let target =
-                StampTargetV1::for_ballot(&authorization, context.context()).expect("target");
+                StampTargetV1::for_ballot(authorization, context.context()).expect("target");
+            assert_eq!(target.difficulty_bits(), 28);
+            eprintln!("{name} payload = {}", target.payload_digest().to_hex());
             let mined = target
                 .mine_parallel(
                     AdmissionNonceV1::new([0; 32]),
@@ -470,23 +556,20 @@ mod tests {
                     &std::sync::atomic::AtomicBool::new(false),
                 )
                 .expect("mined");
+            assert!(
+                verify_stamp_v1(authorization, context.context(), &mined.stamp.nonce)
+                    .expect("verify regenerated stamp")
+            );
             println!("{name} = {:?}", mined.stamp.nonce.as_bytes());
-        }
+        });
     }
 }
 
-/// A legal fixed-tape vote whose pinned 28-bit nonce is bound to the native selective fixture.
-pub(crate) fn signed_fixture_ballot(
+/// The native selective fixture's canonical inputs before stamp admission.
+fn signed_fixture_input(
     network_id: NetworkId,
-) -> (
-    std::sync::Arc<crate::context::ScopedBallotContextV1>,
-    iroha_data_model::governance::anonymous_ballot::CanonicalAnonymousBallotEnvelopeV1,
-) {
-    use crate::{
-        fixtures::{fixture_authorization_v1, fixture_envelope_v1},
-        wallet::CredentialHandleV1,
-    };
-    use iroha_data_model::governance::anonymous_ballot::digests::stamp_payload_digest_encoded_v1;
+) -> (Arc<ScopedBallotContextV1>, AnonymousBallotAuthorizationV1) {
+    use crate::{fixtures::fixture_authorization_v1, wallet::CredentialHandleV1};
     let body = iroha_data_model::governance::anonymous_ballot::BallotBodyContextV1 {
         network_id,
         ..body_context()
@@ -510,9 +593,23 @@ pub(crate) fn signed_fixture_ballot(
     let authorization =
         fixture_authorization_v1(&context, &secret_bytes(0), BallotChoiceV1::Aye, &tape(0x15))
             .unwrap();
+    (context, authorization)
+}
+
+/// A legal fixed-tape vote whose pinned 28-bit nonce is bound to the native selective fixture.
+pub(crate) fn signed_fixture_ballot(
+    network_id: NetworkId,
+) -> (
+    Arc<ScopedBallotContextV1>,
+    CanonicalAnonymousBallotEnvelopeV1,
+) {
+    use crate::fixtures::fixture_envelope_v1;
+    use iroha_data_model::governance::anonymous_ballot::digests::stamp_payload_digest_encoded_v1;
+
+    let (context, authorization) = signed_fixture_input(network_id);
     let target =
         stamp_payload_digest_encoded_v1(&authorization, context.encoded_context()).unwrap();
-    let envelope = fixture_envelope_v1(&authorization, offset_nonce(53_285_805)).unwrap();
+    let envelope = fixture_envelope_v1(&authorization, FINALITY_NONCE).unwrap();
     assert!(
         iroha_data_model::governance::anonymous_ballot::digests::verify_stamp_encoded_v1(
             &authorization,

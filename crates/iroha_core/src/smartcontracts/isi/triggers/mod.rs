@@ -1060,10 +1060,48 @@ pub mod isi {
         preauthorized_manifest_contract_subject: Option<&AccountId>,
         current_bindings: bool,
     ) -> Result<(), Error> {
+        let mut action = RegistrationAction::baseline(&trigger);
+        if let Executable::Ivm(bytes) = action.executable
+            && crate::smartcontracts::ivm::subscription_billing::matches(
+                &state_transaction.world,
+                bytes.as_ref(),
+            )
+        {
+            crate::smartcontracts::ivm::subscription_billing::require_global_root(
+                &state_transaction.world,
+            )
+            .map_err(|error| {
+                state_transaction.attempt_error_to_instruction_error(error.map_rejection(
+                    |reason| {
+                        Error::InvalidParameter(InvalidParameterError::SmartContract(reason.into()))
+                    },
+                ))
+            })?;
+            let profile = crate::smartcontracts::ivm::subscription_billing::PROFILE;
+            crate::smartcontracts::ivm::host_profile::ensure_in_transaction(
+                state_transaction,
+                profile,
+            )
+            .map_err(|err| {
+                Error::InvalidParameter(InvalidParameterError::SmartContract(err.to_string()))
+            })?;
+            if authority != action.authority
+                || !matches!(action.repeats, Repeats::Exactly(1))
+                || action.has_retry_policy
+                || !matches!(action.time, Some(TimeEventFilter(ExecutionTime::Schedule(schedule))) if schedule.period_ms.is_none() && schedule.start_ms > state_transaction.block_unix_timestamp_ms())
+            {
+                return Err(Error::InvalidParameter(
+                    InvalidParameterError::SmartContract(
+                        "fixed subscription requires an owner-authorized future one-shot".into(),
+                    ),
+                ));
+            }
+            action.profile = ResolvedIvmProfile::of_id(profile);
+        }
         let metadata = registration_metadata(
             authority,
             state_transaction,
-            &RegistrationAction::baseline(&trigger),
+            &action,
             preauthorized_manifest_contract_subject,
             current_bindings,
         )?;

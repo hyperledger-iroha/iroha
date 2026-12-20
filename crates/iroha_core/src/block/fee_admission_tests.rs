@@ -817,7 +817,7 @@ fn prepared_execute_trigger_retains_nested_gas_on_success_and_rejection() {
             )));
         }
         let expected_nested_gas =
-            crate::gas::meter_instructions(&nested_instructions, &crate::gas::DEFAULT_ZK_GAS)
+            crate::gas::meter_instructions(&nested_instructions, &state.view().zk().gas)
                 .expect("gas quote must complete for this fixture");
         let trigger = Trigger::new(
             trigger_id.clone(),
@@ -843,7 +843,7 @@ fn prepared_execute_trigger_retains_nested_gas_on_success_and_rejection() {
         let execute_instruction = InstructionBox::from(ExecuteTrigger::new(trigger_id));
         let expected_base_gas = crate::gas::meter_instructions(
             core::slice::from_ref(&execute_instruction),
-            &crate::gas::DEFAULT_ZK_GAS,
+            &state.view().zk().gas,
         )
         .expect("gas quote must complete for this fixture");
         let (max_clock_drift, tx_limits) = {
@@ -879,6 +879,8 @@ fn prepared_execute_trigger_retains_nested_gas_on_success_and_rejection() {
         let (mut state_block, state_block_recorder) =
             crate::block::ValidBlock::start_component_execution(&block.clone().into(), state)
                 .expect("original writer-first component execution");
+        let (controller, record_gas) =
+            first_authority_record(&state_block.world, &authority, &keypair);
         let valid = block
             .validate_and_record_transactions(&mut state_block, state_block_recorder)
             .unpack(|_| {});
@@ -908,8 +910,13 @@ fn prepared_execute_trigger_retains_nested_gas_on_success_and_rejection() {
         );
         assert_eq!(
             state_block.gas_used_in_block,
-            expected_base_gas.saturating_add(expected_nested_gas),
-            "authored and nested trigger work must be block-accounted exactly once"
+            expected_base_gas + expected_nested_gas + record_gas,
+            "authored work, nested work and one authority record must count exactly once"
+        );
+        assert_eq!(
+            state_block.world.account_controller(&authority),
+            (!reject_nested_action).then_some(&controller),
+            "only a successful trigger retains its authority record without a fee"
         );
         let marker_value = state_block
             .world

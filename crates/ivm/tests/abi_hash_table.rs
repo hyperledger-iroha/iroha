@@ -18,8 +18,8 @@ fn abi_hash_markdown_matches_computed_values() {
     }
     assert_eq!(
         rows.len(),
-        3,
-        "expected baseline, lifecycle and carrier profile rows"
+        4,
+        "expected baseline, lifecycle, carrier and billing profile rows"
     );
     let mut parsed = Vec::new();
     for row in rows {
@@ -54,4 +54,43 @@ fn abi_hash_markdown_matches_computed_values() {
     );
     assert_ne!(carrier.1, named.1);
     assert_ne!(carrier.1, v1.1);
+    let billing = parsed
+        .iter()
+        .find(|(name, _)| name == ivm::syscalls::SUBSCRIPTION_BILLING_HOST_PROFILE)
+        .expect("fixed billing profile row");
+    assert_eq!(
+        billing.1,
+        hex::encode(ivm::IvmProfileId::C10_SUBSCRIPTION_BILLING.abi_hash())
+    );
+    for other in [v1, named, carrier] {
+        assert_ne!(billing.1, other.1);
+    }
+}
+
+#[test]
+fn subscription_static_validation_and_loading_agree() {
+    let profile = ivm::IvmProfileId::C10_SUBSCRIPTION_BILLING;
+    let mut bytes = ivm::ProgramMetadata::default().encode_for_profile(profile, 0);
+    bytes.extend_from_slice(&ivm::syscalls::SUBSCRIPTION_BILLING_CODE);
+    ivm::IVM::validate_program_for_profile(&bytes, profile).unwrap();
+    let mut vm = ivm::IVM::new(100_000);
+    vm.load_program_for_profile(&bytes, profile).unwrap();
+    assert_eq!(vm.profile_id(), profile);
+    for other in ivm::IvmProfileId::IMPLEMENTED {
+        if other != profile {
+            assert!(ivm::IVM::validate_program_for_profile(&bytes, other).is_err());
+            assert!(
+                ivm::IVM::new(100_000)
+                    .load_program_for_profile(&bytes, other)
+                    .is_err()
+            );
+        }
+    }
+    bytes.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
+    assert!(ivm::IVM::validate_program_for_profile(&bytes, profile).is_err());
+    assert!(
+        ivm::IVM::new(100_000)
+            .load_program_for_profile(&bytes, profile)
+            .is_err()
+    );
 }

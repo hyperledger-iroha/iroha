@@ -2035,3 +2035,87 @@ fn wallet_advance_v1_crash_matrix_restored_snapshots() {
         "{rolled_back} {same_head}"
     );
 }
+
+#[test]
+fn wallet_advance_v1_crash_matrix_send_needs_irreversible_authority() {
+    for policy in POLICIES {
+        let (device, fixture, slot, bootstrap) = bootstrapped_device(policy, 0x67);
+        let send = test_support::send_after_bootstrap(&fixture, &bootstrap);
+        let before = device.open().status(&slot).unwrap();
+        let request = advance_request(before.marker().unwrap(), &send);
+        let signed = device.platform.with(|state| state.sign_calls);
+        let blocked = KagemushaWalletProviderErrorV1::Invalid {
+            field: "offline Payment requires irreversible custody",
+        };
+        for _ in 0..2 {
+            let mut provider = device.open();
+            assert_eq!(
+                provider.advance(&slot, &TestOwnerV1, &request),
+                Err(blocked)
+            );
+            assert_eq!(provider.status(&slot).unwrap(), before);
+            assert!(matches!(
+                provider.lookup(&slot, &request.operation_id),
+                Ok(KagemushaWalletLookupV1::Unknown)
+            ));
+            assert_eq!(device.platform.with(|state| state.sign_calls), signed);
+        }
+
+        // Import a Selected operation from a model in which dispatch was allowed.
+        // Losing that premise must leave the exact operation Pending even after reopen.
+        device.platform.with(|state| {
+            state.model_irreversible_send = true;
+            state.sign_unavailable = true;
+        });
+        assert!(matches!(
+            device.open().advance(&slot, &TestOwnerV1, &request),
+            Ok(KagemushaWalletAdvanceOutcomeV1::Pending { .. })
+        ));
+        device.platform.with(|state| {
+            state.model_irreversible_send = false;
+            state.sign_unavailable = false;
+        });
+        let signed = device.platform.with(|state| state.sign_calls);
+        for _ in 0..2 {
+            let mut provider = device.open();
+            assert!(matches!(
+                provider.advance(&slot, &TestOwnerV1, &request),
+                Ok(KagemushaWalletAdvanceOutcomeV1::Pending { .. })
+            ));
+            assert!(matches!(
+                provider.lookup(&slot, &request.operation_id),
+                Ok(KagemushaWalletLookupV1::SelectedUnsigned { .. })
+            ));
+            assert_eq!(device.platform.with(|state| state.sign_calls), signed);
+        }
+
+        // Even an exact previously Released record cannot be a new publication grant.
+        device
+            .platform
+            .with(|state| state.model_irreversible_send = true);
+        let original = released(
+            device
+                .open()
+                .advance(&slot, &TestOwnerV1, &request)
+                .unwrap(),
+        );
+        device
+            .platform
+            .with(|state| state.model_irreversible_send = false);
+        let signed = device.platform.with(|state| state.sign_calls);
+        let mut provider = device.open();
+        assert_eq!(
+            provider.advance(&slot, &TestOwnerV1, &request),
+            Err(blocked)
+        );
+        assert_eq!(device.platform.with(|state| state.sign_calls), signed);
+        // Internal readback for claim recovery retains exactly the original bytes.
+        let KagemushaWalletLookupV1::Retained(private) =
+            provider.lookup(&slot, &request.operation_id).unwrap()
+        else {
+            panic!("private custody lost")
+        };
+        assert_eq!(private.frame, original.frame);
+        assert!(crate::kagemusha_wallet_state_v1::NativeCapsuleV1::Ordinary(send).issues_payment());
+    }
+}

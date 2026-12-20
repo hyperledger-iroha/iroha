@@ -1827,6 +1827,11 @@ impl CompilerOptions {
     /// # Errors
     /// The baseline engine implements only the ABI V1 interface profile.
     pub fn target_profile(&self) -> Result<crate::IvmProfileId, String> {
+        if self.host_policy == crate::SyscallPolicy::AbiV1SubscriptionBilling {
+            return Err(
+                "subscription billing requires the exact C10 time-trigger image".to_owned(),
+            );
+        }
         crate::IvmProfileId::of_engine_policy(self.engine, self.host_policy).ok_or_else(|| {
             "the baseline engine implements only the ABI V1 host profile; the contract lifecycle host profile requires the C10 engine (`CompilerOptions::c10`)"
                 .to_owned()

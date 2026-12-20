@@ -1383,8 +1383,9 @@ binding sinks; the compiled profile is now `82e3b93f`, with `a7d5eaa2`,
 `dd803a10` and `cbf1bd12` as rejection fixtures, and its maximum proof is
 9,436,144 bytes; its diagnostic proofs verify likewise in 336 s and 330 s.
 The compiled profile then binds every verifier-derived fixed table by digest
-(profile `694620f9`, with `82e3b93f` as a rejection fixture); no constraint or
-proof byte changes. Unconstrained sibling ordinals and forged-proof controls
+and uses the 50-byte wallet commitment in Projection (profile `e8688e55`).
+Both `694620f9` and `82e3b93f` are rejection fixtures. The proof format is
+unchanged. Earlier proof measurements do not qualify this profile. Unconstrained sibling ordinals and forged-proof controls
 remain open.
 
 The public presentation window has one definition, recorded in the

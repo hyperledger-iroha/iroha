@@ -8,25 +8,20 @@ use iroha::query::QueryError;
 use iroha::{blocking::Client, crypto::KeyPair, data_model::prelude::*};
 use iroha_data_model::{
     ValidationFail,
+    isi::error::{InstructionExecutionError, Mismatch, TypeError},
     query::error::{FindError, QueryExecutionFail},
+    transaction::error::TransactionRejectionReason,
 };
 use iroha_executor_data_model::permission::asset::CanTransferAsset;
 use iroha_model_base::domain::DomainId;
-use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
 use iroha_test_network::*;
 use iroha_test_samples::{ALICE_ID, gen_account_in};
-use iroha_torii_shared::status::Status;
 use std::{
-    sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     thread::sleep,
     time::{Duration, Instant},
 };
-static GENESIS_STATUS: OnceLock<std::result::Result<(), ()>> = OnceLock::new();
-static SERIAL_NETWORK_GUARD: OnceLock<sandbox::NetworkParallelismGuard> = OnceLock::new();
 const QUERY_RETRIES: usize = 1_200;
 const QUERY_RETRY_DELAY: Duration = Duration::from_millis(100);
 const NON_EMPTY_BLOCK_TIMEOUT: Duration = Duration::from_secs(240);
@@ -50,9 +45,6 @@ impl ClientPool {
             clients
         };
         Self { clients, index: 0 }
-    }
-    fn len(&self) -> usize {
-        self.clients.len()
     }
     fn current(&self) -> &Client {
         &self.clients[self.index]
@@ -106,20 +98,6 @@ fn named_asset_definition(
         iroha_data_model::asset::AssetBalancePolicy::Global,
         Some(owning_domain),
     )
-}
-fn is_transient_client_error(err: &Report) -> bool {
-    const NEEDLES: [&str; 6] = [
-        "Failed to send http",
-        "error sending request for url",
-        "operation timed out",
-        "Connection refused",
-        "connection closed",
-        "connection reset",
-    ];
-    err.chain().any(|cause| {
-        let text = cause.to_string();
-        NEEDLES.iter().any(|needle| text.contains(needle))
-    })
 }
 fn retry_query<T, F>(mut f: F) -> Result<T>
 where
@@ -249,202 +227,53 @@ fn wait_for_asset_absent(
         sleep(QUERY_RETRY_DELAY);
     }
 }
-/// Ensure noisy tracing is silenced before any network is spawned.
-#[allow(unsafe_code)]
-fn install_quiet_tracing() {
-    static QUIET_TRACE: OnceLock<()> = OnceLock::new();
-    QUIET_TRACE.get_or_init(|| {
-        if std::env::var_os("IROHA_TEST_SERIALIZE_NETWORKS").is_none() {
-            // Safety: asset tests serialize env mutation via QUIET_TRACE.
-            unsafe {
-                std::env::set_var("IROHA_TEST_SERIALIZE_NETWORKS", "1");
-            }
-        }
-    });
-}
-fn ivm_build_profile_exists() -> bool {
-    iroha_test_samples::ivm_build_profile_path().is_file()
-}
-fn quiet_network_builder_base() -> NetworkBuilder {
+fn quiet_network_builder() -> NetworkBuilder {
     init_instruction_registry();
     NetworkBuilder::new()
         .with_peers(4)
         .with_block_cadence(FAST_PIPELINE_TIME)
         .with_ivm_fuel(IvmFuelConfig::Unset)
 }
-fn quiet_network_builder() -> NetworkBuilder {
-    install_quiet_tracing();
-    quiet_network_builder_base()
-}
-fn submit_or_skip(
-    clients: &mut ClientPool,
-    instruction: impl Into<InstructionBox>,
-    context: &str,
-) -> Result<Option<()>> {
-    submit_or_tolerate_timeout(clients, instruction, context)
-}
-fn submit_tx_or_skip(
-    clients: &mut ClientPool,
-    tx: &iroha::data_model::transaction::SignedTransaction,
-    context: &str,
-) -> Result<Option<()>> {
-    let mut last_err = None;
-    let mut accepted = false;
-    for _ in 0..clients.len() {
-        let client = clients.next();
-        match client.submit_transaction(tx) {
-            Ok(_) => {
-                accepted = true;
-            }
-            Err(err) => {
-                if is_duplicate_tx_error(&err) {
-                    accepted = true;
-                    continue;
-                }
-                if is_transient_client_error(&err) {
-                    last_err = Some(err);
-                    continue;
-                }
-                return sandbox::handle_result::<()>(Err(err), context);
-            }
-        }
+// The committed registration uses the integer spec and the rejected amount
+// in this fixture is exactly 0.01. A transport failure cannot prove either.
+fn require_fractional_rejection(result: Result<()>) -> Result<()> {
+    let error = result
+        .err()
+        .ok_or_else(|| eyre!("fractional instruction was applied to an integer asset"))?;
+    let expected = TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
+        InstructionExecutionError::from(TypeError::AssetNumericSpec(Mismatch {
+            expected: NumericSpec::integer(),
+            actual: NumericSpec::fractional(2),
+        })),
+    ));
+    if error.downcast_ref::<TransactionRejectionReason>() != Some(&expected) {
+        return Err(error.wrap_err("expected the exact integer asset numeric spec rejection"));
     }
-    if accepted {
-        Ok(Some(()))
-    } else {
-        sandbox::handle_result::<()>(
-            Err(last_err.unwrap_or_else(|| eyre!("all peers unreachable"))),
-            context,
-        )
-    }
+    Ok(())
 }
-fn submit_or_tolerate_timeout(
-    clients: &mut ClientPool,
-    instruction: impl Into<InstructionBox>,
-    context: &str,
-) -> Result<Option<()>> {
-    let tx = signed_transaction(clients.current(), [instruction.into()])?;
-    submit_tx_or_skip(clients, &tx, context)
+
+// Each asset scenario has its own genesis. A failure in one scenario cannot
+// supply the startup result of another, even in a shared test executable.
+fn require_asset_step<T>(result: Result<Option<T>>, context: &str) -> Result<T> {
+    result
+        .wrap_err_with(|| format!("asset scenario failed during {context}"))?
+        .ok_or_else(|| eyre!("asset scenario requires {context}"))
 }
-fn signed_transaction(
-    client: &Client,
-    instructions: impl IntoIterator<Item = InstructionBox>,
-) -> Result<SignedTransaction> {
-    let account = client.account_client();
-    let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
-        instructions,
-        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-        Metadata::default(),
-    ))?;
-    let quote = client
-        .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })?;
-    eyre::ensure!(
-        payload
-            .fee_payment
-            .has_same_payer_and_gas_bound(&quote.intent),
-        "fee quote changed the selected payer or gas bound"
-    );
-    payload.fee_payment = quote.intent;
-    account.sign_transaction(payload).map_err(Into::into)
-}
-fn is_tx_confirmation_timeout(err: &Report) -> bool {
-    const NEEDLES: [&str; 4] = [
-        "haven't got tx confirmation within",
-        "transaction queued for too long",
-        "Connection dropped without `Committed/Applied` or `Rejected` event",
-        "fallback status check failed",
-    ];
-    err.chain().any(|cause| {
-        let text = cause.to_string();
-        NEEDLES.iter().any(|needle| text.contains(needle))
-    })
-}
-fn is_duplicate_tx_error(err: &Report) -> bool {
-    const NEEDLES: [&str; 6] = [
-        "PRTRY:ALREADY_COMMITTED",
-        "PRTRY:ALREADY_ENQUEUED",
-        "already_committed",
-        "already_enqueued",
-        "transaction already committed",
-        "transaction already present in the queue",
-    ];
-    err.chain().any(|cause| {
-        let text = cause.to_string();
-        NEEDLES.iter().any(|needle| text.contains(needle))
-    })
-}
+
 fn start_test_network_with_builder(
     builder: NetworkBuilder,
-) -> Option<(sandbox::SerializedNetwork, tokio::runtime::Runtime)> {
-    if !ivm_build_profile_exists() {
-        eprintln!("Skipping test: missing IVM build profile");
-        return None;
-    }
-    SERIAL_NETWORK_GUARD.get_or_init(|| sandbox::override_network_parallelism(Some(true), None));
-    if matches!(GENESIS_STATUS.get(), Some(Err(()))) {
-        eprintln!("Skipping test: failed to start network (cached)");
-        return None;
-    }
-    if let Err(err) = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
-        let report = Report::new(err);
-        if let Some(reason) = sandbox::sandbox_reason(&report) {
-            eprintln!(
-                "sandboxed network restriction detected while running asset tests; skipping ({reason})"
-            );
-            return None;
-        }
-        panic!("failed during bind preflight: {report}");
-    }
-    let serial_guard = sandbox::serial_guard();
-    if matches!(GENESIS_STATUS.get(), Some(Err(()))) {
-        eprintln!("Skipping test: failed to start network (cached)");
-        return None;
-    }
-    let (network, runtime) = builder
-        .with_auto_populated_trusted_peers()
-        .with_min_peers(4)
-        .build_blocking();
-    // Preflight binding check to avoid long hangs when the sandbox forbids sockets.
-    if let Err(err) = network
-        .peers()
-        .iter()
-        .try_for_each(|peer| -> std::io::Result<()> {
-            std::net::TcpListener::bind(peer.p2p_address())?;
-            std::net::TcpListener::bind(peer.api_address())?;
-            Ok(())
-        })
-    {
-        match sandbox::handle_result::<()>(Err(err.into()), "bind preflight") {
-            Ok(None) => return None,
-            Ok(Some(())) => unreachable!("sandbox handler should not return Some on Err"),
-            Err(err) => panic!("failed during bind preflight: {err}"),
-        }
-    }
-    if let Err(err) = runtime.block_on(async { network.start_all().await }) {
-        match sandbox::handle_result::<()>(Err(err), "start test network") {
-            Ok(None) => return None,
-            Ok(Some(())) => unreachable!("sandbox handler should not return Some on Err"),
-            Err(err) => {
-                let _ = GENESIS_STATUS.set(Err(()));
-                panic!("failed to start test network: {err}");
-            }
-        }
-    }
-    if let Err(err) = runtime.block_on(async { network.ensure_blocks(1).await }) {
-        match sandbox::handle_result::<()>(Err(err), "reach block 1") {
-            Ok(None) => return None,
-            Ok(Some(())) => unreachable!("sandbox handler should not return Some on Err"),
-            Err(err) => {
-                let _ = GENESIS_STATUS.set(Err(()));
-                panic!("failed to reach block 1: {err}");
-            }
-        }
-    }
-    let _ = GENESIS_STATUS.set(Ok(()));
-    Some((
-        sandbox::SerializedNetwork::new(network, serial_guard),
-        runtime,
-    ))
+    context: &str,
+) -> Result<(sandbox::SerializedNetwork, tokio::runtime::Runtime)> {
+    let profile = iroha_test_samples::ivm_build_profile_path();
+    eyre::ensure!(
+        profile.is_file(),
+        "missing IVM build profile at {}",
+        profile.display()
+    );
+    require_asset_step(
+        sandbox::start_network_blocking_or_skip(builder, context),
+        context,
+    )
 }
 #[test]
 // This test is also covered at the UI level in the iroha_cli tests
@@ -478,20 +307,14 @@ fn client_add_asset_quantities_should_increase_asset_amounts() -> Result<()> {
         owning_domain,
     );
     let builder = quiet_network_builder();
-    let Some((network, _rt)) = start_test_network_with_builder(builder) else {
-        return Ok(());
-    };
+    let (network, _rt) = start_test_network_with_builder(
+        builder,
+        stringify!(client_add_asset_quantities_should_increase_asset_amounts),
+    )?;
     let env_dir = network.env_dir().to_path_buf();
     let mut clients = ClientPool::new(&network);
     let torii = clients.current().client().endpoint().clone();
-    if status_or_skip(
-        get_status_with_retry_or_storage(&network, clients.next(), "initial status"),
-        "initial status",
-    )?
-    .is_none()
-    {
-        return Ok(());
-    }
+    get_status_with_retry_or_storage(&network, clients.next(), "initial status")?;
     for definition in [
         asset_definition.clone(),
         big_asset_definition.clone(),
@@ -587,7 +410,6 @@ fn client_add_asset_quantities_should_increase_asset_amounts() -> Result<()> {
     )?;
     Ok(())
 }
-#[allow(unused_must_use)]
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::expect_fun_call)]
 #[test]
@@ -651,17 +473,13 @@ fn find_rate_and_make_exchange_isi_should_succeed() -> Result<()> {
                     })
                     .collect(),
             );
-        let Some((network, rt)) = start_test_network_with_builder(builder) else {
-            return Ok(());
-        };
+        let (network, rt) = start_test_network_with_builder(
+            builder,
+            stringify!(find_rate_and_make_exchange_isi_should_succeed),
+        )?;
         let mut clients = ClientPool::new(&network);
-        let mut status = match status_or_skip(
-            get_status_with_retry_or_storage(&network, clients.next(), "initial status"),
-            "initial status",
-        )? {
-            Some(status) => status,
-            None => return Ok(()),
-        };
+        let mut status =
+            get_status_with_retry_or_storage(&network, clients.next(), "initial status")?;
         let mut last_non_empty_height = status.blocks_non_empty;
         for (definition, name, owning_domain) in [
             (rate_def.clone(), rate_name, exchange_domain),
@@ -686,23 +504,22 @@ fn find_rate_and_make_exchange_isi_should_succeed() -> Result<()> {
             Mint::asset_quantity(10_u32, seller_btc.clone()).into(),
             Mint::asset_quantity(200_u32, buyer_eth.clone()).into(),
         ];
-        let seed_tx = signed_transaction(clients.current(), seed_instructions)?;
-        if submit_tx_or_skip(&mut clients, &seed_tx, "seed exchange balances")?.is_none() {
-            return Ok(());
-        }
-        status = match status_or_skip(
-            sync_after_submission(
-                &network,
-                &rt,
-                clients.next(),
-                last_non_empty_height,
-                "seed exchange balances",
-            ),
+        // The blocking SDK quotes the chosen payer, submits once and reconciles
+        // the signed transaction to Applied finality before peer convergence.
+        clients
+            .next()
+            .submit_all(
+                seed_instructions,
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .wrap_err("seed exchange balances")?;
+        status = sync_after_submission(
+            &network,
+            &rt,
+            clients.next(),
+            last_non_empty_height,
             "seed exchange balances",
-        )? {
-            Some(status) => status,
-            None => return Ok(()),
-        };
+        )?;
         last_non_empty_height = status.blocks_non_empty;
         wait_for_asset_value(
             &mut clients,
@@ -732,25 +549,16 @@ fn find_rate_and_make_exchange_isi_should_succeed() -> Result<()> {
                     let instruction = Grant::account_permission(permission, alice_id.clone());
                     let owner_client = network.peers()[0]
                         .client_for(asset_id.account(), owner_key_pair.private_key().clone());
-                    let transaction = signed_transaction(&owner_client, [instruction.into()])?;
-                    if submit_tx_or_skip(&mut clients, &transaction, "grant transfer permission")?
-                        .is_none()
-                    {
-                        return Ok(());
-                    }
-                    status = match status_or_skip(
-                        sync_after_submission(
-                            &network,
-                            &rt,
-                            clients.next(),
-                            last_non_empty_height,
-                            "grant transfer permission",
-                        ),
+                    owner_client
+                        .submit(instruction, FeePaymentIntent::authority(Vec::new(), None))
+                        .wrap_err("grant transfer permission")?;
+                    status = sync_after_submission(
+                        &network,
+                        &rt,
+                        clients.next(),
+                        last_non_empty_height,
                         "grant transfer permission",
-                    )? {
-                        Some(status) => status,
-                        None => return Ok(()),
-                    };
+                    )?;
                     last_non_empty_height = status.blocks_non_empty;
                     Ok::<(), eyre::Report>(())
                 };
@@ -765,23 +573,20 @@ fn find_rate_and_make_exchange_isi_should_succeed() -> Result<()> {
             Transfer::asset_quantity(seller_btc.clone(), 10_u32, buyer_id.clone()).into(),
             Transfer::asset_quantity(buyer_eth.clone(), 10_u32 * rate, seller_id.clone()).into(),
         ];
-        let transfer_tx = signed_transaction(clients.current(), transfer_instructions)?;
-        if submit_tx_or_skip(&mut clients, &transfer_tx, "exchange transfers")?.is_none() {
-            return Ok(());
-        }
-        if let Some(_status) = status_or_skip(
-            sync_after_submission(
-                &network,
-                &rt,
-                clients.next(),
-                last_non_empty_height,
-                "exchange transfers",
-            ),
+        clients
+            .next()
+            .submit_all(
+                transfer_instructions,
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .wrap_err("exchange transfers")?;
+        sync_after_submission(
+            &network,
+            &rt,
+            clients.next(),
+            last_non_empty_height,
             "exchange transfers",
-        )? {
-        } else {
-            return Ok(());
-        }
+        )?;
         let seller_eth = AssetId::new(eth_def, seller_id.clone());
         let buyer_btc = AssetId::new(btc_def, buyer_id.clone());
         // after: seller has $ETH200 and buyer has $BTC10
@@ -820,18 +625,10 @@ fn transfer_asset_definition() -> Result<()> {
         DomainId::try_new("domain", "universal").expect("domain should be valid");
     builder = builder
         .with_genesis_instruction(register::account(new_owner_id.clone(), domain_id.clone()));
-    let Some((network, _rt)) = start_test_network_with_builder(builder) else {
-        return Ok(());
-    };
+    let (network, _rt) =
+        start_test_network_with_builder(builder, stringify!(transfer_asset_definition))?;
     let mut clients = ClientPool::new(&network);
-    if status_or_skip(
-        get_status_with_retry_or_storage(&network, clients.next(), "initial status"),
-        "initial status",
-    )?
-    .is_none()
-    {
-        return Ok(());
-    }
+    get_status_with_retry_or_storage(&network, clients.next(), "initial status")?;
     let register_instruction: InstructionBox =
         Register::asset_definition(AssetDefinition::numeric(
             asset_definition_id.clone(),
@@ -855,15 +652,13 @@ fn transfer_asset_definition() -> Result<()> {
         "unexpected asset definition owner",
         "asset definition registration",
     )?;
-    if submit_or_tolerate_timeout(
-        &mut clients,
-        Transfer::asset_definition(alice_id, asset_definition_id.clone(), new_owner_id.clone()),
-        "transfer asset definition",
-    )?
-    .is_none()
-    {
-        return Ok(());
-    }
+    clients
+        .next()
+        .submit(
+            Transfer::asset_definition(alice_id, asset_definition_id.clone(), new_owner_id.clone()),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .wrap_err("transfer asset definition")?;
     wait_for_asset_definition_owner(
         &mut clients,
         &asset_definition_id,
@@ -897,26 +692,18 @@ fn fail_if_dont_satisfy_spec() -> Result<()> {
             DomainId::try_new("domain", "universal").expect("domain should be valid");
         builder =
             builder.with_genesis_instruction(register::account(dest_id.clone(), domain_id.clone()));
-        let Some((network, _rt)) = start_test_network_with_builder(builder) else {
-            return Ok(());
-        };
+        let (network, _rt) =
+            start_test_network_with_builder(builder, stringify!(fail_if_dont_satisfy_spec))?;
         let env_dir = network.env_dir().to_path_buf();
         let mut clients = ClientPool::new(&network);
         let torii = clients.current().client().endpoint().clone();
-        if status_or_skip(
-            get_status_with_retry_or_storage(&network, clients.next(), "initial status"),
-            "initial status",
-        )
-        .map_err(|err| {
-            err.wrap_err(format!(
-                "initial status; torii={torii}, env_dir={}",
-                env_dir.display()
-            ))
-        })?
-        .is_none()
-        {
-            return Ok(());
-        }
+        get_status_with_retry_or_storage(&network, clients.next(), "initial status")
+            .wrap_err_with(|| {
+                format!(
+                    "initial status; torii={torii}, env_dir={}",
+                    env_dir.display()
+                )
+            })?;
         let register_instruction: InstructionBox =
             Register::asset_definition(asset_definition.clone()).into();
         clients.next().submit::<InstructionBox>(
@@ -924,21 +711,18 @@ fn fail_if_dont_satisfy_spec() -> Result<()> {
             iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )?;
         // Seed the registered asset definition under Alice's authority.
-        if submit_or_skip(
-            &mut clients,
-            Mint::asset_quantity(1_u32, asset_id.clone()),
-            "seed mint integer asset",
-        )
-        .map_err(|err| {
-            err.wrap_err(format!(
-                "seed mint integer asset; torii={torii}, env_dir={}",
-                env_dir.display()
-            ))
-        })?
-        .is_none()
-        {
-            return Ok(());
-        }
+        clients
+            .next()
+            .submit(
+                Mint::asset_quantity(1_u32, asset_id.clone()),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .wrap_err_with(|| {
+                format!(
+                    "seed mint integer asset; torii={torii}, env_dir={}",
+                    env_dir.display()
+                )
+            })?;
         let isi = |quantity: Quantity| {
             [
                 Mint::asset_quantity(quantity.clone(), asset_id.clone()).into(),
@@ -952,22 +736,18 @@ fn fail_if_dont_satisfy_spec() -> Result<()> {
             .expect("fractional test quantity must be valid");
         // No fractional operations should change the state
         let before = asset_value(&mut clients, &asset_id)?;
+        eyre::ensure!(
+            before == Quantity::one(),
+            "expected the exact seeded balance"
+        );
         let dest_asset_id = AssetId::new(asset_definition_id.clone(), dest_id.clone());
         for op in isi(fractional_value) {
             let client = clients.next();
-            match client.submit::<InstructionBox>(
-                op,
-                iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
-            ) {
-                Ok(_) => panic!("Should be rejected due to non integer value"),
-                Err(err) => {
-                    if let Some(reason) = sandbox::sandbox_reason(&eyre!(err.to_string())) {
-                        return Err(eyre!(
-                            "sandboxed network restriction detected during fractional rejection flow: {reason}"
-                        ));
-                    }
-                }
-            }
+            require_fractional_rejection(
+                client
+                    .submit::<InstructionBox>(op, FeePaymentIntent::authority(Vec::new(), None))
+                    .map(|_| ()),
+            )?;
             // State unchanged for source and no asset created for destination
             let now = asset_value(&mut clients, &asset_id)?;
             assert_eq!(now, before, "fractional op must not change balance");
@@ -1046,9 +826,6 @@ fn fail_if_dont_satisfy_spec() -> Result<()> {
     }
     Ok(())
 }
-fn status_or_skip(res: Result<Status>, context: &str) -> Result<Option<Status>> {
-    sandbox::handle_result(res, context)
-}
 mod register {
     use super::*;
     pub fn domain(id_literal: &str) -> Register<Domain> {
@@ -1066,40 +843,77 @@ mod helper_tests {
     use super::*;
     use iroha_data_model::parameter::SumeragiParameters;
     #[test]
-    fn tx_confirmation_timeout_includes_fallback_status() {
+    fn asset_steps_require_real_results_and_preserve_independent_failures() -> Result<()> {
+        for reason in ["daemon unavailable", "invalid genesis"] {
+            let error = require_asset_step::<()>(Err(eyre!(reason)), "network startup")
+                .expect_err("every startup failure must reach the test");
+            assert_eq!(error.root_cause().to_string(), reason);
+        }
+        assert!(require_asset_step::<()>(Ok(None), "network startup").is_err());
+        assert_eq!(require_asset_step(Ok(Some(4)), "network startup")?, 4);
+        Ok(())
+    }
+    #[test]
+    fn fractional_rejection_requires_exact_spec_and_scale() -> Result<()> {
+        let mismatch = |expected, actual| {
+            Report::new(TransactionRejectionReason::Validation(
+                ValidationFail::InstructionFailed(InstructionExecutionError::Evaluate(
+                    iroha_data_model::isi::error::InstructionEvaluationError::Type(
+                        TypeError::AssetNumericSpec(Mismatch { expected, actual }),
+                    ),
+                )),
+            ))
+        };
+        let integer = NumericSpec::integer();
+        let cents = NumericSpec::fractional(2);
+        require_fractional_rejection(Err(mismatch(integer, cents)))?;
+        assert!(require_fractional_rejection(Ok(())).is_err());
+        assert!(require_fractional_rejection(Err(mismatch(cents, integer))).is_err());
+        assert!(
+            require_fractional_rejection(Err(mismatch(integer, NumericSpec::fractional(1))))
+                .is_err()
+        );
+        let unauthorized = TransactionRejectionReason::Validation(ValidationFail::NotPermitted(
+            "integer asset".into(),
+        ));
+        assert!(require_fractional_rejection(Err(Report::new(unauthorized))).is_err());
+        Ok(())
+    }
+    #[test]
+    fn fractional_rejection_refuses_fallback_timeouts() {
         let err = eyre!("transaction confirmation timed out; fallback status check failed");
-        assert!(is_tx_confirmation_timeout(&err));
+        assert!(require_fractional_rejection(Err(err)).is_err());
     }
     #[test]
-    fn tx_confirmation_timeout_includes_queue_stall() {
+    fn fractional_rejection_refuses_queue_stalls() {
         let err = eyre!("transaction queued for too long");
-        assert!(is_tx_confirmation_timeout(&err));
+        assert!(require_fractional_rejection(Err(err)).is_err());
     }
     #[test]
-    fn duplicate_tx_error_detects_queue_conflicts() {
+    fn fractional_rejection_refuses_duplicate_and_malformed_transactions() {
         let committed = eyre!(
             "Unexpected transaction response; status: 409 Conflict; reject code: PRTRY:ALREADY_COMMITTED; response body: transaction already committed to the blockchain"
         );
-        assert!(is_duplicate_tx_error(&committed));
+        assert!(require_fractional_rejection(Err(committed)).is_err());
         let enqueued = eyre!(
             "Unexpected transaction response; status: 409 Conflict; reject code: PRTRY:ALREADY_ENQUEUED; response body: transaction already present in the queue"
         );
-        assert!(is_duplicate_tx_error(&enqueued));
+        assert!(require_fractional_rejection(Err(enqueued)).is_err());
         let other = eyre!(
             "Unexpected transaction response; status: 400 Bad Request; response body: invalid transaction"
         );
-        assert!(!is_duplicate_tx_error(&other));
+        assert!(require_fractional_rejection(Err(other)).is_err());
     }
     #[test]
-    fn transient_client_error_detects_request_failures() {
+    fn fractional_rejection_refuses_transport_and_untyped_failures() {
         let err = eyre!("Failed to send http POST request to http://127.0.0.1:1/query");
-        assert!(is_transient_client_error(&err));
+        assert!(require_fractional_rejection(Err(err)).is_err());
         let non_transient = eyre!("Transaction rejected");
-        assert!(!is_transient_client_error(&non_transient));
+        assert!(require_fractional_rejection(Err(non_transient)).is_err());
     }
     #[test]
     fn quiet_network_builder_uses_fast_pipeline_time() {
-        let builder = quiet_network_builder_base();
+        let builder = quiet_network_builder();
         assert_eq!(builder.configured_block_cadence(), Some(FAST_PIPELINE_TIME));
         let parameters = SumeragiParameters {
             block_cadence_ms: u64::try_from(FAST_PIPELINE_TIME.as_millis())

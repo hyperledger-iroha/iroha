@@ -10,9 +10,7 @@ use std::num::NonZeroU64;
 
 #[test]
 fn all_register_paths_include_cold_dirty_rebuilds_without_any_heap_request() {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock();
     let original = AllocationBudget::new(128 * 1024 * 1024);
     let mut vm = IVM::try_new_with_memory_budget(10_000, &original).unwrap();
     let occupied = original.reserved_bytes();

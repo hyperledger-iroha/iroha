@@ -265,7 +265,8 @@ impl Core {
             self.proposal = None;
         }
         self.late_entry = false;
-        // Recorded votes are never re-sent once the view changed.
+        // Current-view retransmission ends here. The independent durable
+        // Prepare replay (§7.4) never reads mine or its retry deadlines.
         self.mine = Mine {
             timeout: self.mine.timeout.take(),
             ..Mine::default()

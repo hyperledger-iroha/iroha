@@ -259,8 +259,22 @@ fn policy_size_and_signed_rotation_envelope_have_independent_bounds() {
         policy.admins.sort();
         policy
     };
-    let exact = candidate(31_977, None);
-    let oversized = candidate(31_940, Some(keys[0].public_key()));
+    // Measure the actual policy fields with the same compact length widths
+    // as at the boundary. Either roster can have the even canonical length.
+    let sample = points.len() * 1_024;
+    let frames = [None, Some(keys[0].public_key())].map(|short_key| {
+        let bytes = norito::canonical_frame_len(&candidate(sample, short_key)).unwrap();
+        (bytes, short_key)
+    });
+    let policy_at = |target: usize| {
+        let (base, short_key) = frames
+            .into_iter()
+            .find(|&(base, _)| target >= base && (target - base).is_multiple_of(2))
+            .expect("one roster must reach the requested byte parity");
+        candidate(sample + (target - base) / 2, short_key)
+    };
+    let exact = policy_at(65_536);
+    let oversized = policy_at(65_537);
     assert_eq!(norito::encode_canonical(&exact).unwrap().len(), 65_536);
     assert_eq!(norito::encode_canonical(&oversized).unwrap().len(), 65_537);
     exact.id().unwrap();

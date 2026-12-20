@@ -114,10 +114,10 @@ fn run_child(root: &Path, case: usize, mode: &str) -> (std::process::ExitStatus,
     // All child temporaries belong to this disposable parent directory,
     // including the Kura whose destructor process::exit deliberately skips.
     io_fixture::configure_temporary_directories(&mut command, root);
-    let mut child = command
+    command
         .stdout(File::create(&stdout_path).unwrap())
-        .stderr(File::create(&stderr_path).unwrap())
-        .spawn()
+        .stderr(File::create(&stderr_path).unwrap());
+    let mut child = crate::unit_test_support::spawn_test_child(|| command.spawn())
         .expect("run only this disposable reward test subprocess");
     let deadline = started + CHILD_TIMEOUT;
     let status = loop {

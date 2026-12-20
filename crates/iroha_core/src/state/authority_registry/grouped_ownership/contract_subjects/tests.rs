@@ -1,5 +1,6 @@
 //! Both-image source/inverse rules and original four-reader custody.
 use super::*;
+use crate::state::authority_registry::borrowed_controller_work::unassigned_curve_account;
 use crate::{
     state::contract_subject_validation::test_support::*, test_allocations::allocations_during,
 };
@@ -256,9 +257,9 @@ fn malformed_subject_envelopes_and_nested_owner_comparisons_remain_allocation_fr
         MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 1).unwrap(),
     ];
     let multi = AccountId::new_multisig(MultisigPolicy::new(1, members).unwrap());
-    let mut discarded = ALICE_KEYPAIR.public_key().clone();
-    discarded.zeroize_for_confidential_discard();
-    for subject in [AccountId::new(discarded), multi.clone()] {
+    // A well-shaped ID with an unassigned curve is not a contract subject.
+    let unknown = unassigned_curve_account();
+    for subject in [unknown, multi.clone()] {
         let mut world = world();
         let mut bad = binding();
         bad.subject = subject;
@@ -270,9 +271,17 @@ fn malformed_subject_envelopes_and_nested_owner_comparisons_remain_allocation_fr
     bad.lifecycle.owner = ContractLifecycleOwnerV1::Account(multi.clone());
     bad.lifecycle.pending_owner = Some(ContractLifecycleOwnerV1::Account(multi));
     malformed(&mut world, bad, false);
-    assert_eq!(check(&world, 1_000), Err(GroupedOwnershipError::WorkLimit));
+    // One row, its subject and address, then a direct lifecycle with
+    // both owner tags and fixed-size account commitments. Only a fully
+    // prepaid lifecycle can report the duplicate pending owner.
+    let exact =
+        1 + 50 + u64::try_from(address().as_str().len()).unwrap() + (2 + 8 + 6) + 2 * (1 + 50);
+    assert_eq!(
+        check(&world, exact - 1),
+        Err(GroupedOwnershipError::WorkLimit)
+    );
     assert!(matches!(
-        check(&world, 100_000),
+        check(&world, exact),
         Err(GroupedOwnershipError::Source {
             reason: "pending contract owner must differ from current owner",
             ..

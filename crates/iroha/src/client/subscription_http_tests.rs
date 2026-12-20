@@ -27,7 +27,7 @@ use iroha_data_model::{
         SUBSCRIPTION_TRIGGER_REF_METADATA_KEY, SubscriptionBillFor, SubscriptionBilling,
         SubscriptionCadence, SubscriptionFixedPeriodCadence, SubscriptionFixedPricing,
         SubscriptionPlan, SubscriptionPricing, SubscriptionState, SubscriptionStatus,
-        SubscriptionTriggerRef, SubscriptionUsageDelta,
+        SubscriptionTriggerRef, SubscriptionUsageDelta, fixed,
     },
     transaction::{
         Executable, FeeChargeKind, FeeChargeLimit, FeePaymentIntent, IvmBytecode,
@@ -197,6 +197,15 @@ fn framed(instructions: Vec<InstructionBox>) -> Vec<wire::SubscriptionInstructio
         .collect()
 }
 fn billing(authority: &AccountId, state: &SubscriptionState) -> InstructionBox {
+    // The ordinary interface fixture retains an opaque program.
+    billing_with_terms(authority, state, vec![1, 2, 3], None)
+}
+fn billing_with_terms(
+    authority: &AccountId,
+    state: &SubscriptionState,
+    program: Vec<u8>,
+    terms: Option<&SubscriptionPlan>,
+) -> InstructionBox {
     let mut metadata = Metadata::default();
     metadata.insert(
         SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse().unwrap(),
@@ -204,9 +213,14 @@ fn billing(authority: &AccountId, state: &SubscriptionState) -> InstructionBox {
             subscription_nft_id: id(),
         }),
     );
-    // Opaque program fixture: this suite verifies framing, target identity and scheduling, not IVM execution.
+    if let Some(plan) = terms {
+        metadata.insert(
+            SUBSCRIPTION_PLAN_METADATA_KEY.parse().unwrap(),
+            Json::new(plan.clone()),
+        );
+    }
     let action = Action::new(
-        Executable::Ivm(IvmBytecode::from_compiled(vec![1, 2, 3])),
+        Executable::Ivm(IvmBytecode::from_compiled(program)),
         Repeats::Exactly(1),
         authority.clone(),
         EventFilterBox::Time(TimeEventFilter(ExecutionTime::Schedule(Schedule {
@@ -220,6 +234,13 @@ fn billing(authority: &AccountId, state: &SubscriptionState) -> InstructionBox {
 }
 fn create_response(authority: &AccountId) -> wire::SubscriptionCreateResponse {
     let state = state(authority);
+    let trigger = billing(authority, &state);
+    create_with_trigger(state, trigger)
+}
+fn create_with_trigger(
+    state: SubscriptionState,
+    trigger: InstructionBox,
+) -> wire::SubscriptionCreateResponse {
     let mut metadata = Metadata::default();
     metadata.insert(
         SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
@@ -227,17 +248,17 @@ fn create_response(authority: &AccountId) -> wire::SubscriptionCreateResponse {
     );
     wire::SubscriptionCreateResponse {
         version: 1,
-        authority: authority.clone(),
+        authority: state.subscriber.clone(),
         action: "create".to_owned(),
         subscription_id: id(),
         plan_id: plan_id(),
         billing_trigger_id: state.billing_trigger_id.clone(),
         usage_trigger_id: None,
-        first_charge_ms: 1000,
+        first_charge_ms: state.next_charge_ms,
         provider_usage_grant_included: false,
         tx_instructions: framed(vec![
             Register::nft(Nft::new(id(), metadata)).into(),
-            billing(authority, &state),
+            trigger,
         ]),
         resulting_subscription: state,
     }
@@ -474,6 +495,7 @@ async fn all_eleven_operations_use_async_transport_and_exact_authority() {
         SubscriptionDraftArtifact::Payload(_)
     ));
     let created = private.prepare(&intent()).await.unwrap();
+    assert!(created.fixed_plan().is_none());
     assert!(created.resulting_subscription().is_some());
     assert!(
         matches!(created.into_artifact(), SubscriptionDraftArtifact::Instructions(instructions) if instructions.len() == 2)
@@ -931,6 +953,275 @@ async fn instruction_drafts_reject_wrong_resource_action_and_hidden_instruction_
             matches!(result, Err(Error::ResponseBinding { .. })),
             "must reject {mutation}: {result:?}"
         );
+    }
+}
+
+fn fixed_terms(
+    authority: &AccountId,
+    bill_for: SubscriptionBillFor,
+) -> (SubscriptionState, SubscriptionPlan) {
+    let mut plan = plan(iroha_test_samples::BOB_ID.clone());
+    plan.billing.bill_for = bill_for;
+    let mut row = state(authority);
+    row.provider = plan.provider.clone();
+    if bill_for == SubscriptionBillFor::NextPeriod {
+        row.current_period_start_ms = 1_000;
+        row.current_period_end_ms = 2_000;
+    }
+    row.billing_trigger_id = fixed::trigger_id(&id(), &row, &plan, row.next_charge_ms).unwrap();
+    (row, plan)
+}
+
+#[tokio::test]
+async fn fixed_creation_binds_derived_and_explicit_ids_and_displays_signed_terms() {
+    for direction in [
+        SubscriptionBillFor::PreviousPeriod,
+        SubscriptionBillFor::NextPeriod,
+    ] {
+        let base = client_with_base_url(base_url());
+        let (row, plan) = fixed_terms(&base.account, direction);
+        let trigger = billing_with_terms(&base.account, &row, fixed::PROGRAM.to_vec(), Some(&plan));
+        let response = create_with_trigger(row.clone(), trigger);
+        let (client, _, calls) = attach(base, move |_| Ok(json(&response)), Duration::ZERO);
+        let account = client.account_client().unwrap();
+        for billing_trigger_id in [None, Some(row.billing_trigger_id.clone())] {
+            let request = SubscriptionCreate {
+                billing_trigger_id,
+                ..intent()
+            };
+            let draft = account.subscriptions().prepare(&request).await.unwrap();
+            assert_eq!(draft.resulting_subscription(), Some(&row));
+            assert_eq!(draft.fixed_plan(), Some(&plan));
+            assert_eq!(
+                norito::json::to_value(&draft).unwrap().get("fixed_plan"),
+                Some(&norito::json::to_value(&plan).unwrap()),
+            );
+        }
+        assert!(matches!(
+            account.subscriptions().prepare(&intent()).await,
+            Err(Error::ResponseBinding {
+                field: "billing_trigger_id",
+                ..
+            })
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[tokio::test]
+async fn fixed_creation_rejects_inconsistent_signed_terms_and_mixed_profiles() {
+    for (change, field) in [
+        ("program", "billing_trigger_program"),
+        ("missing_plan", "billing_plan"),
+        ("price", "billing_trigger_id"),
+        ("provider", "billing_plan_terms"),
+        ("advance_window", "billing_plan_terms"),
+        ("usage", "fixed_plan_usage"),
+        ("grant", "fixed_plan_usage"),
+        ("ordinary_id", "billing_trigger_program"),
+        ("ordinary_with_plan", "billing_trigger_subscription"),
+    ] {
+        let base = client_with_base_url(base_url());
+        let (mut row, mut plan) = fixed_terms(&base.account, SubscriptionBillFor::NextPeriod);
+        let mut request = SubscriptionCreate {
+            billing_trigger_id: None,
+            ..intent()
+        };
+        let mut program = fixed::PROGRAM.to_vec();
+        match change {
+            "program" => program[16] ^= 1,
+            "price" => {
+                let SubscriptionPricing::Fixed(price) = &mut plan.pricing else {
+                    unreachable!()
+                };
+                price.amount = Quantity::from(6_u32);
+            }
+            "provider" => plan.provider = iroha_test_samples::CARPENTER_ID.clone(),
+            "advance_window" => {
+                // A valid successor window and ID are invalid for initial advance billing.
+                row.current_period_start_ms = 0;
+                row.current_period_end_ms = row.next_charge_ms;
+                row.billing_trigger_id =
+                    fixed::trigger_id(&id(), &row, &plan, row.next_charge_ms).unwrap();
+            }
+            "ordinary_id" | "ordinary_with_plan" => {
+                request = intent();
+                row.billing_trigger_id = request.billing_trigger_id.clone().unwrap();
+                if change == "ordinary_with_plan" {
+                    program = vec![1, 2, 3];
+                }
+            }
+            "missing_plan" | "usage" | "grant" => {}
+            _ => unreachable!(),
+        }
+        let terms = (!matches!(change, "missing_plan" | "ordinary_id")).then_some(&plan);
+        let trigger = billing_with_terms(&base.account, &row, program, terms);
+        let mut response = create_with_trigger(row, trigger);
+        if change == "usage" {
+            response.usage_trigger_id = Some("sub-1-usage".parse().unwrap());
+        }
+        response.provider_usage_grant_included = change == "grant";
+        let (client, _, _) = attach(base, move |_| Ok(json(&response)), Duration::ZERO);
+        let account = client.account_client().unwrap();
+        let result = account.subscriptions().prepare(&request).await;
+        assert!(
+            matches!(result, Err(Error::ResponseBinding { field: actual, .. }) if actual == field),
+            "{change} must fail on {field}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn fixed_resume_requires_a_clean_registration_and_cannot_be_an_immediate_charge() {
+    for action in ["resume", "replace", "charge-now", "cancel-pending"] {
+        let base = client_with_base_url(base_url());
+        let (mut row, plan) = fixed_terms(&base.account, SubscriptionBillFor::NextPeriod);
+        if action == "cancel-pending" {
+            row.cancel_at_period_end = true;
+            row.cancel_at_ms = Some(row.current_period_end_ms);
+        }
+        let request = wire::SubscriptionActionRequest {
+            authority: base.account.clone(),
+            charge_at_ms: Some(row.next_charge_ms),
+            cancel_mode: None,
+        };
+        let mut response = action_response(
+            &base.account,
+            if matches!(action, "replace" | "cancel-pending") {
+                "resume"
+            } else {
+                action
+            },
+            &request,
+        );
+        response.details.billing_trigger_id = row.billing_trigger_id.clone();
+        response.details.resulting_subscription = row.clone();
+        let mut instructions = vec![
+            SetKeyValue::nft(
+                id(),
+                SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
+                Json::new(row.clone()),
+            )
+            .into(),
+        ];
+        if action == "replace" {
+            response.details.billing_trigger_operation = "replace".to_owned();
+            instructions.push(
+                iroha_data_model::isi::Unregister::trigger(row.billing_trigger_id.clone()).into(),
+            );
+        }
+        instructions.push(billing_with_terms(
+            &base.account,
+            &row,
+            fixed::PROGRAM.to_vec(),
+            Some(&plan),
+        ));
+        response.tx_instructions = framed(instructions);
+        let (client, _, _) = attach(base, move |_| Ok(json(&response)), Duration::ZERO);
+        let account = client.account_client().unwrap();
+        let private = account.subscriptions();
+        let result = if action == "charge-now" {
+            private.prepare_charge(&id(), request.charge_at_ms).await
+        } else {
+            private.prepare_resume(&id(), request.charge_at_ms).await
+        };
+        if action == "resume" {
+            let draft = result.unwrap();
+            assert_eq!(draft.fixed_plan(), Some(&plan));
+            assert_eq!(draft.resulting_subscription(), Some(&row));
+        } else if action == "cancel-pending" {
+            assert!(matches!(
+                result,
+                Err(Error::ResponseBinding {
+                    field: "pending_cancellation",
+                    ..
+                })
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(Error::ResponseBinding {
+                    field: "billing_trigger_operation",
+                    ..
+                })
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn fixed_cancellation_changes_require_the_exact_live_trigger_reference() {
+    for action in ["cancel", "keep"] {
+        for change in ["exact", "missing", "other_trigger", "other_nft", "paused"] {
+            let base = client_with_base_url(base_url());
+            let (mut row, _) = fixed_terms(&base.account, SubscriptionBillFor::PreviousPeriod);
+            let request = wire::SubscriptionActionRequest {
+                authority: base.account.clone(),
+                charge_at_ms: None,
+                cancel_mode: (action == "cancel").then_some(SubscriptionCancelMode::PeriodEnd),
+            };
+            if action == "cancel" {
+                row.cancel_at_period_end = true;
+                row.cancel_at_ms = Some(row.current_period_end_ms);
+            }
+            if change == "paused" {
+                row.status = SubscriptionStatus::Paused;
+            }
+            let mut response = action_response(&base.account, action, &request);
+            response.details.billing_trigger_id = row.billing_trigger_id.clone();
+            response.details.resulting_subscription = row.clone();
+            let mut instructions = vec![
+                SetKeyValue::nft(
+                    id(),
+                    SUBSCRIPTION_METADATA_KEY.parse().unwrap(),
+                    Json::new(row.clone()),
+                )
+                .into(),
+            ];
+            if change != "missing" {
+                let target = if change == "other_trigger" {
+                    "sub_fixed_stale".parse().unwrap()
+                } else {
+                    row.billing_trigger_id.clone()
+                };
+                let subscription_nft_id = if change == "other_nft" {
+                    "other$subscriptions.universal".parse().unwrap()
+                } else {
+                    id()
+                };
+                instructions.push(
+                    SetKeyValue::trigger(
+                        target,
+                        SUBSCRIPTION_TRIGGER_REF_METADATA_KEY.parse().unwrap(),
+                        Json::new(SubscriptionTriggerRef {
+                            subscription_nft_id,
+                        }),
+                    )
+                    .into(),
+                );
+            }
+            response.tx_instructions = framed(instructions);
+            let (client, _, _) = attach(base, move |_| Ok(json(&response)), Duration::ZERO);
+            let account = client.account_client().unwrap();
+            let private = account.subscriptions();
+            let result = if action == "cancel" {
+                private
+                    .prepare_cancel(&id(), SubscriptionCancelMode::PeriodEnd)
+                    .await
+            } else {
+                private.prepare_keep(&id()).await
+            };
+            if change == "exact" {
+                let draft = result.unwrap();
+                assert!(draft.fixed_plan().is_none());
+                assert_eq!(draft.resulting_subscription(), Some(&row));
+            } else {
+                assert!(
+                    matches!(result, Err(Error::ResponseBinding { .. })),
+                    "{action} {change}: {result:?}"
+                );
+            }
+        }
     }
 }
 

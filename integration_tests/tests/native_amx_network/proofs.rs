@@ -1,10 +1,6 @@
 //! Independent destination finality, exact relay execution and complete World balance evidence.
 
 use super::*;
-use iroha::client::{
-    canonical_network_request_signature_message, canonical_request_account_header_value,
-    canonical_request_signature_header_value,
-};
 use iroha_data_model::{
     asset::AssetValue,
     block::SignedBlock,
@@ -535,6 +531,8 @@ pub struct Observer {
     verifier: SumeragiFinalityVerifier,
     global: AmxForeignInstanceV1,
     pub decision: Option<AmxOutcomeV1>,
+    /// Height and signed Global time from the verified decision, not the bank's delivery.
+    pub decision_at: Option<(u64, u64)>,
     pub delivery: Option<(
         u64,
         iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>,
@@ -558,6 +556,7 @@ impl Observer {
                 CertifiedResultScope::TairaGlobal,
             )?,
             decision: None,
+            decision_at: None,
             delivery: None,
             decision_source: None,
             delivery_result: None,
@@ -604,7 +603,7 @@ impl Observer {
                         continue;
                     }
                     ensure!(settle.dataspace == root.scope.dataspace_id());
-                    self.global.verify_record(&settle.decision)?;
+                    let verified = self.global.verify_record(&settle.decision)?;
                     let carrier = evidence(block.block(), index.try_into()?);
                     let carrier = carrier?;
                     block.verify_transaction_execution(&root.network.network_id(), &carrier)?;
@@ -631,6 +630,10 @@ impl Observer {
                             ensure!(original == decision.outcome, "conflicting Global decision");
                         }
                         self.decision = Some(decision.outcome);
+                        self.decision_at = Some((
+                            verified.height,
+                            verified.certified_result().header().timestamp_ms(),
+                        ));
                         record_unique_delivery(
                             &mut self.delivery,
                             (block.height(), signed.hash()),
@@ -785,15 +788,15 @@ pub async fn approval_response(
     .parse()?;
     let timestamp = now_ms()?;
     let nonce = format!("amx-bank-cut-{}", NONCE.fetch_add(1, Ordering::Relaxed));
-    let message = canonical_network_request_signature_message(
+    let headers = signed_read_headers(
         &root.network.network_id(),
+        &relay(root.index),
         &reqwest::Method::POST,
         &url,
         &body,
         timestamp,
         &nonce,
     )?;
-    let signature = iroha_crypto::Signature::new(relay(root.index).private_key(), &message);
     let response = root
         .authenticate_http(
             reqwest::Client::builder()
@@ -803,16 +806,7 @@ pub async fn approval_response(
         )
         .header("Content-Type", "application/x-norito")
         .header("Accept", "application/x-norito")
-        .header(
-            "x-iroha-account",
-            canonical_request_account_header_value(&account(&relay(root.index)))?,
-        )
-        .header(
-            "x-iroha-signature",
-            canonical_request_signature_header_value(&signature)?,
-        )
-        .header("x-iroha-timestamp-ms", timestamp.to_string())
-        .header("x-iroha-nonce", nonce)
+        .headers(headers)
         .body(body)
         .timeout(APPROVAL_REQUEST_TIMEOUT)
         .send()

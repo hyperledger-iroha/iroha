@@ -3710,6 +3710,7 @@ impl<'s> Worker<'s> {
             .pending_commit
             .as_ref()
             .ok_or_else(|| "no committed decision is awaiting completion".to_owned())?;
+        let mut retirement = None;
         let capture = (|| -> Result<(), PublicationError> {
             let view = self.state.view();
             let height = u64::try_from(view.height()).map_err(|_| "State height exceeds u64")?;
@@ -3774,6 +3775,10 @@ impl<'s> Worker<'s> {
             if let Some(archives) = &self.archives {
                 archives.capture(&view)?;
             }
+            // Carry only the K5 deadline across the State view boundary.
+            if let Some(queue) = &self.queue {
+                retirement = queue.keepalive_retirement(&view, self.context.root_scope);
+            }
             Ok(())
         })();
         capture?;
@@ -3794,6 +3799,9 @@ impl<'s> Worker<'s> {
             .retain(|_, (source, _)| source.height() > height);
         if let Some(queue) = &self.queue {
             queue.remove_committed_hashes(pending.hashes, None);
+            if let Some(tip) = retirement {
+                queue.retire_obsolete_keepalives(tip);
+            }
         }
         self.admit_scheduled(height.saturating_add(1));
         self.admit_scheduled(height.saturating_add(2));

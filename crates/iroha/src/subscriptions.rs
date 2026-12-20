@@ -6,7 +6,12 @@
 //! submits a transaction. Signing and submission are explicit account operations.
 
 pub use crate::client::subscriptions::{AccountSubscriptions, Subscriptions};
-use iroha_data_model::{asset::AssetDefinitionId, nft::NftId, trigger::TriggerId};
+use iroha_data_model::{
+    asset::AssetDefinitionId,
+    nft::NftId,
+    subscription::{SubscriptionPlan, SubscriptionState},
+    trigger::TriggerId,
+};
 use iroha_model_base::name::Name;
 use iroha_primitives::numeric::Quantity;
 use iroha_torii_shared::subscriptions::SubscriptionCancelMode;
@@ -113,7 +118,9 @@ pub struct SubscriptionDraft {
     authority: iroha_data_model::account::AccountId,
     operation: SubscriptionDraftOperation,
     artifact: SubscriptionDraftArtifact,
-    resulting_subscription: Option<iroha_data_model::subscription::SubscriptionState>,
+    resulting_subscription: Option<SubscriptionState>,
+    #[norito(skip_serializing_if = "Option::is_none")]
+    fixed_plan: Option<Box<SubscriptionPlan>>,
 }
 
 impl SubscriptionDraft {
@@ -121,7 +128,8 @@ impl SubscriptionDraft {
         account: &crate::client::AccountClient,
         operation: SubscriptionDraftOperation,
         artifact: SubscriptionDraftArtifact,
-        resulting_subscription: Option<iroha_data_model::subscription::SubscriptionState>,
+        resulting_subscription: Option<SubscriptionState>,
+        fixed_plan: Option<Box<SubscriptionPlan>>,
     ) -> Self {
         Self {
             network_id: *account.network_id(),
@@ -129,6 +137,7 @@ impl SubscriptionDraft {
             operation,
             artifact,
             resulting_subscription,
+            fixed_plan,
         }
     }
     /// Network to which this draft is bound.
@@ -153,10 +162,16 @@ impl SubscriptionDraft {
     }
     /// Resulting subscription state when supplied by an instruction draft.
     #[must_use]
-    pub fn resulting_subscription(
-        &self,
-    ) -> Option<&iroha_data_model::subscription::SubscriptionState> {
+    pub fn resulting_subscription(&self) -> Option<&SubscriptionState> {
         self.resulting_subscription.as_ref()
+    }
+    /// Fixed-price terms bound to a new or resumed billing trigger.
+    ///
+    /// Review the provider, asset, price and cadence before signing. Validation
+    /// binds these terms to the trigger but cannot determine user consent.
+    #[must_use]
+    pub fn fixed_plan(&self) -> Option<&SubscriptionPlan> {
+        self.fixed_plan.as_deref()
     }
     /// Consume the preparation result and take its decoded transaction material.
     #[must_use]

@@ -9,7 +9,7 @@ use iroha::collections::{Collection, ListQuery};
 use iroha_data_model::{
     asset::{Asset, AssetValue},
     block::consensus::NexusFeeSettlementV1,
-    isi::{Burn, BurnBox, Mint, MintBox, TransferBox},
+    isi::{Burn, BurnBox, Mint, MintBox, TransferBox, sumeragi_amx::RelayGlobalAmxHandoffV1},
     nexus::FeeDebitSource,
     query::asset::FindAssetDefinitionById,
     sumeragi_finality::authenticate_signed_genesis_v1,
@@ -131,11 +131,23 @@ fn genesis_funding(root: &amx::Root) -> Result<(Quantity, Balances)> {
     Ok((supply, balances))
 }
 
+// The source and destination may use different valid exact-quorum certificates.
+// Compare the ordered original header and certified result after both verifications.
+type Handoff = (Hash, Hash);
+
+pub(super) fn check_handoffs(global: &[Handoff], bank: &[Handoff]) -> Result<()> {
+    ensure!(
+        global.len() == 3 && bank == global,
+        "a bank must apply each of the three exact Global handoffs once, in order"
+    );
+    Ok(())
+}
+
 pub(super) fn audit(
     root: &amx::Root,
     height: u64,
     runtime: &tokio::runtime::Runtime,
-) -> Result<()> {
+) -> Result<Vec<Handoff>> {
     let maximum = if root.index == 0 {
         ROTATION_HISTORY_BOUND
     } else {
@@ -167,6 +179,7 @@ pub(super) fn audit(
         let mut burned = Quantity::zero();
         let mut charged_carriers = 0_u64;
         let mut tip = None;
+        let mut handoffs = Vec::new();
         for next in verifier.authenticated_height().unwrap_or(0) + 1..=height {
             let proof = if next == height {
                 cut.attestation.body.finality_proof.clone()
@@ -174,6 +187,13 @@ pub(super) fn audit(
                 amx::finality_proof(root.client(&amx::genesis_key(root.index)).client(), next, root.scope).await?
             };
             let block = verifier.verify(&proof)?;
+            if root.index == 0 && block.commitment().schedule.boundary.is_some() {
+                ensure!([SELECTION, CUTOFF, TARGET_LAST].get(handoffs.len()) == Some(&next),
+                    "unexpected Global boundary in the authenticated fee history");
+                let certificate = block.block().commit_certificate()
+                    .ok_or_else(|| eyre!("Global boundary lost its original certificate"))?;
+                handoffs.push((Hash::new(certificate.consensus_header()), Hash::new(certificate.result_preimage())));
+            }
             if next > 1 {
                 for (index, input) in block.block().network_entrypoints().enumerate() {
                     let TransactionEntrypoint::External(signed) = input else {
@@ -204,6 +224,19 @@ pub(super) fn audit(
                         // principal; rejected carriers still pay their actual fee.
                         if original.output.result().is_ok() {
                             for instruction in instructions {
+                                if let Some(value) = instruction.as_any().downcast_ref::<RelayGlobalAmxHandoffV1>() {
+                                    ensure!(value.dataspace == root.scope.dataspace_id(),
+                                        "handoff credited to the wrong bank");
+                                    // Bank A relies on the native relay. Bank B receives
+                                    // the explicit boundary submissions while fee-blocked.
+                                    if root.index == 1 {
+                                        ensure!(signed.authority() == &amx::account(&amx::relay(1)),
+                                            "Bank A handoff was not signed by its configured relay");
+                                    }
+                                    let original = &value.proof.block;
+                                    handoffs.push((Hash::new(original.consensus_header.as_slice()),
+                                        Hash::new(original.result_preimage.as_slice())));
+                                }
                                 if let Some(value) = transfer(instruction).filter(|value| value.source.definition() == &amx::fee_asset()) {
                                     move_funding(&mut bank_balances, value)?;
                                 }
@@ -269,8 +302,20 @@ pub(super) fn audit(
             ensure!(fee_balances == bank_balances,
                 "every bank fee balance must equal actual genesis funding and successful transfers less every charged carrier");
         }
-        Ok(())
+        Ok(handoffs)
     })
+}
+
+#[test]
+fn bank_handoff_history_requires_three_original_results_in_order() {
+    let [a, b, c] = [1_u8, 2, 3].map(|x| (Hash::new([x]), Hash::new([x, x])));
+    let global = [a, b, c];
+    check_handoffs(&global, &global).unwrap();
+    for bank in [[a, b, b], [b, a, c], [a, (b.0, c.1), c], [a, (c.0, b.1), c]] {
+        assert!(check_handoffs(&global, &bank).is_err());
+    }
+    assert!(check_handoffs(&global[..2], &global[..2]).is_err());
+    assert!(check_handoffs(&global, &[a, b, c, c]).is_err());
 }
 
 #[test]

@@ -75,7 +75,8 @@ mod tests {
         let mut builder = TransactionBuilder::new(network, payer.clone(), intent);
         builder.set_creation_time(std::time::Duration::from_millis(123));
         let signed = builder.sign(key.private_key());
-        let bytes = norito::canonical_frame_len(signed.payload()).unwrap() as u64;
+        let payload_only = norito::canonical_frame_len(signed.payload()).unwrap() as u64;
+        let bytes = iroha_data_model::transaction::fee_metered_bytes(&signed).unwrap() as u64;
         let input = TransactionEntrypoint::External(signed);
         let mut receipt = NexusFeeReceipt {
             version: NexusFeeReceipt::VERSION,
@@ -149,6 +150,10 @@ mod tests {
         let expected_id = hex::encode_upper(receipt.source_id);
         assert_eq!(value["source_id"].as_str(), Some(expected_id.as_str()));
         assert!(project(Some(&receipt), 43).is_err());
+        // Omitting the carried authority witness undercounts the signed input.
+        let mut underbilled = receipt.clone();
+        underbilled.schedule.tx_bytes_len = payload_only;
+        assert!(project(Some(&underbilled), 42).is_err());
         receipt.source_id[0] ^= 1;
         assert!(account_fee_row(&input, 42, Some(&receipt), &account, &rows).is_err());
     }

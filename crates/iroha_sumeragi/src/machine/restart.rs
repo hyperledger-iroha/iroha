@@ -25,6 +25,10 @@ impl Core {
     /// entry in `init.records`. A corrupt or inconsistent record halts the instance
     /// (the core is still returned; it only serves).
     ///
+    /// `stored` is the same instance’s durable body inventory of (height,
+    /// block hash, stored bytes). Only the original presence check for R4
+    /// replay uses it. Every body must still pass normal verification.
+    ///
     /// # Errors
     /// [`ConfigError`] for an invalid local configuration or unusable startup input.
     pub fn new(
@@ -34,6 +38,7 @@ impl Core {
         crypto: Box<dyn Crypto>,
         body_budget: iroha_allocation::AllocationBudget,
         now: Millis,
+        stored: &[(u64, crate::types::Hash32, u64)],
     ) -> Result<(Self, Vec<Action>), ConfigError> {
         let t = init.tip.height;
         let g = init.genesis_height;
@@ -73,6 +78,7 @@ impl Core {
         core.restore(&states);
         core.finish_call();
         let out = std::mem::take(&mut core.out);
+        core.recover_prepare(t, &out, stored);
         Ok((core, out))
     }
 
@@ -264,6 +270,7 @@ impl Core {
             peers: BTreeMap::new(),
             last_status: None,
             last_rebroadcast: now,
+            prepare_replay: super::prepare_replay::PrepareReplay::default(),
         }
     }
 

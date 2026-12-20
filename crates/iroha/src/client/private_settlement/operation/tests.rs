@@ -969,6 +969,10 @@ fn promotion_with_returning_replica(returning: bool, substituted_signer: bool) {
             let (status, body) = if request.url.path().ends_with("/availability-shares") {
                 let upload: PrivateSettlementAvailabilityShareRequestV1 =
                     norito::json::from_slice(&request.body)?;
+                assert!(
+                    request.body == norito::json::to_vec(&upload)?,
+                    "every endpoint and rehydration uses the canonical provisional request bytes"
+                );
                 let material = upload.material;
                 let ordinal = material.statement.leg_ordinal;
                 assert_eq!(

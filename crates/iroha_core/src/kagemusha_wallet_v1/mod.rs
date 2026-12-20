@@ -19,6 +19,7 @@ pub(crate) mod event_evidence;
 pub use committed::{CommittedLoadEventEvidenceV1, CommittedLoadReceipts};
 pub use event_evidence::KagemushaLoadEventPathV1;
 mod ledger;
+pub(crate) mod redemption;
 pub(crate) mod routing;
 pub(crate) mod spartan;
 mod storage;
@@ -31,6 +32,8 @@ pub use storage::{CredentialRecord, validate_row};
 pub use suffix::{SuffixChunkVerdict, SuffixTransaction, SuffixUnloadVerifier};
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::with_funded_redemption;
 
 /// Canonical 32-byte identity used by this protocol.
 pub type Digest = [u8; 32];
