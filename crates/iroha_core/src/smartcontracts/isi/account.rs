@@ -1022,21 +1022,16 @@ pub mod isi {
             let role_id = self.object().clone();
             state_transaction.world.role(&role_id)?;
             state_transaction.world.account(&account_id)?;
-            if state_transaction
-                .world
-                .account_roles
-                .insert(
-                    RoleIdWithOwner::new(account_id.clone(), role_id.clone()),
-                    (),
-                )
-                .is_some()
-            {
+            let key = RoleIdWithOwner::new(account_id.clone(), role_id.clone());
+            if state_transaction.world.account_roles.get(&key).is_some() {
                 return Err(RepetitionError {
                     instruction: InstructionType::Grant,
                     id: IdBox::RoleId(role_id),
                 }
                 .into());
             }
+            super::super::role_limits::assignment(&state_transaction.world, &account_id)?;
+            state_transaction.world.insert_role_assignment(key);
             state_transaction
                 .world
                 .emit_events(Some(AccountEvent::RoleGranted(AccountRoleChanged {
@@ -1062,8 +1057,7 @@ pub mod isi {
             let role_id = self.object().clone();
             if state_transaction
                 .world
-                .account_roles
-                .remove(RoleIdWithOwner {
+                .remove_role_assignment(RoleIdWithOwner {
                     account: account_id.clone(),
                     id: role_id.clone(),
                 })

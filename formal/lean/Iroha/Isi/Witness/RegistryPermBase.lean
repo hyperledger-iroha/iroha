@@ -39,7 +39,7 @@ def permState : Iroha.Isi.Registry.Permissions.State :=
    fee := ⟨default, feeCodec, fun _ => false⟩,
    height := 5, committedHashes := 3,
    domainOwner := fun _ => none, definitionOwner := fun _ => none, nftOwner := fun _ => none,
-   aliasOwner := fun _ => none, roleName := fun _ => "operators",
+   aliasOwner := fun _ => none, roleName := fun _ => "operators", payloadBytes := fun _ => 4,
    sorafsProfile := some none, sorafsClosure := 0, declared := fun _ => false}
 
 def setParams : Perm := ⟨"CanSetParameters", []⟩

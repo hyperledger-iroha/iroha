@@ -8837,6 +8837,16 @@ fn typed_world_table_mutations_change_the_certified_world_state_root() {
             covered.push((concat!("world.", stringify!($field)), Commitment::Derived));
         }};
     }
+    typed_derived!(
+        accounts_by_role,
+        (
+            "typed-role"
+                .parse::<iroha_data_model::role::RoleId>()
+                .unwrap(),
+            account(b"typed-member")
+        ),
+        ()
+    );
     typed_derived!(domains_by_owner, (account(b"typed-owner"), domain()), ());
     typed_derived!(sccp_destination_pending_generations, 7_u64, ());
     typed_derived!(
@@ -8876,6 +8886,7 @@ fn typed_world_table_mutations_change_the_certified_world_state_root() {
     assert_eq!(actual.len(), covered.len(), "typed owners are unique");
     let expected = BTreeSet::from([
         "world.account_aliases",
+        "world.accounts_by_role",
         "world.confidential_policy_transition_counts",
         "world.consensus_keys_by_pk",
         "world.content_chunks",

@@ -859,11 +859,9 @@ fn prefetch_account_stores(state_block: &StateBlock<'_>, account_id: &AccountId)
             stats.permissions_touched = stats.permissions_touched.saturating_add(1);
         }
     }
-    for (role, ()) in state_block.world.account_roles.iter() {
-        if role.account == *account_id {
-            let _ = black_box(role);
-            stats.roles_touched = stats.roles_touched.saturating_add(1);
-        }
+    for role in state_block.world.account_roles_iter(account_id) {
+        let _ = black_box(role);
+        stats.roles_touched = stats.roles_touched.saturating_add(1);
     }
     stats
 }

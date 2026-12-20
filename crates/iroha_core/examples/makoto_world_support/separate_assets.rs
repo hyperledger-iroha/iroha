@@ -1,8 +1,11 @@
 //! Execute ordinary Global transfers while charging the separately registered network currency.
 use super::*;
+use iroha_model_base::domain::DomainId;
 
 #[path = "role_amendment.rs"]
 mod role_amendment;
+
+pub(super) const INVALID_TRANSFER: &str = r#"Permission { name: "CanTransferAsset", payload: Json("null") }: Invalid permission payload (Deserialize(ExpectedObjectStart { byte: 0, line: 1, col: 1 }))"#;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(super) enum Mode {
@@ -25,6 +28,8 @@ pub(super) enum Mode {
     Amendments,
     EntryLimit,
     BookLimit,
+    RoleScale,
+    Resources,
     RoleLifecycle,
     SupplyDelegation,
     TransferDelegation,
@@ -46,6 +51,8 @@ impl Mode {
             Some("--role-lifecycle") => Some(Self::RoleLifecycle),
             Some("--role-amendments") => Some(Self::Amendments),
             Some("--role-entry-limit") => Some(Self::EntryLimit),
+            Some("--resources") => Some(Self::Resources),
+            Some("--role-scale") => Some(Self::RoleScale),
             Some("--role-book-limit") => Some(Self::BookLimit),
             Some("--ledger-roles") => Some(Self::LedgerRoles),
             Some("--mint-budget") => Some(Self::MintBudget),
@@ -57,6 +64,71 @@ impl Mode {
             _ => None,
         }
     }
+}
+
+fn funded_account() -> AccountId {
+    let key = KeyPair::from_seed(vec![82; 32], Algorithm::Ed25519);
+    AccountId::new(key.public_key().clone())
+}
+
+fn resource_account() -> AccountId {
+    let key = KeyPair::from_seed(vec![81; 32], Algorithm::Ed25519);
+    AccountId::new(key.public_key().clone())
+}
+
+fn resource_genesis(
+    cfg: &mut TestChainConfig,
+    business: &AssetDefinitionId,
+    accounts: &[AccountId; 2],
+) -> Vec<iroha_data_model::permission::Permission> {
+    use iroha_data_model::role::Role;
+    use iroha_executor_data_model::permission::{
+        account::CanUnregisterAccount, asset::CanTransferAsset, domain::CanUnregisterDomain,
+    };
+
+    let fees = iroha_config::parameters::actual::Nexus::default()
+        .fees
+        .fee_asset_id;
+    let funded = funded_account();
+    cfg.genesis_instructions.extend([
+        Mint::asset_quantity(
+            1_000_000u32,
+            AssetId::new(fees.clone(), accounts[1].clone()),
+        )
+        .into(),
+        Register::account(Account::new(funded.clone())).into(),
+        Mint::asset_quantity(23u32, AssetId::new(business.clone(), funded.clone())).into(),
+        Mint::asset_quantity(47u32, AssetId::new(fees, funded.clone())).into(),
+    ]);
+    let domain = CanUnregisterDomain {
+        domain: DomainId::parse_fully_qualified("genesis.universal").unwrap(),
+    };
+    let account = CanUnregisterAccount {
+        account: resource_account(),
+    };
+    let transfer = |holder| CanTransferAsset {
+        asset: AssetId::new(business.clone(), holder),
+    };
+    let cleanup = Role::new("cleanup".parse().unwrap(), accounts[0].clone())
+        .add_permission(domain)
+        .add_permission(account.clone())
+        .add_permission(transfer(resource_account()))
+        .add_permission(transfer(accounts[0].clone()));
+    let guest = Role::new("guest".parse().unwrap(), accounts[0].clone());
+    cfg.genesis_instructions.extend([
+        InstructionBox::from(Register::role(cleanup)),
+        Register::role(guest).into(),
+    ]);
+    vec![
+        account.into(),
+        transfer(resource_account()).into(),
+        transfer(accounts[0].clone()).into(),
+        CanUnregisterAccount {
+            account: accounts[1].clone(),
+        }
+        .into(),
+        CanUnregisterAccount { account: funded }.into(),
+    ]
 }
 
 pub(super) fn business() -> Result<AssetDefinitionId> {
@@ -145,7 +217,9 @@ pub(super) fn genesis(
             | Mode::Mixed
             | Mode::Amendments
             | Mode::EntryLimit
+            | Mode::RoleScale
             | Mode::BookLimit
+            | Mode::Resources
             | Mode::RoleLifecycle
             | Mode::TransferDelegation
             | Mode::MultiCurrency
@@ -169,6 +243,7 @@ pub(super) fn genesis(
             | Mode::IdentityTransfers
             | Mode::Amendments
             | Mode::EntryLimit
+            | Mode::RoleScale
             | Mode::BookLimit
             | Mode::RoleLifecycle
             | Mode::LedgerRoles
@@ -211,6 +286,8 @@ pub(super) fn genesis(
         ]);
     }
     let permissions: Vec<iroha_data_model::permission::Permission> = match mode {
+        Mode::Resources => resource_genesis(cfg, business, accounts),
+        Mode::RoleScale => vec![iroha_executor_data_model::permission::role::CanManageRoles.into()],
         Mode::Amendments => vec![iroha_executor_data_model::permission::smart_contract::CanGrantSmartContractCodeManagement.into()],
         Mode::RoleLifecycle => {
             use iroha_data_model::role::Role;
@@ -279,7 +356,13 @@ pub(super) fn cases(
             codes,
             &out,
             Round::Fresh,
-            10_000,
+            if mode == Mode::RoleScale {
+                2_000_000
+            } else if mode == Mode::Resources {
+                100_000
+            } else {
+                10_000
+            },
         )
     };
     let publish =
@@ -287,6 +370,146 @@ pub(super) fn cases(
          name: &str,
          signed: Vec<(usize, Vec<InstructionBox>)>,
          codes: &[u8]| { publish_asset(chain, business, name, signed, codes) };
+    if mode == Mode::Resources {
+        use iroha_data_model::{domain::Domain, isi::Unregister};
+        let domain = |name: &str| -> InstructionBox {
+            Register::domain(Domain::new(DomainId::parse_fully_qualified(name).unwrap())).into()
+        };
+        let drop_domain = |name: &str| -> InstructionBox {
+            Unregister::domain(DomainId::parse_fully_qualified(name).unwrap()).into()
+        };
+        use iroha_model_base::metadata::Metadata;
+        use iroha_primitives::json::Json;
+        let genesis = "genesis.universal";
+        let send = || -> InstructionBox {
+            Transfer::asset_quantity(
+                AssetId::new(business.clone(), accounts[0].clone()),
+                1u32,
+                accounts[1].clone(),
+            )
+            .into()
+        };
+        let fresh = "fresh.universal";
+        let account =
+            || -> InstructionBox { Register::account(Account::new(resource_account())).into() };
+        let remove = || -> InstructionBox { Unregister::account(resource_account()).into() };
+        let mut relay = Metadata::default();
+        relay.insert("kaigi_relay_allowlist".parse()?, Json::new(123u32));
+        let priced = Register::domain(
+            Domain::new(DomainId::parse_fully_qualified(fresh)?).with_metadata(relay),
+        );
+        let mut details = Metadata::default();
+        details.insert("visits".parse()?, Json::new(7u32));
+        details.insert("active".parse()?, Json::new(true));
+        let with_details =
+            Register::account(Account::new(resource_account()).with_metadata(details));
+        let mut reserved = Metadata::default();
+        reserved.insert(
+            iroha_data_model::asset::ASSET_TRANSFER_CONTROL_METADATA_KEY.parse()?,
+            Json::new(1u32),
+        );
+        let forbidden = Register::account(Account::new(resource_account()).with_metadata(reserved));
+        assert!(DomainId::parse_fully_qualified("malformed..universal").is_err());
+        publish(
+            chain,
+            "domain-reserved",
+            vec![
+                (0, vec![send()]),
+                (0, vec![domain(fresh)]),
+                (0, vec![domain(genesis)]),
+                (0, vec![priced.into()]),
+            ],
+            &[1, 185, 185, 185],
+        )?;
+        publish(
+            chain,
+            "domain-permission",
+            vec![
+                (1, vec![drop_domain(genesis)]),
+                (0, vec![drop_domain(fresh)]),
+            ],
+            &[186, 187],
+        )?;
+        publish(
+            chain,
+            "domain-rollback",
+            vec![(0, vec![drop_domain(genesis), domain(fresh)])],
+            &[185],
+        )?;
+        publish(
+            chain,
+            "domain-delete",
+            vec![(0, vec![send(), drop_domain(genesis)])],
+            &[1],
+        )?;
+        publish(
+            chain,
+            "domain-gone",
+            vec![(0, vec![drop_domain(genesis)])],
+            &[187],
+        )?;
+        publish(chain, "account-absent", vec![(0, vec![remove()])], &[157])?;
+        let member = Grant::account_role("guest".parse().unwrap(), resource_account()).into();
+        publish(
+            chain,
+            "account-create",
+            vec![(0, vec![with_details.into(), member])],
+            &[1],
+        )?;
+        publish(
+            chain,
+            "account-permission",
+            vec![
+                (1, vec![remove()]),
+                (0, vec![account()]),
+                (0, vec![forbidden.into()]),
+                (0, vec![Unregister::account(accounts[0].clone()).into()]),
+                (0, vec![Unregister::account(accounts[1].clone()).into()]),
+            ],
+            &[186, 131, 132, 188, 189],
+        )?;
+        publish(
+            chain,
+            "account-rollback",
+            vec![(0, vec![remove(), domain(fresh)])],
+            &[185],
+        )?;
+        publish(
+            chain,
+            "account-delete",
+            vec![(0, vec![send(), remove()])],
+            &[1],
+        )?;
+        publish(
+            chain,
+            "account-recreate",
+            vec![(0, vec![remove()]), (0, vec![account()])],
+            &[186, 1],
+        )?;
+        let retire = || -> InstructionBox { Unregister::account(funded_account()).into() };
+        publish(
+            chain,
+            "funded-rollback",
+            vec![(0, vec![retire(), domain(fresh)])],
+            &[185],
+        )?;
+        publish(chain, "funded-delete", vec![(0, vec![retire()])], &[1])?;
+        return publish(
+            chain,
+            "funded-recreate",
+            vec![
+                (0, vec![retire()]),
+                (
+                    0,
+                    vec![Register::account(Account::new(funded_account())).into()],
+                ),
+            ],
+            &[186, 1],
+        );
+    }
+    if mode == Mode::RoleScale {
+        return role_amendment::scale(chain, &accounts, business, publish);
+    }
     if matches!(mode, Mode::Amendments | Mode::EntryLimit | Mode::BookLimit) {
         return role_amendment::cases(chain, &accounts, business, root, mode, publish);
     }
@@ -1499,5 +1722,40 @@ pub(super) fn cases(
             10_000,
         )?;
     }
+    Ok(())
+}
+
+/// Replay the captured payloads through the certified worker, without the
+/// fixture writer's negative controls, alternate quorums or diagnostic dumps.
+/// The comparison driver supplies ordered case names and each Set A triple.
+pub(super) fn replay_scale(chain: &mut CertifiedTestChain, root: &Path) -> Result<()> {
+    let mut args = std::env::args().skip(4);
+    let mut count = 0;
+    while let Some(name) = args.next() {
+        let mut seats = [0u32; 3];
+        for seat in &mut seats {
+            *seat = args.next().ok_or("missing Set A seat")?.parse()?;
+        }
+        let case = root.join(name);
+        let fresh = case.join("fresh-proposal");
+        let header = norito::decode_canonical(&fs::read(fresh.join("core-header.nrt"))?)?;
+        let body = chain.author_payload(header, fs::read(fresh.join("payload.nrt"))?);
+        assert_eq!(
+            norito::encode_canonical(body.availability())?,
+            fs::read(fresh.join("availability.nrt"))?
+        );
+        let height = chain.height() + 1;
+        let mut pending = chain.begin_available_proposal(body)?;
+        let published = pending.publish(Signers::Selected(seats))?;
+        let expected = fs::read(case.join(format!("{height}.wire")))?;
+        if published.block().canonical_wire()?.into_vec() != expected {
+            return Err(format!("different published block at height {height}").into());
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err("missing scale replay cases".into());
+    }
+    println!("{count} certified blocks reproduced");
     Ok(())
 }

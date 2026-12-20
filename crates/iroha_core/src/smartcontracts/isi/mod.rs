@@ -55,6 +55,7 @@ pub mod query;
 pub mod ram_lfe;
 pub mod repo;
 pub mod retail_daily_limit;
+mod role_limits;
 pub mod runtime_boundary;
 pub mod runtime_deferred;
 pub mod runtime_obligation;

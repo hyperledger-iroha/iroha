@@ -6,7 +6,7 @@
 //! In particular, `Some(())` is `{"some": null}` and remains distinct from `None`.
 use crate::error::VmTrap;
 use crate::{PointerType, VMError, host::preflight_reserved_syscall_gas, pointer_abi, syscalls};
-use core::{fmt::Write as _, str::FromStr};
+use core::str::FromStr;
 use iroha_crypto::Hash;
 use iroha_data_model::{
     account::AccountId,
@@ -119,26 +119,6 @@ impl Drop for StackSafeJsonValues {
         drain_json_values_stack_safe(&mut self.0);
     }
 }
-fn escape_json_string(value: &str, output: &mut String) {
-    const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-    output.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            character if (character as u32) < 0x20 => {
-                output.push_str("\\u00");
-                output.push(HEX_DIGITS[((character as u32 >> 4) & 0xF) as usize] as char);
-                output.push(HEX_DIGITS[(character as u32 & 0xF) as usize] as char);
-            }
-            _ => output.push(character),
-        }
-    }
-    output.push('"');
-}
 fn json_from_value_ref(value: &njson::Value) -> Result<Json, VMError> {
     enum Task<'a> {
         Value {
@@ -152,10 +132,13 @@ fn json_from_value_ref(value: &njson::Value) -> Result<Json, VMError> {
     let mut pending = vec![Task::Value { value, depth: 1 }];
     while let Some(task) = pending.pop() {
         match task {
-            Task::Escaped(value) => escape_json_string(value, &mut output),
+            Task::Escaped(value) => njson::write_json_string(value, &mut output),
             Task::Byte(value) => output.push(value),
             Task::Value { value, depth } => {
-                if depth > njson::MAX_JSON_VALUE_NESTING_DEPTH {
+                // A framed Json spends one decode level on the wrapper.
+                // Bare JSON permits one more level, but that output would
+                // immediately fail JSON_ENCODE and typed getters.
+                if depth > norito::core::MAX_VALUE_NESTING_DEPTH {
                     return Err(VMError::Trap(VmTrap::DecodeError));
                 }
                 match value {
@@ -163,23 +146,15 @@ fn json_from_value_ref(value: &njson::Value) -> Result<Json, VMError> {
                     njson::Value::Bool(value) => {
                         output.push_str(if *value { "true" } else { "false" });
                     }
-                    njson::Value::Number(value) => match value {
-                        JsonNumber::I64(value) => output.push_str(&value.to_string()),
-                        JsonNumber::U64(value) => output.push_str(&value.to_string()),
-                        JsonNumber::U128(value) => output.push_str(&value.to_string()),
-                        JsonNumber::F64(value) => {
-                            if !value.is_finite() {
-                                return Err(VMError::Trap(VmTrap::DecodeError));
-                            }
-                            const F64_SAFE_INT: f64 = 9_007_199_254_740_992.0;
-                            if value.fract() == 0.0 && value.abs() <= F64_SAFE_INT {
-                                let _ = write!(output, "{value:.1}");
-                            } else {
-                                let _ = write!(output, "{value:?}");
-                            }
-                        }
-                    },
-                    njson::Value::String(value) => escape_json_string(value, &mut output),
+                    njson::Value::Number(JsonNumber::F64(n)) if !n.is_finite() => {
+                        return Err(VMError::Trap(VmTrap::DecodeError));
+                    }
+                    // Use the same canonical spelling as Json::from_raw_json.
+                    // Rust's float debug formatter differs at exponent boundaries.
+                    njson::Value::Number(_) => {
+                        njson::JsonSerialize::json_serialize(value, &mut output);
+                    }
+                    njson::Value::String(value) => njson::write_json_string(value, &mut output),
                     njson::Value::Array(values) => {
                         let child_depth = depth
                             .checked_add(1)
@@ -1198,6 +1173,23 @@ mod tests {
         (output.type_id, output.payload.to_vec())
     }
     #[test]
+    fn json_get_json_preserves_canonical_escapes_and_exponents_in_a_subtree() {
+        for text in [r#""\b\f\u001f""#, r#"{"\u000b":[1e+20,0.00001,1e-6,-0.0]}"#] {
+            let expected = Json::from_raw_json(text.to_owned()).expect("canonical subtree");
+            let object = Json::from_raw_json(format!("{{\"value\":{text}}}")).expect("object");
+            let mut vm = IVM::new(u64::MAX);
+            let input = encode_canonical_norito(&object).expect("object frame");
+            let pointer = vm
+                .alloc_input_tlv(&tlv(PointerType::Json, &input))
+                .expect("object TLV");
+            let (kind, bytes) =
+                getter_payload(&mut vm, pointer, "value", syscalls::SYSCALL_JSON_GET_JSON);
+            assert_eq!(kind, PointerType::Json);
+            assert_eq!(bytes, encode_canonical_norito(&expected).unwrap());
+        }
+    }
+
+    #[test]
     fn construction_schema_decode_rejects_alternate_layouts_independently_of_ambient_flags() {
         let schema = JsonConstructionSchemaV1 {
             nodes: vec![
@@ -1427,6 +1419,33 @@ mod tests {
             .expect("small-stack JSON state test");
     }
     #[test]
+    fn constructed_json_fits_the_framed_decoder_before_publication() {
+        let limit = norito::core::MAX_VALUE_NESTING_DEPTH;
+        for wrappers in [limit - 1, limit] {
+            let mut vm = IVM::new(u64::MAX);
+            let mut nodes = vec![JsonConstructionNodeV1::Array { arity: 1 }; wrappers];
+            nodes.push(JsonConstructionNodeV1::Value {
+                schema: leaf(StateValueKindV1::Bool),
+            });
+            install_build_inputs(&mut vm, &JsonConstructionSchemaV1 { nodes }, &[1]);
+            let original = vm.register(10);
+            let result = build_json(&mut vm, CoreHost::resolve_code_tlv_addr);
+            if wrappers == limit {
+                assert!(matches!(result, Err(VMError::Trap(VmTrap::DecodeError))));
+                assert_eq!(vm.register(10), original);
+            } else {
+                result.expect("last round-trippable depth");
+                let output = vm.validate_tlv(vm.register(10)).unwrap();
+                let json: Json =
+                    decode_canonical(output.payload).expect("same decoder as JSON_ENCODE");
+                assert_eq!(
+                    json.get().as_str(),
+                    format!("{}true{}", "[".repeat(wrappers), "]".repeat(wrappers))
+                );
+            }
+        }
+    }
+    #[test]
     fn build_json_deep_success_and_later_invalid_sibling_cleanup_are_stack_safe() {
         // Construct the VM on the harness stack. The worker bounds JSON traversal and cleanup.
         let mut fixture = Box::new(IVM::new(u64::MAX));
@@ -1435,7 +1454,7 @@ mod tests {
             .stack_size(128 * 1024)
             .spawn(move || {
                 let vm = fixture.as_mut();
-                let nesting = njson::MAX_JSON_VALUE_NESTING_DEPTH - 1;
+                let nesting = norito::core::MAX_VALUE_NESTING_DEPTH - 1;
                 let expected = Json::from_raw_json(format!(
                     "{}true{}",
                     "[".repeat(nesting),
@@ -1506,7 +1525,7 @@ mod tests {
                 }
 
                 {
-                    for wrappers in [njson::MAX_JSON_VALUE_NESTING_DEPTH, MAX_STATE_VALUE_NODES - 1] {
+                    for wrappers in [nesting + 1, nesting + 2, MAX_STATE_VALUE_NODES - 1] {
                         let schema = JsonConstructionSchemaV1 {
                             nodes: vec![JsonConstructionNodeV1::Value {
                                 schema: nested_option_schema(wrappers, StateValueKindV1::Bool),

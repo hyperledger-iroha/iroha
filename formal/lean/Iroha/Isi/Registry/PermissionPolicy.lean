@@ -31,6 +31,9 @@ structure State extends Tables where
   nftOwner : Nat → Option AccountId
   aliasOwner : Nat → Option AccountId
   roleName : RoleId → String
+  /-- Stored UTF-8 JSON length of this abstract scope, including quotes and any
+  extra fields. Registration supplies normalized tokens and amendment supplies raw ones. -/
+  payloadBytes : Perm → Nat
   /-- Compiled services-profile descriptor. The inner option is its SoraFS service entry. -/
   sorafsProfile : Option (Option Nat)
   sorafsClosure : Nat

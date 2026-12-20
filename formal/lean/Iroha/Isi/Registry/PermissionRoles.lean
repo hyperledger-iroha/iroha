@@ -40,6 +40,9 @@ theorem exact_content {who : AccountId} {r : RoleId} {p : Perm} {w w' : World St
 
 isi "iroha.grant" / "RolePermission" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Grant<Permission, Role>",
+    "crates/iroha_core/src/smartcontracts/isi/role_limits.rs::pub(super) fn permissions<",
+    "crates/iroha_core/src/smartcontracts/isi/role_limits.rs::fn units(",
+    "crates/iroha_core/src/smartcontracts/isi/role_limits.rs::const ROLE_UNITS:",
     "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
     "crates/iroha_core/src/executor.rs::fn ensure_contract_code_management_permission_lifecycle(",
     "crates/iroha_core/src/executor.rs::fn is_initial_genesis_context(",
@@ -263,6 +266,9 @@ theorem scope_effect {who : AccountId} {r : RoleId} {a : AccountId} {ps : List P
 
 isi "iroha.register" / "Role" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Register<Role>",
+    "crates/iroha_core/src/smartcontracts/isi/role_limits.rs::pub(super) fn permissions<",
+    "crates/iroha_core/src/smartcontracts/isi/role_limits.rs::fn units(",
+    "crates/iroha_core/src/smartcontracts/isi/role_limits.rs::const ROLE_UNITS:",
     "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
     "crates/iroha_core/src/executor.rs::fn ensure_contract_code_management_permission_lifecycle(",
     "crates/iroha_core/src/executor.rs::fn is_initial_genesis_context(",
@@ -281,6 +287,9 @@ isi "iroha.register" / "Role" where
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn normalize_role_permission_for_initial_executor(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for Grant<RoleId, Account>",
+    "crates/iroha_core/src/smartcontracts/isi/role_limits.rs::pub(super) fn assignment(",
+    "crates/iroha_core/src/smartcontracts/isi/role_limits.rs::const ROLES_PER_ACCOUNT:",
+    "crates/iroha_core/src/state.rs::pub(crate) fn insert_role_assignment(",
     "crates/iroha_data_model/src/role.rs::pub fn ensure_permission_epochs(",
     "crates/iroha_core/src/executor.rs::fn is_reserved_multisig_role_id(",
     "crates/iroha_core/src/state.rs::fn mark_dirty(",
@@ -377,6 +386,7 @@ theorem scope_effect {who : AccountId} {r : RoleId} {w w' : World State}
 
 isi "iroha.unregister" / "Role" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for Unregister<Role>",
+    "crates/iroha_core/src/state.rs::pub(crate) fn accounts_with_role(",
     "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
     "crates/iroha_core/src/executor.rs::fn ensure_contract_code_management_permission_lifecycle(",
     "crates/iroha_core/src/executor.rs::fn is_initial_genesis_context(",
@@ -388,6 +398,7 @@ isi "iroha.unregister" / "Role" where
     "crates/iroha_core/src/runtime/catalog.rs::pub fn service_enabled(",
     "crates/iroha_core/src/state.rs::pub(crate) fn invalidate_permission_cache_for_account(",
     "crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for Revoke<RoleId, Account>",
+    "crates/iroha_core/src/state.rs::pub(crate) fn remove_role_assignment(",
     "crates/iroha_core/src/state.rs::fn mark_dirty(",
     "crates/iroha_core/src/executor.rs::fn ensure_contract_deployment_permission_mutation_allowed(",
     "crates/iroha_core/src/executor.rs::fn ensure_contract_entrypoint_authorization_mutation_allowed(",

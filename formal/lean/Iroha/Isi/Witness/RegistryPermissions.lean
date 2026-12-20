@@ -39,6 +39,13 @@ theorem revoke_role_permission_succeeds :
     (RevokeRolePermission.exec alice role1 setParams).succeeds pWorld = true := by decide +kernel
 theorem register_role_succeeds :
     (RegisterRole.exec alice role2 bob [setParams]).succeeds pWorld = true := by decide +kernel
+-- The name CanSetParameters takes sixteen bytes. One further stored
+-- JSON byte exceeds the local rewrite bound, independently of other roles.
+private def padded (n : Nat) : World Iroha.Isi.Registry.Permissions.State :=
+  {pWorld with fam := {pWorld.fam with payloadBytes := fun _ => n}}
+example : (RegisterRole.exec alice role2 bob [setParams]).succeeds (padded 32720) = true := by decide +kernel
+example : (RegisterRole.exec alice role2 bob [setParams]).succeeds (padded 32721) = false := by decide +kernel
+
 theorem unregister_role_succeeds : (UnregisterRole.exec alice role1).succeeds pWorld = true := by
   decide +kernel
 

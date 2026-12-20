@@ -17805,6 +17805,13 @@ pub mod isi {
                 }
                 .into());
             }
+            // Preflight both rows before publishing the creation event.
+            state_transaction.world.account(&initial_owner)?;
+            crate::smartcontracts::isi::role_limits::permissions(role.permissions())?;
+            crate::smartcontracts::isi::role_limits::assignment(
+                &state_transaction.world,
+                &initial_owner,
+            )?;
             let world = &mut state_transaction.world;
             let role_id = role.id().clone();
             world.roles.insert(role_id.clone(), role.clone());
@@ -17815,8 +17822,6 @@ pub mod isi {
             // to reflect the semantic of `NewRole { grant_to, .. }`.
             // Reuse the existing Grant<RoleId, Account> execution to keep
             // validation and event emission consistent.
-            // If the `initial_owner` account does not exist, surface a precise
-            // "find account" error to the caller via the Grant path.
             Grant::account_role(role_id, initial_owner).execute(authority, state_transaction)?;
             Ok(())
         }
@@ -17830,15 +17835,7 @@ pub mod isi {
         ) -> Result<(), Error> {
             let role_id = self.object().clone();
             super::sorafs_authority::guard_role_mutation(&state_transaction.world, &role_id)?;
-            let accounts_with_role = state_transaction
-                .world
-                .account_roles
-                .iter()
-                .map(|(role, ())| role)
-                .filter(|role| role.id.eq(&role_id))
-                .map(|role| &role.account)
-                .cloned()
-                .collect::<Vec<_>>();
+            let accounts_with_role = state_transaction.accounts_with_role(&role_id);
             for account_id in accounts_with_role {
                 let revoke = Revoke::account_role(role_id.clone(), account_id);
                 revoke.execute(authority, state_transaction)?
@@ -17912,6 +17909,11 @@ pub mod isi {
                 }
                 .into());
             }
+            crate::smartcontracts::isi::role_limits::permissions(
+                existing_role
+                    .permissions()
+                    .chain(std::iter::once(&permission)),
+            )?;
             let impacted_accounts = state_transaction.accounts_with_role(&role_id);
             // Rebuild role with added permission
             let mut new_role = Role::new(existing_role.id().clone(), authority.clone());
@@ -30719,6 +30721,39 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
                 stx.world.domain_endorsements.get(&msg_hash).is_none(),
                 "endorsement record should be removed"
             );
+        });
+        world_test!(role_limits_are_local_and_checked_before_publication {
+            component_state_transaction!(state, block, state_block, stx);
+            bootstrap_alice_account(&mut stx);
+            let id: RoleId = "r".parse().unwrap();
+            let token = |n| Permission::new("p".into(), iroha_primitives::json::Json::new("x".repeat(n)));
+            let n = (65_536 - 64) / 2 - 1 - 2;
+            let register = |n| Register::role(Role::new(id.clone(), ALICE_ID.clone()).add_permission(token(n)));
+            let error = register(n + 1).execute(&ALICE_ID, &mut stx).unwrap_err();
+            assert!(matches!(error, InstructionExecutionError::InvariantViolation(reason)
+                if &*reason == "role permission limit exceeded"));
+            assert!(stx.world.roles.get(&id).is_none());
+            register(n).execute(&ALICE_ID, &mut stx).unwrap();
+            let duplicate = Grant::role_permission(token(n), id.clone()).execute(&ALICE_ID, &mut stx).unwrap_err();
+            assert!(matches!(duplicate, InstructionExecutionError::Repetition(_)));
+            let over = Grant::role_permission(token(0), id.clone()).execute(&ALICE_ID, &mut stx).unwrap_err();
+            assert!(matches!(over, InstructionExecutionError::InvariantViolation(reason)
+                if &*reason == "role permission limit exceeded"));
+            Revoke::role_permission(token(n), id.clone()).execute(&ALICE_ID, &mut stx).unwrap();
+            Grant::role_permission(token(n), id.clone()).execute(&ALICE_ID, &mut stx).unwrap();
+
+            for i in 1..64 {
+                let next = format!("other{i}").parse().unwrap();
+                Register::role(Role::new(next, ALICE_ID.clone())).execute(&ALICE_ID, &mut stx).unwrap();
+            }
+            let next: RoleId = "one_more".parse().unwrap();
+            let create = || Register::role(Role::new(next.clone(), ALICE_ID.clone()));
+            let over = create().execute(&ALICE_ID, &mut stx).unwrap_err();
+            assert!(matches!(over, InstructionExecutionError::InvariantViolation(reason)
+                if &*reason == "account role limit exceeded"));
+            assert!(stx.world.roles.get(&next).is_none());
+            Unregister::role(id).execute(&ALICE_ID, &mut stx).unwrap();
+            create().execute(&ALICE_ID, &mut stx).unwrap();
         });
         world_test!(register_role_auto_grants_owner {
             component_state_transaction!(state, block, state_block, stx);
