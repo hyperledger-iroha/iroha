@@ -355,8 +355,31 @@ fn ordered_paid_windows_resume_from_actual_burns_across_parallel_and_window_boun
     let prefix = 128;
     let log = prefix + 32;
     let rejection = prefix + WINDOW;
-    let count = rejection + 65;
+    // Cover a complete lead window, including its resumed scan, while
+    // the digest worker owns the suffix. The charged rejection exercises
+    // the transition back to the pool immediately after the join.
+    let count = 6 * WINDOW + 65;
     let n = u32::try_from(count).unwrap();
+    // The bootstrap source budget fits the earlier, smaller fixture.
+    // Fund every original source and its ordinary mandatory reserve.
+    {
+        let mut parameters = crate::state::parameter_cell_block_for_testing(&state.world).unwrap();
+        let previous = parameters.get().block().fastpq_source();
+        let profile = iroha_data_model::parameter::FastpqSourcePolicyV1::from_sizing(
+            parameters.get().block().execution_output(),
+            previous.intrinsic,
+            previous.mandatory,
+            n,
+        )
+        .unwrap();
+        crate::state::set_parameter_cell_for_testing(
+            &mut parameters,
+            Parameter::Block(BlockParameter::FastpqSource(profile)),
+            state.world.sccp_committee_generations.allocation_budget(),
+        )
+        .unwrap();
+        parameters.commit();
+    }
     {
         let (mut setup, _recording) = output_fixture_setup(&state);
         let mut tx = setup.transaction_for_callback_testing();
@@ -388,9 +411,23 @@ fn ordered_paid_windows_resume_from_actual_burns_across_parallel_and_window_boun
             })
             .collect(),
     );
-    let replay = || {
+    // Real static-verification receipts let the unmetered execution recheck
+    // every envelope on the pool. Two displaced receipts must still take the
+    // signature verification path and agree with scalar execution without receipts.
+    let mut receipts: Vec<_> = source
+        .network_entrypoints()
+        .map(|input| {
+            let TransactionEntrypoint::External(tx) = input else {
+                unreachable!()
+            };
+            crate::block::valid::VerifiedSignature::verify_for_test(tx)
+        })
+        .collect();
+    receipts.swap(log, rejection);
+    let replay = |checks| {
         HITS.set([0; 2]);
         let (mut block, _recording) = recorded_network_block(&state, &source);
+        block.retain_network_signatures(checks);
         execute(&mut block, &source).unwrap();
         for index in 0..count {
             let result = &network_row(&block, index).result;
@@ -429,10 +466,10 @@ fn ordered_paid_windows_resume_from_actual_burns_across_parallel_and_window_boun
     };
     let scalar = norito::core::with_decode_limits_scope(
         norito::core::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 256),
-        replay,
+        || replay(Vec::new()),
     );
     assert_eq!(HITS.get(), [0; 2]);
-    let parallel = replay();
+    let parallel = replay(receipts);
     assert_eq!(HITS.get(), [count - prefix - 2; 2]);
     assert_eq!(parallel.0.len(), scalar.0.len());
     for (index, (actual, expected)) in parallel.0.iter().zip(&scalar.0).enumerate() {

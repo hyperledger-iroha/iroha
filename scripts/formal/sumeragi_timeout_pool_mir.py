@@ -171,10 +171,9 @@ def writers(mir):
     for header in lines:
         if not header.startswith("fn "):
             continue
-        fn = re.fullmatch(r"fn (.+?)\(((?:_\d+: .*?)?)\) -> (.+) \{", header)
-        require(fn, f"function header {header[:80]}")
-        locals_ = {"_0": signing._writer_type(fn[3])}
-        for m in re.finditer(r"(?:^|, )(_\d+): (.*?)(?=, _\d+: |$)", fn[2]):
+        owner, params, result = reader.function_header(header)
+        locals_ = {"_0": signing._writer_type(result)}
+        for m in re.finditer(r"(?:^|, )(_\d+): (.*?)(?=, _\d+: |$)", params):
             locals_[m[1]] = signing._writer_type(m[2])
         in_block = False
         effects = set()
@@ -192,13 +191,13 @@ def writers(mir):
             if not in_block:
                 continue
             st = line.strip()
-            require(not re.search(r"\bas \*mut\b|&raw mut ", st), f"raw mutable pointer in {_short(fn[1])}")
+            require(not re.search(r"\bas \*mut\b|&raw mut ", st), f"raw mutable pointer in {_short(owner)}")
             if dropped := re.fullmatch(r"drop\((.+)\) -> .+;", st):
                 _, touched = _place(dropped[1], locals_, layouts)
                 effects.update("write " + f for f in touched)
                 continue
             if " = " not in st:
-                require(_INSTRUCTION.fullmatch(st), f"unknown instruction in {_short(fn[1])}: {st}")
+                require(_INSTRUCTION.fullmatch(st), f"unknown instruction in {_short(owner)}: {st}")
                 continue
             dst, rhs = st.removesuffix(";").split(" = ", 1)
             rhs = rhs.split(" -> ", 1)[0]
@@ -213,7 +212,7 @@ def writers(mir):
         else:
             raise Unsupported(f"timeout pool MIR: unterminated {header[:80]}")
         if effects:
-            short = _short(fn[1])
+            short = _short(owner)
             require(short not in found, f"duplicate writer {short}")
             found[short] = effects
     return found

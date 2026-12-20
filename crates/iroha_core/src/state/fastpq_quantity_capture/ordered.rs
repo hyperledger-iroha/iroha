@@ -440,12 +440,12 @@ impl StateBlock<'_> {
         inputs: impl Iterator<Item = Option<(&'a SignedTransaction, &'a OwnedExecutionSource)>>,
         count: usize,
         pass: Pass,
+        pool: Option<&rayon::ThreadPool>,
     ) -> Option<usize> {
         self.fastpq_quantity_candidate.window = None;
         if count == 0 || count > WINDOW || !norito::core::unmetered_encode_root() {
             return None;
         }
-        let pool = self.state_ref.pipeline_parallelism().pool();
         let frozen = self.fastpq_source_context.as_ref()?;
         let history = pass.history(preceding);
         let mut scan = Scan::new(history.len())?;

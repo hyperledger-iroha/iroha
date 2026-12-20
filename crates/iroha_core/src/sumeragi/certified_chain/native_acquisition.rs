@@ -438,7 +438,13 @@ impl<'kura> NativeCarrierAcquisition<'kura> {
             .as_mut()
             .expect("original retained model decoder");
         let result = match fresh_parent {
-            Some(kura) => kura.parent_frames.decode_prepared(height, decoder, source),
+            Some(kura) => {
+                let resident = kura
+                    .resident_parent(self.index)
+                    .filter(|body| body.hash() == self.expected && body.belongs_to(&self.budget));
+                kura.parent_frames
+                    .decode_prepared(height, decoder, source, resident.as_ref())
+            }
             None => CheckedWire::decode_prepared(decoder, source),
         };
         #[cfg(all(test, sumeragi_core_mutation = "HC467"))]

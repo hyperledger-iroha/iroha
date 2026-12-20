@@ -385,13 +385,39 @@ carrier lookup for a reveal. Held refusals have no prepared owner.
 Serial preparation leaves misses lazy, and active codec budgets keep
 the work on the caller's thread.
 
+## Network admission after block-start effects
+
+The ordered executor repeats envelope admission against the actual block-start
+network, clock drift, transaction limits, policy and carrier time. For at least
+256 ordinary signed instruction inputs with no attachments or metadata, one
+receipt per input and multiple workers, the pipeline pool checks immutable
+envelopes into the already reserved source slots. Only the exact matching
+signature receipt can save signature verification. A missing receipt vector,
+genesis, a mixed entrypoint kind or an active caller codec budget keeps this
+pass serial. A worker with a codec budget leaves its slot for the caller.
+
+The caller visits the slots in source order. It checks the original physical
+route first and propagates a local refusal before the creation-time and fraud
+checks at that position. It installs routes and freezes reveal and quarantine
+order only under the same checks as serial admission. No worker can authorize
+a balance change, produce an output or commit a failed admission.
+
 ## Transfer digest work
 
 For an admitted single native Ed25519 payment, the executor can prepare the
 canonical FASTPQ digest before applying balances. The sender, recipient, asset
 definition, amount and execution call hash determine that digest. The pipeline
-pool hashes packed words first. State then applies balances, fees and triggers
-in the original execution order. Execution and sealing each
+pool hashes packed words. For an unmetered block in original input order with
+at least 1,024 inputs and multiple workers, a first sorted run covers the
+128-input prefix and one complete 1,024-input window per 6,144 inputs. State
+executes this prefix and those windows while workers hash and sort the remaining
+packed rows. During this overlap State computes the lead windows’ numerical
+commitments locally, including any resumed scan. This prevents State from
+queueing a synchronous job behind the remaining digests. Later windows use
+the pool again. Eligibility filtering only moves a row earlier. The second run
+stays private until the scoped join. A failed prefix still joins and drops
+the second run. No State handle crosses threads. Shorter or reordered blocks
+use one run. State applies balances, fees and triggers in the original order. Execution and sealing each
 compare the complete packed preimage before using the prepared digest. A miss
 takes the ordinary CPU path. Sealing also compares the supplied digest against
 the computed value and rejects a mismatch.
@@ -402,7 +428,7 @@ complete rows. Its backing still needs an exact allocation charge. Under
 contention, uncovered calls use the same scalar calculation at execution
 and sealing. Neither the plan nor its allocation can authorize a transfer.
 
-The planner sorts the eligible prefixes as pairs of words. In each contiguous
+Within each run the planner sorts the eligible prefixes as pairs of words. In each contiguous
 group, the first and last prefix determine the common path in a compressed
 radix tree. The planner absorbs that path once and passes its sponge state
 to the workers for each distinct next pair. Even when a group spans workers,
@@ -413,9 +439,9 @@ A preimage of `w` words costs `floor(w / 2) + 1` rate-two Poseidon
 permutations in isolation. The last five words cover the call hash and byte
 delimiter, leaving `floor((w - 5) / 2)` complete pairs eligible for sharing.
 For example, a 24-word payment costs 13 permutations. If `g` such payments
-share their first nine pairs, the group costs `9 + 4g` permutations regardless
+in one run share their first nine pairs, the group costs `9 + 4g` permutations regardless
 of worker count. Across groups, count each distinct nonempty prefix of
-eligible pairs once and add each row's suffix and padding cost.
+eligible pairs once per run and add each row's suffix and padding cost.
 
 Each width-three permutation evaluates the 57 partial rounds with a
 scaled Cayley–Hamilton recurrence. The two coordinates outside the S-box
@@ -744,6 +770,14 @@ including conflicts. Execution still checks that record against the
 bound witness. Root-only account routing uses the directory keys directly.
 An entry containing domains must still qualify all of them.
 
+For a present balance the write port uses one live read for physical
+presence and the permit preimage. It still consumes the exact ordered
+quantity transition before changing the journal. An absent balance leaves
+the permit untouched until the zero creation event and holder indexes are
+in place. A missing or mismatched permit latches a raw write and refuses
+quantity export. The business write remains under the original rollback
+guard.
+
 Each admitted payer row can store two KAGEMUSHA reserve lookup keys,
 so the principal and fee assets can each reuse a key. Both slots count
 against the original preparation budget. The account, asset definition
@@ -1020,15 +1054,30 @@ three. Norito emits each absent field and regenerates each header and
 checksum. Only the proposal hash includes the Sumeragi payload domain.
 
 For a large parent (at least 1 MiB), one process-wide worker may compute
-provisional identities during ordinary strict decoding. These identities
-are discarded unless the exact frame and registry pass their original
-checks. On a prepared read of the identical successful transfer frame,
-the result may decode alongside the payload. At most two speculative
-result counters can be live. The reader checks the exact borrowed result
-slice, remaining limits and cumulative charges at the original field
-position before adopting it. Payload errors retain priority. A miss or
-refusal runs the original field decoder and the complete frame comparison
-remains mandatory.
+provisional identities during ordinary or prepared strict decoding. These
+identities are discarded unless the exact frame and registry pass their
+original checks. An ordinary projection also computes the digest of the
+entire source. A fresh prepared reader can use that digest only when the
+same registry is installed and every input byte matches the saved complete
+ordinary frame. The digest belongs to one immutable input borrow. A retry
+still authenticates its original bytes and retains its prepared children.
+
+On a first ordinary or prepared read with a same-pool resident simple
+transfer block, the reader may compare its complete result field against
+the original input while decoding the payload. Only an exact result match
+allows the worker to decode that owning field from the original bytes.
+No resident result is installed. An identical complete frame from a prior
+ordinary read also permits the prepared result to run alongside the
+payload. Both paths use the generated record walk, original field decoder
+and final canonical frame comparison. Two process-wide slots each allow 64 MiB
+of speculative codec charges. When more than 8 MiB follows the payload and
+the remaining caller allocation quota exceeds one slot, the worker reserves
+both slots atomically. A busy slot keeps this read serial. Both reservations
+remain held through admission or discard. All caller ceilings still apply. The reader checks the exact
+borrowed result slice, remaining limits and cumulative charges at the
+original field position before adopting it. Payload errors retain priority.
+A busy worker, changed result or speculative refusal runs the original
+serial leaf with its own remaining quotas.
 
 These measurements stay with one immutable block. When the successor check
 adopts the parent that the same attempt has already read, it can use both
@@ -1091,6 +1140,17 @@ through metadata finalization. A replacement graph, a missing measurement, an
 active codec budget or an archive limit close to the measured length takes the
 ordinary validation path. State still checks the durable header, certificate,
 proposal, output tree and World delta before publication.
+
+For a successful block of individual asset transfers without a merged
+suffix, the append comparison can lend the bare payload field from the
+original signed proposal to Kura. It compares the entire canonical
+proposal including signatures, frame and checksum before lending any
+bytes. The disk budget and write each check the same immutable execution
+allocation, instruction registry installation, archive ceiling and
+unmetered codec scope. A miss uses the ordinary graph encoder. In either
+case the canonical writer frames the current signatures, payload, results
+and certificate and computes the complete stored checksum and length.
+The borrow ends within this call and grants no publication authority.
 
 Under Kura's exclusive writer, an unstaged append can omit a post-flush
 resize only when metadata from the same open regular file reports the

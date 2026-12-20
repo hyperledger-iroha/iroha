@@ -1177,11 +1177,9 @@ def writers(mir):
     for header in lines:
         if not header.startswith("fn "):
             continue
-        fn = re.fullmatch(r"fn (.+?)\(((?:_\d+: .*?)?)\) -> (.+) \{", header)
-        if not fn:
-            raise Unsupported(f"unrecognized MIR function header: {header}")
-        locals_ = {"_0": _writer_type(fn[3])}
-        for m in re.finditer(r"(?:^|, )(_\d+): (.*?)(?=, _\d+: |$)", fn[2]):
+        owner, params, result = reader.function_header(header)
+        locals_ = {"_0": _writer_type(result)}
+        for m in re.finditer(r"(?:^|, )(_\d+): (.*?)(?=, _\d+: |$)", params):
             locals_[m[1]] = _writer_type(m[2])
         effects = set()
         in_block = False
@@ -1230,7 +1228,7 @@ def writers(mir):
         else:
             raise Unsupported(f"unterminated MIR function: {header}")
         if effects:
-            name = _writer_name(fn[1], locals_)
+            name = _writer_name(owner, locals_)
             rows.setdefault(name, set()).update(effects)
     if not rows:
         raise Unsupported("no signing writer or vote constructor in MIR")

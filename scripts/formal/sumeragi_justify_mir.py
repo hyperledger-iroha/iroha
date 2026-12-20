@@ -45,10 +45,17 @@ PROGRAMS = {
     "headerCall": (MACHINE + "proposal.rs", "on_proposal::{closure#2}", None),
     "checkJustify": (MACHINE + "proposal.rs", "check_justify", None),
     "justifyVerify": (MACHINE + "proposal.rs", "check_justify::{closure#0}", None),
-    "justifyDefect": (MESSAGE, "justify_defect", None),
+    "justifyDefect": (
+        MESSAGE, "justify_defect",
+        "_1: &message::Proposal, _2: u64, _3: impl FnMut(&TimeoutCert) -> bool",
+    ),
     "checkHeader": (MACHINE + "proposal.rs", "check_header", None),
     "enabled": (MACHINE + "proposal.rs", "check_header::{closure#0}", None),
-    "headerDefect": (MESSAGE, "header_defect", None),
+    "headerDefect": (
+        MESSAGE, "header_defect",
+        "_1: &message::Proposal, _2: Hash32, _3: u64, _4: (Hash32, Hash32), "
+        "_5: &HeightConfig, _6: &Topology, _7: Hash32, _8: impl Fn(Defect) -> bool",
+    ),
     "headerHigh": (MESSAGE, "header_defect::{closure#1}", None),
     "headerFilter": (MESSAGE, "header_defect::{closure#2}", None),
     "accept": (MACHINE + "proposal.rs", "accept_proposal", None),
@@ -186,7 +193,7 @@ bb1: switchInt(move _3) -> [0: bb3, otherwise: bb2];
 bb2: _7 = no_retag copy ((*_1).0: &mut machine::Core); _0 = Core::verify_tc_cached(copy _7, copy _2) => bb4;
 bb3: _0 = const false; goto -> bb4;
 bb4: return;""",
-    'justifyDefect': """bool) -> @Option<Defect>
+    'justifyDefect': """@Option<Defect>
 bb0: _5 = copy Proposal.view; _6 = &Proposal.justify; _4 = (move _5, move _6); switchInt(copy (_4.0: u64)) -> [0: bb2, otherwise: bb1];
 bb1: _26 = no_retag copy (_4.1: &@Option<message::TimeoutCert>); _8 = discriminant((*_26)); switchInt(move _8) -> [0: bb5, 1: bb4, otherwise: bb3];
 bb2: _27 = no_retag copy (_4.1: &@Option<message::TimeoutCert>); _7 = discriminant((*_27)); switchInt(move _7) -> [0: bb7, 1: bb6, otherwise: bb3];
@@ -215,7 +222,7 @@ bb2: _0 = Not(const machine::proposal::NO_TC_RULE); goto -> bb5;
 bb3: _0 = Not(const false); goto -> bb5;
 bb4: _0 = Not(const false); goto -> bb5;
 bb5: return;""",
-    'headerDefect': """bool) -> @Option<Defect>
+    'headerDefect': """@Option<Defect>
 bb0: _9 = &Proposal.header; _13 = &((*_9).0: types::Hash32); _14 = &_2; _12 = <Hash32 as PartialEq>::ne(move _13, move _14) => bb1;
 bb1: _15 = Defect::HeaderInstance; _11 = (move _12, move _15); _18 = copy ((*_9).2: u64); _17 = Ne(move _18, copy _3); _19 = Defect::HeaderHeight; _16 = (move _17, move _19); _22 = &((*_9).1: types::EpochId); _87 = no_retag copy HeightConfig.epoch; _88 = copy (_87.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _89 = copy _88 as *const () (PtrToPtr); _90 = copy _89 as usize (Transmute); _91 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _92 = BitAnd(copy _90, copy _91); _93 = Eq(copy _92, const 0_usize); assert(copy _93, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _90) success bb31;
 bb2: _24 = Defect::EpochContext; _20 = (move _21, move _24); _27 = &((*_9).4: types::Hash32); _28 = &(_4.0: types::Hash32); _26 = <Hash32 as PartialEq>::ne(move _27, move _28) => bb3;

@@ -244,7 +244,7 @@ fn store_block_rejects_when_budget_exceeded() {
         .expect("exclusive kura handle")
         .max_disk_usage_bytes = baseline.saturating_add(1);
     let block = NativeBlocks::new().next();
-    let expected_required = baseline + Kura::block_required_bytes(&block).unwrap();
+    let expected_required = baseline + Kura::block_required_bytes(&block, None).unwrap();
     let metrics = Arc::new(Metrics::default());
     let telemetry = StateTelemetry::new(metrics.clone(), true);
     kura.attach_telemetry(telemetry);
@@ -368,8 +368,10 @@ fn store_block_rejects_when_storage_exceeds_budget() {
     let mut blocks = NativeBlocks::new();
     let first_block = blocks.next();
     let second_block = blocks.next();
-    let block1_required = Kura::block_required_bytes(&first_block).expect("block1 required bytes");
-    let block2_required = Kura::block_required_bytes(&second_block).expect("block2 required bytes");
+    let block1_required =
+        Kura::block_required_bytes(&first_block, None).expect("block1 required bytes");
+    let block2_required =
+        Kura::block_required_bytes(&second_block, None).expect("block2 required bytes");
     let kura_cfg = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
     let (mut kura, _) =
         Kura::open_test_kura_with_configured_lane_config(&kura_cfg, &RuntimeLaneConfig::default())
@@ -409,7 +411,7 @@ fn store_block_rejects_when_single_block_exceeds_budget() {
         .expect("exclusive kura handle")
         .max_disk_usage_bytes = budget_limit;
     let block1 = native_storage_frames(1).pop().unwrap();
-    let block1_required = Kura::block_required_bytes(&block1).expect("block1 bytes");
+    let block1_required = Kura::block_required_bytes(&block1, None).expect("block1 bytes");
     assert!(
         block1_required > budget_limit,
         "expected block to exceed budget"
@@ -425,7 +427,7 @@ fn store_block_rejects_when_single_block_exceeds_budget() {
 fn store_block_rejects_when_sidecar_bytes_exceed_budget() {
     let temp_dir = TempDir::new().expect("create temp dir");
     let block = NativeBlocks::new().next();
-    let budget_limit = Kura::block_required_bytes(&block).expect("block bytes");
+    let budget_limit = Kura::block_required_bytes(&block, None).expect("block bytes");
     let kura_cfg = kura_config_for_dir(&temp_dir, BLOCKS_IN_MEMORY);
     let (mut kura, _) =
         Kura::open_test_kura_with_configured_lane_config(&kura_cfg, &RuntimeLaneConfig::default())
@@ -819,7 +821,7 @@ fn store_block_rejects_when_other_lane_storage_exceeds_budget() {
     let catalog = LaneCatalog::new(lane_count, vec![lane0, lane1]).expect("lane catalog");
     let lane_config = RuntimeLaneConfig::from_catalog(&catalog);
     let block = NativeBlocks::new().next();
-    let budget_limit = Kura::block_required_bytes(&block).expect("block bytes");
+    let budget_limit = Kura::block_required_bytes(&block, None).expect("block bytes");
     let kura_cfg = kura_config_for_path(&store_root, BLOCKS_IN_MEMORY);
     let (mut kura, _) = test_kura_with_default_lane_markers(&kura_cfg, &lane_config);
     let exact_limit = canonical_storage_budget_base_for_test(&kura).saturating_add(budget_limit);

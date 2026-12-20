@@ -1,15 +1,17 @@
 //! Reframe fields of the exact immutable V1 image checked by portable and native readers.
 
 mod parent;
+mod publication;
 mod query;
 pub use parent::ParentWireCache;
+pub use publication::ComparedProposal;
 pub use query::{QueryBlockWire, QueryWireScope};
 
 use super::{FinalityReadError, collect_proposal, malformed, proposal_wire};
 use crate::block::{
     BlockResult, CommitCertificate, PreparedSignatureBlockError,
-    PreparedSignedBlockSignaturesDecode, ReservedSharedSignedBlock, SharedSignedBlock, SignedBlock,
-    decode_framed_signed_block,
+    PreparedSignedBlockSignaturesDecode, ReservedSharedSignedBlock, ResultOverlap,
+    SharedSignedBlock, SignedBlock, decode_framed_signed_block,
 };
 use iroha_allocation::ChargedBuffer;
 use iroha_crypto::Hash;
@@ -27,6 +29,7 @@ pub struct CheckedWire<'a> {
     block: SignedBlock,
     wire: &'a [u8],
     prepared_registry: Option<parent::Registry>,
+    provisional: Option<Identities>,
 }
 
 impl<'a> CheckedWire<'a> {
@@ -36,6 +39,7 @@ impl<'a> CheckedWire<'a> {
             block,
             wire,
             prepared_registry: None,
+            provisional: None,
         })
     }
 
@@ -49,23 +53,16 @@ impl<'a> CheckedWire<'a> {
         decoder: &mut PreparedSignedBlockSignaturesDecode,
         input: &'a ChargedBuffer<u8>,
     ) -> Result<Self, PreparedSignatureBlockError> {
-        Self::decode_prepared_inner(decoder, input, None)
+        Self::decode_prepared_inner(decoder, input, ResultOverlap::Serial)
     }
 
     fn decode_prepared_inner(
         decoder: &mut PreparedSignedBlockSignaturesDecode,
         input: &'a ChargedBuffer<u8>,
-        parent: Option<(&ParentWireCache, u64)>,
+        overlap_result: ResultOverlap<'_>,
     ) -> Result<Self, PreparedSignatureBlockError> {
         let wire = input.as_slice();
         let prepared_registry = core::unmetered_encode_root().then(parent::Registry::capture);
-        let overlap_result =
-            parent
-                .zip(prepared_registry.as_ref())
-                .is_some_and(|((cache, height), registry)| {
-                    wire.len() >= parent::MIN_OVERLAP_BYTES
-                        && cache.checked_for_overlap(height, wire, registry)
-                });
         let block = decoder.decode_with_parent_result(
             input,
             core::SequenceSpan {
@@ -79,6 +76,7 @@ impl<'a> CheckedWire<'a> {
             block,
             wire,
             prepared_registry,
+            provisional: None,
         })
     }
 

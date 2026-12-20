@@ -149,3 +149,23 @@ def test_unknown_instruction_is_unsupported(gate, reducer_mir):
     mutated = replace_in_item(reducer_mir, ADVANCE_TO, "    bb1: {\n", "    bb1: {\n        nonsense;\n")
     with pytest.raises(gate.Unsupported):
         gate.generate(mutated)
+
+
+def test_writer_inventory_follows_parameter_after_callback(gate):
+    mir = """fn construct(_1: u64) -> Core {
+    bb0: {
+        _0 = Core { view: copy _1 };
+        return;
+    }
+}
+fn callback_writer(_1: impl Fn((u8, u8)) -> bool, _2: &mut Core) -> () {
+    let _3: &mut u64;
+    bb0: {
+        _3 = &mut ((*_2).0: u64);
+        return;
+    }
+}
+"""
+    assert gate.inventory(mir) == {"callback_writer": {"loan Core.view"}}
+    with pytest.raises(gate.Unsupported, match="undeclared MIR local in writer inventory: _4"):
+        gate.inventory(mir.replace("(*_2)", "(*_4)"))
