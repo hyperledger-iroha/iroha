@@ -197,7 +197,7 @@
         {
           "stage": "proposer",
           "path": "crates/iroha_core/src/sumeragi/payload.rs",
-          "contains": "if next > max_bytes {"
+          "contains": "wire_reserved.checked_add(cost).filter(|n| *n <= max_bytes)"
         }
       ],
       "test_note": "Queue resource-contract helpers that directly author World parameters exercise raw pre-validation bound geometry and consumer/error paths; they do not authenticate complete successor coherence. The payload resource-contract tests separately execute signed coherent genesis and real follower, routing, queue and proposer paths."
@@ -1381,7 +1381,7 @@
         {
           "stage": "proposer",
           "path": "crates/iroha_core/src/sumeragi/payload.rs",
-          "contains": "if next > max_bytes {"
+          "contains": "wire_reserved.checked_add(cost).filter(|n| *n <= max_bytes)"
         }
       ],
       "tests": [
@@ -1498,12 +1498,22 @@
         {
           "stage": "proposer",
           "path": "crates/iroha_core/src/sumeragi/payload.rs",
-          "contains": "let max_transactions = usize::try_from(block_parameters.max_transactions().get())"
+          "contains": "let hard_slots = usize::try_from(block_parameters.max_transactions().get())"
         },
         {
           "stage": "proposer",
           "path": "crates/iroha_core/src/sumeragi/payload.rs",
-          "contains": "while selected.len() < max_transactions {"
+          "contains": "let max_transactions = hard_slots.min(input_limit.saturating_sub(merges.transactions))"
+        },
+        {
+          "stage": "proposer",
+          "path": "crates/iroha_core/src/sumeragi/payload.rs",
+          "contains": "slots: max_transactions,"
+        },
+        {
+          "stage": "proposer",
+          "path": "crates/iroha_core/src/sumeragi/payload.rs",
+          "contains": "while selected.len() < selection.slots {"
         },
         {
           "stage": "follower",
@@ -2031,7 +2041,12 @@
         {
           "stage": "proposer",
           "path": "crates/iroha_core/src/sumeragi/lanes/global.rs",
-          "contains": "merge_budget.frame_cost(count, lane_payload_bound(next, count)) > merge_budget.capacity"
+          "contains": ".fresh_capacity(self.queue.reserved_ballot_slots(view.world().parameters()))"
+        },
+        {
+          "stage": "proposer",
+          "path": "crates/iroha_core/src/sumeragi/lanes/global.rs",
+          "contains": "merge_budget.frame_cost(count, lane_payload_bound(next, count)) > fresh_capacity"
         }
       ],
       "tests": [
@@ -16818,26 +16833,6 @@
         }
       },
       {
-        "path": "crates/iroha_core/src/queue.rs",
-        "reason": "A gossip pass freezes at most one message of pending incarnations while holding the lifecycle view. This scratch array uses the existing gossip message size and limits work per pass. It grants no entry or block admission.",
-        "symbols": [
-          "WINDOW"
-        ],
-        "exprs": {
-          "WINDOW": "iroha_config::parameters::defaults::network::TRANSACTION_GOSSIP_MAX_SIZE.get() as usize"
-        }
-      },
-      {
-        "path": "crates/iroha_core/src/kura/checkpoint_prefix.rs",
-        "reason": "The portable checkpoint reader compares every expected hash and checks each marker bit, including in the final partial read. WINDOW only divides the existing journal I/O buffer into fixed-width hashes.",
-        "symbols": [
-          "WINDOW"
-        ],
-        "exprs": {
-          "WINDOW": "journal_scan::BATCH_BYTES / Hash::LENGTH"
-        }
-      },
-      {
         "path": "crates/iroha_core/src/kura/journal_scan.rs",
         "reason": "Kura reads journal records in bounded I/O batches and visits every requested record, including a partial final batch.",
         "symbols": [
@@ -25026,6 +25021,23 @@
         ]
       },
       {
+        "reason": "The envelope grain and two-grain dispatch point choose local scheduling. Every signed input retains its admission, time, route and signature checks. A short block still runs the same ordered executor.",
+        "path": "crates/iroha_core/src/state/output_network.rs",
+        "symbols": [
+          "ADMISSION_GRAIN",
+          "PARALLEL_INPUTS"
+        ],
+        "exprs": {
+          "ADMISSION_GRAIN": "32",
+          "PARALLEL_INPUTS": "2 * ADMISSION_GRAIN"
+        },
+        "term_of": {
+          "ADMISSION_GRAIN": [
+            "crates/iroha_core/src/state/output_network.rs: PARALLEL_INPUTS"
+          ]
+        }
+      },
+      {
         "reason": "Local scheduling for ordered quantity projections and event hashing. A short window, absent scratch or unsupported input still uses ordinary ordered execution. Both event paths compute the same ordered root. Neither threshold limits accepted inputs or events.",
         "files": [
           {
@@ -29630,12 +29642,13 @@
           ]
         },
         {
-          "reason": "Two process-wide slots each permit 64 MiB of speculative parent result codec charges. A tail above one eighth of a slot can prepay both slots atomically if the caller has more than one slot of remaining quota. A miss runs the original serial leaf with its full remaining quotas. The main reader debits all actual charges at the original field position on a hit. This threshold controls only local overlap and leaves block validity and admission limits unchanged.",
+          "reason": "Two process-wide slots each permit 64 MiB of speculative parent result codec charges. A tail above one eighth of a slot can prepay both slots atomically if the caller has more than one slot of remaining quota. A miss runs the original serial leaf with its full remaining quotas. The main reader debits all actual charges at the original field position on a hit. For a decoded simple success result of at least 512 KiB, the same slots can fund canonical result comparison alongside payload comparison. Both thresholds control only local overlap and leave block validity and admission limits unchanged.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/block/prepared_signatures/parent_result.rs",
               "sites": {
-                "tail_len > SLOT_BYTES / 8": 1
+                "tail_len > SLOT_BYTES / 8": 1,
+                "bytes.len() >= 512 * 1024": 1
               }
             }
           ]
@@ -33202,6 +33215,34 @@
           ]
         },
         {
+          "reason": "Only the backing of a cleared undo list can survive a physical scope. Larger lists are released. Neither choice changes which owners, occurrences or rollback records are admitted.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/fastpq/source_reservation.rs",
+              "sites": {
+                "self.journal.capacity() <= 4": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/fastpq/source_reservation/entry_bundle.rs",
+              "sites": {
+                "self.created.capacity() > 4": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "Only local lookahead is divided between pending ballots and ordinary candidates. Selection still checks every admitted ballot against the original proof and slot limits.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/queue/pending_order.rs",
+              "sites": {
+                "max.div_ceil(2).min(super::SELECTION_FENCE_CHUNK)": 1
+              }
+            }
+          ]
+        },
+        {
           "reason": "These are local lookahead, position table, and worker dispatch thresholds. The position index converts to sorted runs on saturation. The ordered scan and event hashing always have scalar execution paths with the same checked commitments and original admission limits.",
           "files": [
             {
@@ -33215,16 +33256,20 @@
             {
               "path": "crates/iroha_core/src/state/fastpq_quantity_capture/ordered.rs",
               "sites": {
-                "count >= 128": 1,
-                "rows.as_slice().len() >= 32": 1
+                "count >= 32": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/state/fastpq_source_inventory/public_seal.rs",
+              "sites": {
+                "transcripts.len() >= 128": 1
               }
             },
             {
               "path": "crates/iroha_core/src/state/output_network.rs",
               "sites": {
-                "inputs.len() < 256": 1,
-                "order.len() >= 8": 1,
-                "(order.len() / 2).min(128)": 1
+                "count < 8": 1,
+                "(count / 2).min(128)": 1
               }
             },
             {
@@ -33269,11 +33314,12 @@
           ]
         },
         {
-          "reason": "The output tree worker threshold chooses between equivalent leaf traversals after output limits have been validated. No row or memory limit changes.",
+          "reason": "The output tree and ordered transfer digest worker thresholds choose between equivalent traversals of the original checked inputs. No row or memory limit changes.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/block/output_proposal.rs",
               "sites": {
+                "entries.len() < 256": 1,
                 "outputs.len() >= 256": 1
               }
             }
@@ -33296,7 +33342,7 @@
             {
               "path": "crates/iroha_core/src/sumeragi/executor/proposal_sizing.rs",
               "sites": {
-                "elapsed >= budget - budget / 4": 1,
+                "elapsed >= budget.saturating_sub(budget / 4)": 1,
                 "crossed_misses >= 2": 1,
                 ".min(second_rate) .min(current.saturating_mul(2))": 1
               }

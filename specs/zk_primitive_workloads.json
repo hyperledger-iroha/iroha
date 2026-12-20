@@ -7379,6 +7379,7 @@
    }
   },
   "test_only_counts": {
+   "crates/iroha_core_privacy/src/privacy_state.rs": 1,
    "crates/iroha_core_privacy/src/privacy_state/public_reserve_digest_tests.rs": 2,
    "crates/iroha_data_model/src/kaigi/authorization.rs": 2,
    "crates/iroha_data_model/src/privacy/private_settlement_policy.rs": 1,

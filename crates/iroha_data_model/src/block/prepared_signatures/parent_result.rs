@@ -180,6 +180,18 @@ impl ResultCredit {
             _remaining: reservation,
         })
     }
+
+    fn admit(&self) -> Option<()> {
+        let remaining = core::active_decode_limits_remaining()?;
+        if remaining.max_nesting_depth() < self.limits.max_nesting_depth()
+            || remaining.max_field_bytes() < self.limits.max_field_bytes()
+            || remaining.max_sequence_elements() < self.limits.max_sequence_elements()
+        {
+            return None;
+        }
+        self.charges.charge_to_active().ok()?;
+        Some(())
+    }
 }
 
 impl<'a> Candidate<'a> {
@@ -232,16 +244,17 @@ impl<'a> Candidate<'a> {
     /// are private workspace layers with no concurrent writers. On any miss,
     /// the ordinary leaf runs at this position with its exact remaining quota.
     pub(super) fn admit(self, bytes: &[u8]) -> Option<BlockResult> {
-        let remaining = core::active_decode_limits_remaining()?;
-        if !std::ptr::eq(self.bytes, bytes)
-            || remaining.max_nesting_depth() < self.credit.limits.max_nesting_depth()
-            || remaining.max_field_bytes() < self.credit.limits.max_field_bytes()
-            || remaining.max_sequence_elements() < self.credit.limits.max_sequence_elements()
-        {
+        self.admit_with_input(bytes).map(|(value, _)| value)
+    }
+
+    /// A prepared reader can keep the exact field along with its own graph
+    /// until the generated canonical comparison finishes.
+    pub(super) fn admit_with_input(self, bytes: &[u8]) -> Option<(BlockResult, &'a [u8])> {
+        if !std::ptr::eq(self.bytes, bytes) {
             return None;
         }
-        self.credit.charges.charge_to_active().ok()?;
-        Some(self.value)
+        self.credit.admit()?;
+        Some((self.value, self.bytes))
     }
 }
 
@@ -277,6 +290,110 @@ fn schedule<'a, R>(
         let value = payload();
         let candidate = handle.ok().and_then(|worker| worker.join().ok()).flatten();
         (value, candidate)
+    })
+}
+
+// This short-lived adapter belongs only to the generated prepared Wire.
+// The generated serializer still compares all four field prefixes and
+// all field bytes, and the frame owner checks the header and checksum.
+struct ResultProbe<'a> {
+    bytes: &'a [u8],
+    result: &'a Option<BlockResult>,
+    pending: std::cell::Cell<Option<std::thread::ScopedJoinHandle<'a, Option<ResultCredit>>>>,
+}
+
+impl norito::SerializePayload for ResultProbe<'_> {
+    fn serialize(&self, writer: &mut core::Encoder<'_>) -> Result<(), norito::Error> {
+        // Only the first invocation can consume this comparison. If the
+        // worker missed, failed or exhausted any remaining budget, compare
+        // the graph here at its original position, under the real counters.
+        if let Some(job) = self.pending.take()
+            && let Ok(Some(credit)) = job.join()
+            && core::effective_decode_flags() == Some(core::header_flags::COMPACT_LEN)
+            && !core::encode_work_accounting_active()
+            && credit.admit().is_some()
+        {
+            #[cfg(test)]
+            EXACT_COMPARISONS.set(EXACT_COMPARISONS.get() + 1);
+            writer.write_all(self.bytes)?;
+            return Ok(());
+        }
+        norito::SerializePayload::serialize(self.result, writer)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static EXACT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Compare the exact decoded result against its own original field while
+/// the caller compares signatures and payload. Only the closed success
+/// shape is eligible. The worker never decodes or owns a second graph.
+pub(super) fn compare_with_payload<R>(
+    original: Option<&[u8]>,
+    result: &Option<BlockResult>,
+    write: impl FnOnce(&dyn norito::SerializePayload) -> R,
+) -> R {
+    let Some(bytes) = original.filter(|bytes| bytes.len() >= 512 * 1024) else {
+        return write(result);
+    };
+    if !result.as_ref().is_some_and(|value| {
+        value.axt_envelopes.is_empty()
+            && value
+                .outputs
+                .iter()
+                .all(crate::block::payload::simple_network_success)
+    }) {
+        return write(result);
+    }
+    compare_in_slot(bytes, result, &WORKERS, write)
+}
+
+fn compare_in_slot<R>(
+    bytes: &[u8],
+    result: &Option<BlockResult>,
+    workers: &AllocationBudget,
+    write: impl FnOnce(&dyn norito::SerializePayload) -> R,
+) -> R {
+    let Some(credit) = core::active_decode_limits_remaining()
+        .filter(|_| {
+            core::at_encode_value_root()
+                && !core::encode_work_accounting_active()
+                && core::effective_decode_flags() == Some(core::header_flags::COMPACT_LEN)
+        })
+        .and_then(|limits| ResultCredit::reserve(bytes.len(), limits, workers))
+    else {
+        return write(result);
+    };
+    let discriminant = chain_discriminant();
+    std::thread::scope(|scope| {
+        let job = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, move || {
+                let _profile = ChainDiscriminantGuard::enter(discriminant);
+                credit.charges.with(|| {
+                    // Mirror the generated Wire's outer encode depth.
+                    let _wire = core::EncodeValueDepthGuard::enter().ok()?;
+                    norito::codec::verify_exact_payload(result, bytes).ok()
+                })?;
+                Some(credit)
+            });
+        let Ok(job) = job else {
+            return write(result);
+        };
+        let field = ResultProbe {
+            bytes,
+            result,
+            pending: std::cell::Cell::new(Some(job)),
+        };
+        let outcome = write(&field);
+        // A preceding field may already have failed. Even a worker panic
+        // cannot override that first error or charge an unvisited field.
+        if let Some(job) = field.pending.take() {
+            let _ = job.join();
+        }
+        outcome
     })
 }
 
@@ -371,6 +488,92 @@ mod tests {
         assert!(candidate(&framed[..framed.len() - 1]).is_none());
         drop(resident);
         assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn result_comparison_replays_only_identical_bytes_under_the_same_quota() {
+        #[derive(norito::codec::Encode)]
+        struct Envelope<'a> {
+            result: super::super::OutputFieldRef<'a, dyn norito::SerializePayload + 'a>,
+        }
+        let (bytes, framed) = result_field();
+        let (value, _) = core::decode_field_canonical::<Option<BlockResult>>(&bytes).unwrap();
+        let layout = DecodeBudgetContext::allocation_layout().size();
+        let available = AllocationBudget::new(layout);
+        let busy = AllocationBudget::new(0);
+        let limits = norito::canonical_decode_limits(1024 * 1024);
+        let run = |source: &[u8], graph: &Option<BlockResult>, pool: &AllocationBudget| {
+            let _flags = DecodeFlagsGuard::enter(core::default_encode_flags());
+            EXACT_COMPARISONS.set(0);
+            DecodeBudgetContext::new(limits).with(|| {
+                let comparison = compare_in_slot(source, graph, pool, |payload| {
+                    let envelope = Envelope {
+                        result: super::super::OutputFieldRef(payload),
+                    };
+                    norito::codec::verify_exact_payload(&envelope, &framed)
+                });
+                assert_eq!(pool.reserved_bytes(), 0);
+                (comparison.is_ok(), core::active_decode_limits_remaining())
+            })
+        };
+        let serial = run(&bytes, &value, &busy);
+        assert!(serial.0);
+        assert_eq!(EXACT_COMPARISONS.get(), 0);
+        assert_eq!(run(&bytes, &value, &available), serial);
+        assert_eq!(EXACT_COMPARISONS.get(), 1);
+
+        // A wrong slice cannot displace the original writer. A graph
+        // changed without changing its width must fail the real comparison.
+        assert_eq!(run(&bytes[1..], &value, &available), serial);
+        assert_eq!(EXACT_COMPARISONS.get(), 0);
+        let mut changed = value.clone();
+        changed.as_mut().unwrap().committed_fragment_count = 1;
+        assert_eq!(changed.encode().len(), bytes.len());
+        let refused = run(&bytes, &changed, &busy);
+        assert!(!refused.0);
+        assert_eq!(run(&bytes, &changed, &available), refused);
+        assert_eq!(EXACT_COMPARISONS.get(), 0);
+
+        core::with_bounded_encode_work(
+            core::EncodeWorkLimits {
+                max_frame_bytes: usize::MAX,
+                max_byte_visits: usize::MAX,
+                max_operations: usize::MAX,
+                max_depth: 256,
+            },
+            || {
+                let candidate = run(&bytes, &value, &available);
+                assert_eq!(EXACT_COMPARISONS.get(), 0);
+                assert_eq!(candidate, run(&bytes, &value, &busy));
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn result_comparison_joins_without_charging_an_unvisited_field() {
+        let (bytes, _) = result_field();
+        let (value, _) = core::decode_field_canonical::<Option<BlockResult>>(&bytes).unwrap();
+        let layout = DecodeBudgetContext::allocation_layout().size();
+        let workers = AllocationBudget::new(layout);
+        let limits = norito::canonical_decode_limits(1024 * 1024);
+        let _flags = DecodeFlagsGuard::enter(core::default_encode_flags());
+        DecodeBudgetContext::new(limits).with(|| {
+            let earlier = compare_in_slot(&bytes, &value, &workers, |_| {
+                assert_eq!(workers.reserved_bytes(), layout);
+                Err::<(), _>("payload failed")
+            });
+            assert_eq!(earlier, Err("payload failed"));
+            assert_eq!(workers.reserved_bytes(), 0);
+            assert_eq!(core::active_decode_limits_remaining(), Some(limits));
+            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compare_in_slot(&bytes, &value, &workers, |_| panic!("caller unwind"));
+            }));
+            assert!(unwind.is_err());
+            assert_eq!(workers.reserved_bytes(), 0);
+            assert_eq!(core::active_decode_limits_remaining(), Some(limits));
+        });
     }
 
     #[test]

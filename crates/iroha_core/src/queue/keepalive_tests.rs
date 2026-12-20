@@ -216,6 +216,7 @@ fn obsolete_local_time_keepalive_preserves_fee_exemption_and_foreign_custody() {
                 2,
                 Some(DataSpaceId::UNIVERSAL),
                 None,
+                None,
             ),
             Err(Error::NexusFeeAdmissionRejected {
                 code: FeeRejectionCode::InvalidFeeIntent,

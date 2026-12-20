@@ -7,7 +7,7 @@
 //! generic contract state access cannot write these roots.
 use super::asset_context_keys::{uid_policy_text, uid_usage_text};
 use super::*;
-use iroha_allocation::{ChargedBuffer, ChargedBufferError};
+use iroha_allocation::{AllocationBudget, AllocationCharge, ChargedBuffer, ChargedBufferError};
 use iroha_data_model::asset::uid::{
     AllocatedAssetUidPolicyV1, AllocatedAssetUidUsageV1, AssetUidDailyWindowV1,
 };
@@ -282,6 +282,31 @@ mod sccp_decode_tests {
     }
 
     #[test]
+    fn singleton_uid_scratch_keeps_both_layouts_admitted_until_release() {
+        let balances = std::mem::size_of::<[(&AssetId, QuantityAccumulator); 2]>();
+        let calendar = std::mem::size_of::<activity::Activity>();
+        let budget = AllocationBudget::new(balances + calendar);
+        let held = budget.try_reserve_bytes(1).unwrap();
+        let first = Balances::new(2, &budget).unwrap();
+        assert!(matches!(&first, MovementRows::Inline { .. }));
+        assert_eq!(budget.reserved_bytes(), balances + 1);
+        assert!(matches!(
+            Activities::new(1, &budget),
+            Err(ChargedBufferError::Admission(iroha_allocation::AllocationRefusal::Capacity {
+                requested_bytes, ..
+            })) if requested_bytes == calendar
+        ));
+        drop(held);
+        let second = Activities::new(1, &budget).unwrap();
+        assert!(matches!(&second, MovementRows::Inline { .. }));
+        assert_eq!(budget.reserved_bytes(), balances + calendar);
+        drop(first);
+        assert_eq!(budget.reserved_bytes(), calendar);
+        drop(second);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
     fn sccp_uid_calendar_scratch_physical_refusal_retires_balance_owners() {
         let _pin = crossbeam_epoch::pin();
         let state = blank_state();
@@ -289,16 +314,17 @@ mod sccp_decode_tests {
         let tx = block.transaction();
         let id = AssetId::new(policy_control_fixture().asset_definition_id, authority(1));
         let amount = Quantity::from(1_u32);
-        let movements = [Movement {
+        let leg = || Movement {
             source: &id,
             destination: &id,
             amount: &amount,
             activity: MovementActivity::Payment,
-        }];
+        };
+        let movements = [leg(), leg()];
         let pool = tx.world().sccp_committee_generations.allocation_budget();
         let baseline = pool.reserved_bytes();
         let (result, refused) = crate::test_allocations::refuse_layout_occurrence_during(
-            std::alloc::Layout::new::<activity::Activity>(),
+            std::alloc::Layout::array::<activity::Activity>(2).unwrap(),
             0,
             || precheck_movements(&tx, &movements, 0),
         );
@@ -750,7 +776,64 @@ fn allocation_error(world: &WorldTransaction<'_, '_>, error: ChargedBufferError)
     )
 }
 
-type Balances<'a> = ChargedBuffer<(&'a AssetId, QuantityAccumulator)>;
+// A single movement needs at most two balance slots and one calendar slot.
+// Admit both in the same order and for the same lifetime as any batch. Only
+// their backing changes. The inline owners never escape the movement check
+// and its immediate write encoding. Drop rows before refunding their charge.
+enum MovementRows<T, const N: usize> {
+    Inline {
+        rows: arrayvec::ArrayVec<T, N>,
+        _charge: AllocationCharge,
+    },
+    Batch(ChargedBuffer<T>),
+}
+
+impl<T, const N: usize> MovementRows<T, N> {
+    fn new(count: usize, pool: &AllocationBudget) -> Result<Self, ChargedBufferError> {
+        if count != N {
+            return ChargedBuffer::new(count, pool).map(Self::Batch);
+        }
+        let layout = std::alloc::Layout::new::<[T; N]>();
+        let mut reservation = pool.try_reserve(layout)?;
+        Ok(Self::Inline {
+            rows: arrayvec::ArrayVec::new(),
+            _charge: reservation
+                .try_split(layout)
+                .expect("reserved the exact inline movement layout"),
+        })
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { rows, .. } => rows.as_slice(),
+            Self::Batch(rows) => rows.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { rows, .. } => rows.as_mut_slice(),
+            Self::Batch(rows) => rows.as_mut_slice(),
+        }
+    }
+
+    fn insert_reserved(&mut self, index: usize, value: T) {
+        match self {
+            Self::Inline { rows, .. } => rows.insert(index, value),
+            Self::Batch(rows) => rows.insert_reserved(index, value),
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Inline { rows, .. } => rows.truncate(len),
+            Self::Batch(rows) => rows.truncate(len),
+        }
+    }
+}
+
+type Balances<'a> = MovementRows<(&'a AssetId, QuantityAccumulator), 2>;
+type Activities = MovementRows<activity::Activity, 1>;
 
 fn current_balance(
     world: &WorldTransaction<'_, '_>,
@@ -820,25 +903,28 @@ fn check_movements(
     world: &WorldTransaction<'_, '_>,
     movements: &[Movement<'_>],
     now_ms: u64,
-) -> Result<ChargedBuffer<activity::Activity>, Error> {
+) -> Result<Activities, Error> {
     let pool = world.sccp_committee_generations.allocation_budget();
     // At most two touched balances and one calendar row per leg. Keep original
     // identifiers borrowed, and all changes in inline canonical arithmetic.
     let mut balances = Balances::new(movements.len().saturating_mul(2), pool)
         .map_err(|error| allocation_error(world, error))?;
-    let mut activities = ChargedBuffer::new(movements.len(), pool)
-        .map_err(|error| allocation_error(world, error))?;
+    let mut activities =
+        Activities::new(movements.len(), pool).map_err(|error| allocation_error(world, error))?;
     for movement in movements {
         for id in [movement.source, movement.destination] {
-            balances.push_reserved((
-                id,
-                world
-                    .assets()
-                    .get(id)
-                    .map_or_else(QuantityAccumulator::zero, |value| {
-                        QuantityAccumulator::from_quantity(value.as_ref())
-                    }),
-            ));
+            balances.insert_reserved(
+                balances.as_slice().len(),
+                (
+                    id,
+                    world
+                        .assets()
+                        .get(id)
+                        .map_or_else(QuantityAccumulator::zero, |value| {
+                            QuantityAccumulator::from_quantity(value.as_ref())
+                        }),
+                ),
+            );
         }
     }
     balances

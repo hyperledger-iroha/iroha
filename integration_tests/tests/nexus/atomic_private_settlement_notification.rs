@@ -1,7 +1,7 @@
-//! One recipient registers on the Prepare signer before its existing restart.
-//! Exercise ordinary acknowledgements or hold the deadline job through a second
-//! restart of the same owner, then reopen it after expiry and both acknowledgements.
-//! Neither case re-registers or resubmits the payment.
+//! Watch one enrolled device across local validator restarts and public payment retries.
+//! In the private observation case the sponsor owns the device while Prepare is
+//! registered. Only after that certified cursor passes silently does the public
+//! recipient enroll the same token. No payment is resubmitted.
 #[path = "atomic_private_settlement_capacity_read.rs"]
 mod capacity_read;
 #[path = "atomic_private_settlement_cursor_failure.rs"]
@@ -72,6 +72,167 @@ fn queue_shape_is_strict_before_first_delivery_and_after_acknowledgement() -> Re
     notification::wait_empty(root, Instant::now())?;
     std::fs::remove_dir(queue)?;
     assert!(notification::wait_empty(root, Instant::now()).is_err());
+    Ok(())
+}
+
+// Read the only token record without exposing its credentials in diagnostics.
+fn enrolled_device(root: &Path, expected: &AccountId) -> Result<PathBuf> {
+    let mut records = std::fs::read_dir(root.join("devices"))?;
+    let record = records
+        .next()
+        .transpose()?
+        .ok_or_else(|| eyre!("missing device"))?;
+    ensure!(
+        record.file_type()?.is_file() && records.next().is_none(),
+        "unexpected device inventory"
+    );
+    let path = record.path();
+    let value = notification::read_record(&path, 64 * 1024)?;
+    let account = expected.to_string();
+    ensure!(
+        value.get("account_id").and_then(Value::as_str) == Some(account.as_str())
+            && value.get("platform").and_then(Value::as_str) == Some("APNS"),
+        "wrong notification owner or platform"
+    );
+    Ok(path)
+}
+
+pub(super) struct PrivateRegistration {
+    owner: usize,
+    pid: u32,
+    root: PathBuf,
+    device: PathBuf,
+    queue: InitialQueue,
+}
+
+impl PrivateRegistration {
+    pub(super) fn enroll(case: &LiveCase<'_>, owner: usize, parent: &BlockHeader) -> Result<Self> {
+        let peer = process_peer(case.network, owner);
+        let pid = case
+            .runtime
+            .block_on(peer.process_id())
+            .ok_or_else(|| eyre!("missing sponsor daemon"))?;
+        let root = notification::register(
+            peer,
+            case.runtime,
+            parent,
+            Instant::now() + FINALITY_TIMEOUT,
+            &ALICE_ID,
+            &ALICE_KEYPAIR,
+        )?;
+        Ok(Self {
+            owner,
+            pid,
+            device: enrolled_device(&root, &ALICE_ID)?,
+            queue: initial_queue(&root)?,
+            root,
+        })
+    }
+
+    fn require_same_daemon(&self, case: &LiveCase<'_>) -> Result<()> {
+        let peer = process_peer(case.network, self.owner);
+        ensure!(
+            case.runtime.block_on(peer.process_id()) == Some(self.pid),
+            "notification daemon changed before the public retry"
+        );
+        Ok(())
+    }
+
+    fn require_silent(
+        &self,
+        header: &BlockHeader,
+        listener: &TcpListener,
+        deadline: Instant,
+    ) -> Result<()> {
+        // No listener task accepts or acknowledges a request until the public
+        // transaction. A request already sent remains visible in the backlog.
+        notification::wait_cursor(&self.root, header, deadline)?;
+        ensure!(
+            enrolled_device(&self.root, &ALICE_ID)? == self.device,
+            "sponsor device changed during registration"
+        );
+        ensure!(
+            initial_queue(&self.root)? == self.queue,
+            "private registration changed the delivery queue"
+        );
+        ensure!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "unexpected provider request during private registration"
+        );
+        Ok(())
+    }
+
+    pub(super) fn handoff(
+        &self,
+        case: &LiveCase<'_>,
+        header: &BlockHeader,
+        listener: TcpListener,
+    ) -> Result<Device> {
+        self.require_same_daemon(case)?;
+        self.require_silent(header, &listener, Instant::now() + FINALITY_TIMEOUT)?;
+        let device = Device::register(case, self.owner, listener, header)?;
+        ensure!(
+            device.root == self.root
+                && enrolled_device(&device.root, &recipient()?)? == self.device,
+            "recipient did not acquire the original token on the same daemon"
+        );
+        eprintln!(
+            "APS_PRIVATE_REGISTRATION owner={} pid={} height={} requests=0 pending=0",
+            self.owner,
+            self.pid,
+            header.height()
+        );
+        Ok(device)
+    }
+}
+
+#[test]
+fn private_silence_requires_covered_cursor_enrollment_and_no_pending_request() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    let header = BlockHeader::new(NonZeroU64::new(3).unwrap(), None, None, 3_000, 0);
+    let devices = root.join("devices");
+    std::fs::create_dir(&devices)?;
+    let device = devices.join("device.json");
+    let enroll = |account: &AccountId| -> Result<()> {
+        let value = norito::json!({"account_id": (account.to_string()), "platform": "APNS"});
+        std::fs::write(&device, norito::json::to_vec(&value)?)?;
+        Ok(())
+    };
+    enroll(&ALICE_ID)?;
+    let watch = PrivateRegistration {
+        owner: 1,
+        pid: std::process::id(),
+        root: root.to_path_buf(),
+        device: enrolled_device(root, &ALICE_ID)?,
+        queue: initial_queue(root)?,
+    };
+    let check = || watch.require_silent(&header, &listener, Instant::now());
+    let cursor = root.join("applied-block-cursor.json");
+    assert!(check().is_err());
+    let wrong = BlockHeader::new(NonZeroU64::new(3).unwrap(), None, None, 3_001, 0);
+    std::fs::write(
+        &cursor,
+        norito::json::to_vec(&notification::cursor(&wrong))?,
+    )?;
+    assert!(check().is_err());
+    std::fs::write(
+        &cursor,
+        norito::json::to_vec(&notification::cursor(&header))?,
+    )?;
+    check()?;
+    enroll(&recipient()?)?;
+    assert!(check().is_err());
+    enroll(&ALICE_ID)?;
+    let queue = root.join("queue");
+    std::fs::create_dir(&queue)?;
+    assert!(check().is_err());
+    std::fs::remove_dir(queue)?;
+    check()?;
+    let _request = std::net::TcpStream::connect(listener.local_addr()?)?;
+    assert!(check().is_err());
     Ok(())
 }
 
@@ -471,6 +632,7 @@ impl Restart {
         case: &LiveCase<'_>,
         transaction: &SignedTransaction,
         decision: &CertifiedSettlement,
+        observation: Option<&PrivateRegistration>,
         verify_live_registration: impl FnOnce() -> Result<()>,
     ) -> Result<DeadlineHistory> {
         let network = case.network;
@@ -479,6 +641,25 @@ impl Restart {
         let body =
             self.probe
                 .observe(rt, &original.owner_tip, Instant::now() + FINALITY_TIMEOUT)?;
+        if let Some(observation) = observation {
+            ensure!(
+                self.owner == observation.owner,
+                "public retry moved to another validator"
+            );
+            // Observe the ordinary scheduled retry before stopping this process.
+            // Otherwise the first retry could be entirely attributable to replay.
+            let retry =
+                self.probe
+                    .observe(rt, &original.owner_tip, Instant::now() + FINALITY_TIMEOUT)?;
+            ensure!(retry == body, "public retry changed the original request");
+            observation.require_same_daemon(case)?;
+            eprintln!(
+                "APS_PUBLIC_RETRY owner={} pid={} height={} requests=2 local_response=503",
+                self.owner,
+                observation.pid,
+                decision.block_header.height()
+            );
+        }
         let stopped = stop_peer_for_quorum_progress(network, rt, self.owner, 2)?;
         let pending = self.probe.stopped(&original.owner_tip, &body);
         // Restore the original process slot even if the durable observation failed.

@@ -5968,6 +5968,7 @@ dependencies = [
  "blake3",
  "bytes",
  "clap",
+ "crossbeam-epoch",
  "error-stack",
  "eyre",
  "fastpq_prover",

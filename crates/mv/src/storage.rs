@@ -610,6 +610,8 @@ enum StorageWriterState<'a, K: Key, V: Value, M: StorageMode<K, V>> {
 }
 
 // The same owner retains terminal cleanup through every enclosing aggregate.
+// Keep the writer state at the start, beside Block's child admission checks.
+#[repr(C)]
 struct StorageWriters<'target, K: Key, V: Value, M: StorageMode<K, V>> {
     state: Option<StorageWriterState<'target, K, V, M>>,
     target: &'target Storage<K, V, M>,
@@ -809,15 +811,19 @@ mod block {
     use super::admitted_transaction::ParentFailure;
     use super::*;
     /// Batched update to the storage that can be reverted later
+    // Opening and applying even an untouched child checks failure, checks the
+    // attached pair and advances the count. Keep those accesses close together
+    // when traversing a wide aggregate. The owners retain their drop order.
+    #[repr(C)]
     pub struct Block<'store, K: Key, V: Value, M: StorageMode<K, V> = Untracked> {
-        pub(super) writers: StorageWriters<'store, K, V, M>,
-        pub(super) dirty: bool,
-        pub(super) direct_write: bool,
         pub(super) applied_transactions: u64,
         pub(super) failed: bool,
+        pub(super) dirty: bool,
+        pub(super) direct_write: bool,
+        pub(super) mode: BlockMode,
+        pub(super) writers: StorageWriters<'store, K, V, M>,
         pub(super) predecessor: CapturedPublication,
         pub(super) next: Option<NextPublication>,
-        pub(super) mode: BlockMode,
         // LAST: original physical writers and allocation owners release before
         // the returned-scope custodian can notify a capacity retry. Borrowed
         // acquisition instead binds 'store to the original synchronous scope.
@@ -1522,6 +1528,21 @@ mod admitted_transaction;
 mod tests {
     use super::*;
     use std::{collections::BTreeMap, ops::Bound};
+
+    #[test]
+    fn ordinary_child_checks_and_apply_count_precede_writer_payloads() {
+        use std::mem::offset_of;
+        type Parent = Block<'static, u64, u64>;
+
+        assert_eq!(offset_of!(Parent, applied_transactions), 0);
+        assert_eq!(offset_of!(Parent, failed), size_of::<u64>());
+        assert_eq!(
+            offset_of!(Parent, writers.state),
+            offset_of!(Parent, writers)
+        );
+        assert!(offset_of!(Parent, writers.state) <= 2 * size_of::<u64>());
+    }
+
     #[test]
     fn thread_local_values_are_storable() {
         // `Key`/`Value` carry no thread-safety bound; the maps' own `Send`/`Sync`

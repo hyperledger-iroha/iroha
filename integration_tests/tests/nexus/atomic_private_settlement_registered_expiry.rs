@@ -75,12 +75,16 @@ fn recipient() -> Result<AccountId> {
 pub(super) enum DeliveryPlan {
     Acknowledge,
     RestartAtDeadline,
+    ObserveRegistration,
     InterruptReleaseCursor,
 }
 
 impl DeliveryPlan {
     fn restart(self, height: u64, deadline: u64) -> bool {
-        matches!(self, Self::RestartAtDeadline | Self::InterruptReleaseCursor) && height == deadline
+        matches!(
+            self,
+            Self::RestartAtDeadline | Self::ObserveRegistration | Self::InterruptReleaseCursor
+        ) && height == deadline
     }
 
     fn interrupt(self, height: u64, deadline: u64) -> bool {
@@ -90,7 +94,9 @@ impl DeliveryPlan {
     fn completed(self, observed: Option<u64>, deadline: u64) -> bool {
         match self {
             Self::Acknowledge => observed.is_none(),
-            Self::RestartAtDeadline | Self::InterruptReleaseCursor => observed == Some(deadline),
+            Self::RestartAtDeadline | Self::ObserveRegistration | Self::InterruptReleaseCursor => {
+                observed == Some(deadline)
+            }
         }
     }
 }
@@ -124,6 +130,15 @@ fn registered_expiry_retries_the_pending_deadline_payment_after_owner_restart() 
 }
 
 #[test]
+#[ignore = "starts twelve validators and observes private registration and public retry on one signer"]
+fn private_registration_stays_silent_before_public_payment_retry_on_same_daemon() -> Result<()> {
+    run_expiry(
+        "private_registration_stays_silent_before_public_payment_retry_on_same_daemon",
+        DeliveryPlan::ObserveRegistration,
+    )
+}
+
+#[test]
 #[ignore = "starts twelve validators and interrupts the expiry payment cursor after job persistence"]
 fn registered_expiry_recovers_unpublished_payment_after_cursor_failure() -> Result<()> {
     run_expiry(
@@ -140,6 +155,15 @@ fn only_the_cursor_fault_case_interrupts_the_first_release_height() {
     for height in [2, 3, 4, 5] {
         assert!(!DeliveryPlan::Acknowledge.interrupt(height, 3));
         assert!(!DeliveryPlan::RestartAtDeadline.interrupt(height, 3));
+        assert!(!DeliveryPlan::ObserveRegistration.interrupt(height, 3));
+        assert_eq!(
+            DeliveryPlan::ObserveRegistration.restart(height, 3),
+            height == 3
+        );
+        assert_eq!(
+            DeliveryPlan::ObserveRegistration.completed(Some(height), 3),
+            height == 3
+        );
         assert_eq!(plan.restart(height, 3), height == 3);
         assert_eq!(plan.completed(Some(height), 3), height == 3);
         assert_eq!(plan.interrupt(height, 3), height == 4);
@@ -263,6 +287,7 @@ pub(super) struct Baseline {
     snapshot: FaultStateSnapshotV1,
     height: u64,
     funds: Funds,
+    observation: Option<delivery::PrivateRegistration>,
 }
 
 pub(super) struct Pending {
@@ -292,7 +317,25 @@ impl Baseline {
             snapshot,
             height,
             funds,
+            observation: None,
         })
+    }
+
+    pub(super) fn observe_registration(
+        &mut self,
+        case: &LiveCase<'_>,
+        chain: &mut QualificationChain,
+        owner: usize,
+    ) -> Result<()> {
+        if self.plan == DeliveryPlan::ObserveRegistration {
+            let parent = chain.block_at(case.sponsor.client(), self.height)?;
+            self.observation = Some(delivery::PrivateRegistration::enroll(
+                case,
+                owner,
+                &parent.header(),
+            )?);
+        }
+        Ok(())
     }
 
     pub(super) fn registered(
@@ -309,7 +352,19 @@ impl Baseline {
         charged.verify(case.network, height)?;
         let held = wait_for_smoke_prepare_registration(case.network, &self.snapshot, 2)?;
         require_held(&self.snapshot, &held, &held, height)?;
-        let device = delivery::Device::register(case, owner, listener, &decision.block_header)?;
+        ensure!(
+            self.observation.is_some() == (self.plan == DeliveryPlan::ObserveRegistration),
+            "missing or unexpected sponsor observation"
+        );
+        let device = if let Some(observation) = &self.observation {
+            ensure!(
+                tx.authority() == &*ALICE_ID,
+                "private carrier did not use the enrolled sponsor"
+            );
+            observation.handoff(case, &decision.block_header, listener)?
+        } else {
+            delivery::Device::register(case, owner, listener, &decision.block_header)?
+        };
         Ok(Pending {
             device,
             baseline: self,
@@ -490,27 +545,34 @@ impl Pending {
                 let held = capture_fault_state_snapshot(network, "expiry-deadline")?;
                 require_held(&self.baseline.snapshot, &self.held, &held, height)?;
                 if let Some(pending) = pending {
-                    let prior = pending.recover(case, &tx, &decision, || {
-                        // Re-check the same authenticated deadline while the new process
-                        // still receives only refusals. No payment is submitted again.
-                        funds.verify(network, height)?;
-                        ensure!(
-                            wait_for_matched_business_receipt(
-                                network,
-                                &terms,
-                                &decision.block_header,
-                                Instant::now()
-                            )? == receipt,
-                            "restart changed the immutable payment receipt"
-                        );
-                        ensure!(
-                            check_registered_cut(case, chain, barrier, frontiers, height, None)?
-                                == root,
-                            "restart changed the registered World"
-                        );
-                        let resumed = capture_fault_state_snapshot(network, "expiry-retry")?;
-                        require_held(&self.baseline.snapshot, &held, &resumed, height)
-                    })?;
+                    let prior = pending.recover(
+                        case,
+                        &tx,
+                        &decision,
+                        self.baseline.observation.as_ref(),
+                        || {
+                            // Re-check the same authenticated deadline while the new process
+                            // still receives only refusals. No payment is submitted again.
+                            funds.verify(network, height)?;
+                            ensure!(
+                                wait_for_matched_business_receipt(
+                                    network,
+                                    &terms,
+                                    &decision.block_header,
+                                    Instant::now()
+                                )? == receipt,
+                                "restart changed the immutable payment receipt"
+                            );
+                            ensure!(
+                                check_registered_cut(
+                                    case, chain, barrier, frontiers, height, None
+                                )? == root,
+                                "restart changed the registered World"
+                            );
+                            let resumed = capture_fault_state_snapshot(network, "expiry-retry")?;
+                            require_held(&self.baseline.snapshot, &held, &resumed, height)
+                        },
+                    )?;
                     recovered_payment = Some((terms, decision.block_header, receipt, prior));
                 }
             } else {

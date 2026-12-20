@@ -262,7 +262,7 @@ fn settle_after_restart(
     let [bundle] = bundles.as_slice() else {
         return Err(eyre!("expected one funded payment"));
     };
-    let before = match completion {
+    let mut before = match completion {
         Completion::Finalize => None,
         Completion::Expire(listener, plan) => Some((
             expiry::Baseline::capture(case, &bundle.manifest, plan)?,
@@ -282,6 +282,30 @@ fn settle_after_restart(
         barrier.deltas == bundle.deltas && barrier.prepare_certificates.len() == 2,
         "changed funded deltas or missing Prepare"
     );
+    let range = TopologyShape::new(2).committee_range(1);
+    let mut positions = [0; VALIDATORS_PER_LANE];
+    for (position, index) in positions.iter_mut().zip(range.clone()) {
+        let validator = PeerId::from(
+            process_peer(case.network, index)
+                .bls_public_key()
+                .ok_or_else(|| eyre!("missing BLS identity"))?
+                .clone(),
+        );
+        *position =
+            committee_roster_position(&case.committees[0].authority.validators, &validator)?;
+    }
+    let [(restart, recovered), (hold, absent)] =
+        restart_pair(positions, barrier.prepare_certificates[0].signers_bitmap)?;
+    let restarted = range.start + restart;
+    if let Some((baseline, _)) = before.as_mut() {
+        // restart_pair selected the first signer and the sole non-signer.
+        // Keep another actual Prepare signer alive across both carriers.
+        let owner = range
+            .clone()
+            .find(|&i| i != restarted && i != range.start + hold)
+            .ok_or_else(|| eyre!("no uninterrupted Prepare signer"))?;
+        baseline.observe_registration(case, &mut chain, owner)?;
+    }
     let allowance = u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)?;
     let registration =
         client.build_private_settlement_prepare_registration_request_v1(&barrier, allowance)?;
@@ -298,21 +322,6 @@ fn settle_after_restart(
     ensure_exact_private_settlement_carrier_fee(&opening, &charged, "registration")?;
     let staged = check_registered_cut(case, &mut chain, &barrier, &frontiers, registered, None)?;
 
-    let range = TopologyShape::new(2).committee_range(1);
-    let mut positions = [0; VALIDATORS_PER_LANE];
-    for (position, index) in positions.iter_mut().zip(range.clone()) {
-        let validator = PeerId::from(
-            process_peer(case.network, index)
-                .bls_public_key()
-                .ok_or_else(|| eyre!("missing BLS identity"))?
-                .clone(),
-        );
-        *position =
-            committee_roster_position(&case.committees[0].authority.validators, &validator)?;
-    }
-    let [(restart, recovered), (hold, absent)] =
-        restart_pair(positions, barrier.prepare_certificates[0].signers_bitmap)?;
-    let restarted = range.start + restart;
     let registration_at_peer = || -> Result<CertifiedSettlement> {
         let peer = process_peer(case.network, restarted);
         let history = authenticated_native_history(case.network, &peer.client())?;

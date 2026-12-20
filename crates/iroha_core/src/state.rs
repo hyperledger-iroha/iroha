@@ -1836,7 +1836,9 @@ macro_rules! build_world_transaction_from_fields {
         // Split fields through one concrete mutable borrow, without repeatedly
         // borrowing the entire prepaid owner through DerefMut.
         let fields = &mut **$state.fields.as_mut().expect("original World block fields");
-        Box::new(WorldTransaction {
+        // Allocate the destination before opening any child. Box::write lets
+        // the optimizer construct this wide journal in its final allocation.
+        Box::write(Box::new_uninit(), WorldTransaction {
             execution_deferral: std::cell::RefCell::default(),
             uid_binding_execution,
             policy_decode_controls,
@@ -23273,7 +23275,7 @@ macro_rules! world_ro_accessors {
 }
 /// Borrow the current overlay row for balance, home and quantity checks.
 /// Display aliases live in a separate index and cannot affect these decisions.
-fn stored_asset_definition<'world>(
+pub(crate) fn stored_asset_definition<'world>(
     world: &'world (impl WorldReadOnly + ?Sized),
     id: &AssetDefinitionId,
 ) -> Result<&'world AssetDefinition, FindError> {
@@ -45774,7 +45776,7 @@ impl StateTransaction<'_, '_> {
             block_fastpq_quantity_candidate,
             mut pending_fastpq_quantity_candidate,
             fastpq_source_quota,
-            mut pending_transfer_transcripts,
+            pending_transfer_transcripts,
             block_fastpq_source_captures,
             mut pending_fastpq_source_captures,
             block_axt_envelopes,
@@ -45861,13 +45863,13 @@ impl StateTransaction<'_, '_> {
             }
             block_fastpq_source_captures.merge(pending_fastpq_source_captures);
             if let Some(hash) = tx_call_hash {
-                fastpq_transcripts
-                    .entry(hash)
-                    .or_default()
-                    .append(&mut pending_transfer_transcripts);
+                crate::exec_witness::merge_transfer_transcripts(
+                    fastpq_transcripts,
+                    hash,
+                    pending_transfer_transcripts,
+                );
             } else {
-                let transcripts = core::mem::take(&mut pending_transfer_transcripts);
-                for transcript in transcripts {
+                for transcript in pending_transfer_transcripts {
                     fastpq_transcripts
                         .entry(transcript.batch_hash)
                         .or_default()

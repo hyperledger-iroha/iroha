@@ -273,6 +273,7 @@ async fn transaction_batch_authenticates_before_fresh_capacity_and_preserves_cus
     let key = checked_torii_test_ed25519_keypair(0xaf, "batch capacity signer");
     let mut app = native_ingress_app_for_test(&[&key]);
     install_single_slot_transaction_queue(&mut app);
+    let permits = app.transaction_ingress_compute_inflight.available_permits();
     let transaction = signed_log_transaction_for_test(
         *app.state.network_id_ref(),
         AccountId::new(key.public_key().clone()),
@@ -291,6 +292,10 @@ async fn transaction_batch_authenticates_before_fresh_capacity_and_preserves_cus
     .await
     .expect("native batch admission");
     assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        app.transaction_ingress_compute_inflight.available_permits(),
+        permits
+    );
     assert_native_pending_for_test(&app, &transaction);
     let error = super::handler_post_transactions_batch(
         State(app.clone()),
@@ -299,6 +304,10 @@ async fn transaction_batch_authenticates_before_fresh_capacity_and_preserves_cus
     )
     .await
     .expect_err("bad canonical bytes");
+    assert_eq!(
+        app.transaction_ingress_compute_inflight.available_permits(),
+        permits
+    );
     assert!(matches!(
         error,
         Error::AppQueryValidation {
@@ -696,6 +705,60 @@ async fn transaction_batch_shared_dispatch_matches_separate_entry_dispatch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transaction_batch_preflight_hands_its_only_permit_to_the_first_local_run() {
+    let key = checked_torii_test_ed25519_keypair(0xd6, "batch handoff signer");
+    let mut app = native_ingress_app_for_test(&[&key]);
+    let limiter = Arc::new(tokio::sync::Semaphore::new(1));
+    Arc::get_mut(&mut app)
+        .unwrap()
+        .transaction_ingress_compute_inflight = limiter.clone();
+    let network_id = *app.state.network_id_ref();
+    let authority = AccountId::new(key.public_key().clone());
+    let batch = ["handoff-one", "handoff-two"]
+        .map(|label| signed_log_transaction_for_test(network_id, authority.clone(), label, &key));
+    let permit = try_acquire_transaction_ingress_compute(&limiter).unwrap();
+    let prepared =
+        prepare_fresh_transaction_batch_ingress(&app, accepted_batch_inputs_for_test(&app, &batch))
+            .unwrap();
+    // A queued waiter receives the first refund. Dropping and reacquiring
+    // the preflight permit would leave both entries without worker capacity.
+    let next = limiter.clone().acquire_owned();
+    tokio::pin!(next);
+    assert!(futures::poll!(next.as_mut()).is_pending());
+    let responses = dispatch_prepared_transaction_batch(
+        &app,
+        prepared,
+        Some(permit),
+        #[cfg(feature = "connect")]
+        batch_deadline_for_test(),
+    )
+    .await;
+    assert_eq!(responses.len(), batch.len());
+    for ((hash, response), tx) in responses.iter().zip(&batch) {
+        assert_eq!(*hash, tx.hash());
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+    assert_eq!(app.queue.active_len(), batch.len());
+    let std::task::Poll::Ready(Ok(returned)) = futures::poll!(next.as_mut()) else {
+        panic!("the next waiter must receive the completed run's permit");
+    };
+    drop(returned);
+    assert_eq!(limiter.available_permits(), 1);
+
+    let permit = try_acquire_transaction_ingress_compute(&limiter).unwrap();
+    let empty = dispatch_prepared_transaction_batch(
+        &app,
+        Vec::new(),
+        Some(permit),
+        #[cfg(feature = "connect")]
+        batch_deadline_for_test(),
+    )
+    .await;
+    assert!(empty.is_empty());
+    assert_eq!(limiter.available_permits(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transaction_batch_without_compute_permits_dispatches_each_entry_separately() {
     let key = checked_torii_test_ed25519_keypair(0xd3, "permitless batch signer");
     let (mut shared, mut separate) = twin_batch_apps_for_test(&[&key]);
@@ -708,21 +771,6 @@ async fn transaction_batch_without_compute_permits_dispatches_each_entry_separat
     let authority = AccountId::new(key.public_key().clone());
     let batch = ["permitless-one", "permitless-two"]
         .map(|label| signed_log_transaction_for_test(network_id, authority.clone(), label, &key));
-    let prepared = prepare_fresh_transaction_batch_ingress(
-        &shared,
-        accepted_batch_inputs_for_test(&shared, &batch),
-    )
-    .expect("preflight takes no compute permit");
-    let observed = dispatch_prepared_transaction_batch(
-        &shared,
-        prepared,
-        #[cfg(feature = "connect")]
-        batch_deadline_for_test(),
-    )
-    .await
-    .iter()
-    .map(|(hash, response)| batch_entry_outcome_for_test(*hash, response))
-    .collect::<Vec<_>>();
     let expected = separately_dispatched_batch_for_test(
         &separate,
         &batch,
@@ -730,9 +778,38 @@ async fn transaction_batch_without_compute_permits_dispatches_each_entry_separat
         batch_deadline_for_test(),
     )
     .await;
-    assert_eq!(observed, expected);
-    assert!(observed.iter().all(|(_, status, _)| *status == 503));
-    assert_eq!(shared.queue.active_len(), 0);
+    let foreign = Arc::new(tokio::sync::Semaphore::new(1));
+    let empty = shared
+        .transaction_ingress_compute_inflight
+        .clone()
+        .try_acquire_many_owned(0)
+        .unwrap();
+    for permit in [
+        None,
+        Some(empty),
+        Some(try_acquire_transaction_ingress_compute(&foreign).unwrap()),
+    ] {
+        let prepared = prepare_fresh_transaction_batch_ingress(
+            &shared,
+            accepted_batch_inputs_for_test(&shared, &batch),
+        )
+        .expect("preflight takes no compute permit");
+        let observed = dispatch_prepared_transaction_batch(
+            &shared,
+            prepared,
+            permit,
+            #[cfg(feature = "connect")]
+            batch_deadline_for_test(),
+        )
+        .await
+        .iter()
+        .map(|(hash, response)| batch_entry_outcome_for_test(*hash, response))
+        .collect::<Vec<_>>();
+        assert_eq!(observed, expected);
+        assert!(observed.iter().all(|(_, status, _)| *status == 503));
+        assert_eq!(shared.queue.active_len(), 0);
+    }
+    assert_eq!(foreign.available_permits(), 1);
     // Every uncommitted reservation was refunded.
     let held = [(); 2].map(|()| {
         reserve_verified_transaction_authority_now(&shared.tx_rate_limiter, Some(&authority))
@@ -756,7 +833,10 @@ async fn transaction_batch_shared_dispatch_stops_at_an_elapsed_deadline() {
     )
     .expect("shared preflight");
     let elapsed = tokio::time::Instant::now();
-    let observed = dispatch_prepared_transaction_batch(&shared, prepared, elapsed)
+    let limiter = &shared.transaction_ingress_compute_inflight;
+    let capacity = limiter.available_permits();
+    let permit = try_acquire_transaction_ingress_compute(limiter).unwrap();
+    let observed = dispatch_prepared_transaction_batch(&shared, prepared, Some(permit), elapsed)
         .await
         .iter()
         .map(|(hash, response)| batch_entry_outcome_for_test(*hash, response))
@@ -765,6 +845,7 @@ async fn transaction_batch_shared_dispatch_stops_at_an_elapsed_deadline() {
     assert_eq!(observed, expected);
     assert!(observed.iter().all(|(_, status, code)| *status == 503
         && code.as_deref() == Some("transaction_batch_not_dispatched")));
+    assert_eq!(limiter.available_permits(), capacity);
     assert_eq!(shared.queue.active_len(), 0);
 }
 

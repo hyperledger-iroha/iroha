@@ -642,7 +642,7 @@ fn check_replicas(
     let deadline = Instant::now() + FINALITY_TIMEOUT;
     let height = receipts
         .last()
-        .map_or(registration.height().get(), |r| r.finalized_height);
+        .map_or_else(|| registration.height().get(), |r| r.finalized_height);
     let block = chain.block_at(case.sponsor.client(), height)?;
     if receipts.is_empty() {
         ensure!(

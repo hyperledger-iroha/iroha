@@ -508,24 +508,13 @@ impl Queue {
         let telemetry = Some(view.telemetry);
         #[cfg(not(feature = "telemetry"))]
         let telemetry = None;
-        match self.enqueue_prepared_admissions(vec![prepared], telemetry, &view.execution_budget())
-        {
-            Ok(notifications) => {
-                #[cfg(feature = "telemetry")]
-                if teu_backlog == TeuBacklogPublication::AfterAdmission {
-                    self.publish_teu_backlog_metrics(telemetry);
-                }
-                #[cfg(not(feature = "telemetry"))]
-                let _ = teu_backlog;
-                self.publish_admission_notifications(&notifications);
-                Ok(route)
-            }
-            Err((notifications, failure)) => {
+        let notification = self
+            .enqueue_prepared_admission(prepared, telemetry, &view.execution_budget())
+            .inspect_err(|_| {
                 self.pending_ballots.lock().release(&hash);
-                self.publish_admission_notifications(&notifications);
-                Err(failure)
-            }
-        }
+            })?;
+        self.publish_admission_notification(notification, telemetry, teu_backlog);
+        Ok(route)
     }
 
     /// Whether committed State has decided the resident ballot `carrier` for good: its

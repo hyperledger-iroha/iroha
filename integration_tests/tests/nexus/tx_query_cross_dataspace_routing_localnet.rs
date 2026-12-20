@@ -400,10 +400,10 @@ async fn ingress_applied_round<const N: usize, Fut>(
     busy: &mut [u32; N],
     target: u64,
     deadline: tokio::time::Instant,
-    read: impl Fn(usize) -> Fut,
+    read: impl Fn(usize) -> Fut + Send + Sync,
 ) -> Result<(bool, Duration)>
 where
-    Fut: Future<Output = iroha::Result<u64>>,
+    Fut: Future<Output = iroha::Result<u64>> + Send,
 {
     ingress_readiness_before_deadline(latest, target, tokio::time::Instant::now(), deadline)?;
     let read = &read;

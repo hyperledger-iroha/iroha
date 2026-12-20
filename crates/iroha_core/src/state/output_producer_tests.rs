@@ -332,7 +332,7 @@ fn row(index: u32, trace_bytes: usize) -> NetworkExecutionOutputV1 {
 
 #[test]
 fn retained_row_census_matches_ordered_measurement_across_worker_and_codec_scopes() {
-    use super::seal::{MEASURED_ROWS, retained_row_bytes};
+    use super::seal::{MEASURED_ROWS, recount_during_inventory, retained_row_bytes};
 
     let rows: Vec<_> = (0..513)
         .map(|i| match i % 4 {
@@ -346,11 +346,19 @@ fn retained_row_census_matches_ordered_measurement_across_worker_and_codec_scope
             .build()
             .unwrap();
         let check = |n: usize, dispatched: bool| {
-            let expected = retained_row_bytes(&rows[..n], None).unwrap();
+            let expected = retained_row_bytes(&rows[..n]).unwrap();
             let before = MEASURED_ROWS.get();
-            assert_eq!(retained_row_bytes(&rows[..n], Some(&pool)), Ok(expected));
+            // The State owner is thread-bound and may return non-Send data.
+            let owner = std::rc::Rc::new(());
+            let (returned, measured) =
+                recount_during_inventory(&rows[..n], Some(&pool), || Ok::<_, ()>(owner.clone()))
+                    .unwrap();
+            assert!(std::rc::Rc::ptr_eq(&owner, &returned));
+            assert_eq!(measured, Ok(expected));
             assert_eq!(MEASURED_ROWS.get() - before, if dispatched { 0 } else { n });
         };
+        let refusal = recount_during_inventory(&rows, Some(&pool), || Err::<(), _>("inventory"));
+        assert_eq!(refusal, Err("inventory"));
         for n in [0, 1, 255, 256, 257, rows.len()] {
             check(n, threads > 1 && n >= 256);
         }

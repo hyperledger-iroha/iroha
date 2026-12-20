@@ -46,6 +46,7 @@ use crate::{
     publication_lock::PublicationMutex,
     state::{State, StateReadOnly, WorldReadOnly},
     status,
+    sumeragi::lanes::routing::IngressFeeReads,
     telemetry::StateTelemetry,
     tx::{
         CheckedTransaction, allows_unregistered_authority_with_selection,
@@ -1157,8 +1158,6 @@ struct QueueAdmissionNotification {
     incarnation: u64,
     lane_id: LaneId,
     dataspace_id: DataSpaceId,
-    _enqueue_timestamp_ms: u64,
-    _routing_plan: RoutingPlan,
     signed_transaction_hash: Option<HashOf<iroha_data_model::transaction::SignedTransaction>>,
 }
 
@@ -1346,6 +1345,13 @@ enum TeuBacklogPublication {
     /// Once after the caller's whole batch, through [`Queue::publish_teu_backlog_with_state`].
     AfterBatch,
 }
+/// Scratch borrowed for one admission against the caller's fenced view.
+/// Privacy retirements are unique per operation. Only the root scope of
+/// an unmetered fee quote may be carried over to another input in the batch.
+struct AdmissionResources<'a> {
+    retired: &'a mut QueuePrivacyRetirements,
+    fee_reads: &'a mut IngressFeeReads,
+}
 /// Exact detached owners retained by the operation which owns the outer guards.
 ///
 /// Each operation supplies a fresh slot for its one possible manifest publication
@@ -1444,6 +1450,7 @@ trait QueueAdmissionStateAccess {
 struct EagerAdmissionStateAccess<'view, 'state> {
     /// The actual committed observation shared by ordinary and native admission.
     view: &'view StateView<'state>,
+    fee_reads: Option<&'view mut IngressFeeReads>,
     next_block_height: u64,
     ledger_time_ms: u64,
     /// Who submits the transaction; only the SCCP forgery ingress reads it.
@@ -1457,6 +1464,7 @@ impl EagerAdmissionStateAccess<'_, '_> {
     ) -> EagerAdmissionStateAccess<'view, 'state> {
         EagerAdmissionStateAccess {
             view,
+            fee_reads: None,
             next_block_height,
             ledger_time_ms,
             origin: SubmissionOrigin::Remote,
@@ -1764,6 +1772,7 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
             self.next_block_height,
             route_dataspace_id,
             sccp_committed_time_ms,
+            self.fee_reads.as_deref_mut(),
         )
     }
     fn extract_lane_identity_metadata(
@@ -2173,6 +2182,7 @@ impl Queue {
                 }
                 state.with_lane_admission_view(|view| {
                     let mut accepted = 0;
+                    let mut fee_reads = IngressFeeReads::default();
                     for ((tx, plan), retired) in txs.into_iter().zip(retired.as_mut_slice()) {
                         if let Err(original) = self.sync_nexus_routing_with_view(view, retired) {
                             return Err(Failure {
@@ -2195,7 +2205,10 @@ impl Queue {
                             tx,
                             plan,
                             view,
-                            retired,
+                            AdmissionResources {
+                                retired,
+                                fee_reads: &mut fee_reads,
+                            },
                             SubmissionOrigin::Remote,
                             TeuBacklogPublication::AfterAdmission,
                         )?;
@@ -3719,27 +3732,29 @@ impl Queue {
         next_block_height: u64,
         route_dataspace_id: Option<DataSpaceId>,
         sccp_committed_time_ms: Option<u64>,
+        fee_reads: Option<&mut IngressFeeReads>,
     ) -> Result<Option<FeeAdmissionReservation>, Error> {
         let Some(transaction) = tx.external() else {
             return Ok(None);
         };
         let observation_time_ms = self.nexus_fee_admission_observation_time_ms(tx);
         // Every policy step of one quote reads the same immutable root metadata of `world`.
-        use crate::sumeragi::lanes::routing::{RootScopeReadScope, with_reused_root_scope_reads};
-        let quote = with_reused_root_scope_reads(RootScopeReadScope::FeeQuote, || {
-            quote_external_nexus_fee_admission(
-                world,
-                nexus,
-                pipeline,
-                zk_gas,
-                transaction,
-                observation_time_ms,
-                sccp_committed_time_ms,
-                next_block_height,
-                route_dataspace_id,
-            )
-        })
-        .map_err(Self::map_nexus_fee_admission_error)?;
+        let quote = fee_reads
+            .unwrap_or(&mut IngressFeeReads::default())
+            .quote(|| {
+                quote_external_nexus_fee_admission(
+                    world,
+                    nexus,
+                    pipeline,
+                    zk_gas,
+                    transaction,
+                    observation_time_ms,
+                    sccp_committed_time_ms,
+                    next_block_height,
+                    route_dataspace_id,
+                )
+            })
+            .map_err(Self::map_nexus_fee_admission_error)?;
         quote
             .map(|quote| {
                 Self::fee_admission_reservation_from_quote(
@@ -4018,8 +4033,8 @@ impl Queue {
 
     /// Capture the complete bounded global FIFO window and advance its retry cursor once.
     /// A short suffix still wraps in admission order. When a transfer-only window
-    /// has unused lookahead, share only enough whole chunks to fill the slots for
-    /// now. Skipped inputs can require all of the original remaining candidates.
+    /// has unused lookahead, initially resolve just one identity per usable slot.
+    /// Skips can still require all of the original remaining candidates.
     pub(crate) fn pending_input_window<'q, 'state>(
         &'q self,
         state_view: &'q StateView<'state>,
@@ -4038,9 +4053,6 @@ impl Queue {
             && !cfg!(all(test, sumeragi_core_mutation = "HC346"))
         {
             fill_slots
-                .div_ceil(SELECTION_FENCE_CHUNK)
-                .saturating_mul(SELECTION_FENCE_CHUNK)
-                .min(window.len())
         } else {
             window.len()
         };
@@ -4067,10 +4079,17 @@ impl Queue {
         window: Vec<(u64, EntrypointHash)>,
         initial: usize,
     ) -> Option<PendingInputWindow<'q, 'state>> {
+        // Keep the original rounded reservation before the first eligibility
+        // check. A refill starts with an empty deque and fits even when the
+        // initial request was smaller than one fence chunk.
+        let capacity = initial
+            .div_ceil(SELECTION_FENCE_CHUNK)
+            .saturating_mul(SELECTION_FENCE_CHUNK)
+            .min(window.len());
         let mut pending = PendingInputWindow {
             queue: self,
             view: state_view,
-            ready: VecDeque::with_capacity(initial),
+            ready: VecDeque::with_capacity(capacity),
             remaining: window.into_iter(),
             sccp_budget: SccpExemptBlockBudgetV1::new(state_view.world()),
             ballots: anonymous_ballots::BallotOfferV1::at(Self::duration_to_millis(
@@ -4625,7 +4644,10 @@ impl Queue {
                     tx,
                     &view,
                     Some(local),
-                    &mut retired,
+                    AdmissionResources {
+                        retired: &mut retired,
+                        fee_reads: &mut IngressFeeReads::default(),
+                    },
                     SubmissionOrigin::Remote,
                     TeuBacklogPublication::AfterBatch,
                 ))
@@ -4806,7 +4828,10 @@ impl Queue {
             tx,
             plan,
             state_view,
-            &mut retired,
+            AdmissionResources {
+                retired: &mut retired,
+                fee_reads: &mut IngressFeeReads::default(),
+            },
             SubmissionOrigin::Remote,
             TeuBacklogPublication::AfterAdmission,
         )
@@ -4831,7 +4856,10 @@ impl Queue {
                         tx,
                         view,
                         routing_plan,
-                        &mut retired,
+                        AdmissionResources {
+                            retired: &mut retired,
+                            fee_reads: &mut IngressFeeReads::default(),
+                        },
                         origin,
                         TeuBacklogPublication::AfterAdmission,
                     )
@@ -4848,7 +4876,7 @@ impl Queue {
         tx: AcceptedTransaction<'static>,
         view: &StateView<'_>,
         routing_plan: Option<LocalRoutingPlan>,
-        retired: &mut QueuePrivacyRetirements,
+        resources: AdmissionResources<'_>,
         origin: SubmissionOrigin,
         teu_backlog: TeuBacklogPublication,
     ) -> Result<RoutingDecision, Failure> {
@@ -4858,7 +4886,7 @@ impl Queue {
                 err,
             });
         }
-        if let Err(original) = self.sync_nexus_routing_with_view(view, retired) {
+        if let Err(original) = self.sync_nexus_routing_with_view(view, resources.retired) {
             return Err(Failure {
                 tx: Box::new(tx),
                 err: Error::Deferred(original),
@@ -4887,14 +4915,14 @@ impl Queue {
                 });
             }
         };
-        self.admit_in_view(tx, plan, view, retired, origin, teu_backlog)
+        self.admit_in_view(tx, plan, view, resources, origin, teu_backlog)
     }
     fn admit_in_view(
         &self,
         tx: AcceptedTransaction<'static>,
         routing_plan: RoutingPlan,
         view: &StateView<'_>,
-        retired: &mut QueuePrivacyRetirements,
+        resources: AdmissionResources<'_>,
         origin: SubmissionOrigin,
         teu_backlog: TeuBacklogPublication,
     ) -> Result<RoutingDecision, Failure> {
@@ -4940,11 +4968,12 @@ impl Queue {
         };
         let mut access = EagerAdmissionStateAccess::new(view, height, view.query_ledger_time_ms())
             .with_origin(origin);
+        access.fee_reads = Some(resources.fee_reads);
         let prepared = self.prepare_checked_for_enqueue(
             checked,
             routing_plan,
             &mut access,
-            retired,
+            resources.retired,
             #[cfg(feature = "telemetry")]
             view.telemetry,
         )?;
@@ -4952,23 +4981,10 @@ impl Queue {
         let telemetry = Some(view.telemetry);
         #[cfg(not(feature = "telemetry"))]
         let telemetry = None;
-        match self.enqueue_prepared_admissions(vec![prepared], telemetry, &view.execution_budget())
-        {
-            Ok(notifications) => {
-                #[cfg(feature = "telemetry")]
-                if teu_backlog == TeuBacklogPublication::AfterAdmission {
-                    self.publish_teu_backlog_metrics(telemetry);
-                }
-                #[cfg(not(feature = "telemetry"))]
-                let _ = teu_backlog;
-                self.publish_admission_notifications(&notifications);
-                Ok(route)
-            }
-            Err((notifications, error)) => {
-                self.publish_admission_notifications(&notifications);
-                Err(error)
-            }
-        }
+        let notification =
+            self.enqueue_prepared_admission(prepared, telemetry, &view.execution_budget())?;
+        self.publish_admission_notification(notification, telemetry, teu_backlog);
+        Ok(route)
     }
     /// Return a refused admission to its caller, moving rather than copying the input.
     fn refused(err: Error, checked: CheckedTransaction<'static>) -> Failure {
@@ -5466,19 +5482,16 @@ impl Queue {
             pending_teu,
         })
     }
-    #[expect(
-        clippy::result_large_err,
-        reason = "Failed enqueue returns the original admission notifications and refusal without another allocation"
-    )]
-    fn enqueue_prepared_admissions(
+    /// Publish one prepared input to the resident indexes. Even a batch admits
+    /// in order, with one independent outcome and wakeup per successful input.
+    fn enqueue_prepared_admission(
         &self,
-        prepared: Vec<PreparedQueueAdmission>,
+        admission: PreparedQueueAdmission,
         telemetry: Option<&StateTelemetry>,
         budget: &iroha_allocation::AllocationBudget,
-    ) -> Result<Vec<QueueAdmissionNotification>, (Vec<QueueAdmissionNotification>, Failure)> {
+    ) -> Result<QueueAdmissionNotification, Failure> {
         budget.with_deferred_refund_notifications(|_| {
-            let mut notifications = Vec::with_capacity(prepared.len());
-            for admission in prepared {
+            let notification = {
                 let PreparedQueueAdmission {
                     checked,
                     hash,
@@ -5498,23 +5511,23 @@ impl Queue {
                 let ledger = {
                     let _initialization = self.push_remove_lock.lock();
                     if let Err(err) = self.check_startup_admission() {
-                        return Err((notifications, Self::refused(err, checked)));
+                        return Err(Self::refused(err, checked));
                     }
                     match self.resident_ledger(budget) {
                         Ok(ledger) => ledger,
-                        Err(err) => return Err((notifications, Self::refused(err, checked))),
+                        Err(err) => return Err(Self::refused(err, checked)),
                     }
                 };
                 let _resident_mutation = ledger.mutation();
-                let guard = self.push_remove_lock.lock();
+                let _guard = self.push_remove_lock.lock();
                 if let Err(err) = self.check_startup_admission() {
-                    return Err((notifications, Self::refused(err, checked)));
+                    return Err(Self::refused(err, checked));
                 }
                 if self.txs.contains_key(&hash) {
-                    return Err((notifications, Self::refused(Error::IsInQueue, checked)));
+                    return Err(Self::refused(Error::IsInQueue, checked));
                 }
                 if self.is_expired(checked.as_accepted()) {
-                    return Err((notifications, Self::refused(Error::Expired, checked)));
+                    return Err(Self::refused(Error::Expired, checked));
                 }
                 // A signerless ballot was admitted against its partition's own budget.
                 let partition = ResidentPartition::of(checked.as_accepted());
@@ -5525,45 +5538,39 @@ impl Queue {
                             .saturating_add(Self::retained_byte_cost(encoded_len))
                             > self.max_retained_bytes.get())
                 {
-                    return Err((notifications, Self::refused(Error::Full, checked)));
+                    return Err(Self::refused(Error::Full, checked));
                 }
                 let authority = checked.as_ref().authority_opt().cloned();
                 if authority.as_ref().is_some_and(|id| {
                     self.queued_tx_count_for_user(id) >= self.capacity_per_user.get()
                 }) {
-                    return Err((
-                        notifications,
-                        Self::refused(Error::MaximumTransactionsPerUser, checked),
-                    ));
+                    return Err(Self::refused(Error::MaximumTransactionsPerUser, checked));
                 }
                 if let Some(keys) = sccp_exempt.as_ref()
                     && let Err(error) = self.pending_sccp_exempt.lock().validate_claim(&hash, keys)
                 {
-                    return Err((
-                        notifications,
-                        Self::refused(Self::sccp_pending_claim_error(error), checked),
+                    return Err(Self::refused(
+                        Self::sccp_pending_claim_error(error),
+                        checked,
                     ));
                 }
                 let original_shell =
                     match QueuedTransaction::reserve(ledger, encoded_len, partition) {
                         Ok(shell) => shell,
-                        Err(err) => return Err((notifications, Self::refused(err, checked))),
+                        Err(err) => return Err(Self::refused(err, checked)),
                     };
                 let Some(incarnation) = self.advance_pending_ownership_generation(hash) else {
-                    return Err((
-                        notifications,
-                        Self::refused(
-                            Error::AdmissionInvariant {
-                                reason: "original Queue admission identity exhausted".to_owned(),
-                            },
-                            checked,
-                        ),
+                    return Err(Self::refused(
+                        Error::AdmissionInvariant {
+                            reason: "original Queue admission identity exhausted".to_owned(),
+                        },
+                        checked,
                     ));
                 };
                 if let Some(hold) = fee_reservation
                     && let Err(err) = self.fee_admission_reservations.lock().reserve(hash, hold)
                 {
-                    return Err((notifications, Self::refused(err, checked)));
+                    return Err(Self::refused(err, checked));
                 }
                 // Every fallible policy/capacity decision precedes the original index publication.
                 if !self.insert_pending_order_locked(
@@ -5579,15 +5586,12 @@ impl Queue {
                     },
                 ) {
                     self.fee_admission_reservations.lock().release(&hash);
-                    return Err((
-                        notifications,
-                        Self::refused(
-                            Error::AdmissionInvariant {
-                                reason: "admission FIFO already indexes this incarnation or frame"
-                                    .to_owned(),
-                            },
-                            checked,
-                        ),
+                    return Err(Self::refused(
+                        Error::AdmissionInvariant {
+                            reason: "admission FIFO already indexes this incarnation or frame"
+                                .to_owned(),
+                        },
+                        checked,
                     ));
                 }
                 if let Some(keys) = sccp_exempt {
@@ -5603,7 +5607,7 @@ impl Queue {
                     QueuedTransaction::initialize(original_shell, checked, incarnation),
                 );
                 self.track_active_transaction(partition);
-                self.routing_plans.insert(hash, routing_plan.clone());
+                self.routing_plans.insert(hash, routing_plan);
                 self.tx_enqueued_at_ms.insert(hash, enqueued_at_ms);
                 self.insert_tx_encoded_len(hash, encoded_len);
                 self.tx_gas_cost.insert(hash, proposal_gas_cost);
@@ -5619,53 +5623,56 @@ impl Queue {
                         teu: pending_teu,
                     },
                 );
-                notifications.push(QueueAdmissionNotification {
+                QueueAdmissionNotification {
                     hash,
                     incarnation,
                     lane_id: routing_decision.lane_id,
                     dataspace_id: routing_decision.dataspace_id,
-                    _enqueue_timestamp_ms: enqueued_at_ms,
-                    _routing_plan: routing_plan,
                     signed_transaction_hash,
-                });
-                drop(guard);
-            }
-            // The admitting caller republishes the TEU backlog gauges after this enqueue.
+                }
+            };
+            // Release both mutation guards before notifying observers.
             self.publish_backpressure_state(telemetry);
-            Ok(notifications)
+            Ok(notification)
         })
     }
-    fn publish_admission_notifications(&self, notifications: &[QueueAdmissionNotification]) {
-        if notifications.is_empty() {
-            return;
+    fn publish_admission_notification(
+        &self,
+        notification: QueueAdmissionNotification,
+        telemetry: Option<&StateTelemetry>,
+        teu_backlog: TeuBacklogPublication,
+    ) {
+        #[cfg(feature = "telemetry")]
+        if teu_backlog == TeuBacklogPublication::AfterAdmission {
+            self.publish_teu_backlog_metrics(telemetry);
         }
-        for notification in notifications {
-            self.pending_order
-                .lock()
-                .schedule_gossip(notification.incarnation);
-            if let Some(hash) = notification.signed_transaction_hash {
-                let _ = self.events_sender.send(
-                    TransactionEvent {
-                        hash,
-                        block_height: None,
-                        lane_id: notification.lane_id,
-                        dataspace_id: notification.dataspace_id,
-                        status: TransactionStatus::Queued,
-                    }
-                    .into(),
-                );
-            }
-            iroha_logger::debug!(
-                tx = %notification.hash,
-                lane_id = %notification.lane_id,
-                dataspace_id = %notification.dataspace_id,
-                queued = self.queued_len(),
-                "transaction enqueued"
+        #[cfg(not(feature = "telemetry"))]
+        let _ = (telemetry, teu_backlog);
+        self.pending_order
+            .lock()
+            .schedule_gossip(notification.incarnation);
+        if let Some(hash) = notification.signed_transaction_hash {
+            let _ = self.events_sender.send(
+                TransactionEvent {
+                    hash,
+                    block_height: None,
+                    lane_id: notification.lane_id,
+                    dataspace_id: notification.dataspace_id,
+                    status: TransactionStatus::Queued,
+                }
+                .into(),
             );
         }
+        iroha_logger::debug!(
+            tx = %notification.hash,
+            lane_id = %notification.lane_id,
+            dataspace_id = %notification.dataspace_id,
+            queued = self.queued_len(),
+            "transaction enqueued"
+        );
         trace!(
             len = self.queued_len(),
-            "Transaction queue length after batch admission"
+            "Transaction queue length after admission"
         );
         self.wake_sumeragi();
     }

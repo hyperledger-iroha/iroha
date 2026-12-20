@@ -331,7 +331,25 @@ fn ordered_paid_windows_match_scalar_receipts_witness_and_supply_through_exhaust
 
 #[test]
 fn ordered_paid_windows_resume_from_actual_burns_across_parallel_and_window_boundaries() {
-    use crate::state::fastpq_quantity_capture::ordered::{HITS, WINDOW};
+    use crate::state::fastpq_quantity_capture::ordered::WINDOW;
+    // A complete lead window and its resumed scan run while the digest
+    // worker owns the suffix. The charged rejection follows the join.
+    assert_paid_window_replay(6 * WINDOW + 65, 128, 128 + 32, 128 + WINDOW);
+}
+
+#[test]
+fn ordered_paid_windows_short_blocks_match_at_both_worker_boundaries() {
+    // Exercise the last serial and first parallel envelope/digest sizes.
+    // The log after the ready numeric prefix forces a fresh scan from a
+    // real fee burn. A rejection at the end must keep its original receipt.
+    for count in [62, 63, 64, 65, 127, 128] {
+        let prefix = count / 2;
+        assert_paid_window_replay(count, prefix, prefix + 3, count - 1);
+    }
+}
+
+fn assert_paid_window_replay(count: usize, prefix: usize, log: usize, rejection: usize) {
+    use crate::state::fastpq_quantity_capture::ordered::HITS;
     use iroha_data_model::isi::{Mint, Transfer};
     use iroha_test_samples::BOB_ID;
     use norito::codec::Encode as _;
@@ -349,16 +367,8 @@ fn ordered_paid_windows_resume_from_actual_burns_across_parallel_and_window_boun
     );
     let payer = AssetId::of(asset.clone(), ALICE_ID.clone());
     let recipient = AssetId::of(asset.clone(), BOB_ID.clone());
-    // Enter each pass with at least 32 payments and cross the 128-row
-    // index threshold. A charged log and a charged rejection each change
-    // the principal bucket and supply without changing the recipient.
-    let prefix = 128;
-    let log = prefix + 32;
-    let rejection = prefix + WINDOW;
-    // Cover a complete lead window, including its resumed scan, while
-    // the digest worker owns the suffix. The charged rejection exercises
-    // the transition back to the pool immediately after the join.
-    let count = 6 * WINDOW + 65;
+    // A charged log and a charged rejection each change the principal
+    // bucket and supply without changing the recipient.
     let n = u32::try_from(count).unwrap();
     // The bootstrap source budget fits the earlier, smaller fixture.
     // Fund every original source and its ordinary mandatory reserve.

@@ -602,7 +602,7 @@ fn apply(fixture: &Fixture, instructions: Vec<InstructionBox>) -> Result<(), Str
         )
         .expect("completed original physical policy capture");
     crate::state::StateBlock::execute_accepted_transaction_in_overlay(
-        transaction,
+        transaction.admitted(),
         &mut overlay,
         &mut IvmCache::new(),
         leg.route,

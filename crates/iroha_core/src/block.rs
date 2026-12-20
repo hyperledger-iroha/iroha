@@ -696,9 +696,13 @@ pub(crate) fn committed_network_xor_asset_definition(
 ) -> Result<Option<AssetDefinitionId>, crate::execution_attempt::ExecutionDeferred> {
     use iroha_data_model::parameter::system::SumeragiNposParameters;
 
-    let parameter_id = SumeragiNposParameters::parameter_id();
-    if let Some(custom) = world.parameters().custom().get(&parameter_id) {
-        if custom.id() != &parameter_id {
+    // Only the well-known key is constant. Every lookup still reads and
+    // validates this World overlay, including the caller's JSON budget.
+    static KEY: std::sync::LazyLock<iroha_data_model::parameter::custom::CustomParameterId> =
+        std::sync::LazyLock::new(SumeragiNposParameters::parameter_id);
+    let parameter_id = &*KEY;
+    if let Some(custom) = world.parameters().custom().get(parameter_id) {
+        if custom.id() != parameter_id {
             return Ok(None);
         }
         let params = match norito::json::from_str::<SumeragiNposParameters>(custom.payload().get())
@@ -773,6 +777,10 @@ fn network_xor_resolver_requires_exact_committed_identity() {
     )
     .expect("valid fixture parameters");
     parameters.commit();
+    assert_eq!(
+        committed_network_xor_asset_definition(&crate::state::World::new().view()).unwrap(),
+        Some(AssetDefinitionId::parse_address_literal(&canonical).unwrap()),
+    );
     assert_eq!(
         committed_network_xor_asset_definition(&world.view()).unwrap(),
         Some(other.clone()),

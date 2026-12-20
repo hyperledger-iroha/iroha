@@ -1040,6 +1040,124 @@ fn expiry_receipt(
     receipts.get(&settlement).unwrap().clone()
 }
 
+/// The deadline is already authenticated. Exhaust the ordinary State pool
+/// immediately after funding the actual successor body, before a push job exists.
+#[tokio::test]
+async fn expiry_payment_first_delivery_retains_the_paid_successor() {
+    let retirement = crossbeam_epoch::pin();
+    let registration = iroha_core::private_settlement::PreparedRegistration::new(EXPIRY_DEADLINE);
+    let storage = tempfile::tempdir().unwrap();
+    let dispatcher = Arc::new(MockDispatcher::new(Vec::new()));
+    let bridge = expiry_bridge(storage.path(), &dispatcher);
+    let (mut chain, payment) = prepare_expiry_payment(&registration, &bridge);
+    let id = payment.hash_as_entrypoint();
+    assert_eq!(
+        chain.commit_at(expiry_block_time(EXPIRY_RELEASE), vec![payment]),
+        [true]
+    );
+    let state = chain.state();
+    let receipt = || expiry_receipt(state, &registration, chain.genesis_account(), id);
+    let paid = receipt();
+    let cursor = bridge.applied_block_cursor.lock().clone();
+    let persisted = || fs::read(bridge.applied_block_cursor_path()).unwrap();
+    let previous = persisted();
+    let mut read = PushReplayRead::new(state);
+    for _ in 0..=EXPIRY_DEADLINE {
+        match bridge.validate_applied_block_cursor_against_state(EXPIRY_RELEASE, &mut read) {
+            Ok(()) => break,
+            Err(PushReplayError::Continue) => {}
+            other => panic!("unexpected deadline read {other:?}"),
+        }
+    }
+    assert!(read.cursor_is_verified(&cursor).unwrap());
+    assert!(read.predecessor.is_some() && read.pending.is_none());
+
+    let committed = chain.committed(EXPIRY_RELEASE);
+    let frame = committed.block().encode_wire().unwrap().len();
+    let pool = state.ivm_execution_budget();
+    let mut control = pool
+        .try_reserve(ReleaseRegistration::allocation_layout())
+        .unwrap();
+    let mut waiter = ReleaseRegistration::from_reservation(&mut control).unwrap();
+    drop(control);
+    let held = pool
+        .try_reserve_bytes(pool.limit_bytes() - pool.reserved_bytes() - frame)
+        .unwrap();
+    state.kura().reset_canonical_query_reads_for_test();
+    let counts = (1, u64::try_from(frame).unwrap());
+    let Err(PushReplayError::Deferred(reason)) =
+        read.reconcile(&bridge, PushReplayTarget::Authoritative)
+    else {
+        panic!("the payment itself should be waiting for its block owner");
+    };
+    let Some(AllocationRefusal::Capacity {
+        requested_bytes,
+        reserved_bytes,
+        limit_bytes,
+        release,
+    }) = reason.allocation_refusal()
+    else {
+        panic!("expected a reversible State capacity refusal");
+    };
+    assert!(pool.is_source_of(release));
+    assert_eq!(
+        *requested_bytes,
+        SharedSignedBlock::allocation_layout().size()
+    );
+    assert_eq!(*reserved_bytes, pool.limit_bytes());
+    assert_eq!(reserved_bytes, limit_bytes);
+    assert_eq!(
+        read.pending.as_ref().unwrap().height().get(),
+        state.committed_height()
+    );
+    assert_eq!(state.kura().canonical_query_reads_for_test(), counts);
+    assert_eq!(*bridge.applied_block_cursor.lock(), cursor);
+    assert_eq!(persisted(), previous);
+    assert_eq!(bridge.queued_count(), 0);
+    assert!(!bridge.data_dir.join(QUEUE_DIR).exists());
+    assert!(dispatcher.calls.lock().unwrap().is_empty());
+    let shutdown = ShutdownSignal::new();
+    let retry = wait_for_push_history_retry(&reason, &shutdown, &mut waiter);
+    tokio::pin!(retry);
+    assert!(
+        std::future::poll_fn(|cx| std::task::Poll::Ready(retry.as_mut().poll(cx).is_pending()))
+            .await
+    );
+    drop(held);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), retry)
+            .await
+            .unwrap()
+    );
+
+    read.reconcile(&bridge, PushReplayTarget::Authoritative)
+        .unwrap();
+    assert_eq!(state.kura().canonical_query_reads_for_test(), counts);
+    assert_eq!(
+        bridge.applied_block_cursor.lock().block_hash,
+        Some(committed.block_hash())
+    );
+    assert_eq!(bridge.queued_count(), 1);
+    assert_eq!(receipt(), paid);
+    retirement.flush();
+    drop(retirement);
+    bridge.dispatch_due_once().await;
+    assert_eq!(bridge.queued_count(), 0);
+    drop(read);
+    drop(bridge);
+    let reopened = expiry_bridge(storage.path(), &dispatcher);
+    catch_up(&reopened, state);
+    reopened.dispatch_due_once().await;
+    assert_eq!(reopened.queued_count(), 0);
+    assert_eq!(receipt(), paid);
+    let calls = dispatcher.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].payload.block_height, EXPIRY_RELEASE);
+    assert_eq!(calls[0].payload.tx_hash, id.to_string());
+    assert_eq!(calls[0].payload.account_id, recipient().to_string());
+    assert_eq!(calls[0].payload.direction, "incoming");
+}
+
 /// A durable H12 job must survive a refusal while the fresh operation authenticates H11.
 /// A different State can return credits without waking this replay.
 #[tokio::test]

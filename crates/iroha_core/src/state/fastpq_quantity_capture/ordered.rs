@@ -505,7 +505,7 @@ impl StateBlock<'_> {
         // A small ready prefix covers dispatch and independent commitment
         // work. Both reservations together cover exactly the original count.
         // The caller passes None while the pool owns the digest suffix.
-        let parallel = pool.filter(|p| p.current_num_threads() > 1 && count >= 128);
+        let parallel = pool.filter(|p| p.current_num_threads() > 1 && count >= 32);
         let lead = if parallel.is_some() {
             count.div_ceil(16)
         } else {
@@ -569,20 +569,9 @@ impl StateBlock<'_> {
         if rows.as_slice().is_empty() {
             return Some(plan);
         }
-        if parallel.is_none()
-            && let Some(pool) = pool
-            && pool.current_num_threads() > 1
-            && rows.as_slice().len() >= 32
-        {
-            pool.install(|| {
-                rows.as_mut_slice()
-                    .par_iter_mut()
-                    .with_min_len(16)
-                    .for_each(Payment::execute)
-            });
-        } else {
-            rows.as_mut_slice().iter_mut().for_each(Payment::execute);
-        }
+        // All windows with at least two 16-row worker grains now split.
+        // The caller never queues a synchronous install for the ready prefix.
+        rows.as_mut_slice().iter_mut().for_each(Payment::execute);
         self.fastpq_quantity_candidate.window = Some(Window { start, rows });
         Some(plan)
     }

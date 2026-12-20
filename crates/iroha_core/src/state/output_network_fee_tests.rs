@@ -477,6 +477,36 @@ fn actual_failed_execution_fee_authority_is_once_only_and_bound_to_its_source_co
             None,
         )
         .unwrap();
+        let compact = crate::tx::AdmittedEntrypoint::validate(
+            &entry,
+            &state.network_id,
+            parameters.sumeragi().max_clock_drift(),
+            parameters.transaction(),
+            block.crypto_admission_policy().unwrap(),
+            source.header().creation_time(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            std::mem::size_of_val(&compact),
+            std::mem::size_of::<&TransactionEntrypoint>()
+        );
+        assert!(std::ptr::eq(
+            compact.entrypoint(),
+            accepted.admitted().entrypoint()
+        ));
+        assert!(!std::ptr::eq(compact.entrypoint(), &foreign));
+        assert!(
+            crate::tx::AdmittedEntrypoint::validate_genesis(
+                &entry,
+                parameters.sumeragi().max_clock_drift(),
+                signed.authority(),
+                source.header().creation_time()
+            )
+            .expect("external input")
+            .is_err(),
+            "ordinary admission cannot authorize genesis"
+        );
         let mut cache = IvmCache::with_prepared_contract_cache(
             block.pipeline.cache_size,
             block.pipeline_ivm_prepared_cache.clone(),
@@ -494,7 +524,7 @@ fn actual_failed_execution_fee_authority_is_once_only_and_bound_to_its_source_co
             .expect("completed original physical policy capture");
         assert!(
             StateBlock::execute_accepted_transaction_in_overlay(
-                accepted,
+                accepted.admitted(),
                 &mut failed,
                 &mut cache,
                 route,
