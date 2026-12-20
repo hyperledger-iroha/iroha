@@ -29,15 +29,52 @@ pub(super) struct PendingOrderEntry {
     /// The immutable signed input is exactly one ordinary asset transfer. Such an input
     /// cannot require whole-window lookahead or a Queue exemption budget.
     pub(super) plain_transfer: bool,
-    /// Links in the gossip FIFO. They are present only while this admission is scheduled.
+    /// Links in one gossip list. They are present only while this admission is scheduled.
     pub(super) gossip: GossipLinks,
 }
 
-/// Two admission identities, stored inline so retries never allocate or copy a frame.
+/// The gossip list that holds a scheduled admission.
+///
+/// A fresh admission has never been offered to a peer. The gossiper forwards it as soon as
+/// its admission wake fires, within a short coalescing bound. Every other scheduled position
+/// (a resend released by the periodic tick, an unroutable input waiting for its route, an
+/// external retry) is due on the periodic tick, which keeps resend pacing timer-driven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GossipList {
+    /// Admitted and not yet offered to any peer.
+    Fresh,
+    /// Offered before, or waiting for a route: sent on the periodic tick.
+    Due,
+}
+
+impl GossipList {
+    /// Window order: fresh admissions are offered before due resends.
+    pub(super) const ALL: [Self; 2] = [Self::Fresh, Self::Due];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Fresh => 0,
+            Self::Due => 1,
+        }
+    }
+}
+
+/// Two admission identities and their list, stored inline so retries never allocate or copy
+/// a frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct GossipLinks {
     previous: Option<NonZeroU64>,
     next: Option<NonZeroU64>,
+    /// The list holding this position; `None` while unscheduled.
+    list: Option<GossipList>,
+}
+
+/// One intrusive FIFO of scheduled gossip positions.
+#[derive(Debug, Default)]
+struct GossipFifo {
+    front: Option<NonZeroU64>,
+    back: Option<NonZeroU64>,
+    len: usize,
 }
 
 /// FIFO keyed by admission incarnation, with a deadline-ordered expiry set and frame digests.
@@ -52,10 +89,9 @@ pub(super) struct PendingOrderIndex {
     expiry: BTreeSet<(Duration, u64)>,
     /// Canonical frame digest of every entry, mapped to its incarnation.
     frames: BTreeMap<Hash, u64>,
-    /// First-scheduled order, including the gossiper's deferrals before its resends.
-    gossip_front: Option<NonZeroU64>,
-    gossip_back: Option<NonZeroU64>,
-    gossip_len: usize,
+    /// First-scheduled order of each [`GossipList`], indexed by [`GossipList::index`]. The
+    /// due list keeps the gossiper's deferrals before its resends.
+    gossip: [GossipFifo; 2],
     /// Advisory local sampling position: the first incarnation of the next bounded window.
     /// It is never part of proposal validity. Any removal restarts sampling at the FIFO front.
     scan_from: Option<u64>,
@@ -96,42 +132,64 @@ impl PendingOrderIndex {
     }
 
     /// A retry keeps the first position. A late notification cannot revive an old admission.
+    /// Every retry is due on the periodic tick.
     pub(super) fn schedule_gossip(&mut self, incarnation: u64) {
+        self.schedule_in(incarnation, GossipList::Due);
+    }
+
+    /// Schedule a new admission for its first offer by the gossiper's forward pass.
+    /// An admission already scheduled keeps its first position and list.
+    pub(super) fn schedule_fresh_gossip(&mut self, incarnation: u64) {
+        self.schedule_in(incarnation, GossipList::Fresh);
+    }
+
+    fn schedule_in(&mut self, incarnation: u64, list: GossipList) {
         let Some(id) = NonZeroU64::new(incarnation) else {
             return;
         };
         let Some(entry) = self.fifo.get_mut(&incarnation) else {
             return;
         };
-        if self.gossip_front == Some(id) || entry.gossip.previous.is_some() {
+        if entry.gossip.list.is_some() {
             return;
         }
-        entry.gossip.previous = self.gossip_back;
-        if let Some(tail) = self.gossip_back {
+        let fifo = &mut self.gossip[list.index()];
+        entry.gossip = GossipLinks {
+            previous: fifo.back,
+            next: None,
+            list: Some(list),
+        };
+        if let Some(tail) = fifo.back {
             self.fifo
                 .get_mut(&tail.get())
                 .expect("resident gossip tail")
                 .gossip
                 .next = Some(id);
         } else {
-            self.gossip_front = Some(id);
+            fifo.front = Some(id);
         }
-        self.gossip_back = Some(id);
-        self.gossip_len += 1;
+        fifo.back = Some(id);
+        fifo.len += 1;
     }
 
     /// Splice out one position on send, removal or expiry under the original index lock.
     fn unlink_gossip(&mut self, incarnation: u64, links: GossipLinks) {
+        let Some(list) = links.list else {
+            return; // Already popped, or retired before notification.
+        };
         if let Some(previous) = links.previous {
             self.fifo
                 .get_mut(&previous.get())
                 .expect("resident gossip predecessor")
                 .gossip
                 .next = links.next;
-        } else if self.gossip_front.map(NonZeroU64::get) == Some(incarnation) {
-            self.gossip_front = links.next;
         } else {
-            return; // Already popped, or retired before notification.
+            debug_assert_eq!(
+                self.gossip[list.index()].front.map(NonZeroU64::get),
+                Some(incarnation),
+                "an unlinked head is its list's front"
+            );
+            self.gossip[list.index()].front = links.next;
         }
         if let Some(next) = links.next {
             self.fifo
@@ -140,37 +198,59 @@ impl PendingOrderIndex {
                 .gossip
                 .previous = links.previous;
         } else {
-            self.gossip_back = links.previous;
+            self.gossip[list.index()].back = links.previous;
         }
-        self.gossip_len -= 1;
+        self.gossip[list.index()].len -= 1;
     }
 
-    /// Number of distinct admissions still due for gossip.
+    /// Number of distinct admissions scheduled for gossip, fresh or due.
     pub(super) fn gossip_len(&self) -> usize {
-        self.gossip_len
+        self.gossip.iter().map(|fifo| fifo.len).sum()
     }
 
-    /// Freeze one bounded prefix. Leave unclaimed positions in place if the batch fills early.
+    /// Number of admissions still waiting for their first offer.
+    pub(super) fn fresh_gossip_len(&self) -> usize {
+        self.gossip[GossipList::Fresh.index()].len
+    }
+
+    /// Freeze one bounded prefix of every list, fresh positions first. Leave unclaimed
+    /// positions in place if the batch fills early.
+    #[cfg(test)]
     pub(super) fn gossip_window<'a>(&self, slots: &'a mut [u64]) -> &'a [u64] {
-        let mut next = self.gossip_front;
+        self.gossip_window_of(&GossipList::ALL, slots)
+    }
+
+    /// Freeze one bounded prefix of `lists`, in that order.
+    pub(super) fn gossip_window_of<'a>(
+        &self,
+        lists: &[GossipList],
+        slots: &'a mut [u64],
+    ) -> &'a [u64] {
         let mut used = 0;
-        for slot in slots.iter_mut() {
-            let Some(id) = next else {
-                break;
-            };
-            *slot = id.get();
-            used += 1;
-            next = self.fifo[&id.get()].gossip.next;
+        for list in lists {
+            let mut next = self.gossip[list.index()].front;
+            while used < slots.len() {
+                let Some(id) = next else {
+                    break;
+                };
+                slots[used] = id.get();
+                used += 1;
+                next = self.fifo[&id.get()].gossip.next;
+            }
         }
         &slots[..used]
     }
 
-    /// Claim only the sampled head. A retirement or competing poll may have advanced it.
+    /// Claim only a sampled list head. A retirement or competing poll may have advanced it.
     pub(super) fn pop_gossip(&mut self, expected: u64) -> Option<EntrypointHash> {
-        let incarnation = self.gossip_front?.get();
-        if incarnation != expected && !cfg!(all(test, sumeragi_core_mutation = "HC997")) {
-            return None;
-        }
+        let heads = GossipList::ALL.map(|list| self.gossip[list.index()].front);
+        let incarnation = match NonZeroU64::new(expected).filter(|id| heads.contains(&Some(*id))) {
+            Some(head) => head.get(),
+            None if cfg!(all(test, sumeragi_core_mutation = "HC997")) => {
+                heads.into_iter().flatten().next()?.get()
+            }
+            None => return None,
+        };
         let entry = self
             .fifo
             .get_mut(&incarnation)
@@ -443,6 +523,58 @@ mod tests {
         );
         assert_eq!(index.gossip_window(&mut slots), &[1]);
         assert_eq!(index.pop_gossip(1), Some(entry(1, None).hash));
+    }
+
+    #[test]
+    fn fresh_admissions_keep_their_own_list_ahead_of_due_resends() {
+        let mut index = PendingOrderIndex::default();
+        for seed in 1_u8..=5 {
+            assert!(index.insert(u64::from(seed), entry(seed, None)));
+        }
+        index.schedule_gossip(1);
+        index.schedule_fresh_gossip(2);
+        index.schedule_fresh_gossip(3);
+        index.schedule_gossip(4);
+        index.schedule_fresh_gossip(5);
+        // The first position wins in either direction: a late admission notification
+        // cannot pull a due resend forward, and a retry cannot delay a fresh admission.
+        index.schedule_fresh_gossip(1);
+        index.schedule_gossip(2);
+        assert_eq!((index.gossip_len(), index.fresh_gossip_len()), (5, 3));
+        let mut slots = [0; 6];
+        assert_eq!(index.gossip_window(&mut slots), &[2, 3, 5, 1, 4]);
+        assert_eq!(
+            index.gossip_window_of(&[GossipList::Fresh], &mut slots),
+            &[2, 3, 5],
+            "the forward pass samples fresh admissions only"
+        );
+        assert_eq!(
+            index.gossip_window_of(&[GossipList::Due], &mut slots),
+            &[1, 4]
+        );
+        assert_eq!(index.gossip_window(&mut [0; 4]), &[2, 3, 5, 1]);
+        // Each list hands out only its own head.
+        assert_eq!(index.pop_gossip(3), None);
+        assert_eq!(index.pop_gossip(4), None);
+        assert_eq!(index.pop_gossip(1), Some(entry(1, None).hash));
+        assert_eq!(index.pop_gossip(2), Some(entry(2, None).hash));
+        // A forwarded admission returns as a due resend, never as fresh work.
+        index.schedule_gossip(2);
+        assert_eq!(index.remove(5), Some(entry(5, None)));
+        assert_eq!((index.gossip_len(), index.fresh_gossip_len()), (3, 1));
+        assert_eq!(index.gossip_window(&mut slots), &[3, 4, 2]);
+        assert_eq!(
+            index.gossip_window_of(&[GossipList::Fresh], &mut slots),
+            &[3]
+        );
+        assert_eq!(index.pop_gossip(3), Some(entry(3, None).hash));
+        assert_eq!(index.fresh_gossip_len(), 0);
+        assert!(
+            index
+                .gossip_window_of(&[GossipList::Fresh], &mut slots)
+                .is_empty()
+        );
+        assert_eq!(index.gossip_window(&mut slots), &[4, 2]);
     }
 
     #[test]

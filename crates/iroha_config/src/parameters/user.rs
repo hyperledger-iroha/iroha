@@ -7684,7 +7684,9 @@ pub struct Network {
     /// Maximum number of transactions sent or accepted per gossip batch (canonical ceiling: 512).
     #[config(default = "defaults::network::TRANSACTION_GOSSIP_SIZE")]
     pub transaction_gossip_size: NonZeroU32,
-    /// Interval between transaction gossip batches in milliseconds. Zero uses 100 ms.
+    /// Interval between periodic transaction gossip ticks in milliseconds. A tick sends due
+    /// resends; new admissions are forwarded between ticks without waiting for one. Zero uses
+    /// 100 ms.
     #[config(default = "defaults::network::TRANSACTION_GOSSIP_PERIOD.into()")]
     pub transaction_gossip_period_ms: DurationMs,
     /// Number of gossip periods to wait before re-sending the same transactions.

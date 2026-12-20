@@ -661,9 +661,15 @@ trust_min_score = -20              # drop trust gossip at or below this score
 - Peer-address gossip is change-driven with exponential backoff up to `peer_gossip_max_period_ms`
   (and is throttled when the relay drops inbound frames); block-sync sampling similarly backs off
   up to `block_gossip_max_period_ms` when no progress is observed.
-- Transaction gossip pauses when relay backpressure is active (recent subscriber-queue drops) and
-  resumes after `transaction_gossip_period_ms * transaction_gossip_resend_ticks` to avoid
-  flooding under load.
+- A newly admitted transaction, local or relayed, is forwarded to its gossip targets without
+  waiting for the next tick. The first admission after a forward waits at most 5 ms for
+  companions; a full `transaction_gossip_size` batch leaves at once. The periodic tick every
+  `transaction_gossip_period_ms` sends resends, each one at least
+  `transaction_gossip_resend_ticks` periods after the previous offer. Forwards and ticks share
+  per-peer suppression, target caps, frame caps and data space planes.
+- Transaction gossip, forwards included, pauses when relay backpressure is active (recent
+  subscriber-queue drops) and resumes after
+  `transaction_gossip_period_ms * transaction_gossip_resend_ticks` to avoid flooding under load.
 - `connect_startup_delay_ms` delays outbound dials immediately after startup to reduce
   connection-refused noise when peers come up in waves (localnet or orchestrated rollouts).
 - Revision-4 `TimeoutVote` messages (the NEW_VIEW equivalent) are sent to the

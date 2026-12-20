@@ -105,6 +105,27 @@ const OUTCOME_PEER_RECENT_SUPPRESSION_REPLAY: &str = "peer_recent_suppression_re
 const GOSSIP_SEED_PUBLIC_DOMAIN: u64 = 0x5055_424C_4943_5F00;
 const GOSSIP_SEED_RESTRICTED_DOMAIN: u64 = 0x5245_5354_5249_4354;
 const GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS: usize = 8;
+/// Longest a fresh admission waits for companions before its first forward. Admissions
+/// published within this bound leave together in bounded wire batches instead of one frame
+/// per transaction; a full wire batch leaves at once. This is local scheduling only: it never
+/// changes what a peer sends, only how soon.
+const FRESH_GOSSIP_LINGER: Duration = Duration::from_millis(5);
+/// The two passes that offer transactions to peers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GossipPass {
+    /// The periodic tick: releases due resends and offers fresh and due admissions.
+    Tick,
+    /// The event-driven forward of fresh admissions between ticks.
+    Forward,
+}
+/// What one pass sampled from the queue.
+#[derive(Clone, Copy, Debug, Default)]
+struct DispatchOutcome {
+    /// Entries sampled into this pass's wire batch.
+    sampled: usize,
+    /// Unsent entries that a forward pass returned to the fresh list.
+    refilled: bool,
+}
 // A large complete admission input occupies the relay for longer than an ordinary
 // default-sized gossip frame. Pace retries by the bytes actually posted to peers.
 const GOSSIP_RESEND_PACING_QUANTUM_BYTES: usize = 256 * 1024;
@@ -359,6 +380,10 @@ pub struct TransactionGossiper {
     gossip_tick: u64,
     /// Original Queue admission incarnations bucketed by resend tick.
     gossip_deferred: Vec<Vec<u64>>,
+    /// Admissions offered by forward passes since the last tick. The next tick defers them
+    /// into the slot it releases `gossip_resend_ticks` ticks later, so a forwarded admission
+    /// waits at least that many periods for its first resend.
+    forwarded: Vec<u64>,
     /// Recently-sent wire identities tracked per peer to suppress duplicate fanout.
     peer_recently_sent: BTreeMap<PeerId, BTreeMap<PeerRecentSendKey, u64>>,
     /// Expiry ring for per-peer suppression entries (tick-based TTL).
@@ -386,7 +411,12 @@ impl TransactionGossiper {
         shutdown_signal: ShutdownSignal,
     ) -> Result<(TransactionGossiperHandle, Child), TransactionGossiperStartError> {
         let (message_sender, message_receiver) = mpsc::channel(1);
-        let child = worker::start(self.gossip_period, message_receiver, shutdown_signal, self)?;
+        let schedule = worker::Schedule {
+            period: self.gossip_period,
+            linger: FRESH_GOSSIP_LINGER,
+            fresh: self.queue.fresh_gossip_wake(),
+        };
+        let child = worker::start(schedule, message_receiver, shutdown_signal, self)?;
         Ok((
             TransactionGossiperHandle {
                 message_sender: Some(message_sender),
@@ -448,6 +478,7 @@ impl TransactionGossiper {
             gossip_resend_ticks,
             gossip_tick: 0,
             gossip_deferred,
+            forwarded: Vec::new(),
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring,
             last_drop_count: tx_gossip_relay_drop_count(),
@@ -487,15 +518,17 @@ impl TransactionGossiper {
                 self.last_drop_at = Some(now);
             }
         }
-        let cooldown = self.backpressure_cooldown();
-        if self
-            .last_drop_at
-            .is_some_and(|start| now.saturating_duration_since(start) < cooldown)
-        {
+        if self.backpressure_holds(now) {
             return true;
         }
         self.last_drop_at = None;
         false
+    }
+    /// Whether a relay drop an earlier pass observed still pauses outgoing gossip.
+    fn backpressure_holds(&self, now: Instant) -> bool {
+        let cooldown = self.backpressure_cooldown();
+        self.last_drop_at
+            .is_some_and(|start| now.saturating_duration_since(start) < cooldown)
     }
     fn release_deferred_gossip(&mut self) {
         if self.gossip_deferred.is_empty() {
@@ -711,7 +744,47 @@ impl TransactionGossiper {
             }
         }
     }
-    #[allow(clippy::too_many_lines)]
+    /// Hold offered admissions for their first resend, never earlier than
+    /// `gossip_resend_ticks` periods after the pass that offered them.
+    fn defer(&mut self, pass: GossipPass, admissions: impl IntoIterator<Item = u64>) {
+        match pass {
+            GossipPass::Tick => self.defer_gossip(admissions),
+            // Between ticks `deferred_index` names the slot the very next tick releases.
+            // The next tick moves these admissions into the slot it fills after release.
+            GossipPass::Forward if cfg!(all(test, sumeragi_core_mutation = "HC1003")) => {
+                self.defer_gossip(admissions);
+            }
+            GossipPass::Forward => self.forwarded.extend(admissions),
+        }
+    }
+    /// Place entries one frame could not carry. A forward pass that sent others offers them
+    /// again at once, so a burst larger than one frame still leaves in bounded frames. Any
+    /// other unsent entry waits for the resend horizon. Returns whether entries were refilled.
+    fn defer_unsent(&mut self, pass: GossipPass, unsent: Vec<u64>, frame_sent: bool) -> bool {
+        if unsent.is_empty() {
+            return false;
+        }
+        if pass == GossipPass::Forward && frame_sent {
+            self.queue.requeue_fresh_gossip_admissions(unsent);
+            return true;
+        }
+        self.defer(pass, unsent);
+        false
+    }
+    /// Classify fresh admissions after a pass. `left_behind` reports that the pass filled a
+    /// wire batch or refilled unsent entries, so the remainder may be as old as what it sent.
+    fn classify_fresh_backlog(&self, left_behind: bool) -> worker::FreshBacklog {
+        let waiting = self.queue.fresh_gossip_len();
+        if waiting == 0 {
+            worker::FreshBacklog::Idle
+        } else if left_behind || waiting >= self.gossip_size.get() as usize {
+            worker::FreshBacklog::Ready
+        } else {
+            worker::FreshBacklog::Linger
+        }
+    }
+    /// Periodic tick: expire suppression, release due resends and offer one wire batch of
+    /// fresh and due admissions.
     fn gossip_transactions(&mut self) {
         let now = Instant::now();
         if self.gossip_backpressure_active(now, tx_gossip_relay_drop_count()) {
@@ -722,11 +795,48 @@ impl TransactionGossiper {
             );
             return;
         }
+        self.begin_gossip_tick();
+        self.dispatch_gossip(now, GossipPass::Tick);
+        self.advance_gossip_tick();
+    }
+    /// Expire suppression and release this tick's due resends. Admissions forwarded since
+    /// the previous tick then join the slot this tick fills, released one full resend
+    /// horizon from now.
+    fn begin_gossip_tick(&mut self) {
         self.expire_peer_recent_suppression();
         self.release_deferred_gossip();
-        if !self.queue.has_gossip_candidates() {
-            self.advance_gossip_tick();
-            return;
+        let forwarded = std::mem::take(&mut self.forwarded);
+        self.defer_gossip(forwarded);
+    }
+    /// Event-driven pass: offer one bounded wire batch of fresh admissions between ticks.
+    /// Due resends stay with the periodic tick.
+    fn forward_fresh_gossip(&mut self) -> worker::FreshBacklog {
+        let now = Instant::now();
+        if !cfg!(all(test, sumeragi_core_mutation = "HC1005"))
+            && self.gossip_backpressure_active(now, tx_gossip_relay_drop_count())
+        {
+            iroha_logger::trace!(
+                drops = self.last_drop_count,
+                cooldown_ms = self.backpressure_cooldown().as_millis(),
+                "transaction gossiper holding fresh admissions for the periodic tick due to relay backpressure"
+            );
+            return worker::FreshBacklog::Idle;
+        }
+        let outcome = self.dispatch_gossip(now, GossipPass::Forward);
+        self.classify_fresh_backlog(
+            outcome.sampled >= self.gossip_size.get() as usize || outcome.refilled,
+        )
+    }
+    /// Sample one wire batch for `pass` and offer it on every route's plane.
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_gossip(&mut self, now: Instant, pass: GossipPass) -> DispatchOutcome {
+        let mut outcome = DispatchOutcome::default();
+        let has_candidates = match pass {
+            GossipPass::Tick => self.queue.has_gossip_candidates(),
+            GossipPass::Forward => self.queue.fresh_gossip_len() != 0,
+        };
+        if !has_candidates {
+            return outcome;
         }
         // A route sampled after a lifecycle transition cannot inherit the old
         // catalog's public visibility. Release the admission fence before any
@@ -736,17 +846,27 @@ impl TransactionGossiper {
         let (entries, lane_config, lane_catalog, dataspace_catalog, active_lane_ids) =
             self.state.with_lane_admission_view(|view| {
                 let nexus = view.nexus();
+                let size = self.gossip_size.get();
                 (
-                    self.queue.gossip_batch(self.gossip_size.get(), view),
+                    match pass {
+                        GossipPass::Forward
+                            if !cfg!(all(test, sumeragi_core_mutation = "HC1007")) =>
+                        {
+                            self.queue.fresh_gossip_batch(size, view)
+                        }
+                        GossipPass::Tick | GossipPass::Forward => {
+                            self.queue.gossip_batch(size, view)
+                        }
+                    },
                     nexus.lane_config.clone(),
                     nexus.lane_catalog.clone(),
                     nexus.dataspace_catalog.clone(),
                     active_gossip_lane_ids(nexus, |lane| view.is_lane_active_for_authority(lane)),
                 )
             });
+        outcome.sampled = entries.len();
         if entries.is_empty() {
-            self.advance_gossip_tick();
-            return;
+            return outcome;
         }
         let public_seed = self.public_seed.current(now);
         let restricted_seed = self.restricted_seed.current(now);
@@ -769,7 +889,7 @@ impl TransactionGossiper {
                     reason,
                     "deferring transaction gossip entry before broadcast"
                 );
-                self.defer_gossip([entry.incarnation]);
+                self.defer(pass, [entry.incarnation]);
                 let plane = dataspace_plane(&lane_config, route.dataspace_id)
                     .unwrap_or(GossipPlane::Restricted);
                 self.record_drop_metric(
@@ -800,7 +920,7 @@ impl TransactionGossiper {
                     dataspace = %dataspace_id,
                     "dataspace missing from lane catalog; requeueing gossip batch"
                 );
-                self.defer_gossip(entries.iter().map(|entry| entry.incarnation));
+                self.defer(pass, entries.iter().map(|entry| entry.incarnation));
                 self.record_drop_metric(
                     GossipPlane::Restricted,
                     dataspace_id,
@@ -813,20 +933,27 @@ impl TransactionGossiper {
                 );
                 continue;
             };
-            match plane {
-                GossipPlane::Public => {
-                    self.gossip_public(dataspace_id, &lane_ids, entries, public_seed, generation);
-                }
+            let refilled = match plane {
+                GossipPlane::Public => self.gossip_public(
+                    pass,
+                    dataspace_id,
+                    &lane_ids,
+                    entries,
+                    public_seed,
+                    generation,
+                ),
                 GossipPlane::Restricted => self.gossip_restricted(
+                    pass,
                     dataspace_id,
                     lane_id,
                     entries,
                     restricted_seed,
                     generation,
                 ),
-            }
+            };
+            outcome.refilled |= refilled;
         }
-        self.advance_gossip_tick();
+        outcome
     }
     fn gossip_priority(&self) -> Priority {
         let pressure = self.queue.pressure_snapshot();
@@ -836,17 +963,19 @@ impl TransactionGossiper {
             Priority::Low
         }
     }
-    #[allow(clippy::too_many_lines)]
+    /// Offer one public frame. Returns whether unsent entries were refilled as fresh work.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn gossip_public(
         &mut self,
+        pass: GossipPass,
         dataspace_id: DataSpaceId,
         lane_ids: &[LaneId],
         entries: Vec<GossipBatchEntry>,
         gossip_seed: u64,
         generation: u64,
-    ) {
+    ) -> bool {
         if entries.is_empty() {
-            return;
+            return false;
         }
         let PartitionedGossipBatch {
             message,
@@ -859,9 +988,7 @@ impl TransactionGossiper {
             GossipPlane::Public,
             entries,
         );
-        if !requeue.is_empty() {
-            self.defer_gossip(requeue);
-        }
+        let refilled = self.defer_unsent(pass, requeue, !message.txs.is_empty());
         if message.txs.is_empty() {
             iroha_logger::debug!(
                 frame_cap = self.tx_frame_cap,
@@ -877,7 +1004,7 @@ impl TransactionGossiper {
                 0,
                 encoded_len,
             );
-            return;
+            return refilled;
         }
         let dispatch = GossipDispatch {
             generation,
@@ -915,7 +1042,7 @@ impl TransactionGossiper {
                 suppressed_targets,
                 "skipping public gossip batch after per-peer suppression"
             );
-            self.defer_gossip(admissions.into_iter().map(|(_, id)| id));
+            self.defer(pass, admissions.into_iter().map(|(_, id)| id));
             self.record_drop_metric(
                 GossipPlane::Public,
                 dataspace_id,
@@ -926,7 +1053,7 @@ impl TransactionGossiper {
                 batch_txs,
                 frame_bytes,
             );
-            return;
+            return refilled;
         }
         let message = Arc::new(message);
         if public_target_cap.is_some() {
@@ -964,7 +1091,7 @@ impl TransactionGossiper {
                 }
             }
             // Keep the original admissions eligible for other peers in later rounds.
-            self.defer_gossip(admissions.into_iter().map(|(_, id)| id));
+            self.defer(pass, admissions.into_iter().map(|(_, id)| id));
         } else {
             let every_target_needs_full_batch = targets.iter().all(|peer_id| {
                 self.peer_recently_sent
@@ -986,8 +1113,8 @@ impl TransactionGossiper {
                     dispatch.generation,
                     dispatch.admissions,
                 ) {
-                    self.defer_gossip(admissions.into_iter().map(|(_, id)| id));
-                    return;
+                    self.defer(pass, admissions.into_iter().map(|(_, id)| id));
+                    return refilled;
                 }
                 self.network.broadcast(Broadcast {
                     data: NetworkMessage::TransactionGossiper(Arc::clone(&message)),
@@ -1043,21 +1170,24 @@ impl TransactionGossiper {
             }
             // Broadcast is best-effort during startup and under targeted ingress load. Keep
             // pending transactions on the resend ring until consensus removes them from the queue.
-            self.defer_gossip(admissions.into_iter().map(|(_, id)| id));
+            self.defer(pass, admissions.into_iter().map(|(_, id)| id));
         }
+        refilled
     }
+    /// Offer one restricted frame. Returns whether unsent entries were refilled as fresh work.
     #[allow(clippy::too_many_lines)]
     fn gossip_restricted(
         &mut self,
+        pass: GossipPass,
         dataspace_id: DataSpaceId,
         lane_id: LaneId,
         entries: Vec<GossipBatchEntry>,
         gossip_seed: u64,
         generation: u64,
-    ) {
+    ) -> bool {
         let lane_ids = &[lane_id];
         if entries.is_empty() {
-            return;
+            return false;
         }
         let PartitionedGossipBatch {
             message,
@@ -1070,9 +1200,7 @@ impl TransactionGossiper {
             GossipPlane::Restricted,
             entries,
         );
-        if !requeue.is_empty() {
-            self.defer_gossip(requeue);
-        }
+        let refilled = self.defer_unsent(pass, requeue, !message.txs.is_empty());
         if message.txs.is_empty() {
             iroha_logger::debug!(
                 frame_cap = self.tx_frame_cap,
@@ -1089,7 +1217,7 @@ impl TransactionGossiper {
                 0,
                 encoded_len,
             );
-            return;
+            return refilled;
         }
         let batch_txs = message.txs.len();
         let frame_bytes = encoded_len;
@@ -1113,7 +1241,7 @@ impl TransactionGossiper {
         ) {
             Ok(targets) => targets,
             Err(reason) => {
-                self.defer_gossip(admissions.into_iter().map(|(_, id)| id));
+                self.defer(pass, admissions.into_iter().map(|(_, id)| id));
                 self.record_drop_metric(
                     GossipPlane::Restricted,
                     dataspace_id,
@@ -1124,13 +1252,13 @@ impl TransactionGossiper {
                     batch_txs,
                     encoded_len,
                 );
-                return;
+                return refilled;
             }
         };
         let (targets, suppressed_targets, replaying_suppressed_targets) =
             self.filter_targets_or_replay_recent_suppressed(targets, &sent_keys);
         if targets.is_empty() {
-            self.defer_gossip(admissions.into_iter().map(|(_, id)| id));
+            self.defer(pass, admissions.into_iter().map(|(_, id)| id));
             self.record_drop_metric(
                 GossipPlane::Restricted,
                 dataspace_id,
@@ -1141,7 +1269,7 @@ impl TransactionGossiper {
                 batch_txs,
                 encoded_len,
             );
-            return;
+            return refilled;
         }
         let message = Arc::new(message);
         for peer_id in &targets {
@@ -1179,7 +1307,8 @@ impl TransactionGossiper {
             %dataspace_id,
             "gossiping restricted transactions to the committed native lane committee"
         );
-        self.defer_gossip(admissions.into_iter().map(|(_, id)| id));
+        self.defer(pass, admissions.into_iter().map(|(_, id)| id));
+        refilled
     }
     #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
     #[allow(clippy::unused_self)]
@@ -2318,6 +2447,17 @@ impl TransactionGossiper {
     }
 }
 impl worker::Handler for TransactionGossiper {
+    fn forward(&mut self) -> worker::FreshBacklog {
+        self.forward_fresh_gossip()
+    }
+    fn fresh_backlog(&self) -> worker::FreshBacklog {
+        // Admissions held by relay back-pressure wait for the periodic tick, so new
+        // events do not arm forward passes that the cooldown would refuse anyway.
+        if self.backpressure_holds(Instant::now()) {
+            return worker::FreshBacklog::Idle;
+        }
+        self.classify_fresh_backlog(false)
+    }
     fn tick(&mut self) {
         self.gossip_transactions();
     }
@@ -3522,6 +3662,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             gossip_resend_ticks: resend_ticks,
             gossip_tick: 0,
             gossip_deferred: vec![Vec::new(); resend_ticks.get() as usize],
+            forwarded: Vec::new(),
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
             last_drop_count: tx_gossip_relay_drop_count(),
@@ -4145,6 +4286,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             gossip_resend_ticks: resend_ticks,
             gossip_tick: 0,
             gossip_deferred: vec![Vec::new(); resend_ticks.get() as usize],
+            forwarded: Vec::new(),
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
             last_drop_count: tx_gossip_relay_drop_count(),
@@ -4256,6 +4398,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         let admission = (original[0].hash, original[0].incarnation);
         assert!(queue.gossip_dispatch_current(&state, generation, &[admission]));
         gossiper.gossip_public(
+            GossipPass::Tick,
             DataSpaceId::UNIVERSAL,
             &[LaneId::SINGLE],
             original,
@@ -4358,6 +4501,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
             gossip_resend_ticks: resend_ticks,
             gossip_tick: 0,
             gossip_deferred: vec![Vec::new(); resend_ticks.get() as usize],
+            forwarded: Vec::new(),
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
             last_drop_count: u64::MAX,
@@ -4859,6 +5003,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 Vec::new();
                 defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS.get() as usize
             ],
+            forwarded: Vec::new(),
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
             last_drop_count: tx_gossip_relay_drop_count(),
@@ -5957,6 +6102,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 Vec::new();
                 defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS.get() as usize
             ],
+            forwarded: Vec::new(),
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
             last_drop_count: tx_gossip_relay_drop_count(),
@@ -6060,6 +6206,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
                 Vec::new();
                 defaults::network::TRANSACTION_GOSSIP_RESEND_TICKS.get() as usize
             ],
+            forwarded: Vec::new(),
             peer_recently_sent: BTreeMap::new(),
             peer_recent_ring: vec![Vec::new(); GOSSIP_PEER_RECENT_SUPPRESSION_TTL_TICKS],
             last_drop_count: tx_gossip_relay_drop_count(),
@@ -6109,6 +6256,7 @@ deferred_send_ttl: Duration::from_millis(defaults::network::DEFERRED_SEND_TTL_MS
         assert_eq!(queue.queued_len(), 0);
     }
     include!("gossiper/certified_single_owner_tests.rs");
+    include!("gossiper/fresh_forward_tests.rs");
     include!("gossiper_network_domain_tests.rs");
     include!("gossiper_restricted_route_tests.rs");
     #[test]

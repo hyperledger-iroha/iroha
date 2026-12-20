@@ -2699,6 +2699,36 @@ CORE_MUTATIONS = [
       causes=(ExpectedFailure("a prepared gossip frame cannot borrow a replacement admission",
           "crates/iroha_core/src/gossiper.rs"),)),
 
+    m("HC1002", "Queue gossip: schedule a new admission behind due resends",
+      ["gossiper::tests::queue_admission_joins_the_fresh_gossip_list"],
+      causes=(ExpectedFailure("a new admission waits for its first forward in the fresh list",
+          "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
+
+    m("HC1003", "Fresh gossip: hold a forwarded admission in the slot the next tick releases",
+      ["gossiper::tests::forwarded_admission_waits_a_full_resend_horizon"],
+      causes=(ExpectedFailure("a forwarded admission waits a full resend horizon before its first resend",
+          "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
+
+    m("HC1004", "Queue admission: leave fresh admissions for the next gossip tick",
+      ["gossiper::tests::queue_admission_wakes_the_gossiper"],
+      causes=(ExpectedFailure("an admission must wake the gossiper",
+          "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
+
+    m("HC1005", "Fresh gossip: forward fresh admissions through relay back-pressure",
+      ["gossiper::tests::forward_pass_holds_fresh_admissions_under_relay_backpressure"],
+      causes=(ExpectedFailure("relay back-pressure holds fresh admissions for the periodic tick",
+          "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
+
+    m("HC1006", "Fresh gossip: let every admission postpone an armed forward deadline",
+      ["gossiper::worker::tests::a_stream_of_admissions_cannot_postpone_an_armed_forward"],
+      causes=(ExpectedFailure("a stream of admissions cannot postpone an armed forward",
+          "crates/iroha_core/src/gossiper/worker/tests.rs"),)),
+
+    m("HC1007", "Fresh gossip: offer due resends in a forward pass between ticks",
+      ["gossiper::tests::forward_pass_leaves_due_resends_to_the_tick"],
+      causes=(ExpectedFailure("a forward pass leaves due resends to the periodic tick",
+          "crates/iroha_core/src/gossiper/fresh_forward_tests.rs"),)),
+
     m("HC843", "Restricted gossip: accept a valid prefix of a frame spanning multiple routes",
       ["gossiper::tests::gossip_accepts_restricted_route_match"],
       causes=(ExpectedFailure("restricted batches must reject a foreign or incomplete route before admitting any prefix",
