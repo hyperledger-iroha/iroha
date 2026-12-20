@@ -3,10 +3,12 @@ use eyre::{Report, Result, WrapErr};
 use iroha_test_network::{Network, NetworkBuilder, NetworkPeer};
 use std::{
     any::Any,
+    collections::VecDeque,
     env,
     ops::{Deref, DerefMut},
     panic::{self, AssertUnwindSafe},
     sync::{Arc, Condvar, Mutex, OnceLock},
+    thread::ThreadId,
     time::Duration,
 };
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
@@ -196,6 +198,19 @@ struct NetworkPermitState {
 struct PermitState {
     limit: usize,
     in_use: usize,
+    // Each blocked thread has at most one pending synchronous acquisition.
+    // A new test must not take a slot while its previous waiter is waking up.
+    waiters: VecDeque<ThreadId>,
+}
+impl PermitState {
+    fn try_acquire(&mut self, thread: ThreadId) -> bool {
+        if self.in_use >= self.limit || self.waiters.front() != Some(&thread) {
+            return false;
+        }
+        self.waiters.pop_front();
+        self.in_use += 1;
+        true
+    }
 }
 impl NetworkPermitState {
     fn new() -> Self {
@@ -203,6 +218,7 @@ impl NetworkPermitState {
             state: Mutex::new(PermitState {
                 limit: network_parallelism_limit(),
                 in_use: 0,
+                waiters: VecDeque::new(),
             }),
             cvar: Condvar::new(),
         }
@@ -216,7 +232,8 @@ impl Drop for NetworkPermit {
             .lock()
             .expect("network permit mutex poisoned");
         state.in_use = state.in_use.saturating_sub(1);
-        self.state.cvar.notify_one();
+        // Only the head of the queue may enter. notify_one can wake a later waiter.
+        self.state.cvar.notify_all();
     }
 }
 const SERIAL_GUARD_LOG_INTERVAL: Duration = Duration::from_secs(60);
@@ -320,6 +337,12 @@ fn handle_sandboxed_network_start<T>(context: &str, reason: &str) -> Result<Opti
         "sandboxed network restriction detected while running {context}; skipping network startup ({reason})"
     );
     Ok(None)
+}
+// The build-only helpers return Option and cannot report a required-network
+// refusal through Result. Keep the denial diagnostic on the panic path.
+fn sandboxed_build<T>(context: &str, reason: &str) -> Option<T> {
+    handle_sandboxed_network_start(context, reason)
+        .unwrap_or_else(|err| panic!("{err:#} ({reason})"))
 }
 fn network_permit_state() -> &'static Arc<NetworkPermitState> {
     static NETWORK_STATE: OnceLock<Arc<NetworkPermitState>> = OnceLock::new();
@@ -429,17 +452,23 @@ fn network_permit_wait_timeout() -> Option<Duration> {
 }
 fn acquire_network_permit() -> NetworkPermit {
     let state = network_permit_state().clone();
-    let mut waited = Duration::ZERO;
+    let started = std::time::Instant::now();
+    let thread = std::thread::current().id();
     let mut next_log = SERIAL_GUARD_LOG_INTERVAL;
     let wait_timeout = network_permit_wait_timeout();
     let mut guard = state.state.lock().expect("network permit mutex poisoned");
+    guard.waiters.push_back(thread);
     loop {
         guard.limit = network_parallelism_limit();
-        if guard.in_use < guard.limit {
-            guard.in_use = guard.in_use.saturating_add(1);
+        if guard.try_acquire(thread) {
+            if guard.in_use < guard.limit && !guard.waiters.is_empty() {
+                state.cvar.notify_all();
+            }
             drop(guard);
             return NetworkPermit { state };
         }
+        // Other waiters can wake us long before one poll interval elapsed.
+        let waited = started.elapsed();
         if waited >= next_log {
             eprintln!(
                 "network guard has waited {waited:?}; {in_use}/{limit} permits in use",
@@ -453,6 +482,8 @@ fn acquire_network_permit() -> NetworkPermit {
         {
             let in_use = guard.in_use;
             let limit = guard.limit;
+            guard.waiters.retain(|waiting| *waiting != thread);
+            state.cvar.notify_all();
             drop(guard);
             panic!(
                 "timed out after {timeout:?} waiting for integration-test network permit; \
@@ -465,7 +496,6 @@ fn acquire_network_permit() -> NetworkPermit {
             .wait_timeout(guard, SERIAL_GUARD_POLL_INTERVAL)
             .expect("network permit mutex poisoned during wait");
         guard = next;
-        waited = waited.saturating_add(SERIAL_GUARD_POLL_INTERVAL);
     }
 }
 /// Acquire the global integration-test permit to bound concurrent network startup.
@@ -582,7 +612,11 @@ pub fn start_network_blocking_or_skip(
 }
 /// Build a blocking test network without starting peers; skip when the sandbox forbids binding.
 ///
-/// Returns `None` when sandbox restrictions prevent binding; panics for non-sandbox failures.
+/// Returns `None` only if sandbox restrictions prevent binding in optional mode.
+///
+/// # Panics
+///
+/// Panics for other build failures or when a required network cannot bind.
 #[allow(dead_code)] // Shared helper: not every integration binary uses it.
 pub fn build_network_blocking_or_skip(
     builder: NetworkBuilder,
@@ -592,22 +626,18 @@ pub fn build_network_blocking_or_skip(
     let builder = with_scenario_seed(builder, context)
         .with_auto_populated_trusted_peers()
         .with_min_peers(MIN_NETWORK_PEERS);
-    let (network, runtime) = match panic::catch_unwind(AssertUnwindSafe(|| {
-        builder.build_blocking()
-    })) {
-        Ok(tuple) => tuple,
-        Err(panic) => {
-            if let Some(reason) = panic_reason(panic.as_ref())
-                && is_sandbox_message(&reason)
-            {
-                eprintln!(
-                    "sandboxed network restriction detected while running {context}; skipping network build ({reason})"
-                );
-                return None;
+    let (network, runtime) =
+        match panic::catch_unwind(AssertUnwindSafe(|| builder.build_blocking())) {
+            Ok(tuple) => tuple,
+            Err(panic) => {
+                if let Some(reason) = panic_reason(panic.as_ref())
+                    && is_sandbox_message(&reason)
+                {
+                    return sandboxed_build(context, &reason);
+                }
+                panic::resume_unwind(panic);
             }
-            panic::resume_unwind(panic);
-        }
-    };
+        };
     Some((
         SerializedNetwork::new_with_handle(network, guard, runtime.handle().clone()),
         runtime,
@@ -680,7 +710,11 @@ pub async fn start_network_async_or_skip(
 }
 /// Build an async test network without starting peers; skip when the sandbox forbids binding.
 ///
-/// Returns `None` when sandbox restrictions prevent binding; panics for non-sandbox failures.
+/// Returns `None` only if sandbox restrictions prevent binding in optional mode.
+///
+/// # Panics
+///
+/// Panics for other build failures or when a required network cannot bind.
 #[allow(dead_code)] // Shared helper: not every integration binary uses it.
 pub fn build_network_or_skip(builder: NetworkBuilder, context: &str) -> Option<SerializedNetwork> {
     let guard = serial_guard();
@@ -693,10 +727,7 @@ pub fn build_network_or_skip(builder: NetworkBuilder, context: &str) -> Option<S
             if let Some(reason) = panic_reason(panic.as_ref())
                 && is_sandbox_message(&reason)
             {
-                eprintln!(
-                    "sandboxed network restriction detected while running {context}; skipping network build ({reason})"
-                );
-                return None;
+                return sandboxed_build(context, &reason);
             }
             panic::resume_unwind(panic);
         }
@@ -899,10 +930,8 @@ mod tests {
                 if is_sandbox_message(&err.to_string())
                     || err.kind() == std::io::ErrorKind::PermissionDenied
                 {
-                    eprintln!(
-                        "sandboxed network restriction detected while running {test_name}; skipping"
-                    );
-                    true
+                    let _env_guard = lock_env_guard();
+                    sandboxed_build::<()>(test_name, &err.to_string()).is_none()
                 } else {
                     false
                 }
@@ -1091,6 +1120,24 @@ mod tests {
         assert!(message.contains("successful skip"));
     }
     #[test]
+    fn build_and_preflight_denials_only_skip_in_optional_mode() {
+        let _env_guard = lock_env_guard();
+        let _restore = EnvRestore::set(REQUIRE_NETWORK_ENV, "0");
+        assert_eq!(
+            sandboxed_build::<()>("preflight", "permission denied"),
+            None
+        );
+        for requirement in ["1", "invalid"] {
+            set_env_var(REQUIRE_NETWORK_ENV, requirement);
+            let refused =
+                panic::catch_unwind(|| sandboxed_build::<()>("preflight", "permission denied"))
+                    .expect_err("a required or malformed network setting cannot skip a denial");
+            let message = panic_reason(refused.as_ref()).unwrap();
+            assert!(message.contains(REQUIRE_NETWORK_ENV));
+            assert!(message.contains("permission denied"));
+        }
+    }
+    #[test]
     fn extracts_panic_reason() {
         let panic_payload: Box<dyn Any + Send> = Box::new("operation not permitted");
         assert_eq!(
@@ -1228,6 +1275,30 @@ mod tests {
         drop(serialized);
         let (_, in_use) = network_permit_snapshot();
         assert_eq!(in_use, 0);
+    }
+    #[test]
+    fn new_network_cannot_overtake_a_notified_waiter() {
+        let first = std::thread::current().id();
+        let second = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        let mut state = PermitState {
+            limit: 1,
+            in_use: 1,
+            waiters: VecDeque::from([first]),
+        };
+        assert!(!state.try_acquire(first));
+        // The holder releases its only slot. A newcomer acquires the mutex
+        // before the older waiter has a chance to resume.
+        state.in_use -= 1;
+        state.waiters.push_back(second);
+        assert!(!state.try_acquire(second));
+        assert!(state.try_acquire(first));
+        assert!(!state.try_acquire(second));
+        state.in_use -= 1;
+        assert!(state.try_acquire(second));
+        assert!(state.waiters.is_empty());
+        assert_eq!(state.in_use, 1);
     }
     #[test]
     fn network_permit_releases_mutex_after_acquire() {
@@ -1449,6 +1520,16 @@ mod tests {
             "permit wait should not panic before timeout elapsed"
         );
         drop(held_guard);
+        assert!(
+            !network_permit_state()
+                .state
+                .lock()
+                .unwrap()
+                .waiters
+                .contains(&std::thread::current().id()),
+            "a timed-out request must not block subsequent acquisitions"
+        );
+        drop(serial_guard());
     }
     #[test]
     fn consensus_grouped_binary_prefers_serialization() {

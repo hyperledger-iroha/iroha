@@ -146,7 +146,7 @@ fn bounded_anchor_prefix_matches_serial_native_blocks() -> Result<()> {
             )?;
             ensure!(applied.block_height == Some(receipt.observed_height));
             let height = NonZeroU64::new(receipt.observed_height).unwrap();
-            let certificate = read_certificate(&client, height)?;
+            let certificate = native_read::finality(&client, height)?;
             let verified = verify_certificate(
                 &instance,
                 &certificate.qc,
@@ -178,7 +178,7 @@ fn bounded_anchor_prefix_matches_serial_native_blocks() -> Result<()> {
                 matches!(signed.instructions(), Executable::Instructions(instructions) if instructions.as_ref() == [expected])
             );
         }
-        let final_certificate = read_certificate(&client, NonZeroU64::new(target).unwrap())?;
+        let final_certificate = native_read::finality(&client, NonZeroU64::new(target).unwrap())?;
         let final_header = SccpFinalityHeaderV1::parse(&final_certificate.header)?;
         agreed_certificate(
             &network,

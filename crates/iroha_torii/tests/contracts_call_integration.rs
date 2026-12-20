@@ -711,10 +711,21 @@ async fn contracts_call_prepares_exact_payload_and_requires_durable_admission() 
                 .parse()
                 .expect("declared fixture permission")],
         );
-    let contract_address = contract_address.to_string();
+    let subject = contract_address.subject_id();
+    assert!(state.view().world.accounts().get(&subject).is_none());
     let applied_deploy =
         iroha_torii::test_utils::apply_queued_in_one_block(&mut native_chain, &queue);
     assert_eq!(applied_deploy, 1);
+    {
+        let view = state.view();
+        assert!(view.world.accounts().get(&subject).is_some());
+        assert!(view.world.account_controller(&subject).is_none());
+        assert_eq!(
+            view.world.contract_subject_addresses().get(&subject),
+            Some(&contract_address)
+        );
+    }
+    let contract_address = contract_address.to_string();
     let missing_limit_payload = iroha_torii::json_object(vec![
         iroha_torii::json_entry("entrypoint", "main"),
         iroha_torii::json_entry("authority", &creds.account),

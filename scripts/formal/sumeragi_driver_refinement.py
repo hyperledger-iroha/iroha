@@ -35,6 +35,7 @@ TIMERS = f"{CORE}/machine/timers.rs"
 DRIVER = f"{NODE}/driver/mod.rs"
 INGRESS = f"{NODE}/driver/ingress.rs"
 INTAKE = f"{CORE}/machine/intake.rs"
+PREPARE_REPLAY = f"{CORE}/machine/prepare_replay.rs"
 CRYPTO = f"{CORE}/crypto.rs"
 MESSAGE = f"{CORE}/message.rs"
 PREIMAGE = f"{CORE}/preimage.rs"
@@ -59,7 +60,7 @@ _BINDINGS = {
     f"{CORE}/lib.rs": ("pub mod api;", "mod machine;", "pub mod prepare_admission;", "pub mod crypto;", "pub mod safety;",
                        "pub mod topology;", "pub mod types;", "pub mod message;", "pub mod preimage;"),
     MESSAGE: ("vote_content! { Vote, Qc }",),
-    MACHINE: ("mod intake;", "mod timeout;", "mod timers;", "mod restart;", "mod votes;", "mod proposal;", "mod round;", "mod sync;", "mod control;"),
+    MACHINE: ("mod intake;", "mod prepare_replay;", "mod timeout;", "mod timers;", "mod restart;", "mod votes;", "mod proposal;", "mod round;", "mod sync;", "mod control;"),
     SYNC: ("use super::{Core, MAX_WANTS, Via, Want};",),
     f"{CORE}/types.rs": ("pub type ValidatorIndex = u32;", "mod control_witness;",
                          "pub use control_witness::{ControlWitness, MAX_CONTROL_WITNESS_BYTES};"),
@@ -73,6 +74,21 @@ _BINDINGS = {
 
 # Every model renderer in this group supplies the complete method definition.
 _RULES = {
+    "replayThreshold": (TYPES, None, "pub const fn fault_threshold("),
+    "replayQuorum": (TYPES, None, "pub const fn quorum("),
+    "replaySlots": (f"{CORE}/api.rs", None, "pub(crate) const fn prepare_replay_slots("),
+    "replayBound": (f"{CORE}/api.rs", "Footprint", "pub fn bound(n: usize,"),
+    "replayFootprint": (MACHINE, "Core", "fn footprint("),
+    "replayRecover": (PREPARE_REPLAY, "Core", "pub(super) fn recover_prepare("),
+    "replayRetain": (PREPARE_REPLAY, "Core", "pub fn retain_first_prepare("),
+    "replayStored": (PREPARE_REPLAY, "Core", "fn stored_prepare("),
+    "replayAck": (DRIVER, "Kernel", "fn acknowledge_dispatched_prepare("),
+    "replayDispatch": (PREPARE_REPLAY, "Core", "pub fn dispatched_prepare("),
+    "replayAccept": (PREPARE_REPLAY, "Core", "pub fn acknowledge_prepare("),
+    "replayRequest": (PREPARE_REPLAY, "Core", "pub fn request_prepare_replay("),
+    "replayRetire": (PREPARE_REPLAY, "Core", "pub(super) fn retire_prepare_replay("),
+    "replayIntake": (PREPARE_REPLAY, "Core", "pub(super) fn receive_prepare_replay("),
+    "replayBroadcast": (PREPARE_REPLAY, "Core", "pub(super) fn replay_prepare("),
     "bitmapGet": (TYPES, "Bitmap", "pub fn get(&self, index: ValidatorIndex) -> bool"),
     "bitmapCount": (TYPES, "Bitmap", "pub fn count_ones(&self)"),
     "bitmapIndexOf": (TYPES, None, "pub(crate) fn index_of(position: usize)"),
@@ -312,6 +328,7 @@ _WIRING = {
     "nativePrepareSigner": (f"{NODE}/crypto.rs", None, "impl Signer for KeyPairSigner {"),
     "certifiedFor": (f"{CORE}/machine/proposal.rs", "Core", "pub(super) fn certified_results("),
     "admissionCheck": (f"{CORE}/prepare_admission.rs", "ExecutionAdmission", "pub fn check("),
+    "verifyPrepareVote": (f"{CORE}/safety.rs", "SafetyRecord", "fn verifies_prepare("),
     "verifyPrepareSignature": (f"{CORE}/safety.rs", "SafetyRecord", "pub fn prepare_signature_verifies("),
     "restoreRound": (RESTART, "Core", "pub(super) fn restore_round("),
     "laneCreation": (f"{NODE}/lanes/step.rs", None, "fn create("),
@@ -411,6 +428,9 @@ _ATTRIBUTES = {
 # Each match arm is a complete brace-delimited token group. The surrounding
 # pinned item fixes its outer match, evaluation order and reachability.
 _ARMS = {
+    "replayRound": ("messageIntake", "round => {"),
+    "replayRefusal": ("poll", "if self.custody.refused() != self.replay_refusals {"),
+    "replayWrite": ("poll", "if let Some((seq, mut write)) = self.persist.next(now) {"),
     "crashReplayResult": ("restartReplayWorker", "match self.prepare_with_origin(block, qc, CommitTelemetryOrigin::HistoricalReplay)? {"),
     "routeRestoreCandidate": ("installRestart", "if let Some(record) = recommit_candidate(&records, t) && (self.config(record.height).is_some() || !Self::record_has_round_certificates(record)) {"),
     "feedbackLoop": ("runLoop", "if let Some(event) = kernel.next_input(now) {"),
@@ -654,6 +674,7 @@ def sources(root: Path = ROOT):
     rules["voteFooter"] = record_vote[vote.start():record_vote.rindex("}")]
     rules["prepareSigner"] = items["defaultPrepare"]
     rules["admissionCheck"] = items["admissionCheck"]
+    rules["verifyPrepareVote"] = items["verifyPrepareVote"]
     rules["verifyPrepareSignature"] = items["verifyPrepareSignature"]
     rules["recordSnapshot"] = items["persist"]
     restore = items["restoreRound"]

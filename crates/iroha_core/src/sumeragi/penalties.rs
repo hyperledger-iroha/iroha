@@ -82,6 +82,12 @@ impl ValidatorLocator {
         let key = &self.registration_key.clone();
         #[cfg(not(all(test, sumeragi_core_mutation = "HC444")))]
         let key = &self.registration_key;
+        // Copying an inline key is invisible to allocation counters.
+        #[cfg(test)]
+        assert!(
+            std::ptr::eq(key, &self.registration_key),
+            "borrow the original locator key"
+        );
         world.public_lane_validators().get(key)
     }
 
@@ -95,24 +101,14 @@ impl ValidatorLocator {
         &self.registration_key.1
     }
 }
-/// Immutable flat lookup. Concrete keys/accounts cannot unwind during destruction;
-/// row destruction releases every account before the final nested-charge ledger.
+/// Immutable flat lookup. A row owns its inline account ID and a charged peer key.
 struct ValidatorMap {
     rows: ChargedBuffer<ValidatorLocator>,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Original account storage charges must outlive the retained validator map; custody tests inspect their exact allocation"
-        )
-    )]
-    account_charges: ChargedBuffer<AllocationCharge>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ValidatorMapDemand {
     rows: usize,
-    account_charges: usize,
     nested_bytes: usize,
 }
 
@@ -161,50 +157,27 @@ impl ValidatorMapDemand {
             }
             validator_tenure_contains_height(record, record.activation_height)
                 .wrap_err("retained public-lane validator tenure is non-canonical")?;
-            demand.add(record.peer_id.public_key(), &key.1)?;
+            demand.add(record.peer_id.public_key())?;
         }
         Ok(demand)
     }
 
-    fn add(
-        &mut self,
-        peer: &PublicKey,
-        account: &AccountId,
-    ) -> Result<(), EvidencePreparationError> {
+    fn add(&mut self, peer: &PublicKey) -> Result<(), EvidencePreparationError> {
         let overflow = || EvidencePreparationError::Admission(AllocationRefusal::DemandOverflow);
-        self.rows = self.rows.checked_add(1).ok_or_else(overflow)?;
-        self.nested_bytes = self
+        let rows = self.rows.checked_add(1).ok_or_else(overflow)?;
+        let nested_bytes = self
             .nested_bytes
             .checked_add(peer.retained_allocation_layout().size())
             .ok_or_else(overflow)?;
-        let mut failed = false;
-        account
-            .for_each_admission_clone_layout(|layout| {
-                if let (Some(bytes), Some(charges)) = (
-                    self.nested_bytes.checked_add(layout.size()),
-                    self.account_charges.checked_add(1),
-                ) {
-                    self.nested_bytes = bytes;
-                    self.account_charges = charges;
-                } else {
-                    failed = true;
-                }
-            })
-            .map_err(|_| EvidencePreparationError::Invariant)?;
-        if failed {
-            return Err(overflow());
-        }
+        *self = Self { rows, nested_bytes };
         Ok(())
     }
 
     fn retained_bytes(self) -> Result<usize, EvidencePreparationError> {
         let overflow = || EvidencePreparationError::Admission(AllocationRefusal::DemandOverflow);
         let rows = Layout::array::<ValidatorLocator>(self.rows).map_err(|_| overflow())?;
-        let ledger =
-            Layout::array::<AllocationCharge>(self.account_charges).map_err(|_| overflow())?;
         rows.size()
-            .checked_add(ledger.size())
-            .and_then(|bytes| bytes.checked_add(self.nested_bytes))
+            .checked_add(self.nested_bytes)
             .ok_or_else(overflow)
     }
 }
@@ -234,11 +207,6 @@ impl ValidatorMap {
         {
             return Err(EvidencePreparationError::Invariant.into());
         }
-        // Declare the ledger first: every partial row/account is destroyed before its
-        // charges on refusal or unwind. A completed map preserves that field order.
-        let mut account_charges =
-            ChargedBuffer::from_reservation(demand.account_charges, &mut reservation)
-                .map_err(validator_map_buffer_error)?;
         let mut rows = ChargedBuffer::from_reservation(demand.rows, &mut reservation)
             .map_err(validator_map_buffer_error)?;
         for (key, record) in view.world().public_lane_validators().iter() {
@@ -264,10 +232,9 @@ impl ValidatorMap {
                     },
                     _ => EvidencePreparationError::Invariant,
                 })?;
-            let validator = clone_locator_account(&key.1, &mut reservation, &mut account_charges)?;
             rows.try_push(ValidatorLocator {
                 peer_key,
-                registration_key: (key.0, validator),
+                registration_key: key.clone(),
                 activation_height: record.activation_height,
                 deactivation_height: record.deactivation_height,
                 root_authority: view.is_lane_active_for_authority(key.0)
@@ -275,10 +242,7 @@ impl ValidatorMap {
             })
             .map_err(|_| EvidencePreparationError::Invariant)?;
         }
-        if rows.as_slice().len() != demand.rows
-            || account_charges.as_slice().len() != demand.account_charges
-            || reservation.remaining_bytes() != 0
-        {
+        if rows.as_slice().len() != demand.rows || reservation.remaining_bytes() != 0 {
             return Err(EvidencePreparationError::Invariant.into());
         }
         // Tuple order is (lane, validator), the same order as the World key.
@@ -288,10 +252,7 @@ impl ValidatorMap {
                 .cmp(right.peer_key.get())
                 .then_with(|| left.registration_key.cmp(&right.registration_key))
         });
-        Ok(Self {
-            rows,
-            account_charges,
-        })
+        Ok(Self { rows })
     }
 
     fn get(&self, peer: &PublicKey) -> Option<&[ValidatorLocator]> {
@@ -307,30 +268,6 @@ fn validator_map_buffer_error(error: PrepaidBufferError) -> EvidencePreparationE
         PrepaidBufferError::Allocation(error) => error.into(),
         PrepaidBufferError::Reservation(_) => EvidencePreparationError::Invariant,
     }
-}
-
-fn clone_locator_account(
-    account: &AccountId,
-    reservation: &mut AllocationReservation,
-    charges: &mut ChargedBuffer<AllocationCharge>,
-) -> Result<AccountId, EvidencePreparationError> {
-    let mut failed = false;
-    account
-        .for_each_admission_clone_layout(|layout| {
-            if failed {
-                return;
-            }
-            match reservation.try_split(layout) {
-                Ok(charge) => failed = charges.try_push(charge).is_err(),
-                Err(_) => failed = true,
-            }
-        })
-        .map_err(|_| EvidencePreparationError::Invariant)?;
-    if failed {
-        return Err(EvidencePreparationError::Invariant);
-    }
-    norito::core::classify_decode_attempt(|| account.try_clone_for_admission())
-        .map_err(EvidencePreparationError::from_decode_attempt)
 }
 
 fn original_slashable_exposure<'a>(
@@ -534,8 +471,6 @@ impl<'a> PenaltyApplier<'a> {
             // SCCP-only derivation neither constructs nor consults a peer-key locator map.
             ValidatorMap {
                 rows: ChargedBuffer::new(0, budget).map_err(EvidencePreparationError::from)?,
-                account_charges: ChargedBuffer::new(0, budget)
-                    .map_err(EvidencePreparationError::from)?,
             }
         };
         for (key, record) in world.consensus_evidence().iter() {
@@ -2108,21 +2043,10 @@ mod tests {
             .cloned()
             .expect("accepted source share");
         let budget = state.stake_index_budget();
-        validator
-            .for_each_admission_clone_layout(|_| panic!("inline ID requested a nested charge"))
-            .expect("fixture validator has a canonical identity");
-        let backing = std::mem::size_of::<
-            crate::smartcontracts::isi::staking::PublicLaneStakeShareKey,
-        >() + std::mem::size_of::<(
-            LaneId,
-            AccountId,
-            std::ops::Range<usize>,
-            Quantity,
-            Quantity,
-            Quantity,
-            Option<Quantity>,
-        )>() + 4 * std::mem::size_of::<iroha_allocation::AllocationCharge>()
-            + 3 * std::mem::size_of::<usize>();
+        // One self-bonded share and group, with three single-word magnitudes
+        // and no pending unbonds, must fit the configured minimum exactly.
+        let backing =
+            iroha_config::parameters::defaults::nexus::storage::CONSENSUS_STAKE_INDEX_MIN_BYTES;
         let exact_held = budget
             .try_reserve_bytes(budget.limit_bytes() - backing)
             .expect("leave exact combined backing in original pool");
@@ -2640,8 +2564,14 @@ mod tests {
                 .unwrap();
         let demand = ValidatorMapDemand::from_world(&view).unwrap();
         assert_eq!(demand.rows, 1);
-        // The validator ID is inline. Only the peer key owns nested bytes.
-        assert_eq!(demand.account_charges, 0);
+        assert_eq!(
+            demand.nested_bytes,
+            original
+                .peer_id
+                .public_key()
+                .retained_allocation_layout()
+                .size()
+        );
         let required = demand.retained_bytes().unwrap();
         assert_eq!(
             required,
@@ -2953,36 +2883,35 @@ mod tests {
     }
 
     #[test]
-    fn validator_map_demand_detects_row_ledger_and_nested_overflow() {
+    fn validator_map_demand_detects_row_and_nested_overflow() {
         let peer = roster().remove(0);
-        let account = AccountId::new(peer.public_key().clone());
         for mut demand in [
             ValidatorMapDemand {
                 rows: usize::MAX,
-                ..ValidatorMapDemand::default()
+                nested_bytes: 0,
             },
             ValidatorMapDemand {
+                rows: 0,
                 nested_bytes: usize::MAX,
-                ..ValidatorMapDemand::default()
             },
         ] {
+            let before = demand;
             assert!(matches!(
-                demand.add(peer.public_key(), &account),
+                demand.add(peer.public_key()),
                 Err(EvidencePreparationError::Admission(
                     AllocationRefusal::DemandOverflow
                 ))
             ));
+            assert_eq!(demand, before);
         }
-        // A malformed ledger count overflows at layout admission. Adding an
-        // inline account does not increment the nested charge count.
         for demand in [
             ValidatorMapDemand {
                 rows: usize::MAX,
-                ..ValidatorMapDemand::default()
+                nested_bytes: 0,
             },
             ValidatorMapDemand {
-                account_charges: usize::MAX,
-                ..ValidatorMapDemand::default()
+                rows: 1,
+                nested_bytes: usize::MAX,
             },
         ] {
             assert!(matches!(
@@ -3325,7 +3254,6 @@ mod tests {
         let snapshot = PenaltyApplier::parent_snapshot(&view, 2, budget, stake_budget)
             .expect("the same original source retries after physical allocation is restored");
         assert!(snapshot.validator_map.rows.as_slice().is_empty());
-        assert!(snapshot.validator_map.account_charges.as_slice().is_empty());
         assert_eq!(snapshot.pending.as_slice().len(), 1);
         let retained = &snapshot.pending.as_slice()[0].0;
         assert_eq!(retained.0, due);

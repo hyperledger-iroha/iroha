@@ -705,8 +705,8 @@ fn openapi_operations_equal_the_enabled_catalog_projection() {
     ))]
     assert_eq!(
         expected.len(),
-        655,
-        "the supported full Torii documentation profile must contain all 655 cataloged operations"
+        658,
+        "unexpected catalog operation count for the full Torii documentation profile"
     );
     let spec = generate_spec();
     let paths = spec

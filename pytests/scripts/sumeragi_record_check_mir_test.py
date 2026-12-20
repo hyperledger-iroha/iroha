@@ -131,9 +131,12 @@ def test_semantic_mutations_change_the_program(gate, mir, header, before, after)
      "switchInt(move _31) -> [0: bb25, otherwise: bb25];"),
     (DECODE, "_36 = &((_24.2: safety::SafetyRecord).2: types::PublicKey);",
      "_36 = &((_24.2: safety::SafetyRecord).3: types::PublicKey);"),
-    # An unknown statement.
-    (CHECK, "_3 = {closure@crates/iroha_sumeragi/src/safety.rs:256:23: 256:41} { self: copy _1 };",
-     "_3 = {closure@crates/iroha_sumeragi/src/safety.rs:256:23: 256:41} { self: copy _1 };\n        _37 = Frobnicate(copy _1);"),
+    # An unknown statement before the signature read, independent of source line numbers.
+    (CHECK, "_6 = &((*_1).8: std::option::Option<types::signatures::IndividualWire>);",
+     "_37 = Frobnicate(copy _1);\n        _6 = &((*_1).8: std::option::Option<types::signatures::IndividualWire>);"),
+    # The earlier vote is read by the signature verifier, outside this MIR fragment.
+    (CHECK, "_6 = &((*_1).8: std::option::Option<types::signatures::IndividualWire>);",
+     "_6 = &((*_1).12: std::option::Option<(safety::RecordedVote, types::signatures::IndividualWire)>);"),
     # An unknown call.
     (SAFETY + r"check_consistency::\{closure#4\}::\{closure#0\}\(", "<Hash32 as PartialEq>::eq", "<Hash32 as PartialEq>::ne"),
     # An unknown terminator.

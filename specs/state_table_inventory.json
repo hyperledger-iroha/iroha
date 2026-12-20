@@ -19,7 +19,7 @@
     "table_catalog_readers": 247,
     "commitments": 40,
     "application_accumulators": 6,
-    "classified_domain_literals": 1397,
+    "classified_domain_literals": 1400,
     "construction_users": 58,
     "state_hash_functions": 286,
     "protocol_carriers": 12,
@@ -770,6 +770,7 @@
       {"literal":"iroha.kagemusha.native-fee-result.v1","owner":"use:name","sources":{"crates/iroha_core/src/sumeragi/test_chain/kagemusha_setup/funding/settlement/fee.rs":1}},
       {"literal":"iroha.kagemusha.native-load-target.v1","owner":"use:test","sources":{"crates/iroha_core/src/sumeragi/test_chain/kagemusha_setup/funding.rs":1}},
       {"literal":"iroha.kagemusha.native-online-charge-result.v1","owner":"use:name","sources":{"crates/iroha_core/src/sumeragi/test_chain/kagemusha_setup/funding/settlement/online_charge.rs":2}},
+      {"literal":"iroha.kagemusha.redemption.v1","owner":"use:name","sources":{"crates/iroha_core/src/runtime/catalog/additions.rs":1}},
       {"literal":"iroha.kagemusha.spartan.Activate.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/kagemusha_wallet/spartan.rs":1}},
       {"literal":"iroha.kagemusha.spartan.InstallPrograms.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/kagemusha_wallet/spartan.rs":1}},
       {"literal":"iroha.kagemusha.spartan.Unload.v1","owner":"use:name","sources":{"crates/iroha_data_model/src/isi/kagemusha_wallet/spartan.rs":1}},
@@ -1262,6 +1263,8 @@
       {"literal":"iroha:kagemusha:pre-key-originals:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/kagemusha/kagemusha_enrollment_permit_v1.rs":1}},
       {"literal":"iroha:kagemusha:pre-key-permit:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/kagemusha/kagemusha_enrollment_permit_v1.rs":1}},
       {"literal":"iroha:kagemusha:pre-key-scope:v1\\0","owner":"use:record","sources":{"crates/iroha_data_model/src/kagemusha/kagemusha_enrollment_permit_v1.rs":1}},
+      {"literal":"iroha:kagemusha:redemption-attribution:v1\\0","owner":"use:record","sources":{"crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs":1}},
+      {"literal":"iroha:kagemusha:redemption-count:v1\\0","owner":"use:seed","sources":{"crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs":1}},
       {"literal":"iroha:kagemusha:reserve-asset:v1\\0","owner":"use:seed","sources":{"crates/iroha_core/src/kagemusha_wallet_v1/storage.rs":2}},
       {"literal":"iroha:kagemusha:reserve-definition:v1\\0","owner":"use:seed","sources":{"crates/iroha_core/src/kagemusha_wallet_v1/storage.rs":1}},
       {"literal":"iroha:kagemusha:wallet:suffix-unload:v1:","owner":"use:record","sources":{"crates/iroha_data_model/src/kagemusha/kagemusha_wallet_suffix_unload_v1.rs":1}},
@@ -1963,7 +1966,8 @@
       {"use":"record","reason":"Role prefix of the SHA-256 digests of one KAGEMUSHA suffix Unload record; the active ledger does not admit suffix Unload.","literals":[
         "iroha:kagemusha:wallet:suffix-unload:v1:"
       ]},
-      {"use":"name","reason":"KAGEMUSHA Spartan module name, instruction wire IDs and Norito payload schema names for verifier installation, activation and Unload.","literals":[
+      {"use":"name","reason":"KAGEMUSHA ordinary redemption and Spartan module names, instruction wire IDs and Norito payload schema names for verifier installation, activation and Unload.","literals":[
+        "iroha.kagemusha.redemption.v1",
         "iroha.kagemusha.spartan.Activate.v1",
         "iroha.kagemusha.spartan.InstallPrograms.v1",
         "iroha.kagemusha.spartan.Unload.v1",
@@ -2351,6 +2355,12 @@
         "iroha.kagemusha.hundred-payers-merchant.v1",
         "iroha.kagemusha.native-load-target.v1",
         "kagemusha-native-monetary-acceptance-v1"
+      ]},
+      {"use":"record","reason":"The redemption attribution digest binds one canonical payout to its scheme, asset and scoped reserve. The World ledger authenticates the row.","literals":[
+        "iroha:kagemusha:redemption-attribution:v1\\0"
+      ]},
+      {"use":"seed","reason":"The redemption count namespace addresses a single root-local ledger row. Its value is independent of the row contents.","literals":[
+        "iroha:kagemusha:redemption-count:v1\\0"
       ]},
       {"use":"seed","reason":"KAGEMUSHA ledger lookup identifiers: a fixed custody-index key, receipt-indexed ordinary Load event paths, and derived reserve-asset and reserve-definition keys. They address exact identities in the committed ledger; they neither commit State contents nor establish finality, signing authority or completion","literals":[
         "iroha:kagemusha:ledger-custody-index:v1\\0",

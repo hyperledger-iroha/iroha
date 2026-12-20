@@ -4306,11 +4306,13 @@ mod tests {
             2,
         );
         let multisig = AccountId::new_multisig(policy.clone());
+        let unrevealed = iroha_test_samples::CARPENTER_ID.clone();
         let mut world = World::with(
             [],
             [
                 Account::new(ALICE_ID.clone()).build(&ALICE_ID),
                 Account::new(multisig.clone()).build(&ALICE_ID),
+                Account::new(unrevealed.clone()).build(&ALICE_ID),
             ],
             [],
         );
@@ -4337,14 +4339,15 @@ mod tests {
                 .expect("multisig record"),
             AccountController::Multisig(policy)
         );
-        // No record: an ID that never registered or signed. Nothing is
-        // derived from the ID or defaulted.
-        assert_eq!(
-            FindAccountController::new(BOB_ID.clone())
-                .execute(&view)
-                .expect_err("no record"),
-            Error::Find(FindError::AccountController(BOB_ID.clone()))
-        );
+        // Neither an unseen ID nor a registered bare account has a record.
+        for id in [BOB_ID.clone(), unrevealed.clone()] {
+            assert_eq!(
+                FindAccountController::new(id.clone())
+                    .execute(&view)
+                    .expect_err("no record"),
+                Error::Find(FindError::AccountController(id))
+            );
+        }
         // The boxed query routes to the same handler and output variant.
         let boxed =
             SingularQueryBox::FindAccountController(FindAccountController::new(ALICE_ID.clone()));
@@ -4360,15 +4363,16 @@ mod tests {
             .expect("the record is a proven-bounded source"),
             bounded_bare_encoded_len(record, u64::MAX).expect("record length"),
         );
-        let absent =
-            SingularQueryBox::FindAccountController(FindAccountController::new(BOB_ID.clone()));
-        assert_eq!(
-            ordinary_memory::preflight_server_singular_source_materialization(
-                &absent, &view, budget, false,
-            )
-            .expect("an absent record charges nothing"),
-            0,
-        );
+        for id in [BOB_ID.clone(), unrevealed] {
+            let absent = SingularQueryBox::FindAccountController(FindAccountController::new(id));
+            assert_eq!(
+                ordinary_memory::preflight_server_singular_source_materialization(
+                    &absent, &view, budget, false,
+                )
+                .expect("an absent record charges nothing"),
+                0,
+            );
+        }
     }
     /// No policy record is longer than its policy bound
     /// (`MULTISIG_POLICY_MAX_ENCODED_BYTES_V1`, open item 45), which keeps

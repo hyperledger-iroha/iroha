@@ -8,7 +8,6 @@ mod air;
 mod ledger;
 pub use ledger::*;
 mod stark;
-#[cfg(test)]
 pub(in crate::privacy_engines) use stark::protocol as private_swap_stark_protocol_v1;
 pub use stark::{
     private_swap_proof_wire_bound_v1, private_swap_statement_digest_v1,

@@ -124,12 +124,7 @@ pub(super) fn rehearse() {
     let home = crate::sns::dataspace_id_for_sns_alias(ALIAS).unwrap();
     let child_config = daemon::child_configuration(parent.network_id(), home);
     let mut child = CertifiedTestChain::start(child_config).unwrap();
-    activate_keyed(&mut parent, activate_parent);
-    activate_keyed(&mut child, activate_child);
-    let parent_change = retirement_change(&parent, &aliases);
-    let child_change = retirement_change(&child, &aliases);
-    activate_parent(&mut parent, parent_change);
-    activate_child(&mut child, child_change);
+    activate_retirement_roots(&mut parent, &mut child, &aliases);
     for name in ["parent", "child"] {
         fs::create_dir_all(directory.join(name).join("snapshots")).unwrap();
         fs::create_dir(directory.join(name).join("kura")).unwrap();

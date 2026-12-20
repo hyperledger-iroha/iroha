@@ -3685,11 +3685,11 @@ pub mod nexus {
         pub const CONSENSUS_EVIDENCE_PREPARATION_BYTES: usize = CONSENSUS_EVIDENCE_ONE_PLAN_BYTES
             * CONSENSUS_EVIDENCE_PREPARATION_CONCURRENT_PLANS
             + 9 * 1024 * 1024;
-        /// Capacity floor for one public-lane stake-share key, one validator
-        /// group, four aggregate charge descriptors, three nonzero magnitudes
-        /// and fixed headroom of three 33-byte slots with descriptors.
-        /// Account identifiers are inline in the key and group. Core charges
-        /// those tuples and the actual magnitude layouts against the pool.
+        /// Minimum pool for one self-bonded share and its validator group.
+        /// The three account commitments are inline in these two tuple layouts.
+        /// Each of the four aggregate quantities needs a charge descriptor.
+        /// A unit self-bond has three single-word magnitudes (bonded, self and
+        /// exposure). Its zero pending amount needs no magnitude allocation.
         pub const CONSENSUS_STAKE_INDEX_MIN_BYTES: usize = core::mem::size_of::<(
             iroha_model_base::topology::LaneId,
             iroha_data_model::account::AccountId,
@@ -3702,10 +3702,8 @@ pub mod nexus {
             iroha_primitives::numeric::Quantity,
             iroha_primitives::numeric::Quantity,
             Option<iroha_primitives::numeric::Quantity>,
-        )>() + 3
-            * (1 + 32 + core::mem::size_of::<iroha_allocation::AllocationCharge>())
-            + 4 * core::mem::size_of::<iroha_allocation::AllocationCharge>()
-            + 3 * core::mem::size_of::<usize>();
+        )>() + 3 * core::mem::size_of::<usize>()
+            + 4 * core::mem::size_of::<iroha_allocation::AllocationCharge>();
         /// Finite process-local pool for stake-index backings, keys and aggregate magnitudes.
         pub const CONSENSUS_STAKE_INDEX_BYTES: usize = 64 * 1024 * 1024;
         /// Budget share for Kura block storage (basis points).

@@ -93,6 +93,19 @@ use iroha_service_model::soranet::AnonymityPolicy;
 use norito::json::{self, JsonDeserialize, JsonSerialize};
 use sorafs_manifest::alias_cache::AliasCachePolicy;
 use url::Url;
+
+/// Allocate a fixed-size stream chunk and propagate the original capacity error.
+fn zeroed_stream_buffer() -> Result<Vec<u8>> {
+    try_zeroed_buffer(64 * 1024)
+}
+
+fn try_zeroed_buffer(length: usize) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(length)?;
+    buffer.resize(length, 0);
+    Ok(buffer)
+}
+
 fn compiled_build_identity() -> core::result::Result<
     iroha_core::release_identity::BuildIdentity,
     iroha_core::release_identity::BuildIdentityError,

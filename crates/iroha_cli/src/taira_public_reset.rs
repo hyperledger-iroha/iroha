@@ -3979,7 +3979,7 @@ fn validate_fixed_executable(_path: &Path, _label: &str) -> Result<()> {
 
 fn sha256_reader(file: &mut File, path: &Path) -> Result<String> {
     let mut digest = Sha256::new();
-    let mut buffer = vec![0_u8; 64 * 1024].into_boxed_slice();
+    let mut buffer = crate::zeroed_stream_buffer()?;
     loop {
         let read = file
             .read(&mut buffer)

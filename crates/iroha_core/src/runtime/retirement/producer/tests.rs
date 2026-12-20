@@ -180,13 +180,12 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
     std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
         .spawn(|| {
-            let mut world = World::new();
+            let world = World::new();
             crate::runtime::activate_additions_for_testing(
                 &world,
                 additions::RUNTIME_LIFECYCLE.module,
             )
             .unwrap();
-            crate::runtime::keyed_state::install_for_test(&mut world);
             let old = world.view().runtime_selection().bindings[0].implementation;
             let mut config = TestChainConfig::new(world, 1_000);
             config.clock_bootstrap_in_genesis = true;
@@ -366,7 +365,15 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 Some(3),
                 "the successful governed Disable/Deactivate survives removal of its restriction"
             );
-            log(&mut chain); // H4: disabled metadata must stop advancing the old code high water.
+            // Upstream approval was installed on the World-only predecessor.
+            // Adopt keyed State through both governed steps before certifying
+            // the floor. Neither adoption may renew use of the retired code.
+            crate::runtime::keyed_state::activate_for_test(&mut chain);
+            assert!(crate::runtime::keyed_state::selected(
+                chain.state().world_view().runtime_selection()
+            ));
+            log(&mut chain);
+            let floor_height = chain.height();
             assert_eq!(
                 chain
                     .state()
@@ -391,10 +398,10 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 ),
                 "an identity exclusion still waits for an effective startup floor"
             );
-            let floor_block = chain.committed(4);
+            let floor_block = chain.committed(floor_height);
             let floor = StartupFloorV1 {
                 network: chain.network_id(),
-                height: 4,
+                height: floor_height,
                 block_hash: *floor_block.block_hash().as_ref(),
                 committed_ms: floor_block.block_time_ms(),
             };
@@ -696,12 +703,15 @@ fn governed_retirement_records_last_use_effective_floor_original_proof_and_perma
                 .is_err()
             );
             drop(view);
-            // Authenticated restore cannot erase a member of the conservative census.
-            chain.setup_world_at(20_000, |tx| {
-                tx.world.runtime_retirements.remove(old);
-            });
+            // Test a missing census member on a disposable restore candidate.
+            // No fixture edit can republish the already certified keyed tip.
+            {
+                let mut incomplete = chain.state().world.block();
+                incomplete.runtime_retirements.remove(old);
+                assert!(validate_root(&incomplete, first.receipt.root, chain.height()).is_err());
+            }
             let view = chain.state().view();
-            assert!(validate_root(view.world(), first.receipt.root, chain.height()).is_err());
+            validate_root(view.world(), first.receipt.root, chain.height()).unwrap();
         })
         .unwrap()
         .join()

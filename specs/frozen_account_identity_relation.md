@@ -55,10 +55,9 @@ Local work/pool/row/payload refusal leaves the same original block available for
 retry. Last snapshot owner refunds retained charges after final backing retirement.
 Later target publication cannot refresh any original; Replace keeps rewound images.
 
-This scoped adapter advances the closed 217-output catalog to 192 native callbacks,
-six completed checked outputs and 19 explicit missing adapters. These are encoder
-coverage counts only. It returns no complete State root, joint predecessor
-coherence, private disclosure, execution anchor, finality or release qualification.
+The frozen adapter checks `world.accounts`. It returns no complete State root,
+joint predecessor coherence, private disclosure, execution anchor, finality or
+release qualification.
 Existing paired schema-name/selection/serializer scratch funding remains open.
 TODO: join every remaining checked output, canonical cell/frontier and authenticated
 history with all original owners/modes/predecessors in the sole StatePublication

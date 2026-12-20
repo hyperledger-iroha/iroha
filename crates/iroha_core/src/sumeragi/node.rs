@@ -1818,7 +1818,7 @@ mod tests {
     };
     use iroha_data_model::{
         isi::Log,
-        transaction::{FeePaymentIntent, TransactionEntrypoint},
+        transaction::{FeeChargeKind, FeePaymentIntent, TransactionEntrypoint},
     };
     use iroha_genesis::{GenesisBuilder, GenesisTopologyEntry};
     use iroha_model_base::{chain::ChainId, peer::PeerId};
@@ -2616,7 +2616,7 @@ mod tests {
                 .quote
                 .charges
                 .iter()
-                .any(|charge| !charge.max_bound.is_zero()),
+                .any(|charge| charge.kind == FeeChargeKind::Nexus && !charge.max_bound.is_zero()),
             "ordinary fixture input must pay its positive committed fee"
         );
         drop(view);

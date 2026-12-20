@@ -684,18 +684,11 @@ fn a_stale_opening_never_shortens_voting() {
 
 #[test]
 fn public_taira_casting_window_uses_committed_time_and_keeps_quorum() {
-    use iroha_data_model::{
-        governance::{
-            anonymous_ballot::FrozenParliamentAttemptPolicyV1,
-            types::{ParliamentBody, RiskTierV1},
-        },
-        parameter::{ParliamentBallotParametersV1, ParliamentLifecycleParametersV1},
+    use iroha_data_model::parameter::{
+        ParliamentBallotParametersV1, ParliamentLifecycleParametersV1,
     };
 
-    let parameters: ParliamentBallotParametersV1 = norito::json::from_str(include_str!(
-        "../../../../configs/soranexus/taira/parliament_ballot_v1.json"
-    ))
-    .expect("decode the public Taira ballot parameters");
+    let (lifecycle, parameters, retained_policy) = crate::test_support::retained_window_policy();
     let genesis: norito::json::Value = norito::json::from_str(include_str!(
         "../../../../configs/soranexus/taira/genesis.template.json"
     ))
@@ -724,10 +717,6 @@ fn public_taira_casting_window_uses_committed_time_and_keeps_quorum() {
             .clone(),
     )
     .expect("bootstrap ballot policy");
-    let lifecycle: ParliamentLifecycleParametersV1 = norito::json::from_str(include_str!(
-        "../../../../configs/soranexus/taira/parliament_lifecycle_v1.json"
-    ))
-    .expect("retained-chain lifecycle policy");
     assert_eq!(
         custom.get("parliament_lifecycle_v1").unwrap(),
         &norito::json::to_value(
@@ -782,20 +771,10 @@ fn public_taira_casting_window_uses_committed_time_and_keeps_quorum() {
     );
     assert_eq!(bootstrap.vote_notice_ms, parameters.vote_notice_ms);
     assert_eq!(bootstrap.casting_window_ms, parameters.casting_window_ms);
-    let frozen = FrozenParliamentAttemptPolicyV1::freeze_v1(
-        &crate::test_support::pipeline(),
-        &lifecycle,
-        Some(&parameters),
-        1_000,
-        3_600,
-    )
-    .expect("freeze the retained public Taira policy at admission");
     let seal = ledger().seal(&seated()).unwrap();
     let mut facts = seal_facts(&seal);
     let default_rule = facts.policy.decision_rule;
-    facts.policy = frozen
-        .ballot_policy(RiskTierV1::Standard, ParliamentBody::PolicyJury)
-        .unwrap();
+    facts.policy = retained_policy;
     assert_eq!(facts.policy.decision_rule, default_rule);
     let mut board = BallotBoardV1::sealed(&seal, facts).unwrap();
     let opening_ms = SEALED_MS + 60_000;
@@ -821,7 +800,7 @@ fn public_taira_casting_window_uses_committed_time_and_keeps_quorum() {
     // if the proposal or credential fixture changes again.
     let target = crate::stamp::StampTargetV1::for_ballot(&authorization, board.context().context())
         .expect("retained-policy stamp target");
-    let nonce = crate::test_support::offset_nonce(800_361_965);
+    let nonce = crate::test_support::RETAINED_WINDOW_NONCE;
     assert!(
         target
             .accepts(&iroha_data_model::governance::anonymous_ballot::AdmissionNonceV1::new(nonce)),

@@ -17,7 +17,6 @@ use std::{
 use eyre::{Result, ensure, eyre};
 use integration_tests::{sandbox, sync::get_status_with_retry_at_least};
 use iroha::{
-    client::sccp::SccpFinalityAt,
     crypto::{
         Algorithm, KeyPair,
         bls::consensus::{ConsensusDigest, aggregate, sign},
@@ -227,6 +226,10 @@ fn four_validators_publish_native_sccp_finality_and_refuse_unqualified_launch() 
         let mut exported = None;
         for peer in network.peers() {
             let client = peer.client();
+            // The Kura height used by ensure_blocks can precede publication of
+            // the peer's State view. Wait for that view before requesting the
+            // certificate. A rejected finality request is still a test failure.
+            get_status_with_retry_at_least(&client, after)?;
             let capabilities = read_capabilities(&client)?;
             ensure!(capabilities.network_id == *epoch.network_id.as_bytes());
             ensure!(capabilities.consensus_instance == instance);
@@ -270,7 +273,7 @@ fn four_validators_publish_native_sccp_finality_and_refuse_unqualified_launch() 
                 generation.members.len() == 4 && generation.members.iter().all(Option::is_some)
             );
             ensure!(generation.liable && generation.start_height == 1);
-            let certificate = read_certificate(&client, NonZeroU64::new(after).unwrap())?;
+            let certificate = native_read::finality(&client, NonZeroU64::new(after).unwrap())?;
             ensure!(certificate.committee == keys);
             let verified = verify_certificate(
                 &instance,
@@ -406,15 +409,6 @@ fn read_generation(client: &iroha::blocking::Client, generation: u64) -> Result<
 
 // Only the canonical State-busy refusal can precede the successful read.
 // Keep the peer, original height and one HTTP deadline fixed across retries.
-fn read_certificate(
-    client: &iroha::blocking::Client,
-    height: NonZeroU64,
-) -> Result<SccpCertificateV1> {
-    native_read::read(client, routes::FINALITY, |bounded| {
-        bounded.sccp().finality(SccpFinalityAt::Height(height))
-    })
-}
-
 fn agreed_certificate(
     network: &Network,
     instance: &[u8; 32],
@@ -428,10 +422,10 @@ fn agreed_certificate(
     for peer in network.peers() {
         let client = peer.client();
         // A CommitQC and Kura's durable hash journal can precede State publication.
-        // Fence the exact peer's applied view before its one original certificate read.
+        // Fence that peer's applied view before requesting its exact certificate.
         get_status_with_retry_at_least(&client, height)?;
         let at = NonZeroU64::new(height).ok_or_else(|| eyre!("zero certificate height"))?;
-        let certificate = read_certificate(&client, at).map_err(|error| {
+        let certificate = native_read::finality(&client, at).map_err(|error| {
             error.wrap_err(format!(
                 "peer {} certificate height {height}",
                 peer.mnemonic()
@@ -914,7 +908,7 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
             .collect::<Vec<_>>();
         runtime.block_on(network.ensure_blocks(anchor_height))?;
         get_status_with_retry_at_least(&client, 4_097)?;
-        let seal = read_certificate(&client, NonZeroU64::new(4_097).unwrap())?;
+        let seal = native_read::finality(&client, NonZeroU64::new(4_097).unwrap())?;
         let seal_header = SccpFinalityHeaderV1::parse(&seal.header)?;
         let anchor_seal_certificate = agreed_certificate(
             &network,
@@ -928,11 +922,26 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
         // adversarial evidence submitted through the ordinary native ingress;
         // no consensus process, state record or protocol clock is changed.
         let client = network.peers()[0].client();
-        let anchor = native_read::read(&client, routes::EVIDENCE_ANCHOR, |bounded| {
-            bounded
-                .sccp()
-                .anchor_witness(NonZeroU64::new(normal_height).unwrap())
-        })?;
+        let requested =
+            NonZeroU64::new(normal_height).ok_or_else(|| eyre!("zero anchor height"))?;
+        // Distinguish the initial read from the independent agreement pass,
+        // including its repeat on peer zero. Every read keeps its original budget.
+        let read_anchor = |source: &iroha::blocking::Client, peer_index: usize, phase: &str| {
+            let started = Instant::now();
+            let mut attempts = 0_u32;
+            native_read::read(source, routes::EVIDENCE_ANCHOR, |bounded| {
+                attempts += 1;
+                bounded.sccp().anchor_witness(requested)
+            })
+            .map_err(|error| {
+                error.wrap_err(format!(
+                    "anchor {phase} peer_index={peer_index} height={requested} attempts={attempts} elapsed_ms={} http_budget_ms={}",
+                    started.elapsed().as_millis(),
+                    source.client().torii_request_timeout().as_millis(),
+                ))
+            })
+        };
+        let anchor = read_anchor(&client, 0, "initial")?;
         ensure!(anchor.height == normal_height && anchor.chunk == 0 && anchor.witness.is_some());
         let witness = anchor
             .witness
@@ -945,13 +954,10 @@ fn four_validators_rotate_after_real_idle_heartbeat_and_apply_prior_generation_f
             &keys,
         )?;
         ensure!(witness.core_hash == authentic.qc.block_hash && witness.result == authentic.result);
-        for peer in network.peers() {
+        for (index, peer) in network.peers().iter().enumerate() {
             ensure!(
-                native_read::read(&peer.client(), routes::EVIDENCE_ANCHOR, |bounded| {
-                    bounded
-                        .sccp()
-                        .anchor_witness(NonZeroU64::new(normal_height).unwrap())
-                })? == anchor
+                read_anchor(&peer.client(), index, "agreement")? == anchor,
+                "anchor witness differs at peer_index={index} height={requested}"
             );
         }
         let stake_before = client

@@ -70,7 +70,7 @@ use iroha_data_model::{
         PublicLanePreparationRequestV1, PublicLanePrepareRegistrationV1, PublicLanePreparedPlanV1,
     },
     parameter::{
-        Parameters,
+        Parameters, SumeragiParameter,
         system::{ConsensusMode, SumeragiNposParameters, SumeragiParameters},
     },
     prelude::*,
@@ -1589,6 +1589,86 @@ impl AvailabilitySchedule for RetainedLaneSchedule {
     }
 }
 
+// Retain the same original while Core reopens the canonical path to verify the
+// signed availability rows and certificate. Only the original frame is evidence.
+struct RetainedLaneFrame {
+    source: iroha_fs::RetainedFile,
+    snapshot: iroha_fs::FileSnapshot,
+    bytes: Vec<u8>,
+}
+
+impl RetainedLaneFrame {
+    fn read(path: &Path, total: &mut u64) -> Result<Self> {
+        let source = iroha_fs::RetainedFile::open_regular(path)
+            .wrap_err("native lane frame is not a bounded regular file")?;
+        let snapshot = source.snapshot()?;
+        let length = source.file().metadata()?.len();
+        ensure!(
+            length <= MAX_EVIDENCE_BYTES,
+            "native lane frame is not a bounded regular file"
+        );
+        let next = total
+            .checked_add(length)
+            .ok_or_else(|| eyre!("native lane evidence size overflow"))?;
+        ensure!(
+            next <= MAX_EVIDENCE_BYTES,
+            "native lane evidence exceeds fixture budget"
+        );
+        let length = usize::try_from(length)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length)?;
+        bytes.resize(length, 0);
+        iroha_fs::read_exact_at(source.file(), &mut bytes, 0)?;
+        ensure!(
+            source.snapshot()? == snapshot,
+            "native lane frame changed during read-only inspection"
+        );
+        *total = next;
+        Ok(Self {
+            source,
+            snapshot,
+            bytes,
+        })
+    }
+
+    fn finish(self, path: &Path) -> Result<Vec<u8>> {
+        ensure!(
+            iroha_fs::read_regular(path, self.bytes.len())?.as_slice() == self.bytes
+                && self.source.snapshot()? == self.snapshot,
+            "native lane frame changed during read-only inspection"
+        );
+        Ok(self.bytes)
+    }
+}
+
+#[test]
+fn retained_lane_frame_requires_the_bounded_original() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory
+        .path()
+        .canonicalize()?
+        .join("00000000000000000001.frame");
+    let mut total = MAX_EVIDENCE_BYTES - 3;
+    assert!(RetainedLaneFrame::read(&path, &mut total).is_err());
+    assert!(!path.exists());
+    fs::write(&path, b"abc")?;
+    assert_eq!(
+        RetainedLaneFrame::read(&path, &mut total)?.finish(&path)?,
+        b"abc"
+    );
+    assert_eq!(total, MAX_EVIDENCE_BYTES);
+    assert!(RetainedLaneFrame::read(&path, &mut total).is_err());
+    assert_eq!(total, MAX_EVIDENCE_BYTES);
+    #[cfg(unix)]
+    {
+        let original = RetainedLaneFrame::read(&path, &mut 0)?;
+        fs::rename(&path, path.with_extension("moved"))?;
+        fs::write(&path, b"abc")?;
+        assert!(original.finish(&path).is_err());
+    }
+    Ok(())
+}
+
 fn inspect_certified_bpng_lane_evidence(
     store_root: &Path,
     network_id: NetworkId,
@@ -1650,19 +1730,7 @@ fn inspect_certified_bpng_lane_evidence(
     );
     for height in 1..=record.merged.height {
         let path = directory.join(format!("{height:020}.frame"));
-        let metadata = fs::symlink_metadata(&path)?;
-        ensure!(
-            metadata.is_file() && metadata.len() <= MAX_EVIDENCE_BYTES,
-            "native lane frame is not a bounded regular file"
-        );
-        total = total
-            .checked_add(metadata.len())
-            .ok_or_else(|| eyre!("native lane evidence size overflow"))?;
-        ensure!(
-            total <= MAX_EVIDENCE_BYTES,
-            "native lane evidence exceeds fixture budget"
-        );
-        let bytes = fs::read(&path)?;
+        let frame = RetainedLaneFrame::read(&path, &mut total)?;
         let (body, certificate) = LaneFrameRead::open(
             &path,
             height,
@@ -1736,11 +1804,7 @@ fn inspect_certified_bpng_lane_evidence(
             block_hash: certificate.block_hash.0,
             result: certificate.result.0,
         };
-        ensure!(
-            fs::read(&path)? == bytes,
-            "native lane frame changed during read-only inspection"
-        );
-        artifacts.push(bytes);
+        artifacts.push(frame.finish(&path)?);
         statements.push((certificate.block_hash, certificate.result));
     }
     ensure!(
@@ -1754,23 +1818,16 @@ fn inspect_certified_bpng_lane_evidence(
 }
 
 fn inspection_fingerprint(blocks_dir: &Path) -> Result<BTreeMap<PathBuf, (u64, Hash)>> {
-    let paths = ["blocks.data", "blocks.index", "blocks.hashes"]
-        .map(PathBuf::from)
-        .to_vec();
     let mut fingerprint = BTreeMap::new();
     let mut total = 0_u64;
-    for relative in paths {
-        let path = blocks_dir.join(&relative);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    && relative.components().count() == 2 =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
+    for relative in [
+        "blocks.data",
+        "blocks.index",
+        "blocks.hashes",
+        "blocks.count.norito",
+    ] {
+        let path = blocks_dir.join(relative);
+        let metadata = fs::symlink_metadata(&path)?;
         ensure!(
             metadata.is_file(),
             "inspection evidence must be a regular file"
@@ -1782,20 +1839,53 @@ fn inspection_fingerprint(blocks_dir: &Path) -> Result<BTreeMap<PathBuf, (u64, H
             total <= MAX_EVIDENCE_BYTES,
             "inspection evidence exceeds fixture budget"
         );
-        fingerprint.insert(relative, (metadata.len(), Hash::new(fs::read(path)?)));
+        let bytes = iroha_fs::read_regular(&path, usize::try_from(metadata.len())?)?;
+        ensure!(
+            u64::try_from(bytes.len())? == metadata.len(),
+            "inspection evidence size changed while reading"
+        );
+        fingerprint.insert(
+            PathBuf::from(relative),
+            (metadata.len(), Hash::new(bytes.as_slice())),
+        );
     }
     Ok(fingerprint)
 }
 
-fn read_retained_prefix(blocks_dir: &Path, prefix: u64) -> Result<RetainedHistory> {
+#[test]
+fn retained_fingerprint_binds_published_marker() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let mut store = BlockStore::new(&root);
+    store.create_files_if_they_do_not_exist()?;
+    drop(store);
+    let marker = root.join("blocks.count.norito");
+    let before = inspection_fingerprint(&root)?;
+    let mut bytes = fs::read(&marker)?;
+    bytes[0] ^= 1;
+    fs::write(&marker, bytes)?;
+    assert_ne!(inspection_fingerprint(&root)?, before);
+    fs::remove_file(&marker)?;
+    assert!(inspection_fingerprint(&root).is_err());
+    assert!(!marker.exists());
+    Ok(())
+}
+
+fn read_retained_prefix(kura: &Kura, prefix: u64) -> Result<RetainedHistory> {
     ensure!(
         (1..=MAX_RETAINED_HEIGHT).contains(&prefix),
         "retained prefix exceeds fixture bound"
     );
-    let mut store = BlockStore::open_read_only(blocks_dir)?;
+    let mut store = BlockStore::open_read_only(Kura::canonical_storage_path(&kura.store_root()))?;
     let mut blocks = Vec::new();
     let mut total = 0_u64;
     for height in 1..=prefix {
+        // Fast startup checks the published tip. Bind each earlier carrier to
+        // its own durable slot before using it as authority for a lane frame.
+        let slot = NonZeroUsize::try_from(usize::try_from(height)?)?;
+        let durable = kura
+            .get_durable_block_hash(slot)
+            .ok_or_else(|| eyre!("missing durable block hash at {height}"))?;
         let mut index = [BlockIndex::default()];
         store.read_block_indices(height - 1, &mut index)?;
         ensure!(
@@ -1810,9 +1900,14 @@ fn read_retained_prefix(blocks_dir: &Path, prefix: u64) -> Result<RetainedHistor
             "retained evidence exceeds fixture budget"
         );
         let wire = store.block_bytes(index[0].start, index[0].length)?.to_vec();
+        let block = decode_framed_signed_block(&wire)?;
         ensure!(
-            decode_framed_signed_block(&wire)?.header().height().get() == height,
+            block.header().height().get() == height,
             "stored block height mismatch"
+        );
+        ensure!(
+            block.hash() == durable,
+            "durable block hash mismatch at {height}"
         );
         blocks.push(wire);
     }
@@ -1905,32 +2000,13 @@ fn authenticate_retained_history(
     Ok(())
 }
 
-fn inspect_stopped_peer(
-    peer: &NetworkPeer,
-    prefix: Option<u64>,
-    genesis: &GenesisBlock,
-    chain_id: &ChainId,
-    original_voters: &BTreeMap<PeerId, Vec<u8>>,
-    expected_bpng_incarnation: Option<[u8; 32]>,
-    expected_bpng_validators: &[PeerId],
-) -> Result<StoppedEvidence> {
-    let catalog = LaneCatalog::default();
-    let lanes = ActualLaneConfig::from_catalog(&catalog);
-    let blocks_dir = Kura::canonical_storage_path(&peer.kura_store_dir());
-    let indexed_count = BlockStore::open_read_only(&blocks_dir)?.read_index_count()?;
-    ensure!(
-        (1..=MAX_RETAINED_HEIGHT).contains(&indexed_count),
-        "missing/oversized stopped Kura history"
-    );
-    // Physical journal length may contain an unpublished suffix. Preserve it
-    // without treating it as committed.
-    let fingerprint = inspection_fingerprint(&blocks_dir)?;
+fn inspection_config(store_root: PathBuf) -> KuraConfig {
     // Inspection ONLY. Fast opens existing journals without repair or writes;
     // its existing store-root lock is O_RDWR/create(false), never initialized.
     // The actual daemon always replays in Strict with snapshots disabled.
-    let config = KuraConfig {
+    KuraConfig {
         init_mode: iroha_config::kura::InitMode::Fast,
-        store_dir: WithOrigin::inline(peer.kura_store_dir()),
+        store_dir: WithOrigin::inline(store_root),
         max_disk_usage_bytes: defaults::kura::MAX_DISK_USAGE_BYTES,
         blocks_in_memory: NonZeroUsize::new(2).expect("nonzero"),
         history_checkpoint_cache_capacity: defaults::kura::HISTORY_CHECKPOINT_CACHE_CAPACITY,
@@ -1945,7 +2021,102 @@ fn inspect_stopped_peer(
             iroha_config::parameters::defaults::kura::TRANSACTION_HISTORY_BYTES,
         membership_storage: defaults::kura::MEMBERSHIP_STORAGE_POLICY,
         fastpq_artifacts: iroha_config::parameters::defaults::kura::FASTPQ_ARTIFACT_POLICY,
-    };
+    }
+}
+
+#[test]
+fn retained_prefix_checks_earlier_hash_slots_without_promoting_a_suffix() -> Result<()> {
+    // Construct a storage-only sample. No result or certificate from this
+    // sample is consumed as finality evidence by the four-peer scenario.
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let catalog = LaneCatalog::default();
+    let lanes = ActualLaneConfig::from_catalog(&catalog);
+    let config = inspection_config(root.clone());
+    let mut initial = config.clone();
+    initial.init_mode = iroha_config::kura::InitMode::Strict;
+    drop(Kura::new_with_configured_lane_catalog(
+        &initial, &lanes, &catalog,
+    )?);
+    let blocks_dir = Kura::canonical_storage_path(&root);
+    let key = KeyPair::try_from_seed(vec![0x46; 32], Algorithm::Ed25519).unwrap();
+    let mut store = BlockStore::new(&blocks_dir);
+    store.create_files_if_they_do_not_exist()?;
+    let marker_path = blocks_dir.join("blocks.count.norito");
+    let mut marker = Vec::new();
+    let mut parent = None;
+    for height in 1..=3 {
+        let block = iroha_data_model::block::builder::BlockBuilder::new(BlockHeader::new(
+            NonZeroU64::new(height).unwrap(),
+            parent,
+            None,
+            height,
+            0,
+        ))
+        .build_with_signature(0, key.private_key());
+        parent = Some(block.hash());
+        store.append_block_to_chain(&block)?;
+        if height == 2 {
+            marker = fs::read(&marker_path)?;
+        }
+    }
+    drop(store);
+    // All three physical journals contain the third carrier, but the last
+    // published boundary in this offline fixture still names the second.
+    fs::write(&marker_path, marker)?;
+    assert_eq!(
+        BlockStore::open_read_only(&blocks_dir)?.read_index_count()?,
+        3
+    );
+    let before = inspection_fingerprint(&blocks_dir)?;
+    let (kura, _) = Kura::new_with_configured_lane_catalog(&config, &lanes, &catalog)?;
+    assert_eq!(kura.exact_durable_blocks_count()?, 2);
+    assert_eq!(read_retained_prefix(&kura, 2)?.blocks.len(), 2);
+    let error = read_retained_prefix(&kura, 3).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("missing durable block hash at 3")
+    );
+    drop(kura);
+    assert_eq!(before, inspection_fingerprint(&blocks_dir)?);
+    let hashes_path = blocks_dir.join("blocks.hashes");
+    let mut hashes = fs::read(&hashes_path)?;
+    hashes[0] ^= 1;
+    fs::write(&hashes_path, &hashes)?;
+    let (kura, _) = Kura::new_with_configured_lane_catalog(&config, &lanes, &catalog)?;
+    assert_eq!(kura.exact_durable_blocks_count()?, 2);
+    let error = read_retained_prefix(&kura, 2).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("durable block hash mismatch at 1")
+    );
+    Ok(())
+}
+
+fn inspect_stopped_peer(
+    peer: &NetworkPeer,
+    prefix: Option<u64>,
+    genesis: &GenesisBlock,
+    chain_id: &ChainId,
+    original_voters: &BTreeMap<PeerId, Vec<u8>>,
+    expected_bpng_incarnation: Option<[u8; 32]>,
+    expected_bpng_validators: &[PeerId],
+) -> Result<StoppedEvidence> {
+    let catalog = LaneCatalog::default();
+    let lanes = ActualLaneConfig::from_catalog(&catalog);
+    let store_root = peer.kura_store_dir().canonicalize()?;
+    let blocks_dir = Kura::canonical_storage_path(&store_root);
+    let indexed_count = BlockStore::open_read_only(&blocks_dir)?.read_index_count()?;
+    ensure!(
+        (1..=MAX_RETAINED_HEIGHT).contains(&indexed_count),
+        "missing/oversized stopped Kura history"
+    );
+    // Physical journal length may contain an unpublished suffix. Preserve it
+    // without treating it as committed.
+    let fingerprint = inspection_fingerprint(&blocks_dir)?;
+    let config = inspection_config(store_root);
     let (kura, _) = Kura::new_with_configured_lane_catalog(&config, &lanes, &catalog)?;
     let durable_count = u64::try_from(kura.exact_durable_blocks_count()?)?;
     ensure!(
@@ -1957,10 +2128,10 @@ fn inspect_stopped_peer(
         prefix <= durable_count,
         "restart lost retained carrier heights"
     );
-    let retained = read_retained_prefix(&blocks_dir, prefix)?;
+    let retained = read_retained_prefix(&kura, prefix)?;
     authenticate_retained_history(&retained, genesis, chain_id, original_voters)?;
     let certified_bpng_lane = inspect_certified_bpng_lane_evidence(
-        &peer.kura_store_dir(),
+        &kura.store_root(),
         NetworkId::from_genesis_hash(genesis.0.hash()),
         chain_id,
         &retained,
@@ -1968,10 +2139,11 @@ fn inspect_stopped_peer(
         expected_bpng_validators,
         original_voters,
     )?;
+    let verified = read_retained_prefix(&kura, prefix)? == retained
+        && u64::try_from(kura.exact_durable_blocks_count()?)? == durable_count;
     drop(kura); // Release every inspector handle before Strict daemon startup.
     ensure!(
-        inspection_fingerprint(&blocks_dir)? == fingerprint
-            && read_retained_prefix(&blocks_dir, prefix)? == retained,
+        inspection_fingerprint(&blocks_dir)? == fingerprint && verified,
         "inspection changed retained or unpublished journal/sidecar bytes"
     );
     Ok(StoppedEvidence {
@@ -2100,9 +2272,7 @@ async fn stop_all(peers: &[NetworkPeer]) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn bpng_native_bootstrap_survives_four_peer_retained_kura_catalog_expansion() -> Result<()> {
-    required_prebuilt_binaries()?;
+fn retained_bpng_builder() -> Result<NetworkBuilder> {
     init_instruction_registry();
     let npos = SumeragiNposParameters {
         xor_asset_definition_id: stake_asset_definition_id(),
@@ -2134,6 +2304,9 @@ async fn bpng_native_bootstrap_survives_four_peer_retained_kura_catalog_expansio
                 genesis_staking_policy(),
             )
         })
+        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
+            SumeragiParameter::EpochLengthBlocks(npos.epoch_length_blocks),
+        )))
         .with_genesis_instruction(SetParameter::new(Parameter::Custom(
             npos.into_custom_parameter(),
         )))
@@ -2149,6 +2322,41 @@ async fn bpng_native_bootstrap_survives_four_peer_retained_kura_catalog_expansio
                     1_073_741_824_i64,
                 );
         });
+    Ok(builder)
+}
+
+// Execute the same signed genesis in memory. The separate release test below
+// still requires the sealed programs and four live validators.
+#[test]
+fn retained_bpng_genesis_commits_the_registration_epoch() -> Result<()> {
+    let network = retained_bpng_builder()?.build();
+    let mut parameters = Parameters::default();
+    for transaction in network.genesis().0.external_transactions() {
+        for instruction in transaction.instructions().explicit_instructions() {
+            if let Some(parameter) = instruction.as_any().downcast_ref::<SetParameter>() {
+                parameters.set_parameter(parameter.inner().clone());
+            }
+        }
+    }
+    let npos = parameters
+        .custom()
+        .get(&SumeragiNposParameters::parameter_id())
+        .map(SumeragiNposParameters::from_custom_parameter)
+        .transpose()?
+        .flatten()
+        .ok_or_else(|| eyre!("missing BPNG election schedule"))?;
+    assert_eq!(npos.epoch_length_blocks.get(), FIXTURE_EPOCH_LENGTH_BLOCKS);
+    assert_eq!(
+        parameters.sumeragi().epoch_length_blocks,
+        npos.epoch_length_blocks
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bpng_native_bootstrap_survives_four_peer_retained_kura_catalog_expansion() -> Result<()> {
+    required_prebuilt_binaries()?;
+    let builder = retained_bpng_builder()?;
     let network = timeout(
         NETWORK_TIMEOUT,
         sandbox::start_network_async_or_skip(

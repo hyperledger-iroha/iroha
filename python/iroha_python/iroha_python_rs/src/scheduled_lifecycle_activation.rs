@@ -517,6 +517,14 @@ mod tests {
             .unwrap()
             .selection;
         }
+        // These are the account-commitment catalog IDs pinned in Core and the CLI.
+        // The deployed Taira certificate names a separate, immutable transition.
+        let keyed_id = previous.id().unwrap();
+        assert_eq!(
+            keyed_id.to_string(),
+            "17e1b8a87b04f00302fbbfc9178cf17c5a03cda19df8a42c3c037bc47c99fa13"
+        );
+        assert_ne!(keyed_id, KEYED_PREDECESSOR);
         let scoped = iroha_core::runtime::state_scope_permission::activation(
             &previous,
             &catalog.definitions,
@@ -538,8 +546,8 @@ mod tests {
         pyo3::Python::initialize();
         let (keyed, scoped) = scoped_transition(&merged_selections_for_testing()[0]);
         assert_eq!(
-            scoped.id().unwrap(),
-            iroha_data_model::runtime::taira_read_scope::SCOPED_SUCCESSOR
+            scoped_id.to_string(),
+            "bfc1fdc017bfb6cc08b16ea6aeb4fc4b3662ddcc33b4d04711e4a59eb79c8ee5"
         );
         assert_eq!(
             keyed.id().unwrap(),

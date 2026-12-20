@@ -4,6 +4,8 @@
 //! identical results to a local scalar reference implementation for:
 //! - Random initial states and random 64-byte blocks
 //! - The standard "abc" single-block padded message with known digest
+//! - Single-bit inputs and a two-block message at the padding boundary
+
 use ivm::sha256_compress;
 // Deterministic PRNG reused from other tests (no external deps)
 #[derive(Clone)]
@@ -113,19 +115,15 @@ fn sha256_compress_random_blocks_parity() {
         assert_eq!(st_ref, st_acc);
     }
 }
+
+// Initial chaining state from FIPS 180-4.
+const SHA256_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
 #[test]
 fn sha256_abc_single_block_matches_known_digest() {
-    // Initial IV as per FIPS 180-4
-    let mut state = [
-        0x6a09e667u32,
-        0xbb67ae85,
-        0x3c6ef372,
-        0xa54ff53a,
-        0x510e527f,
-        0x9b05688c,
-        0x1f83d9ab,
-        0x5be0cd19,
-    ];
+    let mut state = SHA256_IV;
     // Padded block for "abc"
     let mut block = [0u8; 64];
     block[0] = b'a';
@@ -146,4 +144,51 @@ fn sha256_abc_single_block_matches_known_digest() {
         0x15, 0xad,
     ];
     assert_eq!(digest, expected);
+}
+
+#[test]
+fn sha256_compress_seeded_differential() {
+    const SEED: u64 = 0x5a26_b10c_0000_0001;
+    let mut rng = Rng::new(SEED);
+    for case in 0..100_000 {
+        let mut state = match case {
+            0 => [0; 8],
+            1 => [u32::MAX; 8],
+            _ => std::array::from_fn(|_| rng.next_u32()),
+        };
+        let mut block = [0u8; 64];
+        match case {
+            0 => (),
+            1 => block.fill(0xff),
+            2..=513 => block[(case - 2) / 8] = 1 << ((case - 2) % 8),
+            _ => rng.fill_bytes(&mut block),
+        }
+        let mut expected = state;
+        sha256_compress_scalar(&mut expected, &block);
+        sha256_compress(&mut state, &block);
+        assert_eq!(state, expected, "seed={SEED:#x} case={case}");
+    }
+}
+
+#[test]
+fn sha256_compress_chains_at_the_padding_boundary() {
+    // A 56-byte message needs a second block for its big-endian bit count.
+    // The final digest is a fixed known answer, independent of both compression helpers.
+    let message = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    let digest: [u32; 8] = [
+        0x248d6a61, 0xd20638b8, 0xe5c02693, 0x0c3e6039, 0xa33ce459, 0x64ff2167, 0xf6ecedd4,
+        0x19db06c1,
+    ];
+    let mut padded = [0_u8; 128];
+    padded[..56].copy_from_slice(message);
+    padded[56] = 0x80;
+    padded[120..].copy_from_slice(&448_u64.to_be_bytes());
+    let mut first = SHA256_IV;
+    sha256_compress_scalar(&mut first, padded[..64].try_into().unwrap());
+
+    let mut state = SHA256_IV;
+    sha256_compress(&mut state, padded[..64].try_into().unwrap());
+    assert_eq!(state, first);
+    sha256_compress(&mut state, padded[64..].try_into().unwrap());
+    assert_eq!(state, digest);
 }

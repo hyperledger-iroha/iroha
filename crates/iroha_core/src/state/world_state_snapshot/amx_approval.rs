@@ -281,7 +281,8 @@ mod tests {
         let (chain, approval, signer) =
             crate::sumeragi::test_chain::native_amx_approval_route_fixture();
         let relay = AccountId::new(signer.public_key().clone());
-        let request = AllocationBudget::new(32 * 1024 * 1024);
+        let control = norito::core::DecodeBudgetContext::allocation_layout().size();
+        let request = AllocationBudget::new(control);
         let execution = chain.state().ivm_execution_budget();
         let world = chain.state().world.try_block(&execution).unwrap();
         let permissions = world.account_permissions().get(&relay).unwrap();

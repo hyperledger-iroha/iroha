@@ -987,7 +987,7 @@ mod tests {
         use PrivateSettlementCapsulePaddingV1::{KiB4, KiB16, KiB64, KiB256};
         let classes = [KiB4, KiB16, KiB64, KiB256];
         let smallest_class = smallest_capsule_padding_v1;
-        let base = fixture_with_padding(KiB256);
+        let base = fixture_with_padding(KiB64);
         let ed25519_bytes = base.plaintext.len();
         assert_eq!(smallest_class(ed25519_bytes), Some(KiB16));
 
@@ -1080,11 +1080,12 @@ mod tests {
                 .len(),
             classes.map(private_settlement_capsule_plaintext_capacity_v1)
         );
+        assert_eq!(canonical.len(), 45_500);
         assert_eq!(smallest_class(canonical.len()), Some(KiB64));
 
         let mut rng = iroha_crypto::rng_from_seed_slice(b"ML-DSA private settlement capsule");
         for padding in [KiB4, KiB16] {
-            // A policy revision fixing a class below 64 KiB; the AAD names that revision.
+            // The AAD names the policy revision fixing this smaller class.
             let smaller = fixture_with_padding(padding);
             assert_eq!(smaller.policy.body.capsule_padding, padding);
             let error = seal_private_settlement_audit_capsule_v1_with_rng(
@@ -1141,8 +1142,9 @@ mod tests {
     /// length depends on the payer, recipient and sponsor key algorithms. A leg of single-key
     /// accounts carries seven account identifiers (the payer three times, the recipient and the
     /// sponsor twice each) and four signature entries (the payer authorization and the
-    /// recipient, payer-change and sponsor view-key authorizations). Canonical Norito frames
-    /// every byte of a public key and of a signature separately, so each costs about two bytes.
+    /// recipient, payer-change and sponsor view-key authorizations). Account commitments
+    /// have a fixed width. Only the signature entries carry algorithm-specific signer keys
+    /// and signatures.
     ///
     /// Every length below is pinned: this test fails if the plaintext layout, the encoding, or a
     /// key or signature width changes. Under a policy revision fixing a class below the smallest
@@ -1308,9 +1310,13 @@ mod tests {
                 let capsule_bytes = norito::encode_canonical(capsule)
                     .expect("capsule encodes")
                     .len();
-                if padding == KiB256 {
-                    assert_eq!(capsule_bytes, 263_764);
-                }
+                let expected = match padding {
+                    KiB4 => panic!("no fixture roster fits in 4 KiB"),
+                    KiB16 => 18_004,
+                    KiB64 => 67_156,
+                    KiB256 => 263_764,
+                };
+                assert_eq!(capsule_bytes, expected, "{roster:?} in {padding:?}");
                 smallest.get_or_insert((padding, capsule_bytes));
             }
             let (class, capsule_bytes) = smallest.expect("the 256 KiB class seals every roster");

@@ -357,12 +357,28 @@ def postdominators(cfg) -> dict[int, int | None]:
 # ================================================================ tags and layouts
 
 
+def publication_debug_span() -> str:
+    """Bind the Debug formatter to its exact derive, distinct from thiserror's Display."""
+    path = DRIVER_DIR + "traits.rs"
+    source = (ROOT / path).read_text(encoding="utf-8")
+    header = r"^#\[derive\((Debug), thiserror::Error\)\]\npub enum PublicationError \{$"
+    matches = list(re.finditer(header, source, re.M))
+    if len(matches) != 1:
+        raise Unsupported(f"{path}: expected one reviewed PublicationError derive")
+    match = matches[0]
+    line = source.count("\n", 0, match.start()) + 1
+    start = match.start(1) - match.start() + 1
+    end = match.end(1) - match.start() + 1
+    return f"{path}:{line}:{start}: {line}:{end}"
+
+
 def debug_tags(fns: list[Fn], ty: str, span: str | None = None) -> dict[str, int]:
     """Variant tags from the derived Debug impl: switch value -> the name string it writes."""
     hits = [
         f
         for f in fns
-        if f.name.endswith(">::fmt") and f.params and f.params[0][1] == f"&{ty}" and (span is None or span in f.name)
+        if f.name.endswith(">::fmt") and f.params and f.params[0][1] == f"&{ty}"
+        and (span is None or f.name.endswith(f"<impl at {span}>::fmt"))
     ]
     if len(hits) != 1:
         raise Unsupported(f"Debug impl of {ty}: {len(hits)} candidates")
@@ -1636,7 +1652,7 @@ def generate_all(mir: str) -> tuple[str, str]:
     tags = {
         "Running": debug_tags(fns, "exec::Running"),
         "ExecDone": debug_tags(fns, "ExecDone"),
-        "PublicationError": debug_tags(fns, "driver::traits::PublicationError", "traits.rs:427:10:"),
+        "PublicationError": debug_tags(fns, "driver::traits::PublicationError", publication_debug_span()),
         "Event": event_tags(),
     }
     exec_layout = aggregate_layout(fns, "ExecSched")

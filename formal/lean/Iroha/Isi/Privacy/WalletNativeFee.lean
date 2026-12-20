@@ -1,3 +1,4 @@
+import Iroha.Isi.Privacy.WalletRedemption
 import Iroha.Isi.Privacy.WalletNativePayout
 
 /-! `ClaimFee` relays a committed Payment and pays the fee of its credit to the beneficiary that
@@ -221,10 +222,24 @@ theorem paid_once (h : (exec c selected a scheme b d).run w = .ok ((),v))
   subst hnone
   exact (settled_retry hset).trans rfl
 
+/-- The indexed producer publishes the movement and accounting atomically.
+A successful attempt identifies its precise plan. The additional stage may
+refuse, and every accepted stage preserves principal and the root count. -/
+theorem indexed_principal (h : (exec c selected a s b d).run w = .ok ((),v)) :
+    ∃ u, admitted c s b d w = some u ∧ ∃ p,
+      Spartan.plan (payoutCodec c true) (projected w true) u.registration u.claim = .ok p ∧
+      Settled c true a (charged w u.package) v p ∧
+      Redemption.Conserves false (p.map fun row => row.payout.amount) := by
+  obtain ⟨_,u,hu,p,hp,settled⟩ := (ok_iff ..).1 h
+  exact ⟨u,hu,p,hp,settled,Redemption.conserves _ _⟩
+
 isi "iroha.kagemusha.wallet.ledger.v1" / "ClaimFee" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for KagemushaWalletLedgerV1",
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn execute_with_verifier(",
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn dispatch_spartan_ledger(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::fn change(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn stage(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn validate_index_row(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub fn pay_fee(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::fn prior_payout(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn fee_inputs(",
@@ -238,7 +253,7 @@ isi "iroha.kagemusha.wallet.ledger.v1" / "ClaimFee" where
   characterization := [ok_iff]
   effects := [within]
   authority := [authority]
-  conservation := [conservation]
+  conservation := [indexed_principal,conservation]
   invariant := [paid_once]
   property := [verified]
 

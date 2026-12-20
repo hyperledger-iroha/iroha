@@ -163,6 +163,39 @@ class KagemushaWalletHostNativeV1Test {
     }
 
     @Test
+    fun closeLoadsReplayUsesActualJniAndCannotInventAPriorClosure() {
+        val id = ByteArray(32) { 9 }
+        fun call(identity: ByteArray = id, token: Long = 0, first: ByteArray = byteArrayOf()) =
+            assertNotNull(KagemushaWalletNativeV1.setup(0, 1, identity, 19, 0, 0, token,
+                first, byteArrayOf(), byteArrayOf()))
+        val unknown = call()
+        assertEquals(-2, unknown.status)
+        assertTrue(unknown.bytes().isEmpty())
+        for (reply in listOf(call(ByteArray(32)), call(id.copyOf(31)), call(token = 1),
+            call(first = byteArrayOf(1)))) {
+            assertEquals(-1, reply.status)
+            assertTrue(reply.bytes().isEmpty())
+        }
+    }
+
+    @Test
+    fun heldFeeClaimUsesActualJniAndRequiresAnOwnerAndAllThreeOriginals() {
+        fun call(exchange: Long = 0, first: ByteArray = byteArrayOf(1), second: ByteArray = byteArrayOf(2),
+            third: ByteArray = byteArrayOf(3)) =
+            assertNotNull(KagemushaWalletNativeV1.setup(0, exchange, ByteArray(32), 60, 0, 0, 0,
+                first, second, third))
+        val unknown = call()
+        assertEquals(-2, unknown.status)
+        assertTrue(unknown.bytes().isEmpty())
+        for (reply in listOf(call(exchange = 1), call(first = byteArrayOf()), call(second = byteArrayOf()),
+            call(third = byteArrayOf()), call(first = ByteArray(10_035)), call(second = ByteArray(10_035)),
+            call(third = ByteArray(16_385)))) {
+            assertEquals(-1, reply.status)
+            assertTrue(reply.bytes().isEmpty())
+        }
+    }
+
+    @Test
     fun unloadSetupUsesActualJniAndNeverInventsACompletedClaim() {
         val id = ByteArray(32) { 9 }
         fun call(identity: ByteArray = id, beneficiary: ByteArray = byteArrayOf(), token: Long = 0) =

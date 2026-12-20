@@ -14,7 +14,7 @@
   }
  ],
  "totals": {
-  "proved": 3782,
+  "proved": 3785,
   "refuted": 0,
   "unknown": 0,
   "unsupported": 0
@@ -30650,6 +30650,9 @@
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for KagemushaWalletLedgerV1",
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn execute_with_verifier(",
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn dispatch_spartan_ledger(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::fn change(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn stage(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn validate_index_row(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub fn pay_fee(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::fn prior_payout(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn fee_inputs(",
@@ -30694,6 +30697,20 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Privacy.Wallet.Native.Environment} {selected : Bool} {a : Iroha.AccountId} {scheme : Nat}\n  {b : List UInt8} {d : List UInt8 → Option Iroha.Isi.Privacy.Wallet.Native.Fees.Claim}\n  {w v : Iroha.World Iroha.Isi.Privacy.Wallet.Native.State},\n  (Iroha.Isi.Privacy.Wallet.Native.Fees.exec c selected a scheme b d).run w = Except.ok ((), v) →\n    ∃ x o s r f,\n      d b = some x ∧\n        x.parts = some (o, s) ∧\n          r.schedule = some f ∧\n            c.accountDigest x.beneficiary = some f.beneficiary ∧\n              f.quote s.amount = some s.fee ∧\n                c.verifyReceipt o.paymentKey o.wallet x.send = true ∧\n                  c.verifyRequest r.credential.paymentKey (x.completed o s r).openForm = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Wallet.Native.Fees.indexed_principal",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Wallet.Native.Environment} {selected : Bool} {a : Iroha.AccountId} {s : Nat} {b : List UInt8}\n  {d : List UInt8 → Option Iroha.Isi.Privacy.Wallet.Native.Fees.Claim}\n  {w v : Iroha.World Iroha.Isi.Privacy.Wallet.Native.State},\n  (Iroha.Isi.Privacy.Wallet.Native.Fees.exec c selected a s b d).run w = Except.ok ((), v) →\n    ∃ u,\n      Iroha.Isi.Privacy.Wallet.Native.Fees.admitted c s b d w = some u ∧\n        ∃ p,\n          Iroha.Isi.Privacy.Spartan.plan (Iroha.Isi.Privacy.Wallet.Native.payoutCodec c true)\n                (Iroha.Isi.Privacy.Wallet.Native.projected w true) u.registration u.claim =\n              Except.ok p ∧\n            Iroha.Isi.Privacy.Wallet.Native.Settled c true a (Iroha.Isi.Privacy.Wallet.Native.charged w u.package) v p ∧\n              Iroha.Isi.Privacy.Wallet.Redemption.Conserves false (Option.map (fun row ↦ row.payout.amount) p)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -30976,6 +30993,13 @@
     "crates/iroha_core/src/state/kagemusha_load_entrypoint.rs::pub(crate) fn require_direct_kagemusha_load(",
     "crates/iroha_core/src/executor/root_scope.rs::pub fn execution_root_scope(",
     "crates/iroha_core/src/sumeragi/lanes/routing.rs::pub(crate) fn read_committed_root_scope(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::fn selected(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::fn require_completion(",
+    "crates/iroha_core/src/runtime/obligations.rs::pub(crate) fn can_admit_with_completion(",
+    "crates/iroha_core/src/runtime/obligations.rs::fn check_closure(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::fn change(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn stage(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn validate_index_row(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub fn issue_load(",
     "crates/iroha_core/src/kagemusha_wallet_v1/storage.rs::pub fn validate_row(",
     "crates/iroha_core/src/kagemusha_wallet_v1/wsv.rs::fn apply(&mut self, batch: Batch)",
@@ -30986,7 +31010,7 @@
      "id": "Iroha.Isi.Privacy.Wallet.Load.ok_iff",
      "kind": "characterization",
      "status": "proved",
-     "title": "∀ (c : Iroha.Isi.Privacy.Wallet.Load.Material) (a : Iroha.AccountId) (i : Iroha.Isi.Privacy.Wallet.Load.Wire)\n  (w v : Iroha.World Iroha.Isi.Privacy.Wallet.Load.State),\n  (Iroha.Isi.Privacy.Wallet.Load.exec c a i).run w = Except.ok ((), v) ↔\n    Iroha.Isi.Privacy.Wallet.Load.dispatched w.fam i.scheme = true ∧\n      (i.scheme != 0) = true ∧\n        Iroha.Isi.Privacy.Wallet.Load.direct w.fam a i = true ∧\n          Iroha.Isi.Privacy.Wallet.Load.global c w.fam = true ∧\n            w.fam.tx.isSome = true ∧\n              ∃ cmd,\n                Iroha.Isi.Privacy.Wallet.Load.decoded c.decodeQuote i = some cmd ∧\n                  ∃ p,\n                    Iroha.Isi.Privacy.Wallet.Load.plan c w a cmd = Except.ok p ∧\n                      Iroha.Isi.Privacy.Wallet.Load.Applied c a w v p",
+     "title": "∀ (c : Iroha.Isi.Privacy.Wallet.Load.Material) (a : Iroha.AccountId) (i : Iroha.Isi.Privacy.Wallet.Load.Wire)\n  (w v : Iroha.World Iroha.Isi.Privacy.Wallet.Load.State),\n  (Iroha.Isi.Privacy.Wallet.Load.exec c a i).run w = Except.ok ((), v) ↔\n    Iroha.Isi.Privacy.Wallet.Load.dispatched w.fam i.scheme = true ∧\n      (i.scheme != 0) = true ∧\n        Iroha.Isi.Privacy.Wallet.Load.direct w.fam a i = true ∧\n          Iroha.Isi.Privacy.Wallet.Load.global c w.fam = true ∧\n            w.fam.tx.isSome = true ∧\n              ∃ cmd,\n                Iroha.Isi.Privacy.Wallet.Load.decoded c.decodeQuote i = some cmd ∧\n                  ∃ p,\n                    Iroha.Isi.Privacy.Wallet.Load.plan c w a cmd = Except.ok p ∧\n                      Iroha.Isi.Privacy.Wallet.Load.stageAllowed c w.fam p = true ∧\n                        Iroha.Isi.Privacy.Wallet.Load.Applied c a w v p",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -31015,6 +31039,20 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Privacy.Wallet.Load.Material} {a : Iroha.AccountId} {i : Iroha.Isi.Privacy.Wallet.Load.Wire}\n  {w v : Iroha.World Iroha.Isi.Privacy.Wallet.Load.State},\n  (Iroha.Isi.Privacy.Wallet.Load.exec c a i).run w = Except.ok ((), v) →\n    ∃ b, w.fam.bound = some b ∧ a = b.authority ∧ Iroha.Isi.Privacy.Wallet.Load.direct w.fam a i = true",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Wallet.Load.indexed_principal",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Wallet.Load.Material} {a : Iroha.AccountId} {i : Iroha.Isi.Privacy.Wallet.Load.Wire}\n  {w v : Iroha.World Iroha.Isi.Privacy.Wallet.Load.State},\n  (Iroha.Isi.Privacy.Wallet.Load.exec c a i).run w = Except.ok ((), v) →\n    ∃ cmd,\n      Iroha.Isi.Privacy.Wallet.Load.decoded c.decodeQuote i = some cmd ∧\n        ∃ p,\n          Iroha.Isi.Privacy.Wallet.Load.plan c w a cmd = Except.ok p ∧\n            Iroha.Isi.Privacy.Wallet.Load.stageAllowed c w.fam p = true ∧\n              Iroha.Isi.Privacy.Wallet.Load.Applied c a w v p ∧\n                Iroha.Isi.Privacy.Wallet.Redemption.Conserves true (Option.map (fun row ↦ row.issuance.body.amount) p)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -31549,6 +31587,9 @@
    "rust": [
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::impl Execute for KagemushaWalletLedgerV1",
     "crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs::pub(crate) fn execute_with_verifier(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::fn change(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn stage(",
+    "crates/iroha_core/src/kagemusha_wallet_v1/redemption.rs::pub(super) fn validate_index_row(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub fn pay_unload(",
     "crates/iroha_core/src/kagemusha_wallet_v1/ledger.rs::pub(super) fn settle_unload(",
     "crates/iroha_core/src/kagemusha_wallet_v1/artifacts.rs::impl NativePackageVerifier for LedgerVerifier",
@@ -31589,6 +31630,20 @@
      "kind": "authority",
      "status": "proved",
      "title": "∀ {c : Iroha.Isi.Privacy.Wallet.Native.Environment} {selected : Bool} {a : Iroha.AccountId} {s : Nat} {b : List UInt8}\n  {d : List UInt8 → Option Iroha.Isi.Privacy.Wallet.Native.Unloading.Claim}\n  {w v : Iroha.World Iroha.Isi.Privacy.Wallet.Native.State},\n  (Iroha.Isi.Privacy.Wallet.Native.Unloading.exec c selected a s b d).run w = Except.ok ((), v) →\n    ∃ x, d b = some x ∧ c.accountDigest x.account = some x.credential.account",
+     "location": null,
+     "axioms": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+     ],
+     "counterexample": null,
+     "detail": null
+    },
+    {
+     "id": "Iroha.Isi.Privacy.Wallet.Native.Unloading.indexed_principal",
+     "kind": "conservation",
+     "status": "proved",
+     "title": "∀ {c : Iroha.Isi.Privacy.Wallet.Native.Environment} {selected : Bool} {a : Iroha.AccountId} {s : Nat} {b : List UInt8}\n  {d : List UInt8 → Option Iroha.Isi.Privacy.Wallet.Native.Unloading.Claim}\n  {w v : Iroha.World Iroha.Isi.Privacy.Wallet.Native.State},\n  (Iroha.Isi.Privacy.Wallet.Native.Unloading.exec c selected a s b d).run w = Except.ok ((), v) →\n    ∃ u,\n      Iroha.Isi.Privacy.Wallet.Native.Unloading.admitted c s b d w = some u ∧\n        ∃ p,\n          Iroha.Isi.Privacy.Spartan.plan (Iroha.Isi.Privacy.Wallet.Native.payoutCodec c false)\n                (Iroha.Isi.Privacy.Wallet.Native.projected w false) u.registration u.claim =\n              Except.ok p ∧\n            Iroha.Isi.Privacy.Wallet.Native.Settled c false a (Iroha.Isi.Privacy.Wallet.Native.charged w u.package) v\n                p ∧\n              Iroha.Isi.Privacy.Wallet.Redemption.Conserves false (Option.map (fun row ↦ row.payout.amount) p)",
      "location": null,
      "axioms": [
       "Classical.choice",
@@ -45212,6 +45267,7 @@
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn admit_test_network_operator(",
     "crates/iroha_core/src/state/network_policy_routes.rs::pub(crate) fn for_transaction(",
     "crates/iroha_data_model/src/parameter/sccp_operator.rs::pub fn account_id(",
+    "crates/iroha_data_model/src/account/address.rs::pub(crate) fn parse_precharged_i105(",
     "crates/iroha_core/src/smartcontracts/isi/world/parameter_validation.rs::pub(super) fn prepare_private_settlement_parameter(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn admit_parameter(",
     "crates/iroha_core/src/runtime/committed_policy.rs::pub(crate) fn admit_parameter(",

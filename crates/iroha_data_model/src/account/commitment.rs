@@ -959,7 +959,7 @@ fn decode_i105_payload(payload: &str) -> Result<Vec<u8>, AccountIdBytesError> {
     Ok(bytes)
 }
 
-/// Bound the cumulative heap reservations before an account JSON parse.
+/// Bound cumulative conversion scratch for a budgeted I105 or JSON parse.
 ///
 /// For a payload of S symbols the digits cost S bytes. The u32 limbs cost
 /// at most one byte per significant body digit plus four bytes of
@@ -980,19 +980,36 @@ pub(super) fn i105_decode_scratch(literal: &str) -> Option<usize> {
     symbols.checked_mul(3)
 }
 
+fn named_i105_payload(literal: &str) -> Option<(u16, &str)> {
+    NAMED_CHAIN_DISCRIMINANTS
+        .into_iter()
+        .find_map(|discriminant| {
+            let mut numeric = [0; 6];
+            let sentinel = write_i105_sentinel(discriminant, &mut numeric);
+            strip_ascii_prefix(literal, sentinel).map(|payload| (discriminant, payload))
+        })
+}
+
+/// No conversion scratch is needed until a chain sentinel has been read.
+pub(super) fn has_i105_sentinel(literal: &str) -> bool {
+    named_i105_payload(literal).is_some()
+        || literal
+            .strip_prefix(NUMERIC_SENTINEL_PREFIX)
+            .is_some_and(|rest| {
+                (1..=MAX_NUMERIC_SENTINEL_DIGITS)
+                    .any(|digits| numeric_sentinel(rest, digits).is_some())
+            })
+}
+
 /// Section 2.4 decoding of an I105 literal. For a numeric sentinel, `expected`
 /// selects the reading that is converted and reported first.
 fn decode_i105(
     literal: &str,
     expected: Option<u16>,
 ) -> Result<(u16, AccountIdBytes), AccountIdBytesError> {
-    for discriminant in NAMED_CHAIN_DISCRIMINANTS {
-        let mut numeric = [0; 6];
-        let sentinel = write_i105_sentinel(discriminant, &mut numeric);
-        if let Some(payload) = strip_ascii_prefix(literal, sentinel) {
-            let bytes = decode_i105_payload(payload)?;
-            return AccountIdBytes::parse(&bytes).map(|id| (discriminant, id));
-        }
+    if let Some((discriminant, payload)) = named_i105_payload(literal) {
+        let bytes = decode_i105_payload(payload)?;
+        return AccountIdBytes::parse(&bytes).map(|id| (discriminant, id));
     }
     let Some(rest) = literal.strip_prefix(NUMERIC_SENTINEL_PREFIX) else {
         return Err(AccountIdBytesError::MissingI105Sentinel);

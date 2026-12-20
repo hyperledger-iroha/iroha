@@ -5,6 +5,7 @@
 //! authority, alternate key lifecycle, synthetic block or clock is introduced.
 
 use super::*;
+use iroha::crypto::Algorithm;
 use iroha::data_model::{
     isi::sccp::InitializeSccpV1,
     parameter::{CustomParameter, governance_clock::GovernanceClockParametersV1},
@@ -16,7 +17,6 @@ use iroha::data_model::{
         params::{SCCP_MIN_EPOCH_MS_V1, SccpParametersV1},
     },
 };
-use iroha::{client::sccp::SccpFinalityAt, crypto::Algorithm};
 use iroha_sccp::{
     api::{SccpCertificateV1, SccpGenerationV1},
     v1::{
@@ -249,9 +249,7 @@ fn original_sccp_observations(
             let capabilities = client.sccp().capabilities()?;
             ensure!(!capabilities.parliament_binding_ballot_available);
             ensure!(!client.sccp().fast_pause()?.eligibility_available);
-            let certificate = client
-                .sccp()
-                .finality(SccpFinalityAt::Height(NonZeroU64::new(height).unwrap()))?;
+            let certificate = native_read::finality(client, NonZeroU64::new(height).unwrap())?;
             ensure!(certificate.height == height && certificate.committee == keys);
             let checked = verify_certificate(
                 instance,

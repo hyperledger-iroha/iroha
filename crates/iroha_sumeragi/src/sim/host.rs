@@ -388,6 +388,14 @@ pub struct FakeHost {
 
 impl Host for FakeHost {
     fn start(&mut self, start: Start) -> Result<Vec<Action>, Box<dyn std::error::Error>> {
+        let stored: Vec<_> = start
+            .stored_bodies
+            .iter()
+            .map(|body| {
+                let len = u64::try_from(body.payload().as_slice().len()).unwrap_or(u64::MAX);
+                (body.header().height, body.hash(&*start.crypto), len)
+            })
+            .collect();
         let (core, actions) = Core::new(
             start.local,
             start.init,
@@ -395,6 +403,7 @@ impl Host for FakeHost {
             start.crypto,
             start.budget,
             start.now,
+            &stored,
         )?;
         self.core = Some(core);
         self.lanes.fifo = start.fifo_ingress;

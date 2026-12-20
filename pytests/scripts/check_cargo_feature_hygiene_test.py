@@ -1308,6 +1308,33 @@ def test_mldsa_metal_requires_explicit_apple_silicon_acceleration() -> None:
     assert any("explicit opt-in feature `mldsa-metal` is reachable" in error for error in errors), errors
 
 
+def test_mldsa_metal_is_an_explicit_daemon_opt_in() -> None:
+    """Keep the Apple backend behind the daemon's explicit Metal aggregate."""
+    crypto = _guarded_document("iroha_crypto")
+    assert _guarded_errors("iroha_crypto", crypto) == []
+    assert "mldsa-metal" in FEATURE_HYGIENE.EXPLICIT_OPT_IN_FEATURES["iroha_crypto"]
+    assert "iroha_crypto/mldsa-metal" in _guarded_document("irohad_lib")["features"]["accel-metal"]
+    apple = crypto["target"]['cfg(all(target_os = "macos", target_arch = "aarch64"))']
+    for name in ("objc2", "objc2-foundation", "objc2-metal"):
+        assert name not in crypto["dependencies"]
+        assert apple["dependencies"][name]["optional"] is True
+
+    for member in ("pqc", "dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"):
+        changed = copy.deepcopy(crypto)
+        changed["features"]["mldsa-metal"].remove(member)
+        assert any(
+            "feature `mldsa-metal` must be" in error
+            for error in _guarded_errors("iroha_crypto", changed)
+        ), member
+
+    changed = copy.deepcopy(crypto)
+    changed["features"]["node-crypto"].append("mldsa-metal")
+    assert any(
+        "explicit opt-in feature `mldsa-metal` is reachable from `default`" in error
+        for error in _guarded_errors("iroha_crypto", changed)
+    )
+
+
 def test_bls_requires_explicit_arrayvec_dependency_forwarding() -> None:
     """BLS must activate the bounded threshold transcript's optional dependency."""
 

@@ -476,10 +476,9 @@ fn measured_candidate_source_frames_keep_exact_intrinsic_and_obligation_bounds()
     {
         let from = candidate_controller(members, 17);
         let to = candidate_controller(members, 23);
-        assert_eq!(
-            norito::encode_canonical(&from).unwrap().len(),
-            account_bytes
-        );
+        assert_ne!(from, to);
+        assert_eq!(norito::encode_canonical(&from).unwrap().len(), 98);
+        assert_eq!(norito::encode_canonical(&to).unwrap().len(), 98);
         for scale in [0, MAX_DECIMAL_SCALE] {
             let maximum = Quantity::from_canonical_numeric(
                 Numeric::try_new(BigInt::from_twos_bytes(&maximum).unwrap(), scale).unwrap(),

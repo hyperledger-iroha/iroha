@@ -857,6 +857,10 @@ pub fn activate_due(
                             return false;
                         }
                     }
+                    if let Err(reason) = crate::kagemusha_wallet_v1::redemption::check_transition(&*wtx, &applied.selection, record.change_set.effective_height) {
+                        iroha_logger::warn!(change_set = %id, %reason, "change set violates ordinary redemption accounting");
+                        return false;
+                    }
                     if let Err(reason) = crate::kagemusha_wallet_v1::spartan::validate_cutover(&current, &applied.selection, record.change_set.effective_height)
                         .and_then(|()| crate::kagemusha_wallet_v1::spartan::check_transition(&*wtx, &applied.selection))
                     {
@@ -1072,6 +1076,13 @@ pub fn lapse_reason(
         super::obligations::stranded(&current, &applied.selection, &published, &live)
     {
         return Some(reason);
+    }
+    if let Err(reason) = crate::kagemusha_wallet_v1::redemption::check_transition(
+        wtx,
+        &applied.selection,
+        record.change_set.effective_height,
+    ) {
+        return Some(reason.to_string());
     }
     let catalog = super::release_catalog().ok()?;
     match super::attestation::release_support_with_definitions(catalog, &applied.selection, &staged)

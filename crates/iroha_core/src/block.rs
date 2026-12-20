@@ -604,7 +604,7 @@ fn expected_pipeline_dag_fingerprint(
 pub(crate) fn account_literal_refusal(
     error: iroha_data_model::account::address::AccountAddressError,
 ) -> Result<(), crate::sns::SnsError> {
-    crate::execution_attempt::account_address_refusal(error)
+    crate::execution_attempt::i105_address_refusal(error)
         .map_or(Ok(()), |reason| Err(crate::sns::SnsError::Deferred(reason)))
 }
 pub(crate) fn parse_account_literal_with_world(
@@ -11516,6 +11516,20 @@ pub(crate) mod tests {
                 .expect("both attempted proof instructions fit the fixture gas bound")
         );
     }
+    // A single-key authority without a recorded controller reserves its first write
+    // once, separately from instruction and VM work (account_id_commitment.md §7.1).
+    fn first_authority_record(
+        world: &impl WorldReadOnly,
+        authority: &AccountId,
+        keypair: &KeyPair,
+    ) -> (AccountController, u64) {
+        assert!(world.account_controller(authority).is_none());
+        let controller = AccountController::single(keypair.public_key().clone());
+        assert!(authority.is_bound_to(&controller));
+        let gas = crate::gas::account_controller_record_gas(&controller);
+        (controller, gas)
+    }
+
     #[test]
     fn ordinary_prepared_overlay_block_cap_prevents_post_cap_execution() {
         for parallel_apply in [false, true] {
@@ -11533,12 +11547,12 @@ pub(crate) mod tests {
             let state = native_chain.state();
             let instruction =
                 InstructionBox::from(Log::new(Level::INFO, "meter ordinary overlay".into()));
-            let expected_gas = crate::gas::meter_instructions(
+            let instruction_gas = crate::gas::meter_instructions(
                 core::slice::from_ref(&instruction),
-                &crate::gas::DEFAULT_ZK_GAS,
+                &state.view().zk().gas,
             )
             .expect("completed fixture gas quote");
-            assert!(expected_gas > 0, "the fixture must consume gas");
+            assert!(instruction_gas > 0, "the fixture must consume gas");
             let accepted = [0_u64, 1_u64, 2_u64]
                 .into_iter()
                 .map(|creation_time_ms| {
@@ -11571,7 +11585,15 @@ pub(crate) mod tests {
             let (mut state_block, state_block_recorder) =
                 crate::block::ValidBlock::start_component_execution(&block.clone().into(), state)
                     .expect("original writer-first component execution");
+            let (controller, record_gas) =
+                first_authority_record(&state_block.world, &authority, &keypair);
+            let expected_gas = instruction_gas + record_gas;
             state_block.gas_limit_per_block = expected_gas;
+            // The next signed input reuses the recorded controller and needs only its own work.
+            let cap_error = format!(
+                "block gas limit exceeded: {} > {expected_gas}",
+                expected_gas + instruction_gas
+            );
 
             let valid = block
                 .validate_and_record_transactions(&mut state_block, state_block_recorder)
@@ -11604,11 +11626,15 @@ pub(crate) mod tests {
                         result,
                         Err(TransactionRejectionReason::Validation(
                             ValidationFail::NotPermitted(message)
-                        )) if message.contains("block gas limit exceeded")
+                        )) if message == &cap_error
                     ))
                     .count(),
                 2,
                 "every overlay after the cap must fail before execution with parallel_apply={parallel_apply}: {results:?}"
+            );
+            assert_eq!(
+                state_block.world.account_controller(&authority),
+                Some(&controller)
             );
             assert_eq!(
                 state_block.gas_used_in_block, expected_gas,
@@ -11633,15 +11659,15 @@ pub(crate) mod tests {
             "rejected_overlay_marker".parse().expect("metadata key"),
             Json::new("must roll back"),
         ));
-        let expected_gas = crate::gas::meter_instructions(
+        let instruction_gas = crate::gas::meter_instructions(
             core::slice::from_ref(&instruction),
-            &crate::gas::DEFAULT_ZK_GAS,
+            &state.view().zk().gas,
         )
         .expect("completed fixture gas quote");
-        assert!(expected_gas > 0, "the fixture must consume gas");
+        assert!(instruction_gas > 0, "the fixture must consume gas");
         let transaction = TransactionBuilder::new(
             state.network_id,
-            authority,
+            authority.clone(),
             iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
         )
         .with_instructions([instruction])
@@ -11661,7 +11687,8 @@ pub(crate) mod tests {
         let (mut state_block, state_block_recorder) =
             crate::block::ValidBlock::start_component_execution(&block.clone().into(), state)
                 .expect("original writer-first component execution");
-        state_block.gas_limit_per_block = expected_gas.saturating_mul(4);
+        let (_, record_gas) = first_authority_record(&state_block.world, &authority, &keypair);
+        state_block.gas_limit_per_block = instruction_gas + record_gas;
 
         let valid = block
             .validate_and_record_transactions(&mut state_block, state_block_recorder)
@@ -11683,7 +11710,9 @@ pub(crate) mod tests {
             .map(|(_, _, result)| result.0.clone())
             .collect::<Vec<_>>();
         assert!(matches!(results.as_slice(), [Err(_)]), "{results:?}");
-        assert_eq!(state_block.gas_used_in_block, expected_gas);
+        assert_eq!(state_block.gas_used_in_block, instruction_gas + record_gas);
+        // A fee-free rejection retains the work but rolls back the controller write.
+        assert!(state_block.world.account_controller(&authority).is_none());
     }
     fn add_pipeline_metadata_trigger(
         state: &State,

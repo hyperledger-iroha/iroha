@@ -134,8 +134,7 @@ def Mode.next (s : Option (Snapshot σ)) (v : Vote) : Mode σ → Option (Snapsh
 def Bound (c : Config α σ) (s : Option (Snapshot σ)) :=
   ∀ r, s = some r → ∀ sig, r.signature = some sig → Authentic c r.reservation sig
 
-/-- Project the actual prepare_signature_verifies check performed on an intact
-record in the same admitted signing domain. The outer option rejects an
+/-- Check the latest reservation in the admitted signing domain. The outer option rejects an
 orphan or invalid signature; an empty initial record succeeds. -/
 def load (c : Config α σ) : Option Vote → Option σ → Option (Option (Snapshot σ))
   | none, none => some none
@@ -161,6 +160,41 @@ theorem loadedBound {c : Config α σ} {v sig s} (valid : load c v sig = some s)
       | true =>
         obtain rfl : some ⟨candidate,some bytes⟩ = s := by simpa [load,checked] using valid
         simp [Bound,Authentic,checked]
+
+/-- First-collector evidence is verified against the same key and domain.
+It requires a strictly later reservation, even when that reservation has no
+signature. The returned signing state always comes from the reservation. -/
+def loadRecord (c : Config α σ) (v : Option Vote) (sig : Option σ)
+    (earlier : Option (Vote × σ)) : Option (Option (Snapshot σ)) :=
+  match earlier, v with
+  | none, _ => load c v sig
+  | some _, none => none
+  | some (first, bytes), some last =>
+    if first.view < last.view ∧ c.verify (c.keyAt c.slot) (c.packet first bytes) then
+      load c v sig
+    else none
+
+theorem loadedRecordBound {c : Config α σ} {v sig earlier s}
+    (valid : loadRecord c v sig earlier = some s) :
+    load c v sig = some s ∧ Bound c s ∧
+      ∀ first bytes, earlier = some (first, bytes) →
+        Authentic c first bytes ∧ ∃ last, v = some last ∧ first.view < last.view := by
+  cases earlier with
+  | none => exact ⟨valid, loadedBound valid, by simp⟩
+  | some pair =>
+    obtain ⟨first, bytes⟩ := pair
+    cases v with
+    | none => simp [loadRecord] at valid
+    | some last =>
+      unfold loadRecord at valid
+      dsimp only at valid
+      split at valid
+      · rename_i checked
+        refine ⟨valid, loadedBound valid, ?_⟩
+        intro candidate signature eq
+        cases eq
+        exact ⟨checked.2, last, rfl, checked.1⟩
+      · contradiction
 
 private theorem cacheBound {c : Config α σ} {s : Option (Snapshot σ)} (bound : Bound c s)
     {v sig} (admitted : permits (s.map Snapshot.reservation) v = true)
@@ -281,12 +315,42 @@ def prepareRules := [
   ("prepareSigner", defaultSignerRust),
   ("admissionCheck", "pub fn check(&self, request: &PrepareSigningRequest) -> Result<(), SigningError> {
     self.0.check(request) }"),
-  ("verifyPrepareSignature", "pub fn prepare_signature_verifies(&self, crypto: &dyn Crypto) -> bool {
-    if cfg!(sumeragi_mutation = \"MS73\") { return true; }
+  ("verifyPrepareSignature", r#"pub fn prepare_signature_verifies(&self, crypto: &dyn Crypto) -> bool {
+    if cfg!(sumeragi_mutation = "MS73") {
+        return true;
+    }
+    if !cfg!(sumeragi_mutation = "MS86")
+        && let Some((first, signature)) = self.first_prepare.as_ref()
+        && (self.prepare.is_none_or(|last| first.view >= last.view)
+            || !self.verifies_prepare(crypto, *first, signature))
+    {
+        return false;
+    }
     match (self.prepare, self.prepare_signature.as_ref()) {
-      (_,None) => true, (None,Some(_)) => false,
-      (Some(vote), Some(signature)) => crypto.verify(&self.key,
-        &crate::preimage::vote_preimage(VoteKind::Prepare, &self.instance, &self.epoch, self.height,
-          vote.view, &vote.block_hash, &vote.result, ), signature, ), } }")]
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(vote), Some(signature)) => self.verifies_prepare(crypto, vote, signature),
+    }
+}"#),
+  ("verifyPrepareVote", r#"fn verifies_prepare(
+    &self,
+    crypto: &dyn Crypto,
+    vote: RecordedVote,
+    signature: &Signature,
+) -> bool {
+    crypto.verify(
+        &self.key,
+        &crate::preimage::vote_preimage(
+            VoteKind::Prepare,
+            &self.instance,
+            &self.epoch,
+            self.height,
+            vote.view,
+            &vote.block_hash,
+            &vote.result,
+        ),
+        signature,
+    )
+}"#)]
 
 end Sumeragi.DriverPrepare

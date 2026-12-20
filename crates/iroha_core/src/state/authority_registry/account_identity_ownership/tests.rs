@@ -7,6 +7,7 @@ use crate::{
     state::{
         State,
         authority_registry::{
+            borrowed_controller_work::unassigned_curve_account,
             complete::capture_accounts_table_once,
             leaf::{LeafError, LeafLimits},
         },
@@ -357,6 +358,27 @@ fn exact_identity_reference_keeps_implicit_accounts_and_fixed_account_work() {
         .insert(ALICE_ID.clone(), details(None, vec![]));
     assert_eq!(exact_world_work(&implicit), 2);
     without_allocations(|| CheckedAccountIdentities::capture(&implicit, 2)).unwrap();
+}
+
+#[test]
+fn committed_identity_reference_captures_one_account_at_the_row_limit() {
+    let state = State::new_for_testing(
+        single(),
+        Kura::blank_kura_for_testing(),
+        LiveQueryStore::start_test(),
+    );
+    let limits = LeafLimits {
+        max_tables: 1,
+        max_rows: 1,
+        max_payload_bytes: 16_384,
+        max_ordered_table_bytes: 32_768,
+        max_streamed_value_bytes: 131_072,
+    };
+    let snapshot = capture_accounts_table_once(&state, limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.table_id(), "world.accounts");
+    assert_eq!(snapshot.row_count(), 1);
 }
 
 #[test]

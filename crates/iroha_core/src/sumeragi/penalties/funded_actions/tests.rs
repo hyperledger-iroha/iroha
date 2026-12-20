@@ -25,9 +25,9 @@ fn fields<'a>(peer: &'a PeerId, validator: &'a AccountId) -> SlashFields<'a> {
     }
 }
 
-fn demand(validator: &AccountId) -> ActionDemand {
+fn demand() -> ActionDemand {
     let mut demand = ActionDemand::default();
-    demand.slash(validator).unwrap();
+    demand.slash().unwrap();
     demand.marker().unwrap();
     demand
 }
@@ -38,7 +38,7 @@ fn collect(
     amount: &Quantity,
     pool: &AllocationBudget,
 ) -> Result<FundedPenaltyActions, EvidencePreparationError> {
-    let mut builder = ActionBuilder::new(demand(validator), pool)?;
+    let mut builder = ActionBuilder::new(demand(), pool)?;
     builder.slash(
         fields(peer, validator),
         ChargedQuantity::try_copy(amount, pool).map_err(EvidencePreparationError::from)?,
@@ -155,12 +155,10 @@ fn action_graph_retains_exact_layouts_pointers_and_original_pool_through_moves()
     let (peer, validator, amount) = source();
     let pool = AllocationBudget::new(1 << 20);
     let foreign = AllocationBudget::new(1 << 20);
-    let mut expected = demand(&validator).backing_bytes().unwrap()
+    let expected = demand().backing_bytes().unwrap()
         + peer.public_key().retained_allocation_layout().size()
         + amount.admission_clone_layout().unwrap().size();
-    validator
-        .for_each_admission_clone_layout(|layout| expected += layout.size())
-        .unwrap();
+    assert_eq!(demand().ledger_capacity().unwrap(), 3);
     let graph = collect(&peer, &validator, &amount, &pool).unwrap();
     assert_eq!(
         pool.reserved_bytes(),
@@ -213,10 +211,9 @@ fn action_graph_retains_exact_layouts_pointers_and_original_pool_through_moves()
 
 #[test]
 fn action_backing_rejects_foreign_reservation_before_allocation() {
-    let (_, validator, _) = source();
     let pool = AllocationBudget::new(1 << 20);
     let foreign = AllocationBudget::new(1 << 20);
-    let demand = demand(&validator);
+    let demand = demand();
     let original = pool
         .try_reserve_bytes(demand.backing_bytes().unwrap())
         .unwrap();
@@ -248,7 +245,7 @@ fn action_graph_refuses_every_physical_layout_without_capacity_wait() {
         .unwrap(),
     );
     for validator in [validator, multisig] {
-        let demand = demand(&validator);
+        let demand = demand();
         let mut layouts = vec![
             Layout::array::<NposPenaltyAction>(demand.actions).unwrap(),
             Layout::array::<AllocationCharge>(demand.ledger_capacity().unwrap()).unwrap(),
@@ -306,7 +303,7 @@ fn action_graph_keeps_original_capacity_observation_and_cleans_partial_unwind() 
     let foreign = AllocationBudget::new(1 << 20);
     let blocker = pool.try_reserve_bytes(pool.limit_bytes()).unwrap();
     let expected = pool
-        .try_reserve_bytes(demand(&validator).backing_bytes().unwrap())
+        .try_reserve_bytes(demand().backing_bytes().unwrap())
         .unwrap_err();
     let error = collect(&peer, &validator, &amount, &pool).unwrap_err();
     assert!(matches!(&error, EvidencePreparationError::Admission(actual) if actual == &expected));
@@ -323,7 +320,7 @@ fn action_graph_keeps_original_capacity_observation_and_cleans_partial_unwind() 
     drop(blocker);
     assert!(waiter.poll_wait(wait, &mut context).is_ready());
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut builder = ActionBuilder::new(demand(&validator), &pool).unwrap();
+        let mut builder = ActionBuilder::new(demand(), &pool).unwrap();
         builder
             .slash(
                 fields(&peer, &validator),
@@ -355,7 +352,7 @@ fn funded_slash_amount_matches_shared_arithmetic_and_deduplicates_without_new_gr
         let expected = crate::smartcontracts::isi::staking::max_slash_amount(&amount, bps).unwrap();
         assert_eq!(actual.get(), &expected);
     }
-    let mut builder = ActionBuilder::new(demand(&validator), &pool).unwrap();
+    let mut builder = ActionBuilder::new(demand(), &pool).unwrap();
     for _ in 0..2 {
         let original = ChargedQuantity::try_copy(&amount, &pool).unwrap();
         if builder.values.as_slice().len() == builder.values.capacity() {
@@ -395,7 +392,7 @@ fn duplicate_suppression_reads_only_the_ordered_current_key_run() {
     let pool = AllocationBudget::new(1 << 20);
     let (earlier, later) = (Hash::prehashed([1; 32]), Hash::prehashed([11; 32]));
     assert!(earlier < later);
-    let mut geometry = demand(&validator);
+    let mut geometry = demand();
     // Spare slots: refusal must come from key order, never from full backing.
     geometry.marker().unwrap();
     geometry.marker().unwrap();

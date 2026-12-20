@@ -23074,7 +23074,9 @@ None,
         );
         let authority = dm::AccountId::new(authority_keypair.public_key().clone());
         let authority_account = Account::new(authority.clone()).build(&authority);
-        let state = build_state(World::with([], [authority_account], []));
+        let mut world = World::with([], [authority_account], []);
+        crate::test_utils::record_draft_controller(&mut world, &authority, &authority_keypair);
+        let state = build_state(world);
         let contract_address = derived_universal_contract_address(&authority, 1);
         install_contract_instance(
             state.as_ref(),
@@ -23543,9 +23545,9 @@ None,
         assert_eq!(queue.active_len(), 0, "missing authenticated native root cannot acquire custody");
 
         let account = Account::new(request.authority.clone()).build(&request.authority);
-        let mut app = crate::tests_runtime_handlers::mk_native_app_state_for_tests_with_world(
-            World::with([], [account], []),
-        );
+        let mut world = World::with([], [account], []);
+        crate::test_utils::record_draft_controller(&mut world, &request.authority, &key);
+        let mut app = crate::tests_runtime_handlers::mk_native_app_state_for_tests_with_world(world);
         let address = iroha_data_model::smart_contract::ContractAddress::derive(
             app.state.network_id_ref(), &request.authority, 2,
             iroha_model_base::topology::DataSpaceId::UNIVERSAL,
@@ -23639,7 +23641,9 @@ None,
         );
         let authority = dm::AccountId::new(keypair.public_key().clone());
         let account = Account::new(authority.clone()).build(&authority);
-        let state = build_state(World::with([], [account], []));
+        let mut world = World::with([], [account], []);
+        crate::test_utils::record_draft_controller(&mut world, &authority, &keypair);
+        let state = build_state(world);
         let address = derived_universal_contract_address(&authority, 1);
         install_contract_instance(state.as_ref(), &authority, &keypair, &address);
         let queue = build_queue();

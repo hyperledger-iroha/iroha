@@ -44,6 +44,13 @@ fn paid_append_frames() -> [iroha_data_model::block::SharedSignedBlock; 2] {
 
 #[test]
 fn quota_checked_frame_reaches_the_durable_writer_only_on_the_same_unmetered_graph() {
+    // Concurrent genesis fixtures replace the process-wide instruction
+    // registry, which intentionally invalidates the compared frame.
+    if crate::unit_test_support::run_in_isolated_harness(
+        "kura::tests::quota_checked_frame_reaches_the_durable_writer_only_on_the_same_unmetered_graph",
+    ) {
+        return;
+    }
     let [genesis, paid] = paid_append_frames();
     let wire = paid.encode_wire().unwrap();
     let original = paid
@@ -56,10 +63,11 @@ fn quota_checked_frame_reaches_the_durable_writer_only_on_the_same_unmetered_gra
         .unwrap();
     let independent = share_storage_fixture(paid.as_ref().clone());
     assert!(compared.covers_stored_wire(&paid));
-    for (block, nested, reuses) in [
-        (&paid, false, 1),
-        (&independent, false, 0),
-        (&paid, true, 0),
+    for (block, nested, replace_registry, reuses) in [
+        (&paid, false, false, 1),
+        (&independent, false, false, 0),
+        (&paid, true, false, 0),
+        (&paid, false, true, 0),
     ] {
         let mut kura = Kura::blank_kura_for_testing();
         kura.store_block(genesis.clone()).unwrap();
@@ -82,6 +90,12 @@ fn quota_checked_frame_reaches_the_durable_writer_only_on_the_same_unmetered_gra
         kura.check_storage_budget(&paid, Some(&mut proposal))
             .unwrap();
         assert_eq!(proposal.budgeted.as_ref().unwrap().as_framed(), wire);
+        if replace_registry {
+            iroha_data_model::isi::set_instruction_registry(
+                iroha_data_model::instruction_registry::default(),
+            );
+            assert!(!compared.covers_stored_wire(&paid));
+        }
         APPEND_FRAME_REUSES.set(0);
         {
             let _scope = nested.then(|| {
@@ -103,6 +117,11 @@ fn quota_checked_frame_reaches_the_durable_writer_only_on_the_same_unmetered_gra
 
 #[test]
 fn quota_checked_frame_retires_on_contention_and_never_skips_metered_work() {
+    if crate::unit_test_support::run_in_isolated_harness(
+        "kura::tests::quota_checked_frame_retires_on_contention_and_never_skips_metered_work",
+    ) {
+        return;
+    }
     let [_, paid] = paid_append_frames();
     let original = paid
         .canonical_resultless_proposal()

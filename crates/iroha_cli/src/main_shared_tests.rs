@@ -3496,3 +3496,16 @@ fn version_is_supplied_by_the_executable() {
     assert_eq!(error.kind(), ErrorKind::DisplayVersion);
     assert_eq!(error.render().to_string(), "iroha executable-version\n");
 }
+
+#[test]
+fn zeroed_stream_buffer_preserves_fixed_chunk_geometry() {
+    let buffer = zeroed_stream_buffer().expect("bounded stream buffer");
+    assert_eq!(buffer.len(), 64 * 1024);
+    assert!(buffer.iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn zeroed_stream_buffer_retains_typed_capacity_refusal() {
+    let error = try_zeroed_buffer(usize::MAX).expect_err("unrepresentable byte capacity");
+    assert!(error.is::<std::collections::TryReserveError>());
+}

@@ -66,7 +66,7 @@ fn seed_active_account_alias_binding(world: &mut World, owner: &AccountId, alias
         .expect("active account alias must define a valid account scope");
 }
 /// Retain the canonical live domain lease needed by a component's domain-owned state.
-fn seed_trigger_domain_name_lease(
+pub(super) fn seed_trigger_domain_name_lease(
     tx: &mut StateTransaction<'_, '_>,
     owner: &AccountId,
     domain_id: &DomainId,

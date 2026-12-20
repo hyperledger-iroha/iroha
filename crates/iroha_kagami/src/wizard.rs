@@ -1575,6 +1575,8 @@ mod tests {
     }
     #[test]
     fn public_taira_bundle_uses_expected_network_identity() {
+        use iroha_data_model::account::AccountAddress;
+
         const EXPECTED_TAIRA_CHAIN_ID: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
         const EXPECTED_TAIRA_CHAIN_DISCRIMINANT: i64 = 369;
         let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1605,22 +1607,35 @@ mod tests {
             Some(EXPECTED_TAIRA_CHAIN_ID),
             "public Taira genesis source template must match the shipped live chain id"
         );
-        assert!(
-            config_text.contains("testu"),
-            "public Taira config.toml must render testnet i105 literals"
+        assert_eq!(
+            genesis
+                .get("chain_discriminant")
+                .and_then(JsonValue::as_i64),
+            Some(EXPECTED_TAIRA_CHAIN_DISCRIMINANT),
+            "public Taira genesis source template must keep the shipped address discriminant"
         );
-        assert!(
-            !config_text.contains("sorau"),
-            "public Taira config.toml must not leak mainnet i105 literals"
-        );
-        assert!(
-            genesis_text.contains("testu"),
-            "public Taira genesis source template must render testnet i105 literals"
-        );
-        assert!(
-            !genesis_text.contains("sorau"),
-            "public Taira genesis source template must not leak mainnet i105 literals"
-        );
+        // The first symbol after the chain sentinel belongs to the account payload.
+        // Include asset#account and sponsor/program literals alongside standalone IDs.
+        for (source, text) in [
+            ("config.toml", config_text.as_str()),
+            ("genesis.template.json", genesis_text.as_str()),
+        ] {
+            let mut found_account = false;
+            for literal in text.split(['"', '\'', '#', '/']) {
+                if let Ok(discriminant) = AccountAddress::i105_discriminant(literal) {
+                    assert_eq!(
+                        i64::from(discriminant),
+                        EXPECTED_TAIRA_CHAIN_DISCRIMINANT,
+                        "public Taira {source} must use testnet I105 accounts exclusively"
+                    );
+                    found_account = true;
+                }
+            }
+            assert!(
+                found_account,
+                "public Taira {source} must include I105 accounts"
+            );
+        }
         let first_tx_instructions = genesis
             .get("transactions")
             .and_then(JsonValue::as_array)

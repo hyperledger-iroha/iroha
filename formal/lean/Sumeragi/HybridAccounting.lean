@@ -164,7 +164,7 @@ theorem limits {n m : Nat} (legal : admitted n) (within : m ≤ committeeQ n) :
 The historical parent CommitQC belongs to the previous committee.
 The proposal has a leader and manifest signature and up to two current
 lists (TC and its high). A full safety record instead has six current
-lists plus retained proposal and Prepare signatures. These count all
+lists plus the proposal signature and the first and latest Prepare signatures. These count all
 positions even when they would hold repeated copies of a certificate.
 No production hybrid record or suite rollout is asserted here. -/
 
@@ -172,7 +172,7 @@ def proposal (prior current : Nat) (parent : Bool) (lists : Nat) :=
   (2 + (if parent then committeeQ prior else 0) + lists * committeeQ current) * sigBytes
 
 def recordAllowance (prior current : Nat) :=
-  (2 + committeeQ prior + 6 * committeeQ current) * sigBytes
+  (3 + committeeQ prior + 6 * committeeQ current) * sigBytes
 
 /-- Apply the design estimate to each of the two current frame allowances. -/
 def projectedBudget (growth : Nat) := 16777216 + 2 * (5970122 + growth)
@@ -180,7 +180,7 @@ def projectedBudget (growth : Nat) := 16777216 + 2 * (5970122 + growth)
 theorem transition {prior current lists : Nat} (old : admitted prior) (now : admitted current)
     (parent : Bool) (slots : lists ≤ 2) :
     proposal prior current parent lists ≤ 215085 ∧
-    recordAllowance prior current ≤ 493041 ∧
+    recordAllowance prior current ≤ 496350 ∧
     projectedBudget (proposal prior current parent lists) + 4406802 ≤ 33554432 := by
   have before := (limits old (Nat.zero_le _)).2.1
   have after := (limits now (Nat.zero_le _)).2.1
@@ -191,7 +191,7 @@ theorem transition {prior current lists : Nat} (old : admitted prior) (now : adm
 /-- The largest committee realizes both length bounds. -/
 example :
     qcDigest 31 = 69765 ∧ tcDigest 31 21 = 70002 ∧
-    proposal 31 31 true 2 = 215085 ∧ recordAllowance 31 31 = 493041 ∧
+    proposal 31 31 true 2 = 215085 ∧ recordAllowance 31 31 = 496350 ∧
     projectedBudget (proposal 31 31 true 2) + 4406802 = 33554432 := by decide
 
 /-- A historical 31-member parent and four-member child need 21+3+3

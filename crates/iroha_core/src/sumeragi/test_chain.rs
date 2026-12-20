@@ -1442,6 +1442,14 @@ impl CertifiedTestChain {
         )
     }
 
+    /// Route subsequent committed blocks through the node's queue cleanup.
+    #[cfg(test)]
+    pub(crate) fn attach_queue(&self, queue: Arc<crate::queue::Queue>) {
+        self.executor
+            .attach_queue(queue)
+            .expect("fixture Queue attachment");
+    }
+
     /// The State the chain applies to.
     #[must_use]
     pub fn state(&self) -> &Arc<State> {
@@ -1465,7 +1473,21 @@ impl CertifiedTestChain {
         &mut self,
         op: super::driver::exec::ExecOp,
     ) -> super::driver::exec::ExecDone {
-        super::driver::replay_worker(&mut self.executor, &self.blocks, op)
+        use super::driver::exec::{ExecDone, ExecOp};
+
+        // Startup replay and proposal construction both read the fixture tip.
+        // A durable append alone still leaves the previous State visible.
+        let published = match &op {
+            ExecOp::Commit(job) => Some((job.qc.height, job.qc.block_hash, job.qc.result)),
+            _ => None,
+        };
+        let done = super::driver::replay_worker(&mut self.executor, &self.blocks, op);
+        if let (Some(tip), ExecDone::Committed(Ok(_))) = (published, &done)
+            && tip.0 > self.tip.0
+        {
+            self.tip = tip;
+        }
+        done
     }
 
     /// The signed genesis block.
@@ -2249,6 +2271,19 @@ impl PendingTestExecution<'_> {
     /// # Errors
     /// Refuses changed signing choices, source mutation, invalid quorum, or production refusal.
     pub fn prepare(&mut self, signers: Signers) -> Result<(), String> {
+        self.prepare_observing_allocation(signers, |_| {})
+    }
+
+    /// Prepare the retained execution and expose a deferred allocation refusal
+    /// to the test before converting the original diagnostic to text.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::prepare`].
+    pub fn prepare_observing_allocation(
+        &mut self,
+        signers: Signers,
+        observe: impl FnOnce(&iroha_allocation::AllocationRefusal),
+    ) -> Result<(), String> {
         if let Some((original, _)) = &self.certificate {
             if *original != signers {
                 return Err("original pending certificate cannot be replaced".into());
@@ -2277,7 +2312,15 @@ impl PendingTestExecution<'_> {
                 )) if std::time::Instant::now() < busy_until => {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                other => break other.map_err(|error| error.to_string())?,
+                Err(error) => {
+                    if let super::driver::traits::PublicationError::Deferred(reason) = &error
+                        && let Some(refusal) = reason.allocation_refusal()
+                    {
+                        observe(refusal);
+                    }
+                    return Err(error.to_string());
+                }
+                Ok(prepared) => break prepared,
             }
         };
         match prepared {

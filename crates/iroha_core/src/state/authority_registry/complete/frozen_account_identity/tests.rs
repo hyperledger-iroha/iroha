@@ -13,6 +13,7 @@ use crate::{
                     details, exact_work, fixture, opaque, single, uaid, without_allocations,
                 },
             },
+            borrowed_controller_work::unassigned_curve_account,
             complete::{
                 capture_accounts_table_once, table_capture::frozen::capture_original_table_once,
             },

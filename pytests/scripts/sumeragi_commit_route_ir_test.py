@@ -26,6 +26,26 @@ def test_release_requires_the_returned_watermark():
         gate.observe(graph, args, {}, leaves)
 
 
+def test_prepare_ack_uses_both_reported_sequence_and_returned_watermark():
+    graph = {
+        "bb0": ["_5 = PersistQueue::done(copy _2, copy _3) -> [return: bb1, unwind continue];"],
+        "bb1": ["_6 = driver::Kernel::acknowledge_dispatched_prepare(copy _1, copy _3, copy _5)"
+                " -> [return: bb2, unwind continue];"],
+        "bb2": ["return;"],
+    }
+    leaves = {
+        ("PersistQueue::done", "writer", "reported"): ("watermark", "done"),
+        ("driver::Kernel::acknowledge_dispatched_prepare", "kernel", "reported", "watermark"):
+            (None, "ack prepare"),
+    }
+    args = ["kernel", "writer", "reported"]
+    assert gate.observe(graph, args, {}, leaves)[0] == ["done", "ack prepare"]
+    for src, dst in [("copy _5", "copy _3"), ("copy _3", "copy _5")]:
+        changed = graph | {"bb1": [graph["bb1"][0].replace(src, dst)]}
+        with pytest.raises(gate.Unsupported):
+            gate.observe(changed, args, {}, leaves)
+
+
 def test_commit_preserves_body_and_qc_in_the_same_arc():
     # Use the same value representation as the production commit path.
     graph = {

@@ -1941,6 +1941,27 @@ mod tests {
             "each selected native row stays within one source item"
         );
         asset_fi::FiLinkReaderFixture::put(&mut tx, policy_key.clone(), &policy(1));
+        // The inline slot is charged before any key scratch. A page that
+        // cannot hold the slot fails admission. The exact slot leaves zero
+        // graph space, so even the first account rendering must defer.
+        let inline = u64::try_from(core::mem::size_of_val(&observed)).unwrap();
+        let single = |bytes| {
+            asset_fi_context::collect(
+                &query,
+                &params,
+                OrdinaryCursorMode::Ephemeral,
+                page_geometry_test_limits(1, bytes),
+                &tx,
+            )
+        };
+        assert!(matches!(
+            single(inline - 1),
+            Err(QueryAttemptError::Rejected(Error::CapacityLimit))
+        ));
+        assert!(matches!(
+            single(inline),
+            Err(QueryAttemptError::Deferred(_))
+        ));
         assert!(
             matches!(
                 asset_fi_context::collect(
@@ -3142,6 +3163,10 @@ mod tests {
             Err(Error::CapacityLimit)
         ));
     }
+    // Torii admits full actions under a separate source profile (see
+    // specs/torii_query_cursor_modes.md). Active IDs keep the name/ID profile.
+    const FULL_TRIGGER_SOURCE_BYTES: u64 = 4 * 1024;
+
     #[test]
     fn bounded_trigger_rows_preserve_typed_order_and_frozen_cursor_prefix() {
         use iroha_data_model::query::parameters::FetchSize;
@@ -3195,7 +3220,7 @@ mod tests {
                     norito::codec::Encode::encode(&FindActiveTriggerIds),
                 )),
             ];
-            for query in queries {
+            for (query, limits) in queries.into_iter().zip([limits, id_limits]) {
                 let request = super::super::ValidQueryRequest {
                     request: QueryRequest::Start(
                         QueryWithParams::new(&query, params.clone()).unwrap(),
@@ -3325,18 +3350,17 @@ mod tests {
                     usize::MAX,
                     usize::MAX,
                     usize::MAX,
-                    usize::try_from(allocated - 1).unwrap(),
+                    usize::try_from(allocated.saturating_sub(1)).unwrap(),
                     usize::MAX,
                 );
-                assert!(
-                    norito::core::with_decode_limits_measured(outer, || own_trigger_row(
-                        source,
-                        maximum,
-                        &mut outer_graph
-                    ))
-                    .0
-                    .is_err()
-                );
+                let (result, _) = norito::core::with_decode_limits_measured(outer, || {
+                    own_trigger_row(source, maximum, &mut outer_graph)
+                });
+                if allocated == 0 {
+                    assert_eq!(norito::encode_canonical(&result?).unwrap(), canonical);
+                } else {
+                    assert!(matches!(result, Err(Error::CapacityLimit)));
+                }
                 ordinal += 1;
                 Ok(std::ops::ControlFlow::Continue(()))
             })

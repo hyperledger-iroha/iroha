@@ -162,9 +162,10 @@ Scoped account-alias capture uses one sealed committed/frozen relation over the
 original account, alias and reverse-index readers. It preserves Current accounts,
 aliases and reverse buckets before the same Predecessor passes, checking exact
 membership, account existence, primary labels and the existing raw-PII restriction.
-Every physical advance, complete mask/lookup/member tail, controller/alias equality
-and label scan is prepaid. The 7,814-unit Single Ed25519 reference changes only local
-work scheduling; wider or quadratic cuts can defer without changing validity or gas.
+The relation prepays each physical advance, complete mask, lookup and membership
+scan, both operands of every comparison and the full label scan. Each account ID
+costs 50 units. The 8,070-unit reference schedules local work for both images.
+Larger sets or quadratic scans can defer capture without changing validity or gas.
 All three committed currentness Results precede validation and encoding outcomes;
 encoding retains native reader release and the State generation fence. Frozen
 capture requires all three actual State targets, equal acquisition modes and the
@@ -240,24 +241,23 @@ replaced. Recovery retains complete predecessor memberships and redundant source
 touches without modifying canonical source rows or undo. This is snapshot index
 reconstruction, not an authenticated live capture or finalized State root.
 
-The canonical asset-definition reader checks exact owner groups, optional domain
-groups, definition-to-domain lookups and confidential-policy transition indexes
-in both retained native images before encoding. Referenced domains must exist in
-the same image, and restricted definitions must own a domain. Pending policies
-must have a valid shape; exact height/definition memberships and nonzero counts
-are checked against the complete original definitions, not `zk_assets` or another
-derived index. All seven original readers survive through the final identity
-check. Committed and frozen consumers share one sealed relation over these seven
-actual owners, preserving each original Current/Predecessor phase and source/index
-error. Complete physical scans, masked rows, no-op/absent undo, post-match lookup
-and member tails admit both full typed comparison operands before access. One
-reference row with a Single Ed25519 controller, 126 domain bytes and a pending
-policy window costs 3,868 local work units across both images; this is no validity
-or gas limit. All seven committed currentness Results precede propagation; readers
-survive encoding and are dropped before the final State generation fence. Frozen
-capture requires their actual StateBlock targets, matching Ordinary/Replace modes
-and original State pool, with no refresh from later target publication. Dense cuts
-can defer locally and retry the same immutable source with more admitted work.
+The canonical asset-definition reader checks direct homes against registration
+incarnations, exact owner groups, optional domain groups, definition-to-domain
+lookups and pending confidential-policy transitions. Referenced domains must
+exist in the same image. Restricted definitions require an owning domain or a
+direct home. Pending policies must have a valid shape, exact height/definition
+memberships and nonzero counts derived from the original definitions.
+
+Committed and frozen capture share one sealed relation over nine native
+sources. Each phase preserves Current and Predecessor error order. Both
+comparison operands are prepaid through complete physical scans, including
+masked rows, absent undo rows and entries after a match. A reference row
+with a 50-byte account commitment, 126 domain bytes and a pending policy
+window costs 3984 units across both images. All nine currentness probes
+complete before the committed result propagates. Readers survive encoding
+and are dropped before the final State generation fence. Frozen capture
+requires the original StateBlock targets, matching Ordinary or Replace modes
+and the original State pool. Dense histories may require additional local work.
 Fresh runtime qualification and remaining native reader/control, serializer and
 restore allocation custody remain open; see the
 [source-coupled definition relation](frozen_asset_definition_relation.md). The balance
@@ -265,8 +265,8 @@ reader separately
 checks its five derived indexes, including exact domain projections and holder
 membership over all account/definition partitions. Both zero and nonzero holder
 checks use the same current or predecessor source image; source undo tombstones
-and inspected range rows consume the local work allowance. All eight original
-balance/reference/index readers survive through encoding. These scoped checks
+and inspected range rows consume the local work allowance. All ten original
+balance, reference and index readers survive through encoding. These scoped checks
 do not establish a complete State commitment or finalized anchor.
 
 Contract-alias capture checks the exact inverse lookup and the shared persisted
@@ -286,9 +286,10 @@ provenance primitive selects only the maximal account-ID-rekey suffix: those
 predecessors must be distinct, retired and unambiguous, while alias reassignment
 history may refer to live accounts or repeat historical occurrences. Every active
 account exists, every existing alias matches its record, and a record may remain
-after alias cleanup. Physical rows, undo tombstones, inspected history and the
-shared provenance scans consume bounded local work before access; dense histories
-may require a larger local capture allowance. The catalog uses this checked
+after alias cleanup. The relation prepays physical rows, undo tombstones,
+history and provenance scans. Each account ID costs 50 units. The local
+19,910-unit reference covers two accounts and one reassignment across both
+images. Dense histories can require more work. The catalog uses this checked
 reader directly. Snapshot reconstruction also validates both retained record,
 account and alias images before replacing the occurrence index. It preserves the
 original source rows and undo, complete predecessor buckets and redundant source
@@ -338,11 +339,10 @@ canonical encoding and the final native/State publication fences. It preserves
 the existing lifecycle, current/pending owner-account and active-code rules,
 including inactive bindings and no requirement for historical origin accounts.
 Borrowed equality scans precharge physical rows, masked rows, tombstones and
-nested key/reason geometry. Each V1 hash-to-point attempt is admitted before its
-hash and strict uncached Ed25519 check; work exhaustion remains local refusal.
-Bytes-only derivation allocates no key or error backing and never consults the
-parse cache. The same private hash/counter loop preserves ordinary `subject_id`
-cached parsing and separately owned final account construction.
+the complete key and reason bytes. Before deriving the contract subject,
+validation charges the stored 50-byte account commitment and the canonical
+address bytes. `subject_id()` derives the protocol account in the
+`CONTRACT_SUBJECT` domain. Work exhaustion remains a local refusal.
 
 Restore validates both original source images before replacing the reverse
 index and retains canonical source/undo unchanged. Reverse undo records only
@@ -404,19 +404,26 @@ complete frozen StateBlock, both original matching-mode owners and its pool. It
 does not establish proposal admission, exact JSON, operator identity, Parliament
 execution/status/history or policy correctness.
 
-The same 217-output table catalog derives both committed and original-frozen
-callbacks from each of its 192 native field declarations. Frozen native callbacks
-retain the actual selected field and concrete storage mode, require complete World
-freeze and exact State target ownership, and use the original State encoding pool.
-They return only existing scoped paired-table snapshots. Raw encoding does not
-validate dependent indexes or other fields' modes and identities. Verifier and
-domain-owner, account-identity, account-alias, asset-definition, asset-balance,
-proof-status, validation-fee, contract-alias, contract-subject, escrow,
-repo-agreement, NFT/RWA, account-rekey and trigger action/contract captures use their
-complete bounded inverse relations. The scoped catalog has 192 raw adapters, 20 checked outputs
-and 5 Musubi and membership outputs with an explicit
-missing original adapter; missing adapters cannot yield partial success. Complete structural/cell/history checks and the sole
-StatePublication integration remain open.
+The [generated State inventory](state_table_inventory.json) identifies 247 canonical
+table outputs. The [table catalog](../crates/iroha_core/src/state/authority_registry/complete/table_capture.rs)
+derives both committed and original-frozen callbacks from each of its 222 native
+field declarations. Frozen native callbacks retain the selected field and concrete
+storage mode, require complete World freeze and exact State target ownership, and use
+the original State encoding pool. They return only scoped paired-table snapshots.
+Raw encoding does not validate dependent indexes or other fields' modes and identities.
+
+Of the other 25 outputs, 20 use checked relations for verifier and proof status,
+domain owners, account identity and aliases, asset definitions and balances,
+validation fees, contract aliases and subjects, escrows, repo agreements, NFTs,
+RWAs, account rekeys, and trigger actions and contracts. Three Musubi outputs and
+two transaction membership outputs require their respective groups. Single-table
+requests for them return `MusubiGroupRequired` or `MembershipGroupRequired`.
+The [frozen catalog tests](../crates/iroha_core/src/state/authority_registry/complete/table_capture/frozen/tests.rs)
+compare raw identities with the generated inventory after excluding the checked
+and grouped outputs, and require the missing-adapter set to be empty. Complete
+structural, cell and history checks and integration with the sole StatePublication
+owner remain open.
+
 Account-rekey capture shares one complete four-source relation across committed
 and frozen owners, preserving canonical rekey provenance and historical audit
 occurrences. It retains native probes and encoding results through the final State

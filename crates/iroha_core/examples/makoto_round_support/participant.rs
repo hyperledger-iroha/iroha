@@ -289,6 +289,7 @@ pub(super) fn run(out: &Path, chain: &mut CertifiedTestChain) -> Result<()> {
             Box::new(crypto()),
             budget.clone(),
             100,
+            &[],
         )
         .map_err(|_| "core startup")?;
         let mut now = 100;

@@ -604,13 +604,15 @@ pub async fn double_sign(
     let (first, second) = delivered?;
     closed?;
 
-    carrier_process
-        .start_checked(
-            network.config_layers_for_peer(carrier_process),
-            Some(&genesis),
-        )
-        .await
-        .wrap_err("restart the original transport process")?;
+    // Reuse the original genesis file. Supplying genesis again would let the previous
+    // boot's Kura height satisfy bootstrap readiness before this process serves HTTP.
+    tokio::time::timeout_at(
+        deadline.into(),
+        carrier_process.start_checked(network.config_layers_for_peer(carrier_process), None),
+    )
+    .await
+    .wrap_err("transport process did not serve HTTP by the double-sign deadline")?
+    .wrap_err("restart the original transport process")?;
     Ok(DoubleSign {
         offender: offender.clone(),
         height,

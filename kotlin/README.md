@@ -1972,8 +1972,15 @@ serve other clients. Closing a client rejects subsequent network operations.
 disposes the response and completes caller cancellation without `onError` or
 `onClosed` callbacks. Blocking SSE reads run on the client's own reader executor;
 `Builder.setReaderExecutor(...)` explicitly borrows an application executor.
-Listeners may close the client from `onOpen`; response ownership is established
-before callbacks run.
+Listeners may close the client from `onOpen`. The client owns the response
+before invoking listeners. Stream completion and error notification are
+separate signals. Code that needs the listener's result must wait for
+`onError` as well as exceptional completion.
+
+Each reconnecting subscription owns its default scheduler. A scheduler passed
+to `setExecutor` remains caller-owned. Closing the subscription cancels retries
+and closes any stream that finishes opening later. A synchronous opening
+failure follows the same retry policy as a later stream failure.
 
 WebSockets use `NettyWebSocketConnector`, injected through
 `ToriiWebSocketClient.builder().setWebSocketConnector(connector)`.

@@ -272,13 +272,15 @@ def test_ms59_requires_both_original_signing_refusals(monkeypatch, tmp_path, def
 
 @pytest.mark.parametrize("platform,unlink,identity,sync", [
     ("unix", "unlinkat(", "before.identity", "self.current().sync()?"),
-    ("windows", "FileDispositionInfo,", "before.0.id", "sync_directory_metadata("),
+    ("windows", "FileDispositionInfoEx,\n                    from_ref(&disposition)", "before.0.id", "sync_directory_metadata("),
 ])
 def test_release_notifies_the_original_reader_before_native_sync(platform, unlink, identity, sync):
     """Pin the fault boundary on both native paths, including the non-host target."""
     native = named_rust_function(
         (ROOT / f"crates/iroha_fs/src/{platform}.rs").read_text(), "remove_file_native")
     assert native.index(unlink) < native.index(f"removed({identity})?") < native.index(sync)
+    if platform == "windows":
+        assert native.index("custody_io::dispose(&file)?") < native.index("removed(before.0.id)?")
     release = named_rust_function(
         (ROOT / "crates/iroha_core/src/sumeragi/bodies.rs").read_text(), "release")
     assert (release.index("directory.remove_regular_observed(")
@@ -297,6 +299,7 @@ def test_release_notifies_the_original_reader_before_native_sync(platform, unlin
         "sim::world::clock_guard::tests::f33_hidden_prepareqc_due_work_block_commits_after_lag",
         "machine::tests::liveness::det_s51_execute_certified_flag",
         "machine::tests::liveness::det_s51_reproposal_q_certifies_without_matching_lock",
+        "machine::tests::handlers::delayed_prepare_below_quorum_survives_empty_timeouts_and_nested_revelation",
     ), "machine/proposal.rs"),
     ("MS52", (
         "sim::world::clock_guard::tests::guard_rules_and_leads",
@@ -644,7 +647,7 @@ def test_mutation_ids_select_one_rule_across_all_implementation_owners():
         [*gate.CORE_MUTATIONS, *gate.DAEMON_MUTATIONS, *gate.P2P_MUTATIONS]
     )
     rows = re.findall(
-        r"^\| (HC\d+|SC4|NET\d+) \| (.+)$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE
+        r"^\| (HC\d+|DAMX\d+|SC4|NET\d+) \| (.+)$", (ROOT / "specs/sumeragi.md").read_text(), re.MULTILINE
     )
     identifiers = [identifier for identifier, _ in rows]
     assert len(identifiers) == len(set(identifiers))
@@ -13216,3 +13219,42 @@ def test_pending_amx_mutations_require_completed_original_cause(monkeypatch, tmp
     assert result["verdict"] == verdict, result
     if defect == "none":
         assert result["named"]["causal_failures"] == dict.fromkeys(rule.tests, True)
+
+
+@pytest.mark.parametrize("mid", ["HC1006", "HC1007"])
+def test_delayed_prepare_mutations_require_the_two_full_member_stall(mid):
+    """Only the pair's progress failure counts, never the control or another fixture."""
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)[mid]
+    selector = "sumeragi::driver::tests::conformance::f40_signed_prefix_recovers_with_quorum_under_pressure"
+    path = "crates/iroha_core/src/sumeragi/driver/tests/conformance.rs"
+    assert rule.tests == (selector,)
+    body = named_rust_function((ROOT / path).read_text(), selector.rsplit("::", 1)[-1])
+    template = "F40 must recover a delayed Prepare quorum with {limited} full members: {report}"
+    assert template in body and "for limited in [1, 2]" in body
+    report = "sumeragi simulation failure"
+    assert report + r"\n" in (ROOT / "crates/iroha_sumeragi/src/sim/world.rs").read_text()
+    message = template.format(limited=2, report=report)
+    assert rule.causes == (gate.ExpectedFailure(message, path),)
+    expected, = rule.causes
+    panic = {"thread": selector, "source": path, "message": message}
+    assert gate.expected_test_failure(selector, expected, [panic])
+    for other in (template.format(limited=1, report=report), message.split(" with ")[0]):
+        assert not gate.expected_test_failure(selector, expected, [{**panic, "message": other}])
+
+
+def test_omitted_installation_requires_the_owned_restart_failure():
+    """Only the omitted-key check in the intended startup test kills HC1008."""
+    rule = gate.index_mutations(gate.CORE_MUTATIONS)["HC1008"]
+    selector = "sumeragi::driver::persist::tests::omitted_installations_restore_only_same_instance_retired_keys"
+    path = "crates/iroha_core/src/sumeragi/driver/persist.rs"
+    message = "an omitted installation must survive as a retired key"
+    assert rule.tests == (selector,)
+    assert message in named_rust_function((ROOT / path).read_text(), selector.rsplit("::", 1)[-1])
+    expected = gate.ExpectedFailure(message, path)
+    assert rule.causes == (expected,)
+    panic = {"thread": selector, "source": path, "message": message}
+    assert gate.expected_test_failure(selector, expected, [panic])
+    for unrelated in ({"message": "a missing retired record still participates in R2"},
+                      {"source": "crates/iroha_core/src/sumeragi/records.rs"},
+                      {"thread": "unrelated"}):
+        assert not gate.expected_test_failure(selector, expected, [{**panic, **unrelated}])

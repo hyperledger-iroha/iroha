@@ -226,8 +226,8 @@ Starting hybrid at genesis would make genesis the anchor. That is the alternativ
   boundary crossing into the hybrid suite starts the successor epoch's record under the hybrid
   identity.
 - **Bound.** The encoded envelope and checksum must fit `MAX_RECORD_BYTES` (1 MiB).
-  At 31 validators, seven certificate lists and two retained successes require
-  493,041 raw ML-DSA-65 signature bytes before framing and identity metadata (§11).
+  At 31 validators, seven certificate lists and three retained successes require
+  496,350 raw ML-DSA-65 signature bytes before framing and identity metadata (§11).
 - **Custody.** The ML-DSA secret key's custody sits beside the BLS key's: a node-local `[sumeragi]`
   key path, which is a permitted node-local setting.
 
@@ -340,15 +340,15 @@ certificate, independent of `q`. There is no in-repository BLS timing.
 | Failed view (930 timeouts carrying locks, TC to 30 peers): egress per node | 1.60 MB | 2.18 MB | 3.05 MB |
 | Idle `Status` keepalive (each carries the CommitQC, every 5 s to 30 peers): egress per node per 5 s | 1.52 MB | 2.08 MB (3.3 Mbit/s) | 2.92 MB |
 | ML-DSA roster keys per epoch context | 40,672 B | 60,512 B | 80,352 B |
-| Safety record, raw ML-DSA signature bytes (7 lists and 2 retained signatures) | 360,580 B | 493,041 B | 689,423 B |
+| Safety record, raw ML-DSA signature bytes (7 lists and 3 retained signatures) | 363,000 B | 496,350 B | 694,050 B |
 | Proposal frame growth (TC, its high PrepareQC, parent CommitQC, 2 signatures) | 157,300 B | 215,085 B | 300,755 B |
 | Block store: one CommitQC per block at 1 block/s | 4.4 GB/day | 6.0 GB/day | 8.4 GB/day |
 
 The parent CommitQC, proposal justification TC and its high PrepareQC, recorded timeout's
 high PrepareQC, lock, high TC and its high PrepareQC occupy seven list positions in
 [`SafetyRecord`](../crates/iroha_sumeragi/src/safety.rs). Norito encodes repeated
-certificates at each position. At `q = 21`, the proposal and Prepare successes bring
-the signature count to `7 × 21 + 2 = 149`.
+certificates at each position. At `q = 21`, the proposal, latest Prepare and preserved first Prepare
+bring the signature count to `7 × 21 + 3 = 150`.
 
 For a change of committee, the raw ML-DSA-65 increment of a proposal
 carrying all three lists is `3309 × (2 × q_current + q_parent + 2)` bytes.

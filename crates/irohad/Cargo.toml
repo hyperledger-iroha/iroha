@@ -177,6 +177,7 @@ iroha_executor_data_model = { workspace = true }
 
 [dev-dependencies]
 iroha_core_zk = { workspace = true, default-features = false }
+iroha = { workspace = true, features = ["test-fixtures"] }
 iroha_data_model = { workspace = true, default-features = false, features = ["test-fixtures", "transparent_api"] }
 iroha_service_model = { workspace = true }
 iroha_deploy = { workspace = true }

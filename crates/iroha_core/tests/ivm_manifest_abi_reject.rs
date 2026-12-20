@@ -2,8 +2,11 @@
 
 use iroha_core::smartcontracts::Execute; // bring trait for `.execute()` on ISIs
 use iroha_core::{
-    governance::manifest::LaneManifestRegistry, prelude::World,
-    smartcontracts::ivm::cache::IvmCache, state::State, tx::TransactionRejectionReason,
+    governance::manifest::LaneManifestRegistry,
+    prelude::World,
+    smartcontracts::ivm::cache::IvmCache,
+    state::{State, StateTransaction, WorldReadOnly},
+    tx::TransactionRejectionReason,
 };
 use iroha_crypto::{Algorithm, KeyPair};
 use iroha_data_model::{
@@ -21,6 +24,7 @@ use ivm_abi::{
     encoding::wide,
     instruction::wide::{arithmetic, control, memory},
 };
+use mv::storage::StorageReadOnly;
 use std::{borrow::Cow, num::NonZeroU64, sync::Arc};
 const TEST_GAS_LIMIT: u64 = 1_000_000;
 fn checked_random_ivm_manifest_keypair() -> KeyPair {
@@ -131,6 +135,18 @@ fn contract_dispatch_metadata(entrypoint: &str, contract_address: &ContractAddre
         Json::new(contract_address.to_string()),
     );
     metadata
+}
+/// A contract lifecycle binding owns its protocol subject after genesis.
+fn bind_inactive_subject(
+    stx: &mut StateTransaction<'_, '_>,
+    address: &ContractAddress,
+    owner: &AccountId,
+) {
+    stx.world
+        .bind_inactive_contract_subject_for_testing(address.clone(), owner.clone());
+    let subject = address.subject_id();
+    assert!(stx.world.accounts().get(&subject).is_some());
+    assert!(stx.world.account_controller(&subject).is_none());
 }
 fn install_current_lane_manifest_registry(state: &State) {
     let nexus = state.nexus_snapshot();

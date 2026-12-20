@@ -33215,6 +33215,7 @@
             {
               "path": "crates/iroha_core/src/state/fastpq_quantity_capture/ordered.rs",
               "sites": {
+                "count >= 128": 1,
                 "rows.as_slice().len() >= 32": 1
               }
             },
@@ -33230,6 +33231,17 @@
               "path": "crates/iroha_core/src/sumeragi/commitment.rs",
               "sites": {
                 "(events.len() / pool.current_num_threads() / 4).max(512)": 1
+              }
+            }
+          ]
+        },
+        {
+          "reason": "The first two port index entries fit inline. Both representations reserve the complete index layout and enforce identical write plan limits.",
+          "files": [
+            {
+              "path": "crates/iroha_core/src/state/fastpq_quantity_write_plan.rs",
+              "sites": {
+                "count > 2": 1
               }
             }
           ]

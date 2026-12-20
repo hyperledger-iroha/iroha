@@ -1157,6 +1157,67 @@ fn read_admission_waits_only_for_released_descriptors_of_its_own_name() {
     assert_eq!(restored(&store, &gone_source, &budget), gone);
 }
 
+#[test]
+fn pending_acquisition_observes_only_its_original_publication_release() {
+    use crate::sumeragi::driver::acquisition::{StoredAcquisition, StoredProgress};
+
+    let root = test_root();
+    let (body, source, budget) = fixture(1025);
+    let store = open(root.path(), &source, &budget);
+    let crypto = BlsCrypto::new();
+    store.put(&source.block_hash(), &body).unwrap();
+    let mut pending = StoredAcquisition::begin(&store, source.clone()).unwrap();
+    let mut delayed = StoredAcquisition::begin(&store, source.clone()).unwrap();
+    let charged = budget.reserved_bytes();
+    budget.set_limit_bytes(charged);
+    assert!(matches!(
+        pending.poll(&budget, &crypto).unwrap(),
+        StoredProgress::Pending(_)
+    ));
+    // Persistence releases exactly this superseded proposal between worker polls.
+    store
+        .release(source.height(), &[source.block_hash()])
+        .unwrap();
+    assert!(!store.retirement_authorized(source.height()));
+    budget.set_limit_bytes(1 << 25);
+    assert!(matches!(
+        pending.poll(&budget, &crypto).unwrap(),
+        StoredProgress::Absent
+    ));
+    // Unix permits republishing the same name while the old descriptor remains
+    // open. On Windows its deletion can stay pending until the final handle closes.
+    #[cfg(not(windows))]
+    store.put(&source.block_hash(), &body).unwrap();
+    assert!(matches!(
+        delayed.poll(&budget, &crypto).unwrap(),
+        StoredProgress::Absent
+    ));
+    #[cfg(windows)]
+    store.put(&source.block_hash(), &body).unwrap();
+    assert_eq!(restored(&store, &source, &budget), body);
+    assert_eq!(budget.reserved_bytes(), charged);
+}
+
+// A Unix unlink makes the name absent even while the original descriptor is held.
+#[cfg(unix)]
+#[test]
+fn release_of_an_already_absent_leaf_cannot_cancel_a_pending_read() {
+    let root = test_root();
+    let (body, source, budget) = fixture(1025);
+    let store = open(root.path(), &source, &budget);
+    store.put(&source.block_hash(), &body).unwrap();
+    let mut read = store.begin_read(source.clone()).unwrap();
+    let other = open(root.path(), &source, &budget);
+    other
+        .release(source.height(), &[source.block_hash()])
+        .unwrap();
+    store
+        .release(source.height(), &[source.block_hash()])
+        .unwrap();
+    assert!(!store.retirement_authorized(source.height()));
+    assert!(matches!(read.poll(&budget), Err(BodyReadError::Io(_))));
+}
+
 /// The lock-superseded release (§7.4 body durability) drops exactly the named bodies of one
 /// unapplied height: the other bodies stay readable, a released body reads as absent, and a
 /// repeated release or a release of an absent height succeeds.

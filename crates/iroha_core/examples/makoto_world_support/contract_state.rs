@@ -23,7 +23,7 @@ use iroha_executor_data_model::permission::account::{
 };
 use iroha_model_base::topology::DataSpaceId;
 use std::num::NonZeroU64;
-pub(super) use typed_guest::{capture_fault, seed, seeded, typed};
+pub(super) use typed_guest::{argument_review, capture_fault, seed, seeded, typed};
 const DS: DataSpaceId = DataSpaceId::UNIVERSAL;
 pub(super) fn pointer() -> bool {
     env::args().nth(2).as_deref() == Some("--contract-pointer-state")
@@ -100,7 +100,9 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
             }),
             authorization: EntrypointAuthorizationV1::Anyone,
             read_keys: vec![format!("state:{}", slot())],
-            write_keys: if writes::selected() || (typed() && !typed_guest::map()) {
+            write_keys: if writes::selected()
+                || (typed() && (!typed_guest::map() || typed_guest::map_write()))
+            {
                 vec![format!("state:{}", slot())]
             } else {
                 vec![]
@@ -121,17 +123,31 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
             },
         }],
     };
-    if typed_guest::item_limit().is_some() {
+    if typed_guest::argument_guest() {
+        let schema = typed_guest::argument_schema();
+        descriptor.callables[0].arguments =
+            ivm::call::CallSchemaV1::from_entrypoint_arguments(&schema)
+                .ok_or("invalid test argument schema")?;
+        let entry = &mut descriptor.entrypoints[0];
+        entry.params = vec![EntrypointParamDescriptor {
+            name: "approved".into(),
+            type_name: "bool".into(),
+        }];
+        entry.argument_schema = Some(schema);
+        entry.read_keys.clear();
+        entry.write_keys.clear();
+        descriptor.states.clear();
+    }
+    for name in typed_guest::general_names().into_iter().skip(1) {
+        let hint = format!("state:{name}");
         descriptor.states.push(ivm::EmbeddedStateDescriptor {
-            name: "reserve".into(),
+            name,
             ty: typed_guest::declaration()?,
         });
-        descriptor.entrypoints[0]
-            .read_keys
-            .push("state:reserve".into());
-        descriptor.entrypoints[0]
-            .write_keys
-            .push("state:reserve".into());
+        if !typed_guest::narrow_hints() {
+            descriptor.entrypoints[0].read_keys.push(hint.clone());
+            descriptor.entrypoints[0].write_keys.push(hint);
+        }
     }
     let mut metadata = ivm::ProgramMetadata::default();
     if typed() && typed_guest::cycle_limit_case() {

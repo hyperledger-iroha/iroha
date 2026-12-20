@@ -7,21 +7,24 @@ use iroha_data_model::{
     NetworkId,
     account::{Account, AccountId},
     asset::AssetId,
-    isi::{Mint, Register},
-    parameter::system::{Parameters, SumeragiNposParameters},
+    isi::{Grant, Mint, Register},
+    parameter::{
+        CustomParameter, GovernanceClockParametersV1,
+        system::{Parameters, SumeragiNposParameters},
+    },
     role::Role,
+    sumeragi_lanes::{SumeragiLanePolicy, SumeragiLaneRoute},
 };
 use iroha_executor_data_model::permission::account::{
     AccountAliasPermissionScope, CanDelegateAccountAliasResolution,
 };
 use iroha_fs::ProcessStdio as Stdio;
 use iroha_genesis::{RawGenesisTransaction, validate_prepared_genesis_bundle};
-use iroha_model_base::peer::PeerId;
+use iroha_model_base::{peer::PeerId, topology::LaneId};
 use iroha_test_network::{ResolvedCommand as Command, ResolvedProgram};
 use norito::json;
 use std::{
     fs,
-    io::Write as _,
     num::NonZeroU64,
     os::{
         fd::AsFd as _,
@@ -41,8 +44,87 @@ pub(super) struct Prepared {
     pub routed_client: PathBuf,
 }
 
-// One real funded account gives the retained explicit-route contract an
-// independently configured public dataspace, without a second network ceremony.
+// Derive only fixture-owned clients. Preserve the generator's network binding
+// and keep the private key out of the TOML and all public deployment inputs.
+fn fixture_client(directory: &Path, name: &str, key: &KeyPair) -> Result<PathBuf> {
+    let private = directory
+        .join("runtime")
+        .join(format!("{name}.private_key"));
+    let secret = zeroize::Zeroizing::new(format!(
+        "{}\n",
+        ExposedPrivateKey(key.private_key().clone())
+    ));
+    super::private_file(&private, secret.as_bytes())?;
+    let client_path = directory.join(format!("{name}.toml"));
+    let mut client: toml::Table = fs::read_to_string(directory.join("client.toml"))?.parse()?;
+    if name == "deployment-owner" {
+        let ttl = super::super::dataspace_deploy_cli::OWNER_TRANSACTION_TTL;
+        let transaction = client
+            .entry("transaction")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| eyre!("generated client transaction settings are not a table"))?;
+        transaction.insert(
+            "time_to_live_ms".into(),
+            toml::Value::Integer(i64::try_from(ttl.as_millis())?),
+        );
+    }
+    let account = client
+        .get_mut("account")
+        .and_then(toml::Value::as_table_mut)
+        .ok_or_else(|| eyre!("generated client has no account"))?;
+    account.remove("private_key");
+    account.insert(
+        "public_key".into(),
+        toml::Value::String(key.public_key().to_string()),
+    );
+    account.insert(
+        "private_key_file".into(),
+        toml::Value::String(private.to_string_lossy().into_owned()),
+    );
+    super::private_file(&client_path, toml::to_string(&client)?.as_bytes())?;
+    Ok(client_path)
+}
+
+#[test]
+fn deployment_client_keeps_the_generated_network_binding_and_separate_owner_file() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir(root.join("runtime"))?;
+    fs::write(
+        root.join("client.toml"),
+        "network_id_file = 'genesis.expected_hash'\n[account]\nprivate_key = 'unset'\n",
+    )?;
+    let owner = KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)?;
+    let path = fixture_client(root, "deployment-owner", &owner)?;
+    let client: toml::Table = fs::read_to_string(path)?.parse()?;
+    assert_eq!(
+        client["network_id_file"].as_str(),
+        Some("genesis.expected_hash")
+    );
+    assert_eq!(
+        client["transaction"]["time_to_live_ms"].as_integer(),
+        Some(540_000)
+    );
+    let routed = fixture_client(root, "routed-client", &owner)?;
+    let routed: toml::Table = fs::read_to_string(routed)?.parse()?;
+    assert!(!routed.contains_key("transaction"));
+    let account = client["account"].as_table().unwrap();
+    assert!(!account.contains_key("private_key"));
+    assert_eq!(
+        account["public_key"].as_str().unwrap(),
+        owner.public_key().to_string()
+    );
+    let secret = root.join("runtime/deployment-owner.private_key");
+    assert_eq!(account["private_key_file"].as_str(), secret.to_str());
+    assert_eq!(fs::metadata(secret)?.permissions().mode() & 0o777, 0o600);
+    Ok(())
+}
+
+// Fund the routed signer and a separate data space owner at genesis. The
+// catalog transaction must remain the only new work at the first pulse.
 fn routed_account_and_snapshot_config(directory: &Path, manifest: &Path) -> Result<PathBuf> {
     let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
     let source = RawGenesisTransaction::from_path(directory.join("genesis.json"))?;
@@ -59,39 +141,15 @@ fn routed_account_and_snapshot_config(directory: &Path, manifest: &Path) -> Resu
         network.into_genesis_hash(),
     )?;
     let fee_asset = iroha_genesis::signed_genesis_root_fee_policy(signed.block())?.fee_asset_id;
-    let key = KeyPair::try_random()?;
-    let account = AccountId::new(key.public_key().clone());
+    let routed_key = KeyPair::try_random()?;
+    let account = AccountId::new(routed_key.public_key().clone());
     let authority = account.to_i105_for_discriminant(369)?;
-    let private = directory.join("runtime/routed-client.private_key");
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&private)?;
-    writeln!(file, "{}", ExposedPrivateKey(key.private_key().clone()))?;
-    file.sync_all()?;
-    let client_path = directory.join("routed-client.toml");
-    let mut client: toml::Table = fs::read_to_string(directory.join("client.toml"))?.parse()?;
-    let client_account = client
-        .get_mut("account")
-        .and_then(toml::Value::as_table_mut)
-        .ok_or_else(|| eyre!("generated client has no account"))?;
-    client_account.remove("private_key");
-    client_account.insert(
-        "public_key".into(),
-        toml::Value::String(key.public_key().to_string()),
-    );
-    client_account.insert(
-        "private_key_file".into(),
-        toml::Value::String(private.to_string_lossy().into_owned()),
-    );
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&client_path)?;
-    file.write_all(toml::to_string(&client)?.as_bytes())?;
-    file.sync_all()?;
+    let client_path = fixture_client(directory, "routed-client", &routed_key)?;
+    // The deployment definition admits only an Ed25519 owner. Leave the native
+    // writer and operator untouched and keep the routed signer independent.
+    let owner_key = KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)?;
+    let owner = AccountId::new(owner_key.public_key().clone());
+    fixture_client(directory, "deployment-owner", &owner_key)?;
     for index in 0..4 {
         let path = directory.join(format!("peer{index}.toml"));
         let mut config: toml::Table = fs::read_to_string(&path)?.parse()?;
@@ -113,8 +171,14 @@ fn routed_account_and_snapshot_config(directory: &Path, manifest: &Path) -> Resu
         rules.insert(
             0,
             toml::Value::Table(toml::Table::from_iter([
-                ("lane".into(), toml::Value::Integer(3)),
-                ("dataspace".into(), toml::Value::String("paynet".into())),
+                (
+                    "lane".into(),
+                    toml::Value::Integer(i64::from(super::ROUTED_LANE)),
+                ),
+                (
+                    "dataspace".into(),
+                    toml::Value::String(super::ROUTED_SPACE.into()),
+                ),
                 ("matcher".into(), toml::Value::Table(matcher)),
             ])),
         );
@@ -157,6 +221,21 @@ fn routed_account_and_snapshot_config(directory: &Path, manifest: &Path) -> Resu
     let raw = source
         .into_builder()
         .next_transaction()
+        .append_instruction(Register::account(
+            Account::new(owner.clone()).with_controller(Some(
+                iroha_data_model::account::AccountController::single(
+                    owner_key.public_key().clone(),
+                ),
+            )),
+        ))
+        .append_instruction(Grant::account_permission(
+            iroha_executor_data_model::permission::parameter::CanSetParameters,
+            owner.clone(),
+        ))
+        .append_instruction(Mint::asset_quantity(
+            iroha_primitives::numeric::Quantity::from(100_u32),
+            AssetId::new(fee_asset.clone(), owner),
+        ))
         .append_instruction(Register::account(Account::new(account.clone())))
         .append_instruction(Mint::asset_quantity(
             iroha_primitives::numeric::Quantity::from(25_000_u32),
@@ -169,6 +248,7 @@ fn routed_account_and_snapshot_config(directory: &Path, manifest: &Path) -> Resu
         .build_raw()?
         .with_consensus_meta()?;
     fs::write(manifest, json::to_vec(&raw)?)?;
+    short_epoch_manifest(manifest, &authority)?;
     Ok(client_path)
 }
 
@@ -213,8 +293,158 @@ async fn run(mut command: Command, evidence: &Path, deadline: Instant, stage: &s
     Ok(())
 }
 
-/// Change only the existing native NPoS parameter, then recompute native metadata.
-fn short_epoch_manifest(path: &Path) -> Result<()> {
+/// Keep the independently signed fixture's block timing, payload retries and
+/// due-work clock coherent with SCCP's minimum epoch. The generated source
+/// network and committed drift bound are unchanged.
+fn set_epoch_clock(parameters: &mut Parameters) -> Result<()> {
+    let clock = &mut parameters.sumeragi;
+    let cadence = NonZeroU64::new(super::epoch_retention::CADENCE_MS).expect("positive cadence");
+    let minimum_lag = clock
+        .max_clock_drift_ms()
+        .checked_mul(2)
+        .and_then(|drift| drift.checked_add(4 * cadence.get()))
+        .and_then(NonZeroU64::new)
+        .ok_or_else(|| eyre!("fixture clock policy overflow"))?;
+    clock.block_cadence_ms = cadence;
+    clock.payload_retry_interval_ms = clock.payload_retry_interval_ms.max(cadence);
+    clock.due_work_max_lag_ms = clock.due_work_max_lag_ms.max(minimum_lag);
+    clock.validate_clock_policy()?;
+
+    // SCCP separately validates the shared governance carrier. Its default
+    // lag covers the original localnet cadence but not the new signed one.
+    let id = GovernanceClockParametersV1::parameter_id();
+    let mut governance = parameters
+        .custom
+        .get(id)
+        .map(GovernanceClockParametersV1::from_custom_parameter)
+        .transpose()
+        .map_err(|error| eyre!(error))?
+        .unwrap_or_default();
+    governance.due_work_max_lag_ms = governance.due_work_max_lag_ms.max(minimum_lag.get());
+    governance
+        .validate(clock.max_clock_drift_ms(), cadence.get())
+        .map_err(|error| eyre!(error))?;
+    parameters.custom.insert(CustomParameter::new(
+        id.clone(),
+        json::to_json(&governance)?.parse::<iroha_primitives::json::Json>()?,
+    ));
+    Ok(())
+}
+
+#[test]
+fn fixture_clock_keeps_drift_and_meets_cadence_and_retry_bounds() -> Result<()> {
+    let mut parameters = Parameters::default();
+    let drift = parameters.sumeragi.max_clock_drift_ms();
+    set_epoch_clock(&mut parameters)?;
+    let governance = GovernanceClockParametersV1::from_custom_parameter(
+        parameters
+            .custom
+            .get(GovernanceClockParametersV1::parameter_id())
+            .expect("signed governance clock"),
+    )
+    .map_err(|error| eyre!(error))?;
+    let clock = &mut parameters.sumeragi;
+    governance
+        .validate(drift, clock.block_cadence_ms.get())
+        .map_err(|error| eyre!(error))?;
+    assert_eq!(governance.due_work_max_lag_ms, clock.due_work_max_lag_ms());
+    assert_eq!(clock.max_clock_drift_ms(), drift);
+    assert_eq!(
+        clock.block_cadence_ms.get(),
+        super::epoch_retention::CADENCE_MS
+    );
+    assert!(clock.payload_retry_interval_ms >= clock.block_cadence_ms);
+    clock.validate_clock_policy()?;
+    clock.due_work_max_lag_ms = NonZeroU64::new(clock.due_work_max_lag_ms() - 1).unwrap();
+    assert!(clock.validate_clock_policy().is_err());
+    Ok(())
+}
+
+// Peer routing rules select physical policy. The signed Sumeragi policy must
+// independently place the same account on BPNG for native ordering.
+fn bind_routed_account(parameters: &mut Parameters, authority: &str) -> Result<()> {
+    let mut policy = parameters
+        .custom
+        .get(&SumeragiLanePolicy::parameter_id())
+        .and_then(SumeragiLanePolicy::from_custom_parameter)
+        .transpose()
+        .map_err(|error| eyre!(error))?
+        .ok_or_else(|| eyre!("native localnet omitted signed lane policy"))?;
+    policy.routes.insert(
+        0,
+        SumeragiLaneRoute {
+            lane: LaneId::new(super::ROUTED_LANE),
+            account: Some(authority.to_owned()),
+            instruction: None,
+        },
+    );
+    policy.validate().map_err(|error| eyre!(error))?;
+    parameters.custom.insert(policy.into_custom_parameter());
+    Ok(())
+}
+
+#[test]
+fn signed_lane_policy_places_only_the_routed_account_on_bpng() -> Result<()> {
+    use iroha_data_model::sumeragi_lanes::{SumeragiFixedLane, SumeragiLaneMember};
+    use iroha_model_base::topology::DataSpaceId;
+
+    let mut parameters = Parameters::default();
+    let authority = AccountId::new(KeyPair::try_random()?.public_key().clone())
+        .to_i105_for_discriminant(369)?;
+    let mut policy = SumeragiLanePolicy::for_chain(
+        parameters.sumeragi.clone(),
+        iroha_sumeragi::availability::recommended_data_availability_layout(),
+    );
+    parameters
+        .custom
+        .insert(policy.clone().into_custom_parameter());
+    assert!(bind_routed_account(&mut parameters, &authority).is_err());
+    let mut committee = Vec::new();
+    for seed in 1_u8..=4 {
+        let key = KeyPair::from_seed(vec![seed; 32], iroha_crypto::Algorithm::BlsNormal);
+        committee.push(SumeragiLaneMember {
+            peer: PeerId::new(key.public_key().clone()),
+            pop: iroha_crypto::bls_normal_pop_prove(key.private_key())?,
+        });
+    }
+    committee.sort_by(|left, right| left.peer.cmp(&right.peer));
+    let lane = LaneId::new(super::ROUTED_LANE);
+    policy.fixed.push(SumeragiFixedLane {
+        lane,
+        dataspace: DataSpaceId::new(5),
+        committee,
+    });
+    policy.routes.push(SumeragiLaneRoute {
+        lane: LaneId::new(0),
+        account: Some("*@dpn".into()),
+        instruction: None,
+    });
+    parameters
+        .custom
+        .insert(policy.clone().into_custom_parameter());
+    bind_routed_account(&mut parameters, &authority)?;
+    let mut signed = SumeragiLanePolicy::from_custom_parameter(
+        parameters
+            .custom
+            .get(&SumeragiLanePolicy::parameter_id())
+            .unwrap(),
+    )
+    .unwrap()
+    .map_err(|error| eyre!(error))?;
+    assert_eq!(
+        signed.routes.remove(0),
+        SumeragiLaneRoute {
+            lane,
+            account: Some(authority),
+            instruction: None
+        }
+    );
+    assert_eq!(signed, policy);
+    Ok(())
+}
+
+/// Bind the routed signer, NPoS epoch and clock before computing the signed metadata.
+fn short_epoch_manifest(path: &Path, authority: &str) -> Result<()> {
     let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
     let raw = RawGenesisTransaction::from_path(path)?;
     raw.effective_parameters()?;
@@ -245,9 +475,8 @@ fn short_epoch_manifest(path: &Path) -> Result<()> {
             npos.max_validators == 4,
             "native fixture roster ceiling is not four"
         );
-        // The real paid catalog operation follows installation at 5 and executes at 6.
-        // Epoch 7 requires its pulse immediately, permitting a provider-unavailable
-        // negative check and exact retained-transaction recovery without padding work.
+        set_epoch_clock(&mut parameters)?;
+        bind_routed_account(&mut parameters, authority)?;
         npos.epoch_length_blocks =
             NonZeroU64::new(super::epoch_retention::EPOCH_LENGTH).expect("positive fixture epoch");
         // Retain evidence within the signed three-epoch window, rather than
@@ -416,7 +645,6 @@ pub(super) async fn prepare(
     fs::create_dir(&genesis_directory)?;
     let manifest_path = genesis_directory.join("genesis.json");
     let routed_client = routed_account_and_snapshot_config(&directory, &manifest_path)?;
-    short_epoch_manifest(&manifest_path)?;
     let genesis_public_key =
         PublicKey::from_str(fs::read_to_string(directory.join("genesis.public_key"))?.trim())?;
     fs::copy(
@@ -502,9 +730,13 @@ pub(super) async fn prepare(
         );
         fs::write(path, toml::to_string(&config)?)?;
     }
-    // Existing and routed native clients must select the same authenticated
+    // All three native clients must select the same authenticated
     // final identity as every validator; the original identity stays untouched.
-    for path in [directory.join("client.toml"), routed_client.clone()] {
+    for path in [
+        directory.join("client.toml"),
+        routed_client.clone(),
+        directory.join("deployment-owner.toml"),
+    ] {
         let mut client: toml::Table = fs::read_to_string(&path)?.parse()?;
         ensure!(
             client

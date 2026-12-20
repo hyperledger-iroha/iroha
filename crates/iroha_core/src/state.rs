@@ -33080,33 +33080,41 @@ impl State {
         )
     }
 
+    /// Capture the published hash generation in one nonblocking attempt.
+    /// A stable generation establishes visibility only. The carrier reader
+    /// still authenticates every link from signed genesis.
+    ///
+    /// # Errors
+    /// Preserves the original physical reader or publisher release on contention.
+    pub fn try_published_block_hashes(&self) -> Result<BlockHashesView<'_>, StateViewError> {
+        let mut releases = self.block_hashes.reader_release_batch();
+        self.try_event_source(&mut releases, || {})
+            .map(|(hashes, _)| hashes)
+    }
+
     /// Begin one durable off-chain finalized read in the original State execution pool.
     ///
     /// The returned operation retains its immutable hash generation and physical
     /// frame/prefix across local refusal. Ordinary one-shot request readers remain
     /// unchanged; dropping this owner cancels its read without publishing authority.
     /// # Errors
-    /// Rejects absent history or the same finite source admission required by the
-    /// ordinary finalized-carrier reader before body I/O.
+    /// Rejects absent history or unrepresentable prefix bounds before body I/O.
+    /// The durable verifier advances at most two Kura-bounded frames per call,
+    /// independently of request pagination and one-shot response limits.
     pub fn begin_finalized_execution_carrier_read(
         &self,
         height: NonZeroUsize,
-        max_work: u64,
-        max_bytes: u64,
     ) -> Result<
         crate::smartcontracts::isi::tx::FinalizedExecutionCarrierReadAttempt<'_>,
-        crate::execution_attempt::ExecutionAttemptError<
-            iroha_data_model::query::error::QueryExecutionFail,
-        >,
+        FinalizedEventReadError,
     > {
         crate::smartcontracts::isi::tx::FinalizedExecutionCarrierReadAttempt::new(
             self,
             &self.kura,
-            self.block_hashes.view(),
+            self.try_published_block_hashes()?,
             height,
-            max_work,
-            max_bytes,
         )
+        .map_err(Into::into)
     }
 
     /// Read one block-event execution under its original finite State source owner.

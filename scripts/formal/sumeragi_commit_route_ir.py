@@ -397,6 +397,7 @@ def generate(graphs, layouts, tags):
     for element in (NONE, some("released occurrence")):
         leaves = {
             ("PersistQueue::done", persist, "reported seq"): ("watermark", "done"),
+            (f"{KERNEL}::acknowledge_dispatched_prepare", kernel, "reported seq", "watermark"): (None, "ack prepare"),
             (f"{BARRIER}::release", barrier, "watermark"): ("released batch", "release"),
             (f"{KERNEL}::release_bodies", kernel, "watermark"): (None, "release bodies"),
             (f"{KERNEL}::effect", kernel, "released occurrence"): (None, "effect"),
@@ -408,7 +409,7 @@ def generate(graphs, layouts, tags):
             live_across_loop=("watermark",),
         )
         tail = ["release bodies", "collect"] if element == NONE else ["effect"]
-        require(tr == ["clock", "done", "release", "iter", "next"] + tail, tr)
+        require(tr == ["clock", "done", "ack prepare", "release", "iter", "next"] + tail, tr)
 
     failure = tagged(
         "Persisted", tags["completion"]["Persisted"], "reported seq", tagged("Err", 1, "original write")

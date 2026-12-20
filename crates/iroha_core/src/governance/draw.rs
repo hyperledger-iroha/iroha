@@ -946,13 +946,14 @@ mod tests {
         };
 
         // Fourteen invitations use both places available to each of the seven citizens.
-        // The lists pin the beacon-ranked Ed25519 fixture seeds, in order, for each body.
+        // Scores hash the encoded 50-byte account commitment. The lists pin the
+        // corresponding Ed25519 fixture seeds in invitation order for each body.
         let accounts = |seeds: &[u8]| seeds.iter().copied().map(mk_account).collect();
         let rosters = [
-            (ReviewPanel, &[4, 6][..], 2),
-            (CoordinationCouncil, &[3, 5, 7], 4),
-            (OversightCommittee, &[2, 1], 5),
-            (PolicyJury, &[7, 1, 3], 6),
+            (ReviewPanel, &[6, 1][..], 7),
+            (CoordinationCouncil, &[3, 4, 7], 1),
+            (OversightCommittee, &[5, 2], 4),
+            (PolicyJury, &[2, 3, 6], 5),
         ]
         .map(|(body, members, alternate)| {
             (
@@ -972,6 +973,21 @@ mod tests {
         };
         assert_eq!(checked(1), None);
         assert_eq!(checked(2).as_ref(), Some(&expected));
+        let ordered: Vec<_> = (1..=7).map(mk_account).collect();
+        assert_eq!(
+            derive_bounded_body_plan_checked_v1(
+                &cfg,
+                &network,
+                pulse_height,
+                &beacon,
+                &ordered,
+                &bodies,
+                2,
+            )
+            .unwrap()
+            .as_ref(),
+            Some(&expected)
+        );
         assert_eq!(
             derive_attempt_body_plan_v1(
                 &cfg,

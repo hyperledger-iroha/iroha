@@ -87,7 +87,7 @@ fn governed_spartan_binds_the_taira_time_ironwood_ledger_and_rejects_mixed_inter
     assert!(spartan::validate_cutover(&before, &mixed, 25).is_err());
 }
 
-fn select_published(tx: &mut StateTransaction<'_, '_>, selection: RootSelectionV1) {
+pub(super) fn select_published(tx: &mut StateTransaction<'_, '_>, selection: RootSelectionV1) {
     let catalog = crate::runtime::catalog::release_catalog().unwrap();
     for id in selection.active.iter().chain(&selection.installed_storage) {
         let descriptor = catalog

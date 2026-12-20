@@ -635,12 +635,37 @@ fn matched_builder_retains_signed_carrier_fee_policy() -> Result<()> {
     Ok(())
 }
 
+// Only the matched session reads the complete cross-route balance snapshot and
+// receipt. Install the same read grants once for both benchmark profiles, outside
+// the per-attempt funding transactions. The separate leakage fixture has none.
+fn matched_session_genesis(
+    shape: TopologyShape,
+    workloads: &[MatchedBenchmarkWorkloadV1],
+) -> Result<Vec<Vec<InstructionBox>>> {
+    use iroha_executor_data_model::permission::query::CanReadRestrictedDataspace;
+
+    shape.validate()?;
+    ensure!(!workloads.is_empty(), "session workload set is empty");
+    let mut reads = Vec::new();
+    for ordinal in 0..shape.participants {
+        if shape.participant_visibility(ordinal) == LaneVisibility::Restricted {
+            let permission = CanReadRestrictedDataspace {
+                dataspace: DataSpaceId::new(u64::try_from(ordinal + 1)?),
+            };
+            reads.push(Grant::account_permission(permission, ALICE_ID.clone()).into());
+        }
+    }
+    let mut post = matched_genesis_batches(shape, workloads)?;
+    post[0].extend(reads);
+    Ok(post)
+}
+
 pub(super) fn matched_benchmark_builder(
     shape: TopologyShape,
     workloads: &[MatchedBenchmarkWorkloadV1],
     network_seed: &str,
 ) -> Result<NetworkBuilder> {
-    let mut post = matched_genesis_batches(shape, workloads)?;
+    let mut post = matched_session_genesis(shape, workloads)?;
     let accounts = post.remove(0);
     // Benchmark sessions measure latency on the protocol-default signed cadence.
     let cadence = REAL_PROCESS_BENCHMARK_BLOCK_CADENCE;
@@ -835,11 +860,24 @@ fn stable_control_balances(
     }
 }
 
+/// The caller brackets all point reads with authenticated committed heights.
+pub(super) fn read_control_holding(client: &SdkClient, id: &AssetId) -> Result<Quantity> {
+    use iroha::data_model::query::account::prelude::FindAccountById;
+    exact_control_balance(
+        id,
+        client.query_single(FindAssetById::new(id.clone())),
+        || {
+            Ok(client
+                .query_single(FindAccountById::new(id.account().clone()))?
+                .id)
+        },
+    )
+}
+
 pub(super) fn coherent_control_balances(
     client: &Client,
     ids: &[AssetId],
 ) -> Result<Vec<TransparentControlBalanceExpectation>> {
-    use iroha::data_model::query::account::prelude::FindAccountById;
     // Torii supports singular signed reads across data spaces. The capability
     // manifest checks the genesis network and reports this peer's committed tip.
     let client = client
@@ -848,17 +886,7 @@ pub(super) fn coherent_control_balances(
     stable_control_balances(
         ids,
         || Ok(client.get_privacy_capabilities()?.committed_height),
-        |id| {
-            exact_control_balance(
-                id,
-                client.query_single(FindAssetById::new(id.clone())),
-                || {
-                    Ok(client
-                        .query_single(FindAccountById::new(id.account().clone()))?
-                        .id)
-                },
-            )
-        },
+        |id| read_control_holding(&client, id),
     )
 }
 
@@ -1016,6 +1044,7 @@ pub(super) fn wait_for_matched_replay_rejection(
     use iroha::data_model::{ValidationFail, query::error::QueryExecutionFail};
     use iroha::query::QueryError;
     let started = Instant::now();
+    let genesis = network.genesis();
     while started.elapsed() <= FINALITY_TIMEOUT {
         let mut retained = Vec::new();
         for peer in network.all_peers() {
@@ -1101,6 +1130,40 @@ mod tests {
     }
 
     #[test]
+    fn matched_session_grants_each_restricted_read_once_across_attempts() -> Result<()> {
+        use iroha_executor_data_model::permission::query::CanReadRestrictedDataspace;
+
+        iroha_test_network::init_instruction_registry();
+        for n in [2, 3, 4, 8, 16] {
+            let shape = TopologyShape::new(n);
+            let workloads = [
+                MatchedBenchmarkWorkloadV1::new(n, 8, 0, true)?,
+                MatchedBenchmarkWorkloadV1::new(n, 8, 1, false)?,
+            ];
+            let session = matched_session_genesis(shape, &workloads)?;
+            let grants = session
+                .iter()
+                .flatten()
+                .filter_map(|instruction| instruction.as_any().downcast_ref::<GrantBox>())
+                .collect::<Vec<_>>();
+            assert_eq!(grants.len(), n - 1);
+            for (id, grant) in (2..=n).zip(grants) {
+                let expected = Permission::from(CanReadRestrictedDataspace {
+                    dataspace: DataSpaceId::new(u64::try_from(id)?),
+                });
+                assert!(matches!(
+                    grant,
+                    GrantBox::Permission(read) if read.destination == *ALICE_ID && read.object == expected
+                ));
+            }
+            assert!(matched_session_genesis(shape, &[]).is_err());
+            let other = TopologyShape::new(if n == 2 { 3 } else { 2 });
+            assert!(matched_session_genesis(other, &workloads).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn matched_workload_profiles_share_exact_vector_and_genesis() {
         iroha_test_network::init_instruction_registry();
         let mut private = benchmark_terminal_request_fixture();
@@ -1122,6 +1185,14 @@ mod tests {
             )
         );
         assert_eq!(a.digest().unwrap(), b.digest().unwrap());
+        let genesis = a.genesis().unwrap();
+        assert_eq!(genesis.len(), 2 * a.payments.len() + 1);
+        assert!(
+            genesis
+                .iter()
+                .flatten()
+                .all(|instruction| instruction.as_any().downcast_ref::<GrantBox>().is_none())
+        );
         assert_eq!(
             norito::encode_canonical(&a.genesis().unwrap()).unwrap(),
             norito::encode_canonical(&b.genesis().unwrap()).unwrap()

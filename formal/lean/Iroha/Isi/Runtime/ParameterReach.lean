@@ -162,6 +162,7 @@ isi "iroha.set_parameter" / "Custom" where
     "crates/iroha_core/src/smartcontracts/isi/sccp/governance.rs::pub(crate) fn admit_test_network_operator(",
     "crates/iroha_core/src/state/network_policy_routes.rs::pub(crate) fn for_transaction(",
     "crates/iroha_data_model/src/parameter/sccp_operator.rs::pub fn account_id(",
+    "crates/iroha_data_model/src/account/address.rs::pub(crate) fn parse_precharged_i105(",
     "crates/iroha_core/src/smartcontracts/isi/world/parameter_validation.rs::pub(super) fn prepare_private_settlement_parameter(",
     "crates/iroha_core/src/runtime/checkpoint.rs::pub(crate) fn admit_parameter(",
     "crates/iroha_core/src/runtime/committed_policy.rs::pub(crate) fn admit_parameter(",

@@ -491,6 +491,14 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   Compare the wallet times with 5,000 ms for diagnosis. The [registered
   performance campaign](../specs/private_settlement.md#leakage-and-performance)
   has separate workload, hardware, warmup and sampling requirements.
+- The twelve-validator `registered_expiry_recovers_unpublished_payment_after_cursor_failure`
+  smoke expires a funded private registration alongside public payment controls.
+  While the original signer is stopped, an in-process Torii worker opens the
+  parked job and cursor against a separate Core reader of that signer's frames.
+  A foreign refund leaves it waiting. One byte returned to its own pool wakes
+  the same task, which must refuse again without rereading the body. The worker
+  stops before publication. The replacement validator authenticates history
+  and completes delivery. Only the in-process worker experiences this pressure.
 - To measure ordinary-account principal, build `iroha3d` from the same checkout
   with `--release --features test-network-private-settlement-route-control`.
   Set `TEST_NETWORK_BIN_IROHAD_PRIVATE_SETTLEMENT_ROUTES` to the absolute daemon
@@ -535,7 +543,7 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   `tests/alias_registry_bootstrap_network.rs` in `network_functional`. It requires
   four real NPoS validators, native paid SNS quotes/leases routed through the
   universal registry from genesis and an exact-owner bootstrap grant, then restarts the same peers
-  with snapshots disabled, Strict Kura and only an additive BPNG dataspace
+  with snapshots disabled, Strict Kura and only an additive BPNG data space
   catalog entry. It checks exact leases, domains, parameters, balances and
   transaction results, plus original stored SignedBlock execution plans and
   genuine three-of-four CommitQCs before/after replay. Every peer must also
@@ -547,16 +555,26 @@ expiry, elapsed rent collection, and hardware signing remain separate coverage.
   BPNG lane block. Missing binaries, networking or persisted evidence fail; no
   success-by-skip is accepted.
   The first paid universal-domain alias precedes the owner bootstrap grant;
-  paid dataspace and domain leases then execute before the private catalog entry
+  paid data space and domain leases then execute before the private catalog entry
   exists. No routing activation parameter or migration carriers are required. Ordinary
   transaction fees are zero from the original test genesis to isolate real SNS
-  lease charges, so this is not production-fee qualification. Existing-file-only
-  Fast Kura inspection verifies finality without starting a writer; only the
-  actual Strict daemon restart qualifies replay.
-  The scenario requires a sealed release environment (`IROHA_RELEASE_*`) whose
-  previous release-gate runner was removed, so it fails closed until it is ported
-  together with the lane storage it inspects. The scenario neither builds child binaries
-  nor substitutes a fresh chain/store for retained replay.
+  lease charges, so this is not production-fee qualification.
+  Fast inspection uses only existing files. It fingerprints the three
+  canonical journals and their published `blocks.count.norito` marker,
+  checks every requested block against its durable hash and preserves any
+  unpublished suffix. Core's `LaneFrameRead` verifies each retained
+  `lanes/<instance>/<20-digit height>.frame` under the original signed
+  schedule. Only the actual Strict daemon restarts qualify replay.
+  The sealed release runner is still missing. It must compile
+  `network_functional` in the clean, sealed `<invocation>/source` tree,
+  reproduce `sealed-identity.json` with pinned Git and Python, and provide
+  an admitted same-source release bundle under a separate private artifact
+  root. `scripts/run_release_pipeline.py prepare-sumeragi-programs` prepares
+  the bundle of `iroha3d`, `iroha`, `kagami` and `iroha3d_taira` only.
+  The runner must select the exact BPNG test with `PROFILE=release`,
+  `IROHA_TEST_BUILD_PROFILE=release` and `IROHA_TEST_SKIP_BUILD=1`.
+  Ordinary local builds fail the release check. Offline storage controls
+  leave this four-validator qualification open.
 - Pipeline block rejection scaffold lives at `tests/pipeline_block_rejected.rs` inside the `core_api` harness and is `#[ignore]` until a deterministic trigger is available.
 - Canonical native Jindo actions use the default policy, then exercise signed
   future decreases and increases, malformed proofs, profile binding, atomic
@@ -763,6 +781,11 @@ The Unix `sumeragi` target's
 `rs16_validator_loss::four_voters_recover_signed_rows_after_exact_quorum_finality`
 stops one voter before paid work, checks the surviving signers and each process's
 signed row custody, then verifies fresh row acquisition after the voter restarts.
+The test then stops a different voter and requires the returning voter to sign
+a funded transfer. All four validators restart on their own stores before a
+second transfer. Each prefix is checked against signed genesis. Peers must agree
+on the decision, inputs, execution results, balances and fee burns. The test
+compares certificate bytes only against the same peer's pre-restart block.
 Run `rs16_validator_loss::production_committee_recovers_signed_rows_after_exact_quorum_finality`
 with `--ignored --exact --test-threads=1` and set
 `IROHA_RS16_QUALIFICATION_COMMITTEE` to one of 7, 10, 13, 16, 19, 22, 25, 28,

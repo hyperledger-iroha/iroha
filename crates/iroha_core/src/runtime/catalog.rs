@@ -878,6 +878,7 @@ impl ReleaseCatalog {
                 || addition.module == additions::RUNTIME_RETIREMENT.module
                 || addition.module == additions::IVM_C10.module
                 || addition.module == additions::KAGEMUSHA_SPARTAN.module
+                || addition.module == additions::KAGEMUSHA_REDEMPTION.module
                 || addition.module == additions::CHILD_ADMIN.module
                 || addition.module == additions::GENERIC_CARRIER_ARTIFACTS.module
                 || addition.module == additions::MULTISIG_REGISTRATION.module
@@ -1683,7 +1684,9 @@ impl ReleaseCatalog {
             Some(additions::PRIVATE_SETTLEMENT_PADDING.rebinds[0])
         } else if module == additions::SORAFS_RELIABILITY.module {
             Some(additions::SORAFS_RELIABILITY.rebinds[0])
-        } else if module == additions::KAGEMUSHA_SPARTAN.module {
+        } else if module == additions::KAGEMUSHA_SPARTAN.module
+            || module == additions::KAGEMUSHA_REDEMPTION.module
+        {
             Some(iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID)
         } else if module == additions::MULTISIG_REGISTRATION.module {
             Some(iroha_data_model::isi::CustomInstruction::WIRE_ID)

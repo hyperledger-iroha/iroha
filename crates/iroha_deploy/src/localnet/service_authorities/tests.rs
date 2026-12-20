@@ -35,7 +35,9 @@ fn configured_execution_policy_binds_the_chain_and_tle_limits() {
 }
 
 #[test]
-fn reserve_accounts_are_distinct_non_signing_public_points_bound_to_network_operations() {
+fn reserve_accounts_are_distinct_protocol_identities_bound_to_network_operations() {
+    use iroha_data_model::account::{AccountAlgorithmError, AccountClass};
+
     let seed = [0x73; 32];
     let pair = KeyPair::try_from_seed(seed.to_vec(), iroha_crypto::Algorithm::Ed25519).unwrap();
     let operations = AccountId::new(pair.public_key().clone());
@@ -47,10 +49,16 @@ fn reserve_accounts_are_distinct_non_signing_public_points_bound_to_network_oper
         accounts,
         reserve_accounts(&AccountId::new(other.public_key().clone())).unwrap()
     );
+    assert_eq!(
+        operations.single_key_algorithm(),
+        Ok(iroha_crypto::Algorithm::Ed25519)
+    );
     for account in [&accounts.custody, &accounts.treasury] {
+        assert_eq!(account.class(), AccountClass::Protocol);
+        assert_eq!(account.curve_id(), None);
         assert_eq!(
-            account.single_key_algorithm().unwrap(),
-            iroha_crypto::Algorithm::Ed25519
+            account.single_key_algorithm(),
+            Err(AccountAlgorithmError::NotSingleKey)
         );
         assert_ne!(account, &operations);
     }

@@ -1792,7 +1792,92 @@ impl QueueAdmissionStateAccess for EagerAdmissionStateAccess<'_, '_> {
         )
     }
 }
+/// Earliest eligible block time for a signed Keepalive on the newly applied
+/// parent. No deadline means that no candidate time currently establishes K5.
+pub(crate) struct KeepaliveRetirement {
+    next_due_ms: Option<u64>,
+}
+
 impl Queue {
+    /// Observe K5 once on the authenticated tip, before releasing its State
+    /// view. An unavailable dependency gives no authority to retire anything.
+    pub(crate) fn keepalive_retirement(
+        &self,
+        view: &StateView<'_>,
+        scope: iroha_data_model::block::consensus::SumeragiRootScope,
+    ) -> Option<KeepaliveRetirement> {
+        use crate::smartcontracts::isi::sccp::{hold, keepalive, parliament_iface};
+        use iroha_data_model::block::consensus::SumeragiRootScope;
+
+        if self
+            .pending_sccp_exempt
+            .lock()
+            .keepalive_holders(None)
+            .next()
+            .is_none()
+        {
+            return None;
+        }
+        let time = hold::committed_time_ms(view).ok()??;
+        let next_height = u64::try_from(view.height()).ok()?.checked_add(1)?;
+        let world = view.world();
+        let governance = if scope == SumeragiRootScope::Global {
+            parliament_iface::next_governance_progress_on_global_root(
+                world,
+                Some(time),
+                next_height,
+            )
+            .ok()?
+        } else {
+            None
+        };
+        let next_due_ms = keepalive::next_progress_at_ms(world, Some(time), next_height)
+            .into_iter()
+            .chain(governance)
+            .min();
+        Some(KeepaliveRetirement { next_due_ms })
+    }
+
+    /// Apply K5 after exact committed inputs have left the queue. Due work
+    /// starts at the inclusive deadline. Use each original signature's
+    /// creation time plus one, independently of the local keeper and clock.
+    pub(crate) fn retire_obsolete_keepalives(&self, tip: KeepaliveRetirement) -> usize {
+        self.with_resident_refunds(
+            || {
+                let mut removed = 0;
+                let mut after = None;
+                loop {
+                    // Release both read guards before removal. Resume strictly
+                    // after that key without copying the pending transaction set.
+                    let obsolete = self
+                        .pending_sccp_exempt
+                        .lock()
+                        .keepalive_holders(after)
+                        .find(|hash| {
+                            let Some(queued) = self.txs.get(hash) else {
+                                return false;
+                            };
+                            Self::sccp_signed_transaction(queued.as_accepted().entrypoint())
+                                .and_then(|signed| signed.payload().creation_time_ms.checked_add(1))
+                                .is_some_and(|candidate| {
+                                    tip.next_due_ms.is_none_or(|due| candidate < due)
+                                })
+                        });
+                    let Some(hash) = obsolete else { break };
+                    after = Some(hash);
+                    removed += usize::from(self.remove_pending_hash_locked(hash, None).is_some());
+                }
+                removed
+            },
+            |removed| {
+                if removed != 0 {
+                    self.publish_backpressure_state(None);
+                }
+                removed
+            },
+        )
+    }
+
     /// Retain a fresh, still-due Keepalive or retire this authority's obsolete pending source.
     /// The normal removal owner releases its pending index, routing and fee reservations.
     /// # Errors
@@ -1805,7 +1890,7 @@ impl Queue {
         wall_ms: u64,
     ) -> Result<bool, crate::smartcontracts::isi::sccp::keepalive::DueWorkUnavailable> {
         use crate::smartcontracts::isi::sccp::keepalive;
-        let _guard = self.push_remove_lock.lock();
+        let guard = self.push_remove_lock.lock();
         let holder = self.pending_sccp_exempt.lock().keepalive_holder(authority);
         let Some(hash) = holder else {
             return Ok(false);
@@ -1837,7 +1922,11 @@ impl Queue {
             ) == Ok(true);
         drop(queued);
         if !retain {
-            self.remove_pending_hash_locked(hash, None);
+            // The last resident shell can wake the original budget waiter
+            // synchronously. Finish all queue mutations before refunding it.
+            let removed = self.remove_pending_hash_locked(hash, None);
+            drop(guard);
+            drop(removed);
         }
         Ok(retain)
     }
@@ -1855,7 +1944,7 @@ impl Queue {
         let height = u64::try_from(view.height())
             .unwrap_or(u64::MAX)
             .saturating_add(1);
-        pending.keepalive_holders().any(|hash| {
+        pending.keepalive_holders(None).any(|hash| {
             let Some(queued) = self.txs.get(&hash) else {
                 return false;
             };

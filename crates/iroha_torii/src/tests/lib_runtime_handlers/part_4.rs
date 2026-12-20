@@ -1615,6 +1615,90 @@ async fn push_registration_rejects_body_account_mismatch_without_mutation() {
 }
 #[cfg(all(feature = "app_api", feature = "push"))]
 #[tokio::test]
+async fn push_device_publication_preserves_capacity_and_registration_order() {
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+    let _data_dir = crate::test_utils::TestDataDirGuard::new();
+    let (pair, account) = push_test_identity(17);
+    let mut app = mk_app_state_for_tests_with_world_and_push(
+        world_with_account(&account),
+        push_test_config(),
+    );
+    let hold = |state: Arc<iroha_core::state::State>| {
+        let (held_tx, held_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let holder = std::thread::spawn(move || {
+            state.with_held_header_for_reader_test(|_| {
+                held_tx.send(()).expect("notify original writer acquired");
+                let _ = release_rx.recv();
+            })
+        });
+        held_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("original header writer");
+        (release_tx, holder)
+    };
+    let uri: axum::http::Uri = "/v1/notify/devices".parse().expect("device URI");
+    let request = mk_push_request(&account, "t-publication");
+    let (method, path, headers, bytes) =
+        signed_push_json(&account, &pair, Method::POST, uri.clone(), &request);
+    Arc::get_mut(&mut app)
+        .expect("unique test app")
+        .query_queue_timeout = Duration::ZERO;
+    {
+        let register = || {
+            super::handler_push_register_device(
+                State(app.clone()),
+                method.clone(),
+                path.clone(),
+                headers.clone(),
+                bytes.clone(),
+            )
+        };
+        let (release, writer) = hold(app.state.clone());
+        let refused = register().await;
+        drop(release);
+        writer.join().expect("release writer");
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bridge = app.push.as_ref().expect("push bridge");
+        assert_eq!(bridge.device_count(), 0);
+        // A refused read cannot consume the request or change device state.
+        assert_eq!(register().await.status(), StatusCode::ACCEPTED);
+        assert_eq!(bridge.device_count(), 1);
+        assert_eq!(register().await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(bridge.device_count(), 1);
+    }
+    Arc::get_mut(&mut app)
+        .expect("unique test app")
+        .query_queue_timeout = Duration::from_secs(5);
+    let (method, path, headers, bytes) =
+        signed_push_json(&account, &pair, Method::DELETE, uri, &request);
+    let unregister = || {
+        super::handler_push_unregister_device(
+            State(app.clone()),
+            method.clone(),
+            path.clone(),
+            headers.clone(),
+            bytes.clone(),
+        )
+    };
+    let bridge = app.push.as_ref().expect("push bridge");
+    let (release, writer) = hold(app.state.clone());
+    let mut waiting = Box::pin(unregister());
+    assert!(futures::poll!(waiting.as_mut()).is_pending());
+    assert_eq!(bridge.device_count(), 1);
+    drop(release);
+    let removed = waiting.await;
+    writer.join().expect("release writer");
+    assert_eq!(removed.status(), StatusCode::ACCEPTED);
+    assert_eq!(bridge.device_count(), 0);
+    assert_eq!(unregister().await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(bridge.device_count(), 0);
+}
+#[cfg(all(feature = "app_api", feature = "push"))]
+#[tokio::test]
 async fn push_unregister_removes_device() {
     let (key_pair, account_id) = push_test_identity(6);
     let _data_dir = crate::test_utils::TestDataDirGuard::new();

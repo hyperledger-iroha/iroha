@@ -9105,8 +9105,8 @@ pub struct NexusStorage {
     /// maximum prune-key and pending-penalty backing plan must fit.
     #[config(default = "defaults::nexus::storage::CONSENSUS_EVIDENCE_PREPARATION_BYTES")]
     pub consensus_evidence_preparation_bytes: usize,
-    /// Finite process-local pool for flat consensus stake-index share keys.
-    /// A capacity refusal remains a local retry, not an invalid block.
+    /// Process-local pool for stake-index share keys, validator groups,
+    /// charge descriptors and quantity magnitudes. Capacity refusals retry locally.
     #[config(default = "defaults::nexus::storage::CONSENSUS_STAKE_INDEX_BYTES")]
     pub consensus_stake_index_bytes: usize,
     /// Budget weights for dividing the disk cap across subsystems.

@@ -23133,9 +23133,12 @@ AccountEvent::PermissionRemoved(change))
                 )
                 .expect("derive reviewed contract address");
                 let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed reviewed contract subject");
+                crate::smartcontracts::isi::domain::isi::create_contract_subject(
+                    &ALICE_ID,
+                    &mut seed,
+                    &contract_address,
+                )
+                .expect("create the contract subject through its lifecycle");
                 let mut binding = crate::smartcontracts::code::ContractSubjectBinding::new_direct(
                     &contract_address,
                     ALICE_ID.clone(),

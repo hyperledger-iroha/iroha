@@ -124,6 +124,9 @@ pub trait KagemushaWalletAdvanceCapsuleV1: KagemushaWalletFrozenFrameV1 {
     fn bound_proof_digest(&self) -> Result<[u8; 32], KagemushaWalletProviderErrorV1>;
     /// Generation-0 marker digest bound by a Bootstrap capsule; `None` for every other kind.
     fn bootstrap_enrollment_marker(&self) -> Option<[u8; 32]>;
+    /// Whether the frozen statement authorizes a transferable offline Payment.
+    /// Derive this from the authenticated capsule, never from a caller's selector.
+    fn issues_payment(&self) -> bool;
     /// Capacity class of the operation.
     fn capacity_class(&self) -> KagemushaWalletCapacityClassV1;
     /// Require that the head marker `selected` (the Selected successor this capsule would
@@ -184,6 +187,10 @@ impl KagemushaWalletAdvanceCapsuleV1 for KagemushaWalletRecoveryCapsuleV1 {
             } => Some(enrollment_marker),
             _ => None,
         }
+    }
+
+    fn issues_payment(&self) -> bool {
+        self.body().kind == KagemushaWalletOperationKindV1::Send
     }
 
     fn capacity_class(&self) -> KagemushaWalletCapacityClassV1 {
@@ -428,6 +435,17 @@ where
     C: KagemushaWalletAdvanceCapsuleV1,
     R: KagemushaWalletCompletionFrameV1,
 {
+    // TODO(KR1/KR3): replace refusal only with a verified, non-replayable commitment
+    // to this installation, key, slot, generation and exact transition. Neither current
+    // anchor policy supplies one. There is intentionally no production opt-in.
+    pub(crate) fn require_payment_authority(&self) -> Result<(), KagemushaWalletProviderErrorV1> {
+        #[cfg(test)]
+        if self.platform.models_irreversible_send() {
+            return Ok(());
+        }
+        Err(KagemushaWalletProviderErrorV1::UNQUALIFIED_PAYMENT)
+    }
+
     /// Run `Advance` on `slot` (design A0-A12).
     ///
     /// # Errors
@@ -438,7 +456,7 @@ where
     /// ([`Self::drain_archive`]), before anything is selected. Unknown write outcomes from A4
     /// on, and every failure after the Selected marker is durable except custody loss
     /// (`LostCustody`, `KeyLost`), are `Ok(Pending)`, never errors.
-    pub fn advance(
+    pub(crate) fn advance(
         &mut self,
         slot: &KagemushaWalletSlotIdV1,
         owner: &dyn KagemushaWalletTransitionOwnerV1<C, R>,
@@ -492,11 +510,19 @@ where
         {
             if let KagemushaWalletAdvanceOutcomeV1::Released { retained, .. } = &outcome {
                 owner.require_completion(&request.capsule, &retained.record)?;
+                if request.capsule.issues_payment() {
+                    self.require_payment_authority()?;
+                }
             }
             return Ok(outcome);
         }
         // "Nothing recorded" counts only while storage stayed available.
         self.require_storage()?;
+        // Refuse new Send before staging, signing or changing the selected head.
+        // Retained, Pending and archived identities were classified above.
+        if request.capsule.issues_payment() {
+            self.require_payment_authority()?;
+        }
         // A2.
         let boot = self.boot();
         let (selected, receipt_body) = match Self::validate_request(
@@ -552,7 +578,7 @@ where
     /// `Ok(DeliveryDataLoss)`, never an error. Every answer counts only while protected storage
     /// stayed available (`Unavailable` otherwise), so a locked store never reads as an unknown
     /// or lost operation.
-    pub fn lookup(
+    pub(crate) fn lookup(
         &mut self,
         slot: &KagemushaWalletSlotIdV1,
         operation_id: &[u8; 32],
@@ -707,6 +733,9 @@ where
         {
             if let KagemushaWalletAdvanceOutcomeV1::Released { retained, .. } = &outcome {
                 owner.require_completion(&request.capsule, &retained.record)?;
+                if request.capsule.issues_payment() {
+                    self.require_payment_authority()?;
+                }
             }
             return Ok(outcome);
         }
@@ -1071,6 +1100,13 @@ where
         boot: &Result<[u8; 32], KagemushaWalletUnavailableV1>,
         receipt_body: Option<Vec<u8>>,
     ) -> Result<FinishedV1<R>, KagemushaWalletProviderErrorV1> {
+        // A retained Selected operation is never refunded. Do not sign it or adopt
+        // an interrupted completion under an unqualified storage contract.
+        if capsule.issues_payment()
+            && let Err(reason) = self.require_payment_authority()
+        {
+            return Ok(FinishedV1::Stalled(reason));
+        }
         // A6: every older marker is retired before any signature.
         kagemusha_wallet_retire_markers_v1(&self.store, selected, lower)?;
         // Bind the selected successor in the keychain before producing any signature. If

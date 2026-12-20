@@ -29,6 +29,11 @@ use iroha_sumeragi::types::{Committee, PublicKey};
 /// The schedule lag: the state after `h` schedules height `h + LAG` (§10.1).
 pub const LAG: u64 = 2;
 
+pub use super::epoch_election::{
+    UpgradeElectionRehearsal, UpgradeRotation, UpgradeSeatSupport, assess_upgrade_rotation,
+    rehearse_upgrade_election,
+};
+
 pub use iroha_data_model::sumeragi_finality::{
     CHAIN_TRANSPORT_FRAME_LIMIT, ChainParamsRecord, GenesisCommitteeError, ScheduleError,
     consensus_key, genesis_registrations, global_committee,

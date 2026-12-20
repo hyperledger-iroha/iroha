@@ -11,7 +11,7 @@ use iroha_data_model::{
 };
 use iroha_test_samples::{ALICE_ID, BOB_ID};
 
-/// Existing independent V1 vector with eight rejected candidate points.
+/// Canonical address used to derive the fixture’s protocol subject.
 pub fn address() -> ContractAddress {
     "irohac1qyqqqqqqqqqqqqpze5aq5vfxha4qlvu4q80e0ff4yesw50c37z96q"
         .parse()

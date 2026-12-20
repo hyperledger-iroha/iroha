@@ -577,6 +577,90 @@ fn vrf_epoch_seed_projection_matches_eager_verification_across_state_changes() {
     assert_vrf_projection_matches_oracle(&query_view, &[2, 4, 6]);
 }
 
+/// M.3 host differential, independent of the unregistered invocation prover.
+/// Compare cold and warm reads against the full eager scan on both sides of
+/// an intervening State change. All 10,000 cases are replayable from SEED.
+#[test]
+fn vrf_epoch_seed_differential_denies_cross_epoch_fallback() {
+    const SEED: u64 = 0xb1f0_37c0_6000_007e;
+    let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);
+    let (key_record, pulses) = signed_fixture_pulses(&[5, 6, 8, 11, 14, 17], 14, &budget);
+    let mut corrupt = pulses[&8];
+    corrupt.signature[0] ^= 1;
+    let first = vrf_fixture_state(&key_record, pulses.range(..17).map(|(_, pulse)| *pulse), 16);
+    let second = vrf_fixture_state(
+        &key_record,
+        pulses
+            .iter()
+            .map(|(height, pulse)| if *height == 8 { corrupt } else { *pulse }),
+        18,
+    );
+    let mut cursor = SEED;
+    let mut comparisons = 0;
+    for (state, epochs, expected_hits) in [(&first, [2, 3, 4], 893), (&second, [2, 4, 6], 894)] {
+        let view = state.view();
+        let oracle = eager_vrf_epoch_seed_oracle(&view);
+        assert_eq!(oracle.keys().copied().collect::<Vec<_>>(), epochs);
+        let mut host = CoreHostImpl::new(seeded_account(1));
+        host.set_query_state_with_vrf_epoch_seeds(
+            &view,
+            vrf_epoch_length_from_state(&view).expect("committed NPoS parameters"),
+        );
+        let mut hits = 0;
+        // Bound live guest allocation and exercise repeated r10 publication.
+        for _ in 0..50 {
+            let mut vm = IVM::new(u64::MAX);
+            for case in 0..100 {
+                cursor ^= cursor << 13;
+                cursor ^= cursor >> 7;
+                cursor ^= cursor << 17;
+                let epoch = match case {
+                    0..=7 => case,
+                    8 => u64::MAX,
+                    9 => u64::MAX - 1,
+                    _ if case % 2 == 0 => cursor % 9,
+                    _ => cursor,
+                };
+                let expected = oracle.get(&epoch);
+                let gas = ivm::vrf::epoch_seed_gas(expected.is_some());
+                vm.set_register(10, epoch);
+                vm.set_register(11, cursor);
+                let quote = host
+                    .prepare_syscall(ivm_sys::SYSCALL_VRF_EPOCH_SEED, vm.syscall_quote())
+                    .unwrap();
+                let charged = host
+                    .syscall(ivm_sys::SYSCALL_VRF_EPOCH_SEED, &mut vm)
+                    .unwrap();
+                assert_eq!(
+                    (quote, charged),
+                    (gas, gas),
+                    "seed={SEED:x} case={comparisons}"
+                );
+                assert_eq!(vm.register(11), cursor, "seed={SEED:x} case={comparisons}");
+                if let Some(seed) = expected {
+                    let result = vm.validate_tlv(vm.register(10)).expect("seed TLV");
+                    assert_eq!(result.type_id, ivm::PointerType::Blob);
+                    assert_eq!(
+                        result.payload,
+                        seed.as_slice(),
+                        "seed={SEED:x} case={comparisons}"
+                    );
+                    hits += 1;
+                } else {
+                    assert_eq!(
+                        vm.register(10),
+                        0,
+                        "seed={SEED:x} case={comparisons} epoch={epoch}"
+                    );
+                }
+                comparisons += 1;
+            }
+        }
+        assert_eq!(hits, expected_hits);
+    }
+    assert_eq!(comparisons, 10_000);
+}
+
 #[test]
 fn persisted_pulse_halves_compose_to_complete_verification() {
     let budget = iroha_allocation::AllocationBudget::new(64 * 1024 * 1024);

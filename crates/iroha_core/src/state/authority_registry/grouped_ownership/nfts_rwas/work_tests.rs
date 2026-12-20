@@ -1,6 +1,7 @@
 //! Independent literal work, complete original tails and typed refusal controls.
 use super::test_support::*;
 use super::*;
+use crate::state::authority_registry::borrowed_controller_work::unassigned_curve_account;
 use iroha_crypto::Hash;
 use iroha_data_model::account::{MultisigMember, MultisigPolicy, protocol_domains};
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_KEYPAIR};

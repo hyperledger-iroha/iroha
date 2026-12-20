@@ -1329,6 +1329,7 @@ impl Verified {
                 "runtime verifier is not the actual prepared candidate CLI",
             )?;
             let mut binaries = Vec::new();
+            let mut buffer = crate::zeroed_stream_buffer()?;
             for artifact in rows(field(&records["intent.json"], "artifacts")?)? {
                 let path = release.join(text(artifact, "name")?);
                 let snapshot = root_path(&path, false)?;
@@ -1343,7 +1344,6 @@ impl Verified {
                     rustix::fs::Mode::empty(),
                 )?);
                 let mut hash = Sha256::new();
-                let mut buffer = vec![0u8; 65_536].into_boxed_slice();
                 loop {
                     let n = file.read(&mut buffer)?;
                     if n == 0 {
@@ -1562,6 +1562,7 @@ pub(super) fn test_transition_trust() -> DeploymentTrustV1 {
             .unwrap()
     };
     DeploymentTrustV1 {
+        parent_tls: None,
         chain: "fc56984b-2be7-431d-840e-21514d1883f0".into(),
         account_chain_discriminant: 369,
         genesis_public_key: key(9).public_key().clone(),

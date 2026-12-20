@@ -368,7 +368,7 @@ fn execute(
         network,
         runtime,
         at,
-        FinalityObservationV1::LiveTransport,
+        FinalityObservationV1::LiveTransport(None),
         None,
         |_, _, _, client| {
             let history = authenticated_native_history(network, client)?;

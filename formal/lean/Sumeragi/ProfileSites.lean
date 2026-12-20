@@ -195,6 +195,18 @@ theorem report_cap_fits {n size : Nat} (vec : VecFits n size) (wide : 8 ≤ size
   have : n * 8 ≤ n * size := Nat.mul_le_mul_left _ wide
   omega
 
+/-- `Core::footprint` adds the live vote count to the frozen Prepare count.
+Three live views each have two vote kinds and one slot per member. The
+two replay collectors together occupy at most 2n slots. Both bounds are
+premises. The arithmetic also covers committees outside the global chain. -/
+theorem replay_footprint_fits {n size live replay : Nat}
+    (vec : VecFits n size) (wide : 8 ≤ size)
+    (slots : live ≤ 3 * 2 * n) (frozen : replay ≤ 2 * n) :
+    live + replay ≤ 3 * 2 * n + 2 * n ∧ 3 * 2 * n + 2 * n < 2^64 ∧ live + replay < 2^64 := by
+  unfold VecFits isizeMax at vec
+  have : n * 8 ≤ n * size := Nat.mul_le_mul_left _ wide
+  omega
+
 /-! ## `Round::proxy_tail`: `self.order[self.q - 1]` (topology.rs:333)
 
 With `q = 0` the dev build panics at the subtraction. The release build wraps

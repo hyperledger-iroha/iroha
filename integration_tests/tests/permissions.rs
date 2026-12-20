@@ -270,7 +270,6 @@ async fn genesis_transactions_are_validated_by_executor() -> Result<()> {
         &placeholder,
         register_domain.into(),
         "Repetition(RepetitionError { instruction: Register, id: DomainId(DomainId { name: Name(\"kingdom\"), dataspace: Name(\"universal\") }) })",
-        Duration::from_secs(30),
     )
     .await
 }
@@ -377,7 +376,7 @@ fn account_permission_revoke_then_grant_last_wins_canonical_output() -> Result<(
         return Ok(());
     };
     let client = network.client();
-    let mut status = client.status().get()?;
+    let mut status = crate::status_poll::read_client(&rt, &client)?;
     let mut last_non_empty_height = status.blocks_non_empty;
     let (mouse_id, mouse_keypair) = gen_account_in("wonderland");
     let fund_mouse = Transfer::asset_quantity(
@@ -822,7 +821,8 @@ fn associated_permissions_removed_on_unregister() {
         return;
     };
     let iroha = network.client();
-    let mut status = iroha.status().get().expect("failed to read initial status");
+    let mut status =
+        crate::status_poll::read_client(&rt, &iroha).expect("failed to read initial status");
     let mut last_non_empty_height = status.blocks_non_empty;
     let bob_id = BOB_ID.clone();
     let bob_to_set_kv_in_domain = CanModifyDomainMetadata {
@@ -899,7 +899,8 @@ fn associated_permissions_removed_from_role_on_unregister() {
         return;
     };
     let iroha = network.client();
-    let mut status = iroha.status().get().expect("failed to read initial status");
+    let mut status =
+        crate::status_poll::read_client(&rt, &iroha).expect("failed to read initial status");
     let mut last_non_empty_height = status.blocks_non_empty;
     let role_id: RoleId = "role".parse().expect("Valid");
     let set_kv_in_domain = CanModifyDomainMetadata {

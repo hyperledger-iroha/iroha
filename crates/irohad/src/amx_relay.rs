@@ -6,7 +6,8 @@
 //!
 //! Each route sweeps its source root's history again and again. A sweep first offers the
 //! epoch-boundary handoffs it has not seen applied, found by walking the authenticated epoch
-//! chain back from the tip, and then scans every height from H2. A destination follows the
+//! chain forward with a constant-space cursor, and then scans every height from H2.
+//! A destination follows the
 //! source only through those handoffs, so a restarted relay must not make a new one wait
 //! behind the whole ordinary history. The order of heights is the only difference: both
 //! passes use the same discovery, admission, handoff order and authentication.
@@ -24,10 +25,12 @@ use eyre::{Result, eyre};
 use iroha::{
     client::{AccountClient, AccountTransactionDraft, AccountWorkflowContext, Client},
     workflow::{
-        BuiltStepPayload, CommittedOutcome, DriverIdentityV1, FileWorkflowStorage, StepContext,
-        StepDescriptorV1, StepFailure, SystemWorkflowClock, WorkflowClock, WorkflowDriver,
-        WorkflowEngine, WorkflowErrorCode, WorkflowFuture, WorkflowKindV1, WorkflowLedger,
-        WorkflowPlanV1, WorkflowRunOptions, WorkflowStorage, domain_digest,
+        AttemptEvidenceKindV1, BuiltStepPayload, CommittedOutcome, DriverIdentityV1,
+        FileWorkflowStorage, StepContext, StepDescriptorV1, StepFailure, SystemWorkflowClock,
+        WorkflowClock, WorkflowDriver, WorkflowEngine, WorkflowError, WorkflowErrorCode,
+        WorkflowFuture, WorkflowHandle, WorkflowKindV1, WorkflowLedger, WorkflowPlanV1,
+        WorkflowProgressV1, WorkflowRunOptions, WorkflowStage, WorkflowStatusV1, WorkflowStorage,
+        domain_digest,
     },
 };
 use iroha_config::parameters::actual::{AmxRelay, AmxRelayRoute};
@@ -35,13 +38,13 @@ use iroha_core::{
     query::native_receipts::{
         NativeAmxRelayDescriptorV1, NativeAmxRelayIntentV1, NativeAmxRelaySourceV1, amx_relays_to,
     },
-    state::{State, WorldReadOnly as _},
+    state::State,
 };
 use iroha_data_model::{
     NetworkId,
     isi::InstructionBox,
     sumeragi_finality::{
-        MAX_SIGNED_GENESIS_BYTES_V1, ScheduledSlot, SignedGenesisPinsV1, SumeragiFinalityVerifier,
+        MAX_SIGNED_GENESIS_BYTES_V1, SignedGenesisPinsV1, SumeragiFinalityVerifier,
         authenticate_signed_genesis_v1, authenticated_genesis,
     },
     transaction::FeePaymentIntent,
@@ -51,14 +54,18 @@ use iroha_model_base::metadata::Metadata;
 use sha2::{Digest as _, Sha256};
 
 mod admission;
+mod boundaries;
 #[cfg(any(test, feature = "test-network-disposable-broker"))]
 pub(crate) mod crash;
 mod expiry;
+#[cfg(test)]
+mod handoff_ack_tests;
 mod ledger;
 mod pending_custody;
 use admission::{AdmissionPosition, FreshAdmissions};
+use boundaries::{BoundaryScan, BoundaryStep};
 use expiry::{ExpiryProgress, ExpiryRecovery};
-use ledger::{RelayAccount, RelayLedger};
+use ledger::{Observation, RelayAccount, RelayLedger};
 use pending_custody::{CustodyError, PendingCustody, PendingObservationLease};
 
 const ID_DOMAIN: &[u8] = b"iroha:native-amx-relay:v1\0";
@@ -133,15 +140,20 @@ impl HandoffOrder {
         // A successful later adjacent handoff already required the original earlier authority
         // chain. Skip old business work in this process, never its unresolved exact carriers.
         // Restart discards these scheduling hints and reauthenticates from H2.
+        if let Some(pending) = self.pending.get(&position.target) {
+            // Restarting the scan clears its per-pass block, not the unresolved
+            // source. Only earlier business and that exact boundary can proceed.
+            return if position.boundary {
+                position.height == pending.height
+            } else {
+                position.height < pending.height
+            };
+        }
         !position.boundary
-            || (self
+            || self
                 .completed
                 .get(&position.target)
                 .is_none_or(|completed| position.height > completed.height)
-                && self
-                    .pending
-                    .get(&position.target)
-                    .is_none_or(|pending| position.height >= pending.height))
     }
     fn awaiting_resident(&self, position: ScanPosition) -> bool {
         position.boundary
@@ -215,7 +227,15 @@ impl HandoffOrder {
             {
                 return;
             }
-            self.pending.insert(position.target, position);
+            // The original pending inventory must still be read on a blocked route.
+            // Its refusal at a later boundary cannot move the earlier retry cursor.
+            if cfg!(all(test, sumeragi_daemon_mutation = "DAMX101"))
+                || self.pending.get(&position.target).is_none_or(|pending| {
+                    pending.context != position.context || position.height <= pending.height
+                })
+            {
+                self.pending.insert(position.target, position);
+            }
             self.blocked
                 .insert(position.target, HandoffBarrier::Unresolved);
         }
@@ -552,11 +572,20 @@ impl Route {
     }
 
     // Reserve before expiry observation, retaining this exact lease through the attempt.
-    fn admit(&self, intent: &NativeAmxRelayIntentV1) -> Result<PendingObservationLease> {
+    fn admit(
+        &self,
+        intent: &NativeAmxRelayIntentV1,
+        observation: Observation,
+    ) -> Result<PendingObservationLease> {
         let (plan, instruction, handoff) = self.original_plan(intent)?;
         let approval = debit_approval(intent.descriptor(), intent.instruction())?;
-        self.ledger
-            .begin_observation(plan.request_context_digest, instruction, approval, handoff)
+        self.ledger.begin_observation(
+            plan.request_context_digest,
+            instruction,
+            approval,
+            handoff,
+            observation,
+        )
     }
 
     fn admitted_plan(
@@ -635,6 +664,7 @@ impl Route {
         intent: NativeAmxRelayIntentV1,
         cadence: Duration,
         lease: &PendingObservationLease,
+        clock: &dyn WorkflowClock,
     ) -> Result<()> {
         let (plan, boundary) = self.admitted_plan(&intent, lease)?;
         if boundary && self.ledger.recover_handoff(intent.instruction()).await? {
@@ -652,17 +682,7 @@ impl Route {
             fee_payment: self.config.fee_payment.clone(),
             digest,
         };
-        let progress = handle
-            .run(
-                &driver,
-                &WorkflowRunOptions {
-                    observation_timeout: cadence,
-                    poll_interval: cadence,
-                    retransmit_identical_bytes: true,
-                    retry_rejected_step: true,
-                },
-            )
-            .await?;
+        let progress = run_delivery(&handle, &driver, boundary, cadence, clock).await?;
         // A decoded completed journal never substitutes for fresh destination authentication.
         let identity = progress
             .steps
@@ -677,6 +697,105 @@ impl Route {
             )),
         }
     }
+}
+// A nonzero first status-read latency leaves less than one full polling interval.
+// A pending boundary would then block its successors until ordinary discovery
+// reaches it again. Spend only the remainder of this visit's cadence on one
+// read-only check, under the same observation lease and proof-read allowance.
+async fn run_delivery(
+    handle: &WorkflowHandle,
+    driver: &dyn WorkflowDriver,
+    boundary: bool,
+    cadence: Duration,
+    clock: &dyn WorkflowClock,
+) -> Result<WorkflowProgressV1> {
+    let started = clock.now_unix_ms();
+    let pending = match handle
+        .run(
+            driver,
+            &WorkflowRunOptions {
+                observation_timeout: cadence,
+                poll_interval: cadence,
+                retransmit_identical_bytes: true,
+                retry_rejected_step: true,
+            },
+        )
+        .await
+    {
+        Ok(progress) => return Ok(progress),
+        Err(error)
+            if boundary
+                && error.code == WorkflowErrorCode::FinalityPending
+                && error.transaction.is_some() =>
+        {
+            error
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let elapsed = Duration::from_millis(clock.now_unix_ms().saturating_sub(started));
+    if elapsed >= cadence || cfg!(all(test, sumeragi_daemon_mutation = "DAMX105")) {
+        return Err(pending.into());
+    }
+    clock.sleep(cadence.saturating_sub(elapsed)).await;
+    // No driver or dispatch permission. Recovery may return unfinished progress.
+    // Only the same completed identity can proceed to the fresh ledger check.
+    let progress = handle
+        .recover(
+            None,
+            &WorkflowRunOptions {
+                observation_timeout: Duration::ZERO,
+                poll_interval: cadence,
+                retransmit_identical_bytes: false,
+                retry_rejected_step: false,
+            },
+        )
+        .await?;
+    let attempt = progress
+        .steps
+        .first()
+        .and_then(|step| step.identities.last());
+    let observed = attempt.and_then(|attempt| attempt.identity);
+    if observed.as_ref() != pending.transaction.as_deref() {
+        return Err(eyre!(
+            "AMX handoff observation changed the original carrier identity"
+        ));
+    }
+    // Recovery can close this identity while leaving the workflow open for a
+    // later authorized replacement. Report the durable outcome of this attempt.
+    let evidence = attempt
+        .and_then(|attempt| attempt.evidence.as_ref())
+        .map(|e| e.kind);
+    let (code, stage, detail) = match (progress.status, evidence) {
+        (WorkflowStatusV1::Completed, _) => return Ok(progress),
+        (WorkflowStatusV1::Cancelled, _) => (
+            WorkflowErrorCode::CancelledBeforeSubmission,
+            WorkflowStage::Cancel,
+            "AMX handoff cancelled without replacing the closed carrier",
+        ),
+        (_, Some(AttemptEvidenceKindV1::LedgerRejected)) => (
+            WorkflowErrorCode::Rejected,
+            WorkflowStage::Reconcile,
+            "AMX handoff carrier rejected by the ledger",
+        ),
+        (_, Some(AttemptEvidenceKindV1::LedgerExpired)) => (
+            WorkflowErrorCode::Expired,
+            WorkflowStage::Reconcile,
+            "AMX handoff carrier expired",
+        ),
+        (_, None) if progress.partial_completion.unresolved_steps.contains(&0) => {
+            return Err(pending.with_progress(progress).into());
+        }
+        _ => (
+            WorkflowErrorCode::BindingMismatch,
+            WorkflowStage::Reconcile,
+            "AMX handoff recovery returned inconsistent carrier progress",
+        ),
+    };
+    Err(WorkflowError::new(code, stage, detail)
+        .with_step(0)
+        .with_transaction(observed)
+        .with_progress(progress)
+        .into())
 }
 
 /// Validate all explicit routes, then start one supervised original-source worker per route.
@@ -763,6 +882,7 @@ fn start_route(
             route,
             admissions: FreshAdmissions::default(),
             handoff_order: HandoffOrder::default(),
+            historical_handoff: ledger::HistoricalHandoff::default(),
             expiry_recovery: ExpiryRecovery::default(),
             clock: SystemWorkflowClock::new(),
             max_finality_proof_reads,
@@ -780,6 +900,8 @@ fn start_route(
 enum Selection {
     /// Every intent, in source order: the ordinary scan.
     All,
+    /// Only authenticated pending work beyond the fresh-admission frontier.
+    Pending,
     /// Epoch-boundary handoffs only: the pass that precedes each ordinary scan.
     Boundaries,
 }
@@ -802,6 +924,7 @@ struct RouteWorker {
     route: Route,
     admissions: FreshAdmissions,
     handoff_order: HandoffOrder,
+    historical_handoff: ledger::HistoricalHandoff,
     expiry_recovery: ExpiryRecovery,
     clock: SystemWorkflowClock,
     max_finality_proof_reads: usize,
@@ -817,74 +940,75 @@ impl RouteWorker {
     // authenticates every height on its way to one.
     fn run(mut self, max_source_heights_per_pass: usize) {
         let mut height = 2u64;
-        let mut boundaries_first = true;
+        let mut begin_sweep = true;
+        let mut boundaries = None;
         while !self.shutdown.is_sent() {
-            if boundaries_first {
-                if self.visit_pending_boundaries() == HeightVisit::Shutdown {
-                    return;
-                }
-                boundaries_first = false;
-            }
             // A State view is held only for a local read. Deliveries wait on the destination
             // root for up to a cadence each; holding one view across a whole pass of them
             // pinned the source root's snapshot for minutes under load.
-            let tip = self
-                .admissions
-                .frontier(self.state.view().block_hashes().len() as u64);
+            let observed = self.state.view().block_hashes().len() as u64;
+            if begin_sweep {
+                // Keep one finite tip for this handoff pass, even if the ordinary
+                // admission frontier still waits for capacity on an older source.
+                let completed = self
+                    .handoff_order
+                    .completed_height(self.route.config.network_id);
+                boundaries = Some(pending_boundary_scan(observed, completed));
+                begin_sweep = false;
+            }
+            let tip = self.admissions.sweep_tip(observed);
+            let fresh = self.admissions.frontier(observed);
             for _ in 0..max_source_heights_per_pass {
-                if self.shutdown.is_sent() || height > tip {
+                if self.shutdown.is_sent() {
+                    return;
+                }
+                if let Some(scan) = &mut boundaries {
+                    match scan.step(|probe| {
+                        epoch_bounds(&self.state, probe, self.route.config.network_id)
+                    }) {
+                        Some(BoundaryStep::Probe(_)) => continue,
+                        Some(BoundaryStep::Offer(boundary)) => {
+                            match self.visit_height(boundary, Selection::Boundaries) {
+                                HeightVisit::Visited => continue,
+                                HeightVisit::Shutdown => return,
+                                HeightVisit::Unavailable => {
+                                    boundaries = None;
+                                    self.handoff_order.restart_scan();
+                                    continue;
+                                }
+                            }
+                        }
+                        None => {
+                            // The ordinary scan reaches unresolved work again in source order.
+                            boundaries = None;
+                            self.handoff_order.restart_scan();
+                        }
+                    }
+                }
+                if height > tip {
                     break;
                 }
-                match self.visit_height(height, Selection::All) {
+                let selection = if height > fresh {
+                    Selection::Pending
+                } else {
+                    Selection::All
+                };
+                match self.visit_height(height, selection) {
                     HeightVisit::Visited => {}
                     HeightVisit::Unavailable => break,
                     HeightVisit::Shutdown => return,
                 }
                 height += 1;
             }
-            if height > tip {
+            if boundaries.is_none() && height > tip {
                 height = 2;
                 self.admissions.finish_sweep();
                 self.handoff_order.restart_scan();
-                boundaries_first = true;
+                begin_sweep = true;
             }
             if wait(&self.runtime, &self.shutdown, self.cadence) {
                 break;
             }
-        }
-    }
-
-    // Offer the pending epoch-boundary handoffs in ascending source order, under the same
-    // admission, order and authentication rules as the scan that follows. The walk supplies
-    // heights only: a refused or interrupted walk leaves every boundary to that scan.
-    fn visit_pending_boundaries(&mut self) -> HeightVisit {
-        let target = self.route.config.network_id;
-        let Some(tip) = tip_epoch(&self.state) else {
-            return HeightVisit::Visited;
-        };
-        let heights = pending_boundary_heights(
-            tip,
-            self.handoff_order.completed_height(target),
-            |boundary| {
-                (!self.shutdown.is_sent())
-                    .then(|| epoch_first_height(&self.state, boundary, target))
-                    .flatten()
-            },
-        );
-        let mut visit = HeightVisit::Visited;
-        for height in heights.unwrap_or_default() {
-            visit = self.visit_height(height, Selection::Boundaries);
-            if visit != HeightVisit::Visited {
-                break;
-            }
-        }
-        // The scan from H2 reaches an unresolved handoff again, in source order, before any
-        // later work of the route: it is the authenticated rescan a deferral waits for.
-        self.handoff_order.restart_scan();
-        if visit == HeightVisit::Shutdown || self.shutdown.is_sent() {
-            HeightVisit::Shutdown
-        } else {
-            HeightVisit::Visited
         }
     }
 
@@ -915,7 +1039,7 @@ impl RouteWorker {
             {
                 continue;
             }
-            if self.visit_intent(height, source_ordinal, intent) {
+            if self.visit_intent(height, source_ordinal, intent, selection) {
                 return HeightVisit::Shutdown;
             }
         }
@@ -928,6 +1052,7 @@ impl RouteWorker {
         height: u64,
         source_ordinal: u64,
         intent: NativeAmxRelayIntentV1,
+        selection: Selection,
     ) -> bool {
         let position = loop {
             match ledger::instruction_digest(intent.instruction())
@@ -950,7 +1075,10 @@ impl RouteWorker {
         };
         // Authenticated existing custody is classified before scheduling hints.
         // Neither absence here nor a cursor grants a new signature or an outcome.
-        let pending = match self.route.has_pending(&intent) {
+        let pending = match self
+            .expiry_recovery
+            .reservation(position.identity, self.route.has_pending(&intent))
+        {
             Ok(pending) => pending,
             Err(error) => {
                 admission_refused(&mut self.admissions, admission, &error);
@@ -966,6 +1094,12 @@ impl RouteWorker {
             self.admissions.skip(admission);
             return false;
         }
+        if selection == Selection::Pending && !pending {
+            // The boundary pass alone may initiate a fresh handoff beyond the
+            // frontier. A missed boundary must still block later dispatch.
+            self.handoff_order.observed(position, false);
+            return false;
+        }
         let now = self.clock.now_unix_ms();
         let ready = intent
             .descriptor()
@@ -974,10 +1108,50 @@ impl RouteWorker {
         if !pending && !position.boundary && !self.admissions.consider(admission, ready) {
             return false;
         }
-        let lease = match self.route.admit(&intent) {
+        let observation = if pending {
+            Observation::Reopen
+        } else {
+            Observation::Admit
+        };
+        let lease = match self.route.admit(&intent, observation) {
             Ok(lease) => lease,
             Err(error) => {
                 admission_refused(&mut self.admissions, admission, &error);
+                if permitted
+                    && position.boundary
+                    && !pending
+                    && matches!(
+                        error.downcast_ref::<CustodyError>(),
+                        Some(CustodyError::Capacity)
+                    )
+                {
+                    // A later handoff may already own both slots after restart. Only
+                    // a newly verified destination effect can advance this barrier.
+                    let shutdown = &self.shutdown;
+                    let check = self.historical_handoff.applied(
+                        &self.route.ledger,
+                        position.identity,
+                        intent.instruction(),
+                    );
+                    let result = self.runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            () = shutdown.receive() => None,
+                            result = check => Some(result),
+                        }
+                    });
+                    match result {
+                        None => return true,
+                        Some(Ok(true)) if !shutdown.is_sent() => {
+                            self.handoff_order.observed(position, true);
+                            return false;
+                        }
+                        Some(Err(refusal)) => {
+                            iroha_logger::warn!(height, %refusal, "AMX historical handoff proof unavailable");
+                        }
+                        Some(Ok(_)) => {}
+                    }
+                }
                 if permitted {
                     self.handoff_order.refused(position, pending, &error);
                 }
@@ -1017,7 +1191,8 @@ impl RouteWorker {
         };
         // The opaque source and observation lease survive the delivery; no State
         // view does. Shutdown never reports a successful observation.
-        let (route, shutdown, cadence) = (&self.route, &self.shutdown, self.cadence);
+        let (route, shutdown, cadence, clock) =
+            (&self.route, &self.shutdown, self.cadence, &self.clock);
         let result = self.runtime.block_on(async {
             tokio::select! {
                 () = shutdown.receive() => None,
@@ -1027,7 +1202,7 @@ impl RouteWorker {
                     } else if decided {
                         route.recover_decided_expiry(&intent, cadence, &lease).await
                     } else {
-                        route.deliver(intent, cadence, &lease).await
+                        route.deliver(intent, cadence, &lease, clock).await
                     }
                 } => Some(result),
             }
@@ -1045,78 +1220,26 @@ impl RouteWorker {
     }
 }
 
-/// The applied tip of the source root and the epoch that certified it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct TipEpoch {
-    height: u64,
-    first_height: u64,
-    last_height: u64,
+fn pending_boundary_scan(tip: u64, completed: Option<u64>) -> BoundaryScan {
+    if cfg!(all(test, sumeragi_daemon_mutation = "HC811")) {
+        return BoundaryScan::new(0, None);
+    }
+    BoundaryScan::new(tip, completed)
 }
 
-// The committed schedule's first slot is the applied tip under its authenticated epoch.
-fn tip_epoch(state: &State) -> Option<TipEpoch> {
-    let view = state.view();
-    let ScheduledSlot::Ready(config) = view.world().consensus_schedule().entries().first()? else {
-        return None;
-    };
-    let authorization = &config.epoch.authorization;
-    Some(TipEpoch {
-        height: config.height,
-        first_height: authorization.first_height,
-        last_height: authorization.last_height,
-    })
-}
-
-// The authenticated first height of the epoch that certified `height`. The view lasts for
-// this one read; a refusal ends the walk and leaves the boundary to the ordinary scan.
-fn epoch_first_height(state: &State, height: u64, target: NetworkId) -> Option<u64> {
+// Each probe retains a State view only through this local read. The ordinary
+// scan owns retries after a refusal and authenticates every height independently.
+fn epoch_bounds(state: &State, height: u64, target: NetworkId) -> Option<(u64, u64)> {
     let view = state.view();
     match amx_relays_to(&view, height, target)
-        .and_then(|mut original| original.complete_epoch_first_height())
+        .and_then(|mut original| original.complete_epoch_bounds())
     {
-        Ok(first_height) => Some(first_height),
+        Ok(interval) => Some(interval),
         Err(error) => {
             iroha_logger::warn!(height, %error, "AMX epoch boundary walk refused");
             None
         }
     }
-}
-
-/// The source heights of the epoch boundaries above `completed`, ascending.
-///
-/// The boundary that installed an epoch is the height before the epoch's first height, so
-/// the walk steps backwards from the tip's epoch through `epoch_first_height`, the
-/// authenticated first height of the epoch that certified a boundary. It stops at the
-/// handoff this process has seen applied, or at the first epoch: genesis installs that one
-/// and relay discovery needs non-genesis history. A tip that ends its own epoch is a
-/// boundary with no successor. These heights only order discovery; each handoff is
-/// authenticated by the discovery of its own height. `None` when the walk was refused or
-/// its history is not an epoch chain.
-fn pending_boundary_heights(
-    tip: TipEpoch,
-    completed: Option<u64>,
-    mut epoch_first_height: impl FnMut(u64) -> Option<u64>,
-) -> Option<Vec<u64>> {
-    if cfg!(all(test, sumeragi_daemon_mutation = "HC811")) {
-        return Some(Vec::new());
-    }
-    let pending =
-        |boundary: &u64| *boundary >= 2 && completed.is_none_or(|completed| *boundary > completed);
-    let mut heights = Vec::new();
-    if tip.height == tip.last_height && pending(&tip.height) {
-        heights.push(tip.height);
-    }
-    let mut first_height = tip.first_height;
-    while let Some(boundary) = first_height.checked_sub(1).filter(pending) {
-        heights.push(boundary);
-        first_height = epoch_first_height(boundary)?;
-        // An epoch contains the boundary that ends it.
-        if first_height > boundary {
-            return None;
-        }
-    }
-    heights.reverse();
-    Some(heights)
 }
 
 /// One source height's original relay intents, or why the pass stops at that height.
@@ -1410,7 +1533,7 @@ mod tests {
         // One selected source height per pass and one additional certified height
         // per observation reproduce the starvation of an ever-moving frontier.
         for pass in 0..8 {
-            let tip = admissions.frontier(3 + pass);
+            let tip = admissions.sweep_tip(3 + pass);
             if height <= tip {
                 if height == 2 {
                     retries.push(pass);
@@ -1437,80 +1560,40 @@ mod tests {
 
     #[test]
     fn restarted_route_visits_pending_epoch_boundaries_before_ordinary_heights() {
-        // Three completed epochs of 64 heights; the applied tip opens the fourth.
         let epochs = [(1u64, 64u64), (65, 128), (129, 192), (193, 256)];
-        let first_height_of = |boundary: u64| {
-            epochs
-                .iter()
-                .find(|(first, last)| (*first..=*last).contains(&boundary))
-                .map(|(first, _)| *first)
+        let walk = |tip, completed, refusal| {
+            let mut scan = pending_boundary_scan(tip, completed);
+            let mut probes = Vec::new();
+            let mut offers = Vec::new();
+            while let Some(step) = scan.step(|probe| {
+                probes.push(probe);
+                if refusal == Some(probe) {
+                    return None;
+                }
+                epochs
+                    .iter()
+                    .copied()
+                    .find(|(first, last)| (*first..=*last).contains(&probe))
+            }) {
+                if let BoundaryStep::Offer(height) = step {
+                    offers.push(height);
+                }
+            }
+            (offers, probes)
         };
-        let tip = TipEpoch {
-            height: 193,
-            first_height: 193,
-            last_height: 256,
-        };
-        let walked = std::cell::RefCell::new(Vec::new());
-        let walk = |boundary: u64| {
-            walked.borrow_mut().push(boundary);
-            first_height_of(boundary)
-        };
-        // A restart has no cursor: every boundary is offered, oldest first, after one
-        // authenticated read per boundary instead of one per ordinary height.
         assert_eq!(
-            pending_boundary_heights(tip, None, walk),
-            Some(vec![64, 128, 192]),
+            walk(193, None, None),
+            (vec![64, 128, 192], vec![2, 65, 129, 193]),
             "a restarted route must visit pending epoch boundaries before ordinary heights"
         );
-        assert_eq!(*walked.borrow(), [192, 128, 64]);
-        // A handoff this process has seen applied ends the walk before it is read again.
-        walked.borrow_mut().clear();
-        assert_eq!(
-            pending_boundary_heights(tip, Some(128), walk),
-            Some(vec![192])
-        );
-        assert_eq!(*walked.borrow(), [192]);
-        walked.borrow_mut().clear();
-        assert_eq!(pending_boundary_heights(tip, Some(192), walk), Some(vec![]));
-        assert!(walked.borrow().is_empty());
-        // A tip that ends its epoch is a boundary with no successor, offered last.
-        let final_tip = TipEpoch {
-            height: 192,
-            first_height: 129,
-            last_height: 192,
-        };
-        assert_eq!(
-            pending_boundary_heights(final_tip, Some(64), first_height_of),
-            Some(vec![128, 192])
-        );
-        assert_eq!(
-            pending_boundary_heights(final_tip, Some(192), first_height_of),
-            Some(vec![])
-        );
-        // Genesis installs the first epoch: no handoff precedes it.
-        let first_epoch = TipEpoch {
-            height: 40,
-            first_height: 1,
-            last_height: 64,
-        };
-        assert_eq!(
-            pending_boundary_heights(first_epoch, None, |_| unreachable!("no boundary to read")),
-            Some(vec![])
-        );
-        // A refused read or a history that is not an epoch chain offers nothing: the
-        // ordinary scan still reaches every boundary in source order.
-        assert_eq!(
-            pending_boundary_heights(tip, None, |boundary| {
-                (boundary != 128)
-                    .then(|| first_height_of(boundary))
-                    .flatten()
-            }),
-            None
-        );
-        assert_eq!(
-            pending_boundary_heights(tip, None, |boundary| Some(boundary + 1)),
-            None
-        );
+        // A completed handoff ends all earlier work. A final-height tip needs no successor.
+        assert_eq!(walk(193, Some(128), None), (vec![192], vec![129, 193]));
+        assert_eq!(walk(193, Some(192), None), (vec![], vec![193]));
+        assert_eq!(walk(192, Some(64), None), (vec![128, 192], vec![65, 129]));
+        assert_eq!(walk(192, Some(192), None), (vec![], vec![]));
+        assert_eq!(walk(40, None, None), (vec![], vec![2]));
+        // A refused later probe cannot discard an already offered, authenticated prefix.
+        assert_eq!(walk(193, None, Some(65)), (vec![64], vec![2, 65]));
     }
 
     #[test]
@@ -1780,6 +1863,57 @@ mod tests {
             HandoffOrder::default().permits(early),
             "restart authenticates original history again"
         );
+    }
+
+    #[test]
+    fn earliest_unresolved_handoff_survives_later_custody_refusal() {
+        let first = NativeFinalityFixture::start("amx-handoff-custody-first").network_id();
+        let other =
+            NativeFinalityFixture::start_with_explicit_parameters("amx-handoff-custody-other")
+                .network_id();
+        let boundary = |target, height, identity| ScanPosition {
+            target,
+            context: [1; 32],
+            identity: [identity; 32],
+            height,
+            boundary: true,
+        };
+        let completed = boundary(first, 10, 1);
+        let waiting = boundary(first, 20, 2);
+        let later = boundary(first, 30, 3);
+        let mut order = HandoffOrder::default();
+        order.observed(completed, true);
+        for _ in 0..3 {
+            assert!(order.permits(waiting));
+            order.observed(waiting, false);
+            // A failed custody read is observed even when authority blocks dispatch.
+            assert!(!order.permits(later));
+            order.observed(later, false);
+            assert!(order.permits(boundary(other, 30, 4)));
+            order.restart_scan();
+            assert!(
+                order.permits(waiting),
+                "later custody refusal displaced the earliest unresolved handoff"
+            );
+            assert_eq!(order.completed_height(first), Some(10));
+            assert!(!order.permits(completed));
+            assert!(
+                !order.permits(later),
+                "a new sweep does not resolve the missing handoff"
+            );
+            assert!(!order.permits(ScanPosition {
+                boundary: false,
+                ..later
+            }));
+            assert!(order.permits(ScanPosition {
+                boundary: false,
+                ..completed
+            }));
+        }
+        order.observed(waiting, true);
+        assert!(order.permits(later));
+        assert_eq!(order.completed_height(first), Some(20));
+        assert_eq!(order.completed_height(other), None);
     }
 
     #[test]

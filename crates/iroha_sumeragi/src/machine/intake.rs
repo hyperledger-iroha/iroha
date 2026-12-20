@@ -52,6 +52,7 @@ impl Core {
             }
             round => {
                 if !self.round_contradicts_record(&round) {
+                    self.receive_prepare_replay(&round);
                     self.on_round_message(from, round);
                 }
             }

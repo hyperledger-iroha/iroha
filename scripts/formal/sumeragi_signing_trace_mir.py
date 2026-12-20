@@ -162,7 +162,7 @@ CALLERS = {"record_vote": {"cast_vote"}, "cast_vote": {"try_prepare", "try_commi
 
 # Every constructor of a released own vote or timeout, and every caller of route.
 RELEASES = {
-    "WireMessage::Vote": {"route"},
+    "WireMessage::Vote": {"route", "replay_prepare"},
     "WireMessage::Timeout": {"sign_timeout", "rebroadcast"},
     "route": {"cast_vote", "raise_stage", "retransmit_tick"},
 }

@@ -1,4 +1,8 @@
 //! Animated Iroha monitor with torii ASCII art and festival metrics.
+//!
+//! The intro and interactive UI require both stdin and stdout to be terminals.
+//! Redirecting either stream selects headless summaries with the same frame cap
+//! as a terminal setup failure.
 mod ascii;
 mod etenraku;
 mod fetch;
@@ -29,7 +33,7 @@ use ratatui::{
 };
 use std::{
     collections::VecDeque,
-    io::{self, IsTerminal, Write},
+    io::{self, IsTerminal as _, Write},
     time::Duration,
 };
 use tokio::{signal, sync::mpsc, time, time::MissedTickBehavior};
@@ -89,14 +93,15 @@ struct Args {
     /// Set the ASCII art palette (night, dawn, sakura)
     #[arg(long = "art-theme", value_enum, default_value_t = ArtThemeArg::Night)]
     art_theme: ArtThemeArg,
-    /// Maximum frames to render when the monitor falls back to headless mode (0 = unlimited)
+    /// Maximum frames in headless mode, including redirected input or output (0 = unlimited)
     #[arg(long = "headless-max-frames")]
     headless_max_frames: Option<u64>,
 }
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let theme_playback = if args.no_theme {
+    let interactive = interactive_terminal(io::stdin().is_terminal(), io::stdout().is_terminal());
+    let theme_playback = if args.no_theme || !interactive {
         None
     } else {
         let intro = ThemeIntro::new();
@@ -123,7 +128,7 @@ async fn main() -> Result<()> {
         speed: args.art_speed,
         theme: args.art_theme.into(),
     };
-    let monitor_result = run_monitor(&args, endpoints, ascii_config).await;
+    let monitor_result = run_monitor(&args, endpoints, ascii_config, interactive).await;
     if let Some(mut playback) = theme_playback {
         playback.stop().await;
     }
@@ -211,6 +216,9 @@ const MONITOR_THEME: MonitorTheme = MonitorTheme {
     selected_bg: Color::Rgb(94, 211, 255),
     selected_fg: Color::Black,
 };
+fn interactive_terminal(stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
+    stdin_is_terminal && stdout_is_terminal
+}
 fn headless_limit_from_args(args: &Args) -> Option<usize> {
     match args.headless_max_frames {
         Some(0) => None,
@@ -222,37 +230,30 @@ async fn run_monitor(
     args: &Args,
     endpoints: Vec<String>,
     ascii_config: ascii::AsciiConfig,
+    interactive: bool,
 ) -> Result<()> {
     let refresh = Duration::from_millis(args.refresh_ms.max(200));
-    let headless_limit = headless_limit_from_args(args);
-    // Windows can still open the console when a caller redirects our streams.
-    // Only enter raw mode when the UI can both receive keys and draw frames.
-    let raw_mode = if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        crossterm::terminal::enable_raw_mode()
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::NotConnected,
-            "standard input or output is redirected",
-        ))
+    let headless = |endpoints| {
+        let limit = headless_limit_from_args(args);
+        if let Some(limit) = limit {
+            eprintln!(
+                "iroha_monitor: automatic exit after {limit} headless frame(s); pass --headless-max-frames 0 to keep running"
+            );
+        }
+        run_monitor_headless(endpoints, refresh, ascii_config, args.show_gas_trend, limit)
     };
-    if let Err(err) = raw_mode {
+    if !interactive {
+        eprintln!(
+            "iroha_monitor: stdin or stdout is redirected, falling back to headless output. Press Ctrl+C to exit."
+        );
+        return headless(endpoints).await;
+    }
+    if let Err(err) = crossterm::terminal::enable_raw_mode() {
         if should_fallback_to_headless(&err) {
             eprintln!(
                 "iroha_monitor: terminal raw mode unavailable ({err}); falling back to headless output. Press Ctrl+C to exit."
             );
-            if let Some(limit) = headless_limit {
-                eprintln!(
-                    "iroha_monitor: automatic exit after {limit} headless frame(s); pass --headless-max-frames 0 to keep running"
-                );
-            }
-            return run_monitor_headless(
-                endpoints,
-                refresh,
-                ascii_config,
-                args.show_gas_trend,
-                headless_limit,
-            )
-            .await;
+            return headless(endpoints).await;
         }
         return Err(err.into());
     }
@@ -263,19 +264,7 @@ async fn run_monitor(
             eprintln!(
                 "iroha_monitor: alternate-screen access denied ({err}); using headless fallback. Press Ctrl+C to exit."
             );
-            if let Some(limit) = headless_limit {
-                eprintln!(
-                    "iroha_monitor: automatic exit after {limit} headless frame(s); pass --headless-max-frames 0 to keep running"
-                );
-            }
-            return run_monitor_headless(
-                endpoints,
-                refresh,
-                ascii_config,
-                args.show_gas_trend,
-                headless_limit,
-            )
-            .await;
+            return headless(endpoints).await;
         }
         return Err(err.into());
     }
@@ -2125,6 +2114,23 @@ mod tests {
             result.is_ok(),
             "render_ui panicked on narrow terminal: {result:?}"
         );
+    }
+    #[test]
+    fn interactive_monitor_requires_terminal_input_and_output() {
+        assert!(interactive_terminal(true, true));
+        assert!(!interactive_terminal(true, false));
+        assert!(!interactive_terminal(false, true));
+        assert!(!interactive_terminal(false, false));
+    }
+    #[test]
+    fn headless_frame_limit_preserves_default_and_unlimited_modes() {
+        let mut args = Args::parse_from(["iroha_monitor"]);
+        assert_eq!(
+            headless_limit_from_args(&args),
+            Some(DEFAULT_HEADLESS_MAX_FRAMES)
+        );
+        args.headless_max_frames = Some(0);
+        assert_eq!(headless_limit_from_args(&args), None);
     }
     #[test]
     fn headless_fallback_accepts_non_tty_errors() {

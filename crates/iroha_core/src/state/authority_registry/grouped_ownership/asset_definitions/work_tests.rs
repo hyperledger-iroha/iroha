@@ -1,6 +1,7 @@
 //! Independent full geometry and refusal boundaries over real native originals.
 use super::test_support as reference;
 use super::*;
+use crate::state::authority_registry::borrowed_controller_work::unassigned_curve_account;
 use crate::test_allocations::allocations_during;
 use iroha_crypto::Hash;
 use iroha_data_model::{
@@ -150,7 +151,7 @@ fn every_original_physical_mask_lookup_and_member_tail_is_prepaid() {
     }
 }
 #[test]
-fn asset_id_domain_controller_policy_and_count_geometry_preserve_typed_refusal() {
+fn asset_id_domain_commitment_policy_and_count_geometry_preserve_typed_refusal() {
     #[derive(Debug, PartialEq, Eq)]
     struct Refused;
     let mut called = 0;

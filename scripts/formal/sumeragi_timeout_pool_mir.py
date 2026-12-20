@@ -286,7 +286,7 @@ ENTER_BLOCKS = ("bb33", "bb35", "bb36", "bb37")
 # `Core::blank` (the only `Core { … }` aggregate): `timeouts: vec![None; cfg.committee.n()]`.
 BLANK = ("restart.rs", "blank", None)
 BLANK_BLOCKS = ("bb22", "bb37")
-BLANK_LOCALS = {"_49": ("bb22", "bb36", "bb37"), "_84": ("bb31", "bb45"), "_112": ("bb37", "bb45"),
+BLANK_LOCALS = {"_49": ("bb22", "bb36", "bb37"), "_84": ("bb31", "bb46"), "_112": ("bb37", "bb46"),
                 "_113": ("bb37",)}
 BLANK_FIELDS = ("timeouts: move _112", "cfg: move _84")
 # Programs whose reviewed templates are `sumeragi_learn_mir.LEARN_EXPECTED`'s.

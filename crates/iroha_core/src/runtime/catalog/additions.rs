@@ -113,6 +113,7 @@ pub const ADDITIONS: &[Addition] = &[
     SORAFS_RELIABILITY,
     SCCP_RISK,
     PRIVATE_SETTLEMENT_PADDING,
+    KAGEMUSHA_REDEMPTION,
 ];
 
 /// Commit a pool's capsule class in new governed instructions and storage. The two
@@ -263,6 +264,15 @@ fn install_child_admin_initial(
     *world.runtime_child_admin_state.get_mut() = value;
     Ok(())
 }
+
+/// Ordinary ledger with reserve-attributed payout links and a root-local debt index.
+/// The existing ledger table carries the new tags only under this implementation.
+pub const KAGEMUSHA_REDEMPTION: Addition = Addition {
+    module: "iroha.kagemusha.redemption.v1",
+    instructions: &[],
+    rebinds: &[iroha_data_model::isi::kagemusha_wallet::KagemushaWalletLedgerV1::WIRE_ID],
+    storage: &[],
+};
 
 /// Spartan verifier installation, activation and payout. The selected ledger successor keeps the
 /// same segregated reserve from acquiring a second verifier family.

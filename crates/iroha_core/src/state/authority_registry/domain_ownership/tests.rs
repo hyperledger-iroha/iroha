@@ -7,6 +7,7 @@ use crate::{
     state::{
         State,
         authority_registry::{
+            borrowed_controller_work::unassigned_curve_account,
             complete::capture_domains_table_once,
             leaf::{LeafError, LeafLimits},
         },

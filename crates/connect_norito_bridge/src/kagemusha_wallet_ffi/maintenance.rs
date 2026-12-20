@@ -179,13 +179,29 @@ impl<P: advance::KagemushaWalletPlatformV1, S: OriginalSourceV1 + Send> NativeWa
     }
 }
 
-/// Every wake only permits a new source read. Accepted exchange occupancy remains held,
-/// while wallet ownership and both Payment guards are absent throughout the wait.
 pub(super) fn await_fresh(
     invocation: &exchange::Invocation,
 ) -> Result<Option<state::DeferredArchiveWaitV1>> {
+    await_selection(invocation, PendingAction::Recover)
+}
+
+pub(super) enum PendingAction {
+    Recover,
+    ReplayClosure,
+}
+
+/// Every wake only permits a new source read. Accepted exchange occupancy remains held,
+/// while wallet ownership and both Payment guards are absent throughout the wait.
+pub(super) fn await_selection(
+    invocation: &exchange::Invocation,
+    pending: PendingAction,
+) -> Result<Option<state::DeferredArchiveWaitV1>> {
     let owner = invocation.owner();
-    owner.background.retry(&owner)?;
+    // A retained closure lookup must not wake a worker to resume Pending.
+    let mut retried = matches!(pending, PendingAction::Recover);
+    if retried {
+        owner.background.retry(&owner)?;
+    }
     loop {
         invocation.validate()?;
         let view = with_wallet_owner(Arc::clone(&owner), Priority::None, |wallet| {
@@ -194,6 +210,9 @@ pub(super) fn await_fresh(
         match view {
             View::BeforeBootstrap => return Err(Failure::code(INVALID)),
             View::Released => return Ok(None),
+            View::Pending if matches!(pending, PendingAction::ReplayClosure) => {
+                return Ok(Some(state::DeferredArchiveWaitV1::SelectedPending));
+            }
             View::Pending => {
                 with_wallet_owner(Arc::clone(&owner), Priority::Payment, |wallet| {
                     wallet.resume()
@@ -209,6 +228,10 @@ pub(super) fn await_fresh(
                 }
             }
             View::ArchiveFold => {
+                if !retried {
+                    owner.background.retry(&owner)?;
+                    retried = true;
+                }
                 owner.background.notify();
                 // Surface an actual worker failure on this call: a serial SDK worker must
                 // not need to enqueue a separate status read behind its own blocked wait.

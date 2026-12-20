@@ -117,7 +117,7 @@ fn read_blob_digest(reader: &mut impl Read, object: &str, expected_size: u64) ->
     }
     let mut digest = Sha256::new();
     let mut remaining = expected_size;
-    let mut buffer = vec![0; 64 * 1024].into_boxed_slice();
+    let mut buffer = crate::zeroed_stream_buffer()?;
     while remaining != 0 {
         let count = usize::try_from(remaining.min(buffer.len() as u64))?;
         reader

@@ -5382,9 +5382,9 @@ fn remaining_prepared_budget(deadline: Instant) -> Result<Duration> {
     if remaining.is_zero() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            "prepared action exhausted its original deadline",
-        )
-        .into());
+            "deadline reached after validating the prepared operation",
+        ))
+        .wrap_err("prepared action exhausted its original deadline");
     }
     Ok(remaining)
 }

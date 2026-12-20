@@ -6,6 +6,11 @@
 //! may publish that preparation.
 
 mod owned;
+mod upgrade_rehearsal;
+pub use upgrade_rehearsal::{
+    UpgradeElectionRehearsal, UpgradeRotation, UpgradeSeatSupport, assess_upgrade_rotation,
+    rehearse_upgrade_election,
+};
 mod plan;
 use crate::execution_attempt::ExecutionAttemptError as Attempt;
 pub use owned::{
@@ -356,6 +361,29 @@ impl<'a> CheckedElectionView<'a> {
         last: u64,
         cancelled: Option<CancelledPreparation<'_>>,
     ) -> Result<SelectedCommittee<'a>, String> {
+        self.select_excluding(
+            network,
+            selection_epoch,
+            election_seed,
+            first,
+            last,
+            cancelled,
+            &[],
+        )
+    }
+
+    // Both paths retain the native cancellation rule. Only the read-only
+    // governance rehearsal adds a proposed one-election exclusion.
+    fn select_excluding(
+        &self,
+        network: NetworkId,
+        selection_epoch: u64,
+        election_seed: [u8; 32],
+        first: u64,
+        last: u64,
+        cancelled: Option<CancelledPreparation<'_>>,
+        excluded: &[iroha_crypto::PublicKey],
+    ) -> Result<SelectedCommittee<'a>, String> {
         if last
             .checked_sub(first)
             .and_then(|distance| distance.checked_add(1))
@@ -386,6 +414,9 @@ impl<'a> CheckedElectionView<'a> {
                     .as_ref()
                     .is_some_and(|previous| previous.defer_candidate(&record.peer_id))
             {
+                continue;
+            }
+            if excluded.contains(record.peer_id.public_key()) {
                 continue;
             }
             let rank = validator_seat_rank(

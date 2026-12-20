@@ -7,12 +7,13 @@ use crate::{
     state::{
         State, World,
         authority_registry::{
+            borrowed_controller_work::unassigned_curve_account,
             complete::{
                 capture_domains_table_once, table_capture::frozen::capture_original_table_once,
             },
             domain_ownership::{
                 DomainOwnershipError, OwnershipImage, OwnershipMismatch,
-                test_support::{exact_work, fixture, id, without_allocations},
+                test_support::{LIVE_WORK, exact_work, fixture, id, without_allocations},
             },
         },
         block_field::BlockField,
