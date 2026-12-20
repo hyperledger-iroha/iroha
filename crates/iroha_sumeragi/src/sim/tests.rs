@@ -353,6 +353,12 @@ fn f06_large_committee_exercises_one_and_all_faulty_withholders() {
 }
 
 scenario_test!(f07_adversarial_tc_composition, "F7", scenarios::f07);
+
+/// This seed needs the full F7 observation window to make progress after healing.
+#[test]
+fn f07_seed6_full_length_progresses_after_heal() {
+    run(scenarios::f07(6)).unwrap_or_else(|report| panic!("{report}"));
+}
 scenario_test!(f08_split_brain, "F8", scenarios::f08);
 scenario_test!(f09_loss_dup_reorder, "F9", scenarios::f09);
 

@@ -3,6 +3,9 @@
 //! `schema <out-dir>` writes the structural schema closure of every built-in
 //! instruction payload (`schema.tsv`) and the instruction inventory with each
 //! payload's frame identity (`instructions.tsv`).
+//! `bench <candidates> <rounds>` checks each candidate once, then reports
+//! the number of successful wire decodes and the elapsed nanoseconds.
+//! Signing and authentication are outside the timed interval.
 
 use std::{collections::BTreeMap, fmt::Write as _, fs, path::Path};
 
@@ -344,24 +347,29 @@ fn corpus_preserves_candidate_bytes_and_matches_the_canonical_signed_wire() {
     assert!(bare.windows(bytes.len()).any(|window| window == bytes));
 }
 
-fn read_u32(data: &[u8], at: &mut usize) -> usize {
-    let n = u32::from_le_bytes(data[*at..*at + 4].try_into().unwrap()) as usize;
-    *at += 4;
-    n
+/// The benchmark and verdict stream consume the same length-prefixed payloads.
+fn candidates(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        if data.is_empty() {
+            return None;
+        }
+        let (size, rest) = data.split_first_chunk::<4>().expect("candidate length");
+        let (payload, tail) = rest
+            .split_at_checked(u32::from_le_bytes(*size) as usize)
+            .expect("complete candidate payload");
+        data = tail;
+        Some(payload)
+    })
 }
 
 /// Candidates: repeated `[u32 len][payload]`. Verdicts: repeated
 /// `[u8 status][u32 len][bare signed transaction][u32 len][message]`.
 fn decide(input: &Path, output: &Path) {
     let data = fs::read(input).unwrap();
-    let mut at = 0;
     let mut out = Vec::new();
     let mut counts = [0usize; 4];
     std::panic::set_hook(Box::new(|_| {}));
-    while at < data.len() {
-        let n = read_u32(&data, &mut at);
-        let payload = &data[at..at + n];
-        at += n;
+    for payload in candidates(&data) {
         let (status, message, bare) = decide_one(payload);
         counts[status as usize] += 1;
         out.push(status);
@@ -379,15 +387,62 @@ fn decide(input: &Path, output: &Path) {
     );
 }
 
+/// Measure the same V1 wire decode as `decide_one` for admitted candidates.
+fn bench(data: &[u8], rounds: usize) -> (usize, std::time::Duration) {
+    use iroha_data_model::transaction::SignedTransaction;
+    use iroha_version::codec::DecodeVersioned as _;
+
+    let wires: Vec<_> = candidates(data)
+        .map(|payload| {
+            let (status, message, bare) = decide_one(payload);
+            assert_eq!(status, 1, "benchmark candidate refused: {message}");
+            let mut wire = Vec::with_capacity(1 + bare.len());
+            wire.push(1);
+            wire.extend_from_slice(&bare);
+            wire
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let mut decoded = 0usize;
+    for wire in &wires {
+        for _ in 0..rounds {
+            let input = std::hint::black_box(wire.as_slice());
+            SignedTransaction::decode_all_versioned(input).expect("admitted candidate");
+            decoded += 1;
+        }
+    }
+    (decoded, started.elapsed())
+}
+
+#[test]
+fn benchmark_counts_each_admitted_candidate_for_every_round() {
+    let payload = template_builder(&signer()).encode_payload();
+    let mut frame = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    assert_eq!(bench(&frame.repeat(2), 3).0, 6);
+    assert_eq!(bench(&frame, 0).0, 0);
+}
+
+#[test]
+#[should_panic(expected = "complete candidate payload")]
+fn truncated_frame_is_rejected_before_timing() {
+    bench(&[2, 0, 0, 0, 1], 1);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("schema") => schema(Path::new(&args[2])),
         Some("template") => template(Path::new(&args[2])),
         Some("decide") => decide(Path::new(&args[2]), Path::new(&args[3])),
+        Some("bench") => {
+            let data = fs::read(&args[2]).expect("candidate file");
+            let (decoded, elapsed) = bench(&data, args[3].parse().expect("round count"));
+            println!("{decoded} {}", elapsed.as_nanos());
+        }
         _ => {
             eprintln!(
-                "usage: makoto_typed_payload_corpus schema <out-dir> | template <out-dir> | decide <candidates> <verdicts>"
+                "usage: makoto_typed_payload_corpus schema <out-dir> | template <out-dir> | decide <candidates> <verdicts> | bench <candidates> <rounds>"
             );
             std::process::exit(2);
         }

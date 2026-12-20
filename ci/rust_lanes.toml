@@ -151,6 +151,7 @@ packages = [
   "executor_custom_data_model",
   # One-time checkpoint importer, isolated from every runtime dependency graph.
   "iroha_adoption_import",
+  "iroha_claim_issuer",
   "iroha_native_source_delivery",
   "iroha_process_bridge",
   "iroha_python_rs",

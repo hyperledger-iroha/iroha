@@ -29,6 +29,7 @@ import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
 import org.hyperledger.iroha.sdk.crypto.IrohaHash
 import org.hyperledger.iroha.sdk.crypto.NativeSignerBridge
 import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
+import org.hyperledger.iroha.sdk.explorer.ExplorerAccountQrSnapshot
 import org.hyperledger.iroha.sdk.consensus.SUMERAGI_LANES_JSON_MAX_BYTES
 import org.hyperledger.iroha.sdk.consensus.SUMERAGI_STATUS_JSON_MAX_BYTES
 import org.hyperledger.iroha.sdk.consensus.SumeragiLaneStatus
@@ -450,6 +451,23 @@ class HttpClientTransport private constructor(
     @get:JvmName("explorerAccounts")
     val explorerAccounts: ToriiCollection<org.hyperledger.iroha.sdk.json.JsonObject> =
         collection("/v1/explorer/accounts", { it }, history = true).json()
+
+    /**
+     * Read the account QR for the exact canonical I105 address.
+     * The response checks bind its metadata and SVG layout to the request.
+     * Decode the symbol independently before relying on an untrusted image.
+     */
+    fun getExplorerAccountQr(accountId: String): CompletableFuture<ExplorerAccountQrSnapshot> {
+        val canonical = requireCanonicalI105Address(accountId, "accountId")
+        val path = "/v1/explorer/accounts/${encodePathSegment(canonical)}/qr"
+        // Version 10 has at most 57² module commands of 14 bytes each.
+        // 64 KiB covers the complete SVG and seven-field UTF-8 JSON response.
+        return fetchExactJson(
+            buildExactJsonGetRequest(path, 65_536L),
+            { body -> ExplorerAccountQrSnapshot.decode(body, canonical) },
+            "explorer account QR",
+        )
+    }
 
     /** Explorer domains rows, with bounded cursor pagination. */
     @get:JvmName("explorerDomains")

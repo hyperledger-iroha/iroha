@@ -233,6 +233,11 @@ cover the complete Java publication, resource or JNI inventory.
 
 ## Subsequent implementation and qualification
 
+- Kotlin `HttpClientTransport.getExplorerAccountQr` reads the seven-field
+  account QR response for Kotlin and Java. Both use the same strict address,
+  version and SVG checks. `ExplorerAccountQrJavaConsumerTest` reads a shared
+  ML-DSA symbol with network prefix zero and rejects aliases and the retired
+  `address_format` field. The duplicate Android Java snapshot is removed.
 - Kotlin auth now accepts the canonical `RequestSigner` interface. Software uses
   `RequestSigner.ed25519`; no auth constructor or request builder accepts a raw
   private key. All request consumers and 55 test calls migrated.

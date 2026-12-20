@@ -1000,7 +1000,7 @@ fn r_is_total_over_every_curve_the_retired_layout_admits() {
         ) {
             Ok(sora2_claim::ResolvedRecipient {
                 retired: Some(read),
-                recipient: sora2_claim::ClaimRecipient::SingleKey(id),
+                recipient: iroha_claim_issuer::ClaimRecipient::SingleKey(id),
             }) => {
                 assert_eq!(read, retired, "{algorithm}");
                 assert_eq!(id, expected, "{algorithm}");
@@ -1077,7 +1077,7 @@ fn r_is_total_over_multisig_policies_and_refuses_each_policy_rule() {
         ) {
             Ok(sora2_claim::ResolvedRecipient {
                 recipient:
-                    sora2_claim::ClaimRecipient::Multisig {
+                    iroha_claim_issuer::ClaimRecipient::Multisig {
                         id,
                         policy: Some(paid),
                     },

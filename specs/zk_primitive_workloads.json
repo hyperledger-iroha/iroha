@@ -6683,6 +6683,7 @@
    "crates/iroha#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "keccak", "sha2-256", "sha3"],
    "crates/iroha_adoption_import#other": ["blake2b", "iroha-hash", "sha2-256", "sha2-512"],
    "crates/iroha_aigis#other": ["sm3"],
+   "crates/iroha_claim_issuer#other": ["iroha-hash", "sha2-256"],
    "crates/iroha_cli#other": ["blake2b", "blake3", "hkdf", "iroha-hash", "keccak", "scrypt", "sha1", "sha2-256", "sha3", "shake", "sm3"],
    "crates/iroha_config#other": ["argon2", "blake2b", "blake3", "iroha-hash", "scrypt", "sha2-256", "sm3"],
    "crates/iroha_contract_deploy#other": ["iroha-hash", "sha2-256"],

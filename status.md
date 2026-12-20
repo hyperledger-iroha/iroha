@@ -438,9 +438,12 @@ existing history.
 
 Minamoto uses a separate governed checkpoint. The isolated
 [XOR import](crates/iroha_adoption_import/src/xor_checkpoint.rs) checks
-scoped balances, signing controllers and paid, held and unpaid SORA 2 claims.
-Adoption requires authenticated holdings, supply and custody evidence, the
-claim application's payment records and a governed checkpoint rehearsal.
+reconciles holdings, signing access and SORA 2 claims against a pinned export.
+The [standalone issuer](crates/iroha_claim_issuer/src/lib.rs) reads the frozen
+inventory and journals reservations and signed retries. The operator must
+still supply authenticated histories, a shared reservation store, signing
+and custody evidence and a governed checkpoint rehearsal. Runtime enforcement
+of the Minamoto approval remains open.
 The local vectors establish no live balances or claim status.
 
 Its World held 122,025 entries at height 12563. Complete-World reads and proofs carry every

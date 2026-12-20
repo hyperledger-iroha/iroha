@@ -2812,7 +2812,7 @@ chain's `a_max`, `e_max`. Defaults: n = 4 → 16.1 s; n = 22 → 19.6 s; both �
 `max_block_bytes + 2·FRAME_OVERHEAD > transport_limit` (§12.3 O10). The latter leaves room
 for a local sync budget of at least `max_block_bytes + FRAME_OVERHEAD` and its bounded
 outer response allowance. The first-release transport budget is 16 MiB plus both allowances,
-within the 17 MiB P2P plaintext cap. `Δ_nom` must cover manifest and complete encoded-row delivery for
+within the default 32 MiB P2P plaintext cap. `Δ_nom` must cover manifest and complete encoded-row delivery for
 each maximum payload to the intended peer list, including RS16 expansion, table/signature
 bytes, worker time and framing. The earlier raw-payload-only uplink estimate does not apply.
 The application SHOULD choose limits using measured complete delivery cost or operators raise
@@ -4424,6 +4424,9 @@ changed custody and incomplete native accounting are gate errors, never kills.
 | MQ4 | `PqVerifier::verify_list` — signature `i` is checked under seat `i`'s key instead of signer `s_i`'s | `pq::tests::pq_list_uses_each_signers_own_seat_key`: under signers {1, 2, 3} a list by seats {0, 1, 2} is refused and the genuine list passes | — | Seat binding |
 | MQ5 | `PqSignatures::put_digest_suffix` — omits the signatures from the certificate digest | `pq::tests::pq_digest_suffix_binds_every_signature`: lists differing in one signature give different suffixes and digests | — | Digest injectivity (Appendix E, E9) |
 | MQ6 | `PqRoster::new` — accepts a key shared by two seats | `pq::tests::pq_roster_refuses_a_key_shared_by_two_seats` | — | Distinct seat keys (premise of Lean `HybridOrigin.routeOrigin_of_list`) |
+| MQ7 | `HybridVerifier::verify_qc` accepts a classical verdict without checking the ML-DSA list | `pq::tests::hybrid_qc_requires_both_halves_at_the_authenticated_height` | — | Paired certificate origin (Lean `HybridOrigin.checked_of_pq`) |
+| MQ8 | Paired QC formation omits the output aggregate check | `pq::tests::formation_output::hybrid_qc_rechecks_aggregate_before_returning_the_pair` | — | Invalid local BLS aggregate cannot leave formation |
+| MQ9 | Paired TC formation omits the output aggregate check | `pq::tests::formation_output::hybrid_tc_rechecks_aggregate_before_returning_the_pair` | — | Invalid local BLS aggregate cannot leave formation |
 | MS64 | Parent-only R5 recommit waits for the successor authority that applying the parent activates | `det_s64_recommit_parent_only_record_authenticates_boundary_before_resuming`, `det_s33_key_rotation_restart`: independently verify the parent CommitQC, recommit it once, then authenticate and restore the successor key's reservation; retained successor-height QCs/TCs still require their own authenticated authority before any installation | — | O-LIVE, O-CERT |
 | MS65 | Simulated execution and first-Prepare admission omit CT5 | `clock_guard_due_work_lower_bound_at_first_prepare`: a Byzantine voter backdates due-work proposals beyond the allowed lag; the first genuine honest Prepare oracle detects stale acceptance, while the baseline rejects stale proposals and permits honest leaders to progress | F39 | O-TIME |
 | MS66 | Fake driver executor omits CT1's clock-drift allowance | `clock_guard_accepts_exact_drift_allowance`: an honest block exactly one allowed drift ahead of a slow honest voter remains admissible, and all-honest skewed clocks keep committing without refusals or committed-view changes; `clock_guard_liveness_with_f_plus_one_slow_clocks` also exercises this allowance across four- and seven-node worlds | F39 | Direct assertion, O-LIVE |

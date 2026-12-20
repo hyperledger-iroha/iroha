@@ -30,6 +30,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.hyperledger.iroha.sdk.address.AccountAddress
+import org.hyperledger.iroha.sdk.explorer.ExplorerAccountQrFixtures
 import org.hyperledger.iroha.sdk.address.AssetDefinitionIdEncoder
 import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
 import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
@@ -88,6 +89,64 @@ class HttpClientTransportTest {
     private fun authorityFeeQuoteResponse(debitAccount: String): ByteArray =
         """{"intent":{"payer":"authority","value":{"charge_limits":[],"gas_limit":9000}},"observation":{"ledger_time_ms":42,"next_block_height":7,"route_dataspace_id":0},"components":[],"capacities":[],"decision":{"status":"accepted","value":{"debit_source":{"kind":"account","value":"$debitAccount"},"program_revision":null}}}"""
             .toByteArray(StandardCharsets.UTF_8)
+
+    @Test
+    fun explorerAccountQrBindsExactAccountNetworkAndMetadata() {
+        val config = ClientConfig.builder().setBaseUri(URI.create("https://torii.example/api")).build()
+        for (sentinel in listOf("dev", "test", "sora", "n1", "n65535")) {
+            val record = ExplorerAccountQrFixtures.responseFor("V3", sentinel)
+            val account = record["literal"] as String
+            val body = JsonEncoder.encode(record).toByteArray()
+            val executor = StubResponseExecutor(200, body, "application/json")
+            HttpClientTransport(executor, config).use { transport ->
+                val qr = transport.getExplorerAccountQr(account).join()
+                assertEquals("GET", executor.lastRequest.method)
+                assertEquals("/api/v1/explorer/accounts/$account/qr", executor.lastRequest.uri.path)
+                assertEquals(65_536L, executor.lastRequest.maximumResponseBytes)
+                assertEquals(account, qr.canonicalId)
+                assertEquals(account, qr.literal)
+                assertEquals(record["network_prefix"], qr.networkPrefix)
+                assertEquals("M", qr.errorCorrection)
+                assertEquals(192, qr.modules)
+                assertEquals(7, qr.qrVersion)
+                assertEquals(record["svg"], qr.svg)
+                for (invalid in listOf("operator@public", "$account ", account.dropLast(1))) {
+                    assertFailsWith<IllegalArgumentException> { transport.getExplorerAccountQr(invalid) }
+                }
+                assertEquals(1, executor.requestCount)
+            }
+        }
+    }
+
+    @Test
+    fun explorerAccountQrRefusesInconsistentResponses() {
+        val config = ClientConfig.builder().setBaseUri(URI.create("https://torii.example")).build()
+        val record = ExplorerAccountQrFixtures.responseFor("V3", "sora")
+        val account = record["literal"] as String
+        val other = ExplorerAccountQrFixtures.responseFor("V1", "sora")
+        fun reject(bytes: ByteArray, media: String = "application/json") {
+            val executor = StubResponseExecutor(200, bytes, media)
+            HttpClientTransport(executor, config).use { transport ->
+                assertFailsWith<CompletionException> { transport.getExplorerAccountQr(account).join() }
+            }
+        }
+        for (invalid in listOf(
+            other,
+            record + ("canonical_id" to other["literal"]),
+            record + ("network_prefix" to 369),
+            record + ("modules" to 192.0),
+            record + ("qr_version" to 41),
+            record + ("error_correction" to "L"),
+            record + ("svg" to "<svg/>"),
+            (record - "network_prefix") + ("networkPrefix" to 753),
+            record + ("address_format" to "i105"),
+        )) {
+            reject(JsonEncoder.encode(invalid).toByteArray())
+        }
+        val body = JsonEncoder.encode(record).toByteArray()
+        reject(body, "text/plain")
+        reject(body + ByteArray(65_537 - body.size) { 0x20 })
+    }
 
     @Test
     fun issueIdentifierClaimReceiptBindsCanonicalPathAccount() {

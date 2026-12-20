@@ -50,10 +50,13 @@ def test_model_base_scratch_allocation_probe_is_test_only() -> None:
     assert manifest["dev-dependencies"]["iroha_allocation"]["workspace"] is True
 
 
-def test_adoption_import_uses_test_only_json_and_seeded_keys() -> None:
+def test_claim_services_use_base_codec_without_production_key_generation() -> None:
+    for package in ("iroha_adoption_import", "iroha_claim_issuer"):
+        codec = _guarded_document(package)["dependencies"]["norito"]
+        assert codec["default-features"] is False
+        assert codec["features"] == ["base-codec"]
     manifest = _guarded_document("iroha_adoption_import")
-    assert "norito" not in manifest["dependencies"]
-    assert "json" in manifest["dev-dependencies"]["norito"]["features"]
+    assert "norito" not in manifest["dev-dependencies"]
     assert "rand" not in manifest["dependencies"]["iroha_crypto"].get("features", [])
     assert "iroha_crypto" not in manifest["dev-dependencies"]
 

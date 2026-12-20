@@ -4,6 +4,8 @@ use ivm_abi::{
     encoding::wide,
     instruction::wide::{arithmetic, control, memory},
 };
+#[path = "contract_grammar.rs"]
+pub(super) mod grammar;
 #[path = "contract_typed.rs"]
 mod typed_guest;
 #[path = "contract_write.rs"]
