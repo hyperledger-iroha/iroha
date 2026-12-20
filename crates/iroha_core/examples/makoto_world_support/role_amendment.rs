@@ -677,22 +677,30 @@ pub(super) fn verify(
             0,
             vec![
                 account(&resource),
-                create("solo", &resource),
+                create("solo", &accounts[0]),
+                add("solo", &resource),
+                take("solo", &accounts[0]),
                 create("pair", &accounts[0]),
                 add("pair", &resource),
             ],
         )],
         &[1],
     )?;
+    // Removing the sole member leaves an empty role. Makoto declines the
+    // removal of an account that owns a role, so the removed account here
+    // only holds memberships, as in the --resources chain.
     publish(
         chain,
         "verify-remove",
-        vec![(0, vec![Unregister::account(resource.clone()).into()])],
+        vec![(
+            0,
+            vec![send.clone(), Unregister::account(resource.clone()).into()],
+        )],
         &[1],
     )?;
     publish(
         chain,
-        "verify-orphan",
+        "verify-rejoin",
         vec![
             (0, vec![account(&resource)]),
             (0, vec![add("solo", &resource)]),
