@@ -384,7 +384,7 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1 + 'static, S> FutureRu
     pub fn reviewed_asset_scale(
         &self,
         slot: &Slot,
-        capsule: &RecoveryCapsule,
+        ReviewCapsule(capsule): &ReviewCapsule,
     ) -> Result<u8, ProviderError> {
         self.require_account_wallet(capsule.wallet())?;
         self.account_asset_scale(slot, capsule.asset())

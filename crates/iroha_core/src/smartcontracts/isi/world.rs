@@ -22480,9 +22480,12 @@ AccountEvent::PermissionRemoved(change))
                 )
                 .expect("derive governed contract address");
                 let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed contract subject");
+                crate::smartcontracts::isi::domain::isi::create_contract_subject(
+                    &ALICE_ID,
+                    &mut seed,
+                    &contract_address,
+                )
+                .expect("create the contract subject through its lifecycle");
                 seed.world.contract_subject_bindings.insert(
                     contract_address.clone(),
                     crate::smartcontracts::code::ContractSubjectBinding::new_parliament(
@@ -22650,9 +22653,12 @@ AccountEvent::PermissionRemoved(change))
                 )
                 .expect("derive governed contract address");
                 let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed contract subject");
+                crate::smartcontracts::isi::domain::isi::create_contract_subject(
+                    &ALICE_ID,
+                    &mut seed,
+                    &contract_address,
+                )
+                .expect("create the contract subject through its lifecycle");
                 seed.world.contract_subject_bindings.insert(
                     contract_address.clone(),
                     crate::smartcontracts::code::ContractSubjectBinding::new_direct(
@@ -22763,9 +22769,12 @@ AccountEvent::PermissionRemoved(change))
                     ContractAddress::derive(seed.network_id(), &BOB_ID, 85, DataSpaceId::UNIVERSAL)
                         .expect("derive delegated contract address");
                 let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed delegated contract subject");
+                crate::smartcontracts::isi::domain::isi::create_contract_subject(
+                    &ALICE_ID,
+                    &mut seed,
+                    &contract_address,
+                )
+                .expect("create the contract subject through its lifecycle");
                 let mut binding = crate::smartcontracts::code::ContractSubjectBinding::new_direct(
                     &contract_address,
                     BOB_ID.clone(),
@@ -22915,9 +22924,12 @@ AccountEvent::PermissionRemoved(change))
                 )
                 .expect("derive contained contract address");
                 let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed contained contract subject");
+                crate::smartcontracts::isi::domain::isi::create_contract_subject(
+                    &ALICE_ID,
+                    &mut seed,
+                    &contract_address,
+                )
+                .expect("create the contract subject through its lifecycle");
                 let mut binding = crate::smartcontracts::code::ContractSubjectBinding::new_direct(
                     &contract_address,
                     ALICE_ID.clone(),
@@ -23096,9 +23108,12 @@ AccountEvent::PermissionRemoved(change))
                 )
                 .expect("derive reviewed contract address");
                 let contract_subject = contract_address.subject_id();
-                Register::account(Account::new(contract_subject.clone()))
-                    .execute(&ALICE_ID, &mut seed)
-                    .expect("seed reviewed contract subject");
+                crate::smartcontracts::isi::domain::isi::create_contract_subject(
+                    &ALICE_ID,
+                    &mut seed,
+                    &contract_address,
+                )
+                .expect("create the contract subject through its lifecycle");
                 let mut binding = crate::smartcontracts::code::ContractSubjectBinding::new_direct(
                     &contract_address,
                     ALICE_ID.clone(),

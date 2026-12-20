@@ -270,6 +270,11 @@ impl ArtifactRead {
         })
     }
 
+    /// Capture the original open publication for a cooperating release between polls.
+    pub(super) fn snapshot(&self) -> io::Result<iroha_fs::FileSnapshot> {
+        iroha_fs::FileSnapshot::of(&self.file, false)
+    }
+
     /// Complete into the same original byte allocation. Every refusal returns this exact job;
     /// retries continue at its current file offset, with its already-filled prefix intact.
     #[allow(

@@ -8,6 +8,23 @@ advance billing (e.g., a flat monthly plan).
 The model is application-layer: no new core data-model primitives are required.
 All logic must remain deterministic across peers and hardware.
 
+## Billing release blocker
+
+The interface profile can assign a funded retry to the wrong period. The
+[host](../crates/iroha_core/src/smartcontracts/ivm/host.rs) stores the retry
+time in `next_charge_ms` and then uses that time to compute the invoice window,
+the next due date and the grace deadline. For example, a 1,000 ms fixed plan
+billed in arrears at 10,000 ms fails at 10,001 ms. After a 500 ms backoff a
+funded retry bills 9,501–10,501 ms and schedules 11,501 ms. The original
+period was 9,000–10,000 ms and the next due date was 11,000 ms.
+
+The [fixed-price profile](#fixed-price-billing-under-the-selected-subscription-profile)
+keeps the original due date and the retry wake separate. Its definition
+requires explicit selection. Existing callbacks and usage billing still need
+qualification under the [governed change and obligation rules](live_runtime_upgrades.md).
+Closed-period usage and its agreed price must survive new usage, retries and
+restart before automatic billing can be released.
+
 ## Goals
 - Support usage billing in arrears (bill the previous period on the first).
 - Support fixed-price subscriptions billed in advance.
@@ -162,8 +179,64 @@ Period semantics:
   - Charge for the upcoming period `[next_start, next_end)`.
   - On success, set `current_period_*` to that next period.
 
-## Billing Trigger Execution (IVM contract)
-The billing trigger runs a shared IVM bytecode contract with these steps:
+## Fixed-price billing under the selected subscription profile
+
+A governed change set can activate `iroha.ivm.subscription_billing.v1` on the
+global root. These generic callbacks have no contract address. Create, resume
+and charge-now drafts require the committed global scope. Independent
+data space roots require address-bound execution and cannot use these callbacks.
+The release catalog publishes its ABI V1 definition separately. Publishing it
+leaves the initial selection and registered callbacks unchanged. A new fixed
+subscription or a clean, owner-signed resume on a selecting root uses the
+[exact billing program](ivm_header.md). Usage billing keeps its own callback.
+
+The subscriber signs a future one-shot with the derived `sub_fixed_<hash>` ID.
+Create and resume drafts carry `subscription_plan` alongside `subscription_ref`
+in the signed trigger metadata. The Rust SDK checks the exact callback bytes,
+the complete plan and the initial billing window, recomputes the ID and exposes
+the terms through `SubscriptionDraft::fixed_plan()` for review before signing.
+An explicit ID must match. A fixed draft cannot include a usage trigger or grant.
+The ID binds the NFT, subscriber, plan identifier and terms, current period,
+nominal due date, wake and failure count. Plan ownership must still match the
+provider at execution. Fixed prices, retry backoff and maximum failures must
+be positive. Monthly boundaries use the plan's calendar anchor.
+
+On insufficient funds the row retains its original `next_charge_ms`. Only the
+replacement trigger wakes at the attempt time plus the backoff. The original
+due date determines the grace deadline. The retry checks the failed invoice's
+NFT, amount, asset, period and attempt time. A successful charge queues
+`SettleAtomic`, the paid invoice, updated row and trigger changes in one callback.
+The subscriber's settlement reference derives from the NFT and nominal due
+date. A second carrier cannot charge that occurrence again. A retry clock
+overflow, exhausted failure limit or already overdue successor suspends the
+subscription without installing a stale one-shot.
+
+Pause, resume and charge-now drafts refuse an unresolved failure, even during
+grace. Charge-now cannot replace the governed fixed callback. A resume cannot
+downgrade its profile or change providers. Clear a scheduled period-end
+cancellation before pausing a fixed subscription. A fixed resume requires
+a paused row with no live trigger or pending cancellation.
+
+When the subscriber requests period-end cancellation before an advance charge,
+the first payment keeps the subscription active through the paid period.
+A failed attempt can still retry within that period. At or after the cutoff,
+an advance callback closes the subscription without a debit, even if the first
+attempt or a retry was scheduled earlier. Any previous invoice and settlement
+receipt remain unchanged. Billing in arrears still charges the completed period
+at its end.
+
+Period-end cancellation and Keep retain the live fixed trigger. Their final
+instruction reasserts its `subscription_ref` with the same NFT ID. Submit all
+instructions in one transaction. If a payment or retry changed the trigger ID
+after drafting, the missing trigger rejects the transaction and the new row
+and invoice survive. This write emits the usual trigger metadata event and
+does not replace the trigger. Immediate cancellation removes the live trigger
+when present. Activation does not migrate pending invoices or repair existing
+callbacks.
+
+## Billing trigger under the interface profile
+
+The interface profile runs the following steps for its existing subscriptions and usage plans.
 1. Load subscription NFT and plan metadata.
 2. Reject `paused/canceled/suspended` subscriptions; allow `active` and `past_due` billing retries.
 3. Compute the billable period based on `bill_for` and cadence.
@@ -181,7 +254,7 @@ The billing trigger runs a shared IVM bytecode contract with these steps:
    - Set `status = past_due` if beyond `grace_ms`.
    - Reschedule `next_charge_ms = now + retry_backoff_ms`.
    - Update `subscription_invoice` on the subscription NFT with `status = failed`.
-8. If `failure_count > max_failures`, set `status = suspended` and stop.
+8. If `failure_count >= max_failures`, set `status = suspended` and stop.
 
 Implementation note: the shared contract is a thin wrapper around IVM helpers
 (`subscription_bill()`), which uses trigger metadata `subscription_ref` and
@@ -288,7 +361,10 @@ state.
 }
 ```
 Defaults:
-- `billing_trigger_id` and `usage_trigger_id` are derived when omitted using
+- For the selected fixed profile omit `billing_trigger_id` or provide its exact derived
+  value. Choose a future `first_charge_ms` when the default would be immediate.
+  The same rule applies to `charge_at_ms` on resume.
+- For the interface profile, `billing_trigger_id` and `usage_trigger_id` are derived when omitted using
   `sub_bill_<hash>` and `sub_usage_<hash>` (BLAKE2b of the subscription id).
 - `first_charge_ms` defaults to the next cadence boundary:
   - Monthly cadence: next anchor at or after the current network time.
@@ -352,14 +428,17 @@ Returns the subscription state, latest invoice (if any), and plan metadata (if p
 ```json
 { "authority": "<i105-account-id>" }
 ```
-Returns a draft that projects `status=paused` and unregisters the billing trigger when it exists.
+The draft writes `status=paused`, advances the NFT revision to a paused key
+and unregisters the billing trigger when present. A fixed mandate requires
+its live trigger.
 
 ### POST /v1/subscriptions/{subscription_id}/resume
 ```json
 { "authority": "<i105-account-id>", "charge_at_ms": 1704067200000 }
 ```
-Returns a draft that projects `status=active`, resets `failure_count`, recomputes the current
-period, and re-schedules billing.
+The draft writes the active row, consumes the paused revision and installs
+the next live revision before scheduling billing. It resets `failure_count`
+and recomputes the current period.
 `charge_at_ms` follows the same defaults as `first_charge_ms` when omitted.
 
 ### POST /v1/subscriptions/{subscription_id}/cancel
@@ -379,6 +458,39 @@ or
 `cancel_mode` is required; string aliases and omitted-mode defaults are not accepted. `immediate`
 projects `status=canceled` and unregisters the billing trigger. `period_end` keeps the subscription
 active until the current period ends, then stops future billing without charging the next period.
+
+### Owner action revisions
+
+Create registers the NFT with `subscription_live_0` set to JSON `true`.
+The NFT carries one owner revision, named `subscription_live_<n>` or
+`subscription_pause_<n>` using canonical unsigned decimal notation. A missing,
+ambiguous or inconsistent revision prevents a new action draft. The live key
+tracks the owner's last action. Automatic callbacks leave it unchanged, even
+if a failed payment suspends billing.
+
+Submit the complete draft in one transaction. Pause, resume, cancel, Keep
+and charge-now write the row and remove the exact revision key. The third
+instruction writes the next revision with value `true`, followed by any
+trigger operations. Only pause writes a paused revision. Immediate cancellation
+consumes the current revision without a successor, including at the maximum
+counter value. The counter never wraps.
+
+Whichever draft commits first consumes the key. A competing draft then fails
+at removal and rolls back its row update. This also prevents a second signed
+pause from recreating a spent revision after a resume at the same due date.
+
+Period-end cancellation and Keep require a live billing trigger in both
+profiles. Torii checks its owner, NFT reference and callback program. For an
+interface callback it compares the full program using the cycle limit recorded
+at registration. Both drafts report `billing_trigger_operation=none` and end
+with a metadata write that reasserts `subscription_ref` for the same NFT.
+The Rust SDK checks that exact last instruction before signing.
+
+Automatic closure removes the trigger while retaining the owner revision.
+A previously signed Keep then fails at the trigger write, rolling back both
+the row and revision changes. The canceled status and invoice survive.
+Ordinary interface payments can reuse the same trigger ID, so this check
+alone cannot detect every intervening payment.
 
 ### POST /v1/subscriptions/{subscription_id}/keep
 ```json
@@ -429,7 +541,7 @@ Prepares an `ExecuteTrigger` transaction carrying `SubscriptionUsageDelta`.
 ```json
 { "authority": "<i105-account-id>", "charge_at_ms": 1704067200000 }
 ```
-Returns a draft that updates `next_charge_ms` and re-registers the billing trigger to execute at
+For an eligible interface-profile subscription this updates `next_charge_ms` and re-registers the billing trigger to execute at
 `charge_at_ms` (defaults to current network time when omitted).
 
 ## Rust SDK and CLI

@@ -15,8 +15,11 @@ use sorafs_manifest::deal::XorQuantity;
 
 #[test]
 fn sccp_unrelated_sorafs_reserve_decode_refusal_aborts_release_without_pending_credit_refusal() {
-    let state = state();
+    // The reserve journal requires the next committed height. With empty
+    // history, install both routes and their escrows once in the genesis overlay.
+    let state = funded_xor_state(&holder(), 1_000_000 * ONE_XOR);
     let next_height = u64::try_from(state.view().block_hashes().len()).unwrap() + 1;
+    assert_eq!(next_height, 1);
     let mut block = state.block(header(next_height));
     let mut tx = block.transaction_for_fastpq_testing(Hash::new("sccp-sorafs-decode"));
     install(&mut tx);

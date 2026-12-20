@@ -26,13 +26,13 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use iroha_allocation::AllocationBudget;
-use iroha_fs::OwnerDirectory;
+use iroha_fs::{FileSnapshot, OwnerDirectory};
 use iroha_sumeragi::{
     availability::{AvailabilitySource, AvailableBody},
     types::Hash32,
@@ -94,6 +94,7 @@ pub struct FileBodyStore {
     instance: Hash32,
     execution_budget: AllocationBudget,
     pending_write: Mutex<Option<PendingBodyPublication>>,
+    pending_reads: PendingReads,
     retirement_through: AtomicU64,
 }
 
@@ -116,6 +117,66 @@ fn parse_height(name: &str) -> Option<u64> {
     (name.len() == 20 && name.bytes().all(|b| b.is_ascii_digit()))
         .then(|| name.parse().ok())
         .flatten()
+}
+
+// A durable lock can supersede one proposal without retiring its height. Associate
+// only live physical reads with their original file, under the same operation lock
+// that serializes publication and release. No release history survives a new open.
+#[derive(Default)]
+pub(super) struct PendingReads(Mutex<Vec<PendingRead>>);
+
+struct PendingRead {
+    key: (u64, Hash32),
+    original: FileSnapshot,
+    released: Weak<AtomicBool>,
+}
+
+impl PendingReads {
+    pub(super) fn track(
+        &self,
+        source: &AvailabilitySource,
+        original: FileSnapshot,
+    ) -> Arc<AtomicBool> {
+        let released = Arc::new(AtomicBool::new(false));
+        let mut reads = self.0.lock();
+        reads.retain(|read| read.released.strong_count() != 0);
+        reads.push(PendingRead {
+            key: (source.height(), source.block_hash()),
+            original,
+            released: Arc::downgrade(&released),
+        });
+        released
+    }
+
+    fn remove(&self, directory: &OwnerDirectory, height: u64, hash: Hash32) -> io::Result<()> {
+        let name = hex::encode(hash.0);
+        let key = (height, hash);
+        let mut reads = self.0.lock();
+        reads.retain(|read| read.released.strong_count() != 0);
+        let mut matching = reads.iter().filter(|read| read.key == key);
+        let Some(first) = matching.next() else {
+            return directory.remove_regular(name).map(drop);
+        };
+        if matching.any(|read| read.original != first.original) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pending reads hold different publications of the same body",
+            ));
+        }
+        if directory.remove_regular_if_snapshot(name, &first.original)? {
+            // Native removal succeeded. A later store-level sync may still need a retry.
+            reads.retain(|read| {
+                if read.key != key {
+                    return true;
+                }
+                if let Some(released) = read.released.upgrade() {
+                    released.store(true, Ordering::Release);
+                }
+                false
+            });
+        }
+        Ok(())
+    }
 }
 
 // Retain the original directory and lock identity without holding a cross-operation lock.
@@ -238,6 +299,7 @@ impl FileBodyStore {
             instance: *instance,
             execution_budget,
             pending_write: Mutex::new(None),
+            pending_reads: PendingReads::default(),
             retirement_through: AtomicU64::new(0),
         })
     }
@@ -486,7 +548,7 @@ impl BodyStore for FileBodyStore {
         self.faults.before(FsStep::Remove, &display)?;
         for hash in hashes {
             self.custody.revalidate()?;
-            directory.remove_regular(hex::encode(hash.0))?;
+            self.pending_reads.remove(&directory, height, *hash)?;
         }
         self.faults.before(FsStep::SyncDir, &display)?;
         self.custody.revalidate()?;
@@ -519,6 +581,7 @@ impl BodyReader for FileBodyStore {
         }
         Ok(Box::new(FileBodyRead::open(
             self.custody.retain().map_err(BodyReadError::Io)?,
+            &self.pending_reads,
             source,
             MAX_BODY_FILE_BYTES,
             self.execution_budget.clone(),

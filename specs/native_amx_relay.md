@@ -136,7 +136,14 @@ alternate decoder or repair of lost keys or malicious filesystem rollback.
 Fresh admission keeps one finite source frontier and an exact `(height, ordinal,
 source-plan)` cursor across capacity refusals. Completed early work cannot repeatedly
 take a released slot ahead of a waiting original. Existing authenticated pending
-reservations continue independently of that cursor. A signed expiry wake is checked
+reservations continue independently of that cursor. If the source catches up after
+restart, each complete traversal can reach already admitted carriers up to its own
+fixed source tip. Beyond the fresh frontier an ordinary scan cannot reserve a new
+group. It rechecks pending presence under the original observation lease so a
+concurrent retirement cannot authorize readmission. The separate handoff pass
+retains priority. Missing handoffs still block later dispatch, and the existing
+per-pass height and proof budgets apply to the extended traversal.
+A signed expiry wake is checked
 before fresh reservation; ready expiry work reserves its original slot before Decision
 observation. Scheduling state grants no completion or replacement authority and is
 discarded on restart. The native pending records supply the retained obligations.
@@ -196,12 +203,25 @@ Global boundary targets every immutable registered participant, bounded by the e
 The original header, quorum certificate and result bytes enter the source pool before
 materialization, then move through a retryable funded action into the existing
 `RelayGlobalAmxHandoffV1` or `RelayAmxHandoffV1`. Final source checks precede graph release.
+Before each ordinary sweep a route captures an applied tip and probes H2 or
+the first height after its latest confirmed handoff. The certified carrier supplies
+the inclusive epoch interval. The route offers the last height if already applied,
+then probes the next epoch. Each probe and each offer consumes one unit of
+`max_source_heights_per_pass`. The cursor keeps only the captured tip and the next
+action across polls. It retains no State view, proof, lease or growing height list.
+A refused probe, a discontinuous interval or an unavailable offer leaves the
+remaining work to ordinary discovery from H2. Restart reconstructs the cursor
+from authenticated history. These scheduling hints grant no authority to deliver,
+confirm a result, replace a carrier or release escrow.
+
 Ascending source-height discovery and destination verification preserve sequential
 handoffs. Each finite source sweep pins its original authenticated end height; continuous
 new source traffic cannot postpone a historical retry forever. If a handoff has no
 authenticated successful outcome, a bounded ephemeral
 route barrier defers later deliveries for that route; other destinations continue.
-The barrier retains the unresolved source position across passes, so an earlier handoff
+The barrier retains the earliest unresolved source position across passes. A later
+refusal to classify pending custody cannot displace it. A new pass admits earlier
+ordinary work and retries that exact boundary before later deliveries. An earlier handoff
 already authenticated during this process cannot reset a later bounded recovery scan.
 It also remembers only the latest authenticated successful boundary within the process.
 An earlier pending carrier still receives read-only outcome recovery across this barrier;
@@ -218,6 +238,23 @@ certified result must match the reconstructed opaque source intent; the pending 
 verifier authenticates its exact signed input and successful execution. An interchangeable
 valid quorum witness may differ, but rejected inclusion or a reported destination epoch
 never closes the barrier. An exhausted local workflow does not block this read-only recovery.
+
+On restart the handoff slots can already contain a later reservation that still
+needs dispatch. If capacity prevents an earlier boundary from reserving the pair,
+the route first checks that the earlier original has no pending slot under its
+exclusive observation lock. It then verifies the earlier effect directly from
+destination genesis, using the same native proof and successful execution checks.
+Only a positive match advances that route's scheduling barrier. This read cannot
+create, retire or modify a reservation, a workflow, a fee identity or a checkpoint.
+An existing carrier continues through its ordinary custody owner.
+
+One route can retain one volatile historical prefix, bound to the exact plan,
+instruction, effect and destination instance. It shares the signed genesis and
+retains at most three decisions between proof checks. Each visit reads at most
+`max_finality_proof_reads` proofs, one at a time, under the existing route worker
+permit during verification. No transport body or proof remains in the cursor.
+Shutdown drops this progress. A failed verification requires a fresh walk. No
+absence, capacity result or unverified tip authorizes a handoff.
 
 Each observation has the existing proof-read bound. An unfinished effect scan retains
 its authenticated prefix, contiguous inspected height and finite captured destination
@@ -244,8 +281,13 @@ Before dispatch, a bounded local reader searches authenticated Decision history 
 the original Begin through `min(deadline + 1, captured_tip)`. Its one continuation per
 configured route retains the original paid source through partial acquisition. A borrower
 which has not issued its owned source stays with the same State view through refusal.
-Other historical Begins cannot reset the active cursor, and ordinary delivery continues
-between bounded passes once original source issuance permits yielding. Discovery verifies
+Other historical Begins cannot reset the active cursor. A second observer can
+retire that exact reservation between turns. When custody reports its absence,
+the worker discards only the corresponding local Decision scan before filtering
+by the fresh frontier. A failed read preserves the scan. Absence establishes no
+carrier or business outcome and cannot authorize a new admission.
+Ordinary delivery continues between bounded passes once original source issuance
+permits yielding. Discovery verifies
 the complete common source before selecting the configured destination, then acquires only
 that destination's target proof and instruction. A pre-issuance refusal retains its worker's
 original State view and graph while other destination workers continue independently.

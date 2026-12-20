@@ -417,6 +417,8 @@ fn process_closure_requires_one_original_successful_terminal_without_event_loss(
         for status in [
             std::process::ExitStatus::from_raw(256),
             std::process::ExitStatus::from_raw(9),
+            // A shutdown signal received before the new boot installed its handler.
+            std::process::ExitStatus::from_raw(15),
         ] {
             let (sender, mut receiver) = broadcast::channel(1);
             sender.send(PeerLifecycleEvent::Terminated { status })?;

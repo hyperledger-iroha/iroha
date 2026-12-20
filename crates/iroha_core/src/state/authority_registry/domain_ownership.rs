@@ -7,7 +7,10 @@
 
 use super::original_images::RawStorageImages;
 use crate::state::World;
-use iroha_data_model::{account::AccountId, domain::Domain};
+use iroha_data_model::{
+    account::{AccountId, commitment::ACCOUNT_ID_LEN},
+    domain::Domain,
+};
 use iroha_model_base::domain::DomainId;
 #[cfg(test)]
 use mv::storage::StorageReadOnly;
@@ -111,10 +114,10 @@ impl<'world> CheckedDomainOwnership<'world> {
     }
 }
 
-/// Local descriptor for one single Ed25519 owner at maximum existing domain text.
-/// Wider controllers and quadratic cuts may require a larger admitted allowance;
-/// this is never a controller, ledger row, gas or validity limit.
-pub(super) const DOMAIN_OWNER_WORK_PER_ROW: u64 = 8 + 8 * (34 + 2 * 63);
+/// Local work for both images of one fixed-width owner and a maximum-length
+/// domain without undo. Quadratic scans may require a larger local allowance.
+/// This sets no ledger, gas or validity limit.
+pub(super) const DOMAIN_OWNER_WORK_PER_ROW: u64 = 8 + 8 * (ACCOUNT_ID_LEN as u64 + 2 * 63);
 
 struct Work(u64);
 impl Work {
@@ -128,8 +131,8 @@ impl Work {
     }
 }
 
-// Equality retains the exact stored relation, including malformed typed keys.
-// It cannot construct the error String that AccountId/PublicKey Ord may create.
+// Equality compares the stored commitments without resolving a controller
+// or requiring an assigned curve for a single-key account.
 trait WorkKey: mv::Key {
     fn prepay(&self, work: &mut Work) -> Result<(), DomainOwnershipError>;
 }

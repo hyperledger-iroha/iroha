@@ -1821,32 +1821,30 @@ mod paid_borrowed_custody;
 
 #[test]
 fn native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_exact_source() {
-    let first = payer();
-    let second = receiver();
+    use iroha_allocation::{AllocationRefusal, ChargedBufferError};
+
     let transfer = AmxTransferLegV1 {
         source: AssetId::with_scope(
             principal(),
-            account(&first),
+            account(&payer()),
             AssetBalanceScope::Dataspace(FIRST),
         ),
-        destination: account(&second),
+        destination: account(&receiver()),
         amount: Quantity::from(17_u32),
     };
     let bytes = norito::encode_canonical(&transfer).unwrap();
     let source = (bytes.as_ptr(), bytes.len());
-    let first_layout = first.public_key().retained_allocation_layout();
     let controls = norito::core::PreparedDecodeWorkspace::allocation_layouts();
     let control_bytes = controls.iter().map(std::alloc::Layout::size).sum::<usize>();
-    let destination_layout = second.public_key().retained_allocation_layout();
-    let amount_layout = transfer.amount.admission_clone_layout().unwrap();
-    let exact_retained = first_layout.size() + destination_layout.size() + amount_layout.size();
+    // Both account commitments are inline. Only the nonzero Quantity digits
+    // outlive this one-shot decoder's canonical workspace.
+    let exact_retained = transfer.amount.admission_clone_layout().unwrap().size();
+    assert!(exact_retained > 0);
+    let peak = control_bytes + exact_retained;
     let budget = AllocationBudget::new(control_bytes);
     let blocker = iroha_allocation::ChargedBuffer::<u8>::new(control_bytes, &budget).unwrap();
     let expected = budget.try_reserve_layouts(controls).unwrap_err();
-    assert!(matches!(
-        expected,
-        iroha_allocation::AllocationRefusal::Capacity { .. }
-    ));
+    assert!(matches!(expected, AllocationRefusal::Capacity { .. }));
     let mut result = None;
     let allocations = crate::test_allocations::allocations_during(|| {
         result = Some(decode_leg(&bytes, &budget));
@@ -1855,26 +1853,51 @@ fn native_leg_decode_refuses_occupied_original_pool_before_any_copy_and_retries_
     let refusal =
         result.expect_err("occupied original pool must refuse before copying a canonical leg");
     assert_eq!(refusal.to_string(), expected.to_string());
-    let AmxLegDecodeErrorV1::Allocation(iroha_allocation::ChargedBufferError::Admission(actual)) =
-        refusal
-    else {
+    let AmxLegDecodeErrorV1::Allocation(ChargedBufferError::Admission(actual)) = refusal else {
         panic!("original pool refusal was erased");
     };
     assert_eq!(actual, expected, "includes the original release generation");
     assert_eq!(
         allocations, 0,
-        "no key, alignment, quantity or graph copy may precede original pool refusal"
+        "no alignment, quantity or graph copy may precede original pool refusal"
     );
     assert_eq!(budget.reserved_bytes(), control_bytes);
     assert_eq!((bytes.as_ptr(), bytes.len()), source);
     drop(blocker);
     assert_eq!(budget.reserved_bytes(), 0);
-    budget.set_limit_bytes(exact_retained + control_bytes);
+
+    budget.set_limit_bytes(peak - 1);
+    let shortage = decode_leg(&bytes, &budget).expect_err("the last digit allocation must refuse");
+    let AmxLegDecodeErrorV1::Allocation(ChargedBufferError::Admission(
+        AllocationRefusal::Capacity {
+            requested_bytes,
+            reserved_bytes,
+            limit_bytes,
+            ..
+        },
+    )) = shortage
+    else {
+        panic!("expected capacity refusal for the original Quantity digits");
+    };
+    assert_eq!(requested_bytes, exact_retained);
+    assert_eq!(reserved_bytes, control_bytes);
+    assert_eq!(limit_bytes, peak - 1);
+    assert_eq!(
+        budget.reserved_bytes(),
+        0,
+        "one-shot controls retire on refusal"
+    );
+    assert_eq!((bytes.as_ptr(), bytes.len()), source);
+
+    budget.set_limit_bytes(peak);
     let retry = decode_leg(&bytes, &budget).unwrap_or_else(|error| panic!("{error}"));
+    assert!(retry.belongs_to(&budget));
+    assert_eq!(retry.canonical(), &transfer);
+    assert_eq!(retry.allocation_bytes(), Some(exact_retained));
     assert_eq!(
         budget.reserved_bytes(),
         exact_retained,
-        "both real compact keys and native digits stay physically funded"
+        "only the native Quantity digits remain charged after decoder retirement"
     );
     assert_eq!((bytes.as_ptr(), bytes.len()), source);
     budget.set_limit_bytes(0);

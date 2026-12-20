@@ -2,8 +2,11 @@ import Std
 
 /-! FIFO persistence in the node driver's O2 path. The worker holds the payload
 of the single in-flight write. The queue stores its sequence number. The model
-keeps both together. Record and body contents are opaque identities. Their key
-and height projections are the fields inspected by the queue. A successful
+keeps both together. The opaque queued record identity projects away
+supplemental replay evidence added at dispatch. `PrepareReplay.dispatchPreserves`
+shows that the reservation projection is unchanged. The worker retains the
+complete dispatched record for storage or retry. Record keys
+and body heights are the fields inspected by the queue. A successful
 worker acknowledgement assumes the store made that exact write durable.
 Sequence allocation requires room for Rust's `last_seq += 1`. Times fit u64
 and failures saturate at u32::MAX. -/

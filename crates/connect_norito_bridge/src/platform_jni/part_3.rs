@@ -78,8 +78,10 @@ pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_crypto_NativeSigner
             authority,
             authority_policy,
             reporting_account,
-            change,
-            creation_time_ms,
+            JavaReadPermissionChange {
+                change,
+                creation_time_ms,
+            },
             fee_payment_json,
         )
     })

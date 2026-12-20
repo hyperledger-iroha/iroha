@@ -433,9 +433,9 @@ fn canonical_framing_restores_ambient_layout_and_clone_only_restores_the_meter()
     }
 }
 
-// Exact captured corpus sizes from the real canonical encoder and the unchanged
-// whole-entry meter (September 26). This is framing evidence, not release policy,
-// transfer validity, authorization, retained-obligation admission or host capacity.
+// Account IDs encode fixed commitments regardless of controller width. Compare
+// the full canonical frames, including both private paths, with the entry meter.
+// This framing corpus does not select the source policy.
 fn candidate_controller(members: usize, marker: u8) -> iroha_data_model::account::AccountId {
     use iroha_crypto::{Algorithm, PublicKey};
     use iroha_data_model::account::{
@@ -471,16 +471,14 @@ fn measured_candidate_source_frames_keep_exact_intrinsic_and_obligation_bounds()
     use iroha_primitives::bigint::BigInt;
     let mut maximum = [0xff; 64];
     maximum[63] = 0x7f;
-    for (members, count, account_bytes, input_bytes, statement_bytes) in [
-        (1, 16, 3_960, 670_864, 272_175),
-        (16, 1, 62_799, 159_609, 252_617),
-    ] {
+    for (members, count, input_bytes, statement_bytes) in
+        [(1, 16, 547_248, 24_941), (16, 1, 34_203, 1_796)]
+    {
         let from = candidate_controller(members, 17);
         let to = candidate_controller(members, 23);
-        assert_eq!(
-            norito::encode_canonical(&from).unwrap().len(),
-            account_bytes
-        );
+        assert_ne!(from, to);
+        assert_eq!(norito::encode_canonical(&from).unwrap().len(), 98);
+        assert_eq!(norito::encode_canonical(&to).unwrap().len(), 98);
         for scale in [0, MAX_DECIMAL_SCALE] {
             let maximum = Quantity::from_canonical_numeric(
                 Numeric::try_new(BigInt::from_twos_bytes(&maximum).unwrap(), scale).unwrap(),

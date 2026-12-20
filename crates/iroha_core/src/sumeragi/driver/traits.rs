@@ -100,7 +100,8 @@ impl LogEntry {
 /// Durable safety records, one per `(instance, key)`, the store-id file next to them, and the
 /// installation log kept elsewhere (§7.4). Record files are never backed up or restored.
 pub trait RecordStore: Send + Sync {
-    /// What is on disk for `(instance, key)`.
+    /// The durable record for `(instance, key)`. A visible replacement whose
+    /// directory sync was interrupted must first be made durable, or fail the read.
     ///
     /// # Errors
     /// A read failure (the driver does not start).

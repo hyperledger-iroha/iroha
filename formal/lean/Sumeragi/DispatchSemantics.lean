@@ -19,7 +19,7 @@ inductive Op where
   | reject (reason : Failure) (heightField : Nat)
   deriving DecidableEq, Repr
 
-inductive Maintenance where | observe | processSync | requestSync | requestProposal | driveControl
+inductive Maintenance where | observe | processSync | requestSync | requestProposal | driveControl | retirePrepareReplay
   deriving DecidableEq, Repr
 
 inductive HaltOp where | observe | saveReason | publishHalt

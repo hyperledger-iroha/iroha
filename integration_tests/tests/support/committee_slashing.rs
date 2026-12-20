@@ -7,10 +7,10 @@
 
 use super::*;
 use iroha::data_model::{
-    block::consensus::{NexusFeeSettlementV1, PublicLaneStakingPolicy},
+    block::consensus::PublicLaneStakingPolicy,
     nexus::{
-        PublicLanePreparationOperationV1, PublicLanePreparationRequestV1, PublicLanePrepareBondV1,
-        PublicLanePrepareClaimV1,
+        FeeDebitSource, PublicLanePreparationOperationV1, PublicLanePreparationRequestV1,
+        PublicLanePrepareBondV1, PublicLanePrepareClaimV1,
     },
 };
 use iroha_test_samples::{BOB_ID, CARPENTER_ID};
@@ -224,26 +224,46 @@ pub async fn assert_no_reward_entitlement(admin: &Client, recipient: &AccountId)
     }
 }
 
-/// Sum the XOR actually burned as transaction fees after `start` in an authenticated chain.
+/// Each progress height after `start` carries one paid Log from the fixture's account.
 fn burned_fees(chain: &[CertifiedBlock], start: u64, xor: &AssetDefinitionId) -> Result<Quantity> {
     let mut burned = Quantity::zero();
-    for block in chain.iter().filter(|block| block.height() > start) {
-        for index in 0..block.block().network_entrypoint_count() {
-            let Some((_, output)) = block.block().network_output_at(u32::try_from(index)?) else {
-                continue;
-            };
-            let Some(receipt) = output.result.nexus_fee_receipt() else {
-                continue;
-            };
-            ensure!(
-                receipt.fee_asset_id == *xor
-                    && receipt.block_height == block.height()
-                    && matches!(receipt.settlement, NexusFeeSettlementV1::Burn),
-                "paid progress settled a fee outside the canonical XOR burn"
-            );
-            burned = burned.checked_add(&receipt.fee_amount)?;
-        }
+    let mut previous = start;
+    for certified in chain.iter().filter(|block| block.height() > start) {
+        let height = certified.height();
+        let block = certified.block();
+        ensure!(
+            previous.checked_add(1) == Some(height) && block.network_entrypoint_count() == 1,
+            "expected consecutive single-input paid progress at height {height}"
+        );
+        let entry = block
+            .network_entrypoint_at(0)
+            .ok_or_else(|| eyre!("missing progress input at height {height}"))?;
+        let TransactionEntrypoint::External(transaction) = entry else {
+            return Err(eyre!("expected external progress at height {height}"));
+        };
+        let (_, output) = block
+            .network_output_at(0)
+            .ok_or_else(|| eyre!("missing progress output at height {height}"))?;
+        let receipt = output
+            .result
+            .nexus_fee_receipt()
+            .ok_or_else(|| eyre!("missing XOR receipt at height {height}"))?;
+        receipt
+            .validate_for_network_input(entry, height)
+            .map_err(|error| eyre!("invalid progress receipt at height {height}: {error}"))?;
+        ensure!(
+            output.result.0.is_ok()
+                && matches!(transaction.instructions(),
+                    iroha::data_model::transaction::Executable::Instructions(instructions)
+                        if instructions.len() == 1 && instructions[0].as_any().is::<Log>())
+                && receipt.fee_asset_id == *xor
+                && receipt.debit_source == FeeDebitSource::Account(ALICE_ID.clone()),
+            "expected an authority-paid XOR burn for successful progress at height {height}"
+        );
+        burned = burned.checked_add(&receipt.fee_amount)?;
+        previous = height;
     }
+    ensure!(previous > start, "no paid progress after height {start}");
     Ok(burned)
 }
 
@@ -266,11 +286,20 @@ pub fn assert_slashed(
         "slash accounting requires a positive penalty over one authenticated interval"
     );
     let burned = burned_fees(chain, before.height, xor)?;
+    assert_slash_transfer(before, after, slashed, &burned)
+}
+
+fn assert_slash_transfer(
+    before: &Custody,
+    after: &Custody,
+    slashed: &Quantity,
+    burned: &Quantity,
+) -> Result<()> {
     ensure!(
         before.escrow_balance.checked_sub(slashed)? == after.escrow_balance
             && before.stake_reserved.checked_sub(slashed)? == after.stake_reserved
             && before.sink_balance.checked_add(slashed)? == after.sink_balance
-            && before.supply.checked_sub(&burned)? == after.supply,
+            && before.supply.checked_sub(burned)? == after.supply,
         "consensus slash did not move exactly the signed fraction from stake escrow to the signed sink"
     );
     Ok(())
@@ -376,6 +405,7 @@ pub async fn run_double_sign_qualification() -> Result<()> {
         advance_to_height(&network, &voters, 3).await?;
         let before = custody(&admin, &policy, &escrow, &probe).await?;
         let chain = authenticated(before.height).await?;
+        burned_fees(&chain, 1, &xor)?;
         let tip = chain
             .last()
             .ok_or_else(|| eyre!("no authenticated tip before the offence"))?;
@@ -505,6 +535,70 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn slash_accounting_refuses_certified_progress_without_paid_receipts() -> Result<()> {
+        use iroha_core::{
+            state::World,
+            sumeragi::{
+                certified_chain::CertifiedChain,
+                test_chain::{CertifiedTestChain, TestChainConfig},
+            },
+        };
+
+        // This chain signs a zero-priced fee policy. Its real clock transactions
+        // finalize successfully but provide no burn to explain a supply change.
+        let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::new(), 50_000))
+            .map_err(|error| eyre!("fee control startup failed: {error:?}"))?;
+        chain.commit_at(50_001, Vec::new());
+        let view = chain.state().view();
+        let history = CertifiedChain::new(&view)?;
+        let blocks = [history.certified(1)?, history.certified(2)?];
+        let (_, output) = blocks[1]
+            .block()
+            .network_output_at(0)
+            .expect("clock output");
+        assert!(output.result.0.is_ok());
+        assert!(output.result.nexus_fee_receipt().is_none());
+        let xor = TAIRA_XOR.parse()?;
+        assert!(burned_fees(&blocks, 2, &xor).is_err());
+        assert!(burned_fees(&blocks, 0, &xor).is_err());
+        let error = burned_fees(&blocks, 1, &xor).expect_err("unpriced progress must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("missing XOR receipt at height 2")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_slash_moves_only_principal_and_only_fees_reduce_supply() -> Result<()> {
+        let observed = |escrow: u64, reserved: u64, sink: u64, supply: u64| Custody {
+            height: 5,
+            escrow_balance: escrow.into(),
+            stake_reserved: reserved.into(),
+            sink_balance: sink.into(),
+            supply: supply.into(),
+        };
+        let before = Custody {
+            height: 3,
+            ..observed(4_200, 4_000, 10, 9_000)
+        };
+        let check = |after| assert_slash_transfer(&before, &after, &100_u64.into(), &2_u64.into());
+        check(observed(4_100, 3_900, 110, 8_998))?;
+        for wrong in [
+            observed(4_200, 3_900, 110, 8_998),
+            observed(4_100, 4_000, 110, 8_998),
+            observed(4_100, 3_900, 10, 8_998),
+            observed(4_100, 3_900, 110, 9_000),
+            observed(4_100, 3_900, 110, 8_898),
+            observed(4_000, 3_800, 210, 8_998),
+        ] {
+            assert!(check(wrong).is_err());
+        }
         Ok(())
     }
 }

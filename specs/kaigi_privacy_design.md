@@ -167,10 +167,11 @@ V1 allows at most 4,096 concurrent participants, 4,096 retained private subjects
 8,194 action nullifiers, and 4,096 usage commitments. Counts are upper bounds:
 the encoded record must also fit the 1-MiB protocol JSON ceiling and configured
 metadata limit, and for a private call that ceiling comes first. Each participant's
-commitment, ledger entry, join nullifier and departure reservation take about 770 JSON
-bytes with an Ed25519 account, so a private call fills at about 1,350 live participants,
-or about 200 with ML-DSA accounts, whose literals are far longer. Rejoining and recorded
-usage lower that further. A join past that point is rejected with "Kaigi call record is
+commitment, ledger entry, join nullifier and departure reservation consume about
+800 bytes in the private roster fixture. Both Ed25519 and ML-DSA accounts use
+fixed-size account commitments. With one join per participant and no usage,
+the fixture fits 1,296 participants and exceeds the limit at 1,312. Rejoining
+and recorded usage reduce capacity. A join past that point is rejected with "Kaigi call record is
 full". History is never evicted to permit proof replay.
 
 Admission reserves one nullifier for every live departure and one for host end.

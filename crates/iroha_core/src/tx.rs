@@ -765,11 +765,11 @@ fn sealed_commitment_checks_before_decode(
                 }
                 _ => TransactionSignatureError::UnsupportedMultisigAuthority,
             };
-            return Err(AcceptTransactionFail::TransactionLimit(
+            Err(AcceptTransactionFail::TransactionLimit(
                 TransactionLimitError {
                     reason: format!("sealed commitment carrier refuses its authority: {error}"),
                 },
-            ));
+            ))
         }
         Err(error @ iroha_data_model::account::SignerKeyError::MalformedKey) => {
             Err(malformed(&error))
@@ -7409,6 +7409,7 @@ fn expected_band_from_score(score_bps: u16) -> iroha_data_model::fraud::FraudRis
 // component overlay. It owns rollback and never creates a Network output or proof.
 /// Execute one transaction in an isolated bounded component overlay, with rollback.
 ///
+/// On success, return all actual callbacks in invocation order, including by-call triggers.
 /// This uses current stateful admission and execution. It does not construct a Network
 /// output, account rejected output work, or authenticate a block or finality proof.
 ///
@@ -7458,7 +7459,11 @@ pub fn execute_component_transaction_for_testing(
         route,
         &policy_route,
         None,
-    ) {
+    )
+    // The returned DFS steps omit by-call invocations. Only the transaction's
+    // journal owns their completion events and authorizes applying the overlay.
+    .and_then(|_| overlay.complete_direct_callbacks(call_hash))
+    {
         Ok(sequence) => {
             overlay.apply();
             Ok(sequence)
@@ -7686,6 +7691,106 @@ pub mod tests {
         assert!(
             crate::sumeragi::lanes::routing::committed_root_scope(chain.state().view().world())
                 .is_some()
+        );
+    }
+    #[test]
+    fn component_transaction_applies_one_shot_callback_and_its_completion() {
+        use crate::smartcontracts::isi::triggers::set::SetReadOnly as _;
+        use iroha_data_model::{
+            events::execute_trigger::ExecuteTriggerEventFilter,
+            isi::ExecuteTrigger,
+            trigger::action::{Action, Repeats},
+        };
+
+        let (world, authority, keys) = world_with_authority("wonderland");
+        let chain = crate::block::tests::component_chain(State::new(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+        ));
+        let state = chain.state();
+        let id: TriggerId = "component_once".parse().unwrap();
+        let key: Name = "callback_applied".parse().unwrap();
+        let effect = InstructionBox::from(SetKeyValue::account(
+            authority.clone(),
+            key.clone(),
+            Json::new(true),
+        ));
+        let action = Action::new(
+            vec![effect.clone()],
+            Repeats::Exactly(1),
+            authority.clone(),
+            ExecuteTriggerEventFilter::new()
+                .for_trigger(id.clone())
+                .under_authority(authority.clone()),
+        )
+        .unwrap();
+        let mut builder = TransactionBuilder::new(
+            chain.network_id(),
+            authority.clone(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        );
+        builder.set_creation_time(chain.genesis().header().creation_time());
+        let signed = builder
+            .with_instructions([
+                InstructionBox::from(Register::trigger(Trigger::new(id.clone(), action))),
+                InstructionBox::from(ExecuteTrigger::new(id.clone())),
+            ])
+            .sign(keys.private_key());
+        let call = signed.hash_as_entrypoint();
+        let (_clock, time_source) = TimeSource::new_mock(signed.creation_time());
+        let accepted = AcceptedTransaction::accept_with_time_source(
+            signed,
+            &chain.network_id(),
+            Duration::ZERO,
+            TransactionParameters::default(),
+            &transaction_fixture_policy(),
+            &time_source,
+        )
+        .unwrap();
+        let mut block = state.block(original_component_successor_header(state));
+        let steps = execute_component_transaction_for_testing(
+            &mut block,
+            accepted,
+            &mut IvmCache::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            [DataTriggerStep {
+                id: id.clone(),
+                instructions: ExecutionStep(vec![effect].into()),
+            }]
+        );
+        let completions: Vec<_> = block
+            .world
+            .pending_external_events()
+            .iter()
+            .filter_map(|event| match event {
+                EventBox::TriggerCompleted(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            completions,
+            [&TriggerCompletedEvent::new(
+                id.clone(),
+                call,
+                0,
+                TriggerCompletedOutcome::Success
+            )]
+        );
+        assert!(block.world.triggers().inspect_by_id(&id, |_| ()).is_none());
+        block.commit_world_overlay_for_testing().unwrap();
+        let view = state.view();
+        assert_eq!(
+            view.world()
+                .account(&authority)
+                .unwrap()
+                .metadata()
+                .get(&key),
+            Some(&Json::new(true))
         );
     }
     fn configure_active_same_dataspace_lanes(state: &State, lane_count: NonZeroU32) {

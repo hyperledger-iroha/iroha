@@ -114,6 +114,9 @@ fn assert_native_fee(
         .expect("actual native fee settlement");
     receipt.validate_for_network_input(input, height).unwrap();
     assert_eq!(receipt.schedule.instruction_count, instruction_count as u64);
+    // The prerequisite already established these authorities. No controller write
+    // may be charged against reserve, configure or the recovered enrollment.
+    assert_eq!(native.bootstrap_controller_gas[&height], 0);
     assert_eq!(receipt.schedule.gas_used, gas);
     assert!(receipt.fee_amount <= *options.max_total_fees.get(&receipt.fee_asset_id).unwrap());
     assert_eq!(

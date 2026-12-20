@@ -470,11 +470,12 @@ mod tests {
         }
     }
 
-    /// After the Taira bootstrap the family's four wires have their own owner; the lifecycle
-    /// bundle still owns everything else, so the witness verifies. Any other second owner,
-    /// or a family bound in part, is still refused.
+    /// The candidate's Parliament bootstrap binds the whole family to the catalog owner.
+    /// A partial family or an owner from a different composition must still fail.
     #[test]
     fn lifecycle_activation_accepts_only_the_family_as_a_second_binding_owner() {
+        use iroha_data_model::runtime::taira_read_scope::{KEYED_PREDECESSOR, SCOPED_SUCCESSOR};
+
         pyo3::Python::initialize();
         let combined = merged_selections_for_testing()[0].clone();
         let catalog = iroha_core::runtime::release_catalog().unwrap();
@@ -495,6 +496,14 @@ mod tests {
             .unwrap()
             .selection;
         }
+        // These are the account-commitment catalog IDs pinned in Core and the CLI.
+        // The deployed Taira certificate names a separate, immutable transition.
+        let keyed_id = previous.id().unwrap();
+        assert_eq!(
+            keyed_id.to_string(),
+            "17e1b8a87b04f00302fbbfc9178cf17c5a03cda19df8a42c3c037bc47c99fa13"
+        );
+        assert_ne!(keyed_id, KEYED_PREDECESSOR);
         let scoped = iroha_core::runtime::state_scope_permission::activation(
             &previous,
             &catalog.definitions,
@@ -506,10 +515,12 @@ mod tests {
         .apply(&previous, &catalog.definitions)
         .unwrap()
         .selection;
+        let scoped_id = scoped.id().unwrap();
         assert_eq!(
-            scoped.id().unwrap(),
-            iroha_data_model::runtime::taira_read_scope::SCOPED_SUCCESSOR
+            scoped_id.to_string(),
+            "bfc1fdc017bfb6cc08b16ea6aeb4fc4b3662ddcc33b4d04711e4a59eb79c8ee5"
         );
+        assert_ne!(scoped_id, SCOPED_SUCCESSOR);
         let bootstrapped =
             activate_for_testing("iroha.governance.parliament.anonymous.v1", &scoped);
         assert_ne!(bootstrapped.services_profile, combined.services_profile);

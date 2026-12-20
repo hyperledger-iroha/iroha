@@ -1663,9 +1663,9 @@ async fn global_asset_definition_and_own_balance_ignore_unrelated_restricted_rou
         "the configured sink is independent from the original payer"
     );
     nexus.fees.fee_sink_account_id = fee_sink.clone();
-    // The original native Mint costs 150 gas plus one instruction at the
-    // unchanged default Nexus schedule; Core quotes the actual signed limit below.
-    let original_fee: Quantity = "0.0085".parse().expect("exact original Mint fee");
+    // One instruction at 0.001 plus 293 metered gas at 0.00005 each.
+    // Check both the signed quote and the execution receipt below.
+    let original_fee: Quantity = "0.01565".parse().expect("exact original Mint fee");
     assert!(!original_fee.is_zero());
     let world = World::with_assets(
         [Domain::new(DomainId::try_new("wonderland", "universal").unwrap()).build(&ALICE_ID)],
@@ -1729,6 +1729,17 @@ async fn global_asset_definition_and_own_balance_ignore_unrelated_restricted_rou
     );
     assert_eq!(limits[0].asset_definition_id(), &fee_asset);
     assert_eq!(limits[0].max_amount(), &original_fee);
+    let receipt = committed
+        .block()
+        .network_output_at(0)
+        .unwrap()
+        .1
+        .result
+        .nexus_fee_receipt()
+        .expect("the original Mint paid its fee");
+    assert_eq!(receipt.schedule.instruction_count, 1);
+    assert_eq!(receipt.schedule.gas_used, 293);
+    assert_eq!(receipt.fee_amount, original_fee);
     let view = app.state.view();
     let sink_balance = view
         .world()
@@ -1963,7 +1974,7 @@ async fn global_asset_balance_route_requires_exact_holder_scope_and_known_policy
 }
 
 #[cfg(feature = "app_api")]
-fn commit_dynamic_account_alias_for_routing_test(
+pub(super) fn commit_dynamic_account_alias_for_routing_test(
     app: &SharedAppState,
     owner: &AccountId,
     alias: &str,

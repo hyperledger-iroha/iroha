@@ -336,7 +336,7 @@ fn included_rejected_payment_never_credits_customer_across_restart_and_explicit_
             ..NativePaymentRunOptions::default()
         };
         let gateway = network.validators()[0].client_for(&payer, key(0x76).private_key().clone());
-        ensure!(rt.block_on(gateway.client().status().get())?.blocks == 1);
+        ensure!(status_poll::read_client(&rt, &gateway)?.blocks == 1);
         let operation = gateway.account_client().native_payment(
             request.clone(),
             Arc::new(FileWorkflowStorage::open_or_create(

@@ -15,7 +15,7 @@ use crate::private_settlement::state::{
     PrivateSettlementPoolGovernanceExtV1 as _, PrivateSettlementPoolStateExtV1 as _,
 };
 use iroha_crypto::Hash;
-#[cfg(test)]
+#[cfg(any(test, feature = "iroha-core-tests"))]
 use iroha_data_model::nexus::PrivateSettlementPoolGovernanceV1;
 use iroha_data_model::nexus::{
     PRIVATE_SETTLEMENT_MAX_REGISTERED_LEGS_PER_POOL_V1, PRIVATE_SETTLEMENT_OUTPUT_SLOTS_V1,
@@ -268,7 +268,7 @@ pub struct PrivateSettlementOutputRecordV1 {
 }
 
 /// Test/reference aggregate over the production private-settlement planner maps.
-#[cfg(test)]
+#[cfg(any(test, feature = "iroha-core-tests"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Decode, Encode, norito::NoritoSchema)]
 #[norito_schema(
     name = "iroha_core::private_settlement::global_state::PrivateSettlementGlobalStateV1"
@@ -1691,7 +1691,7 @@ pub fn validate_private_settlement_persisted_state_v1(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "iroha-core-tests"))]
 impl PrivateSettlementGlobalStateV1 {
     /// Explicitly bootstrap one restricted pool through governance.
     pub(crate) fn bootstrap_pool(
@@ -1745,6 +1745,7 @@ impl PrivateSettlementGlobalStateV1 {
     }
 
     /// Rotate one pool governance projection while preserving its exact frontier.
+    #[cfg(test)]
     pub(crate) fn rotate_pool_policy(
         &mut self,
         expected_governance_digest: Hash,
@@ -1818,7 +1819,10 @@ impl PrivateSettlementGlobalStateV1 {
         self.staged_locks.extend(plan.records);
         Ok(PrivateSettlementGlobalStateOutcomeV1::Applied)
     }
+}
 
+#[cfg(test)]
+impl PrivateSettlementGlobalStateV1 {
     /// Apply all certified legs and their receipt together or leave state unchanged.
     pub(crate) fn apply_receipt(
         &mut self,
@@ -2154,8 +2158,15 @@ impl crate::state::WorldBlock<'_> {
     }
 }
 
+#[cfg(any(test, feature = "iroha-core-tests"))]
+pub(super) mod registration_fixture;
+
 #[cfg(test)]
 pub mod tests {
+    use super::registration_fixture::certificate;
+    pub use super::registration_fixture::{
+        world_from_private_settlement_state, world_with_private_settlement_state,
+    };
     mod commit_vote;
     mod lane_closing;
     mod max_legs;
@@ -2370,30 +2381,6 @@ pub mod tests {
         check(&PrivateSettlementStagedLockKeyV1::AccountLock(
             EscrowId::new(Hash::new(b"pinned funding lock")),
         ));
-    }
-
-    fn certificate(
-        manifest: &iroha_data_model::nexus::AtomicPrivateSettlementV1,
-        delta: &PrivateSettlementDeltaV1,
-        authority: &PrivateSettlementCommitteeAuthorityV1,
-        keys: &[KeyPair],
-        phase: PrivateSettlementPhaseV1,
-        prepared_bundle_digest: Hash,
-    ) -> PrivateSettlementPhaseCertificateV1 {
-        let body = private_settlement_phase_body_v1(
-            manifest,
-            delta,
-            authority,
-            phase,
-            prepared_bundle_digest,
-        )
-        .expect("phase body");
-        let votes = keys[..3]
-            .iter()
-            .map(|key| sign_private_settlement_phase_vote_v1(body, key).expect("phase vote"))
-            .collect::<Vec<_>>();
-        aggregate_private_settlement_phase_votes_v1(body, delta.leg_ordinal, authority, &votes)
-            .expect("phase certificate")
     }
 
     /// Recertify a fixture receipt with the committee in native consensus-key order.
@@ -3837,52 +3824,18 @@ pub mod tests {
         );
     }
 
-    pub fn world_from_private_settlement_state(
-        state: PrivateSettlementGlobalStateV1,
-    ) -> crate::state::World {
-        world_with_private_settlement_state(crate::state::World::default(), state)
-    }
-
-    /// Install the private-settlement tables of `state` into an existing World.
-    pub fn world_with_private_settlement_state(
-        mut world: crate::state::World,
-        state: PrivateSettlementGlobalStateV1,
-    ) -> crate::state::World {
-        let PrivateSettlementGlobalStateV1 {
-            governance,
-            pools,
-            roots,
-            nullifiers,
-            outputs,
-            recipient_index,
-            staged_locks,
-            receipts,
-            aborts,
-        } = state;
-        world.private_settlement_governance = mv::storage::Storage::from_iter(governance);
-        world.private_settlement_pools = mv::storage::Storage::from_iter(pools);
-        world.private_settlement_roots = mv::storage::Storage::from_iter(roots);
-        world.private_settlement_nullifiers = mv::storage::Storage::from_iter(nullifiers);
-        world.private_settlement_outputs = mv::storage::Storage::from_iter(outputs);
-        world.private_settlement_recipient_index = mv::storage::Storage::from_iter(recipient_index);
-        world.private_settlement_staged_locks = mv::storage::Storage::from_iter(staged_locks);
-        (
-            world.private_settlement_lock_counts,
-            world.private_settlement_lock_expiries,
-        ) = crate::state::private_settlement_lock_index_storage(
-            &world.private_settlement_staged_locks,
-        );
-        world.private_settlement_receipts = mv::storage::Storage::from_iter(receipts);
-        world.private_settlement_aborts = mv::storage::Storage::from_iter(aborts);
-        world
-    }
-
     /// Build a valid World with one durable all-Prepare registration and no terminal marker.
     pub fn prepared_world_fixture() -> crate::state::World {
         let (mut private_state, receipt, _) = fixture();
         register_receipt_prepare(&mut private_state, &receipt)
             .expect("register prepared fixture barrier");
         world_from_private_settlement_state(private_state)
+    }
+
+    /// Seed a two-leg barrier whose deadline is covered by the newly signed Prepares.
+    /// The recovery test observes reservation expiry, without executing a private payment.
+    pub(crate) fn prepared_world_expiring_at(expiry: u64) -> crate::state::World {
+        registration_fixture::PreparedRegistration::new(expiry).world()
     }
 
     pub fn finalized_world_fixture() -> crate::state::World {

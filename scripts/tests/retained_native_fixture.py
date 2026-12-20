@@ -15,6 +15,11 @@ import retained_packet_fixture as packet_fixture
 
 class SyntheticSampleBuilder:
     """Generate the real record schema over an exclusively owned fixture graph."""
+
+    # Half-millisecond ticks put the 10 ms payment inside the 44 ms observation
+    # interval. The 56 ms adapter handshake fits inside the 100 ms worker run.
+    TICK_NS = 500_000
+
     def __init__(self,prepared,attempt,records,images,session_number,session_start,preceding_acceptance,budget):
         self.prepared,self.attempt,self.records=prepared,attempt,records
         self.root=records.path;self.identity=prepared['identity'];self.request=prepared['request']
@@ -31,16 +36,18 @@ class SyntheticSampleBuilder:
         coordinate=[self.request['participants'],self.request['seed'],self.index,self.index<self.request['warmups']]
         encoded=control.canonical({'synthetic_vector_coordinates':coordinate})
         self.vector_sha256=hashlib.sha256(encoded).hexdigest();self.vector_hex=encoded.hex()
-        self._shifted={};self.change=self._change
+        self._shifted={}
 
     def _change(self,name,value):
-        offset=self.session_number*1000000+(0 if name in {'ports','ready','session_start','worker_start','process_ready'} else (self.index+1)*1000)
+        shared = name in {'ports','ready','session_start','worker_start','process_ready'}
+        offset = self.session_start if shared else self.wall_start
         def walk(item):
             if isinstance(item,dict):
                 if id(item) in self._shifted:return
                 self._shifted[id(item)]=item
                 for key,child in item.items():
-                    if key.endswith('_monotonic_ns') and type(child) is int:item[key]=child+offset
+                    if key.endswith('_monotonic_ns') and type(child) is int:
+                        item[key] = offset + child * self.TICK_NS
                     elif key=='birth':
                         child['started_seconds']+=self.session_number
                         child['start_abstime']+=self.session_number*1000000
@@ -54,12 +61,12 @@ class SyntheticSampleBuilder:
             value.update(started_ns=self.wall_start,outer_timeout_ms=self.budget,
                 ordinal=int(Path(self.output).name.split('-')[0]),
                 session_started=self.records.locate(self.prefix+'/started.json'),preceding_acceptance=self.preceding_acceptance)
-        if name=='verification_launch':value['started_ns']=self.wall_start+1
+        if name=='verification_launch':value['started_ns']=self.wall_start+500*self.TICK_NS
         if name=='window':
-            value['boundaries']={key:child+offset for key,child in value['boundaries'].items()}
+            value['boundaries']={key:offset+child*self.TICK_NS for key,child in value['boundaries'].items()}
 
     def publish(self,path,value,name=None,*,measurement=False):
-        self.change(name or path,value)
+        self._change(name or path,value)
         raw=semantics.measurement_bytes(value) if measurement else control.canonical(value)
         return self.records.publish(path,raw)
 
@@ -93,8 +100,7 @@ class SyntheticSampleBuilder:
                 'raw_utf8': raw.decode('ascii'), 'raw_sha256': hashlib.sha256(raw).hexdigest(),
                 'listeners': replay.network.parse_listener_output(raw,pids)}}
 
-    def make_evidence(self, mutate=None):
-        if mutate is not None: self.change = mutate
+    def make_evidence(self):
         raw_request = self.records.read(self.attempt['request']); single = control.decode(raw_request)
         inventory = []
         coordinates = [('coordinator', None, None)] + [('global_validator', None, i) for i in range(4)]
@@ -172,13 +178,13 @@ class SyntheticSampleBuilder:
         before=self.publish(self.output+'/listeners-before.json',self.listener(20),'listener_before')
         after=self.publish(self.output+'/listeners-after.json',self.listener(160),'listener_after')
         baseline=self.observation(40,3); final=self.observation(140,103,200)
-        self.change('resource_baseline',baseline);self.change('resource_final',final)
+        self._change('resource_baseline',baseline);self._change('resource_final',final)
         baseline_ref=self.publish(self.output+'/process-observations/baseline.json',baseline)
         journal=replay.process.ResourceObservationJournal(self.records,self.output+'/process-observations',
                                                           replay.process.resource_window_policy(self.budget,100))
         journal.append(baseline);journal.append(final);journal.flush()
         count=len(self.declarations)
-        metrics={'cpu_time_ns':count*100,'sampled_peak_rss_bytes':count*200,'maximum_observation_gap_ns':99,
+        metrics={'cpu_time_ns':count*100,'sampled_peak_rss_bytes':count*200,'maximum_observation_gap_ns':99*self.TICK_NS,
             'baseline_started_monotonic_ns':40,'baseline_finished_monotonic_ns':41,
             'final_started_monotonic_ns':140,'final_finished_monotonic_ns':141}
         resource={'version':1,'kind':'benchmark_process_resource_window','baseline':baseline_ref,
@@ -195,7 +201,6 @@ class SyntheticSampleBuilder:
         begin,end=[semantics.packets.marker_payload(self.identity,self.aid,nonce,n) for n in (0,1)]
         raw=packet_fixture.pcap([packet_fixture.ip_packet(begin,source=marker_port,destination=marker_port,udp=True),
             packet_fixture.ip_packet(b'abc',source=30001),packet_fixture.ip_packet(end,source=marker_port,destination=marker_port,udp=True)])
-        raw_holder={'raw':raw};self.change('pcap',raw_holder);raw=raw_holder['raw']
         chunk=self.records.publish(pp+'/capture-000000.pcap-part',raw)
         stderr=self.publish(pp+'/capture-stderr.json',{'raw_hex':packet_fixture.stats(3).hex()},'packet_stats')
         packet_metrics=semantics.packets.reduce_chunks([raw],groups=groups,marker_port=marker_port,
@@ -205,7 +210,8 @@ class SyntheticSampleBuilder:
             'events':[{'phase':0,'send_started_monotonic_ns':44,'send_finished_monotonic_ns':45,'observed_monotonic_ns':46},
                       {'phase':1,'send_started_monotonic_ns':130,'send_finished_monotonic_ns':131,'observed_monotonic_ns':132}],
             'finished_marker':finished_marker,'listener_after':after,'outcome':{'kind':'succeeded',**packet_metrics,
-                'resource_offsets':{'baseline_to_start_marker_ns':3,'end_marker_to_final_counter_ns':10}}}
+                'resource_offsets':{'baseline_to_start_marker_ns':3*self.TICK_NS,
+                                    'end_marker_to_final_counter_ns':10*self.TICK_NS}}}
         packet_ref=self.publish(pp+'/packet-window.json',packet_value,'packet')
         window_ref=self.publish(self.output+'/measurement-window.json',{**self.identity,**self.aid,
             'kind':'benchmark_measurement_window','ready_marker':ready_marker,'finished_marker':finished_marker,
@@ -214,7 +220,7 @@ class SyntheticSampleBuilder:
                 'finished_received_ns':129,'packet_end_returned_ns':133,'resources_finished_ns':142}},'window')
         payload={'economic_vector_sha256':self.vector_sha256,'primary_payment_count':single['participants'],
             'monetary_movement_count':single['participants']+1,'successful_leg_applications':single['participants'],
-            'stages_ms':{stage:10 if stage=='end_to_end' else 1.25 for stage in single['payload']['stages']},
+            'stages_ms':{stage:{'end_to_end':10, 'restricted_upload_availability':4}.get(stage,1.25) for stage in single['payload']['stages']},
             'proof_bytes':100 if single['payload']['profile']=='private' else 0,'receipt_bytes':200,'storage_growth_bytes':300,'finalized_receipt_observed':True,
             'each_leg_applied_exactly_once':True,'partial_visible_observations':0,'partial_spendable_observations':0}
         native={**{key:single[key] for key in ('version','protocol','request_id','invocation_nonce','commit','participants')},

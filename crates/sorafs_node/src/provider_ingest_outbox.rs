@@ -1041,6 +1041,37 @@ fn validate_completion_authority(
     }
     Ok(())
 }
+/// Keep the full signer binding off the observation enum's stack. The
+/// checkpoint contains the authority payload directly. Norito's Box codec
+/// would add an inner length prefix and change the retained checkpoint bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveCompletionAuthority(Box<ProviderIngestCompletionAuthorityV1>);
+
+impl norito::core::SerializePayload for ActiveCompletionAuthority {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), norito::Error> {
+        self.0.as_ref().serialize(writer)
+    }
+
+    fn encoded_len_hint(&self) -> Option<usize> {
+        self.0.as_ref().encoded_len_hint()
+    }
+
+    fn encoded_len_exact(&self) -> Option<usize> {
+        self.0.as_ref().encoded_len_exact()
+    }
+}
+
+impl<'de> norito::core::DeserializePayload<'de> for ActiveCompletionAuthority {
+    fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
+        Self::try_deserialize(archived).expect("valid provider completion authority")
+    }
+
+    fn try_deserialize(archived: &'de norito::core::Archived<Self>) -> Result<Self, norito::Error> {
+        let authority = ProviderIngestCompletionAuthorityV1::try_deserialize(archived.cast())?;
+        norito::core::try_box_for_decode(authority).map(Self)
+    }
+}
+
 /// Current finalized observation used to reconcile a prepared full completion authority.
 #[derive(Debug, Clone, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub(crate) enum ProviderIngestCompletionAuthorityObservationV1 {
@@ -1049,7 +1080,14 @@ pub(crate) enum ProviderIngestCompletionAuthorityObservationV1 {
     /// The finalized policy resolver proves no eligible signer policy exists.
     Missing,
     /// Exact active finalized provider owner, completion signer and policy.
-    Active(ProviderIngestCompletionAuthorityV1),
+    Active(ActiveCompletionAuthority),
+}
+
+impl ProviderIngestCompletionAuthorityObservationV1 {
+    /// Record one active finalized authority without changing its checkpoint representation.
+    pub(crate) fn active(authority: ProviderIngestCompletionAuthorityV1) -> Self {
+        Self::Active(ActiveCompletionAuthority(Box::new(authority)))
+    }
 }
 /// Exact evidence and timing inputs required to expire one exposed completion.
 #[derive(Debug, Clone)]
@@ -3119,7 +3157,7 @@ impl ProviderIngestOutbox {
         let observation_changed = observe_finalized_completion_authority(
             completion,
             Some(current_provider_owner),
-            &ProviderIngestCompletionAuthorityObservationV1::Active(current_authority.clone()),
+            &ProviderIngestCompletionAuthorityObservationV1::active(current_authority.clone()),
             observed_finalized_cursor,
         )?;
         let lineage_changed = completion.authority_owner.as_ref() != Some(current_provider_owner)
@@ -3175,7 +3213,7 @@ impl ProviderIngestOutbox {
         observe_finalized_completion_authority(
             completion,
             Some(&context.expected_authority.provider_owner),
-            &ProviderIngestCompletionAuthorityObservationV1::Active(
+            &ProviderIngestCompletionAuthorityObservationV1::active(
                 context.expected_authority.clone(),
             ),
             context.baseline_finalized_cursor,
@@ -3309,6 +3347,7 @@ impl ProviderIngestOutbox {
             ProviderIngestCompletionAuthorityObservationV1::NotChecked => true,
             ProviderIngestCompletionAuthorityObservationV1::Missing => false,
             ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                let policy = policy.0.as_ref();
                 validate_completion_authority(policy)?;
                 policy == &signing_context.expected_authority
             }
@@ -3324,7 +3363,7 @@ impl ProviderIngestOutbox {
                 ProviderIngestCompletionAuthorityObservationV1::Active(policy)
                     if completion.authority_owner.as_ref()
                         == Some(&signing_context.expected_authority.provider_owner)
-                        && completion.authority_floor.as_ref() == Some(policy)
+                        && completion.authority_floor.as_ref() == Some(policy.0.as_ref())
                         && !completion.authority_successor_required =>
                 {
                     if authority_observation_changed {
@@ -3370,6 +3409,7 @@ impl ProviderIngestOutbox {
                             completion.authority_successor_required = true;
                         }
                         ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                            let policy = policy.0.as_ref();
                             let same_latched_owner =
                                 completion.authority_owner.as_ref() == Some(owner);
                             validate_authority_progress(
@@ -3387,6 +3427,7 @@ impl ProviderIngestOutbox {
                 }
                 Some(owner) => match current_authority {
                     ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                        let policy = policy.0.as_ref();
                         let same_latched_owner = completion.authority_owner.as_ref() == Some(owner);
                         validate_authority_progress(
                             same_latched_owner
@@ -3437,6 +3478,7 @@ impl ProviderIngestOutbox {
         let (next_authority_floor, authority_successor_required) = if owner_matches {
             match current_authority {
                 ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                    let policy = policy.0.as_ref();
                     validate_authority_progress(
                         Some(signing_context.expected_authority.clone()),
                         true,
@@ -3962,6 +4004,7 @@ impl ProviderIngestOutbox {
                     let same_latched_owner = completion.authority_owner.as_ref() == Some(owner);
                     match current_authority {
                         ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                            let policy = policy.0.as_ref();
                             validate_authority_progress(
                                 if same_latched_owner {
                                     completion.authority_floor.clone()
@@ -5289,8 +5332,9 @@ fn validate_completion_submission_authority(
     if observation.provider_owner.as_ref() != Some(current_provider_owner) {
         return Err(ProviderIngestOutboxError::InvalidSigningContext);
     }
-    if observation.completion_authority
-        != ProviderIngestCompletionAuthorityObservationV1::Active(current_authority.clone())
+    if !matches!(&observation.completion_authority,
+        ProviderIngestCompletionAuthorityObservationV1::Active(active)
+            if active.0.as_ref() == current_authority)
     {
         return Err(ProviderIngestOutboxError::SignerPolicyRollback);
     }
@@ -5421,6 +5465,7 @@ fn observe_finalized_completion_authority(
     cursor.validate()?;
     if let ProviderIngestCompletionAuthorityObservationV1::Active(authority) = completion_authority
     {
+        let authority = authority.0.as_ref();
         validate_completion_authority(authority)?;
         if provider_owner != Some(&authority.provider_owner) {
             return Err(ProviderIngestOutboxError::InvalidFinalizedAuthorityObservation);
@@ -5514,6 +5559,7 @@ fn validate_finalized_completion_authority_observation(
     if let ProviderIngestCompletionAuthorityObservationV1::Active(policy) =
         &observation.completion_authority
     {
+        let policy = policy.0.as_ref();
         validate_completion_authority(policy)
             .map_err(|_| ProviderIngestOutboxError::InvalidCheckpoint)?;
         if observation.provider_owner.as_ref() != Some(&policy.provider_owner) {
@@ -6234,6 +6280,7 @@ fn validate_unexposed_completion_authority_observation(
         ProviderIngestCompletionAuthorityObservationV1::NotChecked => true,
         ProviderIngestCompletionAuthorityObservationV1::Missing => false,
         ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+            let policy = policy.0.as_ref();
             policy == &context.expected_authority
         }
     };
@@ -7364,6 +7411,45 @@ mod tests {
         assert!(sparse_policy.is_valid());
     }
     #[test]
+    fn completion_observation_preserves_direct_authority_payload_in_every_layout() {
+        use ProviderIngestCompletionAuthorityObservationV1 as Observation;
+        use norito::core::{DecodeFlagsGuard, Encoder, SerializePayload};
+        let authority = fixture_authority(&completed_by(0xA0), signer_policy(2));
+        assert!(size_of::<Observation>() < size_of::<ProviderIngestCompletionAuthorityV1>());
+        for flags in (0..=norito::core::supported_header_flags())
+            .filter(|flags| norito::core::validate_header_flags(*flags).is_ok())
+        {
+            let _flags = DecodeFlagsGuard::enter(flags);
+            for (tag, observation) in [
+                (0, Observation::NotChecked),
+                (1, Observation::Missing),
+                (2, Observation::active(authority.clone())),
+            ] {
+                let mut expected = Vec::new();
+                let mut encoder = Encoder::for_buffer(&mut expected);
+                norito::core::write_enum_tag(&mut encoder, tag).unwrap();
+                if tag == 2 {
+                    norito::core::write_len_prefixed(&mut encoder, &authority).unwrap();
+                }
+                let mut actual = Vec::new();
+                observation
+                    .serialize(&mut Encoder::for_buffer(&mut actual))
+                    .unwrap();
+                assert_eq!(actual, expected, "layout {flags:#04x} tag {tag}");
+                if let Some(exact) = observation.encoded_len_exact() {
+                    assert_eq!(exact, expected.len());
+                }
+                let (decoded, used) =
+                    norito::core::decode_field_canonical::<Observation>(&expected).unwrap();
+                assert_eq!(decoded, observation);
+                assert_eq!(used, expected.len());
+                expected.pop();
+                assert!(norito::core::decode_field_canonical::<Observation>(&expected).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn repeated_unchecked_authority_observation_is_idempotent() {
         let owner = completed_by(0xA0);
         let mut completion = StoredCompletionDeliveryV1::default();
@@ -8460,7 +8546,7 @@ mod tests {
             .invalidate_stale_completion_authority(
                 job_id,
                 Some(&completion_owner),
-                &ProviderIngestCompletionAuthorityObservationV1::Active(fixture_authority(
+                &ProviderIngestCompletionAuthorityObservationV1::active(fixture_authority(
                     &completion_owner,
                     signer_policy(1),
                 )),
@@ -9819,7 +9905,7 @@ mod tests {
                 .invalidate_stale_completion_authority(
                     job_id,
                     Some(&owner),
-                    &ProviderIngestCompletionAuthorityObservationV1::Active(fixture_authority(
+                    &ProviderIngestCompletionAuthorityObservationV1::active(fixture_authority(
                         &owner,
                         signer_policy(1),
                     )),
@@ -9837,7 +9923,7 @@ mod tests {
                 Some(StoredFinalizedCompletionAuthorityObservationV1 {
                     cursor: cursor(9),
                     provider_owner: Some(owner.clone()),
-                    completion_authority: ProviderIngestCompletionAuthorityObservationV1::Active(
+                    completion_authority: ProviderIngestCompletionAuthorityObservationV1::active(
                         fixture_authority(&owner, signer_policy(1))
                     ),
                 })
@@ -9899,7 +9985,7 @@ mod tests {
                     .invalidate_stale_completion_authority(
                         job_id,
                         Some(&owner),
-                        &ProviderIngestCompletionAuthorityObservationV1::Active(fixture_authority(
+                        &ProviderIngestCompletionAuthorityObservationV1::active(fixture_authority(
                             &owner,
                             signer_policy(1)
                         )),
@@ -9913,7 +9999,7 @@ mod tests {
             let changed_policy = if index == 0 {
                 ProviderIngestCompletionAuthorityObservationV1::Missing
             } else {
-                ProviderIngestCompletionAuthorityObservationV1::Active(fixture_authority(
+                ProviderIngestCompletionAuthorityObservationV1::active(fixture_authority(
                     &owner,
                     signer_policy(2),
                 ))
@@ -9993,6 +10079,7 @@ mod tests {
                         assert!(retained.authority_successor_required);
                     }
                     ProviderIngestCompletionAuthorityObservationV1::Active(policy) => {
+                        let policy = policy.0.as_ref();
                         assert_eq!(retained.authority_floor.as_ref(), Some(policy));
                         assert!(!retained.authority_successor_required);
                     }
@@ -10249,7 +10336,7 @@ mod tests {
             outbox.invalidate_stale_completion_authority(
                 job_id,
                 Some(&owner),
-                &ProviderIngestCompletionAuthorityObservationV1::Active(fixture_authority(
+                &ProviderIngestCompletionAuthorityObservationV1::active(fixture_authority(
                     &owner,
                     signer_policy(1)
                 )),
@@ -10958,7 +11045,7 @@ mod tests {
             observe_finalized_completion_authority(
                 &mut observation,
                 Some(&original.provider_owner),
-                &ProviderIngestCompletionAuthorityObservationV1::Active(changed.clone()),
+                &ProviderIngestCompletionAuthorityObservationV1::active(changed.clone()),
                 cursor(8)
             ),
             Err(ProviderIngestOutboxError::FinalizedAuthorityConflict)
@@ -11015,7 +11102,7 @@ mod tests {
                 .invalidate_stale_completion_authority(
                     job,
                     Some(&original.provider_owner),
-                    &ProviderIngestCompletionAuthorityObservationV1::Active(rotated.clone()),
+                    &ProviderIngestCompletionAuthorityObservationV1::active(rotated.clone()),
                     104,
                     cursor(9)
                 )

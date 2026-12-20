@@ -325,6 +325,133 @@ fn opaque_finality_response_keeps_original_deadline_before_native_decode() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn account_context_capacity_retry_preserves_cut_within_one_deadline() {
+    use std::time::Instant;
+
+    use crate::client::{
+        evidence_http_tests::assert_single_accept_header,
+        tests::assert_canonical_account_signed_request,
+    };
+
+    let client = client_with_base_url("http://context.invalid/provider/".parse().unwrap());
+    let context = context_fixture(client.network_id(), client.account());
+    let selectors = PrivateSettlementContextRequestV1 {
+        pools: vec![PrivateSettlementPoolKeyV1 {
+            route: context.pool.pool.route,
+            pool_id: context.pool.pool.pool_id,
+        }],
+    };
+    let proof = PrivateSettlementContextsProofV1 {
+        contexts: vec![context],
+    };
+    let success = http::Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", APPLICATION_NORITO)
+        .body(norito::encode_canonical(&proof).unwrap())
+        .unwrap();
+    let budget = Duration::from_secs(10);
+    for (status, retry_after, attempts) in [
+        (StatusCode::TOO_MANY_REQUESTS, 1, 2),
+        (StatusCode::TOO_MANY_REQUESTS, 11, 1),
+        (StatusCode::SERVICE_UNAVAILABLE, 1, 2),
+        (StatusCode::SERVICE_UNAVAILABLE, 11, 1),
+    ] {
+        let refusal = if status == StatusCode::SERVICE_UNAVAILABLE {
+            ErrorEnvelope::new(
+                "private_settlement_context_unavailable",
+                "The exact current certified private-settlement context is unavailable.",
+            )
+        } else {
+            ErrorEnvelope::new(
+                "query_validation_failed",
+                iroha_data_model::query::error::QueryExecutionFail::CapacityLimit.to_string(),
+            )
+        };
+        let refusal = refusal.with_details(iroha_torii_shared::ErrorDetails {
+            retry_after_seconds: Some(retry_after),
+            ..Default::default()
+        });
+        let mut builder = http::Response::builder().status(status);
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            builder = builder.header("x-iroha-reject-code", refusal.code());
+        }
+        let refusal = builder
+            .header("content-type", APPLICATION_NORITO)
+            .header("retry-after", retry_after.to_string())
+            .body(norito::encode_canonical(&refusal).unwrap())
+            .unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&requests);
+        let success = success.clone();
+        let transport = DefaultHttpTransport::mock(Arc::new(move |request| {
+            let mut seen = observed.lock().unwrap();
+            seen.push((Instant::now(), request));
+            match seen.len() {
+                1 => Ok(refusal.clone()),
+                2 => Ok(success.clone()),
+                _ => panic!("unexpected extra context request"),
+            }
+        }));
+        let client = client
+            .clone()
+            .with_test_http_transport(transport)
+            .with_request_deadline(Instant::now() + budget);
+        mark_data_model_compatible(&client);
+        let result = client
+            .account_client()
+            .unwrap()
+            .get_private_settlement_context_async(NonZeroU64::new(2).unwrap(), selectors.clone())
+            .await;
+        let seen = requests.lock().unwrap();
+        assert_eq!(seen.len(), attempts);
+        for (_, request) in seen.iter() {
+            assert_eq!(request.method, http::Method::POST);
+            assert_eq!(
+                request.url.as_str(),
+                "http://context.invalid/provider/v1/nexus/private-settlements/context/2"
+            );
+            assert_eq!(request.body, norito::encode_canonical(&selectors).unwrap());
+            assert_eq!(
+                request.max_response_bytes,
+                iroha_data_model::sumeragi_finality::MAX_WORLD_STATE_SNAPSHOT_BYTES_V1
+            );
+            assert!(request.timeout.is_some_and(|t| !t.is_zero() && t <= budget));
+            assert_single_accept_header(request, APPLICATION_NORITO);
+            assert_canonical_account_signed_request(&client, request);
+        }
+        if attempts == 2 {
+            assert_eq!(result.unwrap(), proof);
+            assert!(seen[1].0.duration_since(seen[0].0) >= Duration::from_secs(retry_after));
+            assert!(seen[1].1.timeout < seen[0].1.timeout);
+            let nonce = |index: usize| {
+                seen[index]
+                    .1
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(HEADER_NONCE))
+                    .unwrap()
+                    .1
+                    .clone()
+            };
+            assert_ne!(nonce(0), nonce(1));
+        } else if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("private_settlement_context_unavailable")
+            );
+        } else {
+            assert!(
+                result.unwrap_err().to_string().contains(
+                    "activation evidence deadline cannot accommodate HTTP 429 Retry-After"
+                )
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn account_context_policy_refusal_precedes_generic_429_retry() {
     let client = client_with_base_url(crate::client::evidence_http_tests::base_url());
@@ -360,4 +487,90 @@ async fn account_context_policy_refusal_precedes_generic_429_retry() {
         .unwrap_err();
     assert_eq!(error.downcast_ref(), Some(&refusal));
     assert_eq!(transport.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn context_unavailable_requires_one_consistent_delay_and_shares_the_admission_budget() {
+    use private_settlement::admission::AdmissionBudget;
+    use std::time::Instant;
+
+    const CODE: &str = "private_settlement_context_unavailable";
+    let client = client_with_base_url(crate::client::evidence_http_tests::base_url())
+        .with_request_deadline(Instant::now() + Duration::from_secs(30));
+    let response = |code: &'static str, seconds: u64| {
+        http::Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header("content-type", APPLICATION_NORITO)
+            .header("x-iroha-reject-code", code)
+            .header("retry-after", "1")
+            .body(
+                norito::encode_canonical(&ErrorEnvelope::new(code, "unavailable").with_details(
+                    iroha_torii_shared::ErrorDetails {
+                        retry_after_seconds: Some(seconds),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+    };
+    let exact = response(CODE, 1);
+    let mut budget = AdmissionBudget::new(&client).unwrap();
+    let mut invalid = vec![response(CODE, 2), response("other", 1)];
+    for name in ["retry-after", "content-type", "x-iroha-reject-code"] {
+        let mut missing = exact.clone();
+        missing.headers_mut().remove(name);
+        invalid.push(missing);
+        let mut duplicate = exact.clone();
+        duplicate
+            .headers_mut()
+            .append(name, exact.headers()[name].clone());
+        invalid.push(duplicate);
+    }
+    for delay in ["0", "6", "soon"] {
+        let mut bad = response(CODE, delay.parse().unwrap_or(1));
+        bad.headers_mut()
+            .insert("retry-after", delay.parse().unwrap());
+        invalid.push(bad);
+    }
+    let mut conflict = exact.clone();
+    *conflict.status_mut() = StatusCode::CONFLICT;
+    invalid.push(conflict);
+    let mut mismatch = exact.clone();
+    mismatch
+        .headers_mut()
+        .insert("x-iroha-reject-code", "other".parse().unwrap());
+    invalid.push(mismatch);
+    let mut corrupt = exact.clone();
+    corrupt.body_mut().clear();
+    invalid.push(corrupt);
+    let mut unrelated = exact.clone();
+    *unrelated.body_mut() = norito::encode_canonical(
+        &ErrorEnvelope::new(CODE, "unavailable").with_details(iroha_torii_shared::ErrorDetails {
+            retry_after_seconds: Some(1),
+            reject_code: Some("other".into()),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    invalid.push(unrelated);
+    for bad in invalid {
+        assert_eq!(budget.context_delay(&bad), None);
+    }
+    // A 503 from this read route cannot make a state-changing request retryable.
+    assert_eq!(budget.delay(&exact).unwrap(), None);
+    let one = Some(Duration::from_secs(1));
+    assert_eq!(budget.context_delay(&exact), one);
+    assert_eq!(
+        budget
+            .delay(&response("private_settlement_overloaded", 1))
+            .unwrap(),
+        one
+    );
+    assert_eq!(budget.context_delay(&exact), None);
+    let mut expired = AdmissionBudget::new(&client).unwrap();
+    expired.deadline = Some(Instant::now() + Duration::from_millis(500));
+    assert_eq!(expired.context_delay(&exact), None);
+    expired.deadline = None;
+    assert_eq!(expired.context_delay(&exact), None);
 }

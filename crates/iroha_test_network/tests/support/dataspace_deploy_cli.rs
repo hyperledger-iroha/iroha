@@ -1,5 +1,6 @@
 //! Clean-client deployment uses the shipping CLI, three durable transactions and four peers.
 //! Fixture-owned genesis/configuration establish trust before any proof response is read.
+use super::production_beacon_bootstrap::epoch_retention::{CADENCE_MS, PULSE_PARENT};
 use super::*;
 use iroha_config::base::read::ConfigReader;
 use iroha_core::release_identity::BuildIdentity;
@@ -27,8 +28,46 @@ use std::{
 };
 
 const CHAIN: &str = "fc56984b-2be7-431d-840e-21514d1883f0";
-const OPERATION: &str = "clean-client-dpn";
-const CADENCE: Duration = Duration::from_secs(2);
+// The generated Taira baseline already contains DPN. The paid deployment
+// must create a new data space and extend the authenticated lane namespace.
+pub(super) const DEPLOYMENT_ALIAS: &str = "testpay";
+// Independently compute the single journal identity from canonical binary
+// account and network identity, never the CLI's returned path.
+pub(super) fn operation_id(network: iroha_data_model::NetworkId, owner: &AccountId) -> String {
+    hex(&iroha_crypto::sha256(
+        (
+            "iroha:dataspace-operation:v1",
+            network,
+            owner.clone(),
+            DEPLOYMENT_ALIAS.to_owned(),
+        )
+            .encode(),
+    ))
+}
+
+#[test]
+fn journal_identity_is_bound_to_both_owner_and_genesis() {
+    use iroha_crypto::{Algorithm, KeyPair};
+    let owner = |seed| {
+        AccountId::new(
+            KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        )
+    };
+    let network = |seed: u8| {
+        iroha_data_model::NetworkId::from_genesis_hash(HashOf::from_untyped_unchecked(Hash::new([
+            seed,
+        ])))
+    };
+    let id = operation_id(network(1), &owner(2));
+    assert_eq!(id.len(), 64);
+    assert_eq!(unhex(&id).unwrap().len(), 32);
+    assert_ne!(id, operation_id(network(1), &owner(3)));
+    assert_ne!(id, operation_id(network(4), &owner(2)));
+}
+
+const CADENCE: Duration = Duration::from_millis(CADENCE_MS);
 const PHASES: [&str; 3] = ["catalog", "bootstrap", "aliases"];
 
 fn hex(bytes: &[u8]) -> String {
@@ -83,7 +122,16 @@ struct TrustPeer {
 }
 
 #[derive(JsonSerialize)]
+struct ParentTls {
+    origin: String,
+    root_der_hex: String,
+}
+
+#[derive(JsonSerialize)]
 struct Trust {
+    parent_tls: ParentTls,
+    chain: iroha_model_base::chain::ChainId,
+    account_chain_discriminant: u16,
     genesis_public_key: PublicKey,
     genesis_signed_wire_hex: String,
     peers: Vec<TrustPeer>,
@@ -95,6 +143,9 @@ pub(super) struct PaidDeploymentFixture<'a> {
     /// Exact immutable harness identity admitted before the shared custody ceremony.
     pub build_identity: BuildIdentity,
     pub config: &'a Path,
+    pub owner_key: &'a Path,
+    pub parent_origin: &'a str,
+    pub parent_root_der: &'a [u8],
     pub operator: &'a Path,
     pub root: &'a Path,
     pub genesis_wire: &'a [u8],
@@ -137,10 +188,32 @@ fn fixture_trust(
             .map_err(|error| eyre!("decode native fixture configuration: {error:?}"))?
             .parse()
             .map_err(|error| eyre!("validate native fixture configuration: {error:?}"))?;
+        if peers.is_empty() {
+            let https = config
+                .torii
+                .transport
+                .https
+                .as_ref()
+                .ok_or_else(|| eyre!("first validator omitted its parent HTTPS listener"))?;
+            ensure!(
+                fixture.parent_origin == format!("https://{}/", https.address.value())
+                    && !fixture.parent_root_der.is_empty(),
+                "explicit parent must match the native HTTPS listener"
+            );
+        }
         let catalog = config.nexus.configured_lane_catalog.clone();
         ensure!(
-            catalog.lanes().iter().all(|lane| lane.alias != "dpn"),
-            "fixture DPN lane must be absent before deployment"
+            catalog
+                .lanes()
+                .iter()
+                .all(|lane| lane.alias != DEPLOYMENT_ALIAS)
+                && config
+                    .nexus
+                    .configured_dataspace_catalog
+                    .entries()
+                    .iter()
+                    .all(|space| space.alias != DEPLOYMENT_ALIAS),
+            "fixture lane must be absent before deployment"
         );
         if let Some(expected) = &baseline {
             ensure!(
@@ -187,6 +260,12 @@ fn fixture_trust(
     )?;
     Ok((
         Trust {
+            parent_tls: ParentTls {
+                origin: fixture.parent_origin.to_owned(),
+                root_der_hex: hex(fixture.parent_root_der),
+            },
+            chain: owner.chain.clone(),
+            account_chain_discriminant: owner.account_chain_discriminant,
             genesis_public_key: fixture.genesis_public_key.clone(),
             genesis_signed_wire_hex: hex(fixture.genesis_wire),
             peers,
@@ -276,18 +355,18 @@ fn assert_generated_lane_manifest(
     let descriptor: NativeLaneManifestV1 = json::from_str(runtime.manifest.get())?;
     ensure!(
         runtime.lane_id == expected_lane
-            && descriptor.lane.as_deref() == Some("dpn")
+            && descriptor.lane.as_deref() == Some(DEPLOYMENT_ALIAS)
             && descriptor.version == Some(NativeLaneManifestV1::VERSION)
             && descriptor.quorum == Some(3)
             && descriptor.governance.is_none()
             && descriptor.protected_namespaces.is_none()
             && descriptor.hooks.is_none()
             && descriptor.privacy_commitments.is_none(),
-        "native init changed the requested DPN lane manifest policy"
+        "native plan changed the requested lane manifest policy"
     );
     let bindings = descriptor
         .validators
-        .ok_or_else(|| eyre!("native init omitted validator bindings"))?;
+        .ok_or_else(|| eyre!("native plan omitted validator bindings"))?;
     let expected = trust
         .peers
         .iter()
@@ -298,7 +377,7 @@ fn assert_generated_lane_manifest(
             && expected.len() == 4
             && authorities.len() == 4
             && bindings.len() == 4,
-        "native init must retain all four independently selected validator bindings"
+        "native plan must retain all four independently selected validator bindings"
     );
     let mut observed = BTreeSet::new();
     for binding in bindings {
@@ -309,17 +388,17 @@ fn assert_generated_lane_manifest(
         let peer: PeerId = literal.parse()?;
         let authority = authorities
             .get(&peer)
-            .ok_or_else(|| eyre!("native init substituted a peer outside signed genesis"))?;
+            .ok_or_else(|| eyre!("native plan substituted a peer outside signed genesis"))?;
         let endpoint = expected
             .get(&peer)
-            .ok_or_else(|| eyre!("native init selected a peer outside its trust profile"))?;
+            .ok_or_else(|| eyre!("native plan selected a peer outside its trust profile"))?;
         ensure!(
             peer.to_string() == literal
                 && observed.insert(peer)
                 && binding.validator.as_deref()
                     == Some(authority.to_i105_for_discriminant(369)?.as_str())
                 && binding.torii_url.as_deref() == Some(endpoint.as_str()),
-            "native init changed or duplicated the signed authority/peer/endpoint binding"
+            "native plan changed or duplicated the signed authority/peer/endpoint binding"
         );
     }
     Ok(runtime)
@@ -375,34 +454,82 @@ fn public_phase_summary(report: Option<&Value>) -> Vec<Value> {
 
 struct Cli {
     binary: ResolvedProgram,
-    config: PathBuf,
+    definition: PathBuf,
+    trust: PathBuf,
+    state: PathBuf,
     operator: PathBuf,
+    catalog_ttl_ms: u64,
+}
+
+// The clean CLI constructs its own client from the definition. It never
+// reads the fixture's owner TOML. Forward its signed lifetime only on apply.
+fn deployment_time_args(operation: &str, timeout_ms: u64, catalog_ttl_ms: u64) -> Vec<String> {
+    let mut args = vec!["--timeout-ms".into(), timeout_ms.to_string()];
+    if operation == "apply" {
+        args.extend(["--catalog-ttl-ms".into(), catalog_ttl_ms.to_string()]);
+    }
+    args
+}
+
+#[test]
+fn deployment_time_args_separate_signed_catalog_lifetime_and_observation_deadline() {
+    for operation in ["plan", "status"] {
+        assert_eq!(
+            deployment_time_args(operation, 15_000, 540_000),
+            ["--timeout-ms", "15000"]
+        );
+    }
+    for timeout in [15_000, 142_931] {
+        assert_eq!(
+            deployment_time_args("apply", timeout, 540_000),
+            [
+                "--timeout-ms",
+                &timeout.to_string(),
+                "--catalog-ttl-ms",
+                "540000"
+            ]
+        );
+    }
 }
 
 impl Cli {
-    async fn run(&self, arguments: &[&str], deadline: Instant) -> Result<Value> {
+    fn command(
+        &self,
+        operation: &str,
+        timeout_ms: u64,
+    ) -> Result<iroha_test_network::ResolvedCommand> {
+        let mut command = self.binary.command()?;
+        command
+            .env_clear()
+            .args(["--machine", "--operator-private-key-file"])
+            .arg(&self.operator)
+            .args(["dataspace", operation])
+            .arg(&self.definition)
+            .arg("--trust")
+            .arg(&self.trust)
+            .arg("--state")
+            .arg(&self.state)
+            .args(deployment_time_args(
+                operation,
+                timeout_ms,
+                self.catalog_ttl_ms,
+            ))
+            .stdout(iroha_fs::ProcessStdio::piped())
+            .stderr(iroha_fs::ProcessStdio::inherit())
+            .kill_on_drop(true);
+        Ok(command)
+    }
+
+    async fn run(&self, operation: &str, deadline: Instant) -> Result<Value> {
         let started = Instant::now();
-        let operation = arguments.first().copied().unwrap_or("unknown");
         eprintln!(
             "clean-client CLI {operation}: start, remaining {}ms",
             deadline.saturating_duration_since(started).as_millis()
         );
-        let mut command = self.binary.command()?;
-        command
-            .env_clear()
-            .args(["--machine", "--config"])
-            .arg(&self.config)
-            .arg("--operator-private-key-file")
-            .arg(&self.operator)
-            .args(["taira", "dataspace-deploy"])
-            .args(arguments)
-            .stdout(iroha_fs::ProcessStdio::piped())
-            .stderr(iroha_fs::ProcessStdio::inherit())
-            .kill_on_drop(true);
-        if matches!(arguments.first(), Some(&"apply" | &"status")) {
-            let remaining_ms = remaining_cli_budget_ms(deadline, Instant::now())?;
-            command.args(["--timeout-ms", &remaining_ms.to_string()]);
-        }
+        let command = self.command(
+            operation,
+            remaining_cli_budget_ms(deadline, Instant::now())?,
+        )?;
         let child = command
             .spawn_async()
             .wrap_err("failed to start native deployment CLI")?;
@@ -456,6 +583,62 @@ fn remaining_cli_budget_keeps_original_deadline_and_never_rounds_up() {
     assert!(remaining_cli_budget_ms(deadline, deadline + Duration::from_secs(1)).is_err());
 }
 
+// Two sequential cold starts protect the only live ingress. The CLI retains
+// one active budget, including retries. The signed lifetime covers all three
+// intervals and is fixed before obtaining a quote or signing the first bytes.
+const PROVIDER_ACTIVATION: Duration = FUNCTIONAL_FINALITY_TIMEOUT.saturating_mul(2);
+pub(super) const OWNER_TRANSACTION_TTL: Duration =
+    PROVIDER_ACTIVATION.saturating_add(FUNCTIONAL_FINALITY_TIMEOUT);
+
+fn resume_cli_deadline(deadline: Instant, paused: Instant, resumed: Instant) -> Result<Instant> {
+    ensure!(
+        resumed >= paused && resumed - paused < PROVIDER_ACTIVATION,
+        "invalid provider activation interval"
+    );
+    let ms = remaining_cli_budget_ms(deadline, paused)?;
+    Ok(resumed + Duration::from_millis(ms))
+}
+
+#[test]
+fn activation_preserves_only_unused_cli_time_and_its_own_bound() -> Result<()> {
+    let start = Instant::now();
+    let deadline = start + FUNCTIONAL_FINALITY_TIMEOUT;
+    let paused = start + Duration::from_micros(28_884_001);
+    let resumed = paused + Duration::from_millis(205_378);
+    let after = resume_cli_deadline(deadline, paused, resumed)?;
+    assert_eq!(remaining_cli_budget_ms(after, resumed)?, 151_115);
+    assert!(remaining_cli_budget_ms(after, resumed + Duration::from_millis(151_115)).is_err());
+    assert!(resume_cli_deadline(deadline, deadline, deadline).is_err());
+    assert!(resume_cli_deadline(deadline, paused, start).is_err());
+    assert!(resume_cli_deadline(deadline, paused, paused + PROVIDER_ACTIVATION).is_err());
+    Ok(())
+}
+
+// The three-cadence idle proof starts after every CLI operation. Give the
+// final read only the unused budget, with scheduler delay charged against it.
+fn idle_observation_window(deadline: Instant, start: Instant) -> Result<(Instant, Instant)> {
+    ensure!(
+        start < deadline,
+        "deployment deadline expired before idle proof"
+    );
+    let idle = CADENCE * 3;
+    Ok((start + idle, deadline + idle))
+}
+
+#[test]
+fn idle_proof_preserves_only_the_remaining_observation_budget() -> Result<()> {
+    let start = Instant::now();
+    let remaining = Duration::from_millis(50_724);
+    let deadline = start + remaining;
+    let (read_at, read_by) = idle_observation_window(deadline, start)?;
+    assert_eq!(read_at - start, CADENCE * 3);
+    assert!(read_at > deadline);
+    assert_eq!(read_by - read_at, remaining);
+    assert!(idle_observation_window(deadline, deadline).is_err());
+    assert!(idle_observation_window(deadline, read_at).is_err());
+    Ok(())
+}
+
 async fn drained(
     clients: &[iroha::client::Client],
     deadline: Instant,
@@ -490,7 +673,38 @@ fn retained_transactions(
     owner: &iroha::config::Config,
     plan: &Value,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
+    use iroha_data_model::{
+        asset::AssetDefinitionId,
+        transaction::{FeePaymentIntent, signed::FeeChargeKind},
+    };
+    use iroha_primitives::numeric::Quantity;
+
     let _profile = iroha_data_model::account::address::ChainDiscriminantGuard::enter(369);
+    let id = operation_id(owner.network_id, &owner.account);
+    let saved = fs::read(operation.join("plan.json"))?;
+    let definition_bytes = fs::read(operation.join("definition.json"))?;
+    let definition: Value = json::from_slice(&definition_bytes)?;
+    let manifest = field(plan, "manifest")?;
+    let spending = field(manifest, "spending")?;
+    let intent = text_field(plan, "intent_sha256")?;
+    ensure!(
+        operation.file_name() == Some(std::ffi::OsStr::new(&id))
+            && text_field(plan, "operation_id")? == id
+            && text_field(manifest, "operation_id")? == id
+            && text_field(&definition, "name")? == DEPLOYMENT_ALIAS
+            && field(&definition, "owner")? == field(manifest, "owner")?
+            && field(&definition, "network_id")? == field(manifest, "network_id")?
+            && field(&definition, "max_fee")? == field(spending, "max_fee")?
+            && &json::from_slice::<Value>(&saved)? == plan,
+        "retained definition and plan must match the original operation"
+    );
+    let max_fee: Quantity = json::from_value(field(spending, "max_fee")?.clone())?;
+    let asset: AssetDefinitionId =
+        json::from_value(field(spending, "asset_definition_id")?.clone())?;
+    // The one-year fixture acquires two names. Reserve rent once across all phases.
+    let price: Quantity = "0.5".parse()?;
+    let rent = price.checked_add(&price)?;
+    let mut liability = rent.clone();
     let transition: NexusCatalogTransitionV1 =
         json::from_value(field(plan, "catalog_transition")?.clone())?;
     let grant: AliasDataspaceBootstrapGrantV1 =
@@ -502,7 +716,8 @@ fn retained_transactions(
         let prepared: Value = json::from_slice(&bytes)?;
         ensure!(
             text_field(&prepared, "phase")? == phase
-                && text_field(&prepared, "operation_id")? == OPERATION,
+                && text_field(&prepared, "operation_id")? == id
+                && text_field(&prepared, "intent_sha256")? == intent,
             "retained phase identity differs"
         );
         let wire = unhex(text_field(&prepared, "signed_transaction_wire_hex")?)?;
@@ -514,6 +729,27 @@ fn retained_transactions(
                 && tx.network_id() == Some(&owner.network_id)
                 && hex(tx.hash().as_ref()) == text_field(&prepared, "transaction_hash")?,
             "retained transaction differs from the exact configured owner/network/wire"
+        );
+        let quote: iroha_torii_shared::FeeQuoteResponse =
+            json::from_value(field(&prepared, "fee_quote")?.clone())?;
+        quote
+            .validate_for_signed_payload(tx.payload())
+            .map_err(|error| eyre!(error))?;
+        ensure!(
+            matches!(&quote.intent, FeePaymentIntent::Authority(payer) if payer.gas_limit.is_none())
+                && !quote.components.is_empty(),
+            "deployment requires a signed authority fee quote for every phase"
+        );
+        for component in &quote.components {
+            ensure!(
+                component.kind == FeeChargeKind::Nexus && component.asset_definition_id == asset,
+                "deployment fee changed charge kind or asset"
+            );
+            liability = liability.checked_add(&component.max_amount)?;
+        }
+        ensure!(
+            liability <= max_fee,
+            "rent and signed fee limits exceed the operation cap"
         );
         let expected: Vec<InstructionBox> = match phase {
             "catalog" => vec![
@@ -535,7 +771,13 @@ fn retained_transactions(
                         && aliases.body.blockers.is_empty(),
                     "aliases must retain the exact two-resource native paid plan"
                 );
-                let price = "0.5".parse::<iroha_primitives::numeric::Quantity>()?;
+                ensure!(
+                    aliases.body.authority == owner.account
+                        && aliases.body.network_id == owner.network_id
+                        && matches!(aliases.body.totals_by_asset.as_slice(), [total]
+                            if total.payment_asset == asset && total.amount == rent),
+                    "paid alias plan changed its authority, network or total"
+                );
                 ensure!(
                     aliases
                         .body
@@ -546,7 +788,9 @@ fn retained_transactions(
                                 && resource
                                     .quote
                                     .as_ref()
-                                    .is_some_and(|quote| quote.exact_amount == price)
+                                    .is_some_and(|quote| quote.exact_amount == price
+                                        && quote.guard.max_amount == price
+                                        && quote.guard.expected_payment_asset == asset)
                         ),
                     "both aliases must be paid creates at the selected native price"
                 );
@@ -588,7 +832,7 @@ fn retained_transactions(
                     text_field(&value, "transaction_hash")? == hex(tx.hash().as_ref())
                         && field(&value, "accepted")?.as_bool() == Some(true)
                         && field(&value, "error")?.is_null(),
-                    "phase {phase} submission was not accepted exactly: {value:?}"
+                    "phase {phase} submission was not accepted exactly"
                 );
             }
             retained.insert(name, bytes);
@@ -611,7 +855,9 @@ fn retained_transactions(
             "each of the three phases must have exactly one prepared/claimed/submission record"
         );
     }
-    retained.insert("plan.json".into(), fs::read(operation.join("plan.json"))?);
+    // Fresh per-invocation finality receipts can differ. These inputs cannot.
+    retained.insert("definition.json".into(), definition_bytes);
+    retained.insert("plan.json".into(), saved);
     Ok(retained)
 }
 
@@ -632,11 +878,46 @@ fn assert_completed(report: &Value, operation: &Path, trust: &Trust) -> Result<(
         "invalid completion receipt path"
     );
     let completion: Value = json::from_slice(&fs::read(operation.join(receipt))?)?;
+    let verification = field(report, "verification")?;
+    let plan: Value = json::from_slice(&fs::read(operation.join("plan.json"))?)?;
+    let operation_id = text_field(&plan, "operation_id")?;
+    let intent = text_field(&plan, "intent_sha256")?;
+    let challenge: [u8; 32] = json::from_value(field(&completion, "challenge")?.clone())?;
+    ensure!(
+        receipt == format!("completion-{}.json", hex(&challenge))
+            && text_field(report, "operation_id")? == operation_id
+            && text_field(verification, "operation_id")? == operation_id
+            && text_field(&completion, "operation_id")? == operation_id
+            && text_field(verification, "intent_sha256")? == intent
+            && text_field(&completion, "intent_sha256")? == intent
+            && field(&completion, "network_id")? == field(verification, "network_id")?
+            && field(verification, "network_id")?
+                == field(field(&plan, "manifest")?, "network_id")?,
+        "completion was issued for a different operation or challenge"
+    );
+    let primary = field(verification, "transactions")?
+        .as_array()
+        .ok_or_else(|| eyre!("report transactions missing"))?;
+    ensure!(primary.len() == PHASES.len(), "incomplete phase report");
+    for (transaction, phase) in primary.iter().zip(PHASES) {
+        let prepared: Value =
+            json::from_slice(&fs::read(operation.join(format!("{phase}.prepared.json")))?)?;
+        let wire = unhex(text_field(&prepared, "signed_transaction_wire_hex")?)?;
+        ensure!(
+            text_field(transaction, "phase")? == phase
+                && text_field(transaction, "state")? == "applied_verification_pending"
+                && text_field(transaction, "transaction_hash")?
+                    == text_field(&prepared, "transaction_hash")?
+                && text_field(transaction, "signed_transaction_wire_sha256")?
+                    == hex(&iroha_crypto::sha256(&wire)),
+            "report differs from retained {phase} transaction"
+        );
+    }
     let peers = field(&completion, "peers")?
         .as_array()
         .ok_or_else(|| eyre!("completion peers missing"))?;
     ensure!(
-        peers.len() == 4,
+        peers.len() == 4 && trust.peers.len() == 4,
         "native completion must verify all four validators"
     );
     for (observed, expected) in peers.iter().zip(&trust.peers) {
@@ -652,10 +933,14 @@ fn assert_completed(report: &Value, operation: &Path, trust: &Trust) -> Result<(
             transactions.len() == 3,
             "every peer must authenticate all three phases"
         );
-        for (transaction, phase) in transactions.iter().zip(PHASES) {
+        for (transaction, expected) in transactions.iter().zip(primary) {
             ensure!(
-                text_field(transaction, "phase")? == phase
-                    && text_field(transaction, "state")? == "applied_verification_pending",
+                text_field(transaction, "phase")? == text_field(expected, "phase")?
+                    && text_field(transaction, "state")? == "applied_verification_pending"
+                    && text_field(transaction, "transaction_hash")?
+                        == text_field(expected, "transaction_hash")?
+                    && text_field(transaction, "signed_transaction_wire_sha256")?
+                        == text_field(expected, "signed_transaction_wire_sha256")?,
                 "one peer lacks an exact applied phase"
             );
         }
@@ -663,13 +948,12 @@ fn assert_completed(report: &Value, operation: &Path, trust: &Trust) -> Result<(
     Ok(())
 }
 
-pub(super) async fn run_paid_deployment<F, Fut>(
+pub(super) async fn run_paid_deployment<F>(
     fixture: PaidDeploymentFixture<'_>,
     activate_providers: F,
 ) -> Result<HashOf<TransactionEntrypoint>>
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
+    F: AsyncFnOnce(HashOf<SignedTransaction>, Instant) -> Result<()>,
 {
     use std::os::unix::fs::PermissionsExt as _;
     init_instruction_registry();
@@ -684,76 +968,96 @@ where
     // Extend the authenticated exclusive lane bound instead of filling a sparse
     // hole in the canonical Taira catalog, whose existing lanes end at lane 7.
     let expected_lane = LaneId::new(expected_catalog.lane_count().get());
-    let requested_lane = expected_lane.as_u32().to_string();
+    let id = operation_id(owner.network_id, &owner.account);
     let root = fixture.root;
     fs::create_dir(root)?;
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
     let journal = root.join("journal");
     fs::create_dir(&journal)?;
     fs::set_permissions(&journal, fs::Permissions::from_mode(0o700))?;
+    let operation = journal.join(&id);
+    ensure!(
+        owner.transaction_ttl == OWNER_TRANSACTION_TTL,
+        "deployment owner must cover the CLI budget and both provider starts"
+    );
     let cli = Cli {
+        catalog_ttl_ms: u64::try_from(owner.transaction_ttl.as_millis())?,
         binary: fixture.binary.clone(),
-        config: fixture.config.to_owned(),
+        definition: root.join("definition.toml"),
+        trust: root.join("trust.json"),
+        state: journal,
         operator: fixture.operator.to_owned(),
     };
     let startup = Instant::now() + Duration::from_secs(180);
-    let trust_path = root.join("trust.json");
-    write_private(&trust_path, &json::to_vec(&trust)?)?;
-    let bundle = root.join("intent");
-    let payment = iroha_config::parameters::defaults::nexus::fees::fee_asset_id();
+    write_private(&cli.trust, &json::to_vec(&trust)?)?;
+    let section = toml::Table::from_iter([
+        ("name".into(), toml::Value::String(DEPLOYMENT_ALIAS.into())),
+        (
+            "network".into(),
+            toml::Value::String(fixture.parent_origin.into()),
+        ),
+        (
+            "network_id".into(),
+            toml::Value::String(owner.network_id.to_string()),
+        ),
+        (
+            "owner_key".into(),
+            toml::Value::String(
+                fixture
+                    .owner_key
+                    .to_str()
+                    .ok_or_else(|| eyre!("owner key path is not UTF-8"))?
+                    .into(),
+            ),
+        ),
+        ("account_alias".into(), toml::Value::String("admin".into())),
+        ("lease_years".into(), toml::Value::Integer(1)),
+        ("max_fee".into(), toml::Value::String("100".into())),
+    ]);
+    let definition = toml::Table::from_iter([("dataspace".into(), toml::Value::Table(section))]);
+    write_private(&cli.definition, toml::to_string(&definition)?.as_bytes())?;
     let idle_before = drained(fixture.clients, startup).await?;
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let intent = cli
-        .run(
-            &[
-                "init",
-                "--dataspace",
-                "dpn",
-                "--lane-id",
-                &requested_lane,
-                "--lane-profile",
-                "restricted-full-replica",
-                "--account-alias",
-                "admin",
-                "--trust",
-                trust_path.to_str().unwrap(),
-                "--payment-asset",
-                &payment,
-                "--alias-create-maximum",
-                "0.5",
-                "--transaction-fee-maximum",
-                "100",
-                "--lease-years",
-                "1",
-                "--quote-lifetime-secs",
-                "3600",
-                "--operation-id",
-                OPERATION,
-                "--output-dir",
-                bundle.to_str().unwrap(),
-            ],
-            deadline,
-        )
-        .await?;
-    let generated_manifest =
-        assert_generated_lane_manifest(&intent, &trust, &authorities, expected_lane)?;
-    let deployment = bundle.join("deployment.json");
+    let deadline = Instant::now() + FUNCTIONAL_FINALITY_TIMEOUT;
+    let summary = cli.run("plan", deadline).await?;
+    use iroha_primitives::numeric::Quantity;
+    let genesis = iroha_genesis::decode_signed_genesis(fixture.genesis_wire)?;
+    let payment = iroha_genesis::signed_genesis_root_fee_policy(&genesis)?.fee_asset_id;
     ensure!(
-        json::from_slice::<Value>(&fs::read(&deployment)?)? == intent,
-        "native init retained a different deployment intent from its reported output"
+        text_field(&summary, "schema")? == "iroha.dataspace.plan.v1"
+            && text_field(&summary, "operation_id")? == id
+            && Path::new(text_field(&summary, "state_path")?) == operation
+            && json::from_value::<iroha_data_model::NetworkId>(
+                field(&summary, "network_id")?.clone()
+            )? == owner.network_id
+            && json::from_value::<AccountId>(field(&summary, "owner")?.clone())? == owner.account
+            && text_field(&summary, "dataspace")? == DEPLOYMENT_ALIAS
+            && text_field(&summary, "account_alias")? == format!("admin@{DEPLOYMENT_ALIAS}")
+            && text_field(&summary, "visibility")? == "restricted"
+            && field(&summary, "lane_id")?.as_u64() == Some(u64::from(expected_lane.as_u32()))
+            && json::from_value::<iroha_data_model::asset::AssetDefinitionId>(
+                field(&summary, "fee_asset")?.clone()
+            )? == payment
+            && json::from_value::<Quantity>(field(&summary, "exact_alias_rent")?.clone())?
+                == Quantity::one()
+            && json::from_value::<Quantity>(field(&summary, "max_fee")?.clone())?
+                == Quantity::from(100_u32)
+            && field(&summary, "deployment_complete")?.as_bool() == Some(false),
+        "native plan changed the selected deployment, owner, network, lane, journal or costs"
     );
-    let plan = cli
-        .run(
-            &[
-                "plan",
-                "--manifest",
-                deployment.to_str().unwrap(),
-                "--journal-dir",
-                journal.to_str().unwrap(),
-            ],
-            deadline,
-        )
-        .await?;
+    let plan: Value = json::from_slice(&fs::read(operation.join("plan.json"))?)?;
+    let manifest = field(&plan, "manifest")?;
+    ensure!(
+        text_field(&plan, "operation_id")? == id
+            && field(manifest, "owner")? == field(&summary, "owner")?
+            && field(manifest, "network_id")? == field(&summary, "network_id")?
+            && field(field(manifest, "spending")?, "asset_definition_id")?
+                == field(&summary, "fee_asset")?
+            && field(field(manifest, "spending")?, "max_fee")? == field(&summary, "max_fee")?
+            && field(manifest, "finality")? == &json::from_slice::<Value>(&json::to_vec(&trust)?)?,
+        "retained deployment changed the selected trust, owner, network or budget"
+    );
+    let generated_manifest =
+        assert_generated_lane_manifest(manifest, &trust, &authorities, expected_lane)?;
     let baseline: LaneLifecycleStatusV1 = json::from_value(field(&plan, "baseline")?.clone())?;
     ensure!(
         baseline.validate()? == expected_catalog
@@ -768,29 +1072,19 @@ where
     );
     ensure!(
         drained(fixture.clients, deadline).await? == idle_before,
-        "init/plan submitted a transaction"
+        "planning submitted a transaction"
     );
-    let operation = journal.join(OPERATION);
     // A real catalog operation reaches the first mandatory pulse while the installed
     // session has no local provider. Only this deliberate observation deadline is resumed;
     // malformed proof, rejection, or any other native error remains a test failure.
     ensure!(
-        idle_before.iter().all(|(height, _, _)| *height == 5),
-        "missing-provider test must start at certified install height 5"
+        idle_before
+            .iter()
+            .all(|(height, _, _)| *height == PULSE_PARENT),
+        "missing-provider test must start at the certified parent of the first pulse"
     );
-    let mut pending = cli.binary.command()?;
-    pending
-        .env_clear()
-        .args(["--machine", "--config"])
-        .arg(&cli.config)
-        .arg("--operator-private-key-file")
-        .arg(&cli.operator)
-        .args(["taira", "dataspace-deploy", "apply", "--journal-dir"])
-        .arg(&journal)
-        .args(["--operation-id", OPERATION, "--timeout-ms", "15000"])
-        .stdout(iroha_fs::ProcessStdio::piped())
-        .stderr(iroha_fs::ProcessStdio::piped())
-        .kill_on_drop(true);
+    let mut pending = cli.command("apply", 15_000)?;
+    pending.stderr(iroha_fs::ProcessStdio::piped());
     let output = timeout_at(
         (Instant::now() + Duration::from_secs(30)).min(deadline),
         pending.output_async(),
@@ -804,18 +1098,7 @@ where
                 .contains("dataspace deployment deadline elapsed during phase catalog observation"),
         "provider-unavailable catalog must fail only its bounded pending observation; see retained native stderr"
     );
-    let before_recovery = cli
-        .run(
-            &[
-                "status",
-                "--journal-dir",
-                journal.to_str().unwrap(),
-                "--operation-id",
-                OPERATION,
-            ],
-            deadline,
-        )
-        .await?;
+    let before_recovery = cli.run("status", deadline).await?;
     ensure!(
         text_field(&before_recovery, "state")? == "pending",
         "missing provider cannot complete or reject useful catalog work"
@@ -871,18 +1154,66 @@ where
             ),
         "missing-provider assertion requires the exact admitted transaction to remain locally pending"
     );
-    activate_providers().await?;
-    let report = cli
-        .run(
-            &[
-                "apply",
-                "--journal-dir",
-                journal.to_str().unwrap(),
-                "--operation-id",
-                OPERATION,
-            ],
-            deadline,
+    // The authenticated HTTPS origin is the first validator's second listener.
+    // Check the original signed hash again over its independently bound HTTP
+    // route. A cached Queued status requires present local queue membership.
+    let signed = SignedTransaction::decode_all_versioned(&unhex(text_field(
+        &prepared,
+        "signed_transaction_wire_hex",
+    )?)?)?;
+    ensure!(
+        signed.time_to_live() == Some(OWNER_TRANSACTION_TTL),
+        "original signed catalog lifetime {:?} differs from the configured {:?}",
+        signed.time_to_live(),
+        OWNER_TRANSACTION_TTL
+    );
+    let hash = signed.hash();
+    let expected = hex(hash.as_ref());
+    ensure!(
+        text_field(&prepared, "transaction_hash")? == expected,
+        "retained catalog changed the original transaction hash"
+    );
+    let ingress = fixture.clients[0].with_request_deadline(deadline.into_std());
+    let local = ingress
+        .fetch_transaction_status_response_local(hash)
+        .await?
+        .ok_or_else(|| eyre!("ingress lost the admitted catalog before activation"))?;
+    ensure!(
+        local.hash == expected
+            && local.scope == "local"
+            && (local.status.kind == "Queued"
+                || (local.status.kind == "Approved" && statuses[0].queue_size == 1)),
+        "missing exact pending catalog on the validator retained through activation"
+    );
+    let expiry = signed
+        .creation_time()
+        .checked_add(
+            signed
+                .time_to_live()
+                .ok_or_else(|| eyre!("catalog has no finite lifetime"))?,
         )
+        .ok_or_else(|| eyre!("catalog lifetime overflow"))?;
+    let remaining =
+        expiry.saturating_sub(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?);
+    ensure!(
+        !remaining.is_zero(),
+        "catalog expired before provider activation"
+    );
+    eprintln!(
+        "beacon activation: peer 0 retains exact pending catalog, signed lifetime remaining={}ms",
+        remaining.as_millis()
+    );
+    // The separately bounded provider restart contains no CLI deployment
+    // operation. Carry forward only the unused deployment budget, including
+    // all repeats. The original signed transaction continues to age.
+    let paused = Instant::now();
+    let recovery = paused + PROVIDER_ACTIVATION;
+    timeout_at(recovery, activate_providers(hash, recovery))
+        .await
+        .wrap_err("stock provider activation exceeded its fixed deadline")??;
+    let deadline = resume_cli_deadline(deadline, paused, Instant::now())?;
+    let report = cli
+        .run("apply", deadline)
         .await
         .wrap_err("single bounded native apply failed")?;
     assert_completed(&report, &operation, &trust)?;
@@ -894,18 +1225,7 @@ where
     let retained = retained_transactions(&operation, &owner, &plan)?;
     let idle_after = drained(fixture.clients, deadline).await?;
     for command in ["apply", "status", "apply", "status"] {
-        let report = cli
-            .run(
-                &[
-                    command,
-                    "--journal-dir",
-                    journal.to_str().unwrap(),
-                    "--operation-id",
-                    OPERATION,
-                ],
-                deadline,
-            )
-            .await?;
+        let report = cli.run(command, deadline).await?;
         assert_completed(&report, &operation, &trust)?;
         ensure!(
             retained_transactions(&operation, &owner, &plan)? == retained,
@@ -916,9 +1236,10 @@ where
             "repetition changed committed or rejected transaction counters"
         );
     }
-    sleep(CADENCE * 3).await;
+    let (read_at, read_by) = idle_observation_window(deadline, Instant::now())?;
+    tokio::time::sleep_until(read_at).await;
     ensure!(
-        drained(fixture.clients, deadline).await? == idle_after,
+        drained(fixture.clients, read_by).await? == idle_after,
         "drained idle chain produced work without a transaction"
     );
     eprintln!(
@@ -1047,6 +1368,12 @@ fn assert_generated_binding_controls(authorities: &BTreeMap<PeerId, AccountId>) 
     use iroha_crypto::{Algorithm, KeyPair};
     use iroha_data_model::nexus::NativeLaneValidatorBindingV1;
     let trust = Trust {
+        parent_tls: ParentTls {
+            origin: "https://127.0.0.1:8443/".into(),
+            root_der_hex: String::new(),
+        },
+        chain: CHAIN.parse().unwrap(),
+        account_chain_discriminant: 369,
         genesis_public_key: KeyPair::from_seed(vec![50; 32], Algorithm::Ed25519)
             .public_key()
             .clone(),
@@ -1063,8 +1390,9 @@ fn assert_generated_binding_controls(authorities: &BTreeMap<PeerId, AccountId>) 
             })
             .collect(),
     };
+    assert_receipt_controls(&trust).unwrap();
     let descriptor = NativeLaneManifestV1 {
-        lane: Some("dpn".into()),
+        lane: Some(DEPLOYMENT_ALIAS.into()),
         version: Some(NativeLaneManifestV1::VERSION),
         quorum: Some(3),
         validators: Some(
@@ -1109,7 +1437,7 @@ fn assert_generated_binding_controls(authorities: &BTreeMap<PeerId, AccountId>) 
         )
         .is_err()
     );
-    for mutation in 0..5 {
+    for mutation in 0..6 {
         let mut changed = descriptor.clone();
         let bindings = changed.validators.as_mut().unwrap();
         match mutation {
@@ -1120,6 +1448,7 @@ fn assert_generated_binding_controls(authorities: &BTreeMap<PeerId, AccountId>) 
                 bindings.pop();
             }
             4 => changed.quorum = Some(2),
+            5 => changed.lane = Some("dpn".into()),
             _ => unreachable!(),
         }
         assert!(
@@ -1132,6 +1461,82 @@ fn assert_generated_binding_controls(authorities: &BTreeMap<PeerId, AccountId>) 
             .is_err()
         );
     }
+}
+
+/// Check correlation only. The process test verifies the actual certified transactions.
+fn assert_receipt_controls(trust: &Trust) -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let operation = root.path();
+    let plan = norito::json!({
+        "operation_id": "example", "intent_sha256": "intent",
+        "manifest": {"network_id": "network"}
+    });
+    fs::write(operation.join("plan.json"), json::to_vec(&plan)?)?;
+    let mut transactions = Vec::new();
+    for (index, phase) in PHASES.into_iter().enumerate() {
+        let wire = phase.as_bytes();
+        let hash = index.to_string();
+        let prepared = norito::json!({
+            "transaction_hash": hash, "signed_transaction_wire_hex": (hex(wire))
+        });
+        fs::write(
+            operation.join(format!("{phase}.prepared.json")),
+            json::to_vec(&prepared)?,
+        )?;
+        transactions.push(norito::json!({
+            "phase": phase, "state": "applied_verification_pending", "transaction_hash": hash,
+            "signed_transaction_wire_sha256": (hex(&iroha_crypto::sha256(wire)))
+        }));
+    }
+    let peers = trust
+        .peers
+        .iter()
+        .map(|peer| {
+            norito::json!({
+                "peer_id": (peer.peer_id), "transactions": transactions
+            })
+        })
+        .collect::<Vec<_>>();
+    for challenge in [[1_u8; 32], [2_u8; 32]] {
+        let file = format!("completion-{}.json", hex(&challenge));
+        let path = operation.join(&file);
+        let completion = norito::json!({
+            "operation_id": "example", "intent_sha256": "intent", "network_id": "network",
+            "challenge": challenge, "peers": peers
+        });
+        let report = norito::json!({
+            "state": "completed", "deployment_complete": true, "verification_error": null,
+            "operation_id": "example", "completion_receipt": file,
+            "verification": {
+                "operation_id": "example", "intent_sha256": "intent", "network_id": "network",
+                "transactions": transactions
+            }
+        });
+        fs::write(&path, json::to_vec(&completion)?)?;
+        assert_completed(&report, operation, trust)?;
+        let mut changed = report.clone();
+        *changed
+            .pointer_mut("/verification/transactions/1/transaction_hash")
+            .unwrap() = norito::json!("other");
+        assert!(assert_completed(&changed, operation, trust).is_err());
+        let mut changed = completion.clone();
+        *changed.get_mut("challenge").unwrap() = norito::json!(([3_u8; 32]));
+        fs::write(&path, json::to_vec(&changed)?)?;
+        assert!(assert_completed(&report, operation, trust).is_err());
+        for pointer in [
+            "/network_id",
+            "/operation_id",
+            "/intent_sha256",
+            "/peers/0/transactions/0/transaction_hash",
+            "/peers/3/transactions/2/signed_transaction_wire_sha256",
+        ] {
+            let mut wrong = completion.clone();
+            *wrong.pointer_mut(pointer).unwrap() = norito::json!("other");
+            fs::write(&path, json::to_vec(&wrong)?)?;
+            assert!(assert_completed(&report, operation, trust).is_err());
+        }
+    }
+    Ok(())
 }
 
 #[test]

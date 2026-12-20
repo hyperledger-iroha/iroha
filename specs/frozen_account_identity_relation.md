@@ -21,23 +21,24 @@ and paid even after a match. No native get/contains/Ord, key parse, clone, sort,
 filtering predecessor iterator, allocating error conversion or scratch map occurs
 in the production relation.
 
-Each comparison admits both complete keys before Eq. UAID and opaque keys cost
-the existing Hash::LENGTH (32) per operand. AccountId controller geometry is shared
-with the domain relation through `borrowed_controller_work::prepay_account_id`:
-variant 1; Single tag 1 plus actual retained payload; Multisig version 1/threshold 2/
-count 8, all member advances, and each tag 1/payload/weight 2. The helper preserves
-exact existing domain charging order and the callback's original typed refusal.
-Malformed typed compact keys remain exact equality inputs without being granted
-validity or producing Ord's fallible key error allocation.
+Each comparison prepays both complete operands before equality. UAID and opaque
+identifiers cost `Hash::LENGTH` (32) per operand. The shared
+`borrowed_controller_work::prepay_account_id` charges `ACCOUNT_ID_LEN` (50) per
+account for every class. It reads no key, member list or controller record. A
+single-key commitment with an unassigned curve byte remains comparable without
+admitting a signing algorithm.
 
-One Single Ed25519 account with one UAID and one opaque costs 264 forward +134
-UAID reverse +200 opaque reverse per image, or 1196 over both images without undo.
-The explicit-plus-implicit fixture costs 1474; one two-member Ed25519 multisig
-costs 1796; one discarded compact controller costs 812. Two opaque members cost 2376,
-including the tail after a reverse match. Exact-1/exact tests bind these to actual
-physical scans. The named committed descriptor 1196 is a local reference only.
-Wider controllers, long vectors and quadratic cuts can defer for a larger admitted
-allowance. No controller/member/row/gas/codec/ledger validity limit is changed.
+For one account with one UAID and one opaque member, each image requires ten
+physical advances, three account comparisons and six identifier comparisons.
+The forward scan costs 296, the UAID reverse scan 166 and the opaque reverse
+scan 232. Without undo rows the two images cost 1388 for every account class.
+Adding one implicit account raises this to 1794. A single account with two
+opaque members costs 2632, including the tail after a reverse match.
+
+The committed capture allowance uses 1388 per permitted row. Tests exercise
+exact admission, refusal one unit below the boundary and capture with a
+one-row limit. Longer vectors and quadratic scans can require a larger local
+allowance. The work limit is local to capture and does not change ledger validity.
 
 Committed capture retains all three original readers. All three native identity
 Result probes are evaluated before applying any error propagation or boolean
@@ -56,10 +57,9 @@ Local work/pool/row/payload refusal leaves the same original block available for
 retry. Last snapshot owner refunds retained charges after final backing retirement.
 Later target publication cannot refresh any original; Replace keeps rewound images.
 
-This scoped adapter advances the closed 217-output catalog to 192 native callbacks,
-six completed checked outputs and 19 explicit missing adapters. These are encoder
-coverage counts only. It returns no complete State root, joint predecessor
-coherence, private disclosure, execution anchor, finality or release qualification.
+The frozen adapter checks `world.accounts`. It returns no complete State root,
+joint predecessor coherence, private disclosure, execution anchor, finality or
+release qualification.
 Existing paired schema-name/selection/serializer scratch funding remains open.
 TODO: join every remaining checked output, canonical cell/frontier and authenticated
 history with all original owners/modes/predecessors in the sole StatePublication

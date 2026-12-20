@@ -135,7 +135,7 @@ impl Core {
         }
     }
 
-    /// Vote retransmission (§6.11): the only re-send path for votes, at
+    /// Current-view vote retransmission (§6.11) at
     /// `t_vote + t_retx·(2^k − 1)` until the phase's QC is held.
     fn retransmit_tick(&mut self) {
         let t_retx = self.pm.t_retx(self.view);
@@ -241,6 +241,7 @@ impl Core {
             let to = self.members_except_me();
             self.broadcast(to, WireMessage::Timeout(Box::new(timeout)));
         }
+        self.replay_prepare();
         self.repush_proposal();
     }
 

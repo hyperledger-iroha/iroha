@@ -1,11 +1,52 @@
 # Original asset-balance relation
 
-Committed `CheckedAssets` and the scoped frozen `world.assets` adapter share one sealed `validate_original_assets`. It borrows the caller's actual balance, definition and domain owners, the four `(key, member) -> ()` membership indexes (definition, domain, holder and nonzero holder) and the per-definition asset count without acquiring fresh readers, reconstructing rows or repairing indexes. Definition membership Current/Predecessor comes first; no account group exists because the canonical `assets` account range owns that lookup. Each image then checks balances/references/domain/holders/nonzero, domain inverse, holder inverse and nonzero inverse. MissingMember/ForeignMember membership mismatches and missing-definition/restricted-domain/missing-domain sources retain their meanings; a count that disagrees with its definition rows is ForeignMember. Partition existence ignores scope; a zero partition cannot erase another nonzero partition. No account existence, definition-body embedded ID, quantity arithmetic, issuer/scope permission or confidential-policy predicate is added.
+Committed `CheckedAssets` and the scoped frozen `world.assets` adapter share one sealed `validate_original_assets`. It retains ten
+native sources. These include direct homes and registration incarnations, balances,
+definitions, domains, four membership indexes (definition, domain, holder and
+nonzero holder) and the per-definition asset count. Both images use the original
+rows without rebuilding or repairing indexes.
 
-Before inspection the balance-local work owner prepays each physical iterator advance, complete current×undo masking and every final undo Option, all full lookup/membership/partition tails, both Eq operands, policy/owning-domain tags and the existing quantity-zero metadata predicate. Definition geometry reuses the sole fixed16 helper; accounts reuse the original borrowed controller helper; domain bytes and Global/Dataspace asset tags follow actual retained fields. No native Ord/get/contains/range, normalization, parse, clone, sort or collection growth remains in the production relation. Typed Eq does not validate discarded malformed keys. This is source work, not physical backing or protocol gas.
+Definition membership comes first. The canonical `assets` account range supplies
+account lookup. Direct-home transitions and rows are checked before balance
+references. Restricted definitions require an owning domain or a direct home
+bound to their live incarnation. Each image also checks the domain, holder and
+nonzero holder inverses, followed by exact asset counts. A count inconsistent
+with its definition rows is ForeignMember. Partition existence ignores scope.
+A zero partition cannot erase another nonzero partition. The relation imposes no
+new account existence, definition-body embedded ID, quantity arithmetic,
+issuer permission or confidential-policy predicate.
 
-Independent one-row Global reference geometry is Account34, Definition16, Asset51 and Domain126. Per-image work is definition source136 + inverse136, references847, domain390, holder102, nonzero103 and count69, giving3566 across two images. Original simple fixtures are1570 without owning domain and2258 for balances/universal (8+9 bytes). The original conditional Restricted check inspects a first owning-domain Option and the unconditional source check inspects it again: a valid Restricted reference is3568, while a missing Restricted domain stops at the original first error. One additional absent Global undo row costs105 per predecessor balance visit, giving525/630 additional units over the original no-domain/domain fixtures (five/six visits). A masked Global current row with two absent Global/Dataspace7 preimages costs1+103+111+4=219. These local exact-minus-one controls and the3566 per-row capture reference do not change row limits or ledger validity; wider/dense histories may need more admitted local work.
+Each physical advance, predecessor mask, final undo tag and complete lookup,
+membership or partition scan is prepaid. Both comparison operands are funded
+before equality. Each definition ID costs 16 and each account commitment costs
+50 for every class. An unassigned curve byte remains comparable without
+resolving an algorithm. A Global asset ID adds one scope byte for a total of
+67. A data space scope adds another eight for 75. Domain labels use their
+retained lengths. Local work includes policy and owning-domain tags and the
+quantity-zero check. It does not determine allocation size or gas.
 
-All eight native currentness Results are materialized before propagating the original first refusal or Changed outcome. Committed paired encoding holds its actual Result through those probes, reader release and final State generation fence. The frozen adapter retains actual targets/equal Ordinary or Replace modes from the caller's frozen StateBlock and borrows the immutable original State allocation pool. Work refusal precedes leaf allocation; encoding refusal retains the same block/pool for retry. Later native publications do not refresh original rows. Paired roots/bytes and original charges remain live until the last output borrower drops. Executing, partial, foreign, mixed-mode and released originals refuse.
+The independent Global reference uses a 126-byte domain. Per image the
+definition group costs 168 in each direction, references 943, domain inverse
+422, holder inverse 134, nonzero inverse 135 and count 69. Both images cost
+`2 * (336 + 943 + 422 + 134 + 135 + 69) = 4078`. The Restricted fixture checks
+the domain option twice and costs 4080. The simpler fixtures cost 1954 without
+an owning domain and 2770 for `balances/universal` (8+9 bytes).
 
-This adds only the scoped balance output: the actual composed catalog is192 raw,10 checked and15 explicitly missing outputs out of217 after integration. TODO: remaining relations/cells/frontiers/authenticated history and joint originals must join sole StatePublication and durable Kura publication/recovery. Native reader/control, paired schema/serializer, restore/rebuild and complete State physical funding remain open. Scoped balance checks and component tests do not establish private/native proof, AXT, State completeness, settlement, consensus, hardware, network or release qualification.
+One additional absent Global undo row costs 137 per predecessor balance visit.
+Five and six visits add 685 and 822 respectively. A masked Global row with
+absent Global and data space 7 preimages costs `1 + 135 + 143 + 4 = 283`.
+Tests require admission at each boundary and refusal one unit below it.
+Denser histories and additional home rows can need a larger local allowance.
+
+All ten native currentness results are obtained before propagating the first
+refusal or change. Committed encoding retains its result through the probes,
+reader release and final State generation fence. Frozen capture requires the
+actual StateBlock targets, matching Ordinary or Replace modes and the original
+State allocation pool. Work refusal precedes leaf allocation. Encoding refusal
+retains the same block and pool for retry. Later publications cannot refresh
+the original rows. Output charges remain live through the last borrower.
+Executing, partial, foreign, mixed-mode and released sources refuse.
+
+The frozen adapter checks only the `world.assets` output.
+
+TODO: remaining relations/cells/frontiers/authenticated history and joint originals must join sole StatePublication and durable Kura publication/recovery. Native reader/control, paired schema/serializer, restore/rebuild and complete State physical funding remain open. Scoped balance checks and component tests do not establish private/native proof, AXT, State completeness, settlement, consensus, hardware, network or release qualification.

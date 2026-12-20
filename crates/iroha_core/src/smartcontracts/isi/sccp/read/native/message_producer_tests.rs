@@ -285,6 +285,8 @@ fn sign_paid_messages(
 
 #[inline(never)]
 fn with_messages(assert_original: fn(&CertifiedTestChain, [u8; 32], [u8; 32])) {
+    // Pin before genesis so retired fixture State generations cannot alter exact refunds.
+    let _fixture_epoch = crossbeam_epoch::pin();
     let chain = message_chain(false);
     let (first, second) = {
         let view = chain.state().view();
@@ -307,6 +309,7 @@ fn native_message_binds_real_odd_leaf_path_and_older_history_to_original_x() {
         assert!(native.certified_result().header().is_active());
         let request = chain.state().ivm_execution_budget();
         let occupied = request.reserved_bytes();
+        crate::unit_test_support::exercise_fixture_reclamation();
         for (id, expected_height, expected_count, index) in [(first, 2, 3, 2), (second, 3, 1, 0)] {
             let retained = message_proof(
                 &view,
@@ -393,8 +396,6 @@ fn native_message_binds_real_odd_leaf_path_and_older_history_to_original_x() {
 
 #[test]
 fn native_message_capacity_refusal_keeps_original_wait_and_same_receipt_retry() {
-    // Pin before genesis so retired fixture State generations cannot alter exact refunds.
-    let _fixture_epoch = crossbeam_epoch::pin();
     with_messages(|chain, id, _| {
         let stop = AtomicBool::new(false);
         let view = chain.state().view();
@@ -453,8 +454,6 @@ fn native_message_capacity_refusal_keeps_original_wait_and_same_receipt_retry() 
 
 #[test]
 fn native_message_missing_or_future_record_refuses_and_final_owner_unwind_refunds() {
-    // Pin before genesis so retired fixture State generations cannot alter exact refunds.
-    let _fixture_epoch = crossbeam_epoch::pin();
     with_messages(|chain, first, second| {
         let stop = AtomicBool::new(false);
         let view = chain.state().view();

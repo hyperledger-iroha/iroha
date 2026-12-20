@@ -2465,8 +2465,18 @@ retained anchor.
 
 The SDK checks the original sponsor, payload and certificate once for each
 leg in a promotion pass and encodes one Norito JSON body. Member requests
-and rehydration retries reuse those bytes. Each endpoint still has its own
-signed request and its response must name the expected bundle, leg and digest.
+and rehydration retries reuse those bytes. If a member needs provisional
+material again, the leg encodes its original availability request on first use
+and shares that immutable body across the challenged members of this pass.
+Each endpoint still has its own signed request. Its response must name the
+expected bundle, leg and digest, and its share must match its roster position.
+
+For each leg, the SDK validates and encodes one Prepare vote request and
+one Commit vote request per collection pass. Commit still checks the complete
+Prepare barrier, assigned committee and sponsor before the vote fan-out.
+Each member and transport retry gets a new signed request with its own nonce.
+Every vote is checked against the shared expected body and its roster slot.
+No shared request survives the pass.
 
 Finality catch-up can read one height ahead. Each HTTP read costs one unit
 of the caller's budget, including a speculative read discarded on failure.
@@ -3601,13 +3611,43 @@ the funds. Independent auditors receive the original durable availability certif
 read the promoted capsules and submit approvals to each governed committee. A wallet
 refusal ends the attempt. Independent peer observers read balances and pending receipts
 without delaying the next wallet step. Timing ends when the wallet returns the SDK-verified
-financial receipt. The harness then confirms every peer serves that exact receipt. The preparation clock includes authenticated context reads, proving and
+financial receipt. The harness then confirms every peer serves that exact receipt.
+During the existing signed RS16 postcheck, each authenticated native history
+must contain one successful Register followed by one successful Finalize for
+the bundle. The former must match the durable wallet transaction and entrypoint
+hashes. The latter must match the original SDK transaction, height and charge.
+The two network outputs must each debit the fixture sponsor under the signed
+Nexus fee schedule on the fixture's universal data space and lane zero.
+All peers must agree on the certified registration decision
+and both fee receipts. The independent balance and no-third-charge checks remain
+mandatory.
+
+The preparation clock includes authenticated context reads, proving and
 durable publication. Availability ends at observation of all promoted capsules.
 Auditor response spans the first capsule observation through the last approval.
 Committee verification spans the independent all-member proof reads. Prepare spans
 the wallet’s durable availability checkpoint through its durable Prepare certificates. The registration
 and Commit clocks use completion of the original journal steps. Concurrent leg
 intervals and committee observations can overlap.
+
+Both profiles require positive stage durations. The worker times the entire
+attempt and records `elapsed_ms` in whole milliseconds, rounding down. The
+end-to-end interval retains fractions and must be less than `elapsed_ms + 1`.
+The worker waits for both measurement acknowledgements. The adapter's interval
+from `ready_received_ns` through `resources_finished_ns` must fit within that
+same worker bound. End-to-end time must fit from `baseline_published_ns` through
+`finished_received_ns`, allowing eight binary64 units in the last place of the
+interval in milliseconds. The adapter records `begin_written_ns` after sending
+the start signal, so the timed call can already be running by then. Replay
+compares durations from each monotonic clock independently.
+
+The session validator subtracts the consecutive Prepare, registration, Commit
+and financial-finality durations from end-to-end time to recover the time to
+durable availability. That checkpoint must lie between completion of preparation
+and the last promotion observation. Both independent observer spans must fit
+between the checkpoint and the verified receipt. These bounds allow binary64
+rounding of the separately measured intervals (eight units in the last place
+of end-to-end time). They do not add overlapping observations.
 
 Benchmark execution uses one mandatory V1 terminal envelope. It binds the exact
 request ID, nonce, request-byte digest, commit and participant count before the

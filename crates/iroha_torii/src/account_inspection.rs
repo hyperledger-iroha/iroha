@@ -357,13 +357,10 @@ mod tests {
     fn world_with(controllers: &[&AccountController]) -> World {
         let mut world = World::with(
             [],
-            controllers
-                .iter()
-                .map(|controller| {
-                    let account = controller.account_id().unwrap();
-                    Account::new(account.clone()).build(&account)
-                })
-                .collect::<Vec<_>>(),
+            controllers.iter().map(|controller| {
+                let account = controller.account_id().unwrap();
+                Account::new(account.clone()).build(&account)
+            }),
             [],
         );
         world.record_account_controllers_for_tests(

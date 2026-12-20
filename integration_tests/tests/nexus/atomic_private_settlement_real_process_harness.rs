@@ -5,6 +5,9 @@ mod transport_evidence;
 #[path = "atomic_private_settlement_benchmark_one_call.rs"]
 mod benchmark_one_call;
 
+#[path = "atomic_private_settlement_registered_fees.rs"]
+mod registered_fees;
+
 #[path = "atomic_private_settlement_session.rs"]
 mod benchmark_session;
 
@@ -9998,16 +10001,16 @@ fn ensure_signed_rs16_finality_identity(
 
 /// Initial live ingress and canonical restart recovery are distinct observations.
 #[derive(Clone, Copy)]
-enum FinalityObservationV1 {
-    LiveTransport,
-    Restored(SignedRs16FinalityAnchorV1),
+enum FinalityObservationV1<'a> {
+    LiveTransport(Option<&'a registered_fees::Expected>),
+    Restored(&'a SignedRs16FinalityAnchorV1),
 }
 
-impl FinalityObservationV1 {
+impl FinalityObservationV1<'_> {
     fn prior_anchor(self) -> Option<SignedRs16FinalityAnchorV1> {
         match self {
-            Self::LiveTransport => None,
-            Self::Restored(anchor) => Some(anchor),
+            Self::LiveTransport(_) => None,
+            Self::Restored(anchor) => Some(*anchor),
         }
     }
 }
@@ -10020,9 +10023,12 @@ fn recovered_finality_requires_the_original_anchor_without_new_transport() {
             b"restored-context",
         ))),
     };
-    assert_eq!(FinalityObservationV1::LiveTransport.prior_anchor(), None);
     assert_eq!(
-        FinalityObservationV1::Restored(anchor).prior_anchor(),
+        FinalityObservationV1::LiveTransport(None).prior_anchor(),
+        None
+    );
+    assert_eq!(
+        FinalityObservationV1::Restored(&anchor).prior_anchor(),
         Some(anchor)
     );
 }
@@ -10032,12 +10038,13 @@ fn verify_signed_rs16_finality(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
     finalized_height: u64,
+    fees: Option<&registered_fees::Expected>,
 ) -> Result<SignedRs16FinalityObservationsV1> {
     Ok(collect_signed_rs16_finality(
         network,
         runtime,
         finalized_height,
-        FinalityObservationV1::LiveTransport,
+        FinalityObservationV1::LiveTransport(fees),
         None,
     )?
     .0)
@@ -10048,7 +10055,7 @@ fn collect_signed_rs16_finality(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
     finalized_height: u64,
-    observation: FinalityObservationV1,
+    observation: FinalityObservationV1<'_>,
     evidence: Option<(&Path, &str)>,
 ) -> Result<(SignedRs16FinalityObservationsV1, Vec<SmokeEvidenceFileV1>)> {
     let height = NonZeroU64::new(finalized_height)
@@ -10078,16 +10085,24 @@ fn collect_signed_rs16_finality(
             let proof = client
                 .client()
                 .get_sumeragi_finality_proof(height, root_scope)?;
-            let certified = authenticated_native_history(network, &client)?
+            let history = authenticated_native_history(network, &client)?;
+            let registration = match observation {
+                FinalityObservationV1::LiveTransport(Some(fees)) => {
+                    Some(fees.reconcile(&history, finalized_height)?)
+                }
+                _ => None,
+            };
+            let certified = history
                 .into_iter()
                 .find(|block| block.committed().height() == finalized_height)
                 .ok_or_else(|| eyre!("peer omitted the requested certified native height"))?;
-            Ok((proof, certified))
+            Ok((proof, certified, registration))
         })();
         (peer.id(), response)
     });
     let mut observations = 0_u64;
     let mut anchor = observation.prior_anchor();
+    let mut first_registration = None;
     let mut files = Vec::new();
     let mut failures = Vec::new();
     let snapshots = network.startup_snapshot();
@@ -10097,8 +10112,17 @@ fn collect_signed_rs16_finality(
     );
     for (peer_index, (peer_id, response)) in responses.into_iter().enumerate() {
         let validated = (|| -> Result<()> {
-            let (proof, certified) = response
+            let (proof, certified, registration) = response
                 .wrap_err_with(|| format!("verify native finality history from {peer_id}"))?;
+            if let Some(registration) = registration {
+                ensure!(
+                    first_registration
+                        .as_ref()
+                        .is_none_or(|first| first == &registration),
+                    "peer {peer_id} returned a different Register decision or charge"
+                );
+                first_registration = Some(registration);
+            }
             let owned_peer = &peers[peer_index];
             ensure!(
                 owned_peer.id() == peer_id
@@ -10144,7 +10168,7 @@ fn collect_signed_rs16_finality(
                 anchor,
                 observed_anchor,
             )?;
-            if matches!(observation, FinalityObservationV1::LiveTransport) {
+            if matches!(observation, FinalityObservationV1::LiveTransport(_)) {
                 let log_name =
                     evidence.map(|(_, prefix)| format!("{prefix}-transport-{peer_index:02}.log"));
                 let (transport, log) = verify_signed_rs16_transport(
@@ -12502,7 +12526,7 @@ fn run_fresh_route_fault_trial(
     observer.complete_phase()?;
     let continuous_observations = observer.finish(&after)?;
     let signed_rs16 =
-        verify_signed_rs16_finality(network, runtime, receipt.finalized_height)?.observations;
+        verify_signed_rs16_finality(network, runtime, receipt.finalized_height, None)?.observations;
     let (collection, trial_index) = match fault {
         FreshRouteFaultV1::Loss { trial_index, .. } => ("loss_trials", trial_index),
         FreshRouteFaultV1::Hold { trial_index, .. } => ("phase_cut_partitions", trial_index),
@@ -12931,33 +12955,42 @@ enum TransparentControlSnapshotState {
     Finalized,
 }
 
-fn classify_transparent_control_values(
-    observed: &[Quantity],
+// The signed request selects a bounded set of public buckets. The test peer
+// hashes the exact rows from one State view. Never assemble an in-flight
+// observation from separate reads that may straddle publication.
+fn transparent_control_commitment(
+    height: u64,
+    vector: &[TransparentControlBalanceExpectation],
+) -> Result<Hash> {
+    let rows = vector
+        .iter()
+        .map(|entry| (entry.asset_id.clone(), entry.amount.clone()))
+        .collect::<Vec<_>>();
+    SdkClient::private_settlement_test_network_transparent_balance_digest_v1(height, &rows)
+}
+
+fn classify_transparent_control_commitment(
+    height: u64,
+    commitment: Hash,
     initial: &[TransparentControlBalanceExpectation],
     finalized: &[TransparentControlBalanceExpectation],
 ) -> Result<TransparentControlSnapshotState> {
     ensure!(
-        observed.len() == initial.len()
+        height >= GENESIS_HEIGHT
             && initial.len() == finalized.len()
             && initial
                 .iter()
                 .zip(finalized)
-                .all(|(before, after)| { before.asset_id == after.asset_id }),
-        "transparent-control atomicity vectors are not aligned"
+                .all(|(before, after)| before.asset_id == after.asset_id),
+        "transparent-control atomicity vectors or publication height are invalid"
     );
-    let matches = |expected: &[TransparentControlBalanceExpectation]| {
-        observed
-            .iter()
-            .zip(expected)
-            .all(|(value, expectation)| *value == expectation.amount)
-    };
-    if matches(initial) {
+    if transparent_control_commitment(height, initial)? == commitment {
         Ok(TransparentControlSnapshotState::Initial)
-    } else if matches(finalized) {
+    } else if transparent_control_commitment(height, finalized)? == commitment {
         Ok(TransparentControlSnapshotState::Finalized)
     } else {
         Err(eyre!(
-            "transparent-control observer detected a mixed pre/post balance vector"
+            "transparent-control observer detected a mixed or unexpected balance vector"
         ))
     }
 }
@@ -12971,11 +13004,10 @@ fn observe_transparent_control_atomicity(
         .iter()
         .map(|row| row.asset_id.clone())
         .collect::<Vec<_>>();
-    let observed = coherent_control_balances(client, &ids)?
-        .into_iter()
-        .map(|row| row.amount)
-        .collect::<Vec<_>>();
-    classify_transparent_control_values(&observed, initial, finalized)
+    let (height, commitment) = client
+        .client()
+        .private_settlement_test_network_transparent_balance_commitment_v1(&ids)?;
+    classify_transparent_control_commitment(height, commitment, initial, finalized)
 }
 
 struct TransparentControlAtomicityObserver {
@@ -13450,6 +13482,38 @@ fn native_history_public_proofs_authenticate_exact_complete_prefix() {
             let tip = certified[1].committed();
             let mut source = [0; Hash::LENGTH];
             let tx = tip.block().external_transactions().next().unwrap();
+            // The matched carrier and rejected replay use this same authenticated
+            // prefix. Check inclusion independently of the typed result validation.
+            let genesis = chain.genesis();
+            let entrypoint_hash = tx.hash_as_entrypoint();
+            let block = tip.block();
+            let (output_index, _) = block.network_output_at(0).unwrap();
+            let output = block.execution_outputs()[output_index as usize].clone();
+            let mut record = iroha::data_model::query::CommittedTransaction {
+                block_hash: block.hash(),
+                entrypoint_hash,
+                entrypoint_proof: block.network_input_proof(0).unwrap(),
+                entrypoint: TransactionEntrypoint::External(tx.clone()),
+                output_hash: HashOf::new(&output),
+                output_proof: block.output_proof(output_index).unwrap(),
+                output,
+            };
+            assert_eq!(
+                canonical_carrier_header(genesis, &certified, entrypoint_hash).unwrap(),
+                Some(block.header())
+            );
+            assert!(matched_replay_included(genesis, &certified, &record).unwrap());
+            let pending = &certified[..1];
+            assert_eq!(
+                canonical_carrier_header(genesis, pending, entrypoint_hash).unwrap(),
+                None
+            );
+            assert!(!matched_replay_included(genesis, pending, &record).unwrap());
+            let duplicate = [certified[1].clone(), certified[1].clone()];
+            assert!(canonical_carrier_header(genesis, &duplicate, entrypoint_hash).is_err());
+            assert!(matched_replay_included(genesis, &duplicate, &record).is_err());
+            record.block_hash = certified[0].committed().block_hash();
+            assert!(matched_replay_included(genesis, &certified, &record).is_err());
             source.copy_from_slice(tx.hash().as_ref());
             let with_signers = |signers| {
                 let qc = chain.commit_qc(3, tip.core_hash(), tip.result(), signers);
@@ -13624,27 +13688,52 @@ fn wait_for_identical_settlement_finality(
     )))
 }
 
+// Cross-data-space iterable searches are unsupported. Include the signed
+// genesis checked by authenticated_native_history and every certified successor.
+fn matched_history_blocks<'a>(
+    genesis: &'a iroha::data_model::block::SignedBlock,
+    history: &'a [iroha_core::sumeragi::certified_chain::CertifiedBlock],
+) -> impl Iterator<Item = &'a iroha::data_model::block::SignedBlock> {
+    std::iter::once(genesis).chain(history.iter().map(|step| step.committed().block().as_ref()))
+}
+
 fn canonical_carrier_header(
-    client: &Client,
+    genesis: &iroha::data_model::block::SignedBlock,
+    history: &[iroha_core::sumeragi::certified_chain::CertifiedBlock],
     entrypoint_hash: HashOf<TransactionEntrypoint>,
 ) -> Result<Option<BlockHeader>> {
-    let matching = client
-        .client()
-        .query(FindBlocks)
-        .execute_all()?
-        .into_iter()
-        .filter(|block| {
-            block
-                .network_input_hashes()
-                .any(|observed| observed == entrypoint_hash)
-        })
-        .map(|block| block.header())
-        .collect::<Vec<_>>();
+    let mut matching = matched_history_blocks(genesis, history).filter(|block| {
+        block
+            .network_input_hashes()
+            .any(|observed| observed == entrypoint_hash)
+    });
+    let header = matching.next().map(|block| block.header());
     ensure!(
-        matching.len() <= 1,
+        matching.next().is_none(),
         "one transaction entrypoint occurs in multiple canonical blocks"
     );
-    Ok(matching.into_iter().next())
+    Ok(header)
+}
+
+fn matched_replay_included(
+    genesis: &iroha::data_model::block::SignedBlock,
+    history: &[iroha_core::sumeragi::certified_chain::CertifiedBlock],
+    transaction: &iroha::data_model::query::CommittedTransaction,
+) -> Result<bool> {
+    let mut matching = matched_history_blocks(genesis, history)
+        .filter(|block| &block.hash() == transaction.block_hash());
+    let Some(block) = matching.next() else {
+        return Ok(false);
+    };
+    ensure!(
+        matching.next().is_none(),
+        "replay containing block was duplicated"
+    );
+    ensure!(
+        transaction.verify_inclusion_in_block(block),
+        "replay failure lacks exact entrypoint/result inclusion in canonical block"
+    );
+    Ok(true)
 }
 
 fn wait_for_identical_canonical_carrier(
@@ -13652,13 +13741,16 @@ fn wait_for_identical_canonical_carrier(
     entrypoint_hash: HashOf<TransactionEntrypoint>,
 ) -> Result<BlockHeader> {
     let started = Instant::now();
+    let genesis = network.genesis();
     let mut last_observed = Vec::new();
     while started.elapsed() <= FINALITY_TIMEOUT {
         let process_count = network.all_peers().count();
         let mut headers = Vec::with_capacity(process_count);
         last_observed.clear();
         for (peer_index, peer) in network.all_peers().enumerate() {
-            match canonical_carrier_header(&peer.client(), entrypoint_hash) {
+            match authenticated_native_history(network, &peer.client())
+                .and_then(|history| canonical_carrier_header(&genesis.0, &history, entrypoint_hash))
+            {
                 Ok(Some(header)) => {
                     last_observed.push(format!(
                         "peer#{peer_index}:h{}:{}",
@@ -14038,7 +14130,7 @@ fn run_real_process_transparent_control_benchmark(
     // typed failure was authenticated on every peer above; no applied replay is accepted.
 
     let signed_rs16_da_observations = owner
-        .verify_signed_rs16_finality(carrier.height().get())?
+        .verify_signed_rs16_finality(carrier.height().get(), None)?
         .observations;
     ensure!(
         signed_rs16_da_observations >= request.minimum_signed_rs16_da_observations,
@@ -14510,7 +14602,8 @@ fn run_real_process_leakage_campaign(
                     .ok_or_else(|| eyre!("leakage atomicity check count overflow"))
             })?;
     let signed_rs16_da_observations =
-        verify_signed_rs16_finality(&network, &runtime, receipt.finalized_height)?.observations;
+        verify_signed_rs16_finality(&network, &runtime, receipt.finalized_height, None)?
+            .observations;
     ensure!(
         signed_rs16_da_observations >= request.minimum_signed_rs16_da_observations,
         "signed RS16 leakage finality observations are incomplete"
@@ -14967,6 +15060,7 @@ fn run_real_process_private_benchmark(
     let end_to_end_started = Instant::now();
 
     let PrivateBenchmarkExecution {
+        fees,
         proof_generation,
         restricted_upload_availability,
         auditor_response,
@@ -15022,7 +15116,7 @@ fn run_real_process_private_benchmark(
         "private benchmark atomicity observer omitted a validator or committee observer"
     );
     let signed_rs16_da_observations = owner
-        .verify_signed_rs16_finality(receipt.finalized_height)?
+        .verify_signed_rs16_finality(receipt.finalized_height, Some(&fees))?
         .observations;
     ensure!(
         signed_rs16_da_observations >= request.minimum_signed_rs16_da_observations,
@@ -15090,6 +15184,7 @@ fn run_real_process_private_benchmark(
 
 #[cfg(unix)]
 struct PrivateBenchmarkExecution {
+    fees: registered_fees::Expected,
     receipt: iroha_data_model::nexus::PrivateSettlementReceiptV1,
     submit: PrivateSettlementBundleSubmitRequestV1,
     fee_before_finalization: Quantity,
@@ -18369,27 +18464,34 @@ fn transparent_control_atomicity_classifier_rejects_mixed_vectors() {
         })
         .collect::<Vec<_>>();
     let finalized = transparent_control_balance_expectations(&workload, &initial).unwrap();
-    let initial_values = initial
-        .iter()
-        .map(|row| row.amount.clone())
-        .collect::<Vec<_>>();
-    let final_values = finalized
-        .iter()
-        .map(|row| row.amount.clone())
-        .collect::<Vec<_>>();
+    let height = 19;
+    let before = transparent_control_commitment(height, &initial).unwrap();
+    let after = transparent_control_commitment(height, &finalized).unwrap();
+    let classify = |commitment| {
+        classify_transparent_control_commitment(height, commitment, &initial, &finalized)
+    };
     assert_eq!(
-        classify_transparent_control_values(&initial_values, &initial, &finalized).unwrap(),
+        classify(before).unwrap(),
         TransparentControlSnapshotState::Initial
     );
     assert_eq!(
-        classify_transparent_control_values(&final_values, &initial, &finalized).unwrap(),
+        classify(after).unwrap(),
         TransparentControlSnapshotState::Finalized
     );
     for ordinal in 0..initial.len() {
-        let mut mixed = initial_values.clone();
-        mixed[ordinal] = final_values[ordinal].clone();
-        assert!(classify_transparent_control_values(&mixed, &initial, &finalized).is_err());
+        let mut mixed = initial.clone();
+        mixed[ordinal].amount = finalized[ordinal].amount.clone();
+        assert!(classify(transparent_control_commitment(height, &mixed).unwrap()).is_err());
     }
+    assert!(classify(transparent_control_commitment(height + 1, &initial).unwrap()).is_err());
+    assert!(classify_transparent_control_commitment(0, before, &initial, &finalized).is_err());
+    assert!(
+        classify_transparent_control_commitment(height, before, &initial, &finalized[1..]).is_err()
+    );
+    let mut reordered = finalized.clone();
+    reordered.swap(0, 1);
+    assert!(classify_transparent_control_commitment(height, before, &initial, &reordered).is_err());
+    assert!(transparent_control_commitment(height, &reordered).is_err());
 }
 
 #[test]

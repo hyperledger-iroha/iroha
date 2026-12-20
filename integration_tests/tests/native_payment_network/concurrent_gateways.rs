@@ -114,7 +114,8 @@ fn native_payment_two_concurrent_gateways_recover_one_paid_effect_without_later_
             network.validators()[0].client_for(&payer, key(0x76).private_key().clone());
         let second_gateway =
             network.validators()[1].client_for(&payer, key(0x76).private_key().clone());
-        let initial_height = rt.block_on(first_gateway.client().status().get())?.blocks;
+        let initial_height = status_poll::read_client(&rt, &first_gateway)?.blocks;
+        ensure!(initial_height == 1, "the payment race must follow genesis");
         let request = NativePaymentRequest::new(
             SettleAtomic::new(
                 network.network_id(),
@@ -318,7 +319,7 @@ fn native_payment_two_concurrent_gateways_recover_one_paid_effect_without_later_
             let client = peer.client();
             // There are exactly two submitted carriers. A later block may contain the real
             // losing carrier; no traffic is manufactured to deliver either receipt.
-            let height = rt.block_on(client.client().status().get())?.blocks;
+            let height = status_poll::read_client(&rt, &client)?.blocks;
             ensure!((original_height..=original_height + 1).contains(&height));
             let payer_asset = client
                 .client()

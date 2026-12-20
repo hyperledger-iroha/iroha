@@ -114,14 +114,14 @@ fn late_signing_covers_the_entire_frozen_window_through_the_last_representable_e
     let pairs = validators();
     let committee = keys(&pairs);
     let key = &pairs[0];
-    for start in [150, u64::MAX - 3] {
+    for start in [150, u64::MAX - 4] {
         let change = test_support::deprecate_baseline_bundle(network(), start);
         let id = change.id().unwrap();
         let state = state_with_window(
             &change,
             &committee,
             ChangeSetStatusV1::Scheduled,
-            std::num::NonZeroU64::new(3).unwrap(),
+            std::num::NonZeroU64::new(4).unwrap(),
         );
         let world = state.world_view();
         let record = world.runtime_change_sets().get(&id).unwrap();
@@ -130,12 +130,12 @@ fn late_signing_covers_the_entire_frozen_window_through_the_last_representable_e
         assert_eq!(statement.tested_checkpoint, start + 1);
         assert_eq!(
             (statement.valid_from, statement.valid_until),
-            (start, start + 3)
+            (start, start + 4)
         );
         check_attestation(record, id, &signed, &committee).unwrap();
 
         // Both narrower signatures cover the current height, but neither binds every retry.
-        for (from, until) in [(start + 1, start + 3), (start, start + 2)] {
+        for (from, until) in [(start + 1, start + 4), (start, start + 3)] {
             let partial = SupportAttestationV1 {
                 valid_from: from,
                 valid_until: until,
@@ -147,6 +147,90 @@ fn late_signing_covers_the_entire_frozen_window_through_the_last_representable_e
             assert!(check_attestation(record, id, &partial, &committee).is_err());
         }
     }
+}
+
+#[test]
+fn signing_requires_a_carrier_before_the_last_possible_activation() {
+    let pairs = validators();
+    let committee = keys(&pairs);
+    for (start, width) in [
+        (150, 1),
+        (150, 3),
+        (150, 4),
+        (u64::MAX - 1, 1),
+        (u64::MAX - 3, 3),
+        (u64::MAX - 4, 4),
+    ] {
+        let change = test_support::deprecate_baseline_bundle(network(), start);
+        let id = change.id().unwrap();
+        let state = state_with_window(
+            &change,
+            &committee,
+            ChangeSetStatusV1::Scheduled,
+            std::num::NonZeroU64::new(width).unwrap(),
+        );
+        let world = state.world_view();
+        let record = world.runtime_change_sets().get(&id).unwrap();
+        let end = record.support_window_end().unwrap();
+        let draft = |height| sign_support(&world, &committee, height, id, &pairs[0], [1; 32]);
+        // A transaction at end − 2 can count at the last start, end − 1.
+        let signed = draft(end - 3).unwrap();
+        check_attestation(record, id, &signed, &committee).unwrap();
+        assert!(signed.attestation.counts_for(id, end - 1));
+        for height in [end - 2, end - 1, end, u64::MAX] {
+            assert!(
+                matches!(
+                    draft(height),
+                    Err(ExecutionAttemptError::Rejected(NodeAttestationError::NoLongerApplies(reason)))
+                        if reason.contains("carrier")
+                ),
+                "the next carrier leaves no activation start"
+            );
+        }
+    }
+}
+
+#[test]
+fn signing_respects_the_retained_support_order_including_ties() {
+    use crate::runtime::change_set::record_attestation;
+    let pairs = validators();
+    let committee = keys(&pairs);
+    let change = test_support::deprecate_baseline_bundle(network(), 150);
+    let id = change.id().unwrap();
+    let state = state_with(&change, &committee, ChangeSetStatusV1::Scheduled);
+    let draft = |height| {
+        sign_support(
+            &state.world_view(),
+            &committee,
+            height,
+            id,
+            &pairs[0],
+            [1; 32],
+        )
+    };
+    let retain = |signed| {
+        let mut records = state.world.runtime_change_sets.block();
+        let mut record = records.get(&id).unwrap().clone();
+        check_attestation(&record, id, &signed, &committee).unwrap();
+        record_attestation(&mut record, signed);
+        records.insert(id, record);
+        records.commit();
+    };
+    let original = draft(42).unwrap();
+    retain(original.clone());
+    assert!(draft(42).is_ok());
+    assert!(draft(43).is_ok());
+    let mut extended = original.attestation;
+    extended.valid_until += 1;
+    retain(extended.sign(pairs[0].private_key()).unwrap());
+    assert!(
+        matches!(
+            draft(43),
+            Err(ExecutionAttemptError::Rejected(NodeAttestationError::NoLongerApplies(reason)))
+                if reason.contains("older support")
+        ),
+        "a locally drafted statement would be rejected by admission"
+    );
 }
 
 #[test]
@@ -433,7 +517,8 @@ fn the_release_advertises_dormant_profiles_while_each_root_requires_its_selectio
     let c10 = definition(ivm::IvmProfileId::C10_ABI_V1);
     let lifecycle = definition(ivm::IvmProfileId::C10_RUNTIME_LIFECYCLE);
     assert_eq!(required, [baseline]);
-    let mut all = [baseline, c10, lifecycle];
+    let billing = definition(ivm::IvmProfileId::C10_SUBSCRIPTION_BILLING);
+    let mut all = [baseline, c10, lifecycle, billing];
     all.sort();
     assert_eq!(implemented, all);
     for (additional, absent) in [(c10, lifecycle), (lifecycle, c10)] {

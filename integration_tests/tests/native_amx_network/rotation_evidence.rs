@@ -14,6 +14,42 @@ use iroha_version::codec::DecodeVersioned as _;
 /// Global epoch boundaries the workload crosses before its first successor payment.
 const GLOBAL_EPOCH_BOUNDARIES: u64 = (ROTATION_HISTORY_BOUND - 1) / EPOCH;
 
+/// Read one local prefix after a failed pre-rotation observation. No further
+/// requests, consensus work or settlement waits may change the result. The
+/// first validator’s journal only supplies candidates for the pinned verifier.
+pub(super) fn report_epoch_zero(root: &amx::Root, tx: [u8; 32]) -> Result<()> {
+    use iroha_core::kura::{BlockIndex, BlockStore};
+    use iroha_data_model::sumeragi_finality::{MAX_FINALITY_BLOCK_BYTES, SumeragiFinalityProof};
+    let peer = &root.network.validators()[0];
+    let mut store = BlockStore::open_read_only(peer.kura_store_dir().join("blocks/canonical"))?;
+    let count = store.read_index_count()?;
+    ensure!((1..EPOCH).contains(&count));
+    let mut slots = vec![BlockIndex::default(); usize::try_from(count)?];
+    store.read_block_indices(0, &mut slots)?;
+    let selected = authenticate_signed_genesis_v1(&root.genesis_wire, &root.pins)?;
+    let mut verifier = root.verifier()?;
+    let mut progress = amx::CarrierProgress::default();
+    for slot in slots {
+        let len = usize::try_from(slot.length)?;
+        ensure!((1..=MAX_FINALITY_BLOCK_BYTES).contains(&len));
+        let mut block_wire = vec![0; len];
+        store.read_block_data(slot.start, &mut block_wire)?;
+        let block_header = iroha_data_model::block::decode_framed_signed_block(&block_wire)
+            .map_err(|_| eyre!("invalid epoch-zero frame"))?
+            .header();
+        let block = verifier.verify(&SumeragiFinalityProof {
+            block_header,
+            block_wire,
+            committee: selected.validators().to_vec(),
+        })?;
+        progress.observe(root, tx, &block)?;
+        if block.height() == count {
+            progress.report(root.index, count, block.header().creation_time_ms);
+        }
+    }
+    Ok(())
+}
+
 /// Wait until every bank root has applied one Global epoch handoff per boundary.
 ///
 /// The Global relay delivers each boundary to every registered data space, including a
@@ -393,11 +429,30 @@ pub(super) fn native_carrier_fee(
 ) -> Result<Quantity> {
     let selected = authenticate_signed_genesis_v1(&root.genesis_wire, &root.pins)?;
     let mut policies = Vec::new();
+    let relay = amx::relay(root.index);
+    let controller =
+        iroha_data_model::account::AccountController::single(relay.public_key().clone());
+    ensure!(
+        carrier.authority() == &amx::account(&relay),
+        "unexpected rotation fee payer"
+    );
+    let mut registered = false;
     for signed in selected.block().external_transactions() {
         let Executable::Instructions(instructions) = signed.instructions() else {
             return Err(eyre!("non-instruction genesis"));
         };
         for instruction in instructions {
+            if let Some(iroha_data_model::isi::RegisterBox::Account(registration)) = instruction
+                .as_any()
+                .downcast_ref::<iroha_data_model::isi::RegisterBox>()
+                && &registration.object.id == carrier.authority()
+            {
+                ensure!(
+                    !registered && registration.object.controller() == Some(&controller),
+                    "rotation relay requires its unique matching controller in signed genesis"
+                );
+                registered = true;
+            }
             let Some(set) = instruction.as_any().downcast_ref::<SetParameter>() else {
                 continue;
             };
@@ -414,6 +469,12 @@ pub(super) fn native_carrier_fee(
             }
         }
     }
+    // Instruction-only metering is exact here only if Prepare has no
+    // additional first-use controller record to write.
+    ensure!(
+        registered,
+        "rotation relay registration absent from signed genesis"
+    );
     ensure!(
         policies.len() == 1,
         "one original immutable private fee policy required"

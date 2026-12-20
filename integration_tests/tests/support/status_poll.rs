@@ -1,7 +1,7 @@
-//! Bounded diagnostic-only polling for payment acceptance fixtures.
+//! Bounded diagnostic-only polling for network fixtures.
 //!
-//! A status height schedules original proof reads; it never establishes a payment
-//! outcome. This owner receives no transaction, signer or submission callback.
+//! A status height schedules proof reads and never establishes a transaction
+//! outcome. Retries are limited to diagnostic requests.
 
 use eyre::{Report, Result, eyre};
 use iroha::{Error, StatusFailureReason};
@@ -22,7 +22,7 @@ fn request_deadline(timeout: Duration) -> Result<Instant> {
     };
     Instant::now()
         .checked_add(timeout)
-        .ok_or_else(|| eyre!("AMX diagnostic request deadline cannot be represented"))
+        .ok_or_else(|| eyre!("diagnostic request deadline cannot be represented"))
 }
 
 pub async fn read_once<F, Fut>(timeout: Duration, read: F) -> Result<Status>
@@ -33,8 +33,20 @@ where
     read_until(request_deadline(timeout)?, read).await
 }
 
+/// Read a blocking fixture's diagnostic snapshot under one configured request deadline.
+/// Run the async GET on the network runtime so the deadline can also bound a pending read.
+pub(crate) fn read_client(
+    rt: &tokio::runtime::Runtime,
+    client: &iroha::blocking::Client,
+) -> Result<Status> {
+    let api = client.client();
+    rt.block_on(read_once(api.torii_request_timeout(), || async {
+        api.status().get().await.map_err(Into::into)
+    }))
+}
+
 fn deadline_error(last: Option<Report>) -> Report {
-    const MESSAGE: &str = "AMX diagnostic status observation deadline exhausted";
+    const MESSAGE: &str = "diagnostic status observation deadline exhausted";
     last.map_or_else(|| eyre!(MESSAGE), |error| error.wrap_err(MESSAGE))
 }
 
@@ -131,6 +143,104 @@ where
 mod tests {
     use super::*;
     use std::{cell::Cell, collections::VecDeque, future};
+
+    #[test]
+    fn read_client_retries_only_the_status_get_and_preserves_terminal_errors() -> Result<()> {
+        use iroha::http::{HttpTransport, Response, TransportFuture, TransportRequest};
+        use iroha_crypto::{Hash, HashOf};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        #[derive(Debug, Default)]
+        struct Reads(AtomicUsize);
+        impl HttpTransport for Reads {
+            fn send_blocking(&self, _: TransportRequest) -> Result<Response<Vec<u8>>> {
+                panic!("the fixture runtime must drive each status request")
+            }
+
+            fn send(&self, request: TransportRequest) -> TransportFuture<'_> {
+                Box::pin(async move {
+                    assert_eq!(request.method, iroha::http::Method::GET);
+                    assert_eq!(request.url.path(), "/status");
+                    assert!(request.body.is_empty());
+                    let response = Response::builder().header("content-type", "application/json");
+                    Ok(match self.0.fetch_add(1, Ordering::Relaxed) {
+                        0 => response
+                            .status(503)
+                            .header("x-iroha-reject-code", StatusFailureReason::StateBusy.code())
+                            .body(Vec::new())?,
+                        1 => response.status(200).body(norito::json::to_vec(&Status {
+                            blocks: 17,
+                            blocks_non_empty: 9,
+                            ..Status::default()
+                        })?)?,
+                        2 => response.status(401).body(b"api_token_required".to_vec())?,
+                        3 => response
+                            .status(503)
+                            .header(
+                                "x-iroha-reject-code",
+                                StatusFailureReason::MailboxUnavailable.code(),
+                            )
+                            .header("retry-after", "30")
+                            .body(Vec::new())?,
+                        _ => panic!("unexpected status retry"),
+                    })
+                })
+            }
+        }
+
+        let config = iroha::config::Config {
+            chain: "status-observation-test".into(),
+            network_id: iroha_data_model::NetworkId::from_genesis_hash(
+                HashOf::from_untyped_unchecked(Hash::prehashed([0xA5; Hash::LENGTH])),
+            ),
+            key_pair: iroha_test_samples::ALICE_KEYPAIR.clone(),
+            account: iroha_test_samples::ALICE_ID.clone(),
+            account_chain_discriminant: iroha_torii_shared::MINAMOTO_CHAIN_DISCRIMINANT,
+            http_transport_policy: iroha::config::HttpTransportPolicy::Ordinary,
+            torii_api_url: "http://status-observation.invalid/".parse().unwrap(),
+            torii_request_timeout: Duration::from_secs(2),
+            basic_auth: None,
+            api_token: None,
+            transaction_add_nonce: false,
+            transaction_ttl: Duration::from_secs(5),
+            transaction_status_timeout: Duration::from_secs(10),
+            sorafs_alias_cache: iroha::config::AliasCache::default().into_policy(),
+            sorafs_anonymity_policy: iroha_service_model::soranet::AnonymityPolicy::default(),
+            sorafs_rollout_phase: iroha_service_model::soranet::RolloutPhase::default(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()?;
+        let reads = Arc::new(Reads::default());
+        let client = iroha::blocking::Client::with_http_transport(config, reads.clone())?;
+        let start = rt.block_on(async { Instant::now() });
+        let status = read_client(&rt, &client)?;
+        assert_eq!((status.blocks, status.blocks_non_empty), (17, 9));
+        let error = read_client(&rt, &client).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::Http { status: 401, body, .. }) if body == b"api_token_required"
+        ));
+        assert_eq!(rt.block_on(async { Instant::now() }) - start, POLL_INTERVAL);
+        let error = read_client(&rt, &client).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::StatusUnavailable {
+                reason: Some(StatusFailureReason::MailboxUnavailable),
+                retry_after: Some(delay),
+            }) if *delay == Duration::from_secs(30)
+        ));
+        assert_eq!(
+            rt.block_on(async { Instant::now() }) - start,
+            POLL_INTERVAL + Duration::from_secs(2)
+        );
+        assert_eq!(reads.0.load(Ordering::Relaxed), 4);
+        Ok(())
+    }
 
     fn busy(reason: StatusFailureReason, retry_after: Option<Duration>) -> Report {
         Error::StatusUnavailable {

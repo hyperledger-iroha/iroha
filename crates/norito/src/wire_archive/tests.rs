@@ -1130,8 +1130,22 @@ fn measured_trained_frames_fit_the_budget_and_match_recompression() {
 
 #[test]
 fn first_donor_restores_later_window_dictionaries_without_reading_other_records() {
-    // Preserve the recurring spans while exercising windows with ordinary byte records.
-    let ordinary = HISTORY.map(|w| w.iter().map(|b| b ^ 0x02).collect::<Vec<_>>());
+    // Repeat one window of ordinary records. Distinct suffixes with a small
+    // alphabet give the trained entropy tables work beyond raw prefix matches.
+    let mut state = 1_u32;
+    let ordinary: Vec<_> = HISTORY
+        .into_iter()
+        .cycle()
+        .take(RECORDS_PER_WINDOW)
+        .map(|wire| {
+            let mut record: Vec<_> = wire.iter().map(|b| b ^ 0x02).collect();
+            record.extend((0..256).map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 28) as u8
+            }));
+            record
+        })
+        .collect();
     let rows: Vec<_> = ordinary
         .iter()
         .map(Vec::as_slice)

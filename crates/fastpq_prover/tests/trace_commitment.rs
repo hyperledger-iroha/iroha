@@ -210,6 +210,30 @@ fn ordering_hash_matches_golden_vectors() {
         assert_eq!(actual_hex, expected_hex, "ordering hash {name}");
     }
 }
+
+#[test]
+fn transfer_order_uses_the_complete_balance_key_frame() {
+    use iroha_data_model::fastpq::FastpqBalanceKeyV1;
+
+    let mut batch = build_fixture("transfer");
+    let [debit, credit] = batch.transitions.as_slice() else {
+        panic!("expected one transfer pair")
+    };
+    let sender = norito::decode_canonical::<FastpqBalanceKeyV1>(&debit.key).unwrap();
+    let receiver = norito::decode_canonical::<FastpqBalanceKeyV1>(&credit.key).unwrap();
+    assert_eq!(sender.asset_definition, receiver.asset_definition);
+    assert_eq!(sender.account, *ALICE_ID);
+    assert_eq!(receiver.account, *BOB_ID);
+    // The frame checksum precedes the account commitment. For these samples
+    // the complete keys and the bare account IDs have opposite orders.
+    assert!(debit.key < credit.key);
+    assert!(sender.account > receiver.account);
+    let rows = norito::encode_canonical(&batch.transitions).unwrap();
+    let expected = Hash::new_from_chunks(&[b"fastpq:v1:ordering", &rows]);
+    batch.transitions.reverse();
+    assert_eq!(ordering_hash(&batch).unwrap(), expected);
+}
+
 #[test]
 fn trace_commitment_is_canonical_deterministic_and_fixture_separated() {
     let params = CANONICAL_PARAMETER_SETS

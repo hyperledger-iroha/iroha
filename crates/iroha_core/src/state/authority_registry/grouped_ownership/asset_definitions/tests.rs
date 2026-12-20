@@ -221,7 +221,7 @@ fn source_reference_failures_precede_index_checks_and_leave_sources_unchanged() 
 
 #[test]
 fn work_is_charged_before_rows_domain_lookups_and_absent_undo_inspections() {
-    for (context, exact, delta) in [(false, 428, 175), (true, 1206, 245)] {
+    for (context, exact, delta) in [(false, 556, 175), (true, 1_334, 245)] {
         let world = fixture(context);
         assert_eq!(test_support::world_work(&world), exact);
         assert_eq!(check(&world, exact), Ok(()));
@@ -248,7 +248,7 @@ fn work_is_charged_before_rows_domain_lookups_and_absent_undo_inspections() {
 
 #[test]
 fn every_original_source_and_index_reader_detects_native_publication() {
-    for index in 0..7 {
+    for index in 0..9 {
         let world = fixture(true);
         let checked = CheckedAssetDefinitions::capture(&world, 16_777_216).unwrap();
         match index {
@@ -259,6 +259,8 @@ fn every_original_source_and_index_reader_detects_native_publication() {
             4 => world.asset_definitions_by_owner.block().commit(),
             5 => world.confidential_policy_transition_index.block().commit(),
             6 => world.confidential_policy_transition_counts.block().commit(),
+            7 => world.asset_definition_direct_homes.block().commit(),
+            8 => world.axt_asset_incarnations.block().commit(),
             _ => unreachable!(),
         }
         assert!(!checked.matches_current().unwrap());
@@ -295,7 +297,7 @@ fn checked_capture_keeps_original_state_budget_refusal_and_retries() {
 
 #[test]
 fn every_asset_original_publication_precedes_success_work_and_semantic_outcomes() {
-    for source in 0..7 {
+    for source in 0..9 {
         for outcome in 0..3 {
             let world = fixture(true);
             let checked = CheckedAssetDefinitions::capture(&world, 16_777_216).unwrap();
@@ -307,6 +309,8 @@ fn every_asset_original_publication_precedes_success_work_and_semantic_outcomes(
                 4 => world.asset_definitions_by_owner.block().commit(),
                 5 => world.confidential_policy_transition_index.block().commit(),
                 6 => world.confidential_policy_transition_counts.block().commit(),
+                7 => world.asset_definition_direct_homes.block().commit(),
+                8 => world.axt_asset_incarnations.block().commit(),
                 _ => unreachable!(),
             }
             let result = match outcome {

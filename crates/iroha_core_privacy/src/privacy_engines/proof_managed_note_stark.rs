@@ -30,6 +30,7 @@ use rayon::prelude::*;
 use thiserror::Error;
 #[path = "proof_managed_note_stark_fixed_queries.rs"]
 mod fixed_queries;
+mod mask_inventory;
 /// Number of byte-copy cells in every shared note row.
 pub const NOTE_COPY_WIDTH_V1: usize = 8;
 /// Independent copy-permutation lanes.
@@ -377,7 +378,20 @@ impl ProofManagedNoteStarkProtocolV1 {
             return Ok(());
         }
         let parameters = self.parameters;
-        if parameters.quotient_mask_domain.is_none()
+        // A geometry clause is shared across relations and cannot identify the
+        // verifier or the prover-only SHAKE domain. Require the entire compiled
+        // protocol for this prefix, including the descriptor and byte ceiling.
+        let compiled = match &parameters.proof_magic {
+            b"IPS1" => super::ivm_private_note::stark::private_note_protocol_v1(),
+            b"PQS1" => super::pq_masp::stark::pq_masp_protocol_v1(),
+            b"APZ1" => super::atomic_private_settlement::stark::settlement_protocol_v1(),
+            b"APX1" => super::private_swap::private_swap_stark_protocol_v1(),
+            #[cfg(test)]
+            b"PMN1" => *self,
+            _ => return Err(ProofManagedNoteStarkErrorV1::InvalidProfile),
+        };
+        if compiled != *self
+            || parameters.quotient_mask_domain.is_none()
             || parameters.minimum_trace_log2 != parameters.maximum_trace_log2
         {
             return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
@@ -1008,6 +1022,34 @@ struct PreparedNoteProfileV1 {
     constraint_count: usize,
     layout: aggregate::AggregateProofLayoutV1,
     fixed_columns: Vec<Vec<F>>,
+}
+impl PreparedNoteProfileV1 {
+    /// Couple each attempt's actual draw counts to the exact public layout.
+    /// The verifier checks only its disclosure bound and transcript schedule.
+    fn mask_inventory_v1(&self) -> Result<mask_inventory::Inventory, ProofManagedNoteStarkErrorV1> {
+        let p = self.protocol.parameters;
+        let cap = self
+            .layout
+            .fri_degree_cap(p)
+            .map_err(map_aggregate_error_v1)?;
+        let stride = self
+            .layout
+            .composition_stride_v1(p)
+            .map_err(map_aggregate_error_v1)?;
+        #[cfg(test)]
+        if stride == cap && p.proof_magic != quotient_mask_audit::UNMASKED_CONTROL_MAGIC_V1 {
+            return Err(ProofManagedNoteStarkErrorV1::InvalidProfile);
+        }
+        mask_inventory::Inventory::new(
+            (self.base_width, self.aux_width),
+            self.layout.common_lde_size(),
+            cap,
+            stride,
+            self.layout
+                .fri_mask_coefficient_count(p)
+                .map_err(map_aggregate_error_v1)?,
+        )
+    }
 }
 fn canonical_columns_v1(
     columns: &[Vec<F>],
@@ -1947,6 +1989,7 @@ type NoteLdeColumnsV1<'a> = (&'a [Vec<F>], &'a [Vec<F>], &'a [Vec<F>]);
 struct NoteQuotientMaskRngV1<'a, R> {
     source: &'a mut R,
     stream: shake::Shake256Reader,
+    poisoned: bool,
 }
 
 impl<'a, R: TryRng> NoteQuotientMaskRngV1<'a, R> {
@@ -1962,33 +2005,46 @@ impl<'a, R: TryRng> NoteQuotientMaskRngV1<'a, R> {
         Ok(Self {
             source,
             stream: state.finalize_xof(),
+            poisoned: false,
         })
     }
 }
 
 impl<R: TryRng> TryRng for NoteQuotientMaskRngV1<'_, R> {
-    type Error = R::Error;
+    type Error = ProofManagedNoteStarkErrorV1;
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        let mut bytes = [0_u8; 4];
-        self.try_fill_bytes(&mut bytes)?;
-        Ok(u32::from_le_bytes(bytes))
+        let mut bytes = zeroize::Zeroizing::new([0_u8; 4]);
+        self.try_fill_bytes(bytes.as_mut())?;
+        Ok(u32::from_le_bytes(*bytes))
     }
     fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        let mut bytes = [0_u8; 8];
-        self.try_fill_bytes(&mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
+        let mut bytes = zeroize::Zeroizing::new([0_u8; 8]);
+        self.try_fill_bytes(bytes.as_mut())?;
+        Ok(u64::from_le_bytes(*bytes))
     }
     fn try_fill_bytes(&mut self, output: &mut [u8]) -> Result<(), Self::Error> {
         use shake::XofReader;
-        self.source.try_fill_bytes(output)?;
-        let mut pad = zeroize::Zeroizing::new([0_u8; 64]);
-        for chunk in output.chunks_mut(pad.len()) {
-            self.stream.read(&mut pad[..chunk.len()]);
-            for (byte, tweak) in chunk.iter_mut().zip(pad.iter()) {
-                *byte ^= *tweak;
+        // Keep one source call and one uninterrupted XOF stream on success.
+        // A partial draw must not leave bytes in the destination or allow an
+        // interrupted stream to be reused after an error or caught unwind.
+        super::prover_randomness::guarded_entropy_write_v1(output, |output| {
+            if self.poisoned {
+                return Err(ProofManagedNoteStarkErrorV1::Randomness);
             }
-        }
-        Ok(())
+            self.poisoned = true;
+            self.source
+                .try_fill_bytes(output)
+                .map_err(|_| ProofManagedNoteStarkErrorV1::Randomness)?;
+            let mut pad = zeroize::Zeroizing::new([0_u8; 64]);
+            for chunk in output.chunks_mut(pad.len()) {
+                self.stream.read(&mut pad[..chunk.len()]);
+                for (byte, tweak) in chunk.iter_mut().zip(pad.iter()) {
+                    *byte ^= *tweak;
+                }
+            }
+            self.poisoned = false;
+            Ok(())
+        })
     }
 }
 
@@ -2001,6 +2057,7 @@ fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
     profile_challenges: &A::ProfileChallenges,
     alphas: &[Vec<E>],
     rng: &mut impl TryRng,
+    boundary_draws: mask_inventory::Draws,
     mode: NoteProverModeV1,
 ) -> Result<Vec<Vec<Vec<E>>>, ProofManagedNoteStarkErrorV1> {
     let (base_lde, aux_lde, fixed_lde) = lde_columns;
@@ -2130,17 +2187,20 @@ fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
         super::composition_masking::QuotientChunkGeometryV1::new_v1(&prepared.layout, parameters)
             .map_err(map_aggregate_error_v1)?;
     let mut mask_rng = NoteQuotientMaskRngV1::new(rng, domain)?;
-    for lane in lanes.iter_mut() {
-        compositions.push(
-            geometry
-                .blinded_subgroup_coefficients_v1(
-                    core::mem::take(lane),
-                    evaluation_log2,
-                    &mut mask_rng,
-                )
-                .map_err(map_aggregate_error_v1)?,
-        );
-    }
+    boundary_draws.sample(&mut mask_rng, |counted| {
+        for lane in lanes.iter_mut() {
+            compositions.push(
+                geometry
+                    .blinded_subgroup_coefficients_v1(
+                        core::mem::take(lane),
+                        evaluation_log2,
+                        counted,
+                    )
+                    .map_err(map_aggregate_error_v1)?,
+            );
+        }
+        Ok(())
+    })?;
     Ok(compositions.into_inner())
 }
 /// The verifier opens codewords, while the DEEP builder works on their exact coefficients.
@@ -2427,7 +2487,8 @@ fn truncate_forged_quotient_v1(
 /// Only the shared builder can create this value. Releasing its owned wire bytes
 /// consumes it and runs the complete verifier against the caller's public adapter.
 pub struct ProofManagedNoteCandidateV1 {
-    encoded: Vec<u8>,
+    // Rejection, cancellation and unwinding must erase unpublished wire bytes.
+    encoded: zeroize::Zeroizing<Vec<u8>>,
 }
 impl core::fmt::Debug for ProofManagedNoteCandidateV1 {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -2443,11 +2504,11 @@ impl ProofManagedNoteCandidateV1 {
     /// No bytes are returned on failure. This is the sole owned-byte extraction
     /// operation, with no unchecked conversion or verification skip mode.
     pub(crate) fn verify_into_bytes_v1<A: ProofManagedNoteStarkAdapterV1>(
-        self,
+        mut self,
         adapter: &A,
     ) -> Result<Vec<u8>, ProofManagedNoteStarkErrorV1> {
         verify_proof_managed_note_stark_v1(adapter, &self.encoded)?;
-        Ok(self.encoded)
+        Ok(core::mem::take(&mut *self.encoded))
     }
 }
 /// Test-only dishonest prover: commit to `base_columns` as they are and return the wire
@@ -2462,7 +2523,7 @@ pub(crate) fn prove_forged_proof_managed_note_stark_v1_with_rng<
     rng: &mut R,
 ) -> Result<Vec<u8>, ProofManagedNoteStarkErrorV1> {
     prove_note_stark_v1(adapter, base_columns, rng, NoteProverModeV1::Forged)
-        .map(|candidate| candidate.encoded)
+        .map(|mut candidate| core::mem::take(&mut *candidate.encoded))
 }
 /// Construct an opaque canonical proof candidate with injected masking entropy.
 ///
@@ -2493,8 +2554,10 @@ fn prove_note_stark_v1<A: ProofManagedNoteStarkAdapterV1, R: TryRng>(
         let lde_log2 = prepared.layout.common_lde_log2();
         let lde_size = prepared.layout.common_lde_size();
         phases.advance(ProofPhaseV1::BaseLde);
-        let (base_lde, base_coefficients) =
-            masked_lde_columns_v1(base_columns, prepared.trace_log2, lde_log2, rng)?;
+        let inventory = prepared.mask_inventory_v1()?;
+        let (base_lde, base_coefficients) = inventory.base.sample(rng, |counted| {
+            masked_lde_columns_v1(base_columns, prepared.trace_log2, lde_log2, counted)
+        })?;
         phases.advance(ProofPhaseV1::BaseCommitment);
         let base_tree = aggregate::row_tree_v1(
             prepared.protocol.domains.digest_context,
@@ -2571,8 +2634,9 @@ fn prove_note_stark_v1<A: ProofManagedNoteStarkAdapterV1, R: TryRng>(
             )?;
         }
         phases.advance(ProofPhaseV1::AuxiliaryLde);
-        let (aux_lde, aux_coefficients) =
-            masked_lde_columns_v1(&aux_columns, prepared.trace_log2, lde_log2, rng)?;
+        let (aux_lde, aux_coefficients) = inventory.aux.sample(rng, |counted| {
+            masked_lde_columns_v1(&aux_columns, prepared.trace_log2, lde_log2, counted)
+        })?;
         phases.advance(ProofPhaseV1::AuxiliaryCommitment);
         let aux_tree = aggregate::row_tree_v1(
             prepared.protocol.domains.digest_context,
@@ -2609,6 +2673,7 @@ fn prove_note_stark_v1<A: ProofManagedNoteStarkAdapterV1, R: TryRng>(
                 &profile_challenges,
                 &alphas,
                 rng,
+                inventory.boundary,
                 mode,
             )?);
         drop(fixed_lde);
@@ -2634,13 +2699,15 @@ fn prove_note_stark_v1<A: ProofManagedNoteStarkAdapterV1, R: TryRng>(
         )
         .map_err(map_aggregate_error_v1)?;
         phases.advance(ProofPhaseV1::FriMaskOracles);
-        let fri_masks = aggregate::build_fri_mask_oracles_v1(
-            prepared.protocol.parameters,
-            &prepared.protocol.domains,
-            &prepared.layout,
-            rng,
-        )
-        .map_err(map_aggregate_error_v1)?;
+        let fri_masks = inventory.fri.sample(rng, |counted| {
+            aggregate::build_fri_mask_oracles_v1(
+                prepared.protocol.parameters,
+                &prepared.protocol.domains,
+                &prepared.layout,
+                counted,
+            )
+            .map_err(map_aggregate_error_v1)
+        })?;
         let fri_mask_roots = fri_masks
             .iter()
             .map(|mask| mask.tree.root())
@@ -2770,6 +2837,7 @@ fn prove_note_stark_v1<A: ProofManagedNoteStarkAdapterV1, R: TryRng>(
             &prepared.layout,
         )
         .map_err(map_aggregate_error_v1)?;
+        inventory.openings.check(&query_indices)?;
         let queries = query_indices
             .into_iter()
             .map(|index| {
@@ -2835,7 +2903,9 @@ fn prove_note_stark_v1<A: ProofManagedNoteStarkAdapterV1, R: TryRng>(
             &prepared.layout,
         )
         .map_err(map_aggregate_error_v1)?;
-        let candidate = ProofManagedNoteCandidateV1 { encoded };
+        let candidate = ProofManagedNoteCandidateV1 {
+            encoded: zeroize::Zeroizing::new(encoded),
+        };
         phases.finish(true);
         Ok(candidate)
     })();
@@ -3228,6 +3298,10 @@ pub fn verify_proof_managed_note_stark_v1<A: ProofManagedNoteStarkAdapterV1>(
         &prepared.layout,
     )
     .map_err(map_aggregate_error_v1)?;
+    prepared
+        .mask_inventory_v1()?
+        .openings
+        .check(&expected_indices)?;
     aggregate::verify_all_merkle_openings_v1(
         &proof,
         prepared.protocol.parameters,
@@ -4416,6 +4490,9 @@ mod tests {
             }),
         };
         let alphas = vec![vec![E::ONE; prepared.constraint_count]];
+        // Supply the same valid draw budget even for a malformed protocol:
+        // this control must still reach the quotient builder's own refusal.
+        let masked = prepare_note_profile_v1(&adapter).expect("mock profile");
         let compose = |prepared: &PreparedNoteProfileV1| {
             composition_lane_coefficients_v1(
                 &adapter,
@@ -4425,11 +4502,11 @@ mod tests {
                 &(),
                 &alphas,
                 &mut ChaCha12Rng::from_seed([0x6e; 32]),
+                masked.mask_inventory_v1()?.boundary,
                 NoteProverModeV1::Honest,
             )
             .map(|_| ())
         };
-        let masked = prepare_note_profile_v1(&adapter).expect("mock profile");
         assert_eq!(compose(&masked), Ok(()));
         // A profile without masks that reaches the quotient builder is refused unless it
         // carries the test-only control prefix.
@@ -4591,6 +4668,7 @@ mod tests {
             challenges,
             alphas,
             rng,
+            prepared.mask_inventory_v1()?.boundary,
             NoteProverModeV1::Honest,
         )?);
         Ok(
@@ -4929,6 +5007,57 @@ mod tests {
         }
     }
     #[test]
+    fn note_mask_partial_source_failure_erases_and_quarantines_the_attempt() {
+        struct Fault {
+            calls: usize,
+            unwind: bool,
+        }
+        impl TryRng for Fault {
+            type Error = std::io::Error;
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                unreachable!("the source only supplies canonical bytes")
+            }
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                unreachable!("the source only supplies canonical bytes")
+            }
+            fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), Self::Error> {
+                self.calls += 1;
+                if self.calls < 3 {
+                    out.fill(0x51);
+                    return Ok(());
+                }
+                out[..3].fill(0x57);
+                assert!(!self.unwind, "injected public test failure");
+                Err(std::io::Error::other("SOURCE_DETAIL_SENTINEL"))
+            }
+        }
+        for unwind in [false, true] {
+            let mut source = Fault { calls: 0, unwind };
+            let mut stream = NoteQuotientMaskRngV1::new(&mut source, b"test").unwrap();
+            let mut out = [0xEE; 83];
+            stream.try_fill_bytes(&mut out).unwrap();
+            assert!(out.iter().any(|v| *v != 0));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                stream.try_fill_bytes(&mut out)
+            }));
+            assert!(out.iter().all(|byte| *byte == 0));
+            if unwind {
+                assert!(result.is_err());
+            } else {
+                let refusal = result.unwrap().unwrap_err();
+                assert_eq!(refusal, ProofManagedNoteStarkErrorV1::Randomness);
+                assert!(!format!("{refusal:?} {refusal}").contains("SOURCE_DETAIL_SENTINEL"));
+            }
+            out.fill(0xEE);
+            assert!(stream.try_fill_bytes(&mut out).is_err());
+            assert!(out.iter().all(|byte| *byte == 0));
+            assert!(stream.try_next_u32().is_err());
+            assert!(stream.try_next_u64().is_err());
+            assert_eq!(source.calls, 3, "a failed source must never be retried");
+        }
+    }
+
+    #[test]
     fn settlement_quotient_mask_rng_matches_domain_separated_shake_and_fresh_draws() {
         // SHAKE256(label || [0xff; 64]), XOR the separate all-ff candidate bytes.
         // The test source is deterministic so the purpose string and both word
@@ -4945,10 +5074,54 @@ mod tests {
         rng.try_fill_bytes(&mut tail).unwrap();
         assert_eq!(tail, [0xa9, 0xb5, 0xbd, 0xaf, 0x4b, 0x5a, 0x0e, 0xde]);
     }
+    /// Pin each SHAKE domain independently using a synthetic all-ff source. Then run
+    /// fresh test streams concurrently and compare each with its serial sequence.
+    /// A replay of an RNG snapshot *does* repeat masks. Prefix checks cannot detect it.
+    #[test]
+    fn note_boundary_streams_are_invocation_local_and_domain_separated() {
+        use crate::privacy_engines::prover_randomness::HealthCheckedTryCryptoRngV1;
+        use crate::privacy_engines::{
+            atomic_private_settlement, ivm_private_note, pq_masp, private_swap,
+        };
+        for (profile, expected) in [
+            (
+                ivm_private_note::stark::private_note_protocol_v1(),
+                0xe442_24ea_0641_8913,
+            ),
+            (pq_masp::stark::pq_masp_protocol_v1(), 0x672a_3c79_36a1_16d2),
+            (
+                atomic_private_settlement::stark::settlement_protocol_v1(),
+                0xfbb1_aad6_87a2_7ec1,
+            ),
+            (
+                private_swap::private_swap_stark_protocol_v1(),
+                0x3ef9_369f_5e62_56b8,
+            ),
+        ] {
+            let domain = profile.parameters.quotient_mask_domain.unwrap();
+            let mut synthetic = MaxValueRng;
+            let mut pinned = NoteQuotientMaskRngV1::new(&mut synthetic, domain).unwrap();
+            assert_eq!(pinned.try_next_u64().unwrap(), expected);
+            let run = |seed: u64| {
+                let mut source = ChaCha12Rng::seed_from_u64(seed);
+                std::array::from_fn::<_, 2, _>(|_| {
+                    let mut checked = HealthCheckedTryCryptoRngV1::new(&mut source).unwrap();
+                    let mut masks = NoteQuotientMaskRngV1::new(&mut checked, domain).unwrap();
+                    let mut out = [0; 64];
+                    masks.try_fill_bytes(&mut out).unwrap();
+                    out
+                })
+            };
+            let (a, b) = rayon::join(|| run(741), || run(742));
+            assert!(a == run(741) && b == run(742));
+            assert!(a[0] != a[1] && b[0] != b[1] && a.iter().all(|v| !b.contains(v)));
+        }
+    }
+
     #[test]
     fn candidate_debug_exposes_length_without_encoded_bytes() {
         let candidate = ProofManagedNoteCandidateV1 {
-            encoded: b"OPAQUE_PROOF_SENTINEL".to_vec(),
+            encoded: zeroize::Zeroizing::new(b"OPAQUE_PROOF_SENTINEL".to_vec()),
         };
         let debug = format!("{candidate:?}");
         assert!(debug.contains("encoded_len: 21"));
@@ -4966,25 +5139,29 @@ mod tests {
         let mut public_adapter = adapter.clone();
         public_adapter.public_input_reads = Some(reads.clone());
         let candidate = ProofManagedNoteCandidateV1 {
-            encoded: bytes.clone(),
+            encoded: zeroize::Zeroizing::new(bytes.clone()),
         };
+        let original = candidate.encoded.as_ptr();
         let verified = candidate
             .verify_into_bytes_v1(&public_adapter)
             .expect("valid candidate releases bytes");
+        assert_eq!(original, verified.as_ptr());
         assert_eq!(&verified, bytes);
         assert_eq!(reads.load(Ordering::SeqCst), 1);
 
         let mut corrupted = bytes.clone();
         corrupted[0] ^= 1;
         assert!(
-            ProofManagedNoteCandidateV1 { encoded: corrupted }
-                .verify_into_bytes_v1(&public_adapter)
-                .is_err()
+            ProofManagedNoteCandidateV1 {
+                encoded: zeroize::Zeroizing::new(corrupted)
+            }
+            .verify_into_bytes_v1(&public_adapter)
+            .is_err()
         );
         public_adapter.public_digest = PrivacyOuterDigestV1::from_bytes([0x25; 48]);
         assert!(
             ProofManagedNoteCandidateV1 {
-                encoded: bytes.clone()
+                encoded: zeroize::Zeroizing::new(bytes.clone())
             }
             .verify_into_bytes_v1(&public_adapter)
             .is_err()

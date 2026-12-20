@@ -14,6 +14,7 @@ identities. The workflow journal may consume additional ordinals before selectio
 -- Rust: crates/irohad/src/amx_relay.rs::const MAX_CARRIER_IDENTITIES:
 -- Rust: crates/irohad/src/amx_relay.rs::fn build_transaction<'a>(
 -- Rust: crates/irohad/src/amx_relay.rs::async fn deliver(
+-- Rust: crates/irohad/src/amx_relay.rs::async fn run_delivery(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn select_carrier_identity_native(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::fn authorize_new_identity_native(
 -- Rust: crates/irohad/src/amx_relay/ledger.rs::async fn carrier_block(
@@ -173,6 +174,39 @@ inductive Step (p : Plan) (a : Archive) : State → State → Prop where
       Step p a s (selected id n (s.id :: s.prior))
   | finish {s} (live : s.delivered = false) (receipt : AtReceipt p a s true) :
       Step p a s {s with delivered := true}
+
+/-- A handoff with a pending transaction has one more read-only observation
+when the first read leaves time in the visit. This projects the final decision
+after any prefix reads, with the original lease and budget still held. A failed
+read, missing journal entry or unfinished attempt supplies no completed identity.
+Successful persistence and fresh native execution evidence remain prerequisites. -/
+def acknowledgePending (p : Plan) (a : Archive) (s : State) (elapsed cadence : Nat)
+    (completed : Option Identity) : State :=
+  if elapsed < cadence ∧ completed = some s.id ∧ 2 ≤ s.cursor.target ∧
+      s.cursor.tip = s.cursor.target ∧ evidence p a s.cursor.target s.id = some true then
+    { s with delivered := true }
+  else s
+
+/-- An extra observation cannot select a replacement, even on rejection or expiry. -/
+theorem pending_observation_step (p : Plan) (a : Archive) (s : State)
+    (elapsed cadence : Nat) (completed : Option Identity) (live : s.delivered = false) :
+    Step p a s (acknowledgePending p a s elapsed cadence completed) ∧
+    (acknowledgePending p a s elapsed cadence completed).id = s.id ∧
+    (acknowledgePending p a s elapsed cadence completed).ordinal = s.ordinal := by
+  unfold acknowledgePending
+  split
+  next ok => exact ⟨.finish live ok.2.2, rfl, rfl⟩
+  next => exact ⟨.wait s, rfl, rfl⟩
+
+/-- A matching completed journal is insufficient without authenticated execution. -/
+theorem pending_ack_iff (p : Plan) (a : Archive) (s : State)
+    (elapsed cadence : Nat) (completed : Option Identity) (live : s.delivered = false) :
+    (acknowledgePending p a s elapsed cadence completed).delivered = true ↔
+      elapsed < cadence ∧ completed = some s.id ∧ AtReceipt p a s true := by
+  unfold acknowledgePending AtReceipt
+  split
+  next ok => exact ⟨fun _ => ok, fun _ => rfl⟩
+  next bad => simp [bad, live]
 
 inductive Reach (p : Plan) (a : Archive) (s : State) : State → Prop where
   | refl : Reach p a s s

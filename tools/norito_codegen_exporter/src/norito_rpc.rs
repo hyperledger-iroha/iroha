@@ -786,12 +786,8 @@ fn render_verified_publication_pair(
         render_fixture_publication(fixtures_json, alias_setup_fixture, first.path())?;
     let second_manifest =
         render_fixture_publication(fixtures_json, alias_setup_fixture, second.path())?;
-    let first_paths = owned_publication_paths(&first_manifest.fixtures)?;
-    let second_paths = owned_publication_paths(&second_manifest.fixtures)?;
-    normalize_rendered_modes(first.path(), &first_paths)?;
-    normalize_rendered_modes(second.path(), &second_paths)?;
-    let first_snapshot = PublicationSnapshot::capture(first.path(), &first_paths)?;
-    let second_snapshot = PublicationSnapshot::capture(second.path(), &second_paths)?;
+    let first_snapshot = verified_rendered_snapshot(&first, &first_manifest)?;
+    let second_snapshot = verified_rendered_snapshot(&second, &second_manifest)?;
     first_snapshot.require_identical(&second_snapshot)?;
     Ok(VerifiedPublication {
         root: first,
@@ -839,8 +835,19 @@ fn render_fixture_publication(
         &manifest.fixtures,
         &manifest_json,
     )?;
-    verify_all_blob_policies(publication_root, &manifest.fixtures, true)?;
     Ok(manifest)
+}
+fn verified_rendered_snapshot(
+    rendered: &TempDir,
+    manifest: &Manifest,
+) -> Result<PublicationSnapshot> {
+    let root = rendered.path();
+    let paths = owned_publication_paths(&manifest.fixtures)?;
+    // A restrictive umask can leave the newly rendered seal at 0600. Normalize
+    // only our private output before applying the same checks as for tracked files.
+    normalize_rendered_modes(root, &paths)?;
+    verify_all_blob_policies(root, &manifest.fixtures, true)?;
+    PublicationSnapshot::capture(root, &paths)
 }
 fn generate_fixture_artifacts(fixtures_json: &[u8], out_dir: &Path) -> Result<()> {
     let fixtures_value: Value =
@@ -3977,21 +3984,21 @@ mod tests {
             properties["canonical.prefix.hex"],
             format!("00000000{}", properties["compact.length.hex"])
         );
-        assert_eq!(properties["versioned.bytes"], "619");
+        assert_eq!(properties["versioned.bytes"], "607");
         assert_eq!(
             properties["versioned.sha256"],
-            "f8a4e12f40d0d5d92d74a032a4b782b6b3361363a1a313161f2336b68006087f"
+            "9c080e51571b187be111f6658e2e859493d531a5a39fd5d35eba2eb65f9aa6b8"
         );
-        assert_eq!(properties["bare.bytes"], "618");
-        assert_eq!(properties["compact.length.hex"], "da03");
-        assert_eq!(properties["canonical.prefix.hex"], "00000000da03");
+        assert_eq!(properties["bare.bytes"], "606");
+        assert_eq!(properties["compact.length.hex"], "9b03");
+        assert_eq!(properties["canonical.prefix.hex"], "000000009b03");
         assert_eq!(
             properties["canonical.hash"],
-            "76ca8143ab4fc3697dd755576ceb33c82086af30d69d77b030f9817a8e9c2fc3"
+            "91163275e05812ad4a48b5ae18520b025b425fe8d16fa4567f0bb974f770d9a5"
         );
         assert_eq!(
             properties["payload.prehash"],
-            "36b2c7537acc2c100743039539ed28612e5f34e1ecf6df2e2afb4ad55fcebe43"
+            "7716d99f723522852dd9c016c8179aec1a8d535d7bfe1a8a6b42386dcfa42b41"
         );
     }
     #[test]
@@ -4952,6 +4959,21 @@ mod tests {
         let _ = zero_manifest
             .validate(None)
             .expect_err("zero fixture lifetime must be rejected");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn private_render_normalizes_restrictive_seal_mode_before_verification() {
+        let root = tempdir().expect("private publication");
+        let descriptor = fs::read(workspace_root().join(CANONICAL_PAYLOADS)).expect("descriptor");
+        let manifest =
+            render_fixture_publication(&descriptor, &checked_in_alias_setup_fixture(), root.path())
+                .expect("render private fixtures");
+        let seal = root.path().join(CANONICAL_MANIFEST);
+        fs::set_permissions(&seal, fs::Permissions::from_mode(0o600)).expect("restrict seal");
+        let error = require_publication_seal(root.path()).expect_err("reject a private-mode seal");
+        assert!(format!("{error:?}").contains("canonical mode 0644"));
+        verified_rendered_snapshot(&root, &manifest).expect("normalize and verify private tree");
+        require_publication_seal(root.path()).expect("canonical seal after rendering");
     }
     #[test]
     fn verification_report_lists_expected_sdks() {

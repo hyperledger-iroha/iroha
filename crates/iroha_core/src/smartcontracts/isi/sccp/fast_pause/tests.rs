@@ -297,19 +297,33 @@ fn sccp_pause_original_account_refusal_survives_scope_retirement_and_carrier_map
     use crate::state::{
         EvidencePreparationError as Preparation, StateStorageAdmissionError as Storage,
     };
-    use norito::core::{DecodeLimits, DecodeLocalRefusalKind, with_decode_limits_scope};
+    use norito::core::{DecodeLimits, with_decode_limits_scope};
     let original = panel(&[10]);
     let budget = iroha_allocation::AllocationBudget::new(1 << 20);
-    let error = with_decode_limits_scope(
+    let copied = with_decode_limits_scope(
         DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX),
         || accepted_panel(&original, &original.drawn[2], &budget),
     )
-    .expect_err("actual nested account copy requires decoder allocation");
-    let PauseRecordError::Account(attempt) = &error else {
-        panic!("expected the original account-copy attempt: {error:?}");
+    .expect("inline account commitments require no decoder allocation");
+    assert!(copied.accepted.contains(&original.drawn[2]));
+    let required = budget.reserved_bytes();
+    drop(copied);
+    assert!(required > 0);
+    // Leave the real panel graph one byte short to exercise partial refunds.
+    let held = budget
+        .try_reserve_bytes(budget.limit_bytes() - (required - 1))
+        .unwrap();
+    let error = accepted_panel(&original, &original.drawn[2], &budget)
+        .expect_err("the panel still requires charged graph storage");
+    let PauseRecordError::Admission(original_refusal) = &error else {
+        panic!("expected the original panel capacity refusal: {error:?}");
     };
-    let captured = attempt.local_refusal().expect("original enclosing refusal");
-    assert_eq!(captured.kind(), DecodeLocalRefusalKind::EnclosingLimit);
+    let captured = original_refusal.clone();
+    assert!(matches!(
+        captured,
+        iroha_allocation::AllocationRefusal::Capacity { .. }
+    ));
+    drop(held);
     assert_eq!(
         budget.reserved_bytes(),
         0,
@@ -319,7 +333,7 @@ fn sccp_pause_original_account_refusal_survives_scope_retirement_and_carrier_map
     let mut block = state.block(header(2));
     let mut tx = block.transaction();
     let _ = construction_error(&mut tx, error);
-    let Err(Storage::SccpEvidence(Preparation::DecodeResource(retained))) =
+    let Err(Storage::SccpEvidence(Preparation::Admission(retained))) =
         tx.require_storage_admission()
     else {
         panic!("carrier must retain the exact local refusal");

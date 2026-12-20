@@ -620,12 +620,12 @@ fn assert_original_partial_leg_prefix(
         .with_leg(instruction, 0, pool, |_| -> Result<(), ()> {
             panic!("partial graph grants no execution result");
         })
-        .expect_err("the next original key cannot fit beside retained prefix and actual blocker");
+        .expect_err("the Quantity digits cannot fit beside the controls and blocker");
     let crate::sumeragi::amx::NativeLegExecutionError::Decode(AmxLegDecodeErrorV1::Allocation(
         ChargedBufferError::Admission(original_refusal),
     )) = failure
     else {
-        panic!("actual original key admission refusal");
+        panic!("original Quantity digit admission refusal");
     };
     let AllocationRefusal::Capacity {
         requested_bytes,
@@ -665,7 +665,9 @@ fn assert_original_partial_leg_prefix(
     });
     let crate::sumeragi::amx::NativeLegExecutionError::Decode(AmxLegDecodeErrorV1::Allocation(
         ChargedBufferError::Admission(repeated),
-    )) = retry.unwrap().expect_err("same original failed key")
+    )) = retry
+        .unwrap()
+        .expect_err("same original Quantity digit refusal")
     else {
         panic!("original retry admission cause");
     };
@@ -749,7 +751,7 @@ fn rejected_amx_worker_occurrence_retains_source_prefix_and_replays_before_later
                     let (visits, cause, bytes) = observation.partial_snapshot();
                     assert_eq!(visits, 1);
                     assert_eq!(cause.as_deref(), Some(ordinary.as_str()));
-                    assert_eq!(bytes, Some(original_prefix), "the real decoder admitted both original keys and mantissa before late scale rejection");
+                    assert_eq!(bytes, Some(original_prefix), "the decoder retained its controls and mantissa before late scale rejection");
                     assert_eq!(observation.snapshot().0, 1, "only genuine B completes its canonical leg");
                     let PublicationPhase::Executed { valid, .. } = &worker.live.as_ref().unwrap().phase else { panic!("actual executed original inputs"); };
                     assert_eq!(valid.as_ref().external_entrypoint_count(), 2);
