@@ -1537,7 +1537,6 @@ state_test! { sync trigger_batch_contract_calls_advance_nft_sequence
         events::execute_trigger::ExecuteTriggerEvent,
         transaction::{ExecutableBatchItem, executable::ContractInvocation},
     };
-    use iroha_test_samples::ALICE_KEYPAIR;
     let_row! { (program, manifest) = kotodama_lang::compiler::Compiler::new() .compile_source_with_manifest( r"
 seiyaku SequentialNfts { permission CanInvokeContractEntrypoint;
   kotoage fn run() authorize(CanInvokeContractEntrypoint) {

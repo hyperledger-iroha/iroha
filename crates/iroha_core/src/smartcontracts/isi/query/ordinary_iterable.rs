@@ -3163,9 +3163,6 @@ mod tests {
             Err(Error::CapacityLimit)
         ));
     }
-    // Torii admits full actions under a separate source profile (see
-    // specs/torii_query_cursor_modes.md). Active IDs keep the name/ID profile.
-    const FULL_TRIGGER_SOURCE_BYTES: u64 = 4 * 1024;
 
     #[test]
     fn bounded_trigger_rows_preserve_typed_order_and_frozen_cursor_prefix() {
@@ -3173,7 +3170,9 @@ mod tests {
         use iroha_primitives::nonzero;
         let state = trigger_test_state();
         let view = state.view();
+        // Full trigger actions and active IDs have separate Torii source profiles.
         let limits = trigger_test_limits(super::super::ORDINARY_TRIGGER_SOURCE_BYTES);
+        let id_limits = trigger_test_limits(super::super::ORDINARY_NAME_ID_SOURCE_BYTES);
         let params = QueryParams {
             fetch_size: FetchSize::new(Some(nonzero!(2_u64))),
             ..QueryParams::default()

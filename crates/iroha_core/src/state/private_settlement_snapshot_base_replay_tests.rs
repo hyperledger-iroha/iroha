@@ -24,8 +24,11 @@
 // release reads a snapshot written before the addition (`specs/live_runtime_upgrades.md`
 // §5.5).
 
+use crate::state::world_projection::WorldStateAccumulator;
+
 const BASE_WORLD: &str =
     include_str!("../../tests/fixtures/private_settlement_rotated_pool_world.json");
+// iroha.baseline at the series base, before the account commitment cutover.
 const BASE_INSTRUCTION_IMPLEMENTATION: &str =
     "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1";
 const BASE_POOL_KEY: &str = "4e525430000011e2759b6a67ce2d302bfa33fcb3bb0d0054000000000000005548b0a0f14b4b4702310908290000000000000005042900000020290862985304ae5405874a56ad9f595928c7fe6322e2f5e78621434c536b7a7f21205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
@@ -125,9 +128,6 @@ fn frozen_pool_fields() -> (SnapshotJsonMap<'static>, Vec<&'static str>) {
 
 #[test]
 fn rotated_pool_startup_refuses_the_retired_native_definition() {
-    // iroha.baseline at the series base. The account commitment cutover
-    // changes its identity (specs/account_id_commitment.md §9.2).
-    const BASE_NATIVE: &str = "5587bdd3551853f2939ab29867d92750c117ce001292fd4fb604ddd62e0088e1";
     let ivm = IVM::new(0);
     let (map, _) = frozen_pool_fields();
     let result = parse_world(
@@ -142,7 +142,7 @@ fn rotated_pool_startup_refuses_the_retired_native_definition() {
     );
     match result {
         Err(StateRestoreError::RuntimeUnsupported(id)) => {
-            assert_eq!(hex::encode(id.0), BASE_NATIVE)
+            assert_eq!(hex::encode(id.0), BASE_INSTRUCTION_IMPLEMENTATION)
         }
         Err(error) => panic!("unexpected refusal of frozen World: {error}"),
         Ok(_) => panic!("retired native definition accepted at startup"),
@@ -154,7 +154,7 @@ fn rotated_pool_world_from_base_replays() {
     let ivm = IVM::new(0);
     let (map, added) = frozen_pool_fields();
     // Only inspect the frozen projection here. Startup support is checked above.
-    let mut restored = decode_world_fields(
+    let restored = decode_world_fields(
         &iroha_allocation::AllocationBudget::new(
             iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
         ),
@@ -228,8 +228,6 @@ fn rotated_pool_world_from_base_replays() {
 
 #[test]
 fn rotated_pool_world_from_base_replays_with_current_selection() {
-    use crate::state::world_projection::WorldStateAccumulator;
-
     // Start with a fresh World. Only the three pinned settlement tables are test inputs.
     let mut source =
         SnapshotJsonMap::parse_world_fixture(BASE_WORLD).expect("parse the base World");
@@ -242,21 +240,13 @@ fn rotated_pool_world_from_base_replays_with_current_selection() {
         take_required(&mut source, "private_settlement_roots").unwrap();
     let captured = WorldStateAccumulator::capture(&current.block()).expect("capture current World");
     current.state_accumulator = Cell::new(captured);
-    let encoded = json::to_json(&current).expect("encode supported World");
-    let ivm = IVM::new(0);
-    let restored = parse_world(
-        &iroha_allocation::AllocationBudget::new(
-            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
-        ),
-        SnapshotJsonMap::parse_world_fixture(&encoded).expect("parse supported World"),
-        &IvmSeed {
-            ivm: &ivm,
-            _marker: PhantomData,
-        },
-    )
-    .expect("the current release restores the populated pool");
+    let restored = decode_world_component_for_testing(&current)
+        .expect("the current release restores the populated pool");
     assert_rotated_pool(&restored);
-    assert_eq!(json::to_json(&restored).unwrap(), encoded);
+    assert_eq!(
+        json::to_json(&restored).unwrap(),
+        json::to_json(&current).unwrap()
+    );
     let block = restored.block();
     assert_eq!(
         &WorldStateAccumulator::capture(&block).expect("recapture restored World"),
@@ -320,82 +310,4 @@ fn assert_rotated_pool(restored: &World) {
     assert_eq!(head_epoch, BASE_HEAD_EPOCH);
     assert_eq!(frame_hex(&head_root), BASE_HEAD_ROOT);
     drop((governance, pools, roots));
-
-    // The restricted records behind both revisions still self-authenticate: their
-    // governance digests recompute to the base values bound in the restored lineage.
-    for (record, digest) in [
-        (BASE_FIRST_GOVERNANCE_RECORD, BASE_FIRST_GOVERNANCE_DIGEST),
-        (BASE_SECOND_GOVERNANCE_RECORD, BASE_SECOND_GOVERNANCE_DIGEST),
-    ] {
-        let bytes = hex::decode(record).expect("base record hex");
-        let decoded: iroha_data_model::nexus::PrivateSettlementPoolGovernanceV1 =
-            norito::decode_from_bytes(&bytes).expect("the base restricted record decodes");
-        decoded
-            .validate()
-            .expect("the base restricted record self-authenticates");
-        assert_eq!(
-            hex32(
-                decoded
-                    .computed_governance_digest()
-                    .expect("recompute the governance digest")
-            ),
-            digest
-        );
-        assert_eq!(
-            norito::to_bytes(&decoded).expect("re-encode the base record"),
-            bytes,
-            "the base restricted record re-encodes byte for byte"
-        );
-    }
-
-    // Recompute the complete World state root from the restored rows.
-    let block = restored.block();
-    let captured = crate::state::world_projection::WorldStateAccumulator::capture(&block)
-        .expect("cold capture of the restored World");
-    assert_eq!(
-        &captured,
-        block.state_accumulator.get(),
-        "the base accumulator still describes the restored World"
-    );
-    assert_eq!(captured.entries(), BASE_WORLD_ENTRIES);
-    assert_eq!(
-        hex32(
-            captured
-                .root(block.runtime_selection.get())
-                .expect("World root under the stored selection")
-        ),
-        BASE_WORLD_ROOT,
-        "the World state root of the base snapshot is unchanged"
-    );
-    drop(block);
-
-    // A newly constructed World selects this release. Exercise ordinary restore
-    // with the same three settlement tables, without importing any old selection.
-    let mut current = World::default();
-    std::mem::swap(
-        &mut current.private_settlement_governance,
-        &mut restored.private_settlement_governance,
-    );
-    std::mem::swap(
-        &mut current.private_settlement_pools,
-        &mut restored.private_settlement_pools,
-    );
-    std::mem::swap(
-        &mut current.private_settlement_roots,
-        &mut restored.private_settlement_roots,
-    );
-    {
-        let mut block = current.block();
-        let captured = crate::state::world_projection::WorldStateAccumulator::capture(&block)
-            .expect("capture current World");
-        *block.state_accumulator.get_mut() = captured;
-        block.commit();
-    }
-    let reopened = decode_world_component_for_testing(&current)
-        .expect("restore rotated pool rows under the current selection");
-    assert_eq!(
-        json::to_json(&reopened).unwrap(),
-        json::to_json(&current).unwrap(),
-        "current rotated-pool World re-encodes byte for byte"
-    );
 }

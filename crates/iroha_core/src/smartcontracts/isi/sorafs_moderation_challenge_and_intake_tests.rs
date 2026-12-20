@@ -1,9 +1,4 @@
-fn sccp_retained_challenge_fixture(finalized: bool) -> Fixture {
-    let mut fixture = Fixture::new_with_genesis(
-        1,
-        &policy(),
-        crate::smartcontracts::isi::sccp::test_support::create_empty_routes,
-    );
+fn sccp_retained_challenge_fixture(mut fixture: Fixture, finalized: bool) -> Fixture {
     let challenger = account(&fixture.outsider);
     fixture
         .run(2_500, |tx| {
