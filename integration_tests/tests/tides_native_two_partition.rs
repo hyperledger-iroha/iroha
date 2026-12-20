@@ -36,6 +36,7 @@ use iroha_executor_data_model::permission::{
 };
 use iroha_model_base::{metadata::Metadata, topology::DataSpaceId};
 use iroha_test_network::{NetworkBuilder, read_on_dedicated_thread};
+use iroha_torii_shared::status::Status;
 use sha2::Digest as _;
 use std::{
     num::NonZeroU64,
@@ -215,6 +216,84 @@ fn tides_fixture_has_bounded_real_ivm_entrypoints() -> Result<()> {
     Ok(())
 }
 
+// The height selects a candidate for the all-peer checks below. A busy
+// diagnostic read must never repeat the restart or submit another transfer.
+async fn recovered_height<F, Fut>(timeout: Duration, read: F) -> Result<u64>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Status>>,
+{
+    let status = crate::status_poll::read_once(timeout, read)
+        .await
+        .wrap_err("read final Tides height after validator restart")?;
+    Ok(status.blocks)
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovered_height_waits_for_the_original_busy_peer() -> Result<()> {
+    let start = tokio::time::Instant::now();
+    let delay = Duration::from_secs(1);
+    let mut replies = [
+        Err(iroha::Error::StatusUnavailable {
+            reason: Some(iroha::StatusFailureReason::StateBusy),
+            retry_after: Some(delay),
+        }
+        .into()),
+        Ok(Status {
+            blocks: 64,
+            ..Status::default()
+        }),
+    ]
+    .into_iter();
+    let height = recovered_height(Duration::from_secs(2), || {
+        std::future::ready(replies.next().expect("unexpected extra status read"))
+    })
+    .await?;
+    assert_eq!(height, 64);
+    assert_eq!(replies.len(), 0);
+    assert_eq!(start.elapsed(), delay);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovered_height_preserves_the_deadline_and_terminal_errors() {
+    let timeout = Duration::from_secs(2);
+    let start = tokio::time::Instant::now();
+    let mut reads = 0;
+    let error = recovered_height(timeout, || {
+        reads += 1;
+        std::future::ready(Err(iroha::Error::StatusUnavailable {
+            reason: Some(iroha::StatusFailureReason::StateBusy),
+            retry_after: Some(Duration::from_secs(30)),
+        }
+        .into()))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(reads, 1);
+    assert_eq!(start.elapsed(), timeout);
+    assert!(matches!(
+        error.downcast_ref::<iroha::Error>(),
+        Some(iroha::Error::StatusUnavailable {
+            reason: Some(iroha::StatusFailureReason::StateBusy),
+            ..
+        })
+    ));
+
+    let error = recovered_height(timeout, || {
+        reads += 1;
+        std::future::ready(Err(eyre!("unclassified status failure")))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(reads, 2);
+    assert_eq!(start.elapsed(), timeout);
+    assert_eq!(
+        error.root_cause().to_string(),
+        "unclassified status failure"
+    );
+}
+
 #[test]
 fn tides_two_partition_native_restart() -> Result<()> {
     let worker = std::thread::Builder::new()
@@ -319,9 +398,8 @@ async fn run() -> Result<()> {
     })
     .await?;
     let deployment_height = wait_for_tx_applied(
-        &http,
-        client.client().endpoint(),
-        &hex::encode(deployment.as_ref()),
+        client.client(),
+        deployment,
         OBSERVATION_TIMEOUT,
         "Tides deploy",
     )
@@ -412,9 +490,8 @@ async fn run() -> Result<()> {
     })
     .await?;
     let registration_height = wait_for_tx_applied(
-        &http,
-        client.client().endpoint(),
-        &hex::encode(registered.as_ref()),
+        client.client(),
+        registered,
         OBSERVATION_TIMEOUT,
         "Tides schedules",
     )
@@ -467,7 +544,10 @@ async fn run() -> Result<()> {
     .map_err(|_| eyre!("Tides validator restart timed out"))??;
     await_state(&http, &client, &address, "a_tick", i64::from(ADVANCES)).await?;
     await_state(&http, &client, &address, "b_tick", i64::from(ADVANCES)).await?;
-    let height = client.client().status().get().await?.blocks;
+    let height = recovered_height(client.client().torii_request_timeout(), || async {
+        client.client().status().get().await.map_err(Into::into)
+    })
+    .await?;
     network.ensure_blocks(height).await?;
     let fields = [
         "a_tick",

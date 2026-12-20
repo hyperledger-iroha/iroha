@@ -3422,6 +3422,82 @@ async fn canonical_visibility_busy_source_is_capacity_and_preserves_request_nonc
 
 #[cfg(feature = "app_api")]
 #[tokio::test]
+async fn soracloud_policy_revoke_waits_for_authentication_before_single_dispatch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tower::ServiceExt as _;
+
+    let _guard = crate::tests_runtime_handlers::app_auth_test_guard(
+        crate::app_auth::CanonicalRequestAuthConfig::default(),
+    );
+    let key_pair = routed_read_ed25519_test_keypair(0x99);
+    let authority = AccountId::new(key_pair.public_key().clone());
+    let mut app = mk_app_state_for_tests_with_world(world_with_account(&authority));
+    Arc::get_mut(&mut app).unwrap().query_queue_timeout = Duration::from_secs(5);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = calls.clone();
+    let path = route_catalog::application_api::SORACLOUD_AGENT_POLICY_REVOKE_POST.path();
+    let router = axum::Router::new()
+        .route(
+            path,
+            axum::routing::post(move || {
+                let calls = handler_calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            enforce_soracloud_signed_mutation_request,
+        ));
+    let body = br#"{"apartment_name":"ops_agent","capability":"agent.autonomy.run"}"#;
+    let headers = crate::tests_runtime_handlers::signed_network_app_headers(
+        app.state.network_id_ref(),
+        &authority,
+        &key_pair,
+        &Method::POST,
+        &path.parse().unwrap(),
+        body,
+    );
+    let request = || {
+        let mut request = Request::post(path).body(Body::from(body.to_vec())).unwrap();
+        *request.headers_mut() = headers.clone();
+        request
+    };
+
+    let pool = &app.query_fanout_inflight;
+    let before = pool.available_permits();
+    let occupied = pool.try_acquire_parts([pool.capacity_bytes()]).unwrap();
+    let (release, holder) = hold_canonical_auth_publication_for_test(app.state.clone());
+    let mut waiting = Box::pin(router.clone().oneshot(request()));
+    assert!(
+        futures::poll!(waiting.as_mut()).is_pending(),
+        "wait for the authentication owner"
+    );
+    drop(occupied);
+    assert!(
+        futures::poll!(waiting.as_mut()).is_pending(),
+        "wait for the State publication"
+    );
+    assert!(app.auth_publication_waiters.reserved_bytes() > 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(release);
+    holder.join().expect("release original writer");
+
+    assert_eq!(waiting.await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(app.auth_publication_waiters.reserved_bytes(), 0);
+    assert_eq!(pool.available_permits(), before);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        router.oneshot(request()).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "app_api")]
+#[tokio::test]
 async fn signed_accounts_get_waits_for_publication_and_preserves_replay_boundary() {
     use tower::ServiceExt as _;
     let key_pair = routed_read_ed25519_test_keypair(0x98);

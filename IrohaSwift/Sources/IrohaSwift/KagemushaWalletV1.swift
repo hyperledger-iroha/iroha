@@ -197,6 +197,11 @@ public final class KagemushaWalletV1: KagemushaWalletCleanupResourceV1, @uncheck
     if retained.status == 32 { return nil }
     return try setup(retained.feeClaimInput(beneficiary: beneficiary)).feeClaimOriginal()
   }
+  /// Convert an already held Payment and completed Request for the historical beneficiary.
+  /// Native checks their exact bindings. This reads no retained fee claim and submits nothing.
+  public func heldFeeClaimTransport(payment: Data, request: Data, beneficiary: Data) throws -> Data {
+    try setup(.init(selector: 60, first: payment, second: request, third: beneficiary)).feeClaimOriginal()
+  }
   /// Read durably retained native Load epoch authority, never an HTTP cursor.
   public func epochProgress() throws -> KagemushaWalletEpochProgressV1 {
     try .init(setup(.init(selector: 52)))

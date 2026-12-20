@@ -978,20 +978,15 @@ mod tests {
         }
     }
 
-    /// New signing keys default to ML-DSA-65. A leg whose payer, recipient and sponsor are
-    /// ML-DSA-65 accounts carries eleven public keys and four signatures in its canonical
-    /// private plaintext: the three account identifiers, the payer authorization's account and
-    /// signer, and each view-key authorization's account and signer. That plaintext fits none of
-    /// the 4, 16 and 64 KiB classes: sealing under a policy revision fixing any of them refuses
-    /// it with the typed size error, which names neither the class nor the size. Only a policy
-    /// fixing the 256 KiB class seals it, and every governed auditor opens the same bytes. The
-    /// same leg with the fixture's Ed25519 accounts needs the 16 KiB class.
+    /// Account identifiers are fixed-width commitments. Four authorization entries carry
+    /// ML-DSA-65 signer keys and signatures. Their leg first fits at 64 KiB and also opens
+    /// under a 256 KiB policy. Smaller policies refuse it without disclosing the size.
     #[test]
-    fn ml_dsa_accounts_fit_only_the_256_kib_capsule_class() {
+    fn ml_dsa_accounts_first_fit_the_64_kib_capsule_class() {
         use PrivateSettlementCapsulePaddingV1::{KiB4, KiB16, KiB64, KiB256};
         let classes = [KiB4, KiB16, KiB64, KiB256];
         let smallest_class = smallest_capsule_padding_v1;
-        let base = fixture_with_padding(KiB256);
+        let base = fixture_with_padding(KiB64);
         let ed25519_bytes = base.plaintext.len();
         assert_eq!(smallest_class(ed25519_bytes), Some(KiB16));
 
@@ -1084,11 +1079,12 @@ mod tests {
                 .len(),
             classes.map(private_settlement_capsule_plaintext_capacity_v1)
         );
-        assert_eq!(smallest_class(canonical.len()), Some(KiB256));
+        assert_eq!(canonical.len(), 45_500);
+        assert_eq!(smallest_class(canonical.len()), Some(KiB64));
 
         let mut rng = iroha_crypto::rng_from_seed_slice(b"ML-DSA private settlement capsule");
-        for padding in [KiB4, KiB16, KiB64] {
-            // A policy revision fixing a class below 256 KiB; the AAD names that revision.
+        for padding in [KiB4, KiB16] {
+            // The AAD names the policy revision fixing this smaller class.
             let smaller = fixture_with_padding(padding);
             assert_eq!(smaller.policy.body.capsule_padding, padding);
             let error = seal_private_settlement_audit_capsule_v1_with_rng(
@@ -1100,7 +1096,7 @@ mod tests {
                 &smaller.policy,
                 &mut rng,
             )
-            .expect_err("a class below 256 KiB must refuse the ML-DSA leg");
+            .expect_err("a class below 64 KiB must refuse the ML-DSA leg");
             assert_eq!(
                 error,
                 PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextSize
@@ -1111,27 +1107,33 @@ mod tests {
             );
         }
 
-        let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
-            &canonical,
-            aad,
-            &base.policy,
-            &mut rng,
-        )
-        .expect("the 256 KiB class seals the ML-DSA leg");
-        assert_eq!(capsule.padding, KiB256);
-        assert_eq!(capsule.ciphertext.len(), KiB256.ciphertext_bytes());
-        capsule
-            .validate_against(&base.policy)
-            .expect("wire remains valid");
-        for (auditor_id, recipient_key) in &base.recipients {
-            let opened = open_private_settlement_audit_capsule_v1(
-                &capsule,
-                &base.policy,
-                auditor_id,
-                recipient_key.secret(),
+        for padding in [KiB64, KiB256] {
+            let accepted = fixture_with_padding(padding);
+            let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
+                &canonical,
+                PrivateSettlementAuditAadV1 {
+                    audit_policy_digest: accepted.policy.policy_digest,
+                    ..aad
+                },
+                &accepted.policy,
+                &mut rng,
             )
-            .expect("governed auditor opens the 256 KiB capsule");
-            assert_eq!(opened.as_slice(), canonical.as_slice());
+            .expect("a fitting class seals the ML-DSA leg");
+            assert_eq!(capsule.padding, padding);
+            assert_eq!(capsule.ciphertext.len(), padding.ciphertext_bytes());
+            capsule
+                .validate_against(&accepted.policy)
+                .expect("wire remains valid");
+            for (auditor_id, recipient_key) in &accepted.recipients {
+                let opened = open_private_settlement_audit_capsule_v1(
+                    &capsule,
+                    &accepted.policy,
+                    auditor_id,
+                    recipient_key.secret(),
+                )
+                .expect("governed auditor opens the capsule");
+                assert_eq!(opened.as_slice(), canonical.as_slice());
+            }
         }
     }
 
@@ -1139,15 +1141,16 @@ mod tests {
     /// length depends on the payer, recipient and sponsor key algorithms. A leg of single-key
     /// accounts carries seven account identifiers (the payer three times, the recipient and the
     /// sponsor twice each) and four signature entries (the payer authorization and the
-    /// recipient, payer-change and sponsor view-key authorizations). Canonical Norito frames
-    /// every byte of a public key and of a signature separately, so each costs about two bytes.
+    /// recipient, payer-change and sponsor view-key authorizations). Account commitments
+    /// have a fixed width. Only the signature entries carry algorithm-specific signer keys
+    /// and signatures.
     ///
     /// Every length below is pinned: this test fails if the plaintext layout, the encoding, or a
     /// key or signature width changes. Under a policy revision fixing a class below the smallest
     /// that fits, sealing refuses the leg with the typed size error; under one fixing that class
     /// or a larger one, the leg is a complete valid fixture leg of its bundle, its capsule is
     /// valid against the policy, and the governed auditor opens the same bytes. The capsule
-    /// of the canonical Ed25519 leg under one Ed25519 auditor is the 18,025-byte `KiB16` capsule
+    /// of the canonical Ed25519 leg under one Ed25519 auditor is the 18,004-byte `KiB16` capsule
     /// that the real-process happy-day harness measures (`capsule_norito_bytes`).
     #[test]
     fn capsule_class_of_a_leg_is_pinned_by_payer_recipient_and_sponsor_algorithms() {
@@ -1169,7 +1172,7 @@ mod tests {
             norito::encode_canonical(&canonical_fixture.plaintext)
                 .expect("canonical Ed25519 leg")
                 .len(),
-            4_314
+            4_175
         );
         let canonical_capsule = &canonical_fixture.sidecar.payload.audit_capsule;
         assert_eq!(canonical_capsule.padding, KiB16);
@@ -1177,7 +1180,7 @@ mod tests {
             norito::encode_canonical(canonical_capsule)
                 .expect("canonical capsule")
                 .len(),
-            18_025
+            18_004
         );
 
         // One account identifier and one signature entry, by algorithm.
@@ -1209,19 +1212,19 @@ mod tests {
         assert_eq!(
             widths,
             [
-                (Ed25519, 32, 64, 119, 253),
+                (Ed25519, 32, 64, 98, 253),
                 (
                     MlDsa,
                     ML_DSA_65_PUBLIC_KEY_BYTES,
                     ML_DSA_65_SIGNATURE_BYTES,
-                    3_960,
+                    98,
                     10_584
                 ),
                 (
                     MlDsa87,
                     iroha_crypto::ML_DSA_87_PUBLIC_KEY_BYTES,
                     iroha_crypto::ML_DSA_87_SIGNATURE_BYTES,
-                    5_240,
+                    98,
                     14_500
                 ),
             ]
@@ -1303,10 +1306,17 @@ mod tests {
                 )
                 .expect("the governed auditor opens the capsule");
                 assert_eq!(opened.as_slice(), leg_plaintext.as_slice());
+                let capsule_bytes = norito::encode_canonical(capsule)
+                    .expect("capsule encodes")
+                    .len();
+                let expected = match padding {
+                    KiB4 => panic!("no fixture roster fits in 4 KiB"),
+                    KiB16 => 18_004,
+                    KiB64 => 67_156,
+                    KiB256 => 263_764,
+                };
+                assert_eq!(capsule_bytes, expected, "{roster:?} in {padding:?}");
                 if smallest.is_none() {
-                    let capsule_bytes = norito::encode_canonical(capsule)
-                        .expect("capsule encodes")
-                        .len();
                     smallest = Some((padding, capsule_bytes));
                 }
             }
@@ -1320,12 +1330,12 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ([Ed25519, Ed25519, Ed25519], 4_314, KiB16, 18_025),
-                ([MlDsa, MlDsa, MlDsa], 72_533, KiB256, 263_785),
-                ([MlDsa87, MlDsa87, MlDsa87], 97_164, KiB256, 263_785),
-                ([MlDsa, Ed25519, Ed25519], 36_503, KiB64, 67_177),
-                ([Ed25519, MlDsa, Ed25519], 22_330, KiB64, 67_177),
-                ([Ed25519, Ed25519, MlDsa], 22_330, KiB64, 67_177),
+                ([Ed25519, Ed25519, Ed25519], 4_175, KiB16, 18_004),
+                ([MlDsa, MlDsa, MlDsa], 45_500, KiB64, 67_156),
+                ([MlDsa87, MlDsa87, MlDsa87], 61_164, KiB64, 67_156),
+                ([MlDsa, Ed25519, Ed25519], 24_837, KiB64, 67_156),
+                ([Ed25519, MlDsa, Ed25519], 14_506, KiB16, 18_004),
+                ([Ed25519, Ed25519, MlDsa], 14_506, KiB16, 18_004),
             ]
         );
     }

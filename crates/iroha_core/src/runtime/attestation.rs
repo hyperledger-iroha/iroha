@@ -287,10 +287,12 @@ fn schedule_attempt_error(
 /// while its key is a member of `committee`. The attestation names this validator, not the
 /// committee, so it keeps counting across committee changes while the validator stays a member.
 /// Sign the full frozen interval so that the statement also counts after a delayed start.
+/// A transaction in the next block needs at least one later block start before expiry.
 ///
 /// # Errors
 /// The change set is not scheduled or no longer applies, this node is not in the committee,
-/// this release cannot execute the successor, or the attestation cannot be signed.
+/// no usable carrier remains, this release cannot execute the successor, or the
+/// attestation cannot be signed or would regress previously admitted support.
 pub fn sign_support(
     world: &impl WorldReadOnly,
     committee: &[PublicKey],
@@ -324,7 +326,21 @@ pub fn sign_support(
         .into());
     }
     let effective_height = change_set.effective_height;
-    SupportAttestationV1 {
+    let valid_until = record.support_window_end().ok_or_else(|| {
+        NodeAttestationError::NoLongerApplies("support window end overflows".into())
+    })?;
+    // Block start precedes transactions. A statement first carried at tip + 1
+    // can count no earlier than tip + 2, even for a single-height window.
+    if committed_height
+        .checked_add(2)
+        .is_none_or(|start| start >= valid_until)
+    {
+        return Err(NodeAttestationError::NoLongerApplies(
+            "the next carrier leaves no block start before the support window closes".into(),
+        )
+        .into());
+    }
+    let signed = SupportAttestationV1 {
         network: change_set.network,
         root: change_set.root,
         change_set: id,
@@ -335,15 +351,17 @@ pub fn sign_support(
         // the successor against.
         tested_checkpoint: committed_height,
         valid_from: effective_height,
-        valid_until: record.support_window_end().ok_or_else(|| {
-            NodeAttestationError::NoLongerApplies("support window end overflows".into())
-        })?,
+        valid_until,
         release,
         validator,
     }
     .sign(key_pair.private_key())
-    .map_err(NodeAttestationError::from)
-    .map_err(ExecutionAttemptError::Rejected)
+    .map_err(NodeAttestationError::from)?;
+    // An earlier statement can have a later expiry. Apply the same retained
+    // order as admission before returning a draft for the operator to relay.
+    super::change_set::check_attestation(&record, id, &signed, committee)
+        .map_err(|error| NodeAttestationError::NoLongerApplies(error.to_string()))?;
+    Ok(signed)
 }
 
 #[cfg(test)]

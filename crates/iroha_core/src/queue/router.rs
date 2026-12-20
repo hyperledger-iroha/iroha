@@ -9323,7 +9323,7 @@ fn account_matches_literal_or_encoded(
 pub(crate) fn account_pattern_refusal(
     error: iroha_data_model::account::address::AccountAddressError,
 ) -> Result<bool, ExecutionDeferred> {
-    crate::execution_attempt::account_address_refusal(error).map_or(Ok(false), Err)
+    crate::execution_attempt::i105_address_refusal(error).map_or(Ok(false), Err)
 }
 fn account_matches(
     pattern: &str,

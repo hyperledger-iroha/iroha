@@ -879,6 +879,7 @@ fn record_agent_autonomy_execution_is_exactly_once_and_audited() -> Result<(), e
         event.action,
         iroha_data_model::soracloud::SoraAgentApartmentActionV1::AutonomyRunExecuted
     );
+    assert_eq!(&event.signer, ALICE_KEYPAIR.public_key());
     assert_eq!(event.run_id.as_deref(), Some(approved_run.run_id.as_str()));
     assert_eq!(
         event.request_id.as_deref(),

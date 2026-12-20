@@ -1,6 +1,6 @@
 //! Authenticated experimental backend on the installed runtime's exclusive provider.
 use super::*;
-use iroha_core_zk::kagemusha_spartan_native::{FutureRuntime, native};
+use iroha_core_zk::kagemusha_spartan_native::{FutureRuntime, ReviewCapsule, native};
 
 #[cfg(any(test, target_os = "ios"))]
 mod apple_confirmation;
@@ -138,7 +138,7 @@ pub(super) trait FutureSession: Send {
 }
 struct Review {
     slot: advance::KagemushaWalletSlotIdV1,
-    capsule: native::RecoveryCapsule,
+    capsule: ReviewCapsule,
     digest: [u8; 32],
     bytes: Vec<u8>,
     last_confirmation: Option<([u8; 32], Vec<u8>)>,
@@ -210,8 +210,8 @@ impl<P: advance::KagemushaWalletPlatformV1 + 'static, S: Send> FutureSession for
                 let bytes = prepared.review_bytes()?;
                 let token = self.reviews.insert(Review {
                     slot,
-                    capsule: prepared.capsule().clone(),
                     digest: *prepared.capsule_digest(),
+                    capsule: prepared.into_review_capsule(),
                     bytes: bytes.clone(),
                     last_confirmation: None,
                 })?;

@@ -2606,8 +2606,8 @@ impl IVM {
     }
     /// Effective syscall policy for the currently loaded program.
     ///
-    /// Both named policies use ABI V1. The admitted header's exact identity survives
-    /// warm prepared loads and snapshots; no current-root or cache heuristic selects it.
+    /// Every supported policy uses ABI V1. Warm prepared loads and snapshots
+    /// preserve the exact identity from the admitted header.
     pub fn syscall_policy(&self) -> SyscallPolicy {
         debug_assert_eq!(self.metadata.abi_version, 1);
         self.profile.policy()

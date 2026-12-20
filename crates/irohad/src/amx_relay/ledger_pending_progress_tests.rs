@@ -228,7 +228,13 @@ async fn retired_native_prefix_cannot_reacquire_capacity_ahead_of_waiting_origin
     assert!(admissions.consider(waiting_position, true));
     assert!(matches!(
         ledger
-            .begin_observation(waiting_position.plan, instruction, None, None)
+            .begin_observation(
+                waiting_position.plan,
+                instruction,
+                None,
+                None,
+                Observation::Admit
+            )
             .unwrap_err()
             .downcast_ref::<super::super::pending_custody::CustodyError>(),
         Some(super::super::pending_custody::CustodyError::Capacity)
@@ -258,7 +264,13 @@ async fn retired_native_prefix_cannot_reacquire_capacity_ahead_of_waiting_origin
         assert!(admissions.consider(waiting_position, true));
         assert!(
             ledger
-                .begin_observation(waiting_position.plan, instruction, None, None)
+                .begin_observation(
+                    waiting_position.plan,
+                    instruction,
+                    None,
+                    None,
+                    Observation::Admit
+                )
                 .is_err()
         );
         admissions.finish_sweep();
@@ -292,6 +304,95 @@ async fn retired_native_prefix_cannot_reacquire_capacity_ahead_of_waiting_origin
             .has_pending(first_position.plan, instruction, None)
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn lagging_source_resumes_exact_pending_carrier_and_never_readmits_a_retired_slot() {
+    use super::super::admission::{AdmissionPosition, FreshAdmissions};
+    use super::super::pending_custody::CustodyError;
+    let (mut ledger, source, identities) = fixture();
+    ledger.custody =
+        PendingCustody::for_test_with_capacity(&ledger.original, ledger.authority.clone(), 1);
+    let instruction = ledger.instruction.lock().unwrap().unwrap();
+    let waiting = AdmissionPosition {
+        height: 2,
+        ordinal: 0,
+        plan: identities[&2].signed_transaction_hash,
+    };
+    // Source H3 was admitted before restart. Its exact carrier's execution is
+    // independently certified at destination H8, beyond one observation budget.
+    let restored = identities[&8];
+    let plan = restored.signed_transaction_hash;
+    assert!(!applied(observe(&ledger, &restored).await, 8));
+    ledger = reopen(&ledger);
+    let mut admissions = FreshAdmissions::default();
+    assert_eq!(admissions.sweep_tip(2), 2);
+    assert!(admissions.consider(waiting, true));
+    let refusal = ledger
+        .begin_observation(waiting.plan, instruction, None, None, Observation::Admit)
+        .unwrap_err();
+    assert!(matches!(
+        refusal.downcast_ref::<CustodyError>(),
+        Some(CustodyError::Capacity)
+    ));
+    assert!(!admissions.finish_sweep());
+
+    let mut completed = false;
+    for observed in 3..=TIP {
+        let through = admissions.sweep_tip(observed);
+        assert_eq!(admissions.frontier(observed), 2);
+        assert!(admissions.consider(waiting, true));
+        assert!(!admissions.consider(
+            AdmissionPosition {
+                height: 3,
+                ordinal: 1,
+                plan: [9; 32]
+            },
+            true
+        ));
+        if through >= 3 {
+            assert!(ledger.has_pending(plan, instruction, None).unwrap());
+            let lease = ledger
+                .begin_observation(plan, instruction, None, None, Observation::Reopen)
+                .unwrap();
+            let before = source.requests.lock().unwrap().len();
+            completed = applied(ledger.committed_outcome(&restored).await, 8);
+            assert!(source.requests.lock().unwrap().len() - before <= READS);
+            retain_bounded_window(&ledger);
+            if completed {
+                ledger.finish_observation(&lease).await.unwrap();
+            }
+            drop(lease);
+            ledger = reopen(&ledger);
+        }
+        assert!(!admissions.finish_sweep());
+        if completed {
+            break;
+        }
+    }
+    assert!(
+        completed,
+        "reopened exact H8 carrier must release the sole slot"
+    );
+    // A worker could have observed the pending record immediately before
+    // another worker retired it. Rechecking under the lease must fail closed.
+    let stale = ledger
+        .begin_observation(plan, instruction, None, None, Observation::Reopen)
+        .unwrap_err();
+    assert!(matches!(
+        stale.downcast_ref::<CustodyError>(),
+        Some(CustodyError::Conflict)
+    ));
+    assert!(!ledger.has_pending(plan, instruction, None).unwrap());
+    admissions.sweep_tip(TIP);
+    assert!(admissions.consider(waiting, true));
+    let lease = ledger
+        .begin_observation(waiting.plan, instruction, None, None, Observation::Admit)
+        .unwrap();
+    assert!(admissions.admitted(waiting));
+    assert!(ledger.has_pending(waiting.plan, instruction, None).unwrap());
+    assert!(admissions.finish_sweep());
+    drop(lease);
 }
 
 #[tokio::test]

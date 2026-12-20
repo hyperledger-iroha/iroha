@@ -1154,6 +1154,7 @@ fn reported_original_lane_equivocation(context: &LaneEvidenceContext) -> Evidenc
     let genesis = context.authority.genesis();
     assert_eq!(genesis.height, 0);
     let (mut kernel, _) = Kernel::start(KernelStart {
+        body_custody: crate::sumeragi::driver::custody::BodyCustody::unbounded(),
         allocation_budget: context.budget.clone(),
         local: LocalParams::default(),
         init: Init {

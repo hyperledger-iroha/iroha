@@ -2984,7 +2984,7 @@ mod tests {
         time::Duration,
     };
     use tempfile::tempdir;
-    fn test_network_id() -> NetworkId {
+    pub(super) fn test_network_id() -> NetworkId {
         "hash:0000000000000000000000000000000000000000000000000000000000000001#C50E"
             .parse()
             .expect("valid default test network id")

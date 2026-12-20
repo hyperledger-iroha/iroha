@@ -36,6 +36,12 @@ pub type ArchiveCheckpointV1 = ([u8; 32], Vec<u8>);
 /// outcomes. This injection point supports custody fault tests, not an alternate monetary
 /// engine or software replacement for the platform payment key.
 pub trait Custody {
+    /// Recheck publication authority on retained Payment reads. Internal archival
+    /// reads cannot export bytes or grant this authority.
+    /// # Errors
+    /// The provider lacks a qualified nonrollback contract for this Payment.
+    fn require_payment_authority(&mut self) -> Result<(), ProviderError>;
+
     /// Read the exact manifest selected by the source marker, never a filesystem guess.
     ///
     /// # Errors
@@ -131,7 +137,7 @@ pub struct AdvanceHandle<F: KagemushaWalletFsV1, P> {
 impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> AdvanceHandle<F, P> {
     /// Move the exclusive provider into the shared coordinator's slot adapter.
     #[must_use]
-    pub fn new<C, R>(
+    pub(crate) fn new<C, R>(
         provider: KagemushaWalletProviderV1<F, P, C, R>,
         slot: KagemushaWalletSlotIdV1,
     ) -> Self {
@@ -254,6 +260,9 @@ impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> NativeObservationsV1<
 }
 
 impl<F: KagemushaWalletFsV1, P: KagemushaWalletPlatformV1> Custody for AdvanceHandle<F, P> {
+    fn require_payment_authority(&mut self) -> Result<(), ProviderError> {
+        self.lock()?.require_payment_authority()
+    }
     fn archive_checkpoint(&mut self) -> Result<Option<([u8; 32], Vec<u8>)>, ProviderError> {
         self.lock()?.archive_checkpoint(&self.slot)
     }

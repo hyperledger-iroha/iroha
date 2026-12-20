@@ -48,6 +48,7 @@ def record4 : SafetyRecord where
   timeout := some ⟨2, some lock4⟩
   lock := some lock4
   highTc := some tc4
+  firstPrepare := none
 
 /-- **The four-validator record is consistent** under any checks that accept its key and its
 three certificates. -/
@@ -109,6 +110,7 @@ def finding2 : SafetyRecord where
   timeout := some ⟨2, some q3⟩
   lock := some q3
   highTc := none
+  firstPrepare := none
 
 /-- **Finding 2's record is `Inconsistent`** under every `Checks`: `check_consistency`
 requires `qc.view <= timeout.view` of the carried QC, and `3 > 2`. -/

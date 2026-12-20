@@ -547,11 +547,13 @@ carry statement values, so each is digested at five reference statements
 fixed in source, one per disclosure count. The digests are computed once per
 process before the pin comparison. The same pass requires the DER closed
 forms and the shifted affine sums to equal direct interpolation at a fixed
-extension point and at its next-row translate. No constraint, column,
-opening, transcript operation or proof byte changes. The pin, captured from
-the actual compilers, is `694620f9`. Its predecessor `82e3b93f`, exactly its
-first 29 fields, is a rejection fixture; the earlier fixtures keep their
-29-field frame. The canonical form of every digest is the descriptor in
+extension point and at its next-row translate. The native profile is `e8688e55`.
+The 50-byte account commitment changes only the Projection digest in field
+33. The ownership challenge binds the wallet encoding directly and through
+the public statement digest. All segmented transcripts absorb the profile,
+including those for IO and DER. The proof format and resource bounds are
+unchanged. Tests reject the old Projection digest from `694620f9` and the
+29-field frame `82e3b93f`. The canonical form of every digest is the descriptor in
 field 29 (`stark/main_fixed_binding.rs`). A census test matches each fixed
 source the verifier evaluates to its field, and one changed cell in each
 table moves the pin. Computing the digests takes about 8 s of CPU once per

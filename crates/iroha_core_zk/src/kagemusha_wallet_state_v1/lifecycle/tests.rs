@@ -828,9 +828,8 @@ fn exact_request_replay_survives_restart_without_reproving_or_resigning() {
     ));
 }
 
-// Structural Send and genuine receipt signature over the existing explicit mock proofs.
-// Its permanent local request mapping exercises replay only, never native Send preparation.
-fn historical_send() -> (Wallet, FrozenTransition, OperationRequestV1) {
+// Retain the same policy originals for both Active and Retiring Send fixtures.
+pub(in crate::kagemusha_wallet_state_v1) fn folded_send_policy() -> (Wallet, FrozenTransition) {
     let mut wallet = prepared_wallet();
     let boot = bootstrap();
     let template: KagemushaWalletPaymentV1 = fixture("KagemushaWalletPaymentV1");
@@ -886,8 +885,20 @@ fn historical_send() -> (Wallet, FrozenTransition, OperationRequestV1) {
         .unwrap();
     wallet.commit(policy.clone()).unwrap();
     snapshot_test_fold(&mut wallet);
+    (wallet, policy)
+}
+
+// Retain a source-bound Send before its first selection, using the explicit mock proofs.
+fn prepared_send() -> (
+    Wallet,
+    FrozenTransition,
+    crate::kagemusha_wallet_state_v1::preparation_custody::SourceCustodyV1,
+) {
+    let (mut wallet, policy) = folded_send_policy();
+    let template: KagemushaWalletPaymentV1 = fixture("KagemushaWalletPaymentV1");
     let (_, manifest) = wallet.manifest().unwrap();
     let source = wallet.indexed_step(&manifest, 1).unwrap();
+    let policy_source = wallet.source_custody(&manifest, &source).unwrap();
     let fold = wallet.read_fold(&source).unwrap().unwrap();
     let mut send = frozen(Some(&policy), template.send.statement.effect);
     let mut body = send.capsule.body().clone();
@@ -903,6 +914,70 @@ fn historical_send() -> (Wallet, FrozenTransition, OperationRequestV1) {
     wallet
         .retain_source_custody(send.capsule.custody_digest(), &policy_source)
         .unwrap();
+    (wallet, send, policy_source)
+}
+
+#[test]
+fn held_fee_conversion_survives_a_later_selected_send_without_exposing_custody() {
+    let mut blank = wallet();
+    assert!(matches!(blank.held_fee_scheme_id(), Err(Error::NoHead)));
+    blank.custody.pause = true;
+    assert_eq!(blank.commit(bootstrap()).unwrap(), Completion::Pending);
+    assert!(matches!(blank.held_fee_scheme_id(), Err(Error::Pending)));
+
+    let (mut wallet, send, _) = prepared_send();
+    let scheme = wallet.held_fee_scheme_id().unwrap();
+    wallet.custody.pause = true;
+    assert_eq!(wallet.commit(send).unwrap(), Completion::Pending);
+    wallet.custody.refuse_payment_export = true;
+    wallet = restart(wallet);
+    let signatures = wallet.custody.signatures;
+    let reads = wallet.archive.reads.load(Ordering::SeqCst);
+    let selected = wallet.custody.checkpoint.clone();
+    assert!(matches!(wallet.transport_scheme_id(), Err(Error::Pending)));
+    let fee: KagemushaWalletFeeClaimV1 = fixture("KagemushaWalletFeeClaimV1");
+    let capsule: KagemushaWalletRecoveryCapsuleV1 = fixture("KagemushaWalletRecoveryCapsuleV1");
+    let held = RetainedFeeClaim {
+        payment: fee.payment.to_canonical_bytes().unwrap(),
+        request: capsule
+            .body()
+            .retained_inputs
+            .iter()
+            .find(|input| input.role == KagemushaWalletRetainedInputRoleV1::Request)
+            .unwrap()
+            .bytes
+            .clone(),
+    };
+    for _ in 0..2 {
+        let admitted = wallet.held_fee_scheme_id().unwrap();
+        assert_eq!(admitted, scheme);
+        assert_eq!(
+            held.ledger_claim_bytes(&admitted, &archive::encode(&fee.beneficiary).unwrap())
+                .unwrap(),
+            fee.to_canonical_bytes().unwrap()
+        );
+    }
+    assert_eq!(wallet.archive.reads.load(Ordering::SeqCst), reads);
+    assert_eq!(wallet.custody.signatures, signatures);
+    assert_eq!(wallet.custody.checkpoint, selected);
+    assert!(wallet.has_pending_operation().unwrap());
+    wallet.custody.unavailable = true;
+    assert!(matches!(
+        wallet.held_fee_scheme_id(),
+        Err(Error::Provider(ProviderError::Unavailable(_)))
+    ));
+    wallet.custody.unavailable = false;
+    wallet.wallet_id[0] ^= 1;
+    assert!(matches!(
+        wallet.held_fee_scheme_id(),
+        Err(Error::Invalid("provider incarnation"))
+    ));
+}
+
+// Structural Send and genuine receipt signature over the existing explicit mock proofs.
+// Its permanent local request mapping exercises replay only, never native Send preparation.
+fn historical_send() -> (Wallet, FrozenTransition, OperationRequestV1) {
+    let (mut wallet, send, policy_source) = prepared_send();
     assert!(matches!(
         wallet.commit(send.clone()).unwrap(),
         Completion::Complete(_)
@@ -946,6 +1021,89 @@ fn historical_send() -> (Wallet, FrozenTransition, OperationRequestV1) {
         .unwrap();
     wallet.commit(load).unwrap();
     (wallet, send, request)
+}
+
+#[test]
+fn unqualified_send_refuses_new_preparation_without_reclassifying_history() {
+    let (mut wallet, send, mut request) = historical_send();
+    wallet.custody.refuse_payment_export = true;
+    let signatures = wallet.custody.signatures;
+    let capsules = wallet.archive.capsule_writes.load(Ordering::SeqCst);
+    let selected = wallet.custody.checkpoint.clone();
+    let preparations = wallet.proofs.preparations.load(Ordering::SeqCst);
+    let proofs = wallet.proofs.preparation_proofs.load(Ordering::SeqCst);
+    let operation = send.capsule.body().operation_id;
+    assert!(matches!(
+        wallet.execute(request.clone()),
+        Err(Error::Provider(ProviderError::UNQUALIFIED_PAYMENT))
+    ));
+    let historical = wallet.custody.retained.remove(&operation).unwrap();
+    assert_eq!(
+        wallet.execute(request.clone()).unwrap(),
+        Completion::DeliveryDataLoss
+    );
+    wallet.custody.retained.insert(operation, historical);
+    request.request_id = [0x95; 32];
+    for _ in 0..2 {
+        wallet = restart(wallet);
+        assert!(matches!(
+            wallet.execute(request.clone()),
+            Err(Error::Provider(ProviderError::UNQUALIFIED_PAYMENT))
+        ));
+        assert_eq!(
+            wallet.retry_request(&request.request_id).unwrap(),
+            RequestStatusV1::Unknown
+        );
+        assert_eq!(wallet.custody.signatures, signatures);
+        assert_eq!(
+            wallet.archive.capsule_writes.load(Ordering::SeqCst),
+            capsules
+        );
+        assert_eq!(wallet.custody.checkpoint, selected);
+        assert_eq!(
+            wallet.proofs.preparations.load(Ordering::SeqCst),
+            preparations
+        );
+        assert_eq!(
+            wallet.proofs.preparation_proofs.load(Ordering::SeqCst),
+            proofs
+        );
+    }
+}
+
+#[test]
+fn unqualified_send_cannot_select_a_fresh_capsule_or_resume_an_old_debit() {
+    let (mut wallet, send, _) = prepared_send();
+    let signatures = wallet.custody.signatures;
+    let capsules = wallet.archive.capsule_writes.load(Ordering::SeqCst);
+    let before = wallet.status().unwrap();
+    wallet.custody.refuse_payment_export = true;
+    assert!(matches!(
+        wallet.commit(send.clone()),
+        Err(Error::Provider(ProviderError::UNQUALIFIED_PAYMENT))
+    ));
+    assert_eq!(wallet.status().unwrap(), before);
+    assert_eq!(
+        wallet.archive.capsule_writes.load(Ordering::SeqCst),
+        capsules
+    );
+    wallet.custody.refuse_payment_export = false;
+    wallet.custody.pause = true;
+    assert_eq!(wallet.commit(send.clone()).unwrap(), Completion::Pending);
+    wallet.custody.pause = false;
+    wallet.custody.refuse_payment_export = true;
+    let pending = wallet.status().unwrap();
+    for _ in 0..2 {
+        wallet = restart(wallet);
+        assert_eq!(wallet.resume().unwrap(), Some(Completion::Pending));
+        assert_eq!(wallet.commit(send.clone()).unwrap(), Completion::Pending);
+        assert_eq!(
+            wallet.retry(&send.capsule.body().operation_id).unwrap(),
+            Some(Completion::Pending)
+        );
+        assert_eq!(wallet.status().unwrap(), pending);
+        assert_eq!(wallet.custody.signatures, signatures);
+    }
 }
 
 #[test]

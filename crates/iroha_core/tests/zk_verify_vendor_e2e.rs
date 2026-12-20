@@ -180,18 +180,19 @@ seiyaku VendorBridgeGate { permission CanUseVendorBridgeTest;
         DataSpaceId::UNIVERSAL,
     )
     .expect("derive vendor-bridge contract address");
-    Register::account(Account::new(contract_address.subject_id()))
-        .execute(&authority, &mut stx)
-        .expect("register vendor-bridge contract subject");
+    // The retained binding materializes the protocol subject before it receives permissions.
+    stx.world
+        .bind_inactive_contract_subject_for_testing(contract_address.clone(), authority.clone());
+    let subject = contract_address.subject_id();
+    assert!(stx.world.accounts().get(&subject).is_some());
+    assert!(stx.world.account_controller(&subject).is_none());
     let contract_submit_permission: Permission = CanSubmitGovernanceBallot {
         referendum_id: "election1".to_owned(),
     }
     .into();
-    Grant::account_permission(contract_submit_permission, contract_address.subject_id())
+    Grant::account_permission(contract_submit_permission, subject)
         .execute(&authority, &mut stx)
         .expect("grant ballot submission to the contract effect authority");
-    stx.world
-        .bind_inactive_contract_subject_for_testing(contract_address.clone(), authority.clone());
     ActivateContractInstance {
         contract_address: contract_address.clone(),
         expected_revision: 1,

@@ -194,6 +194,7 @@ impl AccountSubscriptions<'_> {
             },
             SubscriptionDraftArtifact::Payload(Box::new(payload)),
             None,
+            None,
         ))
     }
 
@@ -214,7 +215,7 @@ impl AccountSubscriptions<'_> {
         };
         let url = join_torii_url(self.account.endpoint(), "v1/subscriptions");
         let response = self.post(OP, url, &request).await?;
-        let instructions = validation::create(&request, &response)?;
+        let (instructions, fixed_plan) = validation::create(&request, &response)?;
         Ok(SubscriptionDraft::new(
             self.account,
             SubscriptionDraftOperation::Create {
@@ -223,6 +224,7 @@ impl AccountSubscriptions<'_> {
             },
             SubscriptionDraftArtifact::Instructions(instructions),
             Some(response.resulting_subscription),
+            fixed_plan,
         ))
     }
 
@@ -300,7 +302,8 @@ impl AccountSubscriptions<'_> {
         };
         let url = subscription_url(self.account.client(), operation, id, Some(action))?;
         let response = self.post(operation, url, &request).await?;
-        let instructions = validation::action(operation, action, id, &request, &response)?;
+        let (instructions, fixed_plan) =
+            validation::action(operation, action, id, &request, &response)?;
         let subscription_id = id.clone();
         let kind = match action {
             "pause" => SubscriptionDraftOperation::Pause { subscription_id },
@@ -319,6 +322,7 @@ impl AccountSubscriptions<'_> {
             kind,
             SubscriptionDraftArtifact::Instructions(instructions),
             Some(response.details.resulting_subscription),
+            fixed_plan,
         ))
     }
 
@@ -349,6 +353,7 @@ impl AccountSubscriptions<'_> {
                 delta: intent.delta.clone(),
             },
             SubscriptionDraftArtifact::Payload(Box::new(payload)),
+            None,
             None,
         ))
     }

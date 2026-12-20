@@ -1,16 +1,30 @@
 //! Integration test for `iroha_futures` telemetry.
 //!
 //! Verifies that `#[telemetry_future]` records per-poll durations and that
-//! collected `FuturePollTelemetry` entries match the expected sleep timings.
+//! each recorded duration covers the actual sleep within its measured poll.
 use iroha_futures::FuturePollTelemetry;
 use iroha_logger::telemetry::{Channel, Event, Fields};
 use norito::json::Value;
-use std::{thread, time::Duration};
+use std::{
+    future::poll_fn,
+    pin::pin,
+    thread,
+    time::{Duration, Instant},
+};
 use tokio::{sync::broadcast, task};
+
+// Both instrumented tests publish to the same process-wide telemetry channel.
+// Keep the qualifier check out of the sleep test's subscription window.
+static INSTRUMENTED_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[iroha_futures::telemetry_future]
-async fn sleep(times: Vec<Duration>) -> i32 {
-    for time in times {
+async fn sleep(times: &[Duration], sleeps: &mut Vec<Duration>) -> i32 {
+    for &time in times {
+        let start = Instant::now();
         thread::sleep(time);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= time, "slept {elapsed:?}, requested {time:?}");
+        sleeps.push(elapsed);
         task::yield_now().await;
     }
     // Just random result
@@ -30,10 +44,6 @@ where
     T: Send,
 {
     value
-}
-
-fn almost_equal(a: Duration, b: Duration) -> bool {
-    a.abs_diff(b) < (b / 9)
 }
 
 async fn collect_future_telemetry(
@@ -149,16 +159,19 @@ async fn telemetry_collection_waits_for_data_unless_limit_is_zero() {
 #[tokio::test]
 #[allow(unsafe_code)]
 async fn telemetry_attribute_preserves_function_qualifiers() {
+    let _guard = INSTRUMENTED_TEST.lock().await;
     // SAFETY: the test function has no unsafe preconditions.
     assert_eq!(unsafe { qualified_abi(7) }.await, 7);
     assert_eq!(qualified_generic("value").await, "value");
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_sleep() {
     if cfg!(not(feature = "telemetry")) {
         return;
     }
-    let sleep_times = vec![
+    let _guard = INSTRUMENTED_TEST.lock().await;
+    let sleep_times = [
         Duration::from_millis(100),
         Duration::from_millis(70),
         Duration::from_millis(80),
@@ -167,25 +180,39 @@ async fn test_sleep() {
         .subscribe_on_telemetry(Channel::Future)
         .await
         .unwrap();
-    assert_eq!(sleep(sleep_times.clone()).await, 10_i32);
-    let telemetry = collect_future_telemetry(future_telemetry, 3);
+    // A wakeup can be delayed arbitrarily. Bracket the telemetry timer with
+    // the sleep inside each poll and an independent timer around the poll.
+    let mut sleeps = Vec::with_capacity(sleep_times.len());
+    let mut polls = Vec::with_capacity(sleep_times.len() + 1);
+    let result = {
+        let mut future = pin!(sleep(&sleep_times, &mut sleeps));
+        poll_fn(|cx| {
+            let start = Instant::now();
+            let result = future.as_mut().poll(cx);
+            polls.push(start.elapsed());
+            result
+        })
+        .await
+    };
+    assert_eq!(result, 10_i32);
+    assert_eq!(sleeps.len(), sleep_times.len());
+    // The last yield causes one more poll that only returns the result.
+    assert_eq!(polls.len(), sleeps.len() + 1);
+    let telemetry = collect_future_telemetry(future_telemetry, polls.len());
     let telemetry = tokio::time::timeout(Duration::from_secs(5), telemetry)
         .await
         .expect("timed out waiting for future telemetry");
-    assert_eq!(telemetry.len(), 3);
+    assert_eq!(telemetry.len(), polls.len());
     let id = telemetry[0].id;
-    let times = telemetry
-        .iter()
-        .map(|telemetry_item| Duration::from_nanos(telemetry_item.duration));
-    assert!(
-        telemetry
-            .iter()
-            .all(|telemetry_item| telemetry_item.name == "basic::sleep")
-    );
-    assert!(
-        telemetry
-            .iter()
-            .all(|telemetry_item| telemetry_item.id == id)
-    );
-    assert!(times.zip(sleep_times).all(|(a, b)| almost_equal(a, b)));
+    for (index, event) in telemetry.iter().enumerate() {
+        assert_eq!(event.name, "basic::sleep");
+        assert_eq!(event.id, id);
+        let reported = Duration::from_nanos(event.duration);
+        let lower = sleeps.get(index).copied().unwrap_or_default();
+        let upper = polls[index];
+        assert!(
+            (lower..=upper).contains(&reported),
+            "poll {index} reported {reported:?}, expected {lower:?}..={upper:?}"
+        );
+    }
 }

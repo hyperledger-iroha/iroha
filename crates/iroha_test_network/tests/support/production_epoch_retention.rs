@@ -5,9 +5,7 @@ use super::*;
 use iroha_core::release_identity::BuildIdentity;
 use iroha_core::sumeragi::native_journal::authenticate_signed_genesis;
 use iroha_data_model::NetworkId;
-use iroha_data_model::query::{
-    block::prelude::FindBlocks, builder::QueryBuilderExt as _, parameters::Pagination,
-};
+use iroha_data_model::block::consensus::SumeragiRootScope;
 use iroha_data_model::sumeragi::epoch::{
     BeaconEpochBindingV1, InstalledBeaconEpochBindingV1, ValidatorEpochAuthorizationV1,
     ValidatorEpochDecisionV1, ValidatorGenerationV1,
@@ -15,7 +13,24 @@ use iroha_data_model::sumeragi::epoch::{
 use iroha_model_base::peer::PeerId;
 use std::num::NonZeroU64;
 
-pub(super) const EPOCH_LENGTH: u64 = 11;
+// Keep the signed SCCP hour and fit the entire replay, including the
+// post-boundary transactions, into the 256-block native journal.
+pub(crate) const CADENCE_MS: u64 = 20_000;
+pub(super) const EPOCH_LENGTH: u64 =
+    iroha_data_model::sccp::params::SCCP_MIN_EPOCH_MS_V1.div_ceil(CADENCE_MS);
+pub(crate) const PULSE_PARENT: u64 = EPOCH_LENGTH - 2;
+
+#[test]
+fn first_pulse_follows_installation_and_fits_the_signed_journal() {
+    use iroha_data_model::sccp::params::SCCP_MIN_EPOCH_MS_V1;
+    let parent = PULSE_PARENT;
+    assert!(parent > 5);
+    assert_eq!(parent + 2, EPOCH_LENGTH);
+    assert!((parent + 1) * CADENCE_MS < SCCP_MIN_EPOCH_MS_V1);
+    assert!((parent + 2) * CADENCE_MS >= SCCP_MIN_EPOCH_MS_V1);
+    // Three deployment phases, four catalog operations and two public triples.
+    assert!(PULSE_PARENT + 3 + 4 + 6 <= native_finality_limits().block_count as u64);
+}
 
 /// Admit immutable source identity before any generated custody or child exists.
 pub(super) fn admit_build_identity(identity: BuildIdentity) -> Result<BuildIdentity> {
@@ -45,6 +60,84 @@ fn require_retained_successor(
             && next.beacon == BeaconEpochBindingV1::Installed(installed),
         "certified boundary changed incumbent authority, installed beacon or signed epoch schedule"
     );
+    Ok(())
+}
+
+// Collect the exact original committed wires from a single validator.
+// The public interval supplies bounded structural evidence. Authentication
+// still walks every successor from the independently signed genesis below.
+fn epoch_journal<I: IntoIterator<Item = (u64, Vec<u8>)>>(
+    height: u64,
+    deadline: Instant,
+    mut fetch: impl FnMut(NonZeroU64, NonZeroU64) -> Result<I>,
+) -> Result<NativeFinalityJournal> {
+    const BATCH: u64 = 8;
+    let limits = native_finality_limits();
+    ensure!(
+        (1..=u64::try_from(limits.block_count)?).contains(&height),
+        "retention source exceeds the explicit disposable prefix bound"
+    );
+    let mut blocks = Vec::with_capacity(usize::try_from(height)?);
+    let mut total = 0_usize;
+    let mut from = 1_u64;
+    while from <= height {
+        ensure!(Instant::now() < deadline, "epoch audit deadline elapsed");
+        let to = (from + BATCH - 1).min(height);
+        let mut rows = fetch(
+            NonZeroU64::new(from).expect("positive source height"),
+            NonZeroU64::new(to).expect("positive source height"),
+        )?
+        .into_iter();
+        for expected in from..=to {
+            let (at, block_wire) = rows.next().ok_or_else(|| eyre!("short epoch interval"))?;
+            ensure!(at == expected, "missing or reordered epoch proof");
+            total = total
+                .checked_add(block_wire.len())
+                .ok_or_else(|| eyre!("journal length overflow"))?;
+            ensure!(
+                !block_wire.is_empty()
+                    && block_wire.len() <= limits.block_bytes
+                    && total <= limits.journal_bytes,
+                "epoch proof exceeds the native journal bounds"
+            );
+            blocks.push(NativeFinalityArtifact { block_wire });
+        }
+        ensure!(rows.next().is_none(), "extra epoch proof");
+        from = to + 1;
+    }
+    ensure!(
+        blocks.len() == usize::try_from(height)?,
+        "retention source lacks complete genesis prefix"
+    );
+    ensure!(Instant::now() < deadline, "epoch audit deadline elapsed");
+    Ok(NativeFinalityJournal { blocks })
+}
+
+#[test]
+fn epoch_journal_requires_every_original_frame_once_and_in_order() -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    let journal = epoch_journal(17, deadline, |from, to| {
+        seen.push((from.get(), to.get()));
+        Ok((from.get()..=to.get()).map(|at| (at, at.to_le_bytes().to_vec())))
+    })?;
+    assert_eq!(seen, [(1, 8), (9, 16), (17, 17)]);
+    for (row, expected) in journal.blocks.iter().zip(1_u64..=17) {
+        assert_eq!(row.block_wire, expected.to_le_bytes());
+    }
+    for heights in [vec![1], vec![1, 1], vec![2, 1], vec![1, 3], vec![1, 2, 3]] {
+        assert!(
+            epoch_journal(2, deadline, |_, _| Ok(heights
+                .iter()
+                .map(|at| (*at, vec![1]))))
+            .is_err()
+        );
+    }
+    assert!(epoch_journal(1, deadline, |_, _| Ok([(1, vec![])])).is_err());
+    let never = |_, _| -> Result<[(u64, Vec<u8>); 0]> { panic!("invalid epoch source dispatched") };
+    assert!(epoch_journal(0, deadline, never).is_err());
+    assert!(epoch_journal(257, deadline, never).is_err());
+    assert!(epoch_journal(1, Instant::now(), never).is_err());
     Ok(())
 }
 
@@ -130,21 +223,11 @@ pub(super) async fn verify_boundary_chain(
         let session = session.clone();
         let path = prepared.directory.join(format!("epoch-retention-proof-peer{index}.json"));
         iroha_test_network::read_on_dedicated_thread(move || {
-            let bounded = || -> Result<iroha::client::Client> {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                ensure!(!remaining.is_zero(), "epoch proof chain exceeded its original audit deadline");
-                let mut builder = client.to_builder();
-                builder.torii_request_timeout = iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT.min(remaining);
-                Ok(builder.build()?)
-            };
-            let client = bounded()?;
-            ensure!(height <= 256, "retention source exceeds the explicit disposable prefix bound");
-            let mut source = client.query(FindBlocks).with_pagination(Pagination::new(NonZeroU64::new(257), 0)).execute_all()?;
-            ensure!(source.len() <= 256, "retention query exceeded configured source bound");
-            source.retain(|block| block.header().height().get() <= height);
-            source.sort_by_key(|block| block.header().height());
-            ensure!(source.len() == usize::try_from(height)?, "retention source lacks complete genesis prefix");
-            let journal = NativeFinalityJournal { blocks: source.iter().map(|block| NativeFinalityArtifact::from_block(block, native_finality_limits()).map_err(|error| eyre!(error))).collect::<Result<Vec<_>>>()? };
+            let client = client.with_request_deadline(deadline.into_std());
+            let journal = epoch_journal(height, deadline, |from, to| {
+                let interval = client.get_sumeragi_finality_interval(from, to, SumeragiRootScope::Global)?;
+                Ok(interval.into_iter().map(|proof| (proof.height(), proof.block_wire)))
+            })?;
             let cursor = NativeJournalCursor::new(client.chain().clone(), network, iroha_data_model::block::consensus::SumeragiRootScope::Global, native_finality_limits(),
 &iroha_allocation::AllocationBudget::new(native_finality_limits().allocated_bytes),
 ).map_err(|error| eyre!(error))?;
@@ -194,6 +277,10 @@ pub(super) async fn verify_boundary_chain(
     ensure!(
         tips.len() == 4 && tips.iter().all(|tip| *tip == tips[0]),
         "retained epoch proof tips differ across validators"
+    );
+    ensure!(
+        status_height(clients, deadline).await? == height,
+        "committed height changed during the epoch audit"
     );
     Ok(())
 }

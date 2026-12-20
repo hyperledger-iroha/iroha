@@ -125,14 +125,12 @@ const LEG_COUNT: usize = 3;
 const ROTATED_ORDINAL: u8 = 1;
 /// Exact proof length of the genuine APZ1 finite profile, asserted by the producer.
 const GENUINE_PROOF_BYTES: u64 = 2_527_280;
-/// Canonical capsule length of the `KiB16` class with one Ed25519 auditor: recorded by the
-/// passed M smoke on each leg and by LD's sealing tests.
-const KIB16_CAPSULE_NORITO_BYTES: u64 = 18_025;
-/// `KiB64` capsule length with one Ed25519 auditor. Measured by LD's sealing tests and derived
-/// below from the shared frame capacity; REASONED for T until a qualification run prints it.
-const KIB64_CAPSULE_NORITO_BYTES: u64 = 67_177;
-/// `KiB256` capsule length with one Ed25519 auditor (LD's sealing tests).
-const KIB256_CAPSULE_NORITO_BYTES: u64 = 263_785;
+/// Exact canonical lengths with one Ed25519 auditor. Each wrapped DEK names its
+/// auditor by the fixed 50-byte AccountId commitment. The class fixes the padded
+/// ciphertext length independently of that public envelope.
+const KIB16_CAPSULE_NORITO_BYTES: u64 = 18_004;
+const KIB64_CAPSULE_NORITO_BYTES: u64 = 67_156;
+const KIB256_CAPSULE_NORITO_BYTES: u64 = 263_764;
 /// Bound on attempts to land a rotation at its executing height.
 const ROTATION_MAX_ATTEMPTS: usize = 6;
 const ROTATION_APPLIED: &str = "applied";
@@ -5123,6 +5121,28 @@ impl QualificationChain {
     }
 }
 
+// The SDK honors a gateway Retry-After on an exact context read only with
+// an explicit deadline. Bound all attempts together, including their sleeps.
+fn context_read_budget(request_timeout: Duration) -> Duration {
+    if request_timeout.is_zero() {
+        iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT
+    } else {
+        request_timeout
+    }
+    .min(FINALITY_TIMEOUT)
+}
+
+#[test]
+fn context_read_respects_request_and_finality_limits() {
+    let short = Duration::from_millis(200);
+    assert_eq!(context_read_budget(short), short);
+    assert_eq!(context_read_budget(Duration::MAX), FINALITY_TIMEOUT);
+    assert_eq!(
+        context_read_budget(Duration::ZERO),
+        iroha::config::DEFAULT_TORII_REQUEST_TIMEOUT.min(FINALITY_TIMEOUT)
+    );
+}
+
 /// A1's context at the committed tip, verified against the authenticated block at that height.
 /// The context route serves only the current height, so the tip must not move meanwhile.
 fn read_cut(
@@ -5133,12 +5153,16 @@ fn read_cut(
     let height = committed_height(case.sponsor)?;
     let block = chain.block_at(case.sponsor.client(), height)?;
     let request = PrivateSettlementContextRequestV1 { pools: vec![key] };
-    let contexts =
-        case.runtime
-            .block_on(case.sponsor.client().get_private_settlement_context_async(
-                NonZeroU64::new(height).ok_or_else(|| eyre!("a cut needs a positive height"))?,
-                request.clone(),
-            ))?;
+    let sponsor = case.sponsor.client();
+    let reader = sponsor.with_request_deadline(
+        Instant::now() + context_read_budget(sponsor.torii_request_timeout()),
+    );
+    let contexts = case
+        .runtime
+        .block_on(reader.get_private_settlement_context_async(
+            NonZeroU64::new(height).ok_or_else(|| eyre!("a cut needs a positive height"))?,
+            request.clone(),
+        ))?;
     contexts.verify(
         chain.network_id,
         native_world_schema_family_v1().as_slice(),
@@ -7949,6 +7973,74 @@ fn fixture_capsules_have_the_measured_canonical_lengths() {
             KIB16_CAPSULE_NORITO_BYTES
         ]
     );
+}
+
+/// Check the synthetic view against the actual hybrid sealer for each pinned class.
+/// Seal a wallet-authorized opening on the fixture routes. This checks the wire
+/// length independently of proof generation or the outcome of a settlement.
+#[test]
+fn fixture_capsules_match_sealed_canonical_frames_for_every_pinned_class() -> Result<()> {
+    use PrivateSettlementCapsulePaddingV1::{KiB16, KiB64, KiB256};
+
+    let network = fixture_network(0x30)?;
+    let classes = [KiB16, KiB64, KiB256];
+    let specs = fixture_specs(&network, 0x30, classes)?;
+    let routes: Vec<_> = network
+        .committees
+        .iter()
+        .map(|c| c.authority.route)
+        .collect();
+    let governed = governed_legs_with_classes(
+        &routes,
+        FIXTURE_FIRST.authority_context,
+        FIXTURE_FIRST.expiry,
+        &classes,
+    )?;
+    let manifest = proof_manifest(
+        network.network_id,
+        FIXTURE_FIRST.authority_context,
+        FIXTURE_FIRST.expiry,
+        &governed,
+    )?;
+    let settlement = fixture_settlement(&network, &specs, 0x30, FIXTURE_FIRST, None)?;
+    assert_eq!(settlement.legs.len(), LEG_COUNT);
+    for (index, (leg, expected)) in settlement
+        .legs
+        .iter()
+        .zip([
+            KIB16_CAPSULE_NORITO_BYTES,
+            KIB64_CAPSULE_NORITO_BYTES,
+            KIB256_CAPSULE_NORITO_BYTES,
+        ])
+        .enumerate()
+    {
+        let fixture = &leg.view.audit_capsule;
+        fixture.validate_against(&leg.policy)?;
+        assert_eq!(canonical_len(&fixture.wrapped_deks[0].auditor_id), Some(98));
+        let owner = &governed[index];
+        let data = default_private_settlement_leg_data(index);
+        let staged = stage_leg_with_private_data(
+            index,
+            owner.clone(),
+            &manifest,
+            network.committees[index].authority.digest()?,
+            &data,
+        )?;
+        let mut sealed = staged.capsule;
+        sealed.validate_against(&owner.policy)?;
+        assert_eq!(
+            sealed.ciphertext.len(),
+            leg.policy.body.capsule_padding.ciphertext_bytes()
+        );
+        assert_eq!(canonical_len(&sealed), Some(expected));
+        assert_eq!(canonical_len(fixture), Some(expected));
+        assert_eq!(capsule_size_reference(&leg.policy), Some(expected));
+
+        assert!(sealed.ciphertext.pop().is_some());
+        assert!(sealed.validate_against(&owner.policy).is_err());
+        assert_ne!(canonical_len(&sealed), Some(expected));
+    }
+    Ok(())
 }
 
 #[test]

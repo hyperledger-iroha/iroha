@@ -98,22 +98,15 @@ async fn transaction(
 
 async fn applied_everywhere(
     network: &Network,
-    http: &reqwest::Client,
     hash: HashOf<SignedTransaction>,
     label: &str,
 ) -> Result<()> {
     tokio::time::timeout(OBSERVATION_TIMEOUT, async {
-        let hash = hex::encode(hash.as_ref());
         let mut common_height = None;
         for peer in network.peers() {
-            let height = wait_for_tx_applied(
-                http,
-                peer.client().client().endpoint(),
-                &hash,
-                OBSERVATION_TIMEOUT,
-                label,
-            )
-            .await?;
+            let height =
+                wait_for_tx_applied(peer.client().client(), hash, OBSERVATION_TIMEOUT, label)
+                    .await?;
             if let Some(expected) = common_height {
                 ensure!(height == expected, "validators disagree on Applied height");
             }
@@ -223,7 +216,7 @@ async fn rejected_unchanged_everywhere(
         )
     })
     .await?;
-    applied_everywhere(network, http, hash, label).await?;
+    applied_everywhere(network, hash, label).await?;
     counter_everywhere(network, http, address, "1").await
 }
 
@@ -296,7 +289,6 @@ async fn run() -> Result<()> {
     let fee_payment = FeePaymentIntent::authority(Vec::new(), std::num::NonZeroU64::new(gas_limit));
     let (address, _, height) = deploy_contract_artifact(
         &client,
-        &http,
         &artifact,
         "proved_counter",
         "deploy unavailable-relation counter",
@@ -319,7 +311,7 @@ async fn run() -> Result<()> {
         move || client.submit_transaction_and_wait(&ordinary)
     })
     .await?;
-    applied_everywhere(&network, &http, hash, "ordinary counter call").await?;
+    applied_everywhere(&network, hash, "ordinary counter call").await?;
     counter_everywhere(&network, &http, &address, "1").await?;
     let mut proposed = IvmProved {
         bytecode: IvmBytecode::from_compiled(artifact),

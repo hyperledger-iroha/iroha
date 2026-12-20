@@ -13,6 +13,46 @@ fn store() -> (tempfile::TempDir, PrivateDirectory) {
     (temporary, store)
 }
 
+#[test]
+fn regular_removal_requires_the_exact_snapshot_while_a_reader_is_open() {
+    let (_temporary, directory) = store();
+    let owner = OwnerDirectory::open(directory.path()).unwrap();
+    for name in ["original", "other"] {
+        directory
+            .write_atomic(name, b"same", PublishMode::CreateNew)
+            .unwrap();
+        #[cfg(unix)]
+        grant_fixture_public_read(&directory.path().join(name));
+    }
+    let held = owner.open_regular_optional("original").unwrap().unwrap();
+    let expected = FileSnapshot::of(&held, false).unwrap();
+    assert!(
+        !owner
+            .remove_regular_if_snapshot("absent", &expected)
+            .unwrap()
+    );
+    assert_eq!(
+        owner
+            .remove_regular_if_snapshot("other", &expected)
+            .unwrap_err()
+            .to_string(),
+        changed().to_string()
+    );
+    assert!(
+        owner
+            .remove_regular_if_snapshot("original", &expected)
+            .unwrap()
+    );
+    // Windows can defer final deletion until the shared reader closes.
+    drop(held);
+    assert!(
+        !owner
+            .remove_regular_if_snapshot("original", &expected)
+            .unwrap()
+    );
+    assert_eq!(fs::read(directory.path().join("other")).unwrap(), b"same");
+}
+
 fn grant_fixture_public_read(path: &Path) {
     #[cfg(unix)]
     {

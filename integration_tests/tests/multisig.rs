@@ -23,7 +23,7 @@ use iroha_test_samples::{
     ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID, CARPENTER_KEYPAIR, gen_account_in,
 };
 use iroha_torii::{
-    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_PUBLIC_KEY, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
     MultisigAccountSelectorDto, MultisigCancelRequestDto, MultisigProposalsQueryRequestDto,
     MultisigProposalsResolveRequestDto, Uri, canonical_network_request_signature_message,
     signature_header_value,
@@ -370,6 +370,10 @@ fn post_torii_app_json<T: norito::json::JsonSerialize + ?Sized>(
             .post(endpoint)
             .header(CONTENT_TYPE, "application/json")
             .header(HEADER_ACCOUNT, account_header)
+            .header(
+                HEADER_PUBLIC_KEY,
+                iroha::client::canonical_request_public_key_header_value(key_pair.public_key())?,
+            )
             .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
             .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
             .header(HEADER_NONCE, nonce)
@@ -670,6 +674,18 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
         )
         .wrap_err("register multisig account for cancel test")?;
     let multisig_account_id = canonical_multisig_account_id(&spec);
+    // The unsigned cancellation draft needs Bob's recorded controller to
+    // quote the witness. Record it before the expiring proposal is opened.
+    let bob = alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client);
+    bob.submit::<InstructionBox>(
+        iroha_data_model::isi::Log::new(
+            iroha_data_model::Level::INFO,
+            "multisig cancellation proposer".to_owned(),
+        )
+        .into(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .wrap_err("record the cancellation proposer's controller")?;
     let proposal_key: Name = "cancel_marker".parse().unwrap();
     let instructions = vec![
         SetKeyValue::account(
@@ -705,7 +721,7 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
         .clone();
     let propose_cancel = post_torii_app_json(
         &rt,
-        &alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client),
+        &bob,
         &BOB_KEYPAIR,
         &format!("{torii_base}/v1/multisig/cancel"),
         &MultisigCancelRequestDto {
@@ -748,18 +764,17 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
         expected_cancel_proposal_id.to_string(),
         "cancel route must bind the original cancellation nonce"
     );
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit::<InstructionBox>(
-            MultisigPropose::new(
-                multisig_account_id.clone(),
-                proposal_nonce(2),
-                cancel_instructions,
-                None,
-            )
-            .into(),
-            FeePaymentIntent::authority(Vec::new(), None),
+    bob.submit::<InstructionBox>(
+        MultisigPropose::new(
+            multisig_account_id.clone(),
+            proposal_nonce(2),
+            cancel_instructions,
+            None,
         )
-        .wrap_err("submit cancel wrapper proposal for cancel route test")?;
+        .into(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .wrap_err("submit cancel wrapper proposal for cancel route test")?;
     test_client
         .submit::<InstructionBox>(
             MultisigApprove::new(
@@ -832,9 +847,18 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
     let domain: DomainId = DomainId::try_new("multisig-cli-hash-list", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)
         .wrap_err("register multisig CLI test domain")?;
-    let signatories = core::iter::repeat_with(|| gen_account_in(domain.name()))
-        .take(8)
-        .collect::<BTreeMap<AccountId, KeyPair>>();
+    // I105 encodes a fixed-size policy commitment, so eight random members
+    // can fall on either side of the 128-byte role suffix limit. This policy
+    // renders as 133 bytes and its proposing member as 117 bytes.
+    let signatories = (0..8)
+        .map(|index| {
+            let key = KeyPair::try_from_seed(
+                format!("multisig-cli-hash-list-{index}").into_bytes(),
+                iroha::crypto::Algorithm::Ed25519,
+            )?;
+            Ok((iroha_test_samples::sample_account_of(key.public_key()), key))
+        })
+        .collect::<Result<BTreeMap<AccountId, KeyPair>>>()?;
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
         .submit_all(
             signatories
@@ -1528,7 +1552,6 @@ impl TestSuite {
 ///     - Every instruction validated against the multisig account: authorized
 /// 6. Execution or expiration records a terminal occurrence and removes its active entry;
 ///    a rejected approval rolls back and retains the active proposal.
-#[expect(clippy::cast_possible_truncation)]
 fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
     const N_SIGNATORIES: usize = 5;
     let TestSuite {

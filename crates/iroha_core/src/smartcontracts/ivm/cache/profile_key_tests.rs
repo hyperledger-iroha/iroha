@@ -36,22 +36,27 @@ fn keys_of_one_code_hash_differ_by_profile_and_engine_scope() {
     assert_eq!(baseline, SummaryKey::for_profile(BASELINE, hash));
     let c10 = SummaryKey::for_profile(IvmProfileId::C10_ABI_V1, hash);
     let carrier = SummaryKey::for_profile(IvmProfileId::C10_GENERIC_CARRIER, hash);
-    let keys = [baseline, named, c10, carrier];
+    let billing = SummaryKey::for_profile(IvmProfileId::C10_SUBSCRIPTION_BILLING, hash);
+    let keys = [baseline, named, c10, carrier, billing];
     assert_eq!(SummaryKey::every_profile(hash).collect::<Vec<_>>(), keys);
     assert_eq!(baseline.profile.engine(), IvmEngine::Baseline);
     assert_eq!(named.profile.engine(), IvmEngine::C10);
     assert_eq!(baseline.same_engine_foreign().count(), 0);
     assert_eq!(
         named.same_engine_foreign().collect::<Vec<_>>(),
-        [c10, carrier]
+        [c10, carrier, billing]
     );
     assert_eq!(
         c10.same_engine_foreign().collect::<Vec<_>>(),
-        [named, carrier]
+        [named, carrier, billing]
     );
     assert_eq!(
         carrier.same_engine_foreign().collect::<Vec<_>>(),
-        [named, c10]
+        [named, c10, billing]
+    );
+    assert_eq!(
+        billing.same_engine_foreign().collect::<Vec<_>>(),
+        [named, c10, carrier]
     );
     let runtimes = keys.map(|key| RuntimeKey::for_profile(key.profile, hash, 1, 2));
     assert_eq!(runtimes[0], RuntimeKey::new(hash, 1, 2));
@@ -60,7 +65,7 @@ fn keys_of_one_code_hash_differ_by_profile_and_engine_scope() {
     assert_eq!(
         generic_program_profile(),
         BASELINE,
-        "contract-less programs exist only under the interface profile"
+        "a generic program without an explicit profile uses the interface profile"
     );
 }
 
@@ -78,6 +83,7 @@ fn baseline_engine_keys_are_disjoint_from_every_c10_key() {
         IvmProfileId::C10_ABI_V1,
         IvmProfileId::C10_RUNTIME_LIFECYCLE,
         IvmProfileId::C10_GENERIC_CARRIER,
+        IvmProfileId::C10_SUBSCRIPTION_BILLING,
     ] {
         let key = SummaryKey::for_profile(profile, hash);
         assert_eq!(key.profile.engine(), IvmEngine::C10);
@@ -298,10 +304,35 @@ fn generic_programs_are_summarized_and_run_under_the_interface_profile() {
     assert_eq!(lease.profile_id(), interface.id());
     assert_eq!(lease.engine(), IvmEngine::Baseline);
     drop(lease);
-    // A named profile requires a self-describing contract: a generic program is refused.
+    // The lifecycle profile requires a self-describing contract.
     assert!(
         cache
             .summarize_executable_for_profile(&program, NAMED)
             .is_err()
     );
+}
+
+#[test]
+fn subscription_callback_keeps_its_own_summary_and_runtime_on_cache_hits() {
+    let _retention = super::tests::default_retention();
+    let mut cache = IvmCache::with_capacity(4);
+    let program = crate::smartcontracts::ivm::subscription_billing::executable();
+    let billing = IvmProfileId::C10_SUBSCRIPTION_BILLING;
+    for _ in 0..2 {
+        let summary = cache
+            .summarize_generic_for_profile(program.as_ref(), billing)
+            .unwrap();
+        assert_eq!(summary.profile().id(), billing);
+        assert!(
+            cache
+                .cached_generic_program_summary(summary.code_hash)
+                .is_none()
+        );
+        assert!(cache.summarize_generic_program(program.as_ref()).is_err());
+        let lease = cache.checkout_generic_runtime(&summary, GAS, HEAP).unwrap();
+        assert_eq!(lease.profile_id(), billing);
+        assert_eq!(lease.engine(), IvmEngine::C10);
+    }
+    assert_eq!(cache.stats().runtime_hits, 1);
+    assert_eq!(cache.stats().metadata_hits, 1);
 }

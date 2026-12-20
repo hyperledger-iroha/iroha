@@ -649,9 +649,9 @@ mod tests {
                 PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1 => (
                     "224be1fd3a377b5c2cde176f616c4a25a46cef354dfadb0fb4160e6e8c5c65fe".to_owned(),
                     "792a014c47a149d5f9ac3107998c62eb04d381f28d9d5b4b02c0916accbb587d".to_owned(),
-                    "f3c70e178a1b171766f952357104a26263aec6588d35758f444556d172129987".to_owned(),
+                    "c34f7fd7f1699d123d7aac44a1f4558cc731d6b4860ffd4f23f0eff5096dd54f".to_owned(),
                     "59aac0b35adf82940e87293f55f304ab52904896a19bc5a5989aca24eb9c4bc9".to_owned(),
-                    "0875d8733c32f3425556921dda19e4cbd617558d1be0f12925a25fab215030b8".to_owned(),
+                    "8387ff6f2ef175be2e6d33dee19601e46c630a0f42c5ecc505018a0cf875096e".to_owned(),
                 ),
                 PrivacyRuntimeProtocolIdV1::PqMaspStarkV1 => (
                     "97c5ea266948627bce332456b8deffb3bbf573a8a30cb29e4b43b9cd1a3de9ca".to_owned(),
@@ -1253,17 +1253,13 @@ mod tests {
                 hex::encode(first.engine_manifest_digest.as_bytes()),
             ),
             (
-                // The parameter identifier, parameter digest and statement schema match
-                // the Orchard 0.16.0 / Halo2 0.4.1 identities deployed on Taira a660d601
-                // (2026-10-31). The verifier and engine-manifest digests also bind the
-                // bootstrap schema, whose reserve `AccountId` reaches the signing
-                // `Algorithm` enum; they moved when ML-DSA-87 and Aigis-Sig2-SM3 were
-                // added (see `account_bootstrap_schemas_bind_the_signing_algorithm_set`).
+                // The verifier and engine manifest bind the reserve account's
+                // commitment schema. The parameters and statement are unchanged.
                 "d53bdf99bb4a112d018efccfd949579d1bd917b5fef086b918594033b29eee43".to_owned(),
                 "2c2d3d4f1901a1067a5653b1e3770c9e99b05dd1ebbdddb1e69cc321174ff02a".to_owned(),
-                "8b2c69a74f2f911671ce92529dff003211da726948d9145ac0336e258ce866ee".to_owned(),
+                "ffbd6495ec0241b1a442334a2638d79ad3150789713988bd76747d06f88a9809".to_owned(),
                 "2141dd88d579b2460cfb0f79f230bfb2f71663364d8700c8e7e6b3e8f57c5a2a".to_owned(),
-                "1764e2487c483e13f3af7a75dc36e9c3a31e5f39e7713e116273d48620b7eb60".to_owned(),
+                "5c12a884e7c02e6441576b0d08e6560d3b8524f491237eddf8854a12302a4ae1".to_owned(),
             ),
             "every consensus-critical Orchard profile binding is a pinned KAT"
         );
@@ -1943,92 +1939,47 @@ mod tests {
         }
     }
 
-    /// Canonical schema digest of `T` with the named `Algorithm` variant removed.
-    fn schema_digest_without_algorithm_v1<T: IntoSchema>(tag: &str) -> [u8; 32] {
-        use iroha_schema::{EnumMeta, Metadata};
-        let mut map = T::schema();
-        let Some(Metadata::Enum(meta)) = map.get::<iroha_crypto::Algorithm>().cloned() else {
-            return canonical_schema_digest_v1::<T>().expect("canonical schema");
-        };
-        let variants: Vec<_> = meta
-            .variants
-            .into_iter()
-            .filter(|variant| variant.tag != tag)
-            .collect();
-        assert!(map.remove::<iroha_crypto::Algorithm>());
-        assert!(map.insert::<iroha_crypto::Algorithm>(Metadata::Enum(EnumMeta { variants })));
-        canonical_schema_map_digest_v1::<T>(map).expect("canonical schema")
-    }
     #[test]
-    fn account_bootstrap_schemas_bind_the_signing_algorithm_set() {
-        // A pool bootstrap that names a reserve `AccountId` reaches `AccountController`,
-        // `PublicKey` and the `Algorithm` enum, so adding a signing algorithm changes which
-        // bootstraps decode. The bootstrap schema digest feeds the verifier and
-        // engine-manifest digests: when these pins move, re-pin the Orchard and IPS1 profile
-        // KATs and the Orchard compatibility catalog after review.
-        assert_eq!(
-            (
-                hex::encode(
-                    canonical_schema_digest_v1::<PrivacyOrchardPoolBootstrapV1>()
-                        .expect("Orchard bootstrap schema")
-                ),
-                hex::encode(
-                    canonical_schema_digest_v1::<PrivacyIvmPrivateNotePoolBootstrapV1>()
-                        .expect("IVM private-note bootstrap schema")
-                ),
-            ),
-            (
-                "6390be1c6be4c1dd3544c2b49bd5985a292b8b82a071d5c4f554a244dec3c73b".to_owned(),
-                "8a8ee30e49ad95f1cd2d389fdda3ffcdb933166a7462917ea812c7144b08f603".to_owned(),
-            ),
-            "the account bootstrap schemas are consensus inputs of their profiles"
-        );
-        for tag in ["MlDsa87", "AigisSig2Sm3"] {
-            let moves = [
-                (
-                    canonical_schema_digest_v1::<PrivacyOrchardPoolBootstrapV1>().unwrap(),
-                    schema_digest_without_algorithm_v1::<PrivacyOrchardPoolBootstrapV1>(tag),
-                ),
-                (
-                    canonical_schema_digest_v1::<PrivacyIvmPrivateNotePoolBootstrapV1>().unwrap(),
-                    schema_digest_without_algorithm_v1::<PrivacyIvmPrivateNotePoolBootstrapV1>(tag),
-                ),
-                (
-                    canonical_schema_digest_v1::<
-                        iroha_data_model::privacy::PrivacyIronwoodPoolBootstrapV1,
-                    >()
-                    .unwrap(),
-                    schema_digest_without_algorithm_v1::<
-                        iroha_data_model::privacy::PrivacyIronwoodPoolBootstrapV1,
-                    >(tag),
-                ),
-            ];
-            for (current, without) in moves {
-                assert_ne!(
-                    current, without,
-                    "{tag} is part of an account bootstrap schema"
-                );
-            }
-            let stays = [
-                (
-                    canonical_schema_digest_v1::<PrivacyPqMaspPoolBootstrapV1>().unwrap(),
-                    schema_digest_without_algorithm_v1::<PrivacyPqMaspPoolBootstrapV1>(tag),
-                ),
-                (
-                    canonical_schema_digest_v1::<PrivacyFcmpPoolBootstrapV1>().unwrap(),
-                    schema_digest_without_algorithm_v1::<PrivacyFcmpPoolBootstrapV1>(tag),
-                ),
-                (
-                    canonical_schema_digest_v1::<PrivacyPgcAccountBootstrapV1>().unwrap(),
-                    schema_digest_without_algorithm_v1::<PrivacyPgcAccountBootstrapV1>(tag),
-                ),
-            ];
-            for (current, without) in stays {
-                assert_eq!(
-                    current, without,
-                    "{tag} must not reach an accountless bootstrap"
-                );
-            }
+    fn account_bootstrap_schemas_bind_the_reserve_commitment() {
+        use iroha_data_model::{account::AccountId, privacy::PrivacyIronwoodPoolBootstrapV1};
+        use iroha_schema::{ArrayMeta, Metadata};
+
+        // A reserve carries the committed identity. Its controller and signing
+        // algorithm are part of the authority witness, outside the bootstrap.
+        fn check<T: IntoSchema>(reserve_digest: Option<&str>) {
+            let mut map = T::schema();
+            assert!(map.get::<iroha_crypto::Algorithm>().is_none());
+            assert!(map.get::<iroha_crypto::PublicKey>().is_none());
+            let Some(expected) = reserve_digest else {
+                assert!(map.get::<AccountId>().is_none());
+                return;
+            };
+            let byte = core::any::TypeId::of::<u8>();
+            assert!(matches!(map.get::<AccountId>(), Some(Metadata::Vec(meta)) if meta.ty == byte));
+            let digest = canonical_schema_digest_v1::<T>().expect("bootstrap schema");
+            assert_eq!(hex::encode(digest), expected, "{}", T::id());
+
+            // A fixed array with the same payload length would lose the vector
+            // framing. The verifier and manifest must distinguish those schemas.
+            assert!(map.remove::<AccountId>());
+            assert!(map.insert::<AccountId>(Metadata::Array(ArrayMeta { ty: byte, len: 50 })));
+            assert_ne!(
+                canonical_schema_map_digest_v1::<T>(map).expect("altered schema"),
+                digest
+            );
         }
+
+        check::<PrivacyOrchardPoolBootstrapV1>(Some(
+            "a851d60cdce196662c7bc60215264c18df39901aee08a37eed74d50f663cbce1",
+        ));
+        check::<PrivacyIronwoodPoolBootstrapV1>(Some(
+            "9f9df9afb63774096967e5114b13f88754b3d708d570edb37715cbaf636446e3",
+        ));
+        check::<PrivacyIvmPrivateNotePoolBootstrapV1>(Some(
+            "6353172373834262b99e6164d56a60a2d107e0029cf34f71c52f5b03b7c25d84",
+        ));
+        check::<PrivacyPqMaspPoolBootstrapV1>(None);
+        check::<PrivacyFcmpPoolBootstrapV1>(None);
+        check::<PrivacyPgcAccountBootstrapV1>(None);
     }
 }

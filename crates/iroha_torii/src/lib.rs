@@ -5019,12 +5019,19 @@ async fn enforce_soracloud_signed_mutation_request(
     req: axum::http::Request<Body>,
     next: Next,
 ) -> Result<axum::response::Response, Infallible> {
+    // Wait for authentication capacity and any in-progress State publication before
+    // charging the command rate limit or entering the handler. Both waits share one
+    // deadline, and the original signed body is dispatched at most once.
+    let authentication_deadline = tokio::time::Instant::now() + query_admission_remaining(&app);
     let authentication_owner =
-        match crate::history_producer::HistoryProducerOwner::authentication_read(&app) {
+        match crate::history_producer::HistoryProducerOwner::authentication_read_waiting(
+            &app,
+            canonical_authentication_unit_bytes(req.headers()),
+        )
+        .await
+        {
             Ok(owner) => owner,
-            Err(error) => {
-                return Ok(error.into_response());
-            }
+            Err(response) => return Ok(response),
         };
 
     let path = req.uri().path().to_owned();
@@ -5060,18 +5067,23 @@ async fn enforce_soracloud_signed_mutation_request(
             ));
         }
     };
-    let verified = match crate::app_auth::verify_canonical_network_request(
-        &app.state,
-        app.state.network_id_ref(),
+    let (result, _authentication_owner) = match authenticate_canonical_account_request(
+        &app,
         &parts.headers,
         crate::app_auth::CanonicalRequestParts {
             method: &parts.method,
             uri: &parts.uri,
             body: body.as_ref(),
         },
-        None,
-        authentication_owner.allocation_context(),
-    ) {
+        authentication_owner,
+        authentication_deadline,
+    )
+    .await
+    {
+        Ok(authenticated) => authenticated,
+        Err(response) => return Ok(response),
+    };
+    let verified = match result {
         Ok(Some(verified)) => verified,
         Ok(None) => {
             return Ok(Error::Query(iroha_data_model::ValidationFail::NotPermitted(
@@ -7401,11 +7413,18 @@ async fn handler_push_register_device(
     headers: HeaderMap,
     body: Bytes,
 ) -> AxResponse {
-    let verified =
-        match push_authenticate_device_request(&app, &method, &uri, &headers, body.as_ref()) {
-            Ok(verified) => verified,
-            Err(response) => return response,
-        };
+    let verified = match push_authenticate_device_request(
+        &app,
+        &method,
+        &uri,
+        &headers,
+        body.as_ref(),
+    )
+    .await
+    {
+        Ok(verified) => verified,
+        Err(response) => return response,
+    };
     if let Err(response) = require_push_bridge(&app) {
         return response;
     }
@@ -7506,11 +7525,18 @@ async fn handler_push_unregister_device(
     headers: HeaderMap,
     body: Bytes,
 ) -> AxResponse {
-    let verified =
-        match push_authenticate_device_request(&app, &method, &uri, &headers, body.as_ref()) {
-            Ok(verified) => verified,
-            Err(response) => return response,
-        };
+    let verified = match push_authenticate_device_request(
+        &app,
+        &method,
+        &uri,
+        &headers,
+        body.as_ref(),
+    )
+    .await
+    {
+        Ok(verified) => verified,
+        Err(response) => return response,
+    };
     if let Err(response) = require_push_bridge(&app) {
         return response;
     }
@@ -7574,40 +7600,36 @@ async fn handler_push_unregister_device(
     }
 }
 #[cfg(all(feature = "app_api", feature = "push"))]
-#[expect(
-    clippy::result_large_err,
-    reason = "HTTP rejections retain the complete Axum response at this transport boundary."
-)]
-fn push_authenticate_device_request(
+async fn push_authenticate_device_request(
     app: &SharedAppState,
     method: &HttpMethod,
     uri: &axum::http::Uri,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<crate::app_auth::VerifiedCanonicalRequest, AxResponse> {
-    let authentication_owner =
-        match crate::history_producer::HistoryProducerOwner::authentication_read(app) {
-            Ok(owner) => owner,
-            Err(error) => {
-                return Err(error.into_response());
-            }
-        };
-
-    match crate::app_auth::verify_canonical_network_request(
-        &app.state,
-        app.state.network_id_ref(),
+    // Use the same bounded publication wait and request owner as the other
+    // signed handlers. Registration and removal execute only after admission.
+    match authenticate_canonical_account_headers(
+        app,
         headers,
         crate::app_auth::CanonicalRequestParts { method, uri, body },
-        None,
-        authentication_owner.allocation_context(),
-    ) {
+    )
+    .await
+    {
         Ok(Some(verified)) => Ok(verified),
         Ok(None) => Err(push_error_response(
             StatusCode::UNAUTHORIZED,
             "push_auth_required",
             "signed account headers are required",
         )),
-        Err(error) => Err(push_auth_error_response(&(error))),
+        Err(Error::Query(iroha_data_model::ValidationFail::NotPermitted(_))) => {
+            Err(push_error_response(
+                StatusCode::UNAUTHORIZED,
+                "push_auth_invalid",
+                "signed account request is invalid",
+            ))
+        }
+        Err(error) => Err(error.into_response()),
     }
 }
 #[cfg(all(feature = "app_api", feature = "push"))]
@@ -7659,14 +7681,6 @@ fn push_authorize_device_account(
             "signed account does not match device account",
         ))
     }
-}
-#[cfg(all(feature = "app_api", feature = "push"))]
-fn push_auth_error_response(error: &Error) -> AxResponse {
-    push_error_response(
-        StatusCode::UNAUTHORIZED,
-        "push_auth_invalid",
-        error.to_string(),
-    )
 }
 async fn check_proof_access(
     app: &AppState,
@@ -16068,11 +16082,12 @@ fn torii_dataspace_read_visibility_in(
     clippy::result_large_err,
     reason = "HTTP rejections retain the complete Axum response at this transport boundary."
 )]
-fn torii_dataspace_read_visibility_for_scope(
+fn torii_routed_read_visibility(
     app: &AppState,
-    scope: &ToriiFanoutRouteScopeV1,
+    request: &ToriiReadProxyRequestV1,
+    route: RoutingDecision,
 ) -> Result<routing::DataspaceReadVisibility, Response> {
-    match scope {
+    match &request.route_scope {
         ToriiFanoutRouteScopeV1::AllDataspaces => Ok(routing::DataspaceReadVisibility::new(
             torii_all_dataspace_routes(app)
                 .into_iter()
@@ -16087,7 +16102,47 @@ fn torii_dataspace_read_visibility_for_scope(
             let account_id = parse_internal_fanout_account_id(account_id, "target")?;
             if let Some(caller_account_id) = caller_account_id {
                 let caller = parse_internal_fanout_account_id(caller_account_id, "caller")?;
-                return Ok(torii_dataspace_read_visibility(app, Some(&caller)));
+                let visibility = torii_dataspace_read_visibility(app, Some(&caller));
+                // Adding a private alias changes the account's binding set. On the
+                // Global root its exact signer can still inspect its own identity
+                // and effective permissions, without acquiring any balance routes
+                // or access to the alias namespace. A shared UAID is insufficient.
+                if caller == account_id
+                    && matches!(
+                        request.endpoint,
+                        ToriiReadEndpointV1::AccountGet
+                            | ToriiReadEndpointV1::AccountPermissionsGet
+                            | ToriiReadEndpointV1::AccountPermissionsQuery
+                    )
+                    && matches!(
+                        iroha_core::sumeragi::lanes::routing::committed_root_scope(
+                            &app.state.world_view()
+                        ),
+                        Some(iroha_data_model::block::consensus::SumeragiRootScope::Global)
+                    )
+                {
+                    let [path] = request.path_args.as_slice() else {
+                        return Err(torii_proxy_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_proxy_request",
+                            "exact account read requires one account path",
+                        ));
+                    };
+                    if parse_internal_fanout_account_id(path, "path target")? != account_id {
+                        return Err(torii_proxy_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_proxy_request",
+                            "account path and route scope must name the same account",
+                        ));
+                    }
+                    if request.expected_route != ToriiRouteHintV1::from(route)
+                        || !torii_target_account_routes(app, &account_id)?.contains(&route)
+                    {
+                        return Err(torii_signed_query_permission_denied_response(&caller, 1));
+                    }
+                    return Ok(visibility.with_exact_account(BTreeSet::new(), account_id));
+                }
+                return Ok(visibility);
             }
             Ok(routing::DataspaceReadVisibility::new(
                 torii_target_account_routes(app, &account_id)?
@@ -20831,11 +20886,10 @@ async fn execute_torii_read_request_locally_admitted(
         Ok(plan) => plan,
         Err(response) => return response,
     };
-    let visibility =
-        match torii_dataspace_read_visibility_for_scope(app.as_ref(), &request.route_scope) {
-            Ok(visibility) => visibility,
-            Err(response) => return response,
-        };
+    let visibility = match torii_routed_read_visibility(app.as_ref(), &request, routing_decision) {
+        Ok(visibility) => visibility,
+        Err(response) => return response,
+    };
     match request.endpoint {
         ToriiReadEndpointV1::AccountGet => {
             let Ok(account_id) = torii_proxy_path_arg(&request, 0, "account_id") else {
@@ -40284,6 +40338,8 @@ impl Torii {
             catalog_get(private_settlement::handler_bundle_receipt)
                 .layer(axum::Extension(self.private_settlement_runtime.clone())),
         );
+        #[cfg(feature = "test-network-private-settlement-route-control")]
+        private_settlement::transparent::mount(builder, self.private_settlement_runtime.clone());
         #[cfg(feature = "test-network-private-settlement-route-control")]
         builder.route(
             &routes::TEST_NETWORK_STATE_COMMITMENT,

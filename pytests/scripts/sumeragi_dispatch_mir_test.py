@@ -48,6 +48,12 @@ def test_finish_rechecks_after_sync():
     def run(graph):
         return mir.trace(graph, LAYOUT, "finish", "", 0, [False, True])
     assert run(graph) == [".observe", ".processSync", ".observe"]
+    cleanup = {
+        "bb6": ["_9 = prepare_replay::<impl Core>::retire_prepare_replay(copy _1)"
+                " -> [return: bb7, unwind continue];"],
+        "bb7": ["return;"],
+    }
+    assert run(graph | cleanup) == [".observe", ".processSync", ".observe", ".retirePrepareReplay"]
     reversed_guard = {"bb4": ["switchInt(move _2) -> [0: bb5, otherwise: bb6];"]}
     assert run(graph | reversed_guard) == [".observe", ".processSync", ".observe", ".requestProposal"]
     for changed in ["_0 = unknown(copy _1) -> [return: bb6, unwind continue];",

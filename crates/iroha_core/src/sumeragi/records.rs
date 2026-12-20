@@ -449,7 +449,14 @@ impl FileRecordStore {
 impl RecordStore for FileRecordStore {
     fn load(&self, instance: &Hash32, key: &PublicKey) -> io::Result<RecordState> {
         match fs::read(self.record_path(instance, key)) {
-            Ok(bytes) => Ok(RecordState::Present(bytes)),
+            Ok(bytes) => {
+                // The writer syncs the file before rename, but a crash or failed
+                // final directory sync may leave its replacement merely visible.
+                // Only a confirmed entry may seed retransmission after restart.
+                #[cfg(not(all(test, sumeragi_core_mutation = "HC997")))]
+                sync_dir(&*self.faults, &self.instance_dir(instance))?;
+                Ok(RecordState::Present(bytes))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(RecordState::Absent),
             Err(error) => Err(error),
         }
@@ -1105,6 +1112,37 @@ mod tests {
         assert!(!dir.join("record").exists());
     }
 
+    #[test]
+    fn restart_retries_directory_sync_before_returning_visible_record() {
+        struct RefusePublication;
+        impl Faults for RefusePublication {
+            fn before(&self, step: FsStep, path: &Path) -> io::Result<()> {
+                if matches!(step, FsStep::SyncDir)
+                    && path.file_name() == Some(std::ffi::OsStr::new(&hex::encode(I.0)))
+                {
+                    return Err(eio());
+                }
+                Ok(())
+            }
+        }
+        let node = Node::new();
+        let k = key(4);
+        let original = node.open();
+        original.write(&I, &k, &record(I, &k, 1)).unwrap();
+        let replacement = record(I, &k, 2);
+        let refuse = || node.open_faulty(Arc::new(RefusePublication));
+        assert!(refuse().write(&I, &k, &replacement).is_err());
+        assert_eq!(fs::read(original.record_path(&I, &k)).unwrap(), replacement);
+        assert!(
+            refuse().load(&I, &k).is_err(),
+            "restart must confirm the visible safety record directory"
+        );
+        assert_eq!(
+            node.open().load(&I, &k).unwrap(),
+            RecordState::Present(replacement)
+        );
+    }
+
     /// `ENOSPC` and `EIO` at any step of a record write fail the write without leaving a
     /// partial record; the retry (the persistence worker's) succeeds.
     #[test]
@@ -1577,12 +1615,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unchanged[0].1, RecordState::Present(before.clone()));
+        assert_eq!(
+            unchanged.get(1),
+            Some(&(b.clone(), RecordState::Present(record(I, &b, 7)), true))
+        );
         let quarantined = quarantine_record_store(&node.records(), &node.log(), &[])
             .unwrap()
             .expect("the store exists");
         assert_eq!(quarantined, node.dir.path().join("records.quarantined-1"));
         assert!(!node.records().exists());
         assert!(node.log().is_file(), "the installation log stays");
+        // Even the omitted generated key has lost its record. Reconciliation
+        // demotes it and keeps its R2 slot without consulting quarantined bytes.
+        let recovered = install(
+            &node.open(),
+            &crypto,
+            &I,
+            iroha_sumeragi::testing::TEST_EPOCH.id,
+            &[(b.clone(), false)],
+            1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            recovered,
+            vec![
+                (b.clone(), RecordState::Absent, false),
+                (a.clone(), RecordState::Absent, true)
+            ]
+        );
         assert_every_key_anchors(&node, &a, &b);
         // The quarantined store is never read or changed.
         let aside = quarantined

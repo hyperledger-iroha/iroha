@@ -44,6 +44,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{Read as _, Write as _},
+    num::NonZeroU64,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -91,7 +92,15 @@ pub enum Command {
     /// Validate the definition and save its immutable plan without submitting transactions.
     Plan(DefinitionArgs),
     /// Plan if needed, then advance the retained transactions without resubmission.
-    Apply(DefinitionArgs),
+    Apply {
+        /// Definition, trust, state and command budget.
+        #[command(flatten)]
+        args: DefinitionArgs,
+        /// Signed lifetime of a new catalog transaction, in milliseconds. On resume an explicit
+        /// value must match the retained signature. Independent of the command timeout.
+        #[arg(long, value_name = "MILLISECONDS")]
+        catalog_ttl_ms: Option<NonZeroU64>,
+    },
     /// Inspect the retained operation and verify current state without submitting.
     Status(DefinitionArgs),
 }
@@ -100,7 +109,7 @@ impl Command {
     /// Validate public read routes before opening signer credentials or an operation journal.
     pub(crate) fn verification_origins(&self, trust: &DeploymentTrustV1) -> Result<Vec<String>> {
         let (args, status) = match self {
-            Self::Plan(args) | Self::Apply(args) => (args, false),
+            Self::Plan(args) | Self::Apply { args, .. } => (args, false),
             Self::Status(args) => (args, true),
             Self::ExportProfile(_) | Self::VerifyAuthority(_) => {
                 eyre::bail!("local authority tooling has no verification routes")
@@ -190,13 +199,14 @@ mod definition;
 #[cfg(any(unix, windows))]
 pub use profile::PublicInput;
 
-pub fn run_definition<C: RunContext>(
+pub(crate) fn run_definition<C: RunContext>(
     context: &mut C,
     command: &Command,
     definition: &iroha_deploy::definition::DataspaceDefinition,
     trust: DeploymentTrustV1,
+    parent: Option<&finality::ParentTransport>,
 ) -> Result<()> {
-    definition::run(context, command, definition, trust)
+    definition::run(context, command, definition, trust, parent)
 }
 
 fn operation_deadline(timeout_ms: u64) -> Result<Instant> {
@@ -851,19 +861,53 @@ fn retained_budget(plan: &PlanV1, journal: &Journal) -> Result<DeploymentBudget>
     Ok(budget)
 }
 
+fn check_retained_catalog_ttl(
+    journal: &Journal,
+    plan: &PlanV1,
+    catalog_ttl_ms: Option<NonZeroU64>,
+) -> Result<()> {
+    if catalog_ttl_ms.is_some()
+        && let Some(prepared) = journal.optional_json::<PreparedV1>("catalog.prepared.json")?
+    {
+        prepared.verify_selected(plan, "catalog", catalog_ttl_ms)?;
+    }
+    Ok(())
+}
+
+fn phase_draft(
+    phase: &str,
+    executable: Executable,
+    catalog_ttl_ms: Option<NonZeroU64>,
+    parameters: impl FnOnce() -> Result<Parameters>,
+) -> Result<iroha::client::AccountTransactionDraft> {
+    let draft = iroha::client::AccountTransactionDraft::new(
+        executable,
+        FeePaymentIntent::authority(Vec::new(), None),
+        Metadata::default(),
+    );
+    let ("catalog", Some(ttl)) = (phase, catalog_ttl_ms) else {
+        return Ok(draft);
+    };
+    // Refuse an impossible selection before quoting, signing or claiming the only dispatch.
+    require(
+        ttl <= parameters()?.transaction().max_time_to_live_ms(),
+        "--catalog-ttl-ms exceeds the governed transaction lifetime",
+    )?;
+    Ok(draft.with_time_to_live(Duration::from_millis(ttl.get())))
+}
+
 fn quote_and_sign_with_budget(
     client: &BlockingClient,
     manifest: &ManifestV1,
     budget: &DeploymentBudget,
     phase: &str,
     executable: Executable,
+    catalog_ttl_ms: Option<NonZeroU64>,
 ) -> Result<(SignedTransaction, FeeQuoteResponse)> {
     let account = client.account_client();
-    let draft = iroha::client::AccountTransactionDraft::new(
-        executable,
-        FeePaymentIntent::authority(Vec::new(), None),
-        Metadata::default(),
-    );
+    let draft = phase_draft(phase, executable, catalog_ttl_ms, || {
+        client.client().get_parameters()
+    })?;
     let mut payload = account.prepare_transaction(draft)?;
     let quote = client.quote_fees(FeeQuoteRequest::AccountSignature { payload: &payload })?;
     quote
@@ -1041,6 +1085,22 @@ fn phase_instructions(
 }
 
 impl PreparedV1 {
+    fn verify_selected(
+        &self,
+        plan: &PlanV1,
+        phase: &str,
+        catalog_ttl_ms: Option<NonZeroU64>,
+    ) -> Result<SignedTransaction> {
+        let transaction = self.verify(plan, phase)?;
+        if let ("catalog", Some(ttl)) = (phase, catalog_ttl_ms) {
+            require(
+                transaction.time_to_live() == Some(Duration::from_millis(ttl.get())),
+                "--catalog-ttl-ms differs from the retained signed catalog lifetime",
+            )?;
+        }
+        Ok(transaction)
+    }
+
     fn verify(&self, plan: &PlanV1, phase: &str) -> Result<SignedTransaction> {
         require(
             self.schema_version == 1
@@ -1557,7 +1617,9 @@ fn rejection_error_chain(reason: TransactionRejectionRef<'_>) -> String {
 
 #[derive(Clone, Copy)]
 struct SavedRunOptions<'a> {
+    parent: Option<&'a finality::ParentTransport>,
     apply: bool,
+    catalog_ttl_ms: Option<NonZeroU64>,
     deadline: Instant,
     verification_origins: &'a [String],
     runtime_update: Option<&'a runtime_update::Verified>,
@@ -1571,7 +1633,9 @@ fn run_saved_until<C: RunContext>(
     options: SavedRunOptions<'_>,
 ) -> Result<ReportV1> {
     let SavedRunOptions {
+        parent,
         apply,
+        catalog_ttl_ms,
         deadline,
         verification_origins,
         runtime_update,
@@ -1601,8 +1665,9 @@ fn run_saved_until<C: RunContext>(
         context,
         &plan.manifest,
         apply,
-        context
-            .client_from_config()?
+        plan.manifest
+            .finality
+            .parent_client(context, parent)?
             .with_request_deadline(deadline),
     )
     .wrap_err("saved deployment: signer and capability preflight")?;
@@ -1649,6 +1714,7 @@ fn run_saved_until<C: RunContext>(
                 &budget,
                 phase,
                 Executable::from(instructions.clone()),
+                catalog_ttl_ms,
             )
             .wrap_err_with(|| {
                 format!("deployment phase {phase}: quote and sign exact transaction")
@@ -1666,7 +1732,7 @@ fn run_saved_until<C: RunContext>(
                 alias_plan,
             };
             value
-                .verify(plan, phase)
+                .verify_selected(plan, phase, catalog_ttl_ms)
                 .wrap_err_with(|| format!("deployment phase {phase}: verify new preparation"))?;
             budget.reserve(
                 phase,
@@ -1680,9 +1746,11 @@ fn run_saved_until<C: RunContext>(
         let Some(prepared) = prepared else {
             break;
         };
-        let transaction = prepared.verify(plan, phase).wrap_err_with(|| {
-            format!("deployment phase {phase}: verify retained preparation {prepared_name}")
-        })?;
+        let transaction = prepared
+            .verify_selected(plan, phase, catalog_ttl_ms)
+            .wrap_err_with(|| {
+                format!("deployment phase {phase}: verify retained preparation {prepared_name}")
+            })?;
         require_operation_budget(deadline, &format!("phase {phase} verify preparation"))?;
         let claim: Option<String> = journal.optional_json(&claim_name)?;
         if let Some(claim) = &claim {
@@ -2560,7 +2628,8 @@ mod tests {
                 "/private/network.json",
             ];
             let parsed = Wrapper::try_parse_from(arguments).unwrap();
-            let (Command::Apply(saved) | Command::Status(saved)) = parsed.command else {
+            let (Command::Apply { args: saved, .. } | Command::Status(saved)) = parsed.command
+            else {
                 panic!("saved command expected")
             };
             assert_eq!(saved.timeout_ms, 180_000);
@@ -2571,6 +2640,44 @@ mod tests {
             assert!(Wrapper::try_parse_from(&explicit).is_err());
         }
         assert!(operation_deadline(0).is_err());
+    }
+
+    #[test]
+    fn catalog_ttl_is_positive_apply_only_and_separate_from_observation() {
+        use clap::Parser as _;
+        #[derive(clap::Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            command: Command,
+        }
+        let parse = |action: &str, value: &str| {
+            Wrapper::try_parse_from([
+                "test",
+                action,
+                "dpn.toml",
+                "--trust",
+                "trust.json",
+                "--timeout-ms",
+                "15000",
+                "--catalog-ttl-ms",
+                value,
+            ])
+        };
+        for action in ["plan", "status"] {
+            assert!(parse(action, "540000").is_err());
+        }
+        for invalid in ["0", "-1", "1.5", "18446744073709551616"] {
+            assert!(parse("apply", invalid).is_err());
+        }
+        let Command::Apply {
+            args,
+            catalog_ttl_ms,
+        } = parse("apply", "540000").unwrap().command
+        else {
+            panic!("expected apply")
+        };
+        assert_eq!(args.timeout_ms, 15_000);
+        assert_eq!(catalog_ttl_ms, NonZeroU64::new(540_000));
     }
 
     #[test]
@@ -2930,7 +3037,9 @@ mod tests {
                 &plan,
                 None,
                 SavedRunOptions {
+                    parent: None,
                     apply,
+                    catalog_ttl_ms: None,
                     deadline: Instant::now(),
                     verification_origins: &[],
                     runtime_update: None,
@@ -2953,7 +3062,9 @@ mod tests {
             &plan,
             None,
             SavedRunOptions {
+                parent: None,
                 apply: true,
+                catalog_ttl_ms: None,
                 deadline: operation_deadline(60_000).unwrap(),
                 verification_origins: &[],
                 runtime_update: None,
@@ -3557,6 +3668,116 @@ mod tests {
         }
         assert!(alias_liability(&manifest).is_err());
         assert!(DeploymentBudget::new(&manifest).is_err());
+    }
+
+    #[test]
+    fn catalog_ttl_preserves_sdk_defaults_and_checks_the_governed_ceiling() {
+        let client = Client::builder(crate::fallback_config()).build().unwrap();
+        let account = client.account_client().unwrap();
+        let executable = Executable::from(prepared(&fixture_plan()).instructions);
+        let explicit = NonZeroU64::new(540_000);
+        for (phase, requested) in [
+            ("catalog", None),
+            ("bootstrap", explicit),
+            ("aliases", explicit),
+        ] {
+            let draft = phase_draft(phase, executable.clone(), requested, || {
+                panic!("unchanged phases must not make an extra parameter read")
+            })
+            .unwrap();
+            let payload = account.prepare_transaction(draft).unwrap();
+            assert_eq!(
+                payload.time_to_live(),
+                Some(iroha::config::DEFAULT_TRANSACTION_TIME_TO_LIVE)
+            );
+        }
+        let limit = Parameters::default().transaction().max_time_to_live_ms();
+        let select = |ttl| {
+            phase_draft("catalog", executable.clone(), ttl, || {
+                Ok(Parameters::default())
+            })
+        };
+        assert!(select(Some(limit)).is_ok());
+        assert!(select(NonZeroU64::new(limit.get() + 1)).is_err());
+        let unavailable = || Err(eyre!("unavailable"));
+        assert!(phase_draft("catalog", executable, explicit, unavailable).is_err());
+    }
+
+    #[test]
+    fn catalog_ttl_binds_the_unsigned_quote_and_retained_wire_without_replacement() {
+        let plan = fixture_plan();
+        let mut config = crate::fallback_config();
+        config.network_id = plan.manifest.network_id;
+        config.account = plan.manifest.owner.clone();
+        config.key_pair = key();
+        let account = Client::builder(config)
+            .build()
+            .unwrap()
+            .account_client()
+            .unwrap();
+        let requested = NonZeroU64::new(540_000);
+        let mut retained = prepared(&plan);
+        let draft = phase_draft(
+            "catalog",
+            Executable::from(retained.instructions.clone()),
+            requested,
+            || Ok(Parameters::default()),
+        )
+        .unwrap();
+        let mut payload = account.prepare_transaction(draft).unwrap();
+        assert_eq!(payload.time_to_live_ms, requested);
+        retained.fee_quote.validate_for_draft(&payload).unwrap();
+        payload.fee_payment = retained.fee_quote.intent.clone();
+        let signed = account.sign_transaction(payload).unwrap();
+        let wire = signed.encode_wire_v1().unwrap();
+        retained.signed_transaction_wire_hex = hex::encode(&wire);
+        retained.transaction_hash = hex::encode(signed.hash().as_ref());
+
+        let root = private_tempdir();
+        let journal = Journal::open(&root.path().join(&plan.operation_id), true).unwrap();
+        journal.install_json("plan.json", &plan).unwrap();
+        check_retained_catalog_ttl(&journal, &plan, requested).unwrap();
+        journal
+            .install_json("catalog.prepared.json", &retained)
+            .unwrap();
+        let inventory = || {
+            let mut entries = journal.entry_names().unwrap();
+            entries.sort_unstable();
+            entries
+        };
+        for claimed in [false, true] {
+            if claimed {
+                assert!(
+                    record_dispatch_claim(&journal, "catalog.submitted.json", &retained).unwrap()
+                );
+            }
+            let before = inventory();
+            for selection in [None, requested] {
+                check_retained_catalog_ttl(&journal, &plan, selection).unwrap();
+                let exact = retained
+                    .verify_selected(&plan, "catalog", selection)
+                    .unwrap();
+                assert_eq!(exact.encode_wire_v1().unwrap(), wire);
+            }
+            let conflict =
+                check_retained_catalog_ttl(&journal, &plan, NonZeroU64::new(539_999)).unwrap_err();
+            assert!(conflict.to_string().contains("--catalog-ttl-ms differs"));
+            assert_eq!(inventory(), before);
+            assert_eq!(
+                journal
+                    .read_json::<PreparedV1>("catalog.prepared.json")
+                    .unwrap(),
+                retained
+            );
+            if claimed {
+                assert_eq!(
+                    journal
+                        .read_json::<String>("catalog.submitted.json")
+                        .unwrap(),
+                    digest(&json::to_vec(&retained).unwrap())
+                );
+            }
+        }
     }
 
     #[test]

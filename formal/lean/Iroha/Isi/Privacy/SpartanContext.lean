@@ -64,10 +64,12 @@ def accessible (s : Selection) (seen : List Nat) (id : Nat) : Nat → Bool
     let next := d.dependencies ++ (((d.interface.bind (owner s)).toList))
     next.all (fun dep => accessible s (id::seen) dep fuel)))
 
-def redemption (s : Selection) : Bool :=
-  (s.bindings.lookup .unload).any fun (i,m) =>
+def canAdmitWithCompletion (s : Selection) (wire : Wire) : Bool :=
+  (s.bindings.lookup wire).any fun (i,m) =>
     executes s i && executes s m && (s.disabled.isEmpty ||
       [s.kernel,s.commitment,s.services,i,m].all (fun d => accessible s [] d (s.definitions.length+1)))
+
+def redemption (s : Selection) : Bool := canAdmitWithCompletion s .unload
 
 structure Install where
   scheme : Nat

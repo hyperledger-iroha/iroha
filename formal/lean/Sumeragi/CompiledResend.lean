@@ -2,7 +2,7 @@ import Sumeragi.CompiledViewInvariant
 import Sumeragi.CompiledResendProgram
 
 /-!
-# Own-message resends release exactly the copy in `Core.mine`
+# Current-view resends release exactly the copy in `Core.mine`
 
 `CompiledSigningTrace.Seg.resendPrepare`, `Seg.resendCommit` and `Seg.rebroadcast` assume
 `held`: the released message is the round's own copy in `Core.mine`. The generated
@@ -14,7 +14,10 @@ What the translator (`scripts/formal/sumeragi_resend_mir.py`) checks, and this m
 assumes:
 
 * `route(&vote)` releases `WireMessage::Vote(*vote)`, and `rebroadcast` broadcasts the
-  cloned timeout.
+  cloned timeout. A separate `replay_prepare` call follows this timeout
+  check. It cannot reach a signer or lock writer. `PrepareReplay` covers
+  the two historical collectors, their exact local votes and either
+  recovered quorum separately.
 * `route`, `members_except_me` and `has_pqc_of_view` reach no signer-state writer and no
   `sign_timeout`, `on_qc`, `on_verified_tc` or `commit_height`. So `Core.mine` at the
   release equals `Core.mine` at the read. In `raise_stage` the array is built before the
@@ -63,7 +66,7 @@ theorem retransmit_held (due : Slot → Bool) (m : MineImage) (hasPqc : Bool) :
     | (rcases mem with rfl | rfl <;> simp [slotVote, hp, hc])
     | (subst mem; simp [slotVote, hp, hc])
 
-/-- **`rebroadcast` broadcasts only `Core.mine`'s timeout.** -/
+/-- **The timeout branch of `rebroadcast` uses `Core.mine`'s timeout.** -/
 theorem rebroadcast_held {T : Type} (timeout : Option T) (sameView : T → Bool)
     (timeoutView : Option View) (view : View) (p : T)
     (sent : rebroadcastSend timeout sameView timeoutView view = some p) : timeout = some p := by

@@ -651,6 +651,18 @@ mod addition_tests {
                 .id()
                 .expect("content-publishing permission identity"),
         );
+        // The fixed billing callback is an independent host definition. Publishing
+        // its execution support must leave the foundation selection unchanged.
+        let billing = crate::smartcontracts::ivm::subscription_billing::definition()
+            .id()
+            .expect("fixed billing profile identity");
+        assert!(!catalog.baseline_definitions.contains(&billing));
+        assert!(catalog.executes_definition(&billing));
+        assert!(crate::runtime::attestation::release_host_profiles(catalog).contains(&billing));
+        assert!(
+            expected.insert(billing),
+            "the billing profile has one owner"
+        );
         // The dormant carrier profile owns exactly these four definitions independently
         // of native additions. Catalog presence cannot select or advertise any of them.
         let carrier = catalog.generic_carriers.unwrap();

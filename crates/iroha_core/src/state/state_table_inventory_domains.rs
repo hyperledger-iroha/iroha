@@ -266,8 +266,9 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
     },
     OtherDomains {
         usage: Use::Name,
-        reason: "KAGEMUSHA Spartan module name, instruction wire IDs and Norito payload schema names for verifier installation, activation and Unload.",
+        reason: "KAGEMUSHA ordinary redemption and Spartan module names, instruction wire IDs and Norito payload schema names for verifier installation, activation and Unload.",
         literals: &[
+            r"iroha.kagemusha.redemption.v1",
             r"iroha.kagemusha.spartan.Activate.v1",
             r"iroha.kagemusha.spartan.InstallPrograms.v1",
             r"iroha.kagemusha.spartan.Unload.v1",
@@ -783,6 +784,16 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha.kagemusha.native-load-target.v1",
             r"kagemusha-native-monetary-acceptance-v1",
         ],
+    },
+    OtherDomains {
+        usage: Use::Record,
+        reason: "The redemption attribution digest binds one canonical payout to its scheme, asset and scoped reserve. The World ledger authenticates the row.",
+        literals: &[r"iroha:kagemusha:redemption-attribution:v1\0"],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "The redemption count namespace addresses a single root-local ledger row. Its value is independent of the row contents.",
+        literals: &[r"iroha:kagemusha:redemption-count:v1\0"],
     },
     OtherDomains {
         usage: Use::Seed,

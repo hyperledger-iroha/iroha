@@ -1,6 +1,7 @@
-//! Literal Name/controller geometry, complete original tails and refusal custody.
+//! Literal name and participant commitment widths, complete original tails and refusal custody.
 use super::test_support::*;
 use super::*;
+use crate::state::authority_registry::borrowed_controller_work::unassigned_curve_account;
 use iroha_data_model::account::{MultisigMember, MultisigPolicy};
 use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
@@ -35,13 +36,13 @@ fn multisig() -> AccountId {
 }
 #[test]
 fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exact() {
-    // Required group per image: source (1+1+68+30) and membership (1+1+30+68) rows.
-    // Some custodian adds one option tag to each of its four visits.
+    // Each direction pays two advances, 100 commitment bytes and 30 name bytes.
+    // A custodian adds one option tag to each of its four visits.
     assert_eq!(
         REPO_AGREEMENT_WORK_PER_ROW,
-        2 * (100 + 100 + 100 + 100 + 101 + 101)
+        2 * (132 + 132 + 132 + 132 + 133 + 133)
     );
-    for (custodian, exact) in [(false, 804), (true, 1204)] {
+    for (custodian, exact) in [(false, 1_060), (true, 1_588)] {
         let world = fixture(custodian);
         assert_eq!(world_work(&world), exact);
         assert_eq!(
@@ -50,7 +51,7 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
         );
         assert_eq!(check(&world, exact), Ok(()));
     }
-    for (label, bytes, exact) in [("é".to_owned(), 2, 892), ("x".repeat(255), 255, 6964)] {
+    for (label, bytes, exact) in [("é".to_owned(), 2, 1_276), ("x".repeat(255), 255, 7_348)] {
         let mut world = fixture(true);
         let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
         let name: RepoAgreementId = label.parse().unwrap();
@@ -65,7 +66,8 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
         );
         assert_eq!(check(&world, exact), Ok(()));
     }
-    for (custodian, exact) in [(false, 1604), (true, 2404)] {
+    // Multisig participants have the same commitment width.
+    for (custodian, exact) in [(false, 1_060), (true, 1_588)] {
         let mut world = fixture(custodian);
         let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
         record.initiator = multisig();
@@ -80,7 +82,7 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
         );
         assert_eq!(check(&world, exact), Ok(()));
     }
-    for (initial_custodian, exact) in [(false, 2079), (true, 2012)] {
+    for (initial_custodian, exact) in [(false, 2_687), (true, 2_588)] {
         let mut world = fixture(initial_custodian);
         let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
         record.initiator = BOB_ID.clone();
@@ -94,7 +96,8 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
             tx.apply();
             block.commit();
         }
-        // Mandatory groups 870 each; optional appearing/disappearing group 339/272.
+        // Both mandatory groups cost 1,126 each. The optional group costs
+        // 435 when it appears and 336 when it disappears.
         assert_eq!(world_work(&world), exact);
         assert_eq!(
             check(&world, exact - 1),
@@ -156,10 +159,11 @@ fn independent_repo_singletons_variable_names_and_original_fixture_work_are_exac
             undo
         );
     }
-    // Required groups 556+1956 each; optional group 198+1162.
-    assert_eq!(world_work(&world), 6384);
-    assert_eq!(check(&world, 6383), Err(GroupedOwnershipError::WorkLimit));
-    assert_eq!(check(&world, 6384), Ok(()));
+    // Each required group costs 748 current + 2,532 predecessor.
+    // Only the untouched custodian remains, costing 262 + 1,450.
+    assert_eq!(world_work(&world), 8_272);
+    assert_eq!(check(&world, 8_271), Err(GroupedOwnershipError::WorkLimit));
+    assert_eq!(check(&world, 8_272), Ok(()));
 }
 #[test]
 fn repo_physical_mask_lookup_and_member_tails_are_fully_prepaid() {
@@ -228,8 +232,8 @@ fn repo_physical_mask_lookup_and_member_tails_are_fully_prepaid() {
         .map(|member| ((ALICE_ID.clone(), member), ()))
         .collect();
     let member_view = member_rows.try_committed_view_nonblocking().unwrap();
-    // Two physical rows, two 68-unit group equalities, then both member equalities.
-    for (key, exact) in [(&first, 192), (&second, 180)] {
+    // Two physical rows, two 100-unit group equalities, then both member equalities.
+    for (key, exact) in [(&first, 256), (&second, 244)] {
         assert_eq!(
             contains(
                 &member_view,
@@ -302,16 +306,16 @@ fn masked_repo_current_rows_and_every_absent_preimage_are_prepaid() {
     );
 }
 #[test]
-fn full_repo_name_and_controller_geometry_precedes_equal_or_unequal_keys() {
-    let wide = multisig();
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    let discarded = AccountId::new(key);
-    for (left, right, exact, truth) in [
-        (&*ALICE_ID, &*ALICE_ID, 68, true),
-        (&wide, &wide, 168, true),
-        (&*ALICE_ID, &wide, 118, false),
-        (&discarded, &discarded, 4, true),
+fn full_repo_name_and_commitment_work_precedes_equal_or_unequal_keys() {
+    let multi = multisig();
+    let unassigned = unassigned_curve_account();
+    let exact = 2 * 50;
+    for (left, right, truth) in [
+        (&*ALICE_ID, &*ALICE_ID, true),
+        (&multi, &multi, true),
+        (&*ALICE_ID, &multi, false),
+        (&unassigned, &unassigned, true),
+        (&unassigned, &*ALICE_ID, false),
     ] {
         assert_eq!(
             equal(left, right, &mut RepoWork::bounded(exact - 1)),
@@ -357,7 +361,7 @@ fn full_repo_name_and_controller_geometry_precedes_equal_or_unequal_keys() {
 }
 #[test]
 fn absent_repo_source_and_membership_rows_have_independent_exact_work() {
-    for (custodian, base, delta) in [(false, 804, 140), (true, 1204, 168)] {
+    for (custodian, base, delta) in [(false, 1_060, 140), (true, 1_588, 168)] {
         let world = fixture(custodian);
         {
             let mut block = world.repo_agreements.block();
@@ -371,12 +375,12 @@ fn absent_repo_source_and_membership_rows_have_independent_exact_work() {
         );
         assert_eq!(check(&world, base + delta), Ok(()));
     }
-    // One absent membership undo row adds (1+49+44)+2 to both predecessor visits.
+    // One absent membership undo row adds (1+65+60)+2 to both predecessor visits.
     for (custodian, source, base, delta) in [
-        (true, 0, 1204, 192),
-        (true, 1, 1204, 192),
-        (true, 2, 1204, 192),
-        (false, 2, 804, 2),
+        (true, 0, 1_588, 256),
+        (true, 1, 1_588, 256),
+        (true, 2, 1_588, 256),
+        (false, 2, 1_060, 2),
     ] {
         let world = fixture(custodian);
         match source {
@@ -518,9 +522,7 @@ fn all_repo_original_results_preserve_first_actual_native_refusal() {
 fn repo_grouping_does_not_add_economic_reference_or_record_id_authority() {
     let mut world = fixture(false);
     let mut record = world.repo_agreements.view().get(&id()).unwrap().clone();
-    let mut key = ALICE_KEYPAIR.public_key().clone();
-    key.zeroize_for_confidential_discard();
-    record.initiator = AccountId::new(key);
+    record.initiator = unassigned_curve_account();
     record.id = other_id();
     record.cash_leg.quantity = iroha_primitives::numeric::Quantity::zero();
     record.collateral_leg.quantity = iroha_primitives::numeric::Quantity::zero();

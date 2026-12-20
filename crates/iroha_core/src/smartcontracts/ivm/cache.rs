@@ -756,8 +756,8 @@ impl RuntimeKey {
         SummaryKey::for_profile(self.profile, self.code_hash)
     }
 }
-/// Profile of contract-less generic programs: the one the first-release interfaces name. A named
-/// profile requires a self-describing contract.
+/// Default profile for generic programs. The scheduled billing owner explicitly
+/// supplies its selected profile when validating the fixed callback.
 fn generic_program_profile() -> ivm::IvmProfileId {
     super::profile::ResolvedIvmProfile::interface_default().id()
 }
@@ -1188,8 +1188,8 @@ impl IvmCache {
     /// Validate a program under an explicitly resolved profile.
     ///
     /// # Errors
-    /// Returns the same artifact/refusal errors; every profile other than the generic-program
-    /// profile requires CNTR.
+    /// Returns the same artifact and refusal errors. Only the default interface and
+    /// the fixed billing callback accept a program without a `CNTR` section.
     pub fn summarize_executable_for_profile(
         &mut self,
         bytecode: &[u8],
@@ -1200,10 +1200,12 @@ impl IvmCache {
             self.summarize_program_for_profile(bytecode, profile)
                 .map(ExecutableProgramSummary::Contract)
         } else {
-            if profile != generic_program_profile() {
+            if profile != generic_program_profile()
+                && profile != super::subscription_billing::PROFILE
+            {
                 return Err(ivm::VMError::Trap(VmTrap::InvalidMetadata));
             }
-            self.summarize_generic_program(bytecode)
+            self.summarize_generic_for_profile(bytecode, profile)
                 .map(ExecutableProgramSummary::Generic)
         }
     }
@@ -1216,9 +1218,20 @@ impl IvmCache {
         &mut self,
         bytecode: &[u8],
     ) -> Result<GenericProgramSummary, ivm::VMError> {
+        self.summarize_generic_for_profile(bytecode, generic_program_profile())
+    }
+
+    pub(crate) fn summarize_generic_for_profile(
+        &mut self,
+        bytecode: &[u8],
+        profile: ivm::IvmProfileId,
+    ) -> Result<GenericProgramSummary, ivm::VMError> {
+        if profile != generic_program_profile() && profile != super::subscription_billing::PROFILE {
+            return Err(ivm::VMError::Trap(VmTrap::InvalidMetadata));
+        }
         let code_hash = ivm::contract_code_hash(bytecode);
         self.stats.artifact_hashes = self.stats.artifact_hashes.saturating_add(1);
-        let key = SummaryKey::for_profile(generic_program_profile(), code_hash);
+        let key = SummaryKey::for_profile(profile, code_hash);
         let cached = self.with_local(|local| local.generic_summaries.get(&key).cloned());
         if let Some(hit) = cached {
             if hit.program() != bytecode {
@@ -1228,11 +1241,12 @@ impl IvmCache {
             self.touch_summary(key);
             return Ok(hit);
         }
-        let parsed = ProgramMetadata::parse_for_profile(bytecode, generic_program_profile())?;
+        let parsed = ProgramMetadata::parse_for_profile(bytecode, profile)?;
         if parsed.contract_interface.is_some() {
             return Err(ivm::VMError::Trap(VmTrap::InvalidMetadata));
         }
         self.finish_generic_program_summary(
+            profile,
             bytecode,
             code_hash,
             parsed.metadata,
@@ -1268,17 +1282,24 @@ impl IvmCache {
             self.touch_summary(key);
             return Ok(hit);
         }
-        self.finish_generic_program_summary(bytecode, code_hash, metadata, code_offset, header_len)
+        self.finish_generic_program_summary(
+            generic_program_profile(),
+            bytecode,
+            code_hash,
+            metadata,
+            code_offset,
+            header_len,
+        )
     }
     fn finish_generic_program_summary(
         &mut self,
+        profile: ivm::IvmProfileId,
         bytecode: &[u8],
         code_hash: Hash,
         metadata: ProgramMetadata,
         code_offset: usize,
         header_len: usize,
     ) -> Result<GenericProgramSummary, ivm::VMError> {
-        let profile = generic_program_profile();
         let key = SummaryKey::for_profile(profile, code_hash);
         // Loading performs the same literal, instruction, control-flow, and
         // syscall validation used at execution. Both immutable instruction
@@ -1294,7 +1315,9 @@ impl IvmCache {
         let syscalls = ivm::analysis::program_syscall_numbers_for_profile(bytecode, profile)
             .map_err(ProgramAnalysisError::into_vm_error)?;
         if let Some(forbidden) = syscalls
-            .filter(|number| !is_generic_syscall_allowed(*number))
+            .filter(|number| {
+                !ivm::syscalls::is_generic_program_syscall_allowed(profile.policy(), *number)
+            })
             .min()
         {
             return Err(ivm::VMError::Trap(VmTrap::GenericSyscallNotAllowed {

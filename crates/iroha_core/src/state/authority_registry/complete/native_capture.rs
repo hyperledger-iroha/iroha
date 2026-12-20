@@ -35,9 +35,9 @@ pub fn capture_domains_table_once(
         return Ok(None);
     }
     let budget = state.ivm_execution_budget();
-    // The named single-Ed25519/max-domain reference is local capture policy.
-    // Wider controllers and quadratic prior images can require more admitted
-    // work without changing controller, row, gas or ledger validity rules.
+    // Every account class has the same fixed-width owner commitment.
+    // The local allowance covers a maximum-length domain without undo.
+    // Quadratic scans and prior images can require more admitted work.
     let checked = CheckedDomainOwnership::capture(
         &state.world,
         limits.max_rows.saturating_mul(DOMAIN_OWNER_WORK_PER_ROW),
@@ -76,9 +76,10 @@ pub fn capture_domains_table_once(
 /// Retain the original account and identity-index readers, checking their exact
 /// current and predecessor relations before encoding the same account rows.
 /// Every physical advance and complete borrowed comparison is prepaid. The
-/// named Single Ed25519 reference is local work policy; wider keys, vectors and
-/// quadratic original images may need a larger admitted allowance. `None` means
-/// State or native publication overlapped this read. Neither result supplies finalized authority.
+/// local reference covers one account commitment with one UAID and one opaque
+/// member per row. Longer vectors and quadratic scans can require more work.
+/// `None` means State or native publication overlapped this read. Neither
+/// result supplies finalized authority.
 #[expect(
     clippy::result_large_err,
     reason = "Capture refusal propagates original allocation and source custody inline without allocating an error box"
@@ -135,10 +136,10 @@ pub fn capture_accounts_table_once(
 /// finalized anchor or permission to admit private or remote transactions.
 /// Both current and predecessor aliases, account primary labels and reverse
 /// membership are checked through retained original native readers. The local
-/// work reference funds one Single Ed25519 primary account, a maximum-width
-/// domainful alias and its reverse member in both images. Wider controllers,
-/// extra implicit accounts and quadratic history may require more local work;
-/// the reference changes no name, controller, row, gas or ledger validity rule.
+/// work reference funds one 50-byte primary account ID, a maximum-width
+/// domainful alias and its reverse member in both images. Extra implicit
+/// accounts and quadratic history may require more local work. The reference
+/// changes no name, controller, row, gas or ledger validity rule.
 #[expect(
     clippy::result_large_err,
     reason = "Capture refusal propagates original allocation and source custody inline without allocating an error box"

@@ -139,13 +139,17 @@ struct GenesisPublicBundle {
     providers: Vec<Provider>,
 }
 
-fn read_genesis_proof(
-    manifest_path: &Path,
-    wire_path: &Path,
-    key_path: &Path,
-) -> Result<GenesisProof> {
-    iroha_genesis::init_instruction_registry();
-    let text = read_public_bytes_bounded(key_path, 512)?;
+// A canonical genesis key line is bare multihash hex followed by one LF.
+// Allow the full algorithm-code varint and the longest admitted payload.
+const MAX_GENESIS_PUBLIC_KEY_FILE_BYTES: usize = {
+    let payload = iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES;
+    let algorithm_bytes = u64::BITS.div_ceil(7) as usize;
+    let length_bytes = (usize::BITS - payload.leading_zeros()).div_ceil(7) as usize;
+    2 * (algorithm_bytes + length_bytes + payload) + 1
+};
+
+fn read_genesis_public_key(key_path: &Path) -> Result<PublicKey> {
+    let text = read_public_bytes_bounded(key_path, MAX_GENESIS_PUBLIC_KEY_FILE_BYTES)?;
     let literal = std::str::from_utf8(&text)
         .map_err(|_| Error::InvalidInput)?
         .strip_suffix('\n')
@@ -156,6 +160,16 @@ fn read_genesis_proof(
     if public_key.to_string() != literal {
         return Err(Error::InvalidInput);
     }
+    Ok(public_key)
+}
+
+fn read_genesis_proof(
+    manifest_path: &Path,
+    wire_path: &Path,
+    key_path: &Path,
+) -> Result<GenesisProof> {
+    iroha_genesis::init_instruction_registry();
+    let public_key = read_genesis_public_key(key_path)?;
     Ok(GenesisProof {
         manifest: read_json(manifest_path)?,
         signed_wire: read_public_bytes(wire_path)?,
@@ -674,6 +688,63 @@ mod tests {
         GlobalBeaconCeremonyPlanV1, deal_global_beacon_at_logical_clock_v1,
         global_beacon_genesis_dkg_session_v1,
     };
+
+    #[test]
+    fn genesis_public_key_file_accepts_current_authority_and_requires_canonical_line() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::Builder::new()
+            .prefix(".beacon-genesis-key-")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root_path = std::fs::canonicalize(root.path()).unwrap();
+        let oversized = root_path.join("oversized");
+        write_new(
+            &oversized,
+            &vec![b'0'; MAX_GENESIS_PUBLIC_KEY_FILE_BYTES + 1],
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            read_genesis_public_key(&oversized),
+            Err(Error::InvalidInput)
+        ));
+        for (index, algorithm) in [Algorithm::MlDsa, Algorithm::MlDsa87, Algorithm::Ed25519]
+            .into_iter()
+            .enumerate()
+        {
+            let authority = KeyPair::try_from_seed(b"beacon-genesis-file".to_vec(), algorithm)
+                .expect("fixture authority");
+            let key = authority.public_key();
+            let line = format!("{key}\n");
+            if matches!(algorithm, Algorithm::MlDsa | Algorithm::MlDsa87) {
+                assert!(line.len() > 512);
+            }
+            assert!(line.len() <= MAX_GENESIS_PUBLIC_KEY_FILE_BYTES);
+            let path = root_path.join(format!("genesis-{index}.public-key"));
+            write_new(&path, line.as_bytes(), false).unwrap();
+            assert_eq!(read_genesis_public_key(&path).as_ref().unwrap(), key);
+
+            for (case, malformed) in [
+                key.to_string(),
+                format!("{key}\r\n"),
+                format!("{key}\n\n"),
+                format!(" {key}\n"),
+                format!("{key}\n{key}\n"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let path = root_path.join(format!("malformed-{index}-{case}"));
+                write_new(&path, malformed.as_bytes(), false).unwrap();
+                assert!(matches!(
+                    read_genesis_public_key(&path),
+                    Err(Error::InvalidInput)
+                ));
+            }
+        }
+    }
 
     fn roster_keys(seats: usize) -> Vec<KeyPair> {
         let mut keys = (0..seats)

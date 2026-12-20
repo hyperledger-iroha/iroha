@@ -469,42 +469,22 @@ fn enforce_transport_response_bound(
     Ok(response)
 }
 
+#[cfg(any(
+    feature = "tls-rustls-native-roots",
+    feature = "tls-rustls-webpki-roots"
+))]
+pub(crate) mod scoped_tls;
+
 impl HttpTransport for ReqwestHttpTransport {
     fn send_blocking(&self, request: TransportRequest) -> Result<Response<Bytes>> {
         let started = std::time::Instant::now();
-        let TransportRequest {
-            method,
-            url,
-            headers,
-            body,
-            timeout,
-            max_response_bytes,
-            direct_loopback,
-        } = request;
-        let client = if direct_loopback {
+        let client = if request.direct_loopback {
             self.blocking_direct_loopback
                 .get_or_init(build_direct_loopback_http_client)
         } else {
             self.blocking.get_or_init(build_http_client)
         };
-        let mut builder = client.request(method.clone(), url.clone());
-        for (name, value) in &headers {
-            builder = builder.header(name.clone(), value.clone());
-        }
-        if !body.is_empty() {
-            builder = builder.body(body);
-        }
-        if let Some(timeout) = remaining_request_timeout(timeout, started)? {
-            builder = builder.timeout(timeout);
-        }
-        let response = builder
-            .send()
-            .wrap_err_with(|| format!("Failed to send http {method} request to {url}"))?;
-        ClientResponse {
-            response,
-            max_response_bytes,
-        }
-        .try_into()
+        dispatch_blocking(client, request, started)
     }
 
     fn send(&self, request: TransportRequest) -> TransportFuture<'_> {
@@ -516,6 +496,40 @@ impl HttpTransport for ReqwestHttpTransport {
             }
         }))
     }
+}
+
+fn dispatch_blocking(
+    client: &BlockingClient,
+    request: TransportRequest,
+    started: std::time::Instant,
+) -> Result<Response<Bytes>> {
+    let TransportRequest {
+        method,
+        url,
+        headers,
+        body,
+        timeout,
+        max_response_bytes,
+        ..
+    } = request;
+    let mut builder = client.request(method.clone(), url.clone());
+    for (name, value) in &headers {
+        builder = builder.header(name.clone(), value.clone());
+    }
+    if !body.is_empty() {
+        builder = builder.body(body);
+    }
+    if let Some(timeout) = remaining_request_timeout(timeout, started)? {
+        builder = builder.timeout(timeout);
+    }
+    let response = builder
+        .send()
+        .wrap_err_with(|| format!("Failed to send http {method} request to {url}"))?;
+    ClientResponse {
+        response,
+        max_response_bytes,
+    }
+    .try_into()
 }
 
 impl ReqwestHttpTransport {
@@ -1341,7 +1355,10 @@ mod tests {
     }
 
     /// Accept one connection within `bound`, so a client that never connects cannot hang a test.
-    fn accept_within(listener: &TcpListener, bound: Duration) -> Option<std::net::TcpStream> {
+    pub(super) fn accept_within(
+        listener: &TcpListener,
+        bound: Duration,
+    ) -> Option<std::net::TcpStream> {
         listener
             .set_nonblocking(true)
             .expect("nonblocking listener");

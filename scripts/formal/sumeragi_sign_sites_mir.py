@@ -131,8 +131,11 @@ def _body(mir, lineno):
 def _unique(mir, pattern, what):
     """The single function (lineno, name, params, ret, body) whose header matches `pattern`,
     ignoring compile-time (CTFE) copies identical to it."""
-    hits = [i for i, line in enumerate(_lines(mir), 1)
-            if line.startswith("fn ") and re.fullmatch(pattern, line)]
+    # Keep the pinned scan inside this function on Python 3.11 and later.
+    hits = []
+    for i, line in enumerate(_lines(mir), 1):
+        if line.startswith("fn ") and re.fullmatch(pattern, line):
+            hits.append(i)
     require(hits, f"missing {what}")
     bodies = {_body(mir, i) for i in hits}
     require(len(bodies) == 1, f"{len(hits)} different definitions of {what}")
@@ -140,8 +143,10 @@ def _unique(mir, pattern, what):
 
 
 def _const_body(mir, pattern, what):
-    hits = [i for i, line in enumerate(_lines(mir), 1)
-            if line.startswith("const ") and re.fullmatch(pattern, line)]
+    hits = []
+    for i, line in enumerate(_lines(mir), 1):
+        if line.startswith("const ") and re.fullmatch(pattern, line):
+            hits.append(i)
     require(len(hits) == 1, f"{len(hits)} definitions of {what}")
     lines = _lines(mir)
     end = hits[0]

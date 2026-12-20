@@ -1710,6 +1710,10 @@ where
 }
 /// Resolved subscription state and billing inputs for the trigger currently being billed.
 pub struct SubscriptionContext {
+    network: NetworkId,
+    one_shot: Option<u64>,
+    prior_invoice: Option<SubscriptionInvoice>,
+    plan_owner: AccountId,
     executable: Executable,
     authority: AccountId,
     trigger_metadata: Metadata,
@@ -1901,6 +1905,7 @@ pub trait QueryStateRefOps {
     fn subscription_context_for_trigger(
         &self,
         trigger_id: &TriggerId,
+        profile: ivm::IvmProfileId,
     ) -> Result<SubscriptionContext, ivm::VMError>;
     /// Load subscription state from a subscription NFT.
     ///
@@ -2835,19 +2840,28 @@ impl QueryStateRefOps for QueryStateRef<'_, '_, '_> {
     fn subscription_context_for_trigger(
         &self,
         trigger_id: &TriggerId,
+        profile: ivm::IvmProfileId,
     ) -> Result<SubscriptionContext, ivm::VMError> {
         match *self {
             QueryStateRef::View(view) => {
-                CoreHostImpl::<NoQueryState>::subscription_context_for_trigger(view, trigger_id)
+                CoreHostImpl::<NoQueryState>::subscription_context_for_trigger(
+                    view, trigger_id, profile,
+                )
             }
             QueryStateRef::QueryView(view) => {
-                CoreHostImpl::<NoQueryState>::subscription_context_for_trigger(view, trigger_id)
+                CoreHostImpl::<NoQueryState>::subscription_context_for_trigger(
+                    view, trigger_id, profile,
+                )
             }
             QueryStateRef::Block(block) => {
-                CoreHostImpl::<NoQueryState>::subscription_context_for_trigger(block, trigger_id)
+                CoreHostImpl::<NoQueryState>::subscription_context_for_trigger(
+                    block, trigger_id, profile,
+                )
             }
             QueryStateRef::Transaction(tx) => {
-                CoreHostImpl::<NoQueryState>::subscription_context_for_trigger(tx, trigger_id)
+                CoreHostImpl::<NoQueryState>::subscription_context_for_trigger(
+                    tx, trigger_id, profile,
+                )
             }
         }
     }
@@ -8069,7 +8083,9 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         )
     }
     #[allow(clippy::too_many_lines)]
-    fn subscription_bill(&mut self) -> Result<u64, ivm::VMError> {
+    fn subscription_bill(&mut self, profile: ivm::IvmProfileId) -> Result<u64, ivm::VMError> {
+        use super::subscription_billing as fixed;
+        let anchored = profile == fixed::PROFILE;
         struct BillingWindow {
             start_ms: u64,
             end_ms: u64,
@@ -8086,7 +8102,10 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                     syscall: ivm::syscalls::SYSCALL_SUBSCRIPTION_BILL,
                 }));
             };
-            state_ref.subscription_context_for_trigger(&trigger_id)?
+            if anchored {
+                state_ref.ensure_host_profile(profile)?;
+            }
+            state_ref.subscription_context_for_trigger(&trigger_id, profile)?
         };
         let mut subscription_state = context.subscription_state.clone();
         if subscription_state.subscriber != context.nft_owner {
@@ -8095,6 +8114,28 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let plan = context.plan.clone();
         if subscription_state.provider != plan.provider {
             return Err(ivm::VMError::Trap(VmTrap::NoritoInvalid));
+        }
+        if anchored {
+            let denied = || ivm::VMError::Trap(VmTrap::PermissionDenied);
+            let wake = context.one_shot.ok_or_else(denied)?;
+            if self.current_block_time_ms.is_none_or(|now| now < wake)
+                || context.plan_owner != plan.provider
+                || trigger_id != subscription_state.billing_trigger_id
+                || context.authority != subscription_state.subscriber
+                || self.effect_authority() != context.authority
+                || self.current_contract_runtime_context.is_some()
+                || context.executable != Executable::Ivm(fixed::executable())
+                || fixed::trigger_id(
+                    &context.subscription_nft_id,
+                    &subscription_state,
+                    &plan,
+                    wake,
+                )
+                .map_err(|_| denied())?
+                    != trigger_id
+            {
+                return Err(denied());
+            }
         }
         subscription_state.billing_trigger_id = trigger_id.clone();
         #[cfg(feature = "telemetry")]
@@ -8122,7 +8163,10 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         }
         let charge_asset_def = context.charge_asset_def.clone();
         let billing = plan.billing;
+        // In the named profile this is always the original due date. A
+        // replacement trigger carries its later wake only in the one-shot.
         let scheduled_at_ms = subscription_state.next_charge_ms;
+        let mut next_wake = scheduled_at_ms;
         let now_ms = self.current_block_time_ms.unwrap_or(scheduled_at_ms);
         let attempted_at_ms = now_ms.max(scheduled_at_ms);
         let bill_for = match billing.bill_for {
@@ -8202,7 +8246,13 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             let cancel_at_ms = subscription_state
                 .cancel_at_ms
                 .unwrap_or(subscription_state.current_period_end_ms);
-            if charge_period.start_ms >= cancel_at_ms {
+            // A delayed advance callback can arrive after the entire paid
+            // window. Close it before creating any debit or replacement invoice.
+            // Arrears still collect the completed period at its end.
+            let expired_advance = anchored
+                && billing.bill_for == SubscriptionBillFor::NextPeriod
+                && attempted_at_ms >= cancel_at_ms;
+            if charge_period.start_ms >= cancel_at_ms || expired_advance {
                 subscription_state.status = SubscriptionStatus::Canceled;
                 subscription_state.cancel_at_period_end = false;
                 subscription_state.cancel_at_ms = None;
@@ -8269,19 +8319,67 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             status: invoice_status,
             tx_hash: None,
         };
+        if anchored {
+            // A retry must consume the same invoice that issued this one-shot.
+            // Rewriting a draft or its failure count cannot move the invoice.
+            let pending = context
+                .prior_invoice
+                .as_ref()
+                .filter(|prior| prior.status == SubscriptionInvoiceStatus::Failed);
+            if subscription_state.failure_count == 0 {
+                if pending.is_some() || subscription_state.status != SubscriptionStatus::Active {
+                    return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+                }
+            } else {
+                let prior = pending.ok_or(ivm::VMError::Trap(VmTrap::PermissionDenied))?;
+                if prior.subscription_nft_id != invoice.subscription_nft_id
+                    || prior.period_start_ms != invoice.period_start_ms
+                    || prior.period_end_ms != invoice.period_end_ms
+                    || prior.amount != invoice.amount
+                    || prior.asset_definition != invoice.asset_definition
+                    || prior.attempted_at_ms < scheduled_at_ms
+                    || prior.attempted_at_ms.checked_add(billing.retry_backoff_ms)
+                        != context.one_shot
+                {
+                    return Err(ivm::VMError::Trap(VmTrap::PermissionDenied));
+                }
+            }
+        }
         if can_pay {
             if !amount.is_zero() {
                 let asset_id = AssetId::of(
                     charge_asset_def.id.clone(),
                     subscription_state.subscriber.clone(),
                 );
-                let isi = Transfer::asset_quantity(asset_id, amount.clone(), plan.provider.clone());
-                let instr = InstructionBox::from(TransferBox::from(isi));
+                let instr = if anchored {
+                    let height = self
+                        .current_block_height
+                        .and_then(std::num::NonZeroU64::new)
+                        .ok_or(ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
+                    let settlement = fixed::settlement(
+                        context.network,
+                        height,
+                        &context.subscription_nft_id,
+                        &subscription_state,
+                        &plan,
+                    )
+                    .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
+                    InstructionBox::from(settlement)
+                } else {
+                    let isi =
+                        Transfer::asset_quantity(asset_id, amount.clone(), plan.provider.clone());
+                    InstructionBox::from(TransferBox::from(isi))
+                };
                 gas = gas.saturating_add(self.queue_instruction(instr)?);
             }
             subscription_state.failure_count = 0;
             subscription_state.status = SubscriptionStatus::Active;
             subscription_state.next_charge_ms = next_charge_ms;
+            next_wake = next_charge_ms;
+            if anchored && next_charge_ms <= attempted_at_ms {
+                // Do not issue a missed one-shot or silently skip an overdue period.
+                subscription_state.status = SubscriptionStatus::Suspended;
+            }
             let (period_start, period_end) = match billing.bill_for {
                 SubscriptionBillFor::PreviousPeriod => (next_period.start_ms, next_period.end_ms),
                 SubscriptionBillFor::NextPeriod => (charge_period.start_ms, charge_period.end_ms),
@@ -8302,19 +8400,46 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             }
             subscription_state.status = status;
             if status != SubscriptionStatus::Suspended {
-                subscription_state.next_charge_ms =
-                    attempted_at_ms.saturating_add(billing.retry_backoff_ms);
+                if anchored {
+                    if let Some(wake) = attempted_at_ms.checked_add(billing.retry_backoff_ms) {
+                        next_wake = wake;
+                    } else {
+                        subscription_state.status = SubscriptionStatus::Suspended;
+                    }
+                } else {
+                    subscription_state.next_charge_ms =
+                        attempted_at_ms.saturating_add(billing.retry_backoff_ms);
+                    next_wake = subscription_state.next_charge_ms;
+                }
             }
         }
         if subscription_state.cancel_at_period_end {
             let cancel_at_ms = subscription_state
                 .cancel_at_ms
                 .unwrap_or(subscription_state.current_period_end_ms);
-            if charge_period.end_ms >= cancel_at_ms {
+            // An advance invoice covers a future end. Keep the selected
+            // profile's paid period or pending retry live until that cutoff.
+            if charge_period.end_ms >= cancel_at_ms
+                && (!anchored || attempted_at_ms >= cancel_at_ms)
+            {
                 subscription_state.status = SubscriptionStatus::Canceled;
                 subscription_state.cancel_at_period_end = false;
                 subscription_state.cancel_at_ms = None;
             }
+        }
+        if anchored
+            && matches!(
+                subscription_state.status,
+                SubscriptionStatus::Active | SubscriptionStatus::PastDue
+            )
+        {
+            subscription_state.billing_trigger_id = fixed::trigger_id(
+                &context.subscription_nft_id,
+                &subscription_state,
+                &plan,
+                next_wake,
+            )
+            .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
         }
         #[cfg(feature = "telemetry")]
         let outcome = if can_pay {
@@ -8360,7 +8485,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             return Ok(gas);
         }
         let schedule = Schedule {
-            start_ms: subscription_state.next_charge_ms,
+            start_ms: next_wake,
             period_ms: None,
         };
         let mut next_trigger_metadata = context.trigger_metadata.clone();
@@ -8378,7 +8503,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         )
         .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?
         .with_metadata(next_trigger_metadata);
-        let trigger = Trigger::new(trigger_id.clone(), action);
+        let trigger = Trigger::new(subscription_state.billing_trigger_id.clone(), action);
         let unregister =
             InstructionBox::from(UnregisterBox::from(Unregister::trigger(trigger_id.clone())));
         gas = gas.saturating_add(self.queue_instruction(unregister)?);
@@ -8444,6 +8569,7 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
     fn subscription_context_for_trigger<S: StateReadOnly>(
         state: &S,
         trigger_id: &TriggerId,
+        profile: ivm::IvmProfileId,
     ) -> Result<SubscriptionContext, ivm::VMError> {
         let triggers = state.world().triggers();
         let action = triggers
@@ -8467,7 +8593,11 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         let subscription_nft_id = trigger_ref.subscription_nft_id;
         let (subscription_state, nft_owner) =
             Self::subscription_state_and_owner(state, &subscription_nft_id)?;
-        let plan = Self::subscription_plan(state, &subscription_state.plan_id)?;
+        let plan_def = state
+            .world()
+            .asset_definition(&subscription_state.plan_id)
+            .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
+        let plan = Self::decode_subscription_plan(plan_def.metadata())?;
         let charge_asset_def = {
             let charge_asset_id = match &plan.pricing {
                 SubscriptionPricing::Fixed(pricing) => &pricing.asset_definition,
@@ -8488,7 +8618,38 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
                 .asset(&asset_id)
                 .map_or_else(|_| Quantity::zero(), |entry| entry.value().as_ref().clone())
         };
+        let one_shot = match &action.filter {
+            EventFilterBox::Time(TimeEventFilter(ExecutionTime::Schedule(schedule)))
+                if schedule.period_ms.is_none()
+                    && action.repeats == Repeats::Exactly(1)
+                    && action.retry_policy.is_none() =>
+            {
+                Some(schedule.start_ms)
+            }
+            _ => None,
+        };
+        let prior_invoice = if profile == super::subscription_billing::PROFILE {
+            let key: Name = SUBSCRIPTION_INVOICE_METADATA_KEY
+                .parse()
+                .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
+            state
+                .world()
+                .nft(&subscription_nft_id)
+                .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?
+                .value()
+                .content
+                .get(&key)
+                .map(|value| value.try_into_any_norito::<SubscriptionInvoice>())
+                .transpose()
+                .map_err(decode_refusal::norito_failure(VmTrap::NoritoInvalid))?
+        } else {
+            None
+        };
         Ok(SubscriptionContext {
+            network: *state.network_id(),
+            prior_invoice,
+            one_shot,
+            plan_owner: plan_def.owned_by.clone(),
             executable: action.executable.clone(),
             authority: action.authority.clone(),
             trigger_metadata,
@@ -8537,11 +8698,13 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
             .world()
             .asset_definition(plan_id)
             .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
+        Self::decode_subscription_plan(asset_def.metadata())
+    }
+    fn decode_subscription_plan(metadata: &Metadata) -> Result<SubscriptionPlan, ivm::VMError> {
         let plan_key: Name = SUBSCRIPTION_PLAN_METADATA_KEY
             .parse()
             .map_err(|_| ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
-        let value = asset_def
-            .metadata()
+        let value = metadata
             .get(&plan_key)
             .ok_or(ivm::VMError::Trap(VmTrap::NoritoInvalid))?;
         value
@@ -11699,7 +11862,8 @@ impl<QS: QueryStateAccess + Default> IVMHost for CoreHostImpl<'_, '_, QS> {
                     Ok(gas)
                 }
                 ivm::syscalls::SYSCALL_SUBSCRIPTION_BILL => {
-                    self.stage_queued_syscall(vm, Self::subscription_bill)
+                    let profile = vm.profile_id();
+                    self.stage_queued_syscall(vm, |host| host.subscription_bill(profile))
                 }
                 ivm::syscalls::SYSCALL_SUBSCRIPTION_RECORD_USAGE => {
                     self.stage_queued_syscall(vm, Self::subscription_record_usage)

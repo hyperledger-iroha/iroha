@@ -34,6 +34,7 @@ FINISH = {
     "machine::sync::<impl Core>::maybe_request_sync": "requestSync",
     "intake::<impl Core>::request_proposal": "requestProposal",
     "control::<impl Core>::drive_application_control": "driveControl",
+    "prepare_replay::<impl Core>::retire_prepare_replay": "retirePrepareReplay",
 }
 FIELD_NAMES = {
     "Tick": "", "Message": "from msg", "PayloadBuilt": "req payload",

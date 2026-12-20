@@ -1,13 +1,11 @@
 //! Atomic route installation behind both unavailable production launch gates.
 //!
-//! A genuine committed Global tip supplies the chain identity. Explicit retained committee
-//! fixture data exercises registration consumers without claiming ballot or launch authority.
+//! The original signed SCCP genesis supplies the Global tip, protocol escrow
+//! accounts and registered committee. Launch authority remains independent.
 
 use super::*;
 use crate::{
-    smartcontracts::isi::sccp::test_support::{
-        authority, install_generation, sample_generation_at, sample_pin,
-    },
+    smartcontracts::isi::sccp::test_support::{authority, sample_pin, start_sccp_chain},
     state::World,
     sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
@@ -19,11 +17,9 @@ use iroha_data_model::{
     parameter::{CustomParameter, Parameter, sccp_operator},
     sccp::{
         deployment::SccpEvmDeploymentV1, events::SccpRevisionActivationChangedV1,
-        generation::SccpGenerationMemberV1, params::SccpParametersV1,
-        registry::SccpRouteRevisionV1,
+        params::SccpParametersV1, registry::SccpRouteRevisionV1,
     },
 };
-use iroha_model_base::topology::LaneId;
 use iroha_sccp::v1::evm_abi::ConstructorArgsV1;
 use mv::storage::StorageReadOnly as _;
 use std::num::NonZeroU64;
@@ -36,49 +32,49 @@ fn chain_and_header() -> (CertifiedTestChain, BlockHeader) {
     chain_and_header_with_operator(None)
 }
 
-fn chain_and_header_with_operator(
-    operator: Option<&AccountId>,
-) -> (CertifiedTestChain, BlockHeader) {
+fn operator_config(operator: Option<&AccountId>) -> TestChainConfig {
     let mut config = TestChainConfig::new(World::new(), 1_000);
     if let Some(operator) = operator {
         config.genesis_parameters.push(Parameter::Custom(
             sccp_operator::custom_parameter(operator).unwrap(),
         ));
     }
-    let chain = CertifiedTestChain::start(config).expect("genuine committed Global parent");
+    config
+}
+
+fn chain_and_header_with_operator(
+    operator: Option<&AccountId>,
+) -> (CertifiedTestChain, BlockHeader) {
+    let chain = start_sccp_chain(operator_config(operator));
+    let header = next_header(&chain);
+    (chain, header)
+}
+
+fn next_header(chain: &CertifiedTestChain) -> BlockHeader {
     let parent = chain.state().view().native_execution_tip().unwrap();
-    let header = BlockHeader::new(
+    BlockHeader::new(
         NonZeroU64::new(parent.height() + 1).unwrap(),
         Some(parent.iroha_hash()),
         None,
         parent.creation_time_ms() + 1_000,
         0,
-    );
-    (chain, header)
+    )
 }
 
 fn initialize(stx: &mut StateTransaction<'_, '_>, instance: [u8; 32]) -> SccpRegisterRouteActionV1 {
-    store::parameters::set(stx, Some(SccpParametersV1::taira_default()));
-    escrow::create_route_escrows(stx).expect("empty route escrows");
-    let mut generation = sample_generation_at(1, 1);
-    generation.members = (1..=4)
-        .map(|seed| {
-            Some(SccpGenerationMemberV1 {
-                lane_id: LaneId::new(0),
-                validator: authority(seed),
-                activation_height: 1,
-            })
-        })
-        .collect();
-    install_generation(stx, 1, &(generation)).expect("retained resolved committee fixture");
-    store::committee_current::set(stx, 1);
+    assert_eq!(
+        store::parameters::get(&*stx.world).as_ref(),
+        Some(&SccpParametersV1::taira_default())
+    );
+    let generation =
+        store::committee_generations::get(&*stx.world, &1).expect("signed genesis generation");
     let constructor = ConstructorArgsV1 {
         taira_network_id: *stx.network_id().as_bytes(),
         consensus_instance: instance,
         network: NETWORK,
         route_revision: 1,
         max_wrapped_supply: 1_000_000_000_000,
-        pin: sample_pin(&generation),
+        pin: sample_pin(generation),
     };
     let register = SccpRegisterRouteActionV1 {
         network: NETWORK,
@@ -537,6 +533,29 @@ fn parliament_enactment_still_requires_the_launch_gates_after_an_operator_exists
 }
 
 #[test]
+fn genesis_selection_alone_does_not_activate_the_sccp_operator() {
+    let operator = authority(9);
+    let original = sccp_operator::custom_parameter(&operator).unwrap();
+    for selected in [None, Some(&operator)] {
+        // This signed Global genesis deliberately omits the SCCP initialization instruction.
+        let chain = CertifiedTestChain::start(operator_config(selected))
+            .expect("signed Global genesis without SCCP");
+        let mut block = chain.state().block(next_header(&chain));
+        let stx = block.transaction_for_callback_testing();
+        assert!(store::parameters::get(&*stx.world).is_none());
+        assert_eq!(
+            stx.world
+                .parameters
+                .get()
+                .custom()
+                .get(sccp_operator::parameter_id()),
+            selected.map(|_| &original)
+        );
+        assert!(!is_test_network_operator(&stx, &operator).unwrap());
+    }
+}
+
+#[test]
 fn set_parameter_cannot_add_replace_repeat_or_clear_the_operator_after_genesis() {
     use crate::smartcontracts::Execute as _;
     use iroha_primitives::json::Json;
@@ -552,11 +571,14 @@ fn set_parameter_cannot_add_replace_repeat_or_clear_the_operator_after_genesis()
         let (chain, header) = chain_and_header_with_operator(selected);
         let mut block = chain.state().block(header);
         let mut stx = block.transaction_for_callback_testing();
-        assert!(
-            !is_test_network_operator(&stx, &operator).unwrap(),
-            "SCCP has not been initialized"
+        assert_eq!(
+            store::parameters::get(&*stx.world).as_ref(),
+            Some(&SccpParametersV1::taira_default())
         );
-        store::parameters::set(&mut stx, Some(SccpParametersV1::taira_default()));
+        assert_eq!(
+            is_test_network_operator(&stx, &operator).unwrap(),
+            selected.is_some()
+        );
         for candidate in [&original, &other, &null] {
             let error = SetParameter::new(Parameter::Custom(candidate.clone()))
                 .execute(&operator, &mut stx)
@@ -621,12 +643,17 @@ fn operator_account_accepts_a_gost_controller_and_keeps_a_malformed_parameter_in
         .trim(),
     )
     .unwrap();
-    let owner = AccountId::new(
-        iroha_crypto::PublicKey::from_bytes_for_decode(
-            iroha_crypto::Algorithm::Gost3410_2012_256ParamSetA,
-            &bytes,
+    let algorithm = iroha_crypto::Algorithm::Gost3410_2012_256ParamSetA;
+    let owner = AccountId::from_id_bytes(
+        iroha_data_model::account::AccountIdBytes::single_key(algorithm, &bytes).unwrap(),
+    );
+    #[cfg(feature = "gost")]
+    assert_eq!(
+        owner,
+        AccountId::new(
+            iroha_crypto::PublicKey::from_bytes_for_decode(algorithm, &bytes)
+                .expect("this Core build includes the GOST parser")
         )
-        .expect("this Core build includes the GOST parser"),
     );
     let (chain, header) = chain_and_header();
     let mut block = chain.state().block(header);

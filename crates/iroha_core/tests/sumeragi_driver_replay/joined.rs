@@ -34,8 +34,10 @@ pub(super) fn form(
 ) -> (Kernel, Qc) {
     let h = body.header();
     let state = chain.state();
-    let genesis = chain.height();
-    assert_eq!(genesis, chain.genesis().header().height().get());
+    let genesis = chain.genesis().header().height().get();
+    let anchor = chain.committed(genesis);
+    let parent = chain.height();
+    assert_eq!(h.height, parent + 1);
     let cfg = body.source().config();
     let crypto = || {
         let crypto = BlsCrypto::new();
@@ -59,6 +61,23 @@ pub(super) fn form(
         .init_configs(genesis)
         .unwrap();
     drop(view);
+    // The paid case starts above genesis. Resolve the proxy from the complete
+    // startup window and check the exact parent before accepting a vote.
+    let mut init = assemble_init(
+        chain.replay_block_store(),
+        h.instance,
+        genesis,
+        (anchor.core_hash(), anchor.result()),
+        window,
+        Vec::new(),
+        slots,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        (init.tip.height, init.tip.block_hash, init.tip.result),
+        (parent, h.parent_hash, h.parent_result),
+    );
     let proxy = Topology::compute(
         &crypto_votes,
         &h.instance,
@@ -67,7 +86,7 @@ pub(super) fn form(
         h.height,
         genesis,
         window,
-        &[],
+        &init.recent_headers,
     )
     .round(0)
     .proxy_tail();
@@ -83,25 +102,16 @@ pub(super) fn form(
         h.instance,
         h.epoch,
         local.public_key().clone(),
-        genesis,
-        None,
+        if parent == genesis { genesis } else { h.height },
+        init.tip.commit_qc.clone(),
     );
-    let init = assemble_init(
-        chain.replay_block_store(),
-        h.instance,
-        genesis,
-        (h.parent_hash, h.parent_result),
-        window,
-        vec![(
-            local.public_key().clone(),
-            RecordState::Present(record.encode(&crypto_votes).unwrap()),
-            false,
-        )],
-        slots,
-        1,
-    )
-    .unwrap();
+    init.records.push((
+        local.public_key().clone(),
+        RecordState::Present(record.encode(&crypto_votes).unwrap()),
+        false,
+    ));
     let mut kernel = Kernel::start(KernelStart {
+        body_custody: iroha_core::sumeragi::driver::custody::BodyCustody::unbounded(),
         allocation_budget: state.ivm_execution_budget(),
         local: LocalParams::default(),
         init,
@@ -198,7 +208,7 @@ pub(super) fn form(
     }
     let qc = formed.expect("locally formed certificate");
     assert_eq!(kernel.core().committed_qc(), Some(&qc));
-    assert_eq!(kernel.core().status().applied_height, genesis);
+    assert_eq!(kernel.core().status().applied_height, parent);
     assert_eq!(kernel.core().status().footprint.pending_apply, 1);
     trace.push(format!(
         "qc {}",

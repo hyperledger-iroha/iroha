@@ -2268,6 +2268,10 @@ typedef struct {
 // native selected-tip authentication and durable exact payout acknowledgement. No caller checkpoints/verdicts accepted.
 // FeeClaimTransport26(first retained pair <=21,092, second canonical beneficiary AccountId <=16,384)
 // returns kind36 canonical FeeClaim <=16,384 after exact schedule/beneficiary binding; DATA only, not payout confirmation.
+// HeldFeeClaimTransport60 takes a caller-held canonical Payment and completed Request
+// (first and second <=10,034 each) plus a canonical beneficiary AccountId (third <=16,384).
+// All three are mandatory. It returns the same kind36 DATA after native binding checks.
+// It never extracts a private Payment, signs, submits or acknowledges a payout.
 // LedgerLoad27(nonzero setup_id, positive amount, no originals) returns kind40 canonical instruction <=65536.
 // Native freezes its selected next ordinal and returns the same original on exact request retries.
 // Retired selectors28/31/32 and result kinds41/43 are not reused. Wallets verify received Load
@@ -2388,7 +2392,7 @@ typedef struct {
     size_t third_length;
 } connect_norito_kagemusha_wallet_setup_request_v1;
 // exchange_id is mandatory and separate from setup_id/time/review tokens. It must be zero only for
-// selectors8..10/12..14/16..18/20..22/24/26/29/33/37/38/40/42..45/47/50/52/55/57/58.
+// selectors8..10/12..14/16..18/20..22/24/26/29/33/37/38/40/42..45/47/50/52/55/57/58/60.
 // All other live setup routes require an actual exchange. Cleanup6/51 checks the issuing exchange
 // of its genuine capability and remains callable after end; it cannot execute fresh work.
 // Setup results: Bootstrap preserves completion statuses; CancelTime returns idle6.
